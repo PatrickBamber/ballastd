@@ -86,7 +86,7 @@ async def _recover(
         readiness=readiness,
         config=FAST,
         clock=ManualClock(10**12),
-        expected_cgroup=expected_cgroup,
+        expected_cgroup=expected_cgroup or (lambda wid: f"/ballast.slice/{wid}.scope"),
         migration=migration,
     )
 
@@ -318,5 +318,92 @@ def test_failed_initial_sweep_blocks_recovery(tmp_path: Path) -> None:
     async def scenario() -> None:
         with pytest.raises(RecoveryBlocked, match="sweep"):
             await _recover(host, path)
+
+    run(scenario())
+
+
+def test_unknown_liveness_does_not_terminate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ballastd.errors import DriverError  # noqa: PLC0415
+
+    host = SimHost(UMA)
+    path = tmp_path / DB_FILENAME
+    with StateStore.create(path) as store:
+        _starting(store, "run-alive", host.launch("run-alive", SPECS[0].launch))
+        store.transition_workload("run-alive", S.RUNNING, now_ns=4)
+
+    def unknown(process: ProcessIdentity) -> bool:
+        raise DriverError("inspection failed")
+
+    monkeypatch.setattr(host, "is_alive", unknown)
+    orch, report = run(_recover(host, path))
+    try:
+        assert report.outcome("run-alive") is R.LIVENESS_UNKNOWN
+        assert orch.ledger.entry("run-alive").state is S.RUNNING
+        assert not host.fake.stop_requests
+    finally:
+        orch.store.close()
+
+
+def test_runtime_reclaims_unbound_process_scope(tmp_path: Path) -> None:
+    from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings  # noqa: PLC0415
+    from ballastd.drivers.process import ProcessDriver  # noqa: PLC0415
+    from ballastd.probes import CgroupV2Probe  # noqa: PLC0415
+    from tests.test_api import make_config  # noqa: PLC0415
+
+    root = tmp_path / "cgroup"
+    root.mkdir()
+    (root / "cgroup.controllers").write_text("memory")
+    group = root / "ballast/small"
+
+    class Groups(CgroupV2Probe):
+        def remove_scope(self, path: str) -> None:
+            assert path == "/ballast/small"
+            assert not self.is_populated(path)
+            for child in group.iterdir():
+                child.unlink()
+            group.rmdir()
+
+    groups = Groups(root, tmp_path / "proc")
+    cfg = make_config(tmp_path)
+    host = SimHost(cfg.topology)
+    settings = ServerSettings(config=cfg, driver="process")
+
+    def runtime(settings: ServerSettings) -> DaemonRuntime:
+        driver = ProcessDriver(probe=groups)
+        source = ProbeSweepSource(cfg.topology, host.probe, groups)
+        return DaemonRuntime(settings, lambda *_: Components(driver, source, groups, host.boot_id))
+
+    async def scenario() -> None:
+        first = runtime(settings)
+        await first.start()
+        _starting(first.store, "small", None)
+        await first.stop()
+        group.mkdir(parents=True)
+        (group / "cgroup.events").write_text("populated 1")
+        (group / "cgroup.procs").write_text("")
+        (group / "memory.current").write_text("123")
+        changed = ServerSettings(
+            config=make_config(tmp_path, cgroup_parent="/other"), driver="process"
+        )
+        with pytest.raises(RecoveryBlocked, match="original driver"):
+            await runtime(changed).start()
+        second = runtime(settings)
+        starting = asyncio.create_task(second.start())
+        async with asyncio.timeout(3):
+            while not (group / "cgroup.kill").exists():
+                await asyncio.sleep(0.001)
+            assert (group / "cgroup.kill").read_text() == "1"
+            (group / "cgroup.events").write_text("populated 0")
+            (group / "memory.current").write_text("0")
+            await starting
+        try:
+            assert not group.exists()
+            assert not second.store.list_leases()
+            assert second.recovery is not None
+            assert second.recovery.outcome("small") is R.LAUNCH_UNCONFIRMED
+        finally:
+            await second.stop()
 
     run(scenario())

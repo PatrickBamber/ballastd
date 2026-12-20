@@ -17,6 +17,7 @@ __all__ = [
     "OrchestratorError",
     "OrchestratorInconsistent",
     "RecoveryBlocked",
+    "ShuttingDown",
     "StartFailed",
     "ThrashDetected",
     "UnknownSpec",
@@ -85,3 +86,9 @@ class RecoveryBlocked(OrchestratorError):
     """Crash recovery found state it cannot reconcile safely; the daemon must not serve."""
 
     code: ClassVar[str] = "recovery_blocked"
+
+
+class ShuttingDown(OrchestratorError):
+    """The daemon is shutting down and admits no new workloads."""
+
+    code: ClassVar[str] = "shutting_down"

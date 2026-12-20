@@ -16,7 +16,8 @@ daemon and cannot be reaped: :meth:`Driver.exit_status` may then stay
 ``None`` forever. Callers must rely on :meth:`Driver.is_drained`, not on exit
 status, to verify release.
 
-Real drivers (transient cgroup v2 scope, systemd-run) arrive in Milestone 2.
+Use LaunchRejected only for definitive pre-launch failures. Other errors
+retain the charge until a ScopeOwner proves the scope empty.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from ballastd.lease import ProcessIdentity
 from ballastd.strict import StrictModel
 from ballastd.workload import LaunchSpec
 
-__all__ = ["Driver", "ExitStatus"]
+__all__ = ["Driver", "ExitStatus", "Finalizer", "ScopeOwner"]
 
 
 class ExitStatus(StrictModel):
@@ -70,4 +71,35 @@ class Driver(Protocol):
 
     def exit_status(self, process: ProcessIdentity) -> ExitStatus | None:
         """The main process's exit status if this daemon reaped it; may stay ``None``."""
+        ...
+
+
+@runtime_checkable
+class ScopeOwner(Protocol):
+    """Optional capability: deterministic scopes the driver creates and owns.
+
+    A workload's scope is a pure function of its workload id (which is never
+    reused and is durably recorded *before* launch), so the engine can locate
+    the scope even when no process identity was ever recorded: after a launch
+    error, or a daemon crash between launch and bind.
+    """
+
+    def scope_for(self, workload_id: str) -> str:
+        """The cgroup path :meth:`Driver.launch` uses for ``workload_id``."""
+        ...
+
+    def reclaim_scope(self, workload_id: str) -> bool:
+        """Kill whatever remains in the scope; ``True`` iff it is verifiably empty or absent.
+
+        Idempotent; callers poll it until it returns ``True`` or they give up.
+        """
+        ...
+
+
+@runtime_checkable
+class Finalizer(Protocol):
+    """Optional capability: release per-workload driver resources after verified release."""
+
+    def finalize(self, process: ProcessIdentity) -> None:
+        """Reap the owned child handle and remove the empty scope. Idempotent."""
         ...

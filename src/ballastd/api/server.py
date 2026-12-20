@@ -5,8 +5,14 @@
   auth is refused when the settings are built (fail closed).
 * Optional scoped bearer auth: ``read`` for observation, ``mutate`` for
   lease/workload mutations. ``GET /health`` is always open (liveness only).
+  Authentication runs before any body is read, so an unauthenticated request
+  is always 401, never 422.
 * Every request body is a strict model: unknown fields (e.g. ``dryRun``) are
-  rejected with HTTP 422 and a structured ``{"error": {...}}`` body.
+  rejected with HTTP 422. Every error, including unknown routes (404), wrong
+  methods (405) and unexpected failures (500), uses the ``{"error": {...}}``
+  envelope.
+* A Unix socket is owned through a lock file next to it and is only ever
+  removed by the server that bound it (checked by device and inode).
 * Lifespan runs WAL crash recovery before serving, then the background probe
   sweep and idle/orphan reaper (see :mod:`ballastd.api.runtime`).
 """
@@ -14,13 +20,15 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import logging
 import os
 import socket
 import stat
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -30,6 +38,10 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
+from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Receive, Send
+from starlette.types import Scope as AsgiScope
 
 from ballastd import __version__
 from ballastd.api.auth import AuthConfig, Scope, bearer_token, ensure_bind_allowed, is_loopback_host
@@ -47,11 +59,13 @@ from ballastd.config import DaemonConfig, DriverKind
 from ballastd.errors import (
     BallastError,
     ConfigError,
+    DriverError,
     GateClosed,
     LeaseError,
     LeaseExpired,
     LeaseOwnerMismatch,
     LedgerError,
+    ProbeError,
     StateStoreError,
     UnknownLease,
     UnknownWorkload,
@@ -68,13 +82,24 @@ from ballastd.orchestrator import (
     InsufficientMemory,
     OrchestratorInconsistent,
     RecoveryBlocked,
+    ShuttingDown,
     StartFailed,
     ThrashDetected,
     UnknownSpec,
     WorkloadBusy,
 )
 
-__all__ = ["ApiError", "create_app", "error_body", "mcp_endpoint", "serve", "status_for"]
+__all__ = [
+    "ApiError",
+    "BoundSockets",
+    "bind_sockets",
+    "create_app",
+    "error_body",
+    "install_error_handlers",
+    "mcp_endpoint",
+    "serve",
+    "status_for",
+]
 
 log = logging.getLogger("ballastd")
 
@@ -92,8 +117,11 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (AdmissionTimeout, 503),
     (OrchestratorInconsistent, 503),
     (RecoveryBlocked, 503),
+    (ShuttingDown, 503),
     (StateStoreError, 503),
+    (ProbeError, 503),
     (StartFailed, 502),
+    (DriverError, 502),
     (ConfigError, 400),
     (LeaseError, 409),
     (LedgerError, 409),
@@ -166,6 +194,60 @@ def _require(scope: Scope) -> Callable[[Request], Awaitable[None]]:
 Read = Annotated[None, Depends(_require(Scope.READ))]
 Mutate = Annotated[None, Depends(_require(Scope.MUTATE))]
 
+#: Paths reachable without a bearer token.
+OPEN_PATHS = frozenset({"/health"})
+
+
+class AuthGate:
+    """ASGI middleware: authenticate every request before its body is parsed.
+
+    Only *authentication* happens here (any valid token, else 401); per-route
+    scope checks (403) stay with the route dependencies.
+    """
+
+    def __init__(self, app: ASGIApp, auth: AuthConfig) -> None:
+        self.app = app
+        self.auth = auth
+
+    async def __call__(self, scope: AsgiScope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and self.auth.enabled and scope["path"] not in OPEN_PATHS:
+            try:
+                resolve_scopes(self.auth, Headers(scope=scope).get("authorization"))
+            except ApiError as exc:
+                response = JSONResponse(
+                    error_body(exc.code, exc.message), status_code=exc.status, headers=exc.headers
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+_HTTP_CODES = {404: "not_found", 405: "method_not_allowed"}
+
+
+def install_error_handlers(app: FastAPI) -> None:
+    """Every error leaves in the ``{"error": {"code", "message", "details"}}`` envelope."""
+
+    @app.exception_handler(ApiError)
+    async def _api_error(_: Request, exc: ApiError) -> JSONResponse:
+        return JSONResponse(
+            error_body(exc.code, exc.message), status_code=exc.status, headers=exc.headers
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+        code = _HTTP_CODES.get(exc.status_code, f"http_{exc.status_code}")
+        return JSONResponse(
+            error_body(code, str(exc.detail)),
+            status_code=exc.status_code,
+            headers=getattr(exc, "headers", None),
+        )
+
+    @app.exception_handler(Exception)
+    async def _internal(_: Request, exc: Exception) -> JSONResponse:
+        log.error("unhandled error: %s", exc, exc_info=exc)
+        return JSONResponse(error_body("internal_error", "internal server error"), status_code=500)
+
 
 def _service(request: Request) -> BallastService:
     service: BallastService = request.app.state.service
@@ -215,10 +297,9 @@ async def mcp_endpoint(  # noqa: PLR0911 - one early return per transport rule
     reply = await server.handle(message, scopes=scopes)
     if reply is None:
         return Response(status_code=202)
-    status = 200
-    if isinstance(reply, dict) and reply.get("error", {}).get("code") == FORBIDDEN:
-        status = 403
-    return JSONResponse(reply, status_code=status)
+    replies = reply if isinstance(reply, list) else [reply]
+    forbidden = any(r.get("error", {}).get("code") == FORBIDDEN for r in replies)
+    return JSONResponse(reply, status_code=403 if forbidden else 200)
 
 
 # -- application -----------------------------------------------------------------------
@@ -252,6 +333,8 @@ def create_app(
     app.state.auth = settings.auth
     app.state.runtime = runtime
     app.state.service = service
+    app.add_middleware(AuthGate, auth=settings.auth)
+    install_error_handlers(app)
     mcp = McpServer(_local_backend(service))
 
     @app.exception_handler(RequestValidationError)
@@ -266,12 +349,6 @@ def create_app(
         ]
         return JSONResponse(
             error_body("validation_error", "request validation failed", details), status_code=422
-        )
-
-    @app.exception_handler(ApiError)
-    async def _api_error(_: Request, exc: ApiError) -> JSONResponse:
-        return JSONResponse(
-            error_body(exc.code, exc.message), status_code=exc.status, headers=exc.headers
         )
 
     @app.exception_handler(BallastError)
@@ -290,6 +367,10 @@ def create_app(
     @app.get("/status")
     async def status(_: Read, request: Request) -> JSONResponse:
         return _json(await _service(request).status())
+
+    @app.get("/doctor")
+    async def doctor(_: Read, request: Request) -> JSONResponse:
+        return JSONResponse(await _service(request).doctor())
 
     @app.post("/plan")
     async def plan(body: PlanRequest, _: Read, request: Request) -> JSONResponse:
@@ -356,27 +437,72 @@ def _local_backend(service: BallastService) -> Any:
 # -- serving ---------------------------------------------------------------------------
 
 
-def _bind_uds(path: Path) -> socket.socket:
-    if path.exists() or path.is_symlink():
-        if not stat.S_ISSOCK(path.lstat().st_mode):
-            raise ConfigError(f"{path} exists and is not a socket")
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            probe.connect(str(path))
-        except ConnectionRefusedError:
-            path.unlink()  # stale socket from a crashed daemon
-        else:
-            raise ConfigError(f"{path} is in use by a running server")
-        finally:
-            probe.close()
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    old = os.umask(0o177)
+@dataclass
+class _UnixSocket:
+    path: Path
+    identity: tuple[int, int]
+    lock_fd: int
+
+
+def _lock_socket_path(path: Path) -> int:
+    """Hold ``<path>.lock`` for the server's lifetime: whoever holds it owns ``path``."""
+    lock = Path(f"{path}.lock")
     try:
-        sock.bind(str(path))
-    finally:
-        os.umask(old)
-    path.chmod(0o600)
-    return sock
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        raise ConfigError(f"cannot open socket lock {lock}: {exc}") from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise ConfigError(f"{path} is in use by a running server") from None
+    except OSError as exc:
+        os.close(fd)
+        raise ConfigError(f"cannot lock {lock}: {exc}") from exc
+    return fd
+
+
+def _bind_uds(path: Path) -> tuple[socket.socket, _UnixSocket]:
+    lock_fd = _lock_socket_path(path)
+    try:
+        if path.exists() or path.is_symlink():
+            original = path.lstat()
+            if not stat.S_ISSOCK(original.st_mode):
+                raise ConfigError(f"{path} exists and is not a socket")
+            # We hold the lock, so no ballastd owns it; still never steal a socket
+            # some other program is actively serving on.
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.connect(str(path))
+            except (ConnectionRefusedError, FileNotFoundError):
+                if path.exists() and not os.path.samestat(original, path.lstat()):
+                    raise ConfigError(f"{path} changed during socket inspection") from None
+                # A bound, not-yet-listening Unix socket also refuses connections.
+                if any(
+                    line.split(maxsplit=7)[-1] == str(path)
+                    for line in Path("/proc/net/unix").read_text().splitlines()
+                ):
+                    raise ConfigError(f"{path} is already bound") from None
+                path.unlink(missing_ok=True)
+            else:
+                raise ConfigError(f"{path} is in use by a running server")
+            finally:
+                probe.close()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)
+        try:
+            sock.bind(str(path))
+        except BaseException:
+            sock.close()
+            raise
+        finally:
+            os.umask(old)
+        st = path.lstat()
+        path.chmod(0o600)
+    except BaseException:
+        os.close(lock_fd)
+        raise
+    return sock, _UnixSocket(path, (st.st_dev, st.st_ino), lock_fd)
 
 
 def _bind_tcp(host: str, port: int) -> socket.socket:
@@ -391,18 +517,36 @@ def _bind_tcp(host: str, port: int) -> socket.socket:
     return sock
 
 
-def bind_sockets(settings: ServerSettings) -> list[socket.socket]:
-    sockets: list[socket.socket] = []
+@dataclass
+class BoundSockets:
+    sockets: list[socket.socket] = field(default_factory=list)
+    unix: _UnixSocket | None = None
+
+    def close(self) -> None:
+        """Close the sockets; remove the Unix socket only if it is still the one we bound."""
+        for s in self.sockets:
+            s.close()
+        if self.unix is not None:
+            unix, self.unix = self.unix, None
+            with suppress(OSError):
+                st = unix.path.lstat()
+                if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == unix.identity:
+                    unix.path.unlink()
+            os.close(unix.lock_fd)
+
+
+def bind_sockets(settings: ServerSettings) -> BoundSockets:
+    bound = BoundSockets()
     try:
         if settings.tcp:
-            sockets.append(_bind_tcp(settings.host, settings.port))
+            bound.sockets.append(_bind_tcp(settings.host, settings.port))
         if settings.uds is not None:
-            sockets.append(_bind_uds(settings.uds))
+            sock, bound.unix = _bind_uds(settings.uds)
+            bound.sockets.append(sock)
     except BaseException:
-        for s in sockets:
-            s.close()
+        bound.close()
         raise
-    return sockets
+    return bound
 
 
 def serve(
@@ -416,7 +560,8 @@ def serve(
 
     Returns ``False`` if startup failed (e.g. recovery was blocked).
     """
-    sockets = bind_sockets(settings)
+    bound = bind_sockets(settings)
+    sockets = bound.sockets
     config = uvicorn.Config(
         app, log_level=log_level, access_log=False, lifespan="on", server_header=False
     )
@@ -433,12 +578,5 @@ def serve(
     try:
         asyncio.run(main())
     finally:
-        for s in sockets:
-            s.close()
-        if settings.uds is not None:
-            try:
-                if stat.S_ISSOCK(settings.uds.lstat().st_mode):
-                    settings.uds.unlink()
-            except OSError:
-                pass
+        bound.close()
     return bool(server.started)

@@ -10,7 +10,7 @@ from typing import Any, TypeVar
 
 import pytest
 
-from ballastd.errors import LeaseOwnerMismatch, ProbeError, UnknownLease
+from ballastd.errors import DriverError, LeaseExpired, LeaseOwnerMismatch, ProbeError, UnknownLease
 from ballastd.lease import ProcessIdentity
 from ballastd.lifecycle import CHARGED_STATES, WorkloadState
 from ballastd.orchestrator import (
@@ -25,6 +25,7 @@ from ballastd.orchestrator import (
 )
 from ballastd.probes.protocol import MemoryPressure, PressureStall
 from ballastd.store import StateStore
+from ballastd.workload import LaunchSpec
 from tests.test_orchestrator_harness import (
     GIB,
     SPLIT,
@@ -400,12 +401,12 @@ def test_cancelled_request_does_not_leak(store: StateStore) -> None:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        # The launch phase continues detached and settles (RUNNING here).
+        orch.begin_shutdown()
+        draining = asyncio.create_task(orch.drain())
+        await asyncio.sleep(0)
+        assert not draining.done()
         host.launch_gate["w"].set()
-        for _ in range(2000):
-            await asyncio.sleep(0.001)
-            if not orch.status().inflight:
-                break
+        await draining
         assert orch.ledger.entry("w").state is S.RUNNING
         lease = store.get_lease_by_workload("w")
         assert lease is not None
@@ -471,5 +472,137 @@ def test_insufficient_without_victims(store: StateStore) -> None:
         with pytest.raises(InsufficientMemory, match="need"):
             await orch.acquire("w", "a", workload_id="w")
         assert_consistent(orch)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("reason", ["expiry", "pressure"])
+def test_waiting_reservation_rechecked(store: StateStore, reason: str) -> None:
+    host = SimHost(UMA)
+    gate = host.launch_gate["first"] = threading.Event()
+    clock = ManualClock()
+    orch = make_orchestrator(
+        host,
+        store,
+        [spec("a", {"host": GIB})],
+        clock=clock,
+        guard=ThrashGuard(host.probe, host.probe),
+    )
+
+    async def scenario() -> None:
+        first = asyncio.create_task(orch.acquire("a", "agent", workload_id="first"))
+        async with asyncio.timeout(3):
+            while not orch.status().starting["unified"]:
+                await asyncio.sleep(0.001)
+            second = asyncio.create_task(
+                orch.acquire("a", "agent", workload_id="second", ttl_s=1.0)
+            )
+            while store.get_lease_by_workload("second") is None:
+                await asyncio.sleep(0.001)
+            if reason == "expiry":
+                clock.advance(2)
+            else:
+                hot = PressureStall(avg10=90.0, avg60=80.0, avg300=45.0, total_us=1)
+                host.probe.pressure = MemoryPressure(some=hot, full=hot)
+            gate.set()
+            await first
+            with pytest.raises(LeaseExpired if reason == "expiry" else ThrashDetected):
+                await second
+        assert [wid for wid, _, _ in host.fake.launched] == ["first"]
+        assert store.get_lease_by_workload("second") is None
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+def test_expired_during_readiness_is_stopped(store: StateStore) -> None:
+    host = SimHost(UMA)
+    clock = ManualClock()
+
+    def ready(wid: str, process: ProcessIdentity) -> bool:
+        clock.advance(2)
+        return True
+
+    orch = make_orchestrator(host, store, [spec("a", {"host": GIB})], clock=clock, readiness=ready)
+    with pytest.raises(LeaseExpired):
+        run(orch.acquire("a", "agent", workload_id="w", ttl_s=1.0))
+    assert host.fake.stop_requests
+    assert not store.list_leases()
+
+
+def test_uncertain_launch_keeps_charge(store: StateStore) -> None:
+    class Uncertain(SimHost):
+        def launch(self, workload_id: str, spec: LaunchSpec) -> ProcessIdentity:
+            super().launch(workload_id, spec)
+            raise DriverError("identity probe failed")
+
+    host = Uncertain(UMA)
+    orch = make_orchestrator(host, store, [spec("a", {"host": GIB})])
+    with pytest.raises(StartFailed):
+        run(orch.acquire("a", "agent", workload_id="w"))
+    assert orch.status().inconsistent
+    assert orch.ledger.entry("w").state is S.STARTING
+    assert store.get_lease_by_workload("w") is not None
+
+
+def test_late_readiness_is_rejected(store: StateStore) -> None:
+    def slow(wid: str, process: ProcessIdentity) -> bool:
+        threading.Event().wait(0.1)
+        return True
+
+    orch = make_orchestrator(SimHost(UMA), store, [spec("a", {"host": GIB})], readiness=slow)
+    with pytest.raises(StartFailed, match="not ready within"):
+        run(orch.acquire("a", "agent"))
+    assert not store.list_leases()
+
+
+def test_pool_attribution_and_unknown_drainage() -> None:
+    from ballastd.orchestrator.engine import attribute_usage  # noqa: PLC0415
+    from ballastd.orchestrator.verify import ReleaseCheck  # noqa: PLC0415
+
+    assert attribute_usage(UMA, {"gpu0": GIB}, {"host": 123}) == ({"gpu0": 123}, 0)
+    assert attribute_usage(SPLIT, {"gpu0": GIB}, {"host": 123}) == ({}, 123)
+    assert not ReleaseCheck(False, None, False).verified
+
+
+def test_gpu_usage_by_device_and_cgroup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ballastd.hostsetup import calibrate  # noqa: PLC0415
+    from ballastd.orchestrator import ProbeSweepSource  # noqa: PLC0415
+    from ballastd.probes.protocol import GpuProcessMemory, GpuVendor  # noqa: PLC0415
+
+    host = SimHost(SPLIT)
+    probe = host.probe
+    process = host.launch("w", spec("a", {"gpu0": GIB}).launch)
+    probe.pid_groups = {20: process.cgroup_path + "/worker", 21: process.cgroup_path + "-other"}
+    probe.gpu_processes = tuple(
+        GpuProcessMemory(vendor=GpuVendor.NVIDIA, index=index, pid=pid, used_bytes=amount)
+        for index, pid, amount in [(0, 20, 10), (1, 20, 20), (0, 21, 100)]
+    )
+    source = ProbeSweepSource(
+        SPLIT, probe, probe, probe, gpu_processes=probe, cgroup_of=probe.group_of_pid
+    )
+    assert source.read({"w": process}).usage["w"] == {"gpu0": 10, "gpu1": 20}
+    monkeypatch.setattr("ballastd.hostsetup.AllGpus", lambda: probe)
+    result = calibrate(SPLIT, samples=1, meminfo=probe, pressure=probe)
+    assert len(result.pools) == 3
+
+
+def test_omitted_usage_cannot_verify_release(
+    store: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ballastd.orchestrator import ProbeSweepSource, SweepReading  # noqa: PLC0415
+
+    host = SimHost(UMA)
+    orch = make_orchestrator(host, store, [spec("a", {"host": GIB})])
+
+    async def scenario() -> None:
+        started = await orch.acquire("a", "agent", workload_id="w")
+        monkeypatch.setattr(
+            ProbeSweepSource, "read", lambda *_: SweepReading({"unified": 64 * GIB})
+        )
+        await orch.release(started.lease.lease_id, "agent")
+        assert orch.ledger.entry("w").state is S.STOPPING
+        assert store.get_lease_by_workload("w") is not None
+        assert "no usage" in orch.status().unverified["w"]
 
     run(scenario())

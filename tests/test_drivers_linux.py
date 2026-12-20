@@ -160,8 +160,7 @@ def test_process(tmp_path: Path, probe: Mock) -> None:
     popen = Mock(return_value=Mock(pid=20))
     d = ProcessDriver(probe=probe, popen=popen)
     assert isinstance(d, Driver)
-    with patch("ballastd.drivers.process.uuid4", return_value=Mock(hex="abc")):
-        assert d.launch("job", SPEC) == PROCESS
+    assert d.launch("job-abc", SPEC) == PROCESS
     assert popen.call_args.kwargs["start_new_session"]
     assert popen.call_args.args[0][-2:] == list(SPEC.argv)
     popen.return_value.poll.return_value = -9
@@ -217,3 +216,13 @@ def test_failed_launch(tmp_path: Path, probe: Mock) -> None:
         d.launch("job", SPEC)
     popen.return_value.kill.assert_called_once()
     popen.return_value.wait.assert_called_once()
+
+
+def test_restarted_driver_can_reclaim_workers(tmp_path: Path, probe: Mock) -> None:
+    probe.is_alive.return_value = False
+    probe.file.return_value = tmp_path / "cgroup.kill"
+    driver = ProcessDriver(probe=probe)
+    driver.kill(PROCESS)
+    assert probe.file.return_value.read_text() == "1"
+    driver.finalize(PROCESS)
+    probe.remove_scope.assert_called_once_with(PROCESS.cgroup_path)

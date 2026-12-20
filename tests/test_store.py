@@ -154,6 +154,8 @@ class TestLeaseWrites:
         with StateStore.create(tmp_path / DB_FILENAME) as s:
             s.insert_workload(_record())
             s.reserve_workload("w1", _lease(), now_ns=5)
+            with pytest.raises(InvalidTransition):
+                s.bind_lease("l1", owner="agent-a", process=_proc())
             with pytest.raises(LeaseOwnerMismatch):
                 s.bind_lease("l1", owner="agent-b", process=_proc())
             with pytest.raises(LeaseOwnerMismatch):
@@ -476,3 +478,30 @@ def test_no_raw_sqlite_errors_escape(tmp_path: Path) -> None:
             s.reserve_workload("ghost", _lease("ghost"), now_ns=1)
         with pytest.raises(StateStoreConflict):  # lease_id collision with an existing lease
             s.reserve_workload("w0", _lease("w0", lid="lrun"), now_ns=1)
+
+
+def test_store_and_migration_reject_redirected_paths(tmp_path: Path) -> None:
+    from ballastd.store.migrations import migrate  # noqa: PLC0415
+
+    path = tmp_path / DB_FILENAME
+    StateStore.create(path).close()
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    with pytest.raises(StateStoreCorrupt):
+        StateStore.open(link)
+    with pytest.raises(StateStoreCorrupt):
+        migrate(link)
+    tmp_path.chmod(0o770)
+    with pytest.raises(StateStoreUnavailable):
+        StateStore.open(path)
+
+
+def test_reopen_rejects_bound_reservation(tmp_path: Path) -> None:
+    path = tmp_path / DB_FILENAME
+    with StateStore.create(path) as store:
+        _running(store)
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("UPDATE workloads SET state='reserved'")
+        conn.commit()
+    with pytest.raises(StateStoreCorrupt):
+        StateStore.open(path)

@@ -56,11 +56,20 @@ class AuthConfig:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str], *, read_var: str, mutate_var: str) -> AuthConfig:
-        """Tokens from environment variables (comma-separated lists allowed)."""
+        """Tokens from environment variables (comma-separated lists allowed).
+
+        A set but malformed variable (e.g. ``","`` or ``"tok,"``) is an error, never
+        a silent "no auth".
+        """
 
         def tokens(var: str) -> list[str]:
             raw = env.get(var, "")
-            return [t for t in raw.split(",") if t]
+            if not raw:
+                return []
+            values = raw.split(",")
+            if any(not t for t in values):
+                raise ConfigError(f"{var} contains an empty token (check its commas)")
+            return values
 
         return cls.from_tokens(read=tokens(read_var), mutate=tokens(mutate_var))
 

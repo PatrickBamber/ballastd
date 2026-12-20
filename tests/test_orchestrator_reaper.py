@@ -242,6 +242,9 @@ def test_procfs_liveness(tmp_path: Path) -> None:
     (tmp_path / "12" / "stat").write_text("12 (x) S 1\n")
     live = ProcfsLiveness(tmp_path)
     assert live.status(_ident(10, 500)) is ProcessStatus.ALIVE
+    stat = tmp_path / "10/stat"
+    stat.write_text(stat.read_text().replace(") S ", ") Z "))
+    assert live.status(_ident(10, 500)) is ProcessStatus.DEAD
     assert live.status(_ident(10, 499)) is ProcessStatus.RECYCLED
     assert live.status(_ident(11, 500)) is ProcessStatus.ESCAPED
     assert live.status(_ident(12, 500)) is ProcessStatus.UNKNOWN

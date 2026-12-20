@@ -13,7 +13,7 @@ from pathlib import Path
 
 from ballastd.drivers.fake import FakeDriver
 from ballastd.drivers.protocol import ExitStatus
-from ballastd.errors import DriverError
+from ballastd.errors import LaunchRejected
 from ballastd.lease import ProcessIdentity
 from ballastd.ledger import ChargeLedger
 from ballastd.orchestrator import (
@@ -152,7 +152,7 @@ class SimHost:
             assert gate.wait(5), "launch gate never opened"
         with self.lock:
             if self.behaviour.get(workload_id) == "fail":
-                raise DriverError(f"cannot exec {workload_id}")
+                raise LaunchRejected(f"cannot exec {workload_id}")
             ident = self.fake.launch(workload_id, spec)
             self._owners[ident.cgroup_path] = workload_id
             self.probe.populated[ident.cgroup_path] = True

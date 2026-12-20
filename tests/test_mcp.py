@@ -203,3 +203,55 @@ def test_stdio_transport() -> None:
     assert [r.get("id") for r in replies] == [1, None, 2]
     assert replies[1]["error"]["code"] == -32700
     assert replies[2]["result"]["structuredContent"] == {"ok": True}
+
+
+def test_rpc_responses_nulls_and_internal_errors() -> None:
+    base = {"jsonrpc": "2.0", "id": 9}
+    assert handle({**base, "id": None, "error": {"code": -32700, "message": "bad"}}) is None
+    extra: dict[str, Any]
+    for extra in ({"method": "ping", "result": {}}, {"result": {}, "error": {}}):
+        assert handle({**base, **extra})["error"]["code"] == INVALID_REQUEST
+    assert "result" in handle({**base, "method": "tools/list", "params": None})
+    msg = {**base, "method": "tools/call", "params": {"name": "get_status", "arguments": None}}
+    assert handle(msg)["result"]["isError"] is False
+
+    class Broken(StubBackend):
+        async def get_status(self) -> dict[str, Any]:
+            raise RuntimeError("private detail")
+
+    output = io.StringIO()
+    lines = [msg, {**base, "id": 10, "method": "ping"}]
+    asyncio.run(
+        run_stdio(McpServer(Broken()), io.StringIO("\n".join(map(json.dumps, lines))), output)
+    )
+    replies = {r["id"]: r for r in map(json.loads, output.getvalue().splitlines())}
+    assert replies[9]["error"] == {"code": -32603, "message": "Internal error"}
+    assert replies[10]["result"] == {}
+
+
+def test_stdio_ping_during_acquisition() -> None:
+    ping = asyncio.Event()
+
+    class Slow(StubBackend):
+        async def acquire_lease(self, request: AcquireRequest) -> dict[str, Any]:
+            await asyncio.wait_for(ping.wait(), 2)
+            return await super().acquire_lease(request)
+
+    class Output(io.StringIO):
+        def write(self, text: str) -> int:
+            if json.loads(text)["id"] == 2:
+                ping.set()
+            return super().write(text)
+
+    output = Output()
+    params = {"name": "acquire_lease", "arguments": {"workload": "w", "owner": "a"}}
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+        {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+    ]
+    asyncio.run(
+        run_stdio(McpServer(Slow()), io.StringIO("\n".join(map(json.dumps, messages))), output)
+    )
+    replies = list(map(json.loads, output.getvalue().splitlines()))
+    assert [r["id"] for r in replies] == [2, 1]
+    assert replies[1]["result"]["isError"] is False

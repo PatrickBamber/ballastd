@@ -11,13 +11,21 @@ PENDING / EVICTING          cancelled (FAILED): the request died with the
                             daemon; it held no charge. An interrupted switch's
                             victims are STOPPING rows and are handled below.
 RESERVED                    rolled back (FAILED): nothing was launched.
-STARTING, unbound           launch unconfirmed: FAILED, unless the expected
-                            cgroup is still populated (fail closed: an unknown
-                            process would hold memory nobody accounts for).
+STARTING, unbound           launch unconfirmed. With a scope-owning driver the
+                            workload's deterministic scope is reclaimed (killed
+                            and verified empty) before it becomes FAILED; if it
+                            cannot be verified empty, recovery is blocked (fail
+                            closed: an unrecorded process would hold memory
+                            nobody accounts for). With only ``expected_cgroup``
+                            a populated cgroup blocks recovery.
 any bound, other boot       reaped (FAILED; STOPPING -> STOPPED): the process
                             cannot have survived a reboot.
 RUNNING, alive              adopted.
 STARTING, alive             adopted if readiness passes, else stopped.
+liveness unknown            never treated as dead: retried for
+                            ``recovery_ready_timeout_s``; a RUNNING row is then
+                            kept as is (the reaper re-checks it), a STARTING
+                            row blocks recovery.
 dead main PID / STOPPING    stopped and drained (orphaned children are killed);
                             credited only after verified release. If release
                             cannot be verified the row stays STOPPING and keeps
@@ -33,7 +41,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
-from ballastd.drivers.protocol import Driver
+from ballastd.drivers.protocol import Driver, ScopeOwner
 from ballastd.errors import BallastError, LedgerError
 from ballastd.lease import Lease
 from ballastd.ledger import ChargeLedger
@@ -67,6 +75,7 @@ class RecoveryOutcome(StrEnum):
     ADOPTED = "adopted"
     STOPPED = "stopped"
     STOP_UNVERIFIED = "stop_unverified"
+    LIVENESS_UNKNOWN = "liveness_unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,12 +141,16 @@ async def recover(
 ) -> tuple[Orchestrator, RecoveryReport]:
     """Reconcile persisted state and return a ready-to-serve orchestrator.
 
+    A driver implementing :class:`~ballastd.drivers.protocol.ScopeOwner` lets
+    recovery reclaim the scope of an unbound STARTING row. Otherwise
     ``expected_cgroup(workload_id)`` names the cgroup the driver would have used;
     with it, an unbound STARTING row whose cgroup is still populated blocks
     recovery instead of being silently forgotten.
     """
     actions: list[RecoveryAction] = []
+    settings = config or OrchestratorConfig()
     survivors: list[tuple[WorkloadRecord, Lease]] = []
+    unbound: list[str] = []
     last_ns = clock()
 
     def now() -> int:
@@ -157,19 +170,10 @@ async def recover(
             continue
         process = lease.process
         if process is None:  # STARTING: crashed between launch and bind
-            if expected_cgroup is not None:
-                path = expected_cgroup(wid)
-                try:
-                    populated = await asyncio.to_thread(cgroups.is_populated, path)
-                except (BallastError, OSError) as exc:
-                    raise RecoveryBlocked(f"{wid}: cannot inspect cgroup {path}: {exc}") from exc
-                if populated:
-                    raise RecoveryBlocked(
-                        f"{wid}: cgroup {path} holds processes that were never recorded"
-                    )
-            store.finish_workload(wid, _S.FAILED, now_ns=now())
+            detail = await _settle_unrecorded(driver, cgroups, expected_cgroup, wid, settings)
+            unbound.append(wid)
             actions.append(
-                RecoveryAction(wid, state, RecoveryOutcome.LAUNCH_UNCONFIRMED, _S.FAILED)
+                RecoveryAction(wid, state, RecoveryOutcome.LAUNCH_UNCONFIRMED, _S.FAILED, detail)
             )
             continue
         if process.boot_id != boot_id:
@@ -203,10 +207,68 @@ async def recover(
     except BallastError as exc:
         raise RecoveryBlocked(f"initial probe sweep failed: {exc}") from exc
 
+    # The scope is empty. Keep its durable charge until a fresh sweep also passes.
+    for wid in unbound:
+        store.finish_workload(wid, _S.FAILED, now_ns=now())
+
     results = await asyncio.gather(*(_reconcile(orchestrator, r, lease) for r, lease in survivors))
+    unknown = sorted(
+        a.workload_id
+        for a in results
+        if a.outcome is RecoveryOutcome.LIVENESS_UNKNOWN and a.state is _S.STARTING
+    )
+    if unknown:
+        raise RecoveryBlocked(
+            f"cannot tell whether starting workload(s) {', '.join(unknown)} are alive; "
+            "check the driver and cgroup access, then restart"
+        )
     actions.extend(results)
     actions.sort(key=lambda a: a.workload_id)
     return orchestrator, RecoveryReport(boot_id, tuple(actions), migration)
+
+
+async def _settle_unrecorded(
+    driver: Driver,
+    cgroups: CgroupProbe,
+    expected_cgroup: Callable[[str], str] | None,
+    wid: str,
+    config: OrchestratorConfig,
+) -> str:
+    """Make sure an unbound STARTING row left nothing running; raise if it may have."""
+    if isinstance(driver, ScopeOwner):
+        return await _reclaim_unrecorded(driver, wid, config)
+    if expected_cgroup is None:
+        raise RecoveryBlocked(f"{wid}: cannot establish the scope of an unbound launch")
+    path = expected_cgroup(wid)
+    try:
+        populated = await asyncio.to_thread(cgroups.is_populated, path)
+    except (BallastError, OSError) as exc:
+        raise RecoveryBlocked(f"{wid}: cannot inspect cgroup {path}: {exc}") from exc
+    if populated:
+        raise RecoveryBlocked(f"{wid}: cgroup {path} holds processes that were never recorded")
+    return ""
+
+
+async def _reclaim_unrecorded(driver: ScopeOwner, wid: str, config: OrchestratorConfig) -> str:
+    """Kill and verify empty the scope of a launch that was never recorded."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + config.kill_timeout_s
+    attempts = 0
+    while True:
+        attempts += 1
+        error: BallastError | None = None
+        try:
+            if await asyncio.to_thread(driver.reclaim_scope, wid):
+                return "" if attempts == 1 else "reclaimed an unrecorded scope"
+        except BallastError as exc:
+            error = exc
+        if loop.time() >= deadline:
+            why = f": {error}" if error is not None else " (still populated)"
+            raise RecoveryBlocked(
+                f"{wid}: scope {driver.scope_for(wid)} of an unrecorded launch could not be "
+                f"verified empty{why}"
+            )
+        await asyncio.sleep(config.poll_interval_s)
 
 
 async def _reconcile(
@@ -218,6 +280,17 @@ async def _reconcile(
     assert process is not None  # noqa: S101 - survivors are bound
     assert state in LAUNCHED_STATES  # noqa: S101
     check = await asyncio.to_thread(orchestrator.verifier.check, process)
+    if state is not _S.STOPPING and check.alive is None:
+        # Unknown is not dead: never stop a workload on a failed inspection.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + orchestrator.config.recovery_ready_timeout_s
+        while check.alive is None and loop.time() < deadline:
+            await asyncio.sleep(orchestrator.config.poll_interval_s)
+            check = await asyncio.to_thread(orchestrator.verifier.check, process)
+        if check.alive is None:
+            return RecoveryAction(
+                wid, state, RecoveryOutcome.LIVENESS_UNKNOWN, state, "liveness unknown; kept"
+            )
     if state is not _S.STOPPING and check.alive is True:
         if state is _S.RUNNING:
             return RecoveryAction(wid, state, RecoveryOutcome.ADOPTED, _S.RUNNING)

@@ -145,6 +145,13 @@ class DemoDriver:
     def kill(self, process: ProcessIdentity) -> None:
         self._signal(process, signal.SIGKILL)
 
+    def finalize(self, process: ProcessIdentity) -> None:
+        """Forget a reaped child after verified release (keeps the table bounded)."""
+        with self._lock:
+            child = self._children.get(process.pid)
+            if child is not None and child.poll() is not None:
+                del self._children[process.pid]
+
     def exit_status(self, process: ProcessIdentity) -> ExitStatus | None:
         with self._lock:
             child = self._children.get(process.pid)

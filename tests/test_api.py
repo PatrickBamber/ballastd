@@ -162,7 +162,14 @@ def test_health_ready_status(tmp_path: Path) -> None:
         assert (await c.request("GET", "/health")).data["status"] == "ok"
         ready = await c.request("GET", "/ready")
         assert ready.status == 200, ready.data
-        assert set(ready.data["checks"]) == {"recovery", "store", "orchestrator", "probe_sweep"}
+        assert set(ready.data["checks"]) == {
+            "recovery",
+            "store",
+            "orchestrator",
+            "probe_sweep",
+            "background",
+            "reaper",
+        }
         status = (await c.request("GET", "/status")).data
         (pool,) = status["pools"]
         assert pool["floor_bytes"] == 4 * GIB
@@ -448,3 +455,89 @@ def test_openapi_and_production_wiring(tmp_path: Path) -> None:
     assert type(components.driver).__name__ == "ProcessDriver"
     assert components.guard is not None
     assert not (tmp_path / "state").exists()
+
+
+def test_auth_before_body_and_http_envelopes(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError):
+        AuthConfig.from_env({"R": ",,"}, read_var="R", mutate_var="M")
+
+    async def scenario(c: AsgiClient) -> None:
+        headers = {"content-type": "application/json"}
+        assert (await c.request("POST", "/plan", raw=b"{", headers=headers)).status == 401
+        assert (await c.request("GET", "/doctor")).status == 401
+        for method, path, status in (("GET", "/missing", 404), ("POST", "/status", 405)):
+            reply = await c.request(method, path, token=READ)
+            assert reply.status == status
+            assert set(reply.data["error"]) == {"code", "details", "message"}
+        call = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "acquire_lease"},
+        }
+        assert (await c.request("POST", "/mcp", [call], token=READ)).status == 403
+
+    run_app(tmp_path, scenario, auth=AuthConfig.from_tokens(read=[READ]))
+
+
+def test_exclusive_runtime_and_background_health(tmp_path: Path) -> None:
+    from ballastd.api.runtime import DaemonRuntime  # noqa: PLC0415
+    from ballastd.api.service import BallastService  # noqa: PLC0415
+    from ballastd.errors import StateStoreLocked  # noqa: PLC0415
+
+    async def scenario() -> None:
+        settings = ServerSettings(config=make_config(tmp_path), driver="fake")
+        first, second = DaemonRuntime(settings), DaemonRuntime(settings)
+        await first.start()
+        try:
+            with pytest.raises(StateStoreLocked):
+                await second.start()
+            service = BallastService(first)
+            first.last_reap_error = "failed"
+            assert not service.ready().ready
+            first.last_reap_error = None
+            task = first.background_tasks[0]
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            assert not service.ready().checks["background"].ok
+        finally:
+            await first.stop()
+        await second.start()
+        await second.stop()
+
+    asyncio.run(scenario())
+
+
+def test_socket_replacement_survives_cleanup(tmp_path: Path) -> None:
+    import socket  # noqa: PLC0415
+
+    from ballastd.api.server import bind_sockets  # noqa: PLC0415
+
+    path = tmp_path / "service.sock"
+    settings = ServerSettings(config=make_config(tmp_path), driver="fake", uds=path, tcp=False)
+    bound = bind_sockets(settings)
+    with socket.socket(socket.AF_UNIX) as replacement:
+        path.unlink()
+        replacement.bind(str(path))
+        bound.close()
+        assert path.is_socket()
+        with pytest.raises(ConfigError):
+            bind_sockets(settings)
+        assert path.is_socket()
+
+
+def test_failed_sweep_cannot_recommend_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ballastd.errors import ProbeError  # noqa: PLC0415
+
+    async def scenario(c: AsgiClient) -> None:
+        async def fail() -> None:
+            raise ProbeError("unreadable")
+
+        monkeypatch.setattr(c.app.state.runtime.orchestrator, "sweep", fail)
+        result = await c.request("POST", "/plan", {"workload": "small"})
+        assert result.data["feasible"] is False
+        assert "unreadable" in result.data["summary"]
+
+    run_app(tmp_path, scenario)

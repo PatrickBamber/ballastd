@@ -9,12 +9,15 @@ Invalid tool arguments and domain failures are reported as tool execution
 errors (``isError: true`` with a structured ``error``), so an agent can read
 and correct them. Protocol violations (bad JSON-RPC, unknown method or tool)
 are JSON-RPC errors. A tool whose scope the caller lacks yields the JSON-RPC
-error :data:`FORBIDDEN`.
+error :data:`FORBIDDEN`. An unexpected failure yields :data:`INTERNAL_ERROR`
+for that request (the server keeps serving). ``params``/``arguments`` sent as
+``null`` mean "absent".
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -53,6 +56,8 @@ FORBIDDEN = -32001
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 JsonObject = dict[str, Any]
+
+log = logging.getLogger("ballastd.mcp")
 
 
 class ToolFailure(Exception):
@@ -152,7 +157,7 @@ TOOLS: tuple[Tool, ...] = (
     Tool(
         "acquire_lease",
         "Acquire workload lease",
-        "Start (evicting lower-priority idle workloads if needed) a configured workload "
+        "Start (evicting lower-priority evictable workloads if needed) a configured workload "
         "profile and lease it to `owner`. Blocks until the workload is ready or refused. "
         "Release it with release_lease when done.",
         AcquireRequest,
@@ -195,6 +200,18 @@ def parse_error_response(detail: str) -> JsonObject:
 
 def _valid_id(value: object) -> bool:
     return isinstance(value, str | int) and not isinstance(value, bool)
+
+
+def _is_client_response(message: Mapping[str, object]) -> bool:
+    """A well-formed JSON-RPC response (to a request this server never sends)."""
+    return (
+        message.get("jsonrpc") == "2.0"
+        and "method" not in message
+        and "id" in message
+        and set(message) <= {"jsonrpc", "id", "result", "error"}
+        and (("result" in message) != ("error" in message))
+        and (_valid_id(message["id"]) or (message["id"] is None and "error" in message))
+    )
 
 
 def _tool_result(data: JsonObject, *, is_error: bool) -> JsonObject:
@@ -240,17 +257,19 @@ class McpServer:
     ) -> JsonObject | None:
         if not isinstance(message, dict):
             return _error(None, INVALID_REQUEST, "Invalid Request")
+        if _is_client_response(message):
+            return None  # a response from the client; this server sends no requests
         is_request = "id" in message
         id_ = message.get("id")
         if is_request and not _valid_id(id_):
             return _error(None, INVALID_REQUEST, "Invalid Request", {"detail": "invalid id"})
-        if message.get("jsonrpc") == "2.0" and ("result" in message or "error" in message):
-            return None  # a response from the client; this server sends no requests
         method = message.get("method")
         if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
             return _error(id_ if is_request else None, INVALID_REQUEST, "Invalid Request")
         extra = set(message) - {"jsonrpc", "id", "method", "params"}
-        params = message.get("params", {})
+        params = message.get("params")
+        if params is None:
+            params = {}
         if extra or not isinstance(params, dict):
             return _error(id_, INVALID_REQUEST, "Invalid Request") if is_request else None
         if not is_request:
@@ -259,6 +278,9 @@ class McpServer:
             result = await self._dispatch(method, params, scopes)
         except _RpcError as exc:
             return _error(id_, exc.code, exc.message, exc.data)
+        except Exception:
+            log.exception("MCP %s failed", method)
+            return _error(id_, INTERNAL_ERROR, "Internal error")
         return {"jsonrpc": "2.0", "id": id_, "result": result}
 
     async def _dispatch(
@@ -291,7 +313,9 @@ class McpServer:
     async def _call(self, params: JsonObject, scopes: frozenset[Scope] | None) -> JsonObject:
         extra = set(params) - {"name", "arguments", "_meta"}
         name = params.get("name")
-        arguments = params.get("arguments", {})
+        arguments = params.get("arguments")
+        if arguments is None:
+            arguments = {}
         if extra or not isinstance(name, str) or not isinstance(arguments, dict):
             raise _RpcError(
                 INVALID_PARAMS,

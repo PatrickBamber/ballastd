@@ -23,6 +23,7 @@ __all__ = [
     "GateClosed",
     "InvalidSweep",
     "InvalidTransition",
+    "LaunchRejected",
     "LeaseAlreadyArmed",
     "LeaseAlreadyBound",
     "LeaseConflict",
@@ -32,12 +33,14 @@ __all__ = [
     "LeaseTimeError",
     "LedgerError",
     "ProbeError",
+    "ScopeGone",
     "StaleObservation",
     "StateStoreBusy",
     "StateStoreConflict",
     "StateStoreCorrupt",
     "StateStoreError",
     "StateStoreExists",
+    "StateStoreLocked",
     "StateStoreMissing",
     "StateStoreSchemaMismatch",
     "StateStoreUnavailable",
@@ -197,8 +200,22 @@ class DriverError(BallastError):
     code: ClassVar[str] = "driver_error"
 
 
+class LaunchRejected(DriverError):
+    """A definitive failure before any process was started."""
+
+
 class ProbeError(BallastError):
     code: ClassVar[str] = "probe_error"
+
+
+class ScopeGone(ProbeError):
+    """The workload's cgroup verifiably no longer exists (confirmed absence, not a read error).
+
+    Only this subclass may be read as "the workload uses nothing"; any other
+    :class:`ProbeError` means the observation is unavailable and must fail closed.
+    """
+
+    code: ClassVar[str] = "scope_gone"
 
 
 # -- state store -------------------------------------------------------------
@@ -230,6 +247,12 @@ class StateStoreBusy(StateStoreError):
     """Another writer holds the database lock beyond the busy timeout (not corruption)."""
 
     code: ClassVar[str] = "state_store_busy"
+
+
+class StateStoreLocked(StateStoreBusy):
+    """Another daemon process owns this state directory (exclusive lock held)."""
+
+    code: ClassVar[str] = "state_store_locked"
 
 
 class StateStoreUnavailable(StateStoreError):

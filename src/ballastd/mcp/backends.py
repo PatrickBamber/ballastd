@@ -9,14 +9,9 @@ from typing import Any
 from ballastd.api.schemas import AcquireRequest, ReleaseRequest
 from ballastd.api.service import BallastService
 from ballastd.client import ApiError, BallastClient, DaemonUnreachable, quote_segment
-from ballastd.doctor import run_doctor
 from ballastd.mcp.server import JsonObject, ToolFailure
 
 __all__ = ["LocalBackend", "RemoteBackend"]
-
-
-def _doctor_payload() -> JsonObject:
-    return run_doctor().to_json()
 
 
 class LocalBackend:
@@ -42,7 +37,7 @@ class LocalBackend:
         return result.model_dump(mode="json")
 
     async def doctor(self) -> JsonObject:
-        return await asyncio.to_thread(_doctor_payload)
+        return await self._service().doctor()
 
 
 class RemoteBackend:
@@ -77,4 +72,5 @@ class RemoteBackend:
         )
 
     async def doctor(self) -> JsonObject:
-        return await asyncio.to_thread(_doctor_payload)
+        """The *daemon's* host, config and state (authenticated), never this proxy's."""
+        return await self._call("GET", "/doctor")
