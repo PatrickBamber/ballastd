@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Annotated
 
 from pydantic import BeforeValidator, Field, StrictStr, field_validator
 
 from ballastd.strict import (
     ByteCount,
+    FrozenMap,
     Identifier,
+    NonEmptyFrozenMap,
     NonEmptyStr,
     PositiveSeconds,
     StrictModel,
@@ -32,8 +35,8 @@ def _argv(value: object) -> object:
 class LaunchSpec(StrictModel):
     """argv-only process launch. There is deliberately no shell mode."""
 
-    argv: Annotated[tuple[NonEmptyStr, ...], BeforeValidator(_argv), Field(min_length=1)]
-    env: dict[NonEmptyStr, StrictStr] = Field(default_factory=dict)
+    argv: Annotated[Annotated[tuple[NonEmptyStr, ...], Field(min_length=1)], BeforeValidator(_argv)]
+    env: FrozenMap[NonEmptyStr, StrictStr] = Field(default_factory=dict)
     """Extra environment variables layered over the daemon's minimal base environment."""
     cwd: NonEmptyStr | None = None
 
@@ -46,7 +49,7 @@ class LaunchSpec(StrictModel):
 
     @field_validator("env")
     @classmethod
-    def _valid_env(cls, env: dict[str, str]) -> dict[str, str]:
+    def _valid_env(cls, env: Mapping[str, str]) -> Mapping[str, str]:
         for key, val in env.items():
             if not _ENV_NAME_RE.fullmatch(key):
                 raise ValueError(f"invalid environment variable name {key!r}")
@@ -57,8 +60,12 @@ class LaunchSpec(StrictModel):
     @field_validator("cwd")
     @classmethod
     def _absolute_cwd(cls, cwd: str | None) -> str | None:
-        if cwd is not None and not cwd.startswith("/"):
+        if cwd is None:
+            return None
+        if not cwd.startswith("/"):
             raise ValueError("cwd must be an absolute path")
+        if any(ord(c) < 0x20 or c == "\x7f" for c in cwd):
+            raise ValueError("cwd must not contain NUL or control characters")
         return cwd
 
 
@@ -67,7 +74,7 @@ class WorkloadSpec(StrictModel):
 
     name: Identifier
     launch: LaunchSpec
-    charges: Annotated[dict[Identifier, ByteCount], Field(min_length=1)]
+    charges: NonEmptyFrozenMap[Identifier, ByteCount]
     """Declared peak memory per memory domain, in bytes (or IEC strings such as ``"16GiB"``)."""
     startup_timeout_s: PositiveSeconds = 300.0
     stop_grace_s: PositiveSeconds = 30.0

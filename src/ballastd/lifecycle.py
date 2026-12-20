@@ -1,20 +1,26 @@
-"""Workload lifecycle state machine.
+"""Workload lifecycle state machine (mirrors ``formal/BallastdLedger.tla``).
 
 ::
 
-    PENDING ──► EVICTING ──► STARTING ──► RUNNING ──► STOPPING ──► STOPPED
-       │            │           │            │            │
-       └────────────┴───────────┴────────────┴────────────┴──────► FAILED
-    (PENDING/EVICTING may also be cancelled straight to STOPPED;
-     STARTING may be asked to stop before it is RUNNING)
+    PENDING ──► EVICTING ──► RESERVED ──► STARTING ──► RUNNING ──► STOPPING ──► STOPPED
+       │  └───────────────────►┘ │            │            │            │
+       └─────────┴───────────────┴────────────┴────────────┴────────────┴─────► FAILED
 
-* ``PENDING``: admitted to the queue, holds no charge.
-* ``EVICTING``: waiting for victims' releases to be *verified*; holds no charge.
-* ``STARTING``: launched; holds its **full** declared charge.
+* ``PENDING``: requested; holds no charge and no lease.
+* ``EVICTING``: owns an eviction *switch* (formal ``stopping``/``verified``):
+  waits for its victims' releases to be verified; holds no charge.
+* ``RESERVED``: admitted (formal ``admitted``). Admission checked
+  ``headroom >= floor + charge`` atomically and recorded the reservation; the
+  workload holds its **full** charge and a live, armed lease.
+* ``STARTING``: launched; still holds its full charge. At most one per pool.
 * ``RUNNING``: holds ``max(0, charge - observed_usage)`` per domain.
 * ``STOPPING``: stop requested; keeps its charge until release is verified.
-* ``STOPPED`` / ``FAILED``: terminal. Leaving a *charged* state for a terminal
-  state requires a verified release (enforced by the ledger, not here).
+* ``STOPPED`` / ``FAILED``: terminal. Leaving a *launched* state for a terminal
+  state requires a verified release (enforced by the ledger).
+
+Every public function rejects anything that is not a :class:`WorkloadState`
+member: ``WorkloadState`` is a ``StrEnum``, so a raw ``"starting"`` compares
+equal to a member and would otherwise slip through equality-based checks.
 """
 
 from __future__ import annotations
@@ -26,17 +32,21 @@ from ballastd.errors import InvalidTransition
 
 __all__ = [
     "CHARGED_STATES",
+    "FULL_CHARGE_STATES",
+    "LAUNCHED_STATES",
     "TERMINAL_STATES",
     "TRANSITIONS",
     "WorkloadState",
     "check_transition",
     "is_allowed",
+    "require_state",
 ]
 
 
 class WorkloadState(StrEnum):
     PENDING = "pending"
     EVICTING = "evicting"
+    RESERVED = "reserved"
     STARTING = "starting"
     RUNNING = "running"
     STOPPING = "stopping"
@@ -47,8 +57,9 @@ class WorkloadState(StrEnum):
 _S = WorkloadState
 
 TRANSITIONS: Mapping[WorkloadState, frozenset[WorkloadState]] = {
-    _S.PENDING: frozenset({_S.EVICTING, _S.STARTING, _S.STOPPED, _S.FAILED}),
-    _S.EVICTING: frozenset({_S.STARTING, _S.STOPPED, _S.FAILED}),
+    _S.PENDING: frozenset({_S.EVICTING, _S.RESERVED, _S.STOPPED, _S.FAILED}),
+    _S.EVICTING: frozenset({_S.RESERVED, _S.STOPPED, _S.FAILED}),
+    _S.RESERVED: frozenset({_S.STARTING, _S.STOPPED, _S.FAILED}),
     _S.STARTING: frozenset({_S.RUNNING, _S.STOPPING, _S.FAILED}),
     _S.RUNNING: frozenset({_S.STOPPING, _S.FAILED}),
     _S.STOPPING: frozenset({_S.STOPPED, _S.FAILED}),
@@ -56,14 +67,29 @@ TRANSITIONS: Mapping[WorkloadState, frozenset[WorkloadState]] = {
     _S.FAILED: frozenset(),
 }
 
-#: States in which a workload holds a charge in the ledger.
-CHARGED_STATES: frozenset[WorkloadState] = frozenset({_S.STARTING, _S.RUNNING, _S.STOPPING})
+#: States in which a workload holds a charge (and a live lease).
+CHARGED_STATES: frozenset[WorkloadState] = frozenset(
+    {_S.RESERVED, _S.STARTING, _S.RUNNING, _S.STOPPING}
+)
+
+#: Charged states whose debt is the full charge regardless of observed usage.
+FULL_CHARGE_STATES: frozenset[WorkloadState] = frozenset({_S.RESERVED, _S.STARTING})
+
+#: States with a (possibly) live process: release must be verified, usage is observed.
+LAUNCHED_STATES: frozenset[WorkloadState] = frozenset({_S.STARTING, _S.RUNNING, _S.STOPPING})
 
 TERMINAL_STATES: frozenset[WorkloadState] = frozenset({_S.STOPPED, _S.FAILED})
 
 
+def require_state(value: object, name: str = "state") -> WorkloadState:
+    """Return ``value`` if it is a ``WorkloadState`` member; raise ``TypeError`` otherwise."""
+    if type(value) is not WorkloadState:
+        raise TypeError(f"{name} must be a WorkloadState member, got {value!r}")
+    return value
+
+
 def is_allowed(src: WorkloadState, dst: WorkloadState) -> bool:
-    return dst in TRANSITIONS[src]
+    return require_state(dst, "dst") in TRANSITIONS[require_state(src, "src")]
 
 
 def check_transition(src: WorkloadState, dst: WorkloadState) -> None:

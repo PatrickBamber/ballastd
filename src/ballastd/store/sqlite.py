@@ -4,16 +4,34 @@ Guarantees:
 
 * **Explicit creation only.** :meth:`StateStore.create` creates a new file
   exclusively (``O_EXCL``) and refuses if the database or any of its
-  ``-wal``/``-shm``/``-journal`` siblings already exist.
-  :meth:`StateStore.open` never creates anything.
-* **Fail closed.** Opening a file that is missing, not SQLite, truncated,
-  corrupt, not a ballastd database, or of an unknown schema version raises a
-  :class:`~ballastd.errors.StateStoreError`. State is never silently recreated
-  or wiped; the operator decides what to do with the file.
-* **Atomicity.** WAL journal mode, ``synchronous=FULL``, foreign keys on, and
-  every mutation runs inside ``BEGIN IMMEDIATE`` ... ``COMMIT``.
-* Rows read back are re-validated through the strict models; a row that does
-  not validate is treated as corruption.
+  ``-wal``/``-shm``/``-journal`` siblings already exist. :meth:`StateStore.open`
+  never creates anything.
+* **Fail closed.** Opening validates, inside one read transaction: the SQLite
+  header, ``application_id``, schema version, ``quick_check``, the *exact*
+  schema (so weakened constraints are rejected), ``foreign_key_check``, every
+  row through the strict models, and the cross-table lifecycle invariants
+  (formal ``LeaseRecovery``/``VerifiedTimers``):
+
+  - every workload has at least one charge;
+  - a workload holds a lease iff it is charged (RESERVED/STARTING/RUNNING/
+    STOPPING); the lease is armed and owned by the workload's owner;
+  - RUNNING/STOPPING leases are bound to a process (STARTING may be unbound:
+    the daemon may have crashed between launch and bind).
+
+  Any failure raises a :class:`~ballastd.errors.StateStoreError`; state is
+  never silently recreated or wiped.
+* **Classified errors.** Lock contention (``StateStoreBusy``), I/O/permission/
+  disk-full (``StateStoreUnavailable``), constraint conflicts
+  (``StateStoreConflict``) and corruption (``StateStoreCorrupt``) are distinct.
+  No raw ``sqlite3``/``OSError`` escapes the public API.
+* **Atomicity.** WAL journal mode, ``synchronous=FULL``, foreign keys on.
+  Every mutation runs in ``BEGIN IMMEDIATE``; nested :meth:`transaction` blocks
+  are SQLite savepoints, so an inner failure caught by the caller rolls back
+  only the inner block's writes.
+* **Domain operations only.** Leases change through guarded operations
+  (create-on-reserve, bind once, owner-checked renew/release) with a revision
+  counter that rejects stale writers; lifecycle changes go through
+  state-machine-checked operations that keep workloads and leases consistent.
 """
 
 from __future__ import annotations
@@ -25,51 +43,166 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Self
 
-from pydantic import Field, ValidationError
+from pydantic import BeforeValidator, Field, ValidationError, model_validator
 
 from ballastd.errors import (
+    InvalidTransition,
+    LeaseConflict,
+    LeaseError,
+    StateStoreBusy,
+    StateStoreConflict,
     StateStoreCorrupt,
     StateStoreError,
     StateStoreExists,
     StateStoreMissing,
     StateStoreSchemaMismatch,
+    StateStoreUnavailable,
+    UnknownLease,
     UnknownWorkload,
 )
-from ballastd.lease import Lease, ProcessIdentity
-from ballastd.lifecycle import WorkloadState, check_transition
+from ballastd.lease import Lease, ProcessIdentity, bind, check_release, renew
+from ballastd.lifecycle import (
+    CHARGED_STATES,
+    TERMINAL_STATES,
+    WorkloadState,
+    check_transition,
+    require_state,
+)
 from ballastd.store.schema import (
     APPLICATION_ID,
-    EXPECTED_TABLES,
     SCHEMA_STATEMENTS,
     SCHEMA_VERSION,
+    reference_schema,
+    schema_rows,
 )
-from ballastd.strict import ByteCount, Identifier, StrictModel, TimestampNs
+from ballastd.strict import (
+    ByteCount,
+    Identifier,
+    NonEmptyFrozenMap,
+    StrictModel,
+    TimestampNs,
+    enum_input,
+)
 
 __all__ = ["StateStore", "WorkloadRecord"]
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _SIDECARS = ("-wal", "-shm", "-journal")
+_S = WorkloadState
+_BOUND_REQUIRED = frozenset({_S.RUNNING, _S.STOPPING})
+
+_INSERT_WORKLOAD = (
+    "INSERT INTO workloads (workload_id, spec_name, owner, state, created_at_ns, updated_at_ns)"
+    " VALUES (?, ?, ?, ?, ?, ?)"
+)
+_SELECT_WORKLOAD = (
+    "SELECT workload_id, spec_name, owner, state, created_at_ns, updated_at_ns"
+    " FROM workloads WHERE workload_id = ?"
+)
+_SELECT_WORKLOADS = (
+    "SELECT workload_id, spec_name, owner, state, created_at_ns, updated_at_ns"
+    " FROM workloads ORDER BY created_at_ns, workload_id"
+)
+_INSERT_LEASE = (
+    "INSERT INTO leases (lease_id, workload_id, owner, created_at_ns, ttl_s, idle_ttl_s,"
+    " boot_id, pid, start_time_ticks, cgroup_path, armed_at_ns, last_renewed_at_ns, revision)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_SELECT_LEASE_BY_ID = (
+    "SELECT lease_id, workload_id, owner, created_at_ns, ttl_s, idle_ttl_s, boot_id, pid,"
+    " start_time_ticks, cgroup_path, armed_at_ns, last_renewed_at_ns, revision"
+    " FROM leases WHERE lease_id = ?"
+)
+_SELECT_LEASE_BY_WORKLOAD = (
+    "SELECT lease_id, workload_id, owner, created_at_ns, ttl_s, idle_ttl_s, boot_id, pid,"
+    " start_time_ticks, cgroup_path, armed_at_ns, last_renewed_at_ns, revision"
+    " FROM leases WHERE workload_id = ?"
+)
+_SELECT_LEASES = (
+    "SELECT lease_id, workload_id, owner, created_at_ns, ttl_s, idle_ttl_s, boot_id, pid,"
+    " start_time_ticks, cgroup_path, armed_at_ns, last_renewed_at_ns, revision"
+    " FROM leases ORDER BY lease_id"
+)
+_PROCESS_FIELDS = ("boot_id", "pid", "start_time_ticks", "cgroup_path")
 
 
 class WorkloadRecord(StrictModel):
     workload_id: Identifier
     spec_name: Identifier
-    state: Annotated[WorkloadState, Field(strict=False)]
-    charges: dict[Identifier, ByteCount]
+    owner: Identifier
+    state: Annotated[WorkloadState, Field(strict=False), BeforeValidator(enum_input)]
+    charges: NonEmptyFrozenMap[Identifier, ByteCount]
     created_at_ns: TimestampNs
     updated_at_ns: TimestampNs
 
+    @model_validator(mode="after")
+    def _ordered(self) -> Self:
+        if self.updated_at_ns < self.created_at_ns:
+            raise ValueError("updated_at_ns precedes created_at_ns")
+        return self
 
-def _connect(path: Path) -> sqlite3.Connection:
-    # mode=rw: never let sqlite create a file implicitly.
+
+# -- error classification ------------------------------------------------------------
+
+_BUSY = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
+_CORRUPT = frozenset({sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB})
+_UNAVAILABLE = frozenset(
+    {
+        sqlite3.SQLITE_READONLY,
+        sqlite3.SQLITE_IOERR,
+        sqlite3.SQLITE_FULL,
+        sqlite3.SQLITE_CANTOPEN,
+        sqlite3.SQLITE_PERM,
+        sqlite3.SQLITE_AUTH,
+        sqlite3.SQLITE_NOLFS,
+    }
+)
+
+
+def _classify(exc: sqlite3.Error, context: str) -> StateStoreError:
+    code = getattr(exc, "sqlite_errorcode", None)
+    primary = None if code is None else code & 0xFF
+    message = f"{context}: {exc}"
+    if isinstance(exc, sqlite3.IntegrityError) or primary == sqlite3.SQLITE_CONSTRAINT:
+        return StateStoreConflict(message)
+    if primary in _BUSY:
+        return StateStoreBusy(message)
+    if primary in _UNAVAILABLE:
+        return StateStoreUnavailable(message)
+    if primary in _CORRUPT:
+        return StateStoreCorrupt(message)
+    if isinstance(exc, sqlite3.DatabaseError):
+        return StateStoreCorrupt(message)
+    return StateStoreError(message)
+
+
+@contextmanager
+def _wrapped(context: str) -> Iterator[None]:
+    """Translate raw sqlite3/OS errors into the StateStoreError hierarchy."""
+    try:
+        yield
+    except sqlite3.Error as exc:
+        raise _classify(exc, context) from exc
+    except OverflowError as exc:
+        raise StateStoreConflict(f"{context}: value out of SQLite integer range") from exc
+    except OSError as exc:
+        raise StateStoreUnavailable(f"{context}: {exc}") from exc
+
+
+def _connect(path: Path, *, read_only: bool) -> sqlite3.Connection:
+    mode = "ro" if read_only else "rw"  # never let sqlite create a file implicitly
     conn = sqlite3.connect(
-        f"{path.resolve().as_uri()}?mode=rw",
+        f"{path.resolve().as_uri()}?mode={mode}",
         uri=True,
         isolation_level=None,
         check_same_thread=True,
     )
     conn.execute("PRAGMA busy_timeout = 5000")
     return conn
+
+
+def _in_transaction(conn: sqlite3.Connection) -> bool:
+    return conn.in_transaction
 
 
 def _pragma(conn: sqlite3.Connection, name: str) -> object:
@@ -80,108 +213,165 @@ def _pragma(conn: sqlite3.Connection, name: str) -> object:
 class StateStore:
     """Single-connection store. Not thread-safe; owned by the daemon's state task."""
 
-    def __init__(self, conn: sqlite3.Connection, path: Path) -> None:
-        self._conn = conn
+    def __init__(self, conn: sqlite3.Connection, path: Path, *, read_only: bool) -> None:
+        self._conn: sqlite3.Connection | None = conn
         self._path = path
+        self._read_only = read_only
+        self._savepoints = 0
 
     # -- lifecycle ------------------------------------------------------------------
 
     @classmethod
     def create(cls, path: Path) -> Self:
         """Create and initialise a brand-new store. Refuses to touch existing files."""
-        for candidate in (path, *(Path(f"{path}{s}") for s in _SIDECARS)):
+        sidecars = [Path(f"{path}{s}") for s in _SIDECARS]
+        for candidate in (path, *sidecars):
             if candidate.exists() or candidate.is_symlink():
                 raise StateStoreExists(f"refusing to create state store: {candidate} exists")
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         except FileExistsError as exc:
             raise StateStoreExists(f"refusing to create state store: {path} exists") from exc
-        os.close(fd)
+        except OSError as exc:
+            raise StateStoreUnavailable(f"cannot create state store {path}: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+        finally:
+            os.close(fd)
+        identity = (st.st_dev, st.st_ino)
 
         conn: sqlite3.Connection | None = None
         try:
-            conn = _connect(path)
-            conn.execute(f"PRAGMA application_id = {APPLICATION_ID}")
-            mode = _pragma(conn, "journal_mode = WAL")
-            if mode != "wal":
-                raise StateStoreError(f"could not enable WAL mode (got {mode!r})")
-            conn.execute("BEGIN IMMEDIATE")
-            for stmt in SCHEMA_STATEMENTS:
-                conn.execute(stmt)
-            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            conn.execute("COMMIT")
+            with _wrapped(f"initialising {path}"):
+                conn = _connect(path, read_only=False)
+                cur = path.stat()
+                if (cur.st_dev, cur.st_ino) != identity:
+                    raise StateStoreConflict(f"{path} was replaced during initialisation")
+                conn.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+                mode = _pragma(conn, "journal_mode = WAL")
+                if mode != "wal":
+                    raise StateStoreUnavailable(f"could not enable WAL mode (got {mode!r})")
+                conn.execute("BEGIN IMMEDIATE")
+                for stmt in SCHEMA_STATEMENTS:
+                    conn.execute(stmt)
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                conn.execute("COMMIT")
+                store = cls(conn, path, read_only=False)
+                store._configure()
         except BaseException:
-            # Only ever removes the file this call itself just created.
             if conn is not None:
                 conn.close()
-            for leftover in (path, *(Path(f"{path}{s}") for s in _SIDECARS)):
-                with suppress(FileNotFoundError):
-                    leftover.unlink()
+            cls._remove_own_files(path, identity, sidecars)
             raise
-        store = cls(conn, path)
-        store._configure()
         return store
 
+    @staticmethod
+    def _remove_own_files(path: Path, identity: tuple[int, int], sidecars: list[Path]) -> None:
+        """Remove only artifacts of this failed initialisation (verified by inode)."""
+        with suppress(OSError):
+            st = path.stat()
+            if (st.st_dev, st.st_ino) != identity:
+                return
+            path.unlink()
+        for leftover in sidecars:  # none existed before create() started
+            with suppress(OSError):
+                leftover.unlink()
+
     @classmethod
-    def open(cls, path: Path) -> Self:
-        """Open an existing store, failing closed on anything unexpected."""
-        if not path.exists():
-            raise StateStoreMissing(f"state store {path} does not exist")
-        if not path.is_file():
-            raise StateStoreCorrupt(f"state store {path} is not a regular file")
-        with path.open("rb") as fh:
-            header = fh.read(len(_SQLITE_MAGIC))
+    def open(cls, path: Path, *, read_only: bool = False) -> Self:
+        """Open and fully validate an existing store, failing closed on anything unexpected.
+
+        ``read_only=True`` opens with ``mode=ro`` and changes nothing on disk (no
+        journal-mode switch); use it for inspection such as ``ballast state check``.
+        """
+        try:
+            if not path.exists():
+                raise StateStoreMissing(f"state store {path} does not exist")
+            if not path.is_file():
+                raise StateStoreCorrupt(f"state store {path} is not a regular file")
+            with path.open("rb") as fh:
+                header = fh.read(len(_SQLITE_MAGIC))
+        except OSError as exc:
+            raise StateStoreUnavailable(f"cannot read state store {path}: {exc}") from exc
         if header != _SQLITE_MAGIC:
             raise StateStoreCorrupt(
                 f"state store {path} is not an SQLite database (empty, truncated or overwritten)"
             )
 
-        conn = _connect(path)
+        conn: sqlite3.Connection | None = None
         try:
-            cls._validate(conn, path)
-            store = cls(conn, path)
-            store._configure()
-        except sqlite3.DatabaseError as exc:
-            conn.close()
-            raise StateStoreCorrupt(f"state store {path} is unreadable: {exc}") from exc
+            with _wrapped(f"opening {path}"):
+                conn = _connect(path, read_only=read_only)
+                store = cls(conn, path, read_only=read_only)
+                store._configure()
+                store.validate()
         except BaseException:
-            conn.close()
+            if conn is not None:
+                conn.close()
             raise
         return store
 
-    @staticmethod
-    def _validate(conn: sqlite3.Connection, path: Path) -> None:
-        app_id = _pragma(conn, "application_id")
-        if app_id != APPLICATION_ID:
-            raise StateStoreSchemaMismatch(
-                f"{path} is not a ballastd state store (application_id={app_id!r})"
-            )
-        version = _pragma(conn, "user_version")
-        if version != SCHEMA_VERSION:
-            raise StateStoreSchemaMismatch(
-                f"{path} has schema version {version!r}; this build supports {SCHEMA_VERSION}"
-            )
+    def _configure(self) -> None:
+        conn = self._live()
+        conn.execute("PRAGMA foreign_keys = ON")
+        if _pragma(conn, "foreign_keys") != 1:
+            raise StateStoreUnavailable("could not enable foreign key enforcement")
+        if self._read_only:
+            return
+        mode = _pragma(conn, "journal_mode = WAL")
+        if mode != "wal":
+            raise StateStoreUnavailable(f"could not enable WAL mode (got {mode!r})")
+        conn.execute("PRAGMA synchronous = FULL")
+
+    def validate(self) -> None:
+        """Run every structural and semantic check in one consistent read transaction."""
+        conn = self._live()
+        with _wrapped(f"validating {self._path}"):
+            app_id = _pragma(conn, "application_id")
+            if app_id != APPLICATION_ID:
+                raise StateStoreSchemaMismatch(
+                    f"{self._path} is not a ballastd state store (application_id={app_id!r})"
+                )
+            version = _pragma(conn, "user_version")
+            if version != SCHEMA_VERSION:
+                raise StateStoreSchemaMismatch(
+                    f"{self._path} has schema version {version!r}; "
+                    f"this build supports {SCHEMA_VERSION}"
+                )
+            conn.execute("BEGIN")
+            try:
+                self._validate_contents(conn)
+            finally:
+                conn.execute("ROLLBACK")
+
+    def _validate_contents(self, conn: sqlite3.Connection) -> None:
         check = [row[0] for row in conn.execute("PRAGMA quick_check").fetchall()]
         if check != ["ok"]:
-            raise StateStoreCorrupt(f"{path} failed integrity check: {check[:5]}")
-        tables = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-            )
-        }
-        if tables != EXPECTED_TABLES:
-            raise StateStoreCorrupt(f"{path} has unexpected tables {sorted(tables)}")
+            raise StateStoreCorrupt(f"{self._path} failed integrity check: {check[:5]}")
+        if schema_rows(conn) != reference_schema():
+            raise StateStoreCorrupt(f"{self._path} schema differs from schema v{SCHEMA_VERSION}")
+        fk = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if fk:
+            raise StateStoreCorrupt(f"{self._path} has foreign key violations: {fk[:5]}")
 
-    def _configure(self) -> None:
-        mode = _pragma(self._conn, "journal_mode = WAL")
-        if mode != "wal":
-            raise StateStoreError(f"could not enable WAL mode (got {mode!r})")
-        self._conn.execute("PRAGMA synchronous = FULL")
-        self._conn.execute("PRAGMA foreign_keys = ON")
+        workloads = {w.workload_id: w for w in self._read_workloads(conn)}
+        leases = {lease.workload_id: lease for lease in self._read_leases(conn)}
+        for wid, record in workloads.items():
+            lease = leases.get(wid)
+            if record.state in CHARGED_STATES:
+                if lease is None:
+                    raise StateStoreCorrupt(f"{record.state.value} workload {wid} has no lease")
+                if lease.owner != record.owner:
+                    raise StateStoreCorrupt(f"lease of {wid} is not owned by its owner")
+                if record.state in _BOUND_REQUIRED and lease.process is None:
+                    raise StateStoreCorrupt(f"{record.state.value} workload {wid} has no process")
+            elif lease is not None:
+                raise StateStoreCorrupt(f"{record.state.value} workload {wid} still holds a lease")
 
     def close(self) -> None:
-        self._conn.close()
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
 
     def __enter__(self) -> Self:
         return self
@@ -189,92 +379,322 @@ class StateStore:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
+    def _live(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise StateStoreUnavailable("state store connection is closed or was retired")
+        return self._conn
+
     @property
     def path(self) -> Path:
         return self._path
 
     @property
+    def read_only(self) -> bool:
+        return self._read_only
+
+    @property
     def schema_version(self) -> int:
-        version = _pragma(self._conn, "user_version")
+        with _wrapped("reading schema version"):
+            version = _pragma(self._live(), "user_version")
         assert isinstance(version, int)  # noqa: S101 - validated on open
         return version
 
     @property
     def journal_mode(self) -> str:
-        return str(_pragma(self._conn, "journal_mode"))
+        with _wrapped("reading journal mode"):
+            return str(_pragma(self._live(), "journal_mode"))
 
     # -- transactions -------------------------------------------------------------------
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """Run the block atomically. Nested use joins the outer transaction."""
-        if self._conn.in_transaction:
-            yield
+        """Run the block atomically.
+
+        The outermost block is ``BEGIN IMMEDIATE`` ... ``COMMIT``; nested blocks
+        are savepoints, so if an inner block raises, only its writes are undone
+        even when the caller catches the exception. If a rollback itself fails,
+        the connection is retired and every later call raises
+        :class:`~ballastd.errors.StateStoreUnavailable`.
+        """
+        conn = self._live()
+        if self._read_only:
+            raise StateStoreUnavailable("state store is open read-only")
+        if conn.in_transaction:
+            self._savepoints += 1
+            name = f"sp_{self._savepoints}"
+            with _wrapped("savepoint"):
+                conn.execute(f"SAVEPOINT {name}")
+            try:
+                yield
+            except BaseException:
+                self._undo(f"ROLLBACK TO {name}", also=f"RELEASE {name}")
+                raise
+            else:
+                with _wrapped("releasing savepoint"):
+                    conn.execute(f"RELEASE {name}")
+            finally:
+                self._savepoints -= 1
             return
-        self._conn.execute("BEGIN IMMEDIATE")
+
+        with _wrapped("begin"):
+            conn.execute("BEGIN IMMEDIATE")
         try:
             yield
+            with _wrapped("commit"):
+                conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            if _in_transaction(conn):
+                self._undo("ROLLBACK")
             raise
-        self._conn.execute("COMMIT")
+
+    def _undo(self, statement: str, also: str | None = None) -> None:
+        conn = self._live()
+        try:
+            conn.execute(statement)
+            if also is not None:
+                conn.execute(also)
+        except sqlite3.Error:
+            self.close()  # retire: the transaction state is unknown
 
     # -- workloads ---------------------------------------------------------------------
 
     def insert_workload(self, record: WorkloadRecord) -> None:
-        with self.transaction():
-            self._conn.execute(
-                "INSERT INTO workloads (workload_id, spec_name, state, created_at_ns,"
-                " updated_at_ns) VALUES (?, ?, ?, ?, ?)",
+        """Persist a new request. Only PENDING workloads may be inserted."""
+        if record.state is not _S.PENDING:
+            raise StateStoreConflict("new workloads must be inserted as pending")
+        with self.transaction(), _wrapped(f"inserting workload {record.workload_id}"):
+            conn = self._live()
+            if self._get_workload(conn, record.workload_id) is not None:
+                raise StateStoreConflict(f"workload {record.workload_id} already exists")
+            conn.execute(
+                _INSERT_WORKLOAD,
                 (
                     record.workload_id,
                     record.spec_name,
+                    record.owner,
                     record.state.value,
                     record.created_at_ns,
                     record.updated_at_ns,
                 ),
             )
-            self._conn.executemany(
+            conn.executemany(
                 "INSERT INTO workload_charges (workload_id, domain_id, charge_bytes)"
                 " VALUES (?, ?, ?)",
                 [(record.workload_id, d, b) for d, b in sorted(record.charges.items())],
             )
 
     def get_workload(self, workload_id: str) -> WorkloadRecord | None:
-        row = self._conn.execute(
-            "SELECT workload_id, spec_name, state, created_at_ns, updated_at_ns"
-            " FROM workloads WHERE workload_id = ?",
-            (workload_id,),
-        ).fetchone()
-        return None if row is None else self._workload_from_row(row)
+        with _wrapped(f"reading workload {workload_id}"):
+            return self._get_workload(self._live(), workload_id)
 
     def list_workloads(self) -> tuple[WorkloadRecord, ...]:
-        rows = self._conn.execute(
-            "SELECT workload_id, spec_name, state, created_at_ns, updated_at_ns"
-            " FROM workloads ORDER BY created_at_ns, workload_id"
-        ).fetchall()
-        return tuple(self._workload_from_row(r) for r in rows)
+        with _wrapped("listing workloads"):
+            return self._read_workloads(self._live())
 
     def transition_workload(
         self, workload_id: str, dst: WorkloadState, *, now_ns: int
     ) -> WorkloadRecord:
-        """Persist a lifecycle transition, validated against the state machine."""
-        with self.transaction():
-            current = self.get_workload(workload_id)
-            if current is None:
-                raise UnknownWorkload(workload_id)
-            check_transition(current.state, dst)
-            self._conn.execute(
-                "UPDATE workloads SET state = ?, updated_at_ns = ? WHERE workload_id = ?",
-                (dst.value, max(now_ns, current.updated_at_ns), workload_id),
-            )
-            updated = self.get_workload(workload_id)
-        assert updated is not None  # noqa: S101 - row updated in this transaction
-        return updated
+        """Persist an ungated lifecycle step (EVICTING, STARTING, RUNNING, STOPPING).
 
-    def _workload_from_row(self, row: tuple[object, ...]) -> WorkloadRecord:
+        Reservation and terminal states have dedicated operations because they
+        change the lease too. RUNNING requires the lease to be bound to a process.
+        """
+        dst = require_state(dst, "dst")
+        if dst is _S.RESERVED or dst in TERMINAL_STATES:
+            raise InvalidTransition(f"use the dedicated operation to reach {dst.value}")
+        with self.transaction():
+            current = self._require_workload(workload_id)
+            check_transition(current.state, dst)
+            if dst is _S.RUNNING:
+                lease = self._lease_for(workload_id)
+                if lease is None or lease.process is None:
+                    raise StateStoreConflict(f"{workload_id} cannot run without a bound lease")
+            return self._set_state(current, dst, now_ns)
+
+    def reserve_workload(self, workload_id: str, lease: Lease, *, now_ns: int) -> WorkloadRecord:
+        """Formal ``Admit``: PENDING/EVICTING -> RESERVED and create its armed lease, atomically."""
+        if lease.workload_id != workload_id:
+            raise StateStoreConflict("lease is for a different workload")
+        if lease.armed_at_ns is None or lease.process is not None or lease.revision != 0:
+            raise StateStoreConflict("a new lease must be armed, unbound and at revision 0")
+        with self.transaction():
+            current = self._require_workload(workload_id)
+            check_transition(current.state, _S.RESERVED)
+            if lease.owner != current.owner:
+                raise StateStoreConflict("lease owner differs from the workload owner")
+            if self._lease_for(workload_id) is not None:
+                raise StateStoreConflict(f"{workload_id} already holds a lease")
+            with _wrapped(f"creating lease {lease.lease_id}"):
+                self._live().execute(
+                    _INSERT_LEASE,
+                    self._lease_params(lease),
+                )
+            return self._set_state(current, _S.RESERVED, now_ns)
+
+    def finish_workload(
+        self, workload_id: str, final_state: WorkloadState, *, now_ns: int
+    ) -> WorkloadRecord:
+        """Daemon-privileged: move to STOPPED/FAILED and drop the lease, atomically.
+
+        For a launched workload the caller must already have verified its
+        release with the ledger (``ChargeLedger.verify_release``).
+        """
+        final_state = require_state(final_state, "final_state")
+        if final_state not in TERMINAL_STATES:
+            raise InvalidTransition(f"{final_state.value} is not terminal")
+        with self.transaction():
+            current = self._require_workload(workload_id)
+            check_transition(current.state, final_state)
+            with _wrapped(f"dropping lease of {workload_id}"):
+                self._live().execute("DELETE FROM leases WHERE workload_id = ?", (workload_id,))
+            return self._set_state(current, final_state, now_ns)
+
+    # -- leases --------------------------------------------------------------------------
+
+    def get_lease(self, lease_id: str) -> Lease | None:
+        with _wrapped(f"reading lease {lease_id}"):
+            row = self._live().execute(_SELECT_LEASE_BY_ID, (lease_id,)).fetchone()
+        return None if row is None else self._lease_from_row(row)
+
+    def get_lease_by_workload(self, workload_id: str) -> Lease | None:
+        with _wrapped(f"reading lease of {workload_id}"):
+            return self._lease_for(workload_id)
+
+    def list_leases(self) -> tuple[Lease, ...]:
+        with _wrapped("listing leases"):
+            return self._read_leases(self._live())
+
+    def bind_lease(self, lease_id: str, *, owner: str, process: ProcessIdentity) -> Lease:
+        """Bind the launched process to the lease, exactly once."""
+        with self.transaction():
+            current = self._require_lease(lease_id)
+            check_release(current, owner=owner)
+            return self._write_lease(current, bind(current, process))
+
+    def renew_lease(self, lease_id: str, *, owner: str, now_ns: int, boot_id: str) -> Lease:
+        """Owner-checked renewal against the persisted lease (no resurrection)."""
+        with self.transaction():
+            current = self._require_lease(lease_id)
+            return self._write_lease(
+                current, renew(current, owner=owner, now_ns=now_ns, boot_id=boot_id)
+            )
+
+    def request_release(
+        self, lease_id: str, *, owner: str, workload_id: str, now_ns: int
+    ) -> WorkloadRecord:
+        """Owner releases a lease: cancel a reservation, or ask a launched workload to stop.
+
+        A RESERVED workload has no process, so it is closed immediately (lease
+        dropped). A STARTING/RUNNING workload moves to STOPPING and keeps its
+        lease until the daemon verifies the release and calls
+        :meth:`finish_workload`.
+        """
+        with self.transaction():
+            lease = self._require_lease(lease_id)
+            check_release(lease, owner=owner)
+            if lease.workload_id != workload_id:
+                raise LeaseConflict(f"lease {lease_id} is not for workload {workload_id}")
+            current = self._require_workload(workload_id)
+            if current.state is _S.RESERVED:
+                return self.finish_workload(workload_id, _S.STOPPED, now_ns=now_ns)
+            if current.state is _S.STOPPING:
+                return current
+            return self.transition_workload(workload_id, _S.STOPPING, now_ns=now_ns)
+
+    # -- internals -------------------------------------------------------------------------
+
+    def _require_workload(self, workload_id: str) -> WorkloadRecord:
+        with _wrapped(f"reading workload {workload_id}"):
+            record = self._get_workload(self._live(), workload_id)
+        if record is None:
+            raise UnknownWorkload(workload_id)
+        return record
+
+    def _require_lease(self, lease_id: str) -> Lease:
+        lease = self.get_lease(lease_id)
+        if lease is None:
+            raise UnknownLease(lease_id)
+        return lease
+
+    def _lease_for(self, workload_id: str) -> Lease | None:
+        row = self._live().execute(_SELECT_LEASE_BY_WORKLOAD, (workload_id,)).fetchone()
+        return None if row is None else self._lease_from_row(row)
+
+    def _set_state(
+        self, current: WorkloadRecord, dst: WorkloadState, now_ns: int
+    ) -> WorkloadRecord:
+        with _wrapped(f"updating workload {current.workload_id}"):
+            self._live().execute(
+                "UPDATE workloads SET state = ?, updated_at_ns = ? WHERE workload_id = ?",
+                (dst.value, max(now_ns, current.updated_at_ns), current.workload_id),
+            )
+        return self._require_workload(current.workload_id)
+
+    def _write_lease(self, current: Lease, updated: Lease) -> Lease:
+        """Compare-and-swap on ``revision``: a stale writer changes nothing."""
+        if (
+            updated.lease_id != current.lease_id
+            or updated.workload_id != current.workload_id
+            or updated.owner != current.owner
+            or updated.created_at_ns != current.created_at_ns
+            or updated.revision != current.revision + 1
+        ):
+            raise LeaseError("lease identity fields are immutable")
+        with _wrapped(f"updating lease {current.lease_id}"):
+            cur = self._live().execute(
+                "UPDATE leases SET boot_id = ?, pid = ?, start_time_ticks = ?, cgroup_path = ?,"
+                " last_renewed_at_ns = ?, revision = ? WHERE lease_id = ? AND revision = ?",
+                (
+                    *self._process_params(updated.process),
+                    updated.last_renewed_at_ns,
+                    updated.revision,
+                    current.lease_id,
+                    current.revision,
+                ),
+            )
+        if cur.rowcount != 1:
+            raise LeaseConflict(f"lease {current.lease_id} changed concurrently")
+        return self._require_lease(current.lease_id)
+
+    @staticmethod
+    def _process_params(
+        process: ProcessIdentity | None,
+    ) -> tuple[str | None, int | None, int | None, str | None]:
+        if process is None:
+            return (None, None, None, None)
+        return (process.boot_id, process.pid, process.start_time_ticks, process.cgroup_path)
+
+    @classmethod
+    def _lease_params(cls, lease: Lease) -> tuple[object, ...]:
+        return (
+            lease.lease_id,
+            lease.workload_id,
+            lease.owner,
+            lease.created_at_ns,
+            lease.ttl_s,
+            lease.idle_ttl_s,
+            *cls._process_params(lease.process),
+            lease.armed_at_ns,
+            lease.last_renewed_at_ns,
+            lease.revision,
+        )
+
+    def _get_workload(self, conn: sqlite3.Connection, workload_id: str) -> WorkloadRecord | None:
+        row = conn.execute(_SELECT_WORKLOAD, (workload_id,)).fetchone()
+        return None if row is None else self._workload_from_row(conn, row)
+
+    def _read_workloads(self, conn: sqlite3.Connection) -> tuple[WorkloadRecord, ...]:
+        rows = conn.execute(_SELECT_WORKLOADS).fetchall()
+        return tuple(self._workload_from_row(conn, r) for r in rows)
+
+    def _read_leases(self, conn: sqlite3.Connection) -> tuple[Lease, ...]:
+        rows = conn.execute(_SELECT_LEASES).fetchall()
+        return tuple(self._lease_from_row(r) for r in rows)
+
+    @staticmethod
+    def _workload_from_row(conn: sqlite3.Connection, row: tuple[object, ...]) -> WorkloadRecord:
         charges = dict(
-            self._conn.execute(
+            conn.execute(
                 "SELECT domain_id, charge_bytes FROM workload_charges WHERE workload_id = ?",
                 (row[0],),
             ).fetchall()
@@ -284,85 +704,45 @@ class StateStore:
                 {
                     "workload_id": row[0],
                     "spec_name": row[1],
-                    "state": row[2],
-                    "created_at_ns": row[3],
-                    "updated_at_ns": row[4],
+                    "owner": row[2],
+                    "state": row[3],
+                    "created_at_ns": row[4],
+                    "updated_at_ns": row[5],
                     "charges": charges,
                 }
             )
         except ValidationError as exc:
             raise StateStoreCorrupt(f"invalid workload row {row[0]!r}: {exc}") from exc
 
-    # -- leases --------------------------------------------------------------------------
-
-    def put_lease(self, lease: Lease) -> None:
-        proc = lease.process
-        with self.transaction():
-            self._conn.execute(
-                "INSERT INTO leases (lease_id, workload_id, owner, created_at_ns, ttl_s,"
-                " idle_ttl_s, boot_id, pid, start_time_ticks, cgroup_path, armed_at_ns,"
-                " last_renewed_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                " ON CONFLICT (lease_id) DO UPDATE SET"
-                "  ttl_s = excluded.ttl_s, idle_ttl_s = excluded.idle_ttl_s,"
-                "  boot_id = excluded.boot_id, pid = excluded.pid,"
-                "  start_time_ticks = excluded.start_time_ticks,"
-                "  cgroup_path = excluded.cgroup_path, armed_at_ns = excluded.armed_at_ns,"
-                "  last_renewed_at_ns = excluded.last_renewed_at_ns"
-                " WHERE leases.workload_id = excluded.workload_id"
-                "   AND leases.owner = excluded.owner",
-                (
-                    lease.lease_id,
-                    lease.workload_id,
-                    lease.owner,
-                    lease.created_at_ns,
-                    lease.ttl_s,
-                    lease.idle_ttl_s,
-                    None if proc is None else proc.boot_id,
-                    None if proc is None else proc.pid,
-                    None if proc is None else proc.start_time_ticks,
-                    None if proc is None else proc.cgroup_path,
-                    lease.armed_at_ns,
-                    lease.last_renewed_at_ns,
-                ),
-            )
-            stored = self.get_lease(lease.lease_id)
-            if stored != lease:
-                raise StateStoreError(
-                    f"lease {lease.lease_id} conflicts with the stored lease (owner/workload)"
-                )
-
-    def get_lease(self, lease_id: str) -> Lease | None:
-        row = self._conn.execute(
-            "SELECT lease_id, workload_id, owner, created_at_ns, ttl_s, idle_ttl_s, boot_id,"
-            " pid, start_time_ticks, cgroup_path, armed_at_ns, last_renewed_at_ns"
-            " FROM leases WHERE lease_id = ?",
-            (lease_id,),
-        ).fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _lease_from_row(row: tuple[object, ...]) -> Lease:
         try:
-            process = (
-                None
-                if row[7] is None
-                else ProcessIdentity(
-                    boot_id=row[6], pid=row[7], start_time_ticks=row[8], cgroup_path=row[9]
+            process_cols = row[6:10]
+            if all(c is None for c in process_cols):
+                process = None
+            else:
+                process = ProcessIdentity.model_validate(
+                    dict(
+                        zip(
+                            ("boot_id", "pid", "start_time_ticks", "cgroup_path"),
+                            process_cols,
+                            strict=True,
+                        )
+                    )
                 )
-            )
-            return Lease(
-                lease_id=row[0],
-                workload_id=row[1],
-                owner=row[2],
-                created_at_ns=row[3],
-                ttl_s=row[4],
-                idle_ttl_s=row[5],
-                process=process,
-                armed_at_ns=row[10],
-                last_renewed_at_ns=row[11],
+            return Lease.model_validate(
+                {
+                    "lease_id": row[0],
+                    "workload_id": row[1],
+                    "owner": row[2],
+                    "created_at_ns": row[3],
+                    "ttl_s": row[4],
+                    "idle_ttl_s": row[5],
+                    "process": process,
+                    "armed_at_ns": row[10],
+                    "last_renewed_at_ns": row[11],
+                    "revision": row[12],
+                }
             )
         except ValidationError as exc:
             raise StateStoreCorrupt(f"invalid lease row {row[0]!r}: {exc}") from exc
-
-    def delete_lease(self, lease_id: str) -> bool:
-        with self.transaction():
-            cur = self._conn.execute("DELETE FROM leases WHERE lease_id = ?", (lease_id,))
-        return cur.rowcount == 1

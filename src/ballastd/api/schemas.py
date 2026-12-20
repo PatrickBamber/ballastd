@@ -9,18 +9,20 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from pydantic import BeforeValidator, Field
+from pydantic import BeforeValidator, Field, StrictStr
 
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
 from ballastd.strict import (
     ByteCount,
+    FrozenMap,
     Identifier,
     NonEmptyStr,
     PositiveSeconds,
     SignedBytes,
     StrictModel,
     TimestampNs,
+    enum_input,
     require_sequence,
 )
 from ballastd.topology import PoolKind
@@ -35,6 +37,8 @@ __all__ = [
     "RenewRequest",
     "WorkloadView",
 ]
+
+_State = Annotated[WorkloadState, Field(strict=False), BeforeValidator(enum_input)]
 
 
 # -- requests --------------------------------------------------------------------
@@ -66,7 +70,7 @@ class LeaseView(StrictModel):
     lease_id: Identifier
     workload_id: Identifier
     owner: Identifier
-    state: Annotated[WorkloadState, Field(strict=False)]
+    state: _State
     armed_at_ns: TimestampNs | None
     expires_at_ns: TimestampNs | None
 
@@ -74,14 +78,15 @@ class LeaseView(StrictModel):
 class WorkloadView(StrictModel):
     workload_id: Identifier
     spec_name: Identifier
-    state: Annotated[WorkloadState, Field(strict=False)]
-    charges: dict[Identifier, ByteCount]
-    usage: dict[Identifier, ByteCount]
+    state: _State
+    charges: FrozenMap[Identifier, ByteCount]
+    usage: FrozenMap[Identifier, ByteCount]
 
 
 class PoolHeadroomView(StrictModel):
     pool: Identifier
-    kind: Annotated[PoolKind, Field(strict=False)]
+    kind: Annotated[PoolKind, Field(strict=False), BeforeValidator(enum_input)]
+    floor_bytes: ByteCount
     observed_available_bytes: ByteCount | None
     release_credit_bytes: ByteCount
     debt_bytes: ByteCount
@@ -93,6 +98,7 @@ class PoolHeadroomView(StrictModel):
         return cls(
             pool=ph.pool_id,
             kind=kind,
+            floor_bytes=ph.floor,
             observed_available_bytes=ph.observed_available,
             release_credit_bytes=ph.release_credit,
             debt_bytes=ph.debt,
@@ -106,4 +112,4 @@ class HeadroomResponse(StrictModel):
 
 class ErrorResponse(StrictModel):
     code: NonEmptyStr
-    message: str
+    message: StrictStr

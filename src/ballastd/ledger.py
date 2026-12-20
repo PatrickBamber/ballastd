@@ -1,34 +1,44 @@
-"""The charge ledger: pure headroom accounting and the per-domain startup gate.
+"""The charge ledger: pure headroom accounting, admission and startup gates.
 
-Headroom equation, per pool ``p``::
+This module implements the abstract machine of ``formal/BallastdLedger.tla``
+for arbitrary topologies and byte counts.
+
+Headroom equation, per physical pool ``p``::
 
     headroom(p) = observed_available(p)
                 + release_credit(p)
                 - Σ_i Σ_{d ∈ domains(i), pool(d) = p} debt(i, d)
 
-    debt(i, d) = charge(i, d)                              if state(i) = STARTING
+    debt(i, d) = charge(i, d)                                 if state(i) ∈ {RESERVED, STARTING}
                = max(0, charge(i, d) - observed_usage(i, d))  if state(i) ∈ {RUNNING, STOPPING}
+               = 0                                            otherwise
 
-Design decisions:
+Gates (formal ``Admit`` and ``Start``):
 
-* Debt is computed per **(workload, domain)** and then summed per pool. Usage
-  above the charge in one domain never offsets missing usage in another, which
-  is conservative and avoids double counting when two domains share one pool
-  (UMA).
-* ``headroom`` is **never clamped**: a negative value is a visible overcommit.
-* ``release_credit`` covers the window between a *verified* release and the
-  next pool observation, which still reflects the released process's usage.
-  The credit equals the released workload's last observed usage in that pool,
-  is granted only if the pool's latest observation predates the verification,
-  and is dropped as soon as a pool observation at or after the verification
-  time is ingested. A workload can be released exactly once, so memory is
-  credited at most once.
-* A pool that has never been observed has unknown headroom; the gate fails
-  closed on it.
-* Callers must take a pool observation and the per-workload usage samples in
-  the same probe sweep. The credit relies on the usage sample matching what
-  the (possibly stale) pool observation already counted.
+* **Admission** (``reserve``): for every pool ``p`` the candidate charges,
+  ``headroom(p) >= floor(p) + charge(candidate, p)``, where charges of domains
+  sharing a pool are summed. No pool may be locked by another workload's
+  eviction switch, and an evicting candidate's victims must all be verified
+  released. On success the reservation is recorded in the same step.
+* **Startup** (``begin_start``): the workload is RESERVED, no other workload is
+  STARTING in any pool it charges (``OneStartup``), and every such pool still
+  has ``headroom(p) >= floor(p)`` (its own reservation is already counted).
 
+Observations (formal ``Observed``) arrive only as complete, atomic
+:class:`ProbeSweep` values: availability for every pool plus usage for every
+launched workload, from one instant, with a strictly increasing generation.
+A sweep that is incomplete, refers to unknown workloads or is physically
+impossible (``available + attributed usage > capacity``) is rejected whole.
+
+Release credit (formal ``Verify``): when a launched workload's release is
+verified, its usage *from the current sweep* is credited to each pool whose
+current observation predates the verification. Because that usage and the
+availability come from the same sweep and passed the capacity check, credit
+can never push ``available + credit`` above physical capacity. Credits are
+discarded when the next sweep is applied, and a workload can be released
+exactly once, so memory is credited at most once.
+
+``headroom`` is never clamped: a negative value is a visible overcommit.
 This module has no I/O and no clock: every time value is passed in.
 """
 
@@ -36,48 +46,59 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from types import MappingProxyType
 
 from ballastd.errors import (
     AlreadyReleased,
     DuplicateWorkload,
     GateClosed,
+    InvalidSweep,
     InvalidTransition,
     LedgerError,
     StaleObservation,
+    SwitchLocked,
+    UnknownDomain,
     UnknownWorkload,
+    UnsatisfiableCharge,
 )
 from ballastd.lifecycle import (
     CHARGED_STATES,
+    FULL_CHARGE_STATES,
+    LAUNCHED_STATES,
     TERMINAL_STATES,
     WorkloadState,
     check_transition,
+    require_state,
 )
-from ballastd.strict import MAX_BYTES
+from ballastd.strict import MAX_BYTES, FrozenDict, freeze_mapping
 from ballastd.topology import DomainId, PoolId, Topology
 
 __all__ = [
     "ChargeLedger",
     "GateDecision",
+    "GateKind",
     "LedgerEntry",
     "PoolCheck",
     "PoolHeadroom",
     "PoolObservation",
+    "ProbeSweep",
     "ReleaseCredit",
 ]
 
-_GATED_SOURCES = frozenset({WorkloadState.PENDING, WorkloadState.EVICTING})
+_S = WorkloadState
+_GATED_SOURCES = frozenset({_S.PENDING, _S.EVICTING})
+_EVICTABLE = frozenset({_S.STARTING, _S.RUNNING, _S.STOPPING})
 
 
-def _check_bytes(name: str, value: int) -> None:
+def _check_bytes(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be int bytes, got {type(value).__name__}")
     if not 0 <= value <= MAX_BYTES:
         raise ValueError(f"{name} must be within [0, {MAX_BYTES}], got {value}")
+    return value
 
 
-def _frozen(mapping: Mapping[str, int]) -> Mapping[str, int]:
-    return MappingProxyType(dict(mapping))
+def _empty() -> Mapping[str, int]:
+    return FrozenDict()
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,12 +106,14 @@ class LedgerEntry:
     workload_id: str
     state: WorkloadState
     charges: Mapping[DomainId, int]
-    usage: Mapping[DomainId, int] = field(default_factory=lambda: _frozen({}))
+    usage: Mapping[DomainId, int] = field(default_factory=_empty)
+    victims: frozenset[str] = frozenset()
+    """For an EVICTING candidate: the distinct workloads whose release it waits for."""
 
     def debt(self, domain_id: DomainId) -> int:
         """Outstanding bytes this workload may still claim in ``domain_id``."""
         charge = self.charges[domain_id]
-        if self.state is WorkloadState.STARTING:
+        if self.state in FULL_CHARGE_STATES:
             return charge
         if self.state in CHARGED_STATES:
             return max(0, charge - self.usage.get(domain_id, 0))
@@ -98,9 +121,44 @@ class LedgerEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class ProbeSweep:
+    """One atomic observation of the host.
+
+    ``available`` must cover every pool; ``usage`` must cover every launched
+    (STARTING/RUNNING/STOPPING) workload. Usage for workloads already released
+    is accepted (the probe may have sampled before the release) but ignored,
+    except for the physical capacity check.
+    """
+
+    generation: int
+    observed_at_ns: int
+    available: Mapping[PoolId, int]
+    usage: Mapping[str, Mapping[DomainId, int]] = field(default_factory=FrozenDict)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.generation, bool) or not isinstance(self.generation, int):
+            raise TypeError("generation must be an int")
+        if self.generation < 1:
+            raise ValueError("generation must be >= 1")
+        _check_bytes("observed_at_ns", self.observed_at_ns)
+        for pool_id, amount in self.available.items():
+            _check_bytes(f"available[{pool_id}]", amount)
+        for wid, per_domain in self.usage.items():
+            for domain_id, amount in per_domain.items():
+                _check_bytes(f"usage[{wid}][{domain_id}]", amount)
+        object.__setattr__(self, "available", freeze_mapping(self.available))
+        object.__setattr__(
+            self,
+            "usage",
+            FrozenDict({w: freeze_mapping(u) for w, u in self.usage.items()}),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class PoolObservation:
     pool_id: PoolId
     available_bytes: int
+    generation: int
     observed_at_ns: int
 
 
@@ -109,12 +167,14 @@ class ReleaseCredit:
     workload_id: str
     pool_id: PoolId
     bytes: int
+    generation: int
     verified_at_ns: int
 
 
 @dataclass(frozen=True, slots=True)
 class PoolHeadroom:
     pool_id: PoolId
+    floor: int
     observed_available: int | None
     release_credit: int
     debt: int
@@ -132,6 +192,7 @@ class PoolCheck:
     pool_id: PoolId
     domains: tuple[DomainId, ...]
     required: int
+    """Headroom needed: ``floor + charge`` for admission, ``floor`` for startup."""
     headroom: int | None
 
     @property
@@ -146,14 +207,22 @@ class PoolCheck:
         return max(0, self.required - self.headroom)
 
 
+class GateKind:
+    ADMISSION = "admission"
+    STARTUP = "startup"
+
+
 @dataclass(frozen=True, slots=True)
 class GateDecision:
     workload_id: str
+    kind: str
     checks: tuple[PoolCheck, ...]
+    reasons: tuple[str, ...] = ()
+    """Non-capacity blockers: switch locks, unverified victims, concurrent startups."""
 
     @property
     def allowed(self) -> bool:
-        return all(c.ok for c in self.checks)
+        return not self.reasons and all(c.ok for c in self.checks)
 
     @property
     def blocking(self) -> tuple[PoolCheck, ...]:
@@ -168,13 +237,20 @@ class ChargeLedger:
         self._entries: dict[str, LedgerEntry] = {}
         self._finished: dict[str, WorkloadState] = {}
         self._observations: dict[PoolId, PoolObservation] = {}
-        self._credits: list[ReleaseCredit] = []
+        self._generation = 0
+        self._observed_at_ns = 0
+        self._credits: tuple[ReleaseCredit, ...] = ()
 
     # -- read side ------------------------------------------------------------------
 
     @property
     def topology(self) -> Topology:
         return self._topology
+
+    @property
+    def generation(self) -> int:
+        """Generation of the last applied sweep (0 before the first)."""
+        return self._generation
 
     def entry(self, workload_id: str) -> LedgerEntry:
         try:
@@ -189,25 +265,32 @@ class ChargeLedger:
         return self._finished.get(workload_id)
 
     def credits(self) -> tuple[ReleaseCredit, ...]:
-        return tuple(self._credits)
+        return self._credits
 
     def observation(self, pool_id: PoolId) -> PoolObservation | None:
         self._topology.pool(pool_id)
         return self._observations.get(pool_id)
 
-    def pool_headroom(self, pool_id: PoolId, *, exclude: str | None = None) -> PoolHeadroom:
-        self._topology.pool(pool_id)
+    def pools_of(self, workload_id: str) -> frozenset[PoolId]:
+        return frozenset(self._topology.pool_of(d) for d in self.entry(workload_id).charges)
+
+    def pool_headroom(self, pool_id: PoolId) -> PoolHeadroom:
+        pool = self._topology.pool(pool_id)
         obs = self._observations.get(pool_id)
         credit = sum(c.bytes for c in self._credits if c.pool_id == pool_id)
+        if obs is not None and obs.available_bytes + credit > pool.capacity_bytes:
+            # Unreachable by construction (sweep capacity check); fail closed if not.
+            raise LedgerError(f"{pool_id}: available + release credit exceeds capacity")
         debt = 0
         for entry in self._entries.values():
-            if entry.workload_id == exclude or entry.state not in CHARGED_STATES:
+            if entry.state not in CHARGED_STATES:
                 continue
             for domain_id in entry.charges:
                 if self._topology.pool_of(domain_id) == pool_id:
                     debt += entry.debt(domain_id)
         return PoolHeadroom(
             pool_id=pool_id,
+            floor=pool.floor_bytes,
             observed_available=None if obs is None else obs.available_bytes,
             release_credit=credit,
             debt=debt,
@@ -216,36 +299,79 @@ class ChargeLedger:
     def headroom(self) -> dict[PoolId, PoolHeadroom]:
         return {p: self.pool_headroom(p) for p in self._topology.pool_ids}
 
-    def gate(self, workload_id: str) -> GateDecision:
-        """Evaluate the per-domain startup gate for a PENDING/EVICTING workload.
+    def locked_pools(self, *, exclude: str | None = None) -> dict[PoolId, str]:
+        """Pools owned by an eviction switch, mapped to the switching workload."""
+        locks: dict[PoolId, str] = {}
+        for entry in self._entries.values():
+            if entry.state is _S.EVICTING and entry.workload_id != exclude:
+                for domain_id in entry.charges:
+                    locks.setdefault(self._topology.pool_of(domain_id), entry.workload_id)
+        return locks
 
-        Every domain the workload charges is checked; domains sharing a pool are
-        summed against that pool's headroom so shared memory is not counted twice.
-        A domain with a zero charge still requires non-negative headroom.
-        """
+    def starting_in(self, pool_id: PoolId) -> tuple[str, ...]:
+        return tuple(
+            e.workload_id
+            for e in self._entries.values()
+            if e.state is _S.STARTING
+            and any(self._topology.pool_of(d) == pool_id for d in e.charges)
+        )
+
+    def admission_gate(self, workload_id: str) -> GateDecision:
+        """Formal ``Admit`` guard for a PENDING/EVICTING workload."""
         entry = self.entry(workload_id)
         if entry.state not in _GATED_SOURCES:
             raise InvalidTransition(
-                f"gate applies to pending/evicting workloads, {workload_id} is {entry.state.value}"
+                f"admission applies to pending/evicting workloads, {workload_id} is "
+                f"{entry.state.value}"
             )
+        reasons: list[str] = []
+        locks = self.locked_pools(exclude=workload_id)
+        for pool_id in sorted(self.pools_of(workload_id)):
+            if pool_id in locks:
+                reasons.append(f"{pool_id}: locked by eviction switch of {locks[pool_id]}")
+        pending = sorted(v for v in entry.victims if v not in self._finished)
+        if pending:
+            reasons.append(f"victims not verified released: {', '.join(pending)}")
+        checks = self._checks(entry, include_charge=True)
+        return GateDecision(workload_id, GateKind.ADMISSION, checks, tuple(reasons))
+
+    def startup_gate(self, workload_id: str) -> GateDecision:
+        """Formal ``Start`` guard for a RESERVED workload."""
+        entry = self.entry(workload_id)
+        if entry.state is not _S.RESERVED:
+            raise InvalidTransition(
+                f"startup applies to reserved workloads, {workload_id} is {entry.state.value}"
+            )
+        reasons = [
+            f"{pool_id}: {', '.join(others)} already starting"
+            for pool_id in sorted(self.pools_of(workload_id))
+            if (others := self.starting_in(pool_id))
+        ]
+        checks = self._checks(entry, include_charge=False)
+        return GateDecision(workload_id, GateKind.STARTUP, checks, tuple(reasons))
+
+    def _checks(self, entry: LedgerEntry, *, include_charge: bool) -> tuple[PoolCheck, ...]:
         by_pool: dict[PoolId, list[DomainId]] = {}
         for domain_id in entry.charges:
             by_pool.setdefault(self._topology.pool_of(domain_id), []).append(domain_id)
-        checks = tuple(
-            PoolCheck(
-                pool_id=pool_id,
-                domains=tuple(sorted(domains)),
-                required=sum(entry.charges[d] for d in domains),
-                headroom=self.pool_headroom(pool_id, exclude=workload_id).headroom,
+        checks = []
+        for pool_id, domains in sorted(by_pool.items()):
+            ph = self.pool_headroom(pool_id)
+            charge = sum(entry.charges[d] for d in domains) if include_charge else 0
+            checks.append(
+                PoolCheck(
+                    pool_id=pool_id,
+                    domains=tuple(sorted(domains)),
+                    required=ph.floor + charge,
+                    headroom=ph.headroom,
+                )
             )
-            for pool_id, domains in sorted(by_pool.items())
-        )
-        return GateDecision(workload_id=workload_id, checks=checks)
+        return tuple(checks)
 
-    # -- write side -------------------------------------------------------------------
+    # -- write side: lifecycle --------------------------------------------------------
 
     def admit(self, workload_id: str, charges: Mapping[DomainId, int]) -> LedgerEntry:
-        """Register a workload as PENDING with its declared per-domain charges."""
+        """Register a request as PENDING with its declared per-domain charges."""
         if workload_id in self._entries or workload_id in self._finished:
             raise DuplicateWorkload(workload_id)
         if not charges:
@@ -253,90 +379,111 @@ class ChargeLedger:
         for domain_id, amount in charges.items():
             self._topology.pool_of(domain_id)
             _check_bytes(f"charge[{domain_id}]", amount)
-        entry = LedgerEntry(workload_id, WorkloadState.PENDING, _frozen(charges))
+        for pool_id, total in self._topology.aggregate_by_pool(charges).items():
+            pool = self._topology.pool(pool_id)
+            if total > pool.capacity_bytes - pool.floor_bytes:
+                raise UnsatisfiableCharge(
+                    f"{workload_id} charges {total} bytes on {pool_id}; at most "
+                    f"{pool.capacity_bytes - pool.floor_bytes} can ever be admitted"
+                )
+        entry = LedgerEntry(workload_id, _S.PENDING, freeze_mapping(dict(charges)))
         self._entries[workload_id] = entry
         return entry
 
-    def transition(self, workload_id: str, dst: WorkloadState) -> LedgerEntry:
-        """Apply an ungated, non-releasing lifecycle transition.
+    def begin_eviction(self, workload_id: str, victims: Iterable[str]) -> LedgerEntry:
+        """Formal ``BeginSwitch``: take the switch for the candidate's pools and stop victims.
 
-        * ``-> STARTING`` must go through :meth:`begin_start` (gated).
-        * charged state ``-> STOPPED/FAILED`` must go through :meth:`verify_release`.
+        Only allowed when admission is blocked on capacity alone. Victims are
+        deduplicated, must be launched, must share a pool with the candidate and
+        must not already be claimed by another switch. Victims move to STOPPING.
         """
         entry = self.entry(workload_id)
-        check_transition(entry.state, dst)
-        if dst is WorkloadState.STARTING:
-            raise InvalidTransition("use begin_start(): STARTING is gated")
-        if dst in TERMINAL_STATES:
-            if entry.state in CHARGED_STATES:
-                raise InvalidTransition(
-                    f"{workload_id} holds a charge; use verify_release() to reach {dst.value}"
-                )
-            del self._entries[workload_id]
-            self._finished[workload_id] = dst
-            return LedgerEntry(workload_id, dst, entry.charges, entry.usage)
-        updated = LedgerEntry(workload_id, dst, entry.charges, entry.usage)
-        self._entries[workload_id] = updated
-        return updated
+        if entry.state is not _S.PENDING:
+            raise InvalidTransition(f"{workload_id} is {entry.state.value}, not pending")
+        targets = frozenset(victims)
+        if not targets:
+            raise LedgerError("an eviction switch needs at least one victim")
+        locks = self.locked_pools(exclude=workload_id)
+        mine = self.pools_of(workload_id)
+        if clash := sorted(p for p in mine if p in locks):
+            raise SwitchLocked(f"{workload_id}: pools {clash} are locked by another switch")
+        decision = self.admission_gate(workload_id)
+        if decision.allowed:
+            raise InvalidTransition(f"{workload_id} can be admitted without eviction")
+        claimed = {v for e in self._entries.values() for v in e.victims}
+        for victim in sorted(targets):
+            ventry = self.entry(victim)
+            if ventry.state not in _EVICTABLE:
+                raise InvalidTransition(f"victim {victim} is {ventry.state.value}")
+            if victim in claimed:
+                raise SwitchLocked(f"victim {victim} already belongs to another switch")
+            if not (self.pools_of(victim) & mine):
+                raise LedgerError(f"victim {victim} shares no pool with {workload_id}")
+        for victim in sorted(targets):
+            ventry = self._entries[victim]
+            if ventry.state is not _S.STOPPING:
+                self._replace(ventry, state=_S.STOPPING)
+        return self._replace(entry, state=_S.EVICTING, victims=targets)
 
-    def begin_start(self, workload_id: str) -> GateDecision:
-        """Move a gated workload to STARTING if, and only if, the gate allows it."""
-        decision = self.gate(workload_id)
+    def reserve(self, workload_id: str) -> GateDecision:
+        """Formal ``Admit``: atomically check the admission gate and record the reservation."""
+        decision = self.admission_gate(workload_id)
         if not decision.allowed:
             raise GateClosed(decision)
         entry = self._entries[workload_id]
-        check_transition(entry.state, WorkloadState.STARTING)
-        self._entries[workload_id] = LedgerEntry(
-            workload_id, WorkloadState.STARTING, entry.charges, _frozen({})
-        )
+        check_transition(entry.state, _S.RESERVED)
+        self._replace(entry, state=_S.RESERVED, usage=_empty(), victims=frozenset())
         return decision
 
-    def record_usage(self, workload_id: str, usage: Mapping[DomainId, int]) -> LedgerEntry:
-        """Replace the workload's latest observed per-domain usage (one probe sweep)."""
-        entry = self.entry(workload_id)
-        for domain_id, amount in usage.items():
-            if domain_id not in entry.charges:
-                raise LedgerError(f"{workload_id} has no charge in domain {domain_id!r}")
-            _check_bytes(f"usage[{domain_id}]", amount)
-        updated = LedgerEntry(workload_id, entry.state, entry.charges, _frozen(usage))
-        self._entries[workload_id] = updated
-        return updated
+    def begin_start(self, workload_id: str) -> GateDecision:
+        """Formal ``Start``: move a RESERVED workload to STARTING if the startup gate allows."""
+        decision = self.startup_gate(workload_id)
+        if not decision.allowed:
+            raise GateClosed(decision)
+        self._replace(self._entries[workload_id], state=_S.STARTING, usage=_empty())
+        return decision
 
-    def observe_pool(self, pool_id: PoolId, available_bytes: int, observed_at_ns: int) -> None:
-        """Ingest a pool availability sample; drops credits it already reflects."""
-        self._topology.pool(pool_id)
-        _check_bytes("available_bytes", available_bytes)
-        _check_bytes("observed_at_ns", observed_at_ns)
-        previous = self._observations.get(pool_id)
-        if previous is not None and observed_at_ns < previous.observed_at_ns:
-            raise StaleObservation(
-                f"{pool_id}: {observed_at_ns} is older than {previous.observed_at_ns}"
-            )
-        self._observations[pool_id] = PoolObservation(pool_id, available_bytes, observed_at_ns)
-        self._credits = [
-            c
-            for c in self._credits
-            if not (c.pool_id == pool_id and c.verified_at_ns <= observed_at_ns)
-        ]
+    def transition(self, workload_id: str, dst: WorkloadState) -> LedgerEntry:
+        """Apply an ungated lifecycle step.
+
+        * ``-> EVICTING/RESERVED/STARTING`` must use ``begin_eviction``/``reserve``/``begin_start``.
+        * launched state ``-> STOPPED/FAILED`` must use :meth:`verify_release`.
+        * PENDING/EVICTING/RESERVED ``-> STOPPED/FAILED`` cancels: nothing was launched,
+          so any reservation is simply dropped (formal ``Close``).
+        """
+        dst = require_state(dst, "dst")
+        entry = self.entry(workload_id)
+        check_transition(entry.state, dst)
+        if dst in (_S.EVICTING, _S.RESERVED, _S.STARTING):
+            raise InvalidTransition(f"{dst.value} is gated; use the dedicated method")
+        if dst in TERMINAL_STATES:
+            if entry.state in LAUNCHED_STATES:
+                raise InvalidTransition(
+                    f"{workload_id} may hold memory; use verify_release() to reach {dst.value}"
+                )
+            del self._entries[workload_id]
+            self._finished[workload_id] = dst
+            return LedgerEntry(workload_id, dst, entry.charges)
+        return self._replace(entry, state=dst)
 
     def verify_release(
         self, workload_id: str, final_state: WorkloadState, verified_at_ns: int
     ) -> tuple[ReleaseCredit, ...]:
-        """Record that a charged workload's memory has verifiably been released.
+        """Formal ``Verify``: a launched workload's memory is verifiably released.
 
-        Removes the workload's charge and, for each pool whose latest observation
-        predates ``verified_at_ns``, credits the workload's last observed usage
-        there. Calling this twice for the same workload raises
-        :class:`AlreadyReleased`.
+        Removes the workload's charge and, for each pool whose current
+        observation predates ``verified_at_ns``, credits the workload's usage
+        from that same sweep. A second call raises :class:`AlreadyReleased`.
         """
+        final_state = require_state(final_state, "final_state")
         if workload_id in self._finished:
             raise AlreadyReleased(workload_id)
         entry = self.entry(workload_id)
         if final_state not in TERMINAL_STATES:
             raise InvalidTransition(f"release must end in a terminal state, not {final_state}")
-        if entry.state not in CHARGED_STATES:
+        if entry.state not in LAUNCHED_STATES:
             raise InvalidTransition(
-                f"{workload_id} is {entry.state.value}; it holds no charge to release"
+                f"{workload_id} is {entry.state.value}; nothing was launched to release"
             )
         check_transition(entry.state, final_state)
         _check_bytes("verified_at_ns", verified_at_ns)
@@ -345,14 +492,93 @@ class ChargeLedger:
         for pool_id, used in sorted(self._topology.aggregate_by_pool(entry.usage).items()):
             obs = self._observations.get(pool_id)
             if used > 0 and obs is not None and obs.observed_at_ns < verified_at_ns:
-                new_credits.append(ReleaseCredit(workload_id, pool_id, used, verified_at_ns))
+                new_credits.append(
+                    ReleaseCredit(workload_id, pool_id, used, obs.generation, verified_at_ns)
+                )
         del self._entries[workload_id]
         self._finished[workload_id] = final_state
-        self._credits.extend(new_credits)
+        self._credits = (*self._credits, *new_credits)
         return tuple(new_credits)
 
-    # -- bulk helpers ---------------------------------------------------------------
+    # -- write side: observations -------------------------------------------------------
 
-    def observe_pools(self, samples: Iterable[PoolObservation]) -> None:
-        for s in samples:
-            self.observe_pool(s.pool_id, s.available_bytes, s.observed_at_ns)
+    def apply_sweep(self, sweep: ProbeSweep) -> None:
+        """Validate a complete sweep, then replace all observations atomically."""
+        launched = self._validate_sweep(sweep)
+        # All checks passed: commit atomically.
+        self._generation = sweep.generation
+        self._observed_at_ns = sweep.observed_at_ns
+        self._observations = {
+            p: PoolObservation(p, sweep.available[p], sweep.generation, sweep.observed_at_ns)
+            for p in self._topology.pool_ids
+        }
+        for wid in launched:
+            self._replace(self._entries[wid], usage=sweep.usage[wid])
+        self._credits = ()
+
+    def _validate_sweep(self, sweep: ProbeSweep) -> set[str]:
+        """Reject a stale, incomplete or physically impossible sweep; return launched ids."""
+        if not isinstance(sweep, ProbeSweep):
+            raise TypeError("apply_sweep expects a ProbeSweep")
+        if sweep.generation <= self._generation:
+            raise StaleObservation(
+                f"generation {sweep.generation} is not newer than {self._generation}"
+            )
+        if sweep.observed_at_ns < self._observed_at_ns:
+            raise StaleObservation(
+                f"sweep observed at {sweep.observed_at_ns} precedes {self._observed_at_ns}"
+            )
+        pools = set(self._topology.pool_ids)
+        if set(sweep.available) != pools:
+            raise InvalidSweep(
+                f"sweep must observe exactly pools {sorted(pools)}, got {sorted(sweep.available)}"
+            )
+        launched = {e.workload_id for e in self._entries.values() if e.state in LAUNCHED_STATES}
+        if missing := sorted(launched - set(sweep.usage)):
+            raise InvalidSweep(f"sweep lacks usage for launched workloads {missing}")
+        attributed = dict.fromkeys(pools, 0)
+        for wid, per_domain in sweep.usage.items():
+            if wid in self._entries:
+                entry = self._entries[wid]
+                if entry.state not in LAUNCHED_STATES:
+                    raise InvalidSweep(f"{wid} is {entry.state.value}; it has no process")
+                if extra := sorted(set(per_domain) - set(entry.charges)):
+                    raise InvalidSweep(f"{wid} has no charge in domains {extra}")
+            elif wid not in self._finished:
+                raise InvalidSweep(f"sweep reports unknown workload {wid}")
+            for domain_id, amount in per_domain.items():
+                try:
+                    attributed[self._topology.pool_of(domain_id)] += amount
+                except UnknownDomain:
+                    raise InvalidSweep(f"unknown domain {domain_id!r}") from None
+        self._check_capacity(sweep, attributed)
+        return launched
+
+    def _check_capacity(self, sweep: ProbeSweep, attributed: Mapping[PoolId, int]) -> None:
+        for pool_id in sorted(attributed):
+            capacity = self._topology.pool(pool_id).capacity_bytes
+            if sweep.available[pool_id] + attributed[pool_id] > capacity:
+                raise InvalidSweep(
+                    f"{pool_id}: available {sweep.available[pool_id]} + attributed usage "
+                    f"{attributed[pool_id]} exceeds capacity {capacity}"
+                )
+
+    # -- helpers ------------------------------------------------------------------------
+
+    def _replace(
+        self,
+        entry: LedgerEntry,
+        *,
+        state: WorkloadState | None = None,
+        usage: Mapping[DomainId, int] | None = None,
+        victims: frozenset[str] | None = None,
+    ) -> LedgerEntry:
+        updated = LedgerEntry(
+            entry.workload_id,
+            entry.state if state is None else state,
+            entry.charges,
+            entry.usage if usage is None else freeze_mapping(usage),
+            entry.victims if victims is None else victims,
+        )
+        self._entries[entry.workload_id] = updated
+        return updated

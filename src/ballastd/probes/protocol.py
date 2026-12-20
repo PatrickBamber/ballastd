@@ -3,15 +3,27 @@
 Each source of truth gets its own narrow protocol so implementations stay
 independent and individually fakeable:
 
-=====================  ==========================================  ===============
-Protocol               Source                                      Implemented in
-=====================  ==========================================  ===============
-``MemInfoProbe``       ``/proc/meminfo``                           M2
-``PressureProbe``      ``/proc/pressure/memory`` (PSI)             M2
-``RefaultProbe``       ``/proc/vmstat`` workingset/major faults    M2
-``GpuMemoryProbe``     NVML (NVIDIA) or AMD sysfs (``mem_info_*``)   M2
-``DmemProbe``          cgroup v2 ``dmem.capacity`` discovery       M2
-=====================  ==========================================  ===============
+======================  ==============================================  =========
+Protocol                Source                                          Impl.
+======================  ==============================================  =========
+``MemInfoProbe``        ``/proc/meminfo``                               M2
+``PressureProbe``       ``/proc/pressure/memory`` (PSI)                 M2
+``RefaultProbe``        ``/proc/vmstat`` workingset/major faults        M2
+``GpuMemoryProbe``      NVML (NVIDIA) or AMD sysfs (``mem_info_*``)     M2
+``DmemProbe``           cgroup v2 ``dmem.capacity`` discovery           M2
+``WorkloadUsageProbe``  per-workload cgroup ``memory.current``,         M2
+                        ``dmem.current``, NVML per-process VRAM,
+                        AMD ``fdinfo`` VRAM/GTT
+``CgroupProbe``         cgroup v2 ``cgroup.events`` ``populated``       M2
+======================  ==============================================  =========
+
+A daemon sweep reads pool availability (meminfo/GPU) and every launched
+workload's usage at one instant and hands the result to the ledger as one
+:class:`ballastd.ledger.ProbeSweep`.
+
+Release verification is **cgroup-scoped**: a workload's memory is released
+only when its cgroup is no longer populated (no process left, including
+orphaned worker children), not when its main PID exits.
 
 All byte quantities are integer bytes; pressure averages are percentages.
 """
@@ -21,12 +33,14 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Protocol, Self, runtime_checkable
 
-from pydantic import Field, model_validator
+from pydantic import BeforeValidator, Field, model_validator
 from pydantic.types import Strict
 
-from ballastd.strict import ByteCount, NonEmptyStr, StrictModel
+from ballastd.lease import CgroupPath
+from ballastd.strict import ByteCount, FrozenMap, Identifier, SafeText, StrictModel, enum_input
 
 __all__ = [
+    "CgroupProbe",
     "DmemProbe",
     "DmemRegion",
     "GpuMemory",
@@ -39,6 +53,8 @@ __all__ = [
     "PressureStall",
     "RefaultCounters",
     "RefaultProbe",
+    "WorkloadUsage",
+    "WorkloadUsageProbe",
 ]
 
 _Count = Annotated[int, Strict(), Field(ge=0)]
@@ -88,34 +104,50 @@ class GpuVendor(StrEnum):
 
 
 class GpuMemory(StrictModel):
-    vendor: Annotated[GpuVendor, Field(strict=False)]
+    vendor: Annotated[GpuVendor, Field(strict=False), BeforeValidator(enum_input)]
     index: _Count
-    pci_bus_id: NonEmptyStr | None = None
+    uuid: SafeText | None = None
+    pci_bus_id: SafeText | None = None
     vram_total: ByteCount
     vram_used: ByteCount
+    vram_reserved: ByteCount = 0
+    """Driver-reserved VRAM (NVML ``reserved``); never available to workloads."""
     gtt_total: ByteCount | None = None
     """AMD only (``mem_info_gtt_total``)."""
     gtt_used: ByteCount | None = None
+    """AMD only. May transiently exceed ``gtt_total`` under TTM overcommit; not an error."""
 
     @model_validator(mode="after")
     def _bounded(self) -> Self:
-        if self.vram_used > self.vram_total:
-            raise ValueError("vram_used exceeds vram_total")
+        if self.vram_used + self.vram_reserved > self.vram_total:
+            raise ValueError("vram_used + vram_reserved exceeds vram_total")
         if (self.gtt_total is None) != (self.gtt_used is None):
             raise ValueError("gtt_total and gtt_used must be given together")
-        if self.gtt_total is not None and self.gtt_used is not None:
-            if self.vendor is not GpuVendor.AMD:
-                raise ValueError("gtt counters are AMD-only")
-            if self.gtt_used > self.gtt_total:
-                raise ValueError("gtt_used exceeds gtt_total")
+        if self.gtt_total is not None and self.vendor is not GpuVendor.AMD:
+            raise ValueError("gtt counters are AMD-only")
         return self
+
+    @property
+    def vram_available(self) -> int:
+        """VRAM a new allocation could still obtain (excludes driver reservation)."""
+        return self.vram_total - self.vram_reserved - self.vram_used
 
 
 class DmemRegion(StrictModel):
     """A cgroup v2 device-memory region, e.g. ``drm/0000:03:00.0/vram0``."""
 
-    name: NonEmptyStr
+    name: SafeText
     capacity_bytes: ByteCount
+
+
+class WorkloadUsage(StrictModel):
+    """Memory attributed to one workload's cgroup, per memory domain, at one instant."""
+
+    workload_id: Identifier
+    cgroup_path: CgroupPath
+    usage: FrozenMap[Identifier, ByteCount]
+    populated: bool
+    """``cgroup.events`` ``populated``: any process (incl. orphaned children) remains."""
 
 
 @runtime_checkable
@@ -142,4 +174,18 @@ class GpuMemoryProbe(Protocol):
 class DmemProbe(Protocol):
     def discover_dmem_regions(self) -> tuple[DmemRegion, ...]:
         """Regions from ``dmem.capacity``; empty if the kernel lacks the dmem controller."""
+        ...
+
+
+@runtime_checkable
+class WorkloadUsageProbe(Protocol):
+    def read_workload_usage(self, workload_id: str, cgroup_path: str) -> WorkloadUsage:
+        """Usage of every process in the workload's cgroup, attributed to memory domains."""
+        ...
+
+
+@runtime_checkable
+class CgroupProbe(Protocol):
+    def is_populated(self, cgroup_path: str) -> bool:
+        """True while any process remains in the cgroup (or its descendants)."""
         ...
