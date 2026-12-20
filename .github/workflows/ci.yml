@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Test & Build (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+
+      - name: Sync dependencies
+        run: uv sync --extra dev
+
+      - name: Lint (ruff check)
+        run: uv run ruff check .
+
+      - name: Format check (ruff format)
+        run: uv run ruff format --check .
+
+      - name: Type check (mypy)
+        run: uv run mypy src tests
+
+      - name: Test suite (pytest)
+        run: uv run pytest -q
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: OSS hygiene check
+        run: uv run python scripts/check_hygiene.py
+
+  formal:
+    name: TLA+ Model Check (TLC)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Verify formal/BallastdLedger.tla with TLC
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          jar="$scratch/tla2tools.jar"
+          curl -fLsS https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$jar"
+          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $jar" | sha256sum -c -
+          cd formal
+          check_ledger() {
+            java -Xmx1g -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 \
+              -metadir "$scratch/states" -noGenerateSpecTE -config "$1" BallastdLedger
+          }
+          check_ledger BallastdLedger.cfg
+          for cfg in broken/*.cfg; do
+            echo "Checking negative witness: $cfg"
+            if check_ledger "$cfg"; then
+              echo "ERROR: $cfg unexpectedly passed" >&2
+              exit 1
+            else
+              rc=$?
+              if [ "$rc" -ne 12 ]; then
+                echo "ERROR: $cfg exited $rc (expected 12)" >&2
+                exit 1
+              fi
+            fi
+          done

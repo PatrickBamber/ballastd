@@ -35,6 +35,11 @@ dev = [
     "mypy>=1.10",
 ]
 
+[project.urls]
+Homepage = "https://github.com/PatrickBamber/ballastd"
+Repository = "https://github.com/PatrickBamber/ballastd"
+Issues = "https://github.com/PatrickBamber/ballastd/issues"
+
 [project.scripts]
 ballast = "ballastd.cli:main"
 

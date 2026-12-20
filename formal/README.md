@@ -45,7 +45,15 @@ The WAL abstraction assumes readable atomic commits, durable switch and timer
 metadata, and stable process observations during downtime. The model omits
 SQLite internals, corrupt state, timer durations, driver behavior, simultaneous
 multi-pool charges and authentication. Client identity doubles as owner.
-These checks cover the bounded specification, not the daemon implementation.
+These checks cover the bounded M1 specification, not the daemon implementation.
+
+M2 mechanisms outside this model — verified instead by unit, property and E2E
+tests — include two-phase launch binding and `ScopeOwner`/`launch-context`
+reclaim for unbound `STARTING` rows, the exclusive `state_dir` lock, full crash
+reconciliation (cancelling `RESERVED`/`EVICTING` rows, reaping previous-boot
+entries, draining dead/stopping scopes), TTL/idle/orphan reaping with PID-reuse
+and cgroup checks, the PSI/refault thrash guard, policy-driven multi-victim
+eviction, and 3-way driver/cgroup/fresh-sweep release verification.
 
 ## Reproduce
 
