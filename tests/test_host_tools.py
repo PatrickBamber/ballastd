@@ -156,7 +156,8 @@ def test_doctor_reports_without_writing(proc: Path, tmp_path: Path) -> None:
     assert by_name["psi"].status is CheckStatus.OK
     assert by_name["cgroup_v2"].status is CheckStatus.OK
     assert by_name["dmem"].status is CheckStatus.WARN
-    assert by_name["cgroup_delegation"].status is CheckStatus.OK
+    assert by_name["cgroup_delegation"].status is CheckStatus.WARN
+    assert "/ballast" in by_name["cgroup_delegation"].detail
     assert by_name["state_store"].status is CheckStatus.OK
     assert report.to_json()["hardware"]["unified_memory"] is True
     assert db.read_bytes() == before
@@ -298,7 +299,7 @@ def test_cli_state_check_json(tmp_path: Path) -> None:
     db.write_bytes(b"garbage")
     bad = CliRunner().invoke(main, ["state", "check", str(db), "--json"])
     assert bad.exit_code == EXIT_INVALID
-    assert '"ok": false' in bad.output
+    assert '"code": "state_store_corrupt"' in bad.stdout
 
 
 def test_cli_serve_refuses_unsafe_bind(tmp_path: Path) -> None:
@@ -318,3 +319,77 @@ def test_cli_serve_refuses_unsafe_bind(tmp_path: Path) -> None:
     both = CliRunner().invoke(main, ["serve", "--config", str(cfg), "--fake", "--demo"])
     assert both.exit_code == EXIT_INVALID
     assert EXIT_FAILED == 1
+
+
+@pytest.mark.parametrize("counter", ["[N/A]", "[Not Supported]"])
+def test_shared_gpu_inventory_and_configured_parent(
+    proc: Path, tmp_path: Path, counter: str
+) -> None:
+    from ballastd.hostsetup import detected_config  # noqa: PLC0415
+
+    root = tmp_path / "sys"
+    cg = root / "fs/cgroup"
+    put(cg / "cgroup.controllers", "memory")
+    put(cg / "delegated/cgroup.subtree_control", "memory")
+    row = ", ".join(["0", "GPU-a", *[counter] * 4, "NVIDIA GB10"])
+    detector = HardwareDetector(
+        proc,
+        root,
+        nvidia=NvmlProbe(Mock(return_value=Mock(returncode=0, stdout=row)), use_nvml=False),
+    )
+    report = detector.detect()
+    assert report.topology.is_unified
+    assert len(report.topology.pools) == 1
+    text = detected_config(report)
+    assert "1 GPU(s)" in text
+    assert "NVIDIA GB10 (shared system memory)" in text
+    data = tomllib.loads(text)
+    data["daemon"]["cgroup_parent"] = "/delegated"
+    cfg = DaemonConfig.model_validate(data)
+    checks = run_doctor(detector, config=cfg, cgroup_root=cg).checks
+    assert next(c for c in checks if c.name == "cgroup_delegation").status is CheckStatus.OK
+    assert "NVIDIA GB10" in next(c.detail for c in checks if c.name == "gpus")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["status", "--timeout", "nan"],
+        ["status", "--timeout", "0"],
+        ["status", "--uds", ""],
+        ["status", "--url", "http://127.0.0.1:bad"],
+        ["run", "w", "--ttl", "nan"],
+        ["run", "w", "--renew-every", "inf"],
+        ["run", "w", "--", "unused"],
+    ],
+)
+def test_json_cli_invalid_inputs(args: list[str]) -> None:
+    result = CliRunner().invoke(main, [args[0], "--json", *args[1:]])
+    assert result.exit_code == EXIT_INVALID
+    assert json.loads(result.stdout)["error"]["code"] == "invalid_argument"
+
+
+def test_renewer_ignores_failure_after_finish() -> None:
+    import threading  # noqa: PLC0415
+
+    from ballastd.cli import _Renewer  # noqa: PLC0415
+    from ballastd.client import ApiError, ApiResponse  # noqa: PLC0415
+
+    entered = threading.Event()
+    released = threading.Event()
+
+    def renew(*args: object) -> None:
+        entered.set()
+        assert released.wait(3)
+        raise ApiError(ApiResponse(404, {"error": {"code": "unknown_lease"}}))
+
+    client = Mock()
+    client.call.side_effect = renew
+    renewer = _Renewer(client, "lease", "agent", 0.01)
+    renewer.start()
+    assert entered.wait(2)
+    assert renewer.finish() is None
+    released.set()
+    renewer.join(2)
+    assert not renewer.is_alive()
+    assert renewer.lost is None

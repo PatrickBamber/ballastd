@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
+from typing import Any
 
 from ballastd import __version__
 from ballastd.api.runtime import DaemonRuntime
@@ -31,7 +33,7 @@ from ballastd.errors import BallastError, UnknownWorkload
 from ballastd.lease import Lease, expires_at_ns
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
 from ballastd.orchestrator import EvictionPlan, WorkloadBusy
-from ballastd.store import WorkloadRecord
+from ballastd.store import DB_FILENAME, WorkloadRecord
 
 __all__ = ["BallastService"]
 
@@ -145,6 +147,18 @@ class BallastService:
             checks["probe_sweep"] = CheckView(ok=False, detail="no recent successful sweep")
         else:
             checks["probe_sweep"] = CheckView(ok=True, detail=f"last sweep {age:.1f}s ago")
+        dead = sorted(t.get_name() for t in rt.background_tasks if t.done())
+        if dead:
+            checks["background"] = CheckView(ok=False, detail=f"stopped: {', '.join(dead)}")
+        elif rt.recovery is not None and not rt.background_tasks:
+            checks["background"] = CheckView(ok=False, detail="background loops not running")
+        else:
+            checks["background"] = CheckView(ok=True, detail="sweep and reaper running")
+        checks["reaper"] = (
+            CheckView(ok=False, detail=rt.last_reap_error)
+            if rt.last_reap_error is not None
+            else CheckView(ok=True, detail="last pass ok")
+        )
         return ReadyResponse(ready=all(c.ok for c in checks.values()), checks=checks)
 
     async def status(self) -> StatusResponse:
@@ -200,13 +214,36 @@ class BallastService:
             observation_error = f"{type(exc).__name__}: {exc}"
         view = plan_view(workload, orch.plan(workload))
         psi = await self._psi()
-        return view.model_copy(
-            update={
-                "thrashing": psi.thrashing,
-                "thrash_reason": psi.reason,
-                "observation_error": observation_error,
+        # acquire would refuse in either case, so the plan must not claim it fits.
+        blockers: list[str] = []
+        if psi.thrashing:
+            blockers.append(f"thrash guard would refuse admission: {psi.reason}")
+        if observation_error is not None:
+            blockers.append(f"fresh observation failed: {observation_error}")
+        update: dict[str, Any] = {
+            "thrashing": psi.thrashing,
+            "thrash_reason": psi.reason,
+            "observation_error": observation_error,
+        }
+        if blockers:
+            update |= {
+                "feasible": False,
+                "reasons": (*view.reasons, *blockers),
+                "summary": "; ".join(blockers) + f" (memory: {view.summary})",
             }
-        )
+        return view.model_copy(update=update)
+
+    async def doctor(self) -> dict[str, Any]:
+        """Read-only checks of *this daemon's* host, config and state store."""
+        from ballastd.doctor import run_doctor  # noqa: PLC0415 - heavy, rarely used
+
+        cfg = self.runtime.config
+        if cfg.daemon.driver != self.runtime.settings.driver:
+            options = cfg.daemon.model_copy(update={"driver": self.runtime.settings.driver})
+            cfg = cfg.model_copy(update={"daemon": options})
+        state = Path(cfg.state_dir) / DB_FILENAME
+        report = await asyncio.to_thread(lambda: run_doctor(config=cfg, state_path=state))
+        return report.to_json()
 
     def leases(self) -> tuple[LeaseView, ...]:
         return tuple(self._lease_view(lease) for lease in self.runtime.store.list_leases())

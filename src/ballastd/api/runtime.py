@@ -2,21 +2,25 @@
 
 Startup order (fail closed at every step):
 
-1. open (and migrate) the SQLite WAL state store, or create it if absent;
+1. take exclusive ownership of the state directory (a second daemon on the same
+   state refuses to start), then open (and migrate) the SQLite WAL state store,
+   or create it if absent;
 2. run crash recovery (:func:`~ballastd.orchestrator.recovery.recover`), which
    rebuilds the ledger from durable rows and reconciles every non-terminal
    workload with the host *before* anything is served;
 3. start the background probe sweep and the idle/TTL/orphan reaper.
 
-Shutdown stops the loops, waits (bounded) for in-progress stops and closes the
-store. Running workloads are deliberately **not** stopped: the next start
-adopts them through recovery.
+Shutdown refuses new admissions, stops the loops, waits for
+in-progress launches and stops, closes the store and releases the state lock.
+Running workloads are deliberately **not** stopped: the next start adopts them
+through recovery (a launch still unbound at exit is reclaimed there too).
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -26,13 +30,15 @@ from pathlib import Path
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed
 from ballastd.config import DEFAULT_PORT, DaemonConfig, DriverKind
 from ballastd.drivers.protocol import Driver
-from ballastd.errors import BallastError, ProbeError
+from ballastd.errors import BallastError
+from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator import (
     Orchestrator,
     OrchestratorConfig,
     ProbeSweepSource,
     ProcfsLiveness,
     Reaper,
+    RecoveryBlocked,
     RecoveryReport,
     SweepSource,
     ThrashGuard,
@@ -40,9 +46,10 @@ from ballastd.orchestrator import (
     recover,
 )
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
-from ballastd.probes import CgroupV2Probe, LinuxUMAProbe, NvmlProbe, RocmSysfsProbe
-from ballastd.probes.protocol import CgroupProbe, GpuMemory
+from ballastd.probes import AllGpus, CgroupV2Probe, LinuxUMAProbe, NvmlProbe
+from ballastd.probes.protocol import CgroupProbe
 from ballastd.store import DB_FILENAME, StateStore
+from ballastd.store.lock import StateDirLock
 from ballastd.store.migrations import MigrationReport, open_store
 from ballastd.topology import PoolKind
 
@@ -71,25 +78,6 @@ class Components:
     """Reaper liveness (``None``: the driver's view)."""
 
 
-class _AllGpus:
-    """NVIDIA + AMD GPU memory in one read; fails only if every source fails."""
-
-    def __init__(self) -> None:
-        self._sources = (NvmlProbe(), RocmSysfsProbe())
-
-    def read_gpu_memory(self) -> tuple[GpuMemory, ...]:
-        cards: list[GpuMemory] = []
-        errors: list[str] = []
-        for source in self._sources:
-            try:
-                cards.extend(source.read_gpu_memory())
-            except ProbeError as exc:
-                errors.append(str(exc))
-        if not cards and len(errors) == len(self._sources):
-            raise ProbeError("; ".join(errors))
-        return tuple(cards)
-
-
 def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
     """Default component wiring for a driver kind."""
     topology = config.topology
@@ -98,9 +86,10 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
         from ballastd.drivers.fake import FakeDriver  # noqa: PLC0415
 
         host = SyntheticHost(topology)
-        return Components(
-            FakeDriver(boot_id=FAKE_BOOT_ID, exit_on_stop=True), host, host, FAKE_BOOT_ID
-        )
+        # The fake driver spawns nothing: after a restart, a process it never
+        # launched is positively gone (not "unknown"), so release can verify.
+        fake = FakeDriver(boot_id=FAKE_BOOT_ID, exit_on_stop=True, unknown_is_gone=True)
+        return Components(fake, host, host, FAKE_BOOT_ID)
     if driver == "demo":
         from ballastd.drivers.demo import DemoDriver, SyntheticHost  # noqa: PLC0415
 
@@ -115,7 +104,16 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
     proc = LinuxUMAProbe()
     boot_id = read_boot_id()
     needs_gpu = any(p.kind is PoolKind.VRAM for p in topology.pools)
-    sweeper = ProbeSweepSource(topology, proc, cgroups, _AllGpus() if needs_gpu else None)
+    # Per-process device memory (NVIDIA) is attributed to workload scopes; AMD
+    # has no per-process telemetry here, so its VRAM charges stay fully reserved.
+    sweeper = ProbeSweepSource(
+        topology,
+        proc,
+        cgroups,
+        AllGpus() if needs_gpu else None,
+        gpu_processes=NvmlProbe() if needs_gpu else None,
+        cgroup_of=cgroups.group_of_pid,
+    )
     guard = ThrashGuard(proc, proc) if config.daemon.psi_guard else None
     return Components(
         ProcessDriver(parent=config.daemon.cgroup_parent, probe=cgroups),
@@ -152,6 +150,7 @@ class DaemonRuntime:
         self._factory = components_factory
         self._orchestrator: Orchestrator | None = None
         self._store: StateStore | None = None
+        self._lock: StateDirLock | None = None
         self.components: Components | None = None
         self.recovery: RecoveryReport | None = None
         self.migration: MigrationReport | None = None
@@ -177,14 +176,68 @@ class DaemonRuntime:
     def config(self) -> DaemonConfig:
         return self.settings.config
 
+    @property
+    def background_tasks(self) -> tuple[asyncio.Task[None], ...]:
+        return tuple(self._tasks)
+
     def _open_store(self) -> StateStore:
+        """Own the state directory exclusively, then open, migrate or create the store."""
         state_dir = Path(self.config.state_dir)
         state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        db = state_dir / DB_FILENAME
-        if db.exists() or db.is_symlink():
-            store, self.migration = open_store(db)
-            return store
-        return StateStore.create(db)
+        lock = StateDirLock.acquire(state_dir)
+        try:
+            db = state_dir / DB_FILENAME
+            if db.exists() or db.is_symlink():
+                store, self.migration = open_store(db)
+            else:
+                store = StateStore.create(db)
+        except BaseException:
+            lock.release()
+            raise
+        self._lock = lock
+        return store
+
+    def _release_lock(self) -> None:
+        if self._lock is not None:
+            self._lock.release()
+            self._lock = None
+
+    def _check_launch_context(self, store: StateStore) -> None:
+        """Persist the driver and scope parent before admitting any workloads.
+
+        The workload id in SQLite completes the deterministic scope path. Never
+        search a different subtree after a configuration change or upgrade.
+        """
+        marker = Path(self.config.state_dir) / "launch-context"
+        driver = self.settings.driver
+        context = driver + (" " + self.config.daemon.cgroup_parent if driver == "process" else "")
+        leases = store.list_leases()
+        if marker.is_symlink() or (
+            marker.exists() and (not marker.is_file() or marker.stat().st_nlink != 1)
+        ):
+            raise RecoveryBlocked("unsafe launch context file")
+        previous = marker.read_text() if marker.exists() else None
+        if previous == context:
+            return
+        if leases and previous is not None:
+            raise RecoveryBlocked("restore the original driver and cgroup_parent for active leases")
+        if any(
+            lease.process is None
+            and (r := store.get_workload(lease.workload_id)) is not None
+            and r.state is WorkloadState.STARTING
+            for lease in leases
+        ):
+            raise RecoveryBlocked("unbound legacy launch has no recorded scope")
+        if driver == "process" and any(
+            lease.process is not None
+            and lease.process.cgroup_path.rpartition("/")[0] != self.config.daemon.cgroup_parent
+            for lease in leases
+        ):
+            raise RecoveryBlocked("active scope outside configured cgroup_parent")
+        with marker.open("w") as stream:
+            stream.write(context)
+            stream.flush()
+            os.fsync(stream.fileno())
 
     async def start(self) -> None:
         cfg = self.config
@@ -192,6 +245,7 @@ class DaemonRuntime:
         self.components = components
         store = self._open_store()
         try:
+            self._check_launch_context(store)
             policies = {
                 name: WorkloadPolicy(priority=p.priority, evictable=p.evictable)
                 for name, p in cfg.policies.items()
@@ -211,6 +265,7 @@ class DaemonRuntime:
             )
         except BaseException:
             store.close()
+            self._release_lock()
             raise
         self._store = store
         self._orchestrator = orchestrator
@@ -243,6 +298,9 @@ class DaemonRuntime:
             except BallastError as exc:
                 self.last_sweep_error = f"{type(exc).__name__}: {exc}"
                 log.warning("probe sweep failed: %s", exc)
+            except Exception as exc:  # a crashed loop must be visible, not silent
+                self.last_sweep_error = f"{type(exc).__name__}: {exc}"
+                log.exception("probe sweep crashed")
             else:
                 self.last_sweep_ok = time.monotonic()
                 self.last_sweep_error = None
@@ -266,8 +324,13 @@ class DaemonRuntime:
             except BallastError as exc:
                 self.last_reap_error = f"{type(exc).__name__}: {exc}"
                 log.warning("reaper pass failed: %s", exc)
+            except Exception as exc:  # a crashed loop must be visible, not silent
+                self.last_reap_error = f"{type(exc).__name__}: {exc}"
+                log.exception("reaper pass crashed")
 
-    async def stop(self, drain_timeout_s: float = 10.0) -> None:
+    async def stop(self, drain_timeout_s: float = 30.0) -> None:
+        if self._orchestrator is not None:
+            self._orchestrator.begin_shutdown()
         self._stop.set()
         for task in self._tasks:
             task.cancel()
@@ -276,8 +339,13 @@ class DaemonRuntime:
                 await task
         self._tasks = []
         if self._orchestrator is not None:
-            with suppress(TimeoutError):
+            try:
                 await asyncio.wait_for(self._orchestrator.drain(), drain_timeout_s)
+            except TimeoutError:
+                # Never transfer ownership while a worker can still launch or bind.
+                log.warning("shutdown: launches/stops still in progress after %ss", drain_timeout_s)
+                await self._orchestrator.drain()
         if self._store is not None:
             self._store.close()
             self._store = None
+        self._release_lock()

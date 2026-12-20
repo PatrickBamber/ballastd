@@ -15,8 +15,9 @@ Exit codes (stable, for scripts and agents):
 127   ``run``: the command could not be executed
 ====  ==========================================================================
 
-Every command accepts ``--json`` for machine-readable output on stdout;
-diagnostics always go to stderr.
+With ``--json``, results go to stdout as JSON and so does every failure, as
+``{"error": {"code", "message"}}`` (``run`` with a COMMAND refuses ``--json``:
+stdout belongs to COMMAND). Diagnostics always go to stderr.
 """
 
 from __future__ import annotations
@@ -24,8 +25,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -77,9 +80,13 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 # -- output helpers --------------------------------------------------------------------
 
 
-def _fail(code: int, message: str) -> NoReturn:
-    click.echo(message, err=True)
-    raise SystemExit(code)
+def _fail(exit_code: int, code: str, message: str, *, as_json: bool = False) -> NoReturn:
+    """Exit with ``exit_code``: ``code: message`` on stderr, and the error envelope on
+    stdout when ``as_json``."""
+    if as_json:
+        click.echo(json.dumps({"error": {"code": code, "message": message}}, sort_keys=True))
+    click.echo(f"{code}: {message}", err=True)
+    raise SystemExit(exit_code)
 
 
 def _emit(as_json: bool, data: Any, human: Callable[[], str]) -> None:
@@ -105,11 +112,11 @@ def _client_errors(as_json: bool, func: Callable[[], Any]) -> Any:
     try:
         return func()
     except DaemonUnreachable as exc:
-        _fail(EXIT_UNREACHABLE, f"daemon_unreachable: {exc}")
+        _fail(EXIT_UNREACHABLE, "daemon_unreachable", str(exc), as_json=as_json)
     except ApiError as exc:
-        if as_json:
-            click.echo(json.dumps(exc.response.data, indent=2, sort_keys=True))
-        _fail(_api_exit(exc), f"{exc.code}: {exc.message}")
+        _fail(_api_exit(exc), exc.code, exc.message, as_json=as_json)
+    except ValueError as exc:  # e.g. a NaN in the request body
+        _fail(EXIT_INVALID, "invalid_argument", str(exc), as_json=as_json)
 
 
 def json_option(func: _F) -> _F:
@@ -144,19 +151,19 @@ def client_options(func: _F) -> _F:
         try:
             client = BallastClient(url, uds=uds, token=token or None, timeout=timeout)
         except ValueError as exc:
-            _fail(EXIT_INVALID, f"invalid_argument: {exc}")
+            _fail(EXIT_INVALID, "invalid_argument", str(exc), as_json=kwargs.get("as_json", False))
         return func(client=client, **kwargs)
 
     return wrapper  # type: ignore[return-value]
 
 
-def _load_config_or_exit(path: Path) -> DaemonConfig:
+def _load_config_or_exit(path: Path, *, as_json: bool = False) -> DaemonConfig:
     try:
         return load_config(path)
     except ConfigError as exc:
-        _fail(EXIT_INVALID, f"{exc.code}: {exc}")
+        _fail(EXIT_INVALID, exc.code, str(exc), as_json=as_json)
     except ValidationError as exc:
-        _fail(EXIT_INVALID, f"invalid configuration:\n{exc}")
+        _fail(EXIT_INVALID, "invalid_configuration", str(exc), as_json=as_json)
 
 
 # -- root ------------------------------------------------------------------------------
@@ -181,7 +188,7 @@ def main() -> None:
     help="ballastd.toml (env BALLASTD_CONFIG).",
 )
 @click.option("--host", default=None, help="TCP bind address (default from config: 127.0.0.1).")
-@click.option("--port", type=click.IntRange(1, 65535), default=None, help="TCP port.")
+@click.option("--port", type=click.IntRange(0, 65535), default=None, help="TCP port.")
 @click.option(
     "--uds", type=click.Path(path_type=Path), default=None, help="Also serve on this Unix socket."
 )
@@ -227,12 +234,12 @@ def serve(
     from ballastd.api.server import serve as run_server  # noqa: PLC0415
 
     if demo and fake:
-        _fail(EXIT_INVALID, "invalid_argument: --demo and --fake are mutually exclusive")
+        _fail(EXIT_INVALID, "invalid_argument", "--demo and --fake are mutually exclusive")
     cfg = _load_config_or_exit(config_path)
     driver = "demo" if demo else "fake" if fake else cfg.daemon.driver
     socket_path = uds or (Path(cfg.api.uds) if cfg.api.uds else None)
     if no_tcp and socket_path is None:
-        _fail(EXIT_INVALID, "invalid_argument: --no-tcp requires --uds")
+        _fail(EXIT_INVALID, "invalid_argument", "--no-tcp requires --uds")
     logging.basicConfig(
         level=log_level.upper(), stream=sys.stderr, format="%(asctime)s %(name)s %(message)s"
     )
@@ -249,12 +256,12 @@ def serve(
         )
         app = create_app(settings)
     except ConfigError as exc:
-        _fail(EXIT_INVALID, f"{exc.code}: {exc}")
+        _fail(EXIT_INVALID, exc.code, str(exc))
 
-    def started(_: object) -> None:
+    def started(sockets: list[socket.socket]) -> None:
         where = []
         if settings.tcp:
-            where.append(f"http://{settings.host}:{settings.port}")
+            where.append(f"http://{settings.host}:{sockets[0].getsockname()[1]}")
         if settings.uds is not None:
             where.append(f"unix:{settings.uds}")
         auth_state = "bearer auth" if auth.enabled else "no auth (loopback only)"
@@ -267,11 +274,11 @@ def serve(
     try:
         ok = run_server(app, settings, log_level=log_level, on_started=started)
     except ConfigError as exc:
-        _fail(EXIT_INVALID, f"{exc.code}: {exc}")
+        _fail(EXIT_INVALID, exc.code, str(exc))
     except OSError as exc:
-        _fail(EXIT_UNAVAILABLE, f"bind_failed: {exc}")
+        _fail(EXIT_UNAVAILABLE, "bind_failed", str(exc))
     if not ok:
-        _fail(EXIT_UNAVAILABLE, "startup_failed: see log above (state store or recovery)")
+        _fail(EXIT_UNAVAILABLE, "startup_failed", "see log above (state store or recovery)")
 
 
 # -- status / plan ---------------------------------------------------------------------
@@ -321,7 +328,7 @@ def _local_status(path: Path, as_json: bool) -> None:
             ]
             leases = [lease.model_dump(mode="json") for lease in store.list_leases()]
     except StateStoreError as exc:
-        _fail(EXIT_INVALID, f"{exc.code}: {exc}")
+        _fail(EXIT_INVALID, exc.code, str(exc), as_json=as_json)
     data = {"source": str(path), "workloads": workloads, "leases": leases}
 
     def human() -> str:
@@ -344,12 +351,23 @@ def _local_status(path: Path, as_json: bool) -> None:
 )
 @json_option
 def status(client: BallastClient, state_path: Path | None, as_json: bool) -> None:
-    """Show memory pools, headroom, workloads, leases and PSI state."""
+    """Show memory pools, headroom, workloads, leases and PSI state.
+
+    Exits 1 if the daemon reports itself inconsistent or not ready.
+    """
     if state_path is not None:
         _local_status(state_path, as_json)
         return
     data = _client_errors(as_json, lambda: client.call("GET", "/status"))
-    _emit(as_json, data, lambda: _human_status(data))
+    ready = _client_errors(as_json, lambda: client.request("GET", "/ready"))
+    if ready.status not in (200, 503):
+        _client_errors(as_json, lambda: client.call("GET", "/ready"))  # report the error
+    checks = (ready.data or {}).get("checks") or {}
+    failing = sorted(n for n, c in checks.items() if isinstance(c, dict) and not c.get("ok"))
+    _emit(as_json, {**data, "ready": ready.status == 200}, lambda: _human_status(data))
+    if data.get("inconsistent") or ready.status != 200:
+        click.echo(f"ballast status: daemon not ready ({', '.join(failing)})", err=True)
+        raise SystemExit(EXIT_FAILED)
 
 
 @main.command()
@@ -387,17 +405,36 @@ class _Renewer(threading.Thread):
         self._path = f"/leases/{quote_segment(lease_id)}/renew"
         self._owner = owner
         self._every = every_s
-        self.stop = threading.Event()
-        self.lost: str | None = None
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._lost: str | None = None
         self.on_lost: Callable[[], None] = lambda: None
 
+    @property
+    def lost(self) -> str | None:
+        with self._lock:
+            return self._lost
+
+    def finish(self) -> str | None:
+        """Stop renewing; return why the lease was lost *before* that, if it was.
+
+        Atomic with respect to the renew thread: a renewal still in flight that
+        fails afterwards (e.g. 404 because we just released) is not a loss.
+        """
+        with self._lock:
+            self._stop_event.set()
+            return self._lost
+
     def run(self) -> None:
-        while not self.stop.wait(self._every):
+        while not self._stop_event.wait(self._every):
             try:
                 self._client.call("POST", self._path, {"owner": self._owner})
             except ApiError as exc:
                 if exc.status in (404, 409, 410):
-                    self.lost = f"{exc.code}: {exc.message}"
+                    with self._lock:
+                        if self._stop_event.is_set():
+                            return
+                        self._lost = f"{exc.code}: {exc.message}"
                     self.on_lost()
                     return
                 click.echo(f"ballast run: renew failed: {exc}", err=True)
@@ -436,34 +473,45 @@ def run(
     releases it when COMMAND exits or on SIGINT/SIGTERM. Without COMMAND the
     lease is held until SIGINT/SIGTERM. Exits with COMMAND's exit status.
     """
+    if any(
+        x is not None and (not math.isfinite(x) or x <= 0) for x in (ttl_s, idle_ttl_s, renew_every)
+    ):
+        _fail(
+            EXIT_INVALID,
+            "invalid_argument",
+            "lease intervals must be positive and finite",
+            as_json=as_json,
+        )
+    if as_json and command:
+        _fail(
+            EXIT_INVALID,
+            "invalid_argument",
+            "--json cannot be combined with COMMAND (stdout belongs to COMMAND)",
+            as_json=True,
+        )
     owner = owner or f"run-{os.getpid()}"
     body: dict[str, Any] = {"workload": workload, "owner": owner}
     if ttl_s is not None:
         body["ttl_s"] = ttl_s
     if idle_ttl_s is not None:
         body["idle_ttl_s"] = idle_ttl_s
-    acquired = _client_errors(as_json, lambda: client.call("POST", "/leases", body))
-    if as_json:
-        click.echo(json.dumps(acquired, sort_keys=True))
-    lease = acquired["lease"]
-    click.echo(f"ballast run: acquired {lease['lease_id']} for {acquired['workload_id']}", err=True)
-    every = renew_every or (lease.get("idle_ttl_s") or 90.0) / 3
-    session = _LeaseSession(client, acquired["workload_id"], lease["lease_id"], owner, every)
-    raise SystemExit(session.run(command))
+    session = _LeaseSession(client, owner)
+    raise SystemExit(session.run(body, command, renew_every=renew_every, as_json=as_json))
 
 
 class _LeaseSession:
-    """Runs (or holds) under an acquired lease; always releases unless the lease was lost."""
+    """Runs (or holds) under a lease; always releases it unless it was lost.
 
-    def __init__(
-        self, client: BallastClient, workload_id: str, lease_id: str, owner: str, every: float
-    ) -> None:
+    SIGINT/SIGTERM handlers are installed *before* the lease is requested, so a
+    signal that arrives while acquiring still releases the lease once it exists.
+    """
+
+    def __init__(self, client: BallastClient, owner: str) -> None:
         self.client = client
-        self.workload_id = workload_id
-        self.lease_id = lease_id
         self.owner = owner
-        self.renewer = _Renewer(client, lease_id, owner, every)
-        self.renewer.on_lost = self._lost
+        self.workload_id = ""
+        self.lease_id = ""
+        self.renewer: _Renewer | None = None
         self.stop_holding = threading.Event()
         self.child: subprocess.Popen[bytes] | None = None
         self.received: list[int] = []
@@ -475,16 +523,22 @@ class _LeaseSession:
         self.stop_holding.set()
 
     def _lost(self) -> None:
-        click.echo(f"ballast run: lease lost: {self.renewer.lost}", err=True)
+        lost = self.renewer.lost if self.renewer is not None else None
+        click.echo(f"ballast run: lease lost: {lost}", err=True)
         if self.child is not None and self.child.poll() is None:
             self.child.terminate()
         self.stop_holding.set()
+
+    def _interrupted(self) -> int:
+        return 128 + self.received[0] if self.received else 0
 
     def _execute(self, command: tuple[str, ...]) -> int:
         if not command:
             while not self.stop_holding.wait(0.5):
                 pass
-            return 128 + self.received[0] if self.received else 0
+            return self._interrupted()
+        if self.stop_holding.is_set() or (self.renewer and self.renewer.lost is not None):
+            return self._interrupted() or EXIT_LEASE_LOST
         env = {
             **os.environ,
             "BALLAST_LEASE_ID": self.lease_id,
@@ -495,6 +549,9 @@ class _LeaseSession:
         except OSError as exc:
             click.echo(f"ballast run: cannot execute {command[0]!r}: {exc}", err=True)
             return EXIT_NOT_EXECUTABLE
+        # A signal or renewal failure can land inside Popen, before child is assigned.
+        if self.stop_holding.is_set() and self.child.poll() is None:
+            self.child.send_signal(self.received[0] if self.received else signal.SIGTERM)
         rc = self.child.wait()
         return 128 - rc if rc < 0 else rc
 
@@ -509,19 +566,46 @@ class _LeaseSession:
         click.echo(f"ballast run: released {self.lease_id}", err=True)
         return True
 
-    def run(self, command: tuple[str, ...]) -> int:
+    def run(
+        self,
+        body: dict[str, Any],
+        command: tuple[str, ...],
+        *,
+        renew_every: float | None,
+        as_json: bool,
+    ) -> int:
         previous = {s: signal.signal(s, self._forward) for s in (signal.SIGINT, signal.SIGTERM)}
-        code = 0
         try:
-            self.renewer.start()
-            code = self._execute(command)
+            acquired = _client_errors(as_json, lambda: self.client.call("POST", "/leases", body))
+            lease = acquired["lease"]
+            self.workload_id = acquired["workload_id"]
+            self.lease_id = lease["lease_id"]
+            if as_json:
+                click.echo(json.dumps(acquired, sort_keys=True))
+            click.echo(f"ballast run: acquired {self.lease_id} for {self.workload_id}", err=True)
+            every = renew_every or (lease.get("idle_ttl_s") or 90.0) / 3
+            return self._hold(command, every)
         finally:
-            self.renewer.stop.set()
             for s, handler in previous.items():
                 signal.signal(s, handler)
-            if self.renewer.lost is None and not self._release():
+
+    def _hold(self, command: tuple[str, ...], every: float) -> int:
+        renewer = self.renewer = _Renewer(self.client, self.lease_id, self.owner, every)
+        renewer.on_lost = self._lost
+        code = 0
+        try:
+            if self.received:  # signalled while acquiring: release right away
+                code = self._interrupted()
+            else:
+                renewer.start()
+                code = self._execute(command)
+        finally:
+            lost = renewer.finish()
+            if lost is None and not self._release():
                 code = code or EXIT_UNAVAILABLE
-        return EXIT_LEASE_LOST if self.renewer.lost is not None else code
+            if renewer.is_alive():
+                renewer.join(timeout=1.0)
+        return EXIT_LEASE_LOST if lost is not None else code
 
 
 # -- init / doctor / calibrate ---------------------------------------------------------
@@ -561,7 +645,7 @@ def init(
     from ballastd.topology import Topology  # noqa: PLC0415
 
     if output is not None and output.exists() and not force:
-        _fail(EXIT_INVALID, f"refusing to overwrite {output} (use --force)")
+        _fail(EXIT_INVALID, "output_exists", f"refusing to overwrite {output} (use --force)")
     try:
         if detect:
             report = HardwareDetector(proc_root, sys_root).detect()
@@ -577,7 +661,7 @@ def init(
                 ],
             )
     except BallastError as exc:
-        _fail(EXIT_FAILED, f"{exc.code}: {exc}")
+        _fail(EXIT_FAILED, exc.code, str(exc))
     if output is None:
         click.echo(text, nl=False)
         return
@@ -644,14 +728,18 @@ def calibrate(
     from ballastd.hostsetup import calibrate as run_calibration  # noqa: PLC0415
     from ballastd.probes import HardwareDetector  # noqa: PLC0415
 
-    configured = _load_config_or_exit(config_path).topology if config_path else None
+    if not math.isfinite(interval):
+        _fail(EXIT_INVALID, "invalid_argument", "interval must be finite", as_json=as_json)
+    configured = (
+        _load_config_or_exit(config_path, as_json=as_json).topology if config_path else None
+    )
     try:
         topology = configured or HardwareDetector().detect().topology
         result = run_calibration(
             topology, samples=samples, interval_s=interval, cgroup=cgroup, configured=configured
         )
     except BallastError as exc:
-        _fail(EXIT_FAILED, f"{exc.code}: {exc}")
+        _fail(EXIT_FAILED, exc.code, str(exc), as_json=as_json)
 
     def human() -> str:
         lines = [f"calibration over {samples} sample(s), {interval:g}s apart:"]
@@ -688,7 +776,7 @@ def calibrate(
 @click.option(
     "--host", default="127.0.0.1", show_default=True, help="streamable-http bind address."
 )
-@click.option("--port", type=click.IntRange(1, 65535), default=7434, show_default=True)
+@click.option("--port", type=click.IntRange(0, 65535), default=7434, show_default=True)
 @click.option("--read-token-env", default="BALLASTD_READ_TOKEN", show_default=True)
 @click.option("--mutate-token-env", default="BALLASTD_MUTATE_TOKEN", show_default=True)
 def mcp(
@@ -720,13 +808,13 @@ def mcp(
         auth = AuthConfig.from_env(os.environ, read_var=read_token_env, mutate_var=mutate_token_env)
         ensure_bind_allowed(host, auth)
     except ConfigError as exc:
-        _fail(EXIT_INVALID, f"{exc.code}: {exc}")
+        _fail(EXIT_INVALID, exc.code, str(exc))
     click.echo(f"ballast mcp listening on http://{host}:{port}/mcp -> {client.target}", err=True)
     uvicorn.run(
         create_mcp_app(server, auth),
         host=host,
         port=port,
-        log_level="warning",
+        log_level="info" if port == 0 else "warning",
         access_log=False,
         server_header=False,
     )
@@ -745,7 +833,7 @@ def config() -> None:
 @json_option
 def config_check(path: Path, as_json: bool) -> None:
     """Strictly validate a ballastd TOML config file."""
-    cfg = _load_config_or_exit(path)
+    cfg = _load_config_or_exit(path, as_json=as_json)
     kind = "unified" if cfg.topology.is_unified else "split"
     data = {
         "ok": True,
@@ -785,9 +873,7 @@ def state_check(path: Path, as_json: bool) -> None:
                 "leases": len(store.list_leases()),
             }
     except StateStoreError as exc:
-        if as_json:
-            click.echo(json.dumps({"ok": False, "code": exc.code, "message": str(exc)}))
-        _fail(EXIT_INVALID, f"{exc.code}: {exc}")
+        _fail(EXIT_INVALID, exc.code, str(exc), as_json=as_json)
     _emit(
         as_json,
         data,

@@ -40,6 +40,15 @@ ballast serve --config ballastd.toml
 ballast run my-model -- ./my-agent --task x   # lease held for the command's lifetime
 ```
 
+The daemon holds an exclusive lock in `state_dir`. Keep its `launch-context` file
+with the database. Recovery uses the recorded driver and cgroup parent to find
+workloads interrupted during launch. Drain active leases before switching drivers
+or changing the parent. If an older database contains an unbound starting workload,
+startup stops for manual scope inspection.
+
+The authenticated `GET /doctor` endpoint and MCP `doctor` tool inspect the daemon
+host. The CLI `ballast doctor` checks the local host.
+
 Agents: start with [AGENTS.md](AGENTS.md) or [llms.txt](llms.txt).
 Verification: [docs/verify-ballastd.md](docs/verify-ballastd.md).
 

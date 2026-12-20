@@ -129,11 +129,17 @@ def test_smi() -> None:
         )
     )
     p = NvmlProbe(runner, use_nvml=False)
-    (card,) = p.read_gpu_memory()
+    card, shared = p.read_gpu_memory()
+    assert shared.shared_memory
+    assert shared.index == 1
     assert card.vram_available == 20 * 1024**2
     assert runner.call_args.kwargs["timeout"] == 5
-    runner.return_value.stdout = "4, 10\n4, 2"
+    runner.side_effect = [
+        runner.return_value,
+        subprocess.CompletedProcess([], 0, "GPU-a, 4, 10\nGPU-a, 4, 2"),
+    ]
     assert p.read_process_memory() == {4: 12 * 1024**2}
+    runner.side_effect = None
     runner.return_value.returncode = 9
     assert p.read_gpu_memory() == ()
     runner.side_effect = subprocess.TimeoutExpired("query", 1)
@@ -166,3 +172,17 @@ def test_recursive_membership_and_removal(tmp_path: Path) -> None:
     assert p.scope_pids("/job") == (20, 21, 22)
     with pytest.raises(ProbeError):
         p.is_drained("/missing")
+
+
+def test_missing_usage_is_not_a_removed_scope(proc: Path, tmp_path: Path) -> None:
+    from ballastd.errors import ScopeGone  # noqa: PLC0415
+
+    groups = CgroupV2Probe(tmp_path, proc)
+    put(tmp_path / "cgroup.controllers", "memory")
+    put(tmp_path / "job/cgroup.events", "populated 0")
+    put(tmp_path / "job/cgroup.procs", "")
+    with pytest.raises(ProbeError) as exc:
+        groups.read_workload_usage("job", "/job")
+    assert not isinstance(exc.value, ScopeGone)
+    with pytest.raises(ScopeGone):
+        groups.read_workload_usage("gone", "/gone")

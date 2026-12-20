@@ -2,8 +2,9 @@
 
 A lease's bound process is identified by ``(boot_id, pid, start_time_ticks)``
 and its cgroup. It is an *orphan* if the host rebooted since it was bound, the
-PID is gone, the PID now belongs to a different process (recycled: different
-start time), or the process left its cgroup.
+PID is gone or a zombie (it exited; only its exit status remains), the PID now
+belongs to a different process (recycled: different start time), or the
+process left its cgroup.
 """
 
 from __future__ import annotations
@@ -23,6 +24,10 @@ __all__ = [
     "ProcfsLiveness",
     "read_boot_id",
 ]
+
+
+#: ``/proc/<pid>/stat`` states of a process that has already exited.
+_EXITED = frozenset({"Z", "X", "x"})
 
 
 class ProcessStatus(StrEnum):
@@ -78,6 +83,8 @@ class ProcfsLiveness:
             return ProcessStatus.UNKNOWN
         if start_ticks != process.start_time_ticks:
             return ProcessStatus.RECYCLED
+        if rest[0] in _EXITED:
+            return ProcessStatus.DEAD  # zombie: exited, awaiting reaping
         try:
             cgroup_lines = (base / "cgroup").read_text(encoding="utf-8").splitlines()
         except FileNotFoundError:

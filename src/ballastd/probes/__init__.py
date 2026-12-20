@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ballastd.probes.cgroup_v2 import CgroupV2Probe
-from ballastd.probes.hardware import HardwareDetector, HardwareReport
+from ballastd.probes.hardware import AllGpus, HardwareDetector, HardwareReport
 from ballastd.probes.linux_uma import LinuxUMAProbe
 from ballastd.probes.nvml import NvmlProbe
 from ballastd.probes.protocol import (
@@ -12,6 +12,8 @@ from ballastd.probes.protocol import (
     DmemRegion,
     GpuMemory,
     GpuMemoryProbe,
+    GpuProcessMemory,
+    GpuProcessProbe,
     GpuVendor,
     MemInfo,
     MemInfoProbe,
@@ -26,12 +28,15 @@ from ballastd.probes.protocol import (
 from ballastd.probes.rocm_sysfs import RocmSysfsProbe
 
 __all__ = [
+    "AllGpus",
     "CgroupProbe",
     "CgroupV2Probe",
     "DmemProbe",
     "DmemRegion",
     "GpuMemory",
     "GpuMemoryProbe",
+    "GpuProcessMemory",
+    "GpuProcessProbe",
     "GpuVendor",
     "HardwareDetector",
     "HardwareReport",

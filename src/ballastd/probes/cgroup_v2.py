@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from ballastd.errors import ProbeError
+from ballastd.errors import ProbeError, ScopeGone
 from ballastd.lease import ProcessIdentity, validate_cgroup_path
 from ballastd.probes.linux_uma import LinuxUMAProbe, count, reading
 from ballastd.probes.protocol import DmemRegion, WorkloadUsage
@@ -75,15 +75,47 @@ class CgroupV2Probe:
             return count(self.file(cgroup_path, "memory.current").read_text().strip())
 
     def read_workload_usage(self, workload_id: str, cgroup_path: str) -> WorkloadUsage:
-        with reading("workload usage"):
-            return WorkloadUsage.model_validate(
-                {
-                    "workload_id": workload_id,
-                    "cgroup_path": cgroup_path,
-                    "usage": {"host": self.read_memory_current(cgroup_path)},
-                    "populated": self.is_populated(cgroup_path),
-                }
-            )
+        """``memory.current`` of the scope; :class:`ScopeGone` only on confirmed removal."""
+        try:
+            with reading("workload usage"):
+                return WorkloadUsage.model_validate(
+                    {
+                        "workload_id": workload_id,
+                        "cgroup_path": cgroup_path,
+                        "usage": {"host": self.read_memory_current(cgroup_path)},
+                        "populated": self.is_populated(cgroup_path),
+                    }
+                )
+        except ProbeError as exc:
+            try:
+                gone = self.scope_removed(cgroup_path)
+            except ProbeError:
+                gone = False
+            if gone:
+                raise ScopeGone(f"cgroup {cgroup_path} no longer exists") from exc
+            raise
+
+    def delegate_memory(self, group: str) -> None:
+        """Ensure ``group`` exists and enables the memory controller for its children.
+
+        Without it a workload scope has no ``memory.current`` and its usage can
+        never be observed (which fails every sweep closed).
+        """
+        with reading("cgroup delegation"):
+            self.path(group).mkdir(parents=True, exist_ok=True)
+            control = self.file(group, "cgroup.subtree_control")
+            if "memory" in control.read_text().split():
+                return
+            if "memory" not in self.file(group, "cgroup.controllers").read_text().split():
+                raise ProbeError(f"the memory controller is not delegated to {group}")
+            control.write_text("+memory")
+
+    def remove_scope(self, group: str) -> None:
+        """Remove an empty, unpopulated scope directory (cgroup files are virtual)."""
+        with reading("scope removal"):
+            if self.is_populated(group):
+                raise ProbeError(f"{group} is still populated")
+            self.path(group).rmdir()
 
     @property
     def available(self) -> bool:
@@ -128,6 +160,15 @@ class CgroupV2Probe:
             (group,) = [s[3:] for s in rows if s.startswith("0::")]
             self.path(group)
             return group
+
+    def group_of_pid(self, pid: int) -> str | None:
+        """The cgroup of ``pid``, or ``None`` if the process no longer exists."""
+        try:
+            return self.process_group_path(pid)
+        except ProbeError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError | ProcessLookupError):
+                return None
+            raise
 
     def identity(self, pid: int) -> ProcessIdentity:
         with reading("process identity"):

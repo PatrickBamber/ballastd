@@ -16,9 +16,11 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from ballastd.config import load_config
+from ballastd.config import DaemonConfig, DaemonOptions, load_config
 from ballastd.errors import BallastError
+from ballastd.lease import validate_cgroup_path
 from ballastd.probes import HardwareDetector, HardwareReport
+from ballastd.probes.protocol import GpuMemory
 from ballastd.store import DB_FILENAME, StateStore
 from ballastd.topology import PoolKind
 
@@ -77,6 +79,8 @@ def hardware_summary(report: HardwareReport) -> dict[str, Any]:
             {
                 "vendor": g.vendor.value,
                 "index": g.index,
+                "name": g.name,
+                "shared_memory": g.shared_memory,
                 "pci_bus_id": g.pci_bus_id,
                 "vram_total_bytes": g.vram_total,
                 "vram_used_bytes": g.vram_used,
@@ -88,17 +92,87 @@ def hardware_summary(report: HardwareReport) -> dict[str, Any]:
     }
 
 
-def _own_cgroup(proc_root: Path) -> str | None:
+def describe_gpu(gpu: GpuMemory) -> str:
+    label = f"{gpu.selector} {gpu.name}" if gpu.name else gpu.selector
+    if gpu.shared_memory:
+        return f"{label} (shared system memory)"
+    return f"{label} ({gpu.vram_total / _GIB:.1f}GiB VRAM)"
+
+
+_DELEGATION_HINT = (
+    "set [daemon] cgroup_parent to a cgroup subtree delegated to the daemon's user "
+    "(e.g. a systemd unit with Delegate=yes)"
+)
+
+
+def _words(path: Path) -> list[str] | None:
     try:
-        rows = (proc_root / "self/cgroup").read_text(encoding="utf-8").splitlines()
+        return path.read_text(encoding="utf-8").split()
     except OSError:
         return None
-    unified = [r[3:] for r in rows if r.startswith("0::")]
-    return unified[0] if unified else None
+
+
+def _check_delegation(cgroup_root: Path, parent: str) -> DoctorCheck:  # noqa: PLR0911
+    """Can the process driver create memory-accounted scopes under ``parent``?"""
+
+    def check(status: CheckStatus, detail: str) -> DoctorCheck:
+        return DoctorCheck("cgroup_delegation", status, detail)
+
+    try:
+        validate_cgroup_path(parent)
+    except ValueError as exc:
+        return check(CheckStatus.FAIL, f"invalid cgroup_parent {parent!r}: {exc}")
+    directory = cgroup_root / parent.lstrip("/")
+    if directory.is_dir():
+        if not os.access(directory, os.W_OK | os.X_OK):
+            return check(
+                CheckStatus.WARN, f"{parent} is not writable by this user; " + _DELEGATION_HINT
+            )
+        if "memory" in (_words(directory / "cgroup.subtree_control") or []):
+            return check(CheckStatus.OK, f"{parent} is writable and delegates memory accounting")
+        if "memory" not in (_words(directory / "cgroup.controllers") or []):
+            return check(
+                CheckStatus.WARN,
+                f"the memory controller is not available in {parent}; " + _DELEGATION_HINT,
+            )
+        if _words(directory / "cgroup.procs"):
+            return check(
+                CheckStatus.WARN,
+                f"{parent} has member processes, so memory accounting cannot be enabled for "
+                "workload scopes (cgroup v2 no-internal-processes rule); use an empty subtree",
+            )
+        return check(CheckStatus.OK, f"{parent} is writable; memory accounting will be enabled")
+    ancestor = directory.parent
+    while ancestor != cgroup_root and not ancestor.is_dir():
+        ancestor = ancestor.parent
+    shown = "/" + str(ancestor.relative_to(cgroup_root)).removeprefix(".")
+    if not ancestor.is_dir() or not os.access(ancestor, os.W_OK | os.X_OK):
+        return check(
+            CheckStatus.WARN,
+            f"{parent} does not exist and {shown} is not writable by this user; "
+            + _DELEGATION_HINT,
+        )
+    if "memory" not in (_words(ancestor / "cgroup.subtree_control") or []):
+        return check(
+            CheckStatus.WARN,
+            f"{parent} does not exist and {shown} does not delegate the memory controller; "
+            + _DELEGATION_HINT,
+        )
+    return check(CheckStatus.OK, f"{parent} will be created under writable {shown}")
+
+
+def _config_error(exc: BallastError | ValidationError) -> str:
+    if isinstance(exc, ValidationError):
+        first = exc.errors(include_url=False)[0]
+        where = ".".join(str(part) for part in first["loc"]) or "<root>"
+        return f"{exc.error_count()} validation error(s); first: {where}: {first['msg']}"
+    return str(exc)
 
 
 def _check_state(db: Path) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
+    if db.is_symlink():
+        return [DoctorCheck("state_store", CheckStatus.FAIL, f"{db} is a symlink; refusing it")]
     if not db.exists():
         return [DoctorCheck("state_store", CheckStatus.OK, f"{db} not created yet")]
     try:
@@ -136,10 +210,13 @@ def run_doctor(  # noqa: PLR0912 - a flat list of independent checks
     detector: HardwareDetector | None = None,
     *,
     config_path: Path | None = None,
+    config: DaemonConfig | None = None,
     state_path: Path | None = None,
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> DoctorReport:
+    """Run every check. ``config`` (an already-loaded config, e.g. the daemon's own)
+    takes precedence over ``config_path``."""
     checks: list[DoctorCheck] = []
     detector = detector or HardwareDetector(proc_root)
     report: HardwareReport | None = None
@@ -152,9 +229,7 @@ def run_doctor(  # noqa: PLR0912 - a flat list of independent checks
         pools = ", ".join(f"{p.id}={p.capacity_bytes / _GIB:.1f}GiB" for p in report.topology.pools)
         kind = "unified memory (UMA)" if report.topology.is_unified else "discrete GPU (split)"
         checks.append(DoctorCheck("memory", CheckStatus.OK, f"{kind}: {pools}"))
-        gpus = ", ".join(
-            f"{g.vendor.value}:{g.index} ({g.vram_total / _GIB:.1f}GiB)" for g in report.gpus
-        )
+        gpus = ", ".join(describe_gpu(g) for g in report.gpus)
         checks.append(DoctorCheck("gpus", CheckStatus.OK, gpus or "none detected"))
         checks.append(
             DoctorCheck("psi", CheckStatus.OK, "memory PSI readable")
@@ -181,49 +256,46 @@ def run_doctor(  # noqa: PLR0912 - a flat list of independent checks
         )
         checks.extend(DoctorCheck("detector", CheckStatus.WARN, w) for w in report.warnings)
 
-    own = _own_cgroup(proc_root)
-    if own is None:
-        checks.append(DoctorCheck("cgroup_delegation", CheckStatus.WARN, "own cgroup unknown"))
-    else:
-        directory = cgroup_root / own.lstrip("/")
-        if os.access(directory, os.W_OK):
-            checks.append(DoctorCheck("cgroup_delegation", CheckStatus.OK, f"{own} is writable"))
-        else:
-            checks.append(
-                DoctorCheck(
-                    "cgroup_delegation",
-                    CheckStatus.WARN,
-                    f"{own} is not writable; the process driver needs a delegated subtree "
-                    "(e.g. a systemd unit with Delegate=yes)",
-                )
-            )
-
-    if config_path is not None:
+    cfg = config
+    if cfg is None and config_path is not None:
         try:
             cfg = load_config(config_path)
         except (BallastError, ValidationError) as exc:
-            checks.append(DoctorCheck("config", CheckStatus.FAIL, str(exc).splitlines()[0]))
-        else:
-            checks.append(
-                DoctorCheck("config", CheckStatus.OK, f"{len(cfg.workloads)} workload profile(s)")
+            checks.append(DoctorCheck("config", CheckStatus.FAIL, _config_error(exc)))
+
+    options = cfg.daemon if cfg is not None else DaemonOptions()
+    if options.driver == "process":
+        checks.append(_check_delegation(cgroup_root, options.cgroup_parent))
+    else:
+        checks.append(
+            DoctorCheck(
+                "cgroup_delegation",
+                CheckStatus.OK,
+                f"not needed by the {options.driver!r} driver",
             )
-            if report is not None:
-                detected = {p.kind: p.capacity_bytes for p in report.topology.pools}
-                for pool in cfg.topology.pools:
-                    if pool.kind is PoolKind.VRAM:
-                        continue
-                    host_bytes = detected.get(PoolKind.UNIFIED) or detected.get(PoolKind.RAM)
-                    if host_bytes is not None and pool.capacity_bytes > host_bytes:
-                        checks.append(
-                            DoctorCheck(
-                                "config_capacity",
-                                CheckStatus.WARN,
-                                f"pool {pool.id} declares {pool.capacity_bytes} bytes; host has "
-                                f"{host_bytes}",
-                            )
+        )
+
+    if cfg is not None:
+        checks.append(
+            DoctorCheck("config", CheckStatus.OK, f"{len(cfg.workloads)} workload profile(s)")
+        )
+        if report is not None:
+            detected = {p.kind: p.capacity_bytes for p in report.topology.pools}
+            for pool in cfg.topology.pools:
+                if pool.kind is PoolKind.VRAM:
+                    continue
+                host_bytes = detected.get(PoolKind.UNIFIED) or detected.get(PoolKind.RAM)
+                if host_bytes is not None and pool.capacity_bytes > host_bytes:
+                    checks.append(
+                        DoctorCheck(
+                            "config_capacity",
+                            CheckStatus.WARN,
+                            f"pool {pool.id} declares {pool.capacity_bytes} bytes; host has "
+                            f"{host_bytes}",
                         )
-            if state_path is None:
-                state_path = Path(cfg.state_dir) / DB_FILENAME
+                    )
+        if state_path is None:
+            state_path = Path(cfg.state_dir) / DB_FILENAME
     if state_path is not None:
         checks.extend(_check_state(state_path))
 

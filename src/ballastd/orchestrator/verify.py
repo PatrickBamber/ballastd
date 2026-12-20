@@ -28,13 +28,14 @@ class ReleaseCheck:
     alive: bool | None
     """Main process alive per the driver (``None``: driver could not tell)."""
     drained: bool | None
-    """Cgroup drained per the driver (``None``: driver does not know this process)."""
+    """Cgroup drained per the driver (``None``: the driver could not tell)."""
     populated: bool | None
     """Cgroup populated per the probe (``None``: probe failed)."""
 
     @property
     def verified(self) -> bool:
-        return self.alive is False and self.drained is not False and self.populated is False
+        """Every source positively agrees; any unknown answer fails closed."""
+        return self.alive is False and self.drained is True and self.populated is False
 
 
 class ReleaseVerifier:
@@ -46,11 +47,11 @@ class ReleaseVerifier:
         """Synchronous; call off the event loop."""
         try:
             alive: bool | None = self._driver.is_alive(process)
-        except BallastError:
+        except (BallastError, OSError):
             alive = None
         try:
             drained: bool | None = self._driver.is_drained(process)
-        except BallastError:
+        except (BallastError, OSError):
             drained = None
         try:
             populated: bool | None = self._cgroups.is_populated(process.cgroup_path)

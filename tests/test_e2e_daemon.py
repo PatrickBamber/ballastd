@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -69,6 +70,7 @@ def write_config(directory: Path, marker: str) -> Path:
         )
     text = (
         'state_dir = "state"\n'
+        "[policies.beta]\nevictable = false\n"
         "[daemon]\n"
         'driver = "demo"\n'
         "sweep_interval_s = 0.2\n"
@@ -136,7 +138,7 @@ class Daemon:
     directory: Path
     config: Path
     env: dict[str, str] = field(default_factory=dict)
-    port: int = field(default_factory=free_port)
+    port: int = 0
     proc: subprocess.Popen[bytes] | None = None
     starts: int = 0
 
@@ -155,7 +157,7 @@ class Daemon:
     def client(self, token: str | None = None) -> BallastClient:
         return BallastClient(self.url, token=token, timeout=60)
 
-    def start(self) -> None:
+    def start(self, *, uds_only: bool = False) -> None:
         self.starts += 1
         log = (self.directory / f"daemon-{self.starts}.log").open("wb")
         self.proc = subprocess.Popen(  # noqa: S603 - our own CLI
@@ -165,8 +167,7 @@ class Daemon:
                 "--config",
                 str(self.config),
                 "--demo",
-                "--port",
-                str(self.port),
+                *(["--no-tcp"] if uds_only else ["--port", "0"]),
                 "--uds",
                 str(self.uds),
                 "--log-level",
@@ -177,14 +178,23 @@ class Daemon:
             env={**os.environ, **self.env},
         )
         log.close()
-        probe = self.client(MUTATE if self.env else None)
+        probe = BallastClient(uds=str(self.uds), timeout=2)
 
         def healthy() -> bool:
             assert self.proc is not None
             if self.proc.poll() is not None:
                 raise AssertionError(f"daemon exited early:\n{self.log()}")
             try:
-                return probe.request("GET", "/health").status == 200
+                if probe.request("GET", "/health").status != 200:
+                    return False
+                if uds_only:
+                    return True
+                output = (self.directory / f"daemon-{self.starts}.log").read_text()
+                match = re.search(r"listening on http://127[.]0[.]0[.]1:(\d+)", output)
+                if not match:
+                    return False
+                self.port = int(match[1])
+                return True
             except DaemonUnreachable:
                 return False
 
@@ -380,6 +390,14 @@ def test_refuses_non_loopback_bind_without_auth(tmp_path: Path, marker: str) -> 
         )
         assert result.returncode == 2, result.stderr
         assert "refusing to bind" in result.stderr
+    refused = subprocess.run(  # noqa: S603
+        [*BALLAST, "mcp", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "0"],
+        env=env,
+        timeout=10,
+        capture_output=True,
+        check=False,
+    )
+    assert refused.returncode == 2
     assert not (tmp_path / "state").exists()  # failed closed before touching state
     with socket.socket() as s:
         assert s.connect_ex(("127.0.0.1", port)) != 0  # nothing listening
@@ -420,6 +438,7 @@ def test_mcp_stdio(auth_daemon: Daemon) -> None:
         text=True,
         env={**os.environ, "BALLAST_TOKEN": MUTATE},
     )
+    messages.append(_rpc(7, "tools/call", {"name": "doctor"}))
     assert proc.stdin is not None
     assert proc.stdout is not None
     replies: dict[int, Any] = {}
@@ -429,6 +448,8 @@ def test_mcp_stdio(auth_daemon: Daemon) -> None:
         if "id" in msg:
             reply = json.loads(proc.stdout.readline())
             replies[reply["id"]] = reply
+    checks = replies[7]["result"]["structuredContent"]["checks"]
+    assert {"config", "state_store"} <= {c["name"] for c in checks}
     lease = replies[5]["result"]["structuredContent"]["lease"]
     release = _rpc(
         6,
@@ -492,7 +513,8 @@ def test_mcp_streamable_http(auth_daemon: Daemon) -> None:
     assert released["result"]["structuredContent"]["state"] == "stopped"
 
     # Standalone streamable-http MCP proxy in front of the daemon.
-    port = free_port()
+    proxy_log = auth_daemon.directory / "proxy.log"
+    log = proxy_log.open("wb")
     proxy = subprocess.Popen(  # noqa: S603
         [
             *BALLAST,
@@ -502,21 +524,29 @@ def test_mcp_streamable_http(auth_daemon: Daemon) -> None:
             "--url",
             auth_daemon.url,
             "--port",
-            str(port),
+            "0",
         ],
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=log,
         env={
             **{k: v for k, v in os.environ.items() if not k.startswith("BALLASTD_")},
             "BALLAST_TOKEN": READ,
         },
     )
+    log.close()
     try:
-        proxy_url = f"http://127.0.0.1:{port}/mcp"
+        proxy_url = ""
 
         def up() -> bool:
-            with socket.socket() as s:
-                return s.connect_ex(("127.0.0.1", port)) == 0
+            nonlocal proxy_url
+            output = proxy_log.read_text()
+            if proxy.poll() is not None:
+                raise AssertionError(f"proxy exited early: {output}")
+            match = re.search(r"Uvicorn running on (http://127[.]0[.]0[.]1:\d+)", output)
+            if not match:
+                return False
+            proxy_url = match[1] + "/mcp"
+            return True
 
         wait_for(up, 30, "mcp proxy")
         status, reply = raw_post(
@@ -572,6 +602,7 @@ def test_sigkill_restart_recovers_without_leaks(daemon: Daemon, marker: str) -> 
     wait_for(lambda: not pid_alive(beta_pid), 10, "beta death")
 
     daemon.start()
+    api = daemon.client()
     after = api.call("GET", "/status")
     outcomes = {a["workload_id"]: (a["outcome"], a["state"]) for a in after["recovery"]}
     assert outcomes == {
@@ -588,6 +619,7 @@ def test_sigkill_restart_recovers_without_leaks(daemon: Daemon, marker: str) -> 
     # Second crash while idle-free: restart is idempotent.
     daemon.kill9()
     daemon.start()
+    api = daemon.client()
     again = api.call("GET", "/status")
     assert again["recovery"][0]["outcome"] == "adopted"
     assert again["pools"][0]["debt_bytes"] == 20 * GIB
@@ -629,3 +661,45 @@ def test_init_detect_and_doctor_are_read_only(tmp_path: Path) -> None:
     assert report["ok"] == (doctor.returncode == 0)
     # Read-only: nothing besides the file we wrote ourselves appeared.
     assert sorted(p.name for p in tmp_path.iterdir()) == ["detected.toml"]
+
+
+def test_profiles_eviction_and_live_reaping(daemon: Daemon) -> None:
+    api = daemon.client()
+    assert {p["name"] for p in api.call("GET", "/profiles")} == {"alpha", "beta", "gamma"}
+    owner = {"owner": "agent"}
+    alpha = api.call("POST", "/profiles/alpha/activate", owner)
+    beta = api.call("POST", "/profiles/beta/activate", owner)
+    gamma = api.call("POST", "/profiles/gamma/activate", owner)
+    assert gamma["evicted"] == [alpha["workload_id"]]
+    assert not pid_alive(alpha["lease"]["pid"])
+    api.call("POST", f"/workloads/{gamma['workload_id']}/stop", {})
+    other = api.call("POST", "/profiles/beta/activate", owner)
+    assert ballast("plan", "gamma", "--url", daemon.url).returncode == 1
+    for active in (beta, other):
+        stopped = api.call("POST", f"/workloads/{active['workload_id']}/stop", {})
+        assert stopped["state"] == "stopped"
+    for key in ("ttl_s", "idle_ttl_s"):
+        active = api.call("POST", "/profiles/alpha/activate", {**owner, key: 0.5})
+        lease_id = active["lease"]["lease_id"]
+        renewed = api.call("POST", f"/leases/{lease_id}/renew", owner)
+        assert renewed["lease_id"] == lease_id
+        wait_for(lambda: not api.call("GET", "/leases"), 5, "lease expiry")
+        assert not pid_alive(active["lease"]["pid"])
+    lost = ballast(
+        "run", "beta", "--url", daemon.url, "--ttl", "0.4", "--renew-every", "0.1", timeout=10
+    )
+    assert lost.returncode == 7, lost.stderr
+    wait_for(lambda: not api.call("GET", "/leases"), 5, "expired lease cleanup")
+
+
+def test_uds_only_and_calibrate(tmp_path: Path, marker: str) -> None:
+    daemon = Daemon(tmp_path, write_config(tmp_path, marker))
+    try:
+        daemon.start(uds_only=True)
+        assert daemon.uds.stat().st_mode & 0o777 == 0o600
+        assert ballast("status", "--uds", str(daemon.uds)).returncode == 0
+        report = ballast("calibrate", "--config", str(daemon.config), "--samples", "1", "--json")
+        assert report.returncode == 0, report.stderr
+        assert json.loads(report.stdout)["pools"][0]["pool"] == "unified"
+    finally:
+        daemon.stop()

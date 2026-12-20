@@ -34,7 +34,6 @@ from pathlib import Path
 from ballastd.errors import (
     StateStoreCorrupt,
     StateStoreError,
-    StateStoreMissing,
     StateStoreSchemaMismatch,
     StateStoreUnavailable,
 )
@@ -45,7 +44,13 @@ from ballastd.store.schema import (
     SchemaRow,
     schema_rows,
 )
-from ballastd.store.sqlite import StateStore, _classify
+from ballastd.store.sqlite import (
+    StateStore,
+    check_db_file,
+    classify_sqlite_error,
+    require_identity,
+    validate_contents,
+)
 
 __all__ = [
     "LEGACY_OWNER",
@@ -57,8 +62,6 @@ __all__ = [
     "open_store",
     "snapshot_schema",
 ]
-
-_SQLITE_MAGIC = b"SQLite format 3\x00"
 
 #: Owner recorded for v1 workloads that hold no lease (v1 kept owners only on leases).
 LEGACY_OWNER = "legacy"
@@ -224,20 +227,6 @@ def _plan(current: int, target: int, migrations: Sequence[Migration]) -> tuple[M
     return tuple(steps)
 
 
-def _check_header(path: Path) -> None:
-    try:
-        if not path.exists():
-            raise StateStoreMissing(f"state store {path} does not exist")
-        if not path.is_file():
-            raise StateStoreCorrupt(f"state store {path} is not a regular file")
-        with path.open("rb") as fh:
-            header = fh.read(len(_SQLITE_MAGIC))
-    except OSError as exc:
-        raise StateStoreUnavailable(f"cannot read state store {path}: {exc}") from exc
-    if header != _SQLITE_MAGIC:
-        raise StateStoreCorrupt(f"state store {path} is not an SQLite database")
-
-
 def _scalar(conn: sqlite3.Connection, sql: str) -> object:
     row = conn.execute(sql).fetchone()
     return None if row is None else row[0]
@@ -262,14 +251,17 @@ def migrate(
 
     A store already at ``target`` is left untouched (no write transaction).
     """
-    _check_header(path)
+    identity = check_db_file(path)
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, isolation_level=None)
+        conn = sqlite3.connect(
+            f"{path.absolute().as_uri()}?mode=rw", uri=True, isolation_level=None
+        )
+        require_identity(path, identity)
         conn.execute("PRAGMA busy_timeout = 5000")
         return _run(conn, path, target, migrations)
     except sqlite3.Error as exc:
-        raise _classify(exc, f"migrating {path}") from exc
+        raise classify_sqlite_error(exc, f"migrating {path}") from exc
     except OverflowError as exc:  # pragma: no cover - defensive
         raise StateStoreCorrupt(f"migrating {path}: value out of range") from exc
     finally:
@@ -321,7 +313,7 @@ def _run(
         _integrity(conn, path)
         if target == SCHEMA_VERSION:
             # Full row-level and lifecycle validation of the result, before COMMIT.
-            StateStore(conn, path, read_only=False)._validate_contents(conn)
+            validate_contents(conn, path)
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:

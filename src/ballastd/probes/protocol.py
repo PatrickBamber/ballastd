@@ -38,6 +38,7 @@ from pydantic.types import Strict
 
 from ballastd.lease import CgroupPath
 from ballastd.strict import ByteCount, FrozenMap, Identifier, SafeText, StrictModel, enum_input
+from ballastd.topology import normalize_device
 
 __all__ = [
     "CgroupProbe",
@@ -45,6 +46,8 @@ __all__ = [
     "DmemRegion",
     "GpuMemory",
     "GpuMemoryProbe",
+    "GpuProcessMemory",
+    "GpuProcessProbe",
     "GpuVendor",
     "MemInfo",
     "MemInfoProbe",
@@ -108,6 +111,11 @@ class GpuMemory(StrictModel):
     index: _Count
     uuid: SafeText | None = None
     pci_bus_id: SafeText | None = None
+    name: SafeText | None = None
+    """Marketing name (e.g. ``NVIDIA GB10``), when the driver reports one."""
+    shared_memory: bool = False
+    """Unified-memory GPU (e.g. NVIDIA GB10): no dedicated VRAM, it allocates from
+    system memory. Its ``vram_*`` counters are then all zero by definition."""
     vram_total: ByteCount
     vram_used: ByteCount
     vram_reserved: ByteCount = 0
@@ -125,12 +133,40 @@ class GpuMemory(StrictModel):
             raise ValueError("gtt_total and gtt_used must be given together")
         if self.gtt_total is not None and self.vendor is not GpuVendor.AMD:
             raise ValueError("gtt counters are AMD-only")
+        if self.shared_memory and (self.vram_total or self.vram_used or self.vram_reserved):
+            raise ValueError("a shared-memory GPU has no dedicated VRAM counters")
         return self
 
     @property
     def vram_available(self) -> int:
         """VRAM a new allocation could still obtain (excludes driver reservation)."""
         return self.vram_total - self.vram_reserved - self.vram_used
+
+    @property
+    def selector(self) -> str:
+        """Canonical ``vendor:index`` device selector."""
+        return f"{self.vendor.value}:{self.index}"
+
+    def selectors(self) -> frozenset[str]:
+        """Every normalised selector naming this device (``vendor:index``, UUID, PCI id)."""
+        names = {normalize_device(self.selector)}
+        if self.uuid is not None:
+            names.add(normalize_device(self.uuid))
+        if self.pci_bus_id is not None:
+            names.add(normalize_device(self.pci_bus_id))
+        return frozenset(names)
+
+    def matches(self, selector: str) -> bool:
+        return normalize_device(selector) in self.selectors()
+
+
+class GpuProcessMemory(StrictModel):
+    """Device memory one process holds on one GPU, at one instant."""
+
+    vendor: Annotated[GpuVendor, Field(strict=False), BeforeValidator(enum_input)]
+    index: _Count
+    pid: Annotated[int, Strict(), Field(gt=0)]
+    used_bytes: ByteCount
 
 
 class DmemRegion(StrictModel):
@@ -171,6 +207,13 @@ class GpuMemoryProbe(Protocol):
 
 
 @runtime_checkable
+class GpuProcessProbe(Protocol):
+    def read_gpu_process_memory(self) -> tuple[GpuProcessMemory, ...]:
+        """Per-device, per-process device memory (one row per process per GPU)."""
+        ...
+
+
+@runtime_checkable
 class DmemProbe(Protocol):
     def discover_dmem_regions(self) -> tuple[DmemRegion, ...]:
         """Regions from ``dmem.capacity``; empty if the kernel lacks the dmem controller."""
@@ -180,7 +223,12 @@ class DmemProbe(Protocol):
 @runtime_checkable
 class WorkloadUsageProbe(Protocol):
     def read_workload_usage(self, workload_id: str, cgroup_path: str) -> WorkloadUsage:
-        """Usage of every process in the workload's cgroup, attributed to memory domains."""
+        """Usage of every process in the workload's cgroup, attributed to memory domains.
+
+        Raises :class:`~ballastd.errors.ScopeGone` only when the cgroup verifiably
+        no longer exists; any other failure is a :class:`~ballastd.errors.ProbeError`
+        and must never be read as zero usage.
+        """
         ...
 
 

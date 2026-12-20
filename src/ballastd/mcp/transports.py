@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response
 
 from ballastd.api.auth import AuthConfig
-from ballastd.api.server import ApiError, error_body, mcp_endpoint
+from ballastd.api.server import AuthGate, install_error_handlers, mcp_endpoint
 from ballastd.mcp.server import McpServer, parse_error_response
 
 __all__ = ["create_mcp_app", "run_stdio"]
@@ -20,15 +20,18 @@ __all__ = ["create_mcp_app", "run_stdio"]
 async def run_stdio(
     server: McpServer, stdin: IO[str] | None = None, stdout: IO[str] | None = None
 ) -> None:
-    """Serve MCP over stdio: one JSON-RPC message per line; logs go to stderr only."""
+    """Serve MCP over stdio: one JSON-RPC message per line; logs go to stderr only.
+
+    Each message is handled in its own task, so a long ``acquire_lease`` never
+    blocks ``ping`` or ``get_status``; replies are written whole, one per line,
+    under a lock. On EOF every in-flight request finishes before returning.
+    """
     reader = stdin or sys.stdin
     writer = stdout or sys.stdout
-    while True:
-        line = await asyncio.to_thread(reader.readline)
-        if not line:
-            return
-        if not line.strip():
-            continue
+    write_lock = asyncio.Lock()
+    pending: set[asyncio.Task[None]] = set()
+
+    async def answer(line: str) -> None:
         try:
             message = json.loads(line)
         except ValueError as exc:
@@ -36,21 +39,29 @@ async def run_stdio(
         else:
             reply = await server.handle(message)
         if reply is not None:
-            writer.write(json.dumps(reply, separators=(",", ":")) + "\n")
-            writer.flush()
+            text = json.dumps(reply, separators=(",", ":")) + "\n"
+            async with write_lock:
+                writer.write(text)
+                writer.flush()
+
+    while True:
+        line = await asyncio.to_thread(reader.readline)
+        if not line:
+            break
+        if not line.strip():
+            continue
+        task = asyncio.create_task(answer(line))
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 def create_mcp_app(server: McpServer, auth: AuthConfig) -> FastAPI:
     """A standalone app exposing only ``/mcp`` (tools proxy to the daemon)."""
     app = FastAPI(title="ballastd-mcp", docs_url=None, redoc_url=None, openapi_url=None)
-
-    @app.exception_handler(ApiError)
-    async def _api_error(_: Request, exc: ApiError) -> Response:
-        from fastapi.responses import JSONResponse  # noqa: PLC0415
-
-        return JSONResponse(
-            error_body(exc.code, exc.message), status_code=exc.status, headers=exc.headers
-        )
+    app.add_middleware(AuthGate, auth=auth)
+    install_error_handlers(app)
 
     @app.api_route("/mcp", methods=["GET", "POST", "DELETE"], include_in_schema=False)
     async def mcp_route(request: Request) -> Response:

@@ -1,4 +1,11 @@
-"""NVIDIA snapshots. Process memory is summed across devices by PID."""
+"""NVIDIA snapshots.
+
+Unified-memory GPUs (e.g. the GB10 of DGX Spark) have no dedicated VRAM:
+NVML refuses ``nvmlDeviceGetMemoryInfo`` and ``nvidia-smi`` reports every
+memory counter as ``[N/A]``. Such a GPU is still reported, flagged
+``shared_memory`` with zero VRAM counters, so inventory (``doctor``,
+``init --detect``) shows it without inventing a VRAM pool.
+"""
 
 import csv
 import importlib
@@ -9,9 +16,17 @@ from typing import Any
 
 from ballastd.errors import ProbeError
 from ballastd.probes.linux_uma import count, reading
-from ballastd.probes.protocol import GpuMemory, GpuVendor
+from ballastd.probes.protocol import GpuMemory, GpuProcessMemory, GpuVendor
 
 _MIB = 1024**2
+#: ``nvidia-smi`` spellings of a counter the device does not have.
+_UNAVAILABLE = frozenset({"[N/A]", "N/A", "[Not Supported]", "Not Supported"})
+
+
+def _text(value: Any) -> str | None:
+    if isinstance(value, bytes):
+        value = value.decode()
+    return value.strip() or None if isinstance(value, str) else None
 
 
 class NvmlProbe:
@@ -69,13 +84,23 @@ class NvmlProbe:
         cards = []
 
         def collect(api: Any, handle: Any, index: int) -> None:
-            info = api.nvmlDeviceGetMemoryInfo(handle, version=api.nvmlMemory_v2)
-            uuid = api.nvmlDeviceGetUUID(handle)
+            uuid = _text(api.nvmlDeviceGetUUID(handle))
+            try:
+                name = _text(api.nvmlDeviceGetName(handle))
+            except api.NVMLError:
+                name = None
+            try:
+                info = api.nvmlDeviceGetMemoryInfo(handle, version=api.nvmlMemory_v2)
+            except api.NVMLError_NotSupported:
+                # No dedicated framebuffer: a unified-memory GPU (e.g. GB10).
+                cards.append(_shared(index, uuid, name))
+                return
             cards.append(
                 GpuMemory(
                     vendor=GpuVendor.NVIDIA,
                     index=index,
-                    uuid=uuid.decode() if isinstance(uuid, bytes) else uuid,
+                    uuid=uuid,
+                    name=name,
                     vram_total=info.total,
                     vram_reserved=info.reserved,
                     vram_used=info.total - info.free - info.reserved,
@@ -87,18 +112,23 @@ class NvmlProbe:
                 return tuple(cards)
             cards.clear()
             for row in self._query(
-                "gpu=index,uuid,memory.total,memory.used,memory.free,memory.reserved"
+                "gpu=index,uuid,memory.total,memory.used,memory.free,memory.reserved,name"
             ):
-                idx, uuid, total, used, free, reserved = row
-                if total in ("[N/A]", "N/A"):
+                idx, uuid, total, used, free, reserved, *rest = row
+                # The name is last so a comma inside it cannot shift the counters.
+                name = ",".join(rest).strip() or None
+                if total in _UNAVAILABLE:
+                    cards.append(_shared(count(idx), uuid, name))
                     continue
-                size, busy, available, held = map(count, (total, used, free, reserved))
+                held = 0 if reserved in _UNAVAILABLE else count(reserved)
+                size, busy, available = map(count, (total, used, free))
                 # Independent MiB rounding must never inflate available bytes.
                 cards.append(
                     GpuMemory(
                         vendor=GpuVendor.NVIDIA,
                         index=count(idx),
                         uuid=uuid,
+                        name=name,
                         vram_total=size * _MIB,
                         vram_used=max(busy, size - held - available) * _MIB,
                         vram_reserved=held * _MIB,
@@ -106,20 +136,50 @@ class NvmlProbe:
                 )
             return tuple(cards)
 
-    def read_process_memory(self) -> dict[int, int]:
-        usage: dict[int, int] = {}
+    def read_gpu_process_memory(self) -> tuple[GpuProcessMemory, ...]:
+        """Device memory per process *per GPU* (a process on two GPUs yields two rows).
+
+        An unknown per-process figure (``[N/A]``, ``None``) raises: it must never
+        be read as zero usage.
+        """
+        rows: list[GpuProcessMemory] = []
 
         def collect(api: Any, handle: Any, index: int) -> None:
             for entry in api.nvmlDeviceGetComputeRunningProcesses(handle):
                 if entry.usedGpuMemory is None:
                     raise ProbeError("compute memory unavailable")
-                usage[entry.pid] = usage.get(entry.pid, 0) + entry.usedGpuMemory
+                rows.append(_process_row(index, entry.pid, entry.usedGpuMemory))
 
         with reading("NVIDIA processes"):
             if self._native(collect):
-                return usage
-            usage.clear()
-            for row in self._query("compute-apps=pid,used_gpu_memory"):
-                pid, mib = map(count, row)
-                usage[pid] = usage.get(pid, 0) + mib * _MIB
-            return usage
+                return tuple(rows)
+            rows.clear()
+            index_of = {g.uuid: g.index for g in self.read_gpu_memory() if g.uuid is not None}
+            for gpu_uuid, pid, mib in self._query("compute-apps=gpu_uuid,pid,used_memory"):
+                if gpu_uuid not in index_of:
+                    raise ProbeError("compute process on an unknown GPU")
+                rows.append(_process_row(index_of[gpu_uuid], count(pid), count(mib) * _MIB))
+            return tuple(rows)
+
+    def read_process_memory(self) -> dict[int, int]:
+        """Device memory per PID, summed across GPUs."""
+        usage: dict[int, int] = {}
+        for row in self.read_gpu_process_memory():
+            usage[row.pid] = usage.get(row.pid, 0) + row.used_bytes
+        return usage
+
+
+def _shared(index: int, uuid: str | None, name: str | None) -> GpuMemory:
+    return GpuMemory(
+        vendor=GpuVendor.NVIDIA,
+        index=index,
+        uuid=uuid,
+        name=name,
+        shared_memory=True,
+        vram_total=0,
+        vram_used=0,
+    )
+
+
+def _process_row(index: int, pid: int, used: int) -> GpuProcessMemory:
+    return GpuProcessMemory(vendor=GpuVendor.NVIDIA, index=index, pid=pid, used_bytes=used)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import socket
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -83,9 +84,15 @@ class BallastClient:
         token: str | None = None,
         timeout: float = 600.0,
     ) -> None:
+        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be a positive, finite number of seconds")
+        if uds is not None and not uds:
+            raise ValueError("the Unix socket path must not be empty")
         parts = urlsplit(url)
-        if uds is None and (parts.scheme not in ("http", "https") or not parts.hostname):
-            raise ValueError(f"invalid daemon URL {url!r}")
+        if uds is None:
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                raise ValueError(f"invalid daemon URL {url!r}")
+            _ = parts.port  # raises ValueError for a malformed or out-of-range port
         self._parts = parts
         self._uds = uds
         self._token = token
@@ -93,7 +100,7 @@ class BallastClient:
 
     @property
     def target(self) -> str:
-        return f"unix:{self._uds}" if self._uds else self._parts.geturl()
+        return f"unix:{self._uds}" if self._uds is not None else self._parts.geturl()
 
     def _connection(self) -> HTTPConnection:
         if self._uds is not None:
@@ -105,11 +112,11 @@ class BallastClient:
         headers = {"Accept": "application/json"}
         payload: bytes | None = None
         if body is not None:
-            payload = json.dumps(body).encode("utf-8")
+            payload = json.dumps(body, allow_nan=False).encode("utf-8")  # NaN is not JSON
             headers["Content-Type"] = "application/json"
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
-        prefix = "" if self._uds else self._parts.path.rstrip("/")
+        prefix = "" if self._uds is not None else self._parts.path.rstrip("/")
         conn = self._connection()
         try:
             conn.request(method, prefix + path, body=payload, headers=headers)

@@ -32,7 +32,18 @@ pool, while different discrete GPU pools start in parallel.
 
 If a store commit fails *after* the ledger was updated, memory and disk may
 disagree; the engine then marks itself inconsistent and refuses every further
-mutation (fail closed) until restarted through crash recovery.
+mutation (fail closed) until restarted through crash recovery. The same
+happens when a launch failed and the driver cannot prove its scope is empty:
+the row stays STARTING (charged) and recovery reconciles the scope.
+
+Usage attribution
+-----------------
+Observed usage is attributed by *physical pool*, not by domain name: usage a
+probe reports in a domain the workload is not charged in (e.g. cgroup ``host``
+memory of a GPU-only charge on a unified pool) counts against the workload's
+charged domain in the same pool. Usage in a pool the workload has no charge in
+is kept as *unattributed* and still blocks release verification, so real
+memory is never silently dropped.
 """
 
 from __future__ import annotations
@@ -46,18 +57,21 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import TypeVar
 
-from ballastd.drivers.protocol import Driver
+from ballastd.drivers.protocol import Driver, Finalizer, ScopeOwner
 from ballastd.errors import (
     BallastError,
     GateClosed,
     InvalidSweep,
+    LaunchRejected,
+    LeaseExpired,
     LedgerError,
     ProbeError,
     StaleObservation,
+    UnknownDomain,
     UnknownLease,
     UnknownWorkload,
 )
-from ballastd.lease import Lease, ProcessIdentity, check_release
+from ballastd.lease import Lease, ProcessIdentity, check_release, is_expired
 from ballastd.ledger import ChargeLedger, LedgerEntry, PoolHeadroom, ProbeSweep
 from ballastd.lifecycle import LAUNCHED_STATES, WorkloadState
 from ballastd.orchestrator.errors import (
@@ -65,6 +79,7 @@ from ballastd.orchestrator.errors import (
     EvictionFailed,
     InsufficientMemory,
     OrchestratorInconsistent,
+    ShuttingDown,
     StartFailed,
     UnknownSpec,
     WorkloadBusy,
@@ -80,7 +95,7 @@ from ballastd.orchestrator.sweep import SweepReading, SweepSource
 from ballastd.orchestrator.verify import ReleaseVerifier
 from ballastd.probes.protocol import CgroupProbe
 from ballastd.store.sqlite import StateStore, WorkloadRecord
-from ballastd.topology import PoolId
+from ballastd.topology import DomainId, PoolId, Topology
 from ballastd.workload import WorkloadSpec
 
 __all__ = [
@@ -147,6 +162,8 @@ class OrchestratorStatus:
     inconsistent: str | None = None
     unverified: Mapping[str, str] = field(default_factory=dict)
     """Workloads whose last stop attempt could not verify release, with the reason."""
+    unattributed: Mapping[str, int] = field(default_factory=dict)
+    """Observed bytes per workload in pools it holds no charge in (blocks release)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +183,32 @@ def _retrieve(future: asyncio.Future[None]) -> None:
 
 def _default_id() -> str:
     return uuid.uuid4().hex[:12]
+
+
+def attribute_usage(
+    topology: Topology, charges: Mapping[DomainId, int], observed: Mapping[DomainId, int]
+) -> tuple[dict[DomainId, int], int]:
+    """Map observed per-domain usage onto charged domains by physical pool.
+
+    Returns ``(usage, unattributed)``: usage keyed only by charged domains (the
+    first charged domain of the same pool absorbs usage reported in a sibling
+    domain), and the bytes observed in pools the workload has no charge in.
+    """
+    charged_in: dict[PoolId, DomainId] = {}
+    for domain in sorted(charges):
+        charged_in.setdefault(topology.pool_of(domain), domain)
+    usage: dict[DomainId, int] = {}
+    unattributed = 0
+    for domain, amount in observed.items():
+        try:
+            target = domain if domain in charges else charged_in.get(topology.pool_of(domain))
+        except UnknownDomain:
+            target = None
+        if target is None:
+            unattributed += amount
+        else:
+            usage[target] = usage.get(target, 0) + amount
+    return usage, unattributed
 
 
 class Orchestrator:
@@ -201,10 +244,15 @@ class Orchestrator:
         self.config = config or OrchestratorConfig()
         self._clock = clock
         self._new_id = new_id
+        self._scopes = driver if isinstance(driver, ScopeOwner) else None
+        self._finalizer = driver if isinstance(driver, Finalizer) else None
         self._last_ns = 0
         self._inflight: set[str] = set()
         self._stops: dict[str, asyncio.Task[bool]] = {}
+        self._launches: set[asyncio.Task[None]] = set()
+        self._closing = False
         self._unverified: dict[str, str] = {}
+        self._unattributed: dict[str, int] = {}
         self._changed = asyncio.Event()
         self._sweep_lock = asyncio.Lock()
         self._in_critical = False
@@ -263,6 +311,7 @@ class Orchestrator:
             stopping=frozenset(self._stops),
             inconsistent=self._inconsistent,
             unverified=dict(self._unverified),
+            unattributed={w: b for w, b in self._unattributed.items() if b},
         )
 
     def plan(self, spec_name: str) -> EvictionPlan:
@@ -316,11 +365,13 @@ class Orchestrator:
 
     # -- observations ----------------------------------------------------------------
 
-    async def sweep(self) -> ProbeSweep:
+    async def sweep(self, *, verifying: tuple[str, ProcessIdentity] | None = None) -> ProbeSweep:
         """Read every pool and launched workload off-loop, then apply atomically."""
         async with self._sweep_lock:
             observed_at = self.now_ns()
             targets = self._sweep_targets()
+            if verifying is not None:
+                targets[verifying[0]] = verifying[1]
             reading = await asyncio.to_thread(self._sweeper.read, targets)
             return self._apply_reading(reading, observed_at)
 
@@ -333,12 +384,20 @@ class Orchestrator:
         return targets
 
     def _apply_reading(self, reading: SweepReading, observed_at: int) -> ProbeSweep:
+        topology = self._ledger.topology
         with self._critical():
             usage: dict[str, dict[str, int]] = {}
+            unattributed: dict[str, int] = {}
             for entry in self._ledger.entries():
-                if entry.state in LAUNCHED_STATES:
-                    raw = reading.usage.get(entry.workload_id, {})
-                    usage[entry.workload_id] = {d: b for d, b in raw.items() if d in entry.charges}
+                if entry.state not in LAUNCHED_STATES:
+                    continue
+                raw = reading.usage.get(entry.workload_id)
+                if raw is None:
+                    # Absence of a reading is not evidence of zero usage.
+                    raise ProbeError(f"probe sweep has no usage for {entry.workload_id}")
+                usage[entry.workload_id], unattributed[entry.workload_id] = attribute_usage(
+                    topology, entry.charges, raw
+                )
             try:
                 sweep = ProbeSweep(
                     self._ledger.generation + 1, observed_at, dict(reading.available), usage
@@ -346,6 +405,7 @@ class Orchestrator:
                 self._ledger.apply_sweep(sweep)
             except (InvalidSweep, StaleObservation, TypeError, ValueError) as exc:
                 raise ProbeError(f"probe sweep rejected: {exc}") from exc
+            self._unattributed = unattributed
         self._notify()
         return sweep
 
@@ -363,13 +423,17 @@ class Orchestrator:
     ) -> StartResult:
         """Admit (evicting if needed), start and verify readiness of a workload.
 
-        On any failure the request is rolled back: its reservation and charge
-        are released, its lease is dropped and the startup gate is freed.
+        Before launch, any failure or cancellation rolls the request back: its
+        reservation and charge are released, its lease is dropped and the
+        startup gate is freed. Once the startup gate admits it, the launch is
+        handed over to a task that runs to completion even if the caller is
+        cancelled (a process must never be orphaned): it ends RUNNING, or the
+        workload is stopped and credited only after *verified* release. If a
+        failed launch cannot be proven to have left nothing behind, the charge
+        is kept and the engine fails closed until recovery reconciles it.
         """
         spec = self.spec(spec_name)
-        self._require_consistent()
-        if self._guard is not None:
-            await asyncio.to_thread(self._guard.require_admission_safe)
+        await self._check_admission()
         wid = workload_id or f"{spec.name[:48]}-{self._new_id()}"
         lid = lease_id or f"lease-{self._new_id()}"
         now = self.now_ns()
@@ -399,11 +463,13 @@ class Orchestrator:
                     spec.idle_ttl_s if idle_ttl_s is None else idle_ttl_s,
                 )
             )
-            await self._await_startup_gate(wid)
+            await self._await_startup_gate(wid, lid)
             # From launch on, cancellation of the caller must not orphan a process:
             # the launch phase runs to completion (RUNNING or fully rolled back).
             handed_over = True
             launch = asyncio.ensure_future(self._launch_phase(wid, spec, lease))
+            self._launches.add(launch)
+            launch.add_done_callback(self._launches.discard)
             launch.add_done_callback(_retrieve)
             await asyncio.shield(launch)
         except BaseException:
@@ -417,6 +483,22 @@ class Orchestrator:
         current = self._store.get_lease(lid)
         assert current is not None  # noqa: S101 - RUNNING implies a lease
         return StartResult(wid, current, plan, evicted)
+
+    async def _check_admission(self) -> None:
+        self._require_open()
+        if self._guard is not None:
+            await asyncio.to_thread(self._guard.require_admission_safe)
+            self._require_open()
+
+    def _require_open(self) -> None:
+        self._require_consistent()
+        if self._closing:
+            raise ShuttingDown("the daemon is shutting down; no new workloads are admitted")
+
+    def _require_unexpired(self, lease_id: str) -> None:
+        lease = self._store.get_lease(lease_id)
+        if lease is None or is_expired(lease, now_ns=self.now_ns()):
+            raise LeaseExpired(f"lease {lease_id} expired before its workload started")
 
     def _rollback(self, wid: str) -> None:
         """Formal ``Close`` for a request that never launched: drop charge and lease."""
@@ -443,6 +525,7 @@ class Orchestrator:
         deadline = loop.time() + self.config.admission_timeout_s
         while True:
             await self.sweep()
+            await self._check_admission()
             lease = self._try_reserve(req)
             if lease is not None:
                 return lease, None, ()
@@ -487,6 +570,7 @@ class Orchestrator:
             raise EvictionFailed(f"{wid}: release of {', '.join(failed)} could not be verified")
         # EvictionDone: every victim verified released. Only now may the lease timer start.
         await self.sweep()
+        await self._check_admission()
         lease = self._try_reserve(req)
         if lease is None:
             raise GateClosed(self._ledger.admission_gate(wid))
@@ -544,18 +628,32 @@ class Orchestrator:
 
     # -- start ---------------------------------------------------------------------------
 
-    async def _await_startup_gate(self, wid: str) -> None:
-        """Formal ``Start``: wait for OneStartup and headroom >= floor on every pool."""
+    async def _await_startup_gate(self, wid: str, lease_id: str) -> None:
+        """Formal ``Start``: wait for OneStartup and headroom >= floor on every pool.
+
+        The reservation's lease is armed, so it is re-checked on every pass: an
+        expired reservation is cancelled instead of launched. If the request
+        waited since the thrash guard last passed, the guard is consulted again
+        right before starting (a verdict must not go stale behind a gate).
+        """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.config.admission_timeout_s
+        recheck_guard = False
         while True:
+            self._require_open()
+            self._require_unexpired(lease_id)
             decision = self._ledger.startup_gate(wid)
             if decision.allowed:
+                if recheck_guard and self._guard is not None:
+                    await asyncio.to_thread(self._guard.require_admission_safe)
+                    recheck_guard = False
+                    continue  # the gate may have closed while the guard ran
                 self._begin_start(wid)
                 return
             if loop.time() >= deadline:
                 raise AdmissionTimeout(f"startup gate still closed: {GateClosed(decision)}")
             await self._wait_change(self.config.poll_interval_s)
+            recheck_guard = self._guard is not None
             if decision.blocking:
                 await self.sweep()
 
@@ -572,8 +670,13 @@ class Orchestrator:
             try:
                 process = await asyncio.to_thread(self._driver.launch, wid, spec.launch)
             except Exception as exc:
-                # Nothing confirmed launched and no usage observed: no credit is granted.
-                self._finalize(wid, _S.FAILED)
+                # An arbitrary launch error says nothing about surviving workers.
+                if isinstance(exc, LaunchRejected) or await self._reclaim_scope(wid):
+                    self._finalize(wid, _S.FAILED)
+                elif self._inconsistent is None:
+                    self._inconsistent = (
+                        f"{wid}: launch failed and its scope could not be verified empty"
+                    )
                 raise StartFailed(f"{wid}: launch failed: {exc}") from exc
             try:
                 self._commit(
@@ -587,50 +690,106 @@ class Orchestrator:
                 await self._abort_unbound(wid, process)
                 raise StartFailed(f"{wid}: could not record launched process: {exc}") from exc
             ready, why = await self.check_ready(wid, process, spec.startup_timeout_s)
+            expired = False
             if ready:
-                self.mark_running(wid)
-                return
+                current = self._store.get_lease(lease.lease_id)
+                expired = current is None or is_expired(current, now_ns=self.now_ns())
+                if not expired:
+                    self.mark_running(wid)
+                    return
             self.mark_stopping(wid)
-            await self.stop_workload(wid, _S.FAILED)
+            await self.stop_workload(wid, _S.STOPPED if expired else _S.FAILED)
+            if expired:
+                raise LeaseExpired(f"{wid}: lease expired before the workload became ready")
             raise StartFailed(f"{wid}: {why}")
         finally:
             self._inflight.discard(wid)
             self._notify()
 
+    async def _reclaim_scope(self, wid: str) -> bool:
+        """Poll the driver's scope reclaim until the scope is verifiably empty."""
+        if self._scopes is None:
+            return False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.config.kill_timeout_s
+        while True:
+            try:
+                if await asyncio.to_thread(self._scopes.reclaim_scope, wid):
+                    await self.sweep()
+                    return True
+            except (BallastError, OSError):
+                pass
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(self.config.poll_interval_s)
+
     async def _abort_unbound(self, wid: str, process: ProcessIdentity) -> None:
         with suppress(BallastError):
             await asyncio.to_thread(self._driver.kill, process)
-        if await self._await_release(wid, process, self.config.kill_timeout_s):
+        verified = False
+        with suppress(BallastError):
+            verified = await self._await_release(wid, process, self.config.kill_timeout_s)
+        if verified:
             self._finalize(wid, _S.FAILED)
+            await self._release_driver_resources(process)
         elif self._inconsistent is None:
             self._inconsistent = f"{wid}: unrecorded process could not be stopped"
 
-    async def check_ready(
+    async def _release_driver_resources(self, process: ProcessIdentity) -> None:
+        """Best effort after a verified release: reap the child, remove the empty scope."""
+        if self._finalizer is not None:
+            with suppress(BallastError):
+                await asyncio.to_thread(self._finalizer.finalize, process)
+
+    async def check_ready(  # noqa: PLR0911
         self, wid: str, process: ProcessIdentity, timeout_s: float
     ) -> tuple[bool, str]:
-        """Poll liveness and the readiness check until ready, dead or timed out."""
+        """Poll liveness and the readiness check until ready, dead or timed out.
+
+        Every awaited check is bounded by the remaining time and a success that
+        lands after the deadline is rejected. (A check still running in its
+        worker thread cannot be interrupted; drivers bound their own I/O.)
+        """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
         detail = "readiness check never passed"
+
+        def timed_out(why: str) -> tuple[bool, str]:
+            return False, f"not ready within {timeout_s:g}s ({why})"
+
         while True:
+            if loop.time() >= deadline:
+                return timed_out(detail)
             try:
-                alive = await asyncio.to_thread(self._driver.is_alive, process)
-            except BallastError:
-                alive = False
+                alive = await asyncio.wait_for(
+                    asyncio.to_thread(self._driver.is_alive, process),
+                    max(0.0, deadline - loop.time()),
+                )
+            except TimeoutError:
+                return timed_out(f"{detail}, liveness check did not return")
+            except (BallastError, OSError) as exc:
+                detail = f"liveness check failed: {exc}"
+                await asyncio.sleep(min(self.config.poll_interval_s, deadline - loop.time()))
+                continue
             if not alive:
                 return False, "process exited before becoming ready"
             if self._readiness is None:
-                return True, "alive"
+                return (True, "alive") if loop.time() <= deadline else timed_out(detail)
             try:
-                ready = await asyncio.to_thread(self._readiness, wid, process)
+                ready = await asyncio.wait_for(
+                    asyncio.to_thread(self._readiness, wid, process),
+                    max(0.0, deadline - loop.time()),
+                )
+            except TimeoutError:
+                return timed_out(f"{detail}, readiness check did not return")
             except Exception as exc:  # noqa: BLE001 - a crashing probe means "not ready"
                 ready = False
                 detail = f"readiness check raised {type(exc).__name__}: {exc}"
+            if loop.time() > deadline:
+                return timed_out("readiness passed too late" if ready else detail)
             if ready:
                 return True, "ready"
-            if loop.time() >= deadline:
-                return False, f"not ready within {timeout_s:g}s ({detail})"
-            await asyncio.sleep(self.config.poll_interval_s)
+            await asyncio.sleep(min(self.config.poll_interval_s, deadline - loop.time()))
 
     def mark_running(self, wid: str) -> None:
         """Formal ``FinishStart``."""
@@ -708,6 +867,7 @@ class Orchestrator:
                     return False
         self._finalize(wid, final)
         self._unverified.pop(wid, None)
+        await self._release_driver_resources(process)
         return True
 
     async def _await_release(self, wid: str, process: ProcessIdentity, timeout_s: float) -> bool:
@@ -717,8 +877,9 @@ class Orchestrator:
         while True:
             check = await asyncio.to_thread(self._verifier.check, process)
             if check.verified:
-                await self.sweep()
-                if not any(self._ledger.entry(wid).usage.values()):
+                await self.sweep(verifying=(wid, process))
+                usage = self._ledger.entry(wid).usage
+                if not any(usage.values()) and not self._unattributed.get(wid):
                     return True
             if loop.time() >= deadline:
                 return False
@@ -789,7 +950,23 @@ class Orchestrator:
             return None
         return self.stop_workload(wid, final)
 
+    def begin_shutdown(self) -> None:
+        """Refuse new admissions; in-progress launches and stops still settle."""
+        self._closing = True
+        self._notify()
+
+    @property
+    def closing(self) -> bool:
+        return self._closing
+
     async def drain(self) -> None:
-        """Wait for every in-progress stop to settle."""
-        while self._stops:
-            await asyncio.gather(*list(self._stops.values()), return_exceptions=True)
+        """Wait for every in-progress launch and stop to settle.
+
+        Uses :func:`asyncio.wait`, so cancelling the drain (e.g. a shutdown
+        timeout) never cancels the launches or stops themselves.
+        """
+        while self._stops or self._launches or self._inflight:
+            if self._stops or self._launches:
+                await asyncio.wait({*self._stops.values(), *self._launches})
+            else:
+                await self._wait_change(self.config.poll_interval_s)

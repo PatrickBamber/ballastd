@@ -10,6 +10,7 @@ from pydantic import BeforeValidator, Field, StrictBool, field_validator, model_
 from pydantic.types import Strict
 
 from ballastd.errors import ConfigError
+from ballastd.lease import CgroupPath
 from ballastd.strict import (
     FrozenMap,
     Identifier,
@@ -58,7 +59,7 @@ DriverKind = Literal["process", "demo", "fake"]
 
 class DaemonOptions(StrictModel):
     driver: DriverKind = "process"
-    cgroup_parent: SafeText = "/ballast"
+    cgroup_parent: CgroupPath = "/ballast"
     """Delegated cgroup v2 subtree the ``process`` driver creates workload scopes in."""
     sweep_interval_s: PositiveSeconds = 2.0
     """Background probe sweep period (feeds ``/ready`` and headroom)."""
@@ -125,5 +126,5 @@ def load_config(path: Path) -> DaemonConfig:
     state_dir = Path(config.state_dir)
     if state_dir.is_absolute():
         return config
-    resolved = (path.parent.resolve() / state_dir).resolve()
+    resolved = (path.parent.resolve() / state_dir).absolute()
     return DaemonConfig.model_validate({**config.model_dump(), "state_dir": str(resolved)})
