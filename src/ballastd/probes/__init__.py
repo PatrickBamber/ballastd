@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from ballastd.probes.cgroup_v2 import CgroupV2Probe
+from ballastd.probes.hardware import HardwareDetector, HardwareReport
+from ballastd.probes.linux_uma import LinuxUMAProbe
+from ballastd.probes.nvml import NvmlProbe
 from ballastd.probes.protocol import (
     CgroupProbe,
     DmemProbe,
@@ -19,21 +23,28 @@ from ballastd.probes.protocol import (
     WorkloadUsage,
     WorkloadUsageProbe,
 )
+from ballastd.probes.rocm_sysfs import RocmSysfsProbe
 
 __all__ = [
     "CgroupProbe",
+    "CgroupV2Probe",
     "DmemProbe",
     "DmemRegion",
     "GpuMemory",
     "GpuMemoryProbe",
     "GpuVendor",
+    "HardwareDetector",
+    "HardwareReport",
+    "LinuxUMAProbe",
     "MemInfo",
     "MemInfoProbe",
     "MemoryPressure",
+    "NvmlProbe",
     "PressureProbe",
     "PressureStall",
     "RefaultCounters",
     "RefaultProbe",
+    "RocmSysfsProbe",
     "WorkloadUsage",
     "WorkloadUsageProbe",
 ]
