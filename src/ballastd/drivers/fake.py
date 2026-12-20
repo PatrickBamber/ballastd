@@ -20,6 +20,8 @@ _Key = tuple[str, int, int]
 class FakeDriver:
     boot_id: str = "00000000-0000-4000-8000-000000000000"
     next_pid: int = 1000
+    exit_on_stop: bool = False
+    """Simulate a well-behaved workload: a stop request ends the main process."""
     launched: list[tuple[str, ProcessIdentity, LaunchSpec]] = field(default_factory=list)
     stop_requests: list[ProcessIdentity] = field(default_factory=list)
     _exits: dict[_Key, ExitStatus] = field(default_factory=dict)
@@ -41,6 +43,8 @@ class FakeDriver:
     def request_stop(self, process: ProcessIdentity) -> None:
         self._require_known(process)
         self.stop_requests.append(process)
+        if self.exit_on_stop:
+            self.finish(process)
 
     def kill(self, process: ProcessIdentity) -> None:
         self.finish(process, ExitStatus(signal=_SIGKILL))

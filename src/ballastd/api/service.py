@@ -1,0 +1,291 @@
+"""Service layer shared by the HTTP routes and the in-process MCP backend.
+
+Every method runs on the daemon's event loop (the SQLite connection is bound
+to that thread) and returns a strict response model. Domain failures surface
+as :class:`~ballastd.errors.BallastError` subclasses; the HTTP layer maps them
+to status codes and MCP to tool errors.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+
+from ballastd import __version__
+from ballastd.api.runtime import DaemonRuntime
+from ballastd.api.schemas import (
+    AcquireResponse,
+    CheckView,
+    LeaseView,
+    PlanResponse,
+    PoolHeadroomView,
+    PoolPlanView,
+    ProfileView,
+    PsiView,
+    ReadyResponse,
+    RecoveryActionView,
+    StatusResponse,
+    WorkloadSummary,
+)
+from ballastd.errors import BallastError, UnknownWorkload
+from ballastd.lease import Lease, expires_at_ns
+from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
+from ballastd.orchestrator import EvictionPlan, WorkloadBusy
+from ballastd.store import WorkloadRecord
+
+__all__ = ["BallastService"]
+
+_NS = 1_000_000_000
+
+
+def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
+    return PlanResponse(
+        workload=name,
+        feasible=plan.feasible,
+        needs_eviction=plan.needs_eviction,
+        victims=plan.victims,
+        reasons=plan.reasons,
+        pools=tuple(
+            PoolPlanView(
+                pool=p.pool_id,
+                required_bytes=p.required,
+                headroom_bytes=p.headroom,
+                recovered_bytes=p.recovered,
+                projected_bytes=p.projected,
+                satisfied=p.satisfied,
+            )
+            for p in plan.pools
+        ),
+        summary=plan.describe(),
+    )
+
+
+class BallastService:
+    def __init__(self, runtime: DaemonRuntime) -> None:
+        self.runtime = runtime
+
+    # -- helpers ---------------------------------------------------------------------
+
+    def _lease_view(self, lease: Lease) -> LeaseView:
+        orch = self.runtime.orchestrator
+        record = orch.store.get_workload(lease.workload_id)
+        state = record.state if record is not None else WorkloadState.FAILED
+        deadline = expires_at_ns(lease)
+        return LeaseView(
+            lease_id=lease.lease_id,
+            workload_id=lease.workload_id,
+            owner=lease.owner,
+            state=state,
+            armed_at_ns=lease.armed_at_ns,
+            expires_at_ns=deadline,
+            expires_in_s=None if deadline is None else (deadline - orch.now_ns()) / _NS,
+            ttl_s=lease.ttl_s,
+            idle_ttl_s=lease.idle_ttl_s,
+            pid=None if lease.process is None else lease.process.pid,
+        )
+
+    def _summary(self, record: WorkloadRecord) -> WorkloadSummary:
+        orch = self.runtime.orchestrator
+        usage: dict[str, int] = {}
+        if record.state in CHARGED_STATES:
+            try:
+                usage = dict(orch.ledger.entry(record.workload_id).usage)
+            except UnknownWorkload:
+                usage = {}
+        lease = orch.store.get_lease_by_workload(record.workload_id)
+        return WorkloadSummary(
+            workload_id=record.workload_id,
+            spec_name=record.spec_name,
+            owner=record.owner,
+            state=record.state,
+            charges=record.charges,
+            usage=usage,
+            lease_id=None if lease is None else lease.lease_id,
+        )
+
+    async def _psi(self) -> PsiView:
+        guard = self.runtime.components.guard if self.runtime.components else None
+        if guard is None:
+            return PsiView(enabled=False)
+        verdict = await asyncio.to_thread(guard.check)
+        pressure = verdict.pressure
+        return PsiView(
+            enabled=True,
+            thrashing=verdict.thrashing,
+            reason=verdict.reason if verdict.thrashing else None,
+            some_avg10=None if pressure is None else pressure.some.avg10,
+            full_avg10=None if pressure is None else pressure.full.avg10,
+            errors=verdict.errors,
+        )
+
+    # -- read side -------------------------------------------------------------------
+
+    def ready(self) -> ReadyResponse:
+        rt = self.runtime
+        checks: dict[str, CheckView] = {}
+        checks["recovery"] = CheckView(
+            ok=rt.recovery is not None,
+            detail="" if rt.recovery is None else f"{len(rt.recovery.actions)} action(s)",
+        )
+        try:
+            version = rt.store.schema_version
+            checks["store"] = CheckView(ok=True, detail=f"schema v{version}")
+        except (BallastError, RuntimeError) as exc:
+            checks["store"] = CheckView(ok=False, detail=str(exc))
+        try:
+            inconsistent = rt.orchestrator.status().inconsistent
+            checks["orchestrator"] = CheckView(ok=inconsistent is None, detail=inconsistent or "")
+        except RuntimeError as exc:
+            checks["orchestrator"] = CheckView(ok=False, detail=str(exc))
+        max_age = 3 * rt.config.daemon.sweep_interval_s + 5.0
+        age = None if rt.last_sweep_ok is None else time.monotonic() - rt.last_sweep_ok
+        if rt.last_sweep_error is not None:
+            checks["probe_sweep"] = CheckView(ok=False, detail=rt.last_sweep_error)
+        elif age is None or age > max_age:
+            checks["probe_sweep"] = CheckView(ok=False, detail="no recent successful sweep")
+        else:
+            checks["probe_sweep"] = CheckView(ok=True, detail=f"last sweep {age:.1f}s ago")
+        return ReadyResponse(ready=all(c.ok for c in checks.values()), checks=checks)
+
+    async def status(self) -> StatusResponse:
+        rt = self.runtime
+        orch = rt.orchestrator
+        st = orch.status()
+        topology = orch.ledger.topology
+        workloads = []
+        for entry in st.workloads:
+            record = orch.store.get_workload(entry.workload_id)
+            if record is not None and record.state in CHARGED_STATES:
+                workloads.append(self._summary(record))
+        report = rt.recovery
+        return StatusResponse(
+            version=__version__,
+            driver=rt.settings.driver,
+            boot_id=orch.boot_id,
+            generation=st.generation,
+            pools=tuple(
+                PoolHeadroomView.from_ledger(st.headroom[p], topology.pool(p).kind)
+                for p in topology.pool_ids
+            ),
+            workloads=tuple(sorted(workloads, key=lambda w: w.workload_id)),
+            leases=tuple(self._lease_view(lease) for lease in orch.store.list_leases()),
+            starting={p: tuple(ws) for p, ws in st.starting.items()},
+            stopping=tuple(sorted(st.stopping)),
+            inflight=tuple(sorted(st.inflight)),
+            unverified=dict(st.unverified),
+            inconsistent=st.inconsistent,
+            psi=await self._psi(),
+            recovery=()
+            if report is None
+            else tuple(
+                RecoveryActionView(
+                    workload_id=a.workload_id,
+                    previous=a.previous,
+                    outcome=a.outcome.value,
+                    state=a.state,
+                    detail=a.detail,
+                )
+                for a in report.actions
+            ),
+        )
+
+    async def plan(self, workload: str) -> PlanResponse:
+        """Dry run. Takes a fresh observation (no workload or lease changes)."""
+        orch = self.runtime.orchestrator
+        orch.spec(workload)  # UnknownSpec -> 404 before touching probes
+        observation_error = None
+        try:
+            await orch.sweep()
+        except BallastError as exc:
+            observation_error = f"{type(exc).__name__}: {exc}"
+        view = plan_view(workload, orch.plan(workload))
+        psi = await self._psi()
+        return view.model_copy(
+            update={
+                "thrashing": psi.thrashing,
+                "thrash_reason": psi.reason,
+                "observation_error": observation_error,
+            }
+        )
+
+    def leases(self) -> tuple[LeaseView, ...]:
+        return tuple(self._lease_view(lease) for lease in self.runtime.store.list_leases())
+
+    def workloads(self, *, include_finished: bool = False) -> tuple[WorkloadSummary, ...]:
+        records = self.runtime.store.list_workloads()
+        return tuple(
+            self._summary(r)
+            for r in sorted(records, key=lambda r: r.workload_id)
+            if include_finished or r.state not in TERMINAL_STATES
+        )
+
+    def profiles(self) -> tuple[ProfileView, ...]:
+        cfg = self.runtime.config
+        active: dict[str, list[str]] = {}
+        for record in self.runtime.store.list_workloads():
+            if record.state in CHARGED_STATES:
+                active.setdefault(record.spec_name, []).append(record.workload_id)
+        out = []
+        for spec in cfg.workloads:
+            policy = cfg.policies.get(spec.name)
+            out.append(
+                ProfileView(
+                    name=spec.name,
+                    charges=spec.charges,
+                    argv=spec.launch.argv,
+                    startup_timeout_s=spec.startup_timeout_s,
+                    stop_grace_s=spec.stop_grace_s,
+                    ttl_s=spec.ttl_s,
+                    idle_ttl_s=spec.idle_ttl_s,
+                    priority=0 if policy is None else policy.priority,
+                    evictable=True if policy is None else policy.evictable,
+                    active=tuple(sorted(active.get(spec.name, ()))),
+                )
+            )
+        return tuple(out)
+
+    # -- mutations -------------------------------------------------------------------
+
+    async def acquire(
+        self,
+        workload: str,
+        owner: str,
+        *,
+        ttl_s: float | None = None,
+        idle_ttl_s: float | None = None,
+    ) -> AcquireResponse:
+        result = await self.runtime.orchestrator.acquire(
+            workload, owner, ttl_s=ttl_s, idle_ttl_s=idle_ttl_s
+        )
+        return AcquireResponse(
+            workload_id=result.workload_id,
+            lease=self._lease_view(result.lease),
+            evicted=result.evicted,
+            plan=None if result.plan is None else plan_view(workload, result.plan),
+        )
+
+    def renew(self, lease_id: str, owner: str) -> LeaseView:
+        return self._lease_view(self.runtime.orchestrator.renew(lease_id, owner))
+
+    async def release(self, lease_id: str, owner: str, *, wait: bool = True) -> WorkloadSummary:
+        record = await self.runtime.orchestrator.release(lease_id, owner, wait=wait)
+        return self._summary(record)
+
+    async def stop_workload(self, workload_id: str, *, wait: bool = True) -> WorkloadSummary:
+        """Operator stop, regardless of lease owner (graceful, then verified release)."""
+        orch = self.runtime.orchestrator
+        record = orch.store.get_workload(workload_id)
+        if record is None:
+            raise UnknownWorkload(workload_id)
+        if record.state in TERMINAL_STATES:
+            return self._summary(record)
+        task = orch.begin_reap(workload_id, WorkloadState.STOPPED)
+        if task is None:
+            raise WorkloadBusy(
+                f"{workload_id} is {record.state.value} and cannot be stopped right now; retry"
+            )
+        if wait:
+            await asyncio.shield(task)
+        current = orch.store.get_workload(workload_id)
+        assert current is not None  # noqa: S101 - workloads are never deleted
+        return self._summary(current)

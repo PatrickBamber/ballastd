@@ -1,0 +1,333 @@
+"""Transport-independent MCP (JSON-RPC 2.0) server for ballastd.
+
+Supports ``initialize``, ``ping``, ``tools/list`` and ``tools/call`` plus
+client notifications. Tool arguments are validated against strict Pydantic
+models (unknown fields rejected); the advertised ``inputSchema`` is generated
+from the same models, so schema and validation cannot drift apart.
+
+Invalid tool arguments and domain failures are reported as tool execution
+errors (``isError: true`` with a structured ``error``), so an agent can read
+and correct them. Protocol violations (bad JSON-RPC, unknown method or tool)
+are JSON-RPC errors. A tool whose scope the caller lacks yields the JSON-RPC
+error :data:`FORBIDDEN`.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from pydantic import ValidationError
+
+from ballastd import __version__
+from ballastd.api.auth import Scope
+from ballastd.api.schemas import AcquireRequest, NoArguments, PlanRequest, ReleaseRequest
+from ballastd.errors import BallastError
+from ballastd.strict import StrictModel
+
+__all__ = [
+    "FORBIDDEN",
+    "INTERNAL_ERROR",
+    "INVALID_PARAMS",
+    "INVALID_REQUEST",
+    "METHOD_NOT_FOUND",
+    "PARSE_ERROR",
+    "SUPPORTED_PROTOCOL_VERSIONS",
+    "TOOLS",
+    "Backend",
+    "McpServer",
+    "Tool",
+    "ToolFailure",
+    "parse_error_response",
+]
+
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+FORBIDDEN = -32001
+
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+JsonObject = dict[str, Any]
+
+
+class ToolFailure(Exception):
+    """A tool ran but failed; reported to the agent as ``isError: true``."""
+
+    def __init__(self, code: str, message: str, details: object = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details
+
+    def payload(self) -> JsonObject:
+        err: JsonObject = {"code": self.code, "message": self.message}
+        if self.details is not None:
+            err["details"] = self.details
+        return {"error": err}
+
+
+class Backend(Protocol):
+    async def get_status(self) -> JsonObject: ...
+    async def plan_workload(self, workload: str) -> JsonObject: ...
+    async def acquire_lease(self, request: AcquireRequest) -> JsonObject: ...
+    async def release_lease(self, request: ReleaseRequest) -> JsonObject: ...
+    async def doctor(self) -> JsonObject: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Tool:
+    name: str
+    title: str
+    description: str
+    arguments: type[StrictModel]
+    scope: Scope
+    run: Callable[[Backend, Any], Awaitable[JsonObject]]
+    read_only: bool = True
+    destructive: bool = False
+
+    def describe(self) -> JsonObject:
+        schema = self.arguments.model_json_schema()
+        schema.pop("title", None)
+        schema.setdefault("properties", {})
+        schema["additionalProperties"] = False
+        return {
+            "name": self.name,
+            "title": self.title,
+            "description": self.description,
+            "inputSchema": schema,
+            "annotations": {
+                "title": self.title,
+                "readOnlyHint": self.read_only,
+                "destructiveHint": self.destructive,
+                "idempotentHint": self.read_only,
+                "openWorldHint": False,
+            },
+        }
+
+
+async def _status(backend: Backend, _: NoArguments) -> JsonObject:
+    return await backend.get_status()
+
+
+async def _plan(backend: Backend, args: PlanRequest) -> JsonObject:
+    return await backend.plan_workload(args.workload)
+
+
+async def _acquire(backend: Backend, args: AcquireRequest) -> JsonObject:
+    return await backend.acquire_lease(args)
+
+
+async def _release(backend: Backend, args: ReleaseRequest) -> JsonObject:
+    return await backend.release_lease(args)
+
+
+async def _doctor(backend: Backend, _: NoArguments) -> JsonObject:
+    return await backend.doctor()
+
+
+TOOLS: tuple[Tool, ...] = (
+    Tool(
+        "get_status",
+        "Memory status",
+        "Memory pools (headroom, safety floor, charges), active workloads, leases and "
+        "PSI/thrash state of this host. Read-only.",
+        NoArguments,
+        Scope.READ,
+        _status,
+    ),
+    Tool(
+        "plan_workload",
+        "Plan workload admission",
+        "Dry run: would starting the configured workload profile fit, and which running "
+        "workloads would be evicted? Changes nothing. Call before acquire_lease.",
+        PlanRequest,
+        Scope.READ,
+        _plan,
+    ),
+    Tool(
+        "acquire_lease",
+        "Acquire workload lease",
+        "Start (evicting lower-priority idle workloads if needed) a configured workload "
+        "profile and lease it to `owner`. Blocks until the workload is ready or refused. "
+        "Release it with release_lease when done.",
+        AcquireRequest,
+        Scope.MUTATE,
+        _acquire,
+        read_only=False,
+    ),
+    Tool(
+        "release_lease",
+        "Release workload lease",
+        "Release a lease you own: the workload is stopped and its memory is credited back "
+        "once release is verified.",
+        ReleaseRequest,
+        Scope.MUTATE,
+        _release,
+        read_only=False,
+        destructive=True,
+    ),
+    Tool(
+        "doctor",
+        "Host health check",
+        "Read-only host checks: unified memory / GPUs, PSI, cgroup v2, dmem and permissions.",
+        NoArguments,
+        Scope.READ,
+        _doctor,
+    ),
+)
+
+
+def _error(id_: object, code: int, message: str, data: object = None) -> JsonObject:
+    err: JsonObject = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": id_, "error": err}
+
+
+def parse_error_response(detail: str) -> JsonObject:
+    return _error(None, PARSE_ERROR, "Parse error", {"detail": detail})
+
+
+def _valid_id(value: object) -> bool:
+    return isinstance(value, str | int) and not isinstance(value, bool)
+
+
+def _tool_result(data: JsonObject, *, is_error: bool) -> JsonObject:
+    return {
+        "content": [{"type": "text", "text": json.dumps(data, sort_keys=True)}],
+        "structuredContent": data,
+        "isError": is_error,
+    }
+
+
+def _validation_details(exc: ValidationError) -> list[JsonObject]:
+    return [
+        {"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]}
+        for e in exc.errors(include_url=False, include_input=False)
+    ]
+
+
+class McpServer:
+    def __init__(self, backend: Backend, *, tools: tuple[Tool, ...] = TOOLS) -> None:
+        self._backend = backend
+        self._tools: Mapping[str, Tool] = {t.name: t for t in tools}
+
+    async def handle(
+        self, message: object, *, scopes: frozenset[Scope] | None = None
+    ) -> JsonObject | list[JsonObject] | None:
+        """Handle one JSON-RPC message or batch; ``None`` means "no response".
+
+        ``scopes=None`` means the transport is not authenticated (all tools allowed).
+        """
+        if isinstance(message, list):
+            if not message:
+                return _error(None, INVALID_REQUEST, "Invalid Request", {"detail": "empty batch"})
+            out: list[JsonObject] = []
+            for item in message:
+                reply = await self._handle_one(item, scopes)
+                if reply is not None:
+                    out.append(reply)
+            return out or None
+        return await self._handle_one(message, scopes)
+
+    async def _handle_one(  # noqa: PLR0911 - one return per JSON-RPC rule
+        self, message: object, scopes: frozenset[Scope] | None
+    ) -> JsonObject | None:
+        if not isinstance(message, dict):
+            return _error(None, INVALID_REQUEST, "Invalid Request")
+        is_request = "id" in message
+        id_ = message.get("id")
+        if is_request and not _valid_id(id_):
+            return _error(None, INVALID_REQUEST, "Invalid Request", {"detail": "invalid id"})
+        if message.get("jsonrpc") == "2.0" and ("result" in message or "error" in message):
+            return None  # a response from the client; this server sends no requests
+        method = message.get("method")
+        if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
+            return _error(id_ if is_request else None, INVALID_REQUEST, "Invalid Request")
+        extra = set(message) - {"jsonrpc", "id", "method", "params"}
+        params = message.get("params", {})
+        if extra or not isinstance(params, dict):
+            return _error(id_, INVALID_REQUEST, "Invalid Request") if is_request else None
+        if not is_request:
+            return None  # notifications (initialized, cancelled, ...) need no reply
+        try:
+            result = await self._dispatch(method, params, scopes)
+        except _RpcError as exc:
+            return _error(id_, exc.code, exc.message, exc.data)
+        return {"jsonrpc": "2.0", "id": id_, "result": result}
+
+    async def _dispatch(
+        self, method: str, params: JsonObject, scopes: frozenset[Scope] | None
+    ) -> JsonObject:
+        if method == "initialize":
+            requested = params.get("protocolVersion")
+            version = (
+                requested
+                if requested in SUPPORTED_PROTOCOL_VERSIONS
+                else SUPPORTED_PROTOCOL_VERSIONS[0]
+            )
+            return {
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "ballastd", "title": "ballastd", "version": __version__},
+                "instructions": (
+                    "ballastd coordinates memory-heavy local AI workloads. Call plan_workload "
+                    "before acquire_lease, and always release_lease when finished."
+                ),
+            }
+        if method == "ping":
+            return {}
+        if method == "tools/list":
+            return {"tools": [t.describe() for t in self._tools.values()]}
+        if method == "tools/call":
+            return await self._call(params, scopes)
+        raise _RpcError(METHOD_NOT_FOUND, "Method not found", {"method": method})
+
+    async def _call(self, params: JsonObject, scopes: frozenset[Scope] | None) -> JsonObject:
+        extra = set(params) - {"name", "arguments", "_meta"}
+        name = params.get("name")
+        arguments = params.get("arguments", {})
+        if extra or not isinstance(name, str) or not isinstance(arguments, dict):
+            raise _RpcError(
+                INVALID_PARAMS,
+                "Invalid params",
+                {"detail": "expected {name: string, arguments?: object}"},
+            )
+        tool = self._tools.get(name)
+        if tool is None:
+            raise _RpcError(INVALID_PARAMS, f"Unknown tool: {name}", {"tool": name})
+        if scopes is not None and tool.scope not in scopes:
+            raise _RpcError(
+                FORBIDDEN,
+                f"Forbidden: tool {name!r} requires the {tool.scope.value!r} scope",
+                {"required_scope": tool.scope.value},
+            )
+        try:
+            args = tool.arguments.model_validate(arguments)
+        except ValidationError as exc:
+            failure = ToolFailure(
+                "validation_error",
+                f"invalid arguments for {name}",
+                _validation_details(exc),
+            )
+            return _tool_result(failure.payload(), is_error=True)
+        try:
+            data = await tool.run(self._backend, args)
+        except ToolFailure as exc:
+            return _tool_result(exc.payload(), is_error=True)
+        except BallastError as exc:
+            return _tool_result(ToolFailure(exc.code, str(exc)).payload(), is_error=True)
+        return _tool_result(data, is_error=False)
+
+
+class _RpcError(Exception):
+    def __init__(self, code: int, message: str, data: object = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.data = data

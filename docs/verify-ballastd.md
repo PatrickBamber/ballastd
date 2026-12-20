@@ -1,0 +1,114 @@
+# Verifying ballastd (behavior-first)
+
+A runbook for proving ballastd *behaves* correctly end to end: real daemon
+process, real HTTP, real CLI, real MCP, real crash. It never touches host
+services: the `demo` driver spawns plain argv child processes (no cgroups) and
+reports constant synthetic memory, and the daemon binds loopback only.
+
+## 0. Gate: static checks and the automated suite
+
+```sh
+.venv/bin/ruff check . && .venv/bin/ruff format --check .
+.venv/bin/mypy src tests
+.venv/bin/pytest -q                       # includes tests/test_e2e_daemon.py
+.venv/bin/pytest -q tests/test_e2e_daemon.py -v   # E2E only
+```
+
+`tests/test_e2e_daemon.py` automates every step below. Run the manual steps
+when changing the API, CLI, MCP or recovery code, or when the suite fails.
+
+## 1. Start a demo daemon on a scratch state dir
+
+```sh
+WORK=$(mktemp -d)
+cat > "$WORK/ballastd.toml" <<EOF
+state_dir = "state"
+[daemon]
+driver = "demo"
+sweep_interval_s = 0.5
+reap_interval_s = 1.0
+[topology]
+[[topology.pools]]
+id = "unified"
+kind = "unified"
+capacity_bytes = "64GiB"
+floor_bytes = "4GiB"
+[[topology.domains]]
+id = "host"
+kind = "host"
+pool = "unified"
+[[workloads]]
+name = "alpha"
+charges = { host = "20GiB" }
+[workloads.launch]
+argv = ["$(command -v python3)", "-c", "import time; time.sleep(600)", "ballast-verify"]
+EOF
+ballast config check "$WORK/ballastd.toml"
+ballast serve --config "$WORK/ballastd.toml" --demo --port 17433 --uds "$WORK/sock" &
+export BALLAST_URL=http://127.0.0.1:17433
+```
+
+Expect: `ballastd ... listening on http://127.0.0.1:17433, unix:... (driver=demo, ...)`.
+
+## 2. Behaviors to observe
+
+| Behavior | Command | Expected |
+| --- | --- | --- |
+| Liveness / readiness | `curl -s $BALLAST_URL/health; curl -s $BALLAST_URL/ready` | `ok`; `ready: true` with recovery/store/orchestrator/probe_sweep checks |
+| Strict validation | `curl -s -XPOST $BALLAST_URL/plan -H 'content-type: application/json' -d '{"workload":"alpha","dryRun":true}' -w '%{http_code}'` | `422`, `error.code = validation_error`, `loc` ends in `dryRun` |
+| Dry-run plan | `ballast plan alpha --json` | `feasible: true`; `ballast status --json` shows no workloads |
+| Lease wrapper | `ballast run alpha --owner me -- python3 -c 'import os;print(os.environ["BALLAST_LEASE_ID"])'` | prints `lease-…`, exit 0, `released` on stderr; `GET /leases` empty |
+| Unix socket | `ballast status --uds "$WORK/sock"` | same status over UDS (socket mode 0600) |
+| MCP stdio | `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \| ballast mcp --transport stdio` | five tools, each `additionalProperties: false` |
+| MCP HTTP | `curl -s -XPOST $BALLAST_URL/mcp -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status"}}'` | `result.isError: false` |
+
+## 3. Auth and bind safety
+
+```sh
+ballast serve --config "$WORK/ballastd.toml" --demo --host 0.0.0.0; echo "exit=$?"
+```
+
+Expect exit `2` and `refusing to bind non-loopback address` **before** any
+state is created. Never actually expose a verification daemon on a LAN.
+
+With tokens (`BALLASTD_READ_TOKEN`, `BALLASTD_MUTATE_TOKEN`, ≥16 chars):
+no token → `401`, wrong token → `401`, read token on `POST /leases` → `403`,
+mutate token → `201`. `GET /health` stays open. MCP: a read token calling
+`acquire_lease` gets JSON-RPC error `-32001` (HTTP 403).
+
+## 4. Crash, kill, restart
+
+```sh
+ballast run alpha --owner survivor &          # holds the lease
+kill -9 <daemon pid>                          # crash the daemon, not the workload
+ballast state check "$WORK/state/ballastd.db" # WAL store valid while the daemon is down
+ballast status --state "$WORK/state/ballastd.db"
+ballast serve --config "$WORK/ballastd.toml" --demo --port 17433 &
+ballast status --json | jq '.recovery, .pools[0].debt_bytes, .leases'
+```
+
+Expect: recovery outcome `adopted` for the live workload (`stopped`/`failed`
+for one whose process died while the daemon was down), the pool debt equals
+exactly the surviving charges (no leak, no double charge), the lease is still
+held, `inconsistent: null`, `/ready` is 200. Releasing then returns headroom
+to the full `64GiB`.
+
+## 5. Read-only host tools
+
+```sh
+ballast init --detect > "$WORK/detected.toml" && ballast config check "$WORK/detected.toml"
+ballast doctor --json --config "$WORK/detected.toml"
+```
+
+`init --detect` emits a config that passes `config check`; `doctor` reports
+memory/GPU, PSI, cgroup v2, dmem, delegation and config checks, exits `0`
+(no failures) or `1`, and writes nothing.
+
+## 6. Clean up
+
+```sh
+kill %1 %2 2>/dev/null; pkill -f ballast-verify; rm -rf "$WORK"
+```
+
+Only processes carrying your own marker argument (`ballast-verify`) should be
+signalled.

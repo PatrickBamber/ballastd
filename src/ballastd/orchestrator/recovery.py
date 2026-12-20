@@ -36,7 +36,7 @@ from enum import StrEnum
 from ballastd.drivers.protocol import Driver
 from ballastd.errors import BallastError, LedgerError
 from ballastd.lease import Lease
-from ballastd.ledger import ChargeLedger, LedgerEntry
+from ballastd.ledger import ChargeLedger
 from ballastd.lifecycle import CHARGED_STATES, LAUNCHED_STATES, WorkloadState
 from ballastd.orchestrator.engine import Orchestrator, OrchestratorConfig, ReadinessCheck
 from ballastd.orchestrator.errors import RecoveryBlocked
@@ -105,14 +105,11 @@ def restore_ledger(topology: Topology, records: Iterable[WorkloadRecord]) -> Cha
         if record.state not in CHARGED_STATES:
             raise LedgerError(f"{record.workload_id} is {record.state.value}; not charged")
         try:
-            pending = ledger.admit(record.workload_id, record.charges)
+            ledger.restore(record.workload_id, record.state, record.charges)  # formal Recover
         except BallastError as exc:
             raise RecoveryBlocked(
                 f"persisted workload {record.workload_id} no longer fits the topology: {exc}"
             ) from exc
-        ledger._entries[record.workload_id] = LedgerEntry(  # formal Recover
-            record.workload_id, record.state, pending.charges
-        )
     return ledger
 
 

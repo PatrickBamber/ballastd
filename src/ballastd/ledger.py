@@ -390,6 +390,22 @@ class ChargeLedger:
         self._entries[workload_id] = entry
         return entry
 
+    def restore(
+        self, workload_id: str, state: WorkloadState, charges: Mapping[DomainId, int]
+    ) -> LedgerEntry:
+        """Formal ``Recover``: re-register a persisted, already-admitted workload.
+
+        The charges are validated exactly as :meth:`admit` does, but the entry
+        is placed directly in its persisted charged ``state`` without re-running
+        the admission or startup gates (it was admitted before the crash).
+        """
+        if require_state(state) not in CHARGED_STATES:
+            raise LedgerError(f"{workload_id} is {state.value}; only charged states are restored")
+        pending = self.admit(workload_id, charges)
+        entry = LedgerEntry(workload_id, state, pending.charges)
+        self._entries[workload_id] = entry
+        return entry
+
     def begin_eviction(self, workload_id: str, victims: Iterable[str]) -> LedgerEntry:
         """Formal ``BeginSwitch``: take the switch for the candidate's pools and stop victims.
 

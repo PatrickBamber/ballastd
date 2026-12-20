@@ -26,9 +26,22 @@ Status: **v0.1.0 in development**. Not yet released.
 
 ## Interfaces
 
-- `ballast` command-line interface
-- Local HTTP API
-- MCP server for AI agents
+- `ballast` command-line interface (`serve`, `status`, `plan`, `run`, `init --detect`,
+  `doctor`, `calibrate`, `config check`, `state check`, `mcp`), with `--json` output
+- Local HTTP API on `127.0.0.1:7433` (optional Unix socket); binding any other
+  address requires scoped bearer tokens (`BALLASTD_READ_TOKEN`, `BALLASTD_MUTATE_TOKEN`)
+- MCP server for AI agents: `ballast mcp --transport stdio`, or streamable HTTP at `/mcp`
+  (tools: `get_status`, `plan_workload`, `acquire_lease`, `release_lease`, `doctor`)
+
+```sh
+ballast init --detect -o ballastd.toml     # read-only hardware detection
+ballast doctor --config ballastd.toml
+ballast serve --config ballastd.toml
+ballast run my-model -- ./my-agent --task x   # lease held for the command's lifetime
+```
+
+Agents: start with [AGENTS.md](AGENTS.md) or [llms.txt](llms.txt).
+Verification: [docs/verify-ballastd.md](docs/verify-ballastd.md).
 
 ## Scope
 
@@ -42,7 +55,7 @@ Requires Python 3.11+.
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 
-.venv/bin/pytest                 # unit + Hypothesis property tests
+.venv/bin/pytest                 # unit, Hypothesis property and real-daemon E2E tests
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
 .venv/bin/mypy                   # strict
@@ -61,9 +74,13 @@ Source layout (`src/ballastd/`):
 | `lease.py` | Owner-checked leases bound to process identity |
 | `workload.py` | Workload profiles and argv-only launch specs |
 | `drivers/`, `probes/` | Driver and probe protocols (cgroup-scoped release verification, per-workload usage), plus deterministic fakes |
-| `config.py`, `api/schemas.py` | Strict TOML config and HTTP API schemas |
-| `store/` | Fail-closed SQLite (WAL) state store |
-| `cli.py` | `ballast` command-line entry point |
+| `config.py` | Strict TOML config |
+| `store/` | Fail-closed SQLite (WAL) state store and migrations |
+| `orchestrator/` | Admission/eviction engine, planner, PSI guard, reaper, crash recovery |
+| `api/` | FastAPI server, scoped bearer auth, runtime wiring, strict schemas |
+| `mcp/` | JSON-RPC 2.0 MCP server (stdio and streamable HTTP) |
+| `cli.py`, `client.py` | `ballast` CLI and HTTP/Unix-socket client |
+| `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config generation, `calibrate` |
 
 ## License
 
