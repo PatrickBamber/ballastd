@@ -68,7 +68,10 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "PLR2004", "S108"]
+# S104: tests assert that binding all interfaces is refused.
+"tests/**" = ["S101", "PLR2004", "S108", "S104"]
+# Click commands receive one positional parameter per CLI option.
+"src/ballastd/cli.py" = ["PLR0917"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"

@@ -1,0 +1,134 @@
+"""Minimal blocking HTTP client for the ballastd API (TCP or Unix domain socket)."""
+
+from __future__ import annotations
+
+import json
+import socket
+from dataclasses import dataclass
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from typing import Any
+from urllib.parse import quote, urlsplit
+
+from ballastd.config import DEFAULT_PORT
+
+__all__ = [
+    "DEFAULT_URL",
+    "ApiError",
+    "ApiResponse",
+    "BallastClient",
+    "DaemonUnreachable",
+    "quote_segment",
+]
+
+DEFAULT_URL = f"http://127.0.0.1:{DEFAULT_PORT}"
+
+
+class DaemonUnreachable(Exception):
+    """No daemon answered (connection refused, socket missing, timeout)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ApiResponse:
+    status: int
+    data: Any
+
+
+class ApiError(Exception):
+    """The daemon answered with an error status."""
+
+    def __init__(self, response: ApiResponse) -> None:
+        self.response = response
+        error = response.data.get("error") if isinstance(response.data, dict) else None
+        if isinstance(error, dict):
+            self.code = str(error.get("code", "error"))
+            self.message = str(error.get("message", ""))
+            self.details = error.get("details", [])
+        else:
+            self.code = f"http_{response.status}"
+            self.message = str(response.data)
+            self.details = []
+        super().__init__(f"{self.code}: {self.message}")
+
+    @property
+    def status(self) -> int:
+        return self.response.status
+
+
+class _UnixConnection(HTTPConnection):
+    def __init__(self, path: str, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self._path)
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def quote_segment(value: str) -> str:
+    return quote(value, safe="")
+
+
+class BallastClient:
+    def __init__(
+        self,
+        url: str = DEFAULT_URL,
+        *,
+        uds: str | None = None,
+        token: str | None = None,
+        timeout: float = 600.0,
+    ) -> None:
+        parts = urlsplit(url)
+        if uds is None and (parts.scheme not in ("http", "https") or not parts.hostname):
+            raise ValueError(f"invalid daemon URL {url!r}")
+        self._parts = parts
+        self._uds = uds
+        self._token = token
+        self.timeout = timeout
+
+    @property
+    def target(self) -> str:
+        return f"unix:{self._uds}" if self._uds else self._parts.geturl()
+
+    def _connection(self) -> HTTPConnection:
+        if self._uds is not None:
+            return _UnixConnection(self._uds, self.timeout)
+        cls = HTTPSConnection if self._parts.scheme == "https" else HTTPConnection
+        return cls(self._parts.hostname or "127.0.0.1", self._parts.port, timeout=self.timeout)
+
+    def request(self, method: str, path: str, body: object = None) -> ApiResponse:
+        headers = {"Accept": "application/json"}
+        payload: bytes | None = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        prefix = "" if self._uds else self._parts.path.rstrip("/")
+        conn = self._connection()
+        try:
+            conn.request(method, prefix + path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+        except (OSError, HTTPException) as exc:
+            raise DaemonUnreachable(f"cannot reach ballastd at {self.target}: {exc}") from exc
+        finally:
+            conn.close()
+        try:
+            data = json.loads(raw) if raw else None
+        except ValueError:
+            data = raw.decode("utf-8", "replace")
+        return ApiResponse(status, data)
+
+    def call(self, method: str, path: str, body: object = None) -> Any:
+        """Like :meth:`request` but raise :class:`ApiError` on any non-2xx status."""
+        response = self.request(method, path, body)
+        if not 200 <= response.status < 300:
+            raise ApiError(response)
+        return response.data

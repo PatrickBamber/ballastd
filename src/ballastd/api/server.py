@@ -1,0 +1,444 @@
+"""ballastd HTTP API (FastAPI) and its MCP ``streamable-http`` endpoint.
+
+* Binds ``127.0.0.1`` by default; an optional Unix domain socket (mode 0600)
+  is served alongside. Binding any non-loopback address without bearer-token
+  auth is refused when the settings are built (fail closed).
+* Optional scoped bearer auth: ``read`` for observation, ``mutate`` for
+  lease/workload mutations. ``GET /health`` is always open (liveness only).
+* Every request body is a strict model: unknown fields (e.g. ``dryRun``) are
+  rejected with HTTP 422 and a structured ``{"error": {...}}`` body.
+* Lifespan runs WAL crash recovery before serving, then the background probe
+  sweep and idle/orphan reaper (see :mod:`ballastd.api.runtime`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import socket
+import stat
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Any
+from urllib.parse import urlsplit
+
+import uvicorn
+from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel
+
+from ballastd import __version__
+from ballastd.api.auth import AuthConfig, Scope, bearer_token, ensure_bind_allowed, is_loopback_host
+from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings, build_components
+from ballastd.api.schemas import (
+    AcquireRequest,
+    ActivateRequest,
+    OwnerRequest,
+    PlanRequest,
+    ReleaseBody,
+    StopRequest,
+)
+from ballastd.api.service import BallastService
+from ballastd.config import DaemonConfig, DriverKind
+from ballastd.errors import (
+    BallastError,
+    ConfigError,
+    GateClosed,
+    LeaseError,
+    LeaseExpired,
+    LeaseOwnerMismatch,
+    LedgerError,
+    StateStoreError,
+    UnknownLease,
+    UnknownWorkload,
+)
+from ballastd.mcp.server import (
+    FORBIDDEN,
+    SUPPORTED_PROTOCOL_VERSIONS,
+    McpServer,
+    parse_error_response,
+)
+from ballastd.orchestrator import (
+    AdmissionTimeout,
+    EvictionFailed,
+    InsufficientMemory,
+    OrchestratorInconsistent,
+    RecoveryBlocked,
+    StartFailed,
+    ThrashDetected,
+    UnknownSpec,
+    WorkloadBusy,
+)
+
+__all__ = ["ApiError", "create_app", "error_body", "mcp_endpoint", "serve", "status_for"]
+
+log = logging.getLogger("ballastd")
+
+_STATUS: tuple[tuple[type[BallastError], int], ...] = (
+    (UnknownSpec, 404),
+    (UnknownLease, 404),
+    (UnknownWorkload, 404),
+    (LeaseOwnerMismatch, 409),
+    (LeaseExpired, 410),
+    (InsufficientMemory, 409),
+    (EvictionFailed, 409),
+    (WorkloadBusy, 409),
+    (GateClosed, 409),
+    (ThrashDetected, 503),
+    (AdmissionTimeout, 503),
+    (OrchestratorInconsistent, 503),
+    (RecoveryBlocked, 503),
+    (StateStoreError, 503),
+    (StartFailed, 502),
+    (ConfigError, 400),
+    (LeaseError, 409),
+    (LedgerError, 409),
+)
+
+
+def status_for(exc: BallastError) -> int:
+    for cls, code in _STATUS:
+        if isinstance(exc, cls):
+            return code
+    return 500
+
+
+class ApiError(Exception):
+    def __init__(
+        self, status: int, code: str, message: str, headers: dict[str, str] | None = None
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.headers = headers
+
+
+def error_body(
+    code: str, message: str, details: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    return {"error": {"code": code, "message": message, "details": details or []}}
+
+
+def _json(model: BaseModel | tuple[BaseModel, ...], status: int = 200) -> JSONResponse:
+    if isinstance(model, tuple):
+        return JSONResponse([m.model_dump(mode="json") for m in model], status_code=status)
+    return JSONResponse(model.model_dump(mode="json"), status_code=status)
+
+
+# -- auth ------------------------------------------------------------------------------
+
+
+def _auth(request: Request) -> AuthConfig:
+    auth: AuthConfig = request.app.state.auth
+    return auth
+
+
+def resolve_scopes(auth: AuthConfig, authorization: str | None) -> frozenset[Scope] | None:
+    """Scopes of the caller, ``None`` if auth is disabled; raise 401 on a bad token."""
+    if not auth.enabled:
+        return None
+    token = bearer_token(authorization)
+    scopes = auth.scopes_for(token)
+    if scopes is None:
+        raise ApiError(
+            401,
+            "unauthorized",
+            "missing bearer token" if token is None else "invalid bearer token",
+            {"WWW-Authenticate": 'Bearer realm="ballastd"'},
+        )
+    return scopes
+
+
+def _require(scope: Scope) -> Callable[[Request], Awaitable[None]]:
+    async def dependency(request: Request) -> None:
+        scopes = resolve_scopes(_auth(request), request.headers.get("authorization"))
+        if scopes is not None and scope not in scopes:
+            raise ApiError(403, "forbidden", f"this endpoint requires the {scope.value!r} scope")
+
+    return dependency
+
+
+Read = Annotated[None, Depends(_require(Scope.READ))]
+Mutate = Annotated[None, Depends(_require(Scope.MUTATE))]
+
+
+def _service(request: Request) -> BallastService:
+    service: BallastService = request.app.state.service
+    return service
+
+
+# -- MCP over streamable HTTP ----------------------------------------------------------
+
+
+def _origin_allowed(origin: str | None) -> bool:
+    """DNS-rebinding protection: browsers may only reach /mcp from a loopback origin."""
+    if origin is None:
+        return True
+    host = urlsplit(origin).hostname
+    return host is not None and is_loopback_host(host)
+
+
+async def mcp_endpoint(  # noqa: PLR0911 - one early return per transport rule
+    request: Request, server: McpServer, auth: AuthConfig
+) -> Response:
+    """POST-only streamable-HTTP transport answering with ``application/json``."""
+    if request.method != "POST":
+        return JSONResponse(
+            error_body("method_not_allowed", "use POST for MCP messages; no SSE stream"),
+            status_code=405,
+            headers={"Allow": "POST"},
+        )
+    scopes = resolve_scopes(auth, request.headers.get("authorization"))
+    if not _origin_allowed(request.headers.get("origin")):
+        return JSONResponse(error_body("forbidden", "origin not allowed"), status_code=403)
+    version = request.headers.get("mcp-protocol-version")
+    if version is not None and version not in SUPPORTED_PROTOCOL_VERSIONS:
+        return JSONResponse(
+            error_body("unsupported_protocol_version", f"unsupported MCP version {version!r}"),
+            status_code=400,
+        )
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type != "application/json":
+        return JSONResponse(
+            error_body("unsupported_media_type", "Content-Type must be application/json"),
+            status_code=415,
+        )
+    try:
+        message = json.loads(await request.body())
+    except ValueError as exc:
+        return JSONResponse(parse_error_response(str(exc)), status_code=400)
+    reply = await server.handle(message, scopes=scopes)
+    if reply is None:
+        return Response(status_code=202)
+    status = 200
+    if isinstance(reply, dict) and reply.get("error", {}).get("code") == FORBIDDEN:
+        status = 403
+    return JSONResponse(reply, status_code=status)
+
+
+# -- application -----------------------------------------------------------------------
+
+
+def create_app(
+    settings: ServerSettings,
+    *,
+    components_factory: Callable[[DaemonConfig, DriverKind], Components] = build_components,
+) -> FastAPI:
+    """Build the app. Bind safety is enforced by :class:`ServerSettings` itself."""
+    ensure_bind_allowed(settings.host if settings.tcp else "127.0.0.1", settings.auth)
+    runtime = DaemonRuntime(settings, components_factory)
+    service = BallastService(runtime)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        await runtime.start()
+        try:
+            yield
+        finally:
+            await runtime.stop()
+
+    app = FastAPI(
+        title="ballastd",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.state.auth = settings.auth
+    app.state.runtime = runtime
+    app.state.service = service
+    mcp = McpServer(_local_backend(service))
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation(_: Request, exc: RequestValidationError) -> JSONResponse:
+        details = [
+            {
+                "loc": list(e.get("loc", ())),
+                "msg": str(e.get("msg", "")),
+                "type": str(e.get("type", "")),
+            }
+            for e in exc.errors()
+        ]
+        return JSONResponse(
+            error_body("validation_error", "request validation failed", details), status_code=422
+        )
+
+    @app.exception_handler(ApiError)
+    async def _api_error(_: Request, exc: ApiError) -> JSONResponse:
+        return JSONResponse(
+            error_body(exc.code, exc.message), status_code=exc.status, headers=exc.headers
+        )
+
+    @app.exception_handler(BallastError)
+    async def _domain_error(_: Request, exc: BallastError) -> JSONResponse:
+        return JSONResponse(error_body(exc.code, str(exc)), status_code=status_for(exc))
+
+    @app.get("/health")
+    async def health() -> JSONResponse:
+        return JSONResponse({"status": "ok", "version": __version__})
+
+    @app.get("/ready")
+    async def ready(_: Read, request: Request) -> JSONResponse:
+        view = _service(request).ready()
+        return _json(view, 200 if view.ready else 503)
+
+    @app.get("/status")
+    async def status(_: Read, request: Request) -> JSONResponse:
+        return _json(await _service(request).status())
+
+    @app.post("/plan")
+    async def plan(body: PlanRequest, _: Read, request: Request) -> JSONResponse:
+        return _json(await _service(request).plan(body.workload))
+
+    @app.get("/leases")
+    async def leases(_: Read, request: Request) -> JSONResponse:
+        return _json(_service(request).leases())
+
+    @app.post("/leases")
+    async def acquire(body: AcquireRequest, _: Mutate, request: Request) -> JSONResponse:
+        result = await _service(request).acquire(
+            body.workload, body.owner, ttl_s=body.ttl_s, idle_ttl_s=body.idle_ttl_s
+        )
+        return _json(result, 201)
+
+    @app.post("/leases/{lease_id}/renew")
+    async def renew(lease_id: str, body: OwnerRequest, _: Mutate, request: Request) -> JSONResponse:
+        return _json(_service(request).renew(lease_id, body.owner))
+
+    @app.delete("/leases/{lease_id}")
+    async def release(
+        lease_id: str, body: ReleaseBody, _: Mutate, request: Request
+    ) -> JSONResponse:
+        return _json(await _service(request).release(lease_id, body.owner, wait=body.wait))
+
+    @app.get("/workloads")
+    async def workloads(_: Read, request: Request, include_finished: bool = False) -> JSONResponse:
+        return _json(_service(request).workloads(include_finished=include_finished))
+
+    @app.post("/workloads/{workload_id}/stop")
+    async def stop(
+        workload_id: str, _: Mutate, request: Request, body: StopRequest | None = None
+    ) -> JSONResponse:
+        wait = True if body is None else body.wait
+        return _json(await _service(request).stop_workload(workload_id, wait=wait))
+
+    @app.get("/profiles")
+    async def profiles(_: Read, request: Request) -> JSONResponse:
+        return _json(_service(request).profiles())
+
+    @app.post("/profiles/{profile_name}/activate")
+    async def activate(
+        profile_name: str, body: ActivateRequest, _: Mutate, request: Request
+    ) -> JSONResponse:
+        result = await _service(request).acquire(
+            profile_name, body.owner, ttl_s=body.ttl_s, idle_ttl_s=body.idle_ttl_s
+        )
+        return _json(result, 201)
+
+    @app.api_route("/mcp", methods=["GET", "POST", "DELETE"], include_in_schema=False)
+    async def mcp_route(request: Request) -> Response:
+        return await mcp_endpoint(request, mcp, settings.auth)
+
+    return app
+
+
+def _local_backend(service: BallastService) -> Any:
+    from ballastd.mcp.backends import LocalBackend  # noqa: PLC0415 - avoid import cycle
+
+    return LocalBackend(lambda: service)
+
+
+# -- serving ---------------------------------------------------------------------------
+
+
+def _bind_uds(path: Path) -> socket.socket:
+    if path.exists() or path.is_symlink():
+        if not stat.S_ISSOCK(path.lstat().st_mode):
+            raise ConfigError(f"{path} exists and is not a socket")
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.connect(str(path))
+        except ConnectionRefusedError:
+            path.unlink()  # stale socket from a crashed daemon
+        else:
+            raise ConfigError(f"{path} is in use by a running server")
+        finally:
+            probe.close()
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old = os.umask(0o177)
+    try:
+        sock.bind(str(path))
+    finally:
+        os.umask(old)
+    path.chmod(0o600)
+    return sock
+
+
+def _bind_tcp(host: str, port: int) -> socket.socket:
+    family = socket.AF_INET6 if ":" in host.strip("[]") else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((host.strip("[]"), port))
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+def bind_sockets(settings: ServerSettings) -> list[socket.socket]:
+    sockets: list[socket.socket] = []
+    try:
+        if settings.tcp:
+            sockets.append(_bind_tcp(settings.host, settings.port))
+        if settings.uds is not None:
+            sockets.append(_bind_uds(settings.uds))
+    except BaseException:
+        for s in sockets:
+            s.close()
+        raise
+    return sockets
+
+
+def serve(
+    app: Any,
+    settings: ServerSettings,
+    *,
+    log_level: str = "warning",
+    on_started: Callable[[list[socket.socket]], None] | None = None,
+) -> bool:
+    """Serve ``app`` on the configured sockets until SIGINT/SIGTERM.
+
+    Returns ``False`` if startup failed (e.g. recovery was blocked).
+    """
+    sockets = bind_sockets(settings)
+    config = uvicorn.Config(
+        app, log_level=log_level, access_log=False, lifespan="on", server_header=False
+    )
+    server = uvicorn.Server(config)
+
+    async def main() -> None:
+        task = asyncio.create_task(server.serve(sockets=sockets))
+        while not server.started and not task.done():
+            await asyncio.sleep(0.02)
+        if server.started and on_started is not None:
+            on_started(sockets)
+        await task
+
+    try:
+        asyncio.run(main())
+    finally:
+        for s in sockets:
+            s.close()
+        if settings.uds is not None:
+            try:
+                if stat.S_ISSOCK(settings.uds.lstat().st_mode):
+                    settings.uds.unlink()
+            except OSError:
+                pass
+    return bool(server.started)

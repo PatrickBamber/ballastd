@@ -4,17 +4,32 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import BeforeValidator, Field, field_validator, model_validator
+from pydantic import BeforeValidator, Field, StrictBool, field_validator, model_validator
 from pydantic.types import Strict
 
 from ballastd.errors import ConfigError
-from ballastd.strict import SafeText, StrictModel, require_sequence
+from ballastd.strict import (
+    FrozenMap,
+    Identifier,
+    PositiveSeconds,
+    SafeText,
+    StrictModel,
+    require_sequence,
+)
 from ballastd.topology import Topology
 from ballastd.workload import WorkloadSpec
 
-__all__ = ["DEFAULT_PORT", "ApiConfig", "DaemonConfig", "load_config"]
+__all__ = [
+    "DEFAULT_PORT",
+    "ApiConfig",
+    "DaemonConfig",
+    "DaemonOptions",
+    "DriverKind",
+    "WorkloadPolicyConfig",
+    "load_config",
+]
 
 DEFAULT_PORT = 7433
 
@@ -23,6 +38,8 @@ class ApiConfig(StrictModel):
     host: SafeText = "127.0.0.1"
     """Bind address. Loopback by default; any other address is an explicit operator choice."""
     port: Annotated[int, Strict(), Field(ge=1, le=65535)] = DEFAULT_PORT
+    uds: SafeText | None = None
+    """Optional Unix domain socket path, served in addition to TCP (mode 0600)."""
 
     @field_validator("host")
     @classmethod
@@ -32,13 +49,42 @@ class ApiConfig(StrictModel):
         return host
 
 
+#: ``process``: real argv processes in delegated cgroup v2 scopes (production).
+#: ``demo``: real argv child processes without cgroups and synthetic, constant
+#: pool availability (development and end-to-end verification only).
+#: ``fake``: nothing is ever spawned (in-memory driver; tests and dry demos).
+DriverKind = Literal["process", "demo", "fake"]
+
+
+class DaemonOptions(StrictModel):
+    driver: DriverKind = "process"
+    cgroup_parent: SafeText = "/ballast"
+    """Delegated cgroup v2 subtree the ``process`` driver creates workload scopes in."""
+    sweep_interval_s: PositiveSeconds = 2.0
+    """Background probe sweep period (feeds ``/ready`` and headroom)."""
+    reap_interval_s: PositiveSeconds = 5.0
+    """Idle/TTL/orphan reaper period."""
+    admission_timeout_s: PositiveSeconds = 120.0
+    psi_guard: StrictBool = True
+    """Block admissions while PSI/refault signals show thrashing (``process`` driver only)."""
+
+
+class WorkloadPolicyConfig(StrictModel):
+    priority: Annotated[int, Strict(), Field(ge=-1000, le=1000)] = 0
+    """Lower priorities are evicted first."""
+    evictable: StrictBool = True
+
+
 class DaemonConfig(StrictModel):
     state_dir: SafeText
     """Directory holding ``ballastd.db``. :func:`load_config` resolves a relative
     path against the directory containing the config file."""
     api: ApiConfig = Field(default_factory=ApiConfig)
+    daemon: DaemonOptions = Field(default_factory=DaemonOptions)
     topology: Topology
     workloads: Annotated[tuple[WorkloadSpec, ...], BeforeValidator(require_sequence)] = ()
+    policies: FrozenMap[Identifier, WorkloadPolicyConfig] = Field(default_factory=dict)
+    """Eviction policy per workload name."""
 
     @model_validator(mode="after")
     def _workloads_fit_topology(self) -> Self:
@@ -57,6 +103,9 @@ class DaemonConfig(StrictModel):
                         f"workload {w.name!r} charges {total} bytes on pool {pool_id!r}, "
                         "more than capacity minus floor"
                     )
+        unknown_policies = sorted(set(self.policies) - set(names))
+        if unknown_policies:
+            raise ValueError(f"policies name unknown workloads {unknown_policies}")
         return self
 
 
