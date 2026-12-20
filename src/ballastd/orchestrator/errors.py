@@ -1,0 +1,87 @@
+"""Orchestrator error types (all :class:`~ballastd.errors.BallastError` subclasses)."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, ClassVar
+
+from ballastd.errors import BallastError
+
+if TYPE_CHECKING:
+    from ballastd.orchestrator.planner import EvictionPlan
+    from ballastd.orchestrator.psi_guard import ThrashVerdict
+
+__all__ = [
+    "AdmissionTimeout",
+    "EvictionFailed",
+    "InsufficientMemory",
+    "OrchestratorError",
+    "OrchestratorInconsistent",
+    "RecoveryBlocked",
+    "StartFailed",
+    "ThrashDetected",
+    "UnknownSpec",
+    "WorkloadBusy",
+]
+
+
+class OrchestratorError(BallastError):
+    code: ClassVar[str] = "orchestrator_error"
+
+
+class UnknownSpec(OrchestratorError):
+    code: ClassVar[str] = "unknown_spec"
+
+
+class ThrashDetected(OrchestratorError):
+    """Admission refused: the host is thrashing (PSI stall or refault storm)."""
+
+    code: ClassVar[str] = "memory_thrashing"
+
+    def __init__(self, verdict: ThrashVerdict) -> None:
+        self.verdict = verdict
+        super().__init__(f"admission blocked: {verdict.reason}")
+
+
+class InsufficientMemory(OrchestratorError):
+    """No eviction plan can make room for the request; nothing was stopped."""
+
+    code: ClassVar[str] = "insufficient_memory"
+
+    def __init__(self, workload_id: str, plan: EvictionPlan) -> None:
+        self.workload_id = workload_id
+        self.plan = plan
+        super().__init__(f"{workload_id}: {plan.describe()}")
+
+
+class EvictionFailed(OrchestratorError):
+    """A victim's release could not be verified; the request was rolled back."""
+
+    code: ClassVar[str] = "eviction_failed"
+
+
+class AdmissionTimeout(OrchestratorError):
+    code: ClassVar[str] = "admission_timeout"
+
+
+class StartFailed(OrchestratorError):
+    """Launch or readiness failed; the reservation was rolled back."""
+
+    code: ClassVar[str] = "start_failed"
+
+
+class WorkloadBusy(OrchestratorError):
+    """The workload is mid-admission or mid-start; retry once it settles."""
+
+    code: ClassVar[str] = "workload_busy"
+
+
+class OrchestratorInconsistent(OrchestratorError):
+    """The durable store and in-memory ledger may have diverged; the engine fails closed."""
+
+    code: ClassVar[str] = "orchestrator_inconsistent"
+
+
+class RecoveryBlocked(OrchestratorError):
+    """Crash recovery found state it cannot reconcile safely; the daemon must not serve."""
+
+    code: ClassVar[str] = "recovery_blocked"
