@@ -1,0 +1,96 @@
+# M1 charge ledger
+
+Two clients each issue one request. TLC explores all four assignments to RAM
+and GPU, including both clients sharing one pool (the UMA contention case).
+Each pool has five units and a floor of one. Each workload costs two units.
+A pre-existing unleased resident occupies two RAM units. External RAM pressure
+can rise or fall by two units between any two actions.
+
+Admission atomically checks the floor and records a reservation. Admitted and
+STARTING requests have zero visible usage and hold their full charge. A
+running request shows one unit, leaving one outstanding. Thus the sum of
+positive charge deficits is twice the active count minus observed client
+usage. The resident is fully observed. Startup checks current headroom again
+without subtracting the reservation twice. Different domains can start together.
+
+A blocked RAM request can lock out competing RAM admissions, request a stop
+and then verify release. The stop list names the same resident twice. Only
+verification credits the distinct target. Admission after verification starts
+the timer. Close abstracts rejection, cancellation, failure or owner release.
+A failed stop retains the resident. After verified removal, rollback cancels
+the request and removes any new reservation, lease and timer. Relaunching the
+old workload would require a fresh admission and is outside this model.
+
+## Checks
+
+- **ExactLedger** compares signed headroom against an independent count of
+  distinct active requests and physical resident occupancy.
+- **SafeDecision** records a violation at admission or startup if the resulting
+  physical budget falls below the floor. Later pressure can cause negative debt.
+- **OneStartup** permits at most one STARTING request per pool.
+- **VerifiedCredit** and **UniqueCredit** forbid early and duplicate credit.
+- **VerifiedTimers** requires timer membership to match committed active leases
+  and excludes every uncommitted switch.
+- **LeaseRecovery** checks the live index against durable active rows whenever
+  online. A crash clears the index and recovery rebuilds it before serving.
+- **CanAdvance** checks each unfinished online request has an enabled action,
+  even if pressure changes could mask a deadlock. TLC deadlock checking is on.
+- **Progress** requires every unfinished request eventually to run or close.
+  **Recovery** requires eventual restart. Weak fairness schedules recovery and
+  each continuously enabled client step. There is at most one crash, phases
+  advance monotonically and cancellation is always possible. This assumes a
+  decision eventually arrives, with no guarantee of successful admission.
+
+The WAL abstraction assumes readable atomic commits, durable switch and timer
+metadata, and stable process observations during downtime. The model omits
+SQLite internals, corrupt state, timer durations, driver behavior, simultaneous
+multi-pool charges and authentication. Client identity doubles as owner.
+These checks cover the bounded specification, not the daemon implementation.
+
+## Reproduce
+
+From the repository root with Java 17 on PATH (Java 8 cannot load this jar),
+run in Bash. The official [v1.8.0 release](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
+publishes the SHA-256 in the GitHub release asset metadata.
+
+```bash
+cd formal
+scratch=$(mktemp -d)
+jar="$scratch/tla2tools.jar"
+curl -fLsS https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$jar"
+echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $jar" | sha256sum -c - || exit 1
+check_ledger() {
+  java -Xmx1g -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 \
+    -metadir "$scratch/states" -noGenerateSpecTE -config "$1" BallastdLedger
+}
+check_ledger BallastdLedger.cfg
+for cfg in broken/*.cfg; do
+  echo "$cfg"
+  if check_ledger "$cfg"; then exit 1; else test "$?" -eq 12 || exit 1; fi
+done
+```
+
+TLC2 2026.12.16.022133 (7c00e6c), Temurin 17, one worker, breadth-first
+search. The reference run passed all invariants and temporal checks with
+4,150 states generated, 1,158 distinct, zero queued and depth 13.
+
+## Failure demonstrations
+
+Each configuration selects one faulty transition or calculation in the same
+module and retains all checks. All eleven produced invariant violations
+(exit 12). Trace lengths include the initial state. Check the invariant name
+as well as the exit code.
+
+| Configuration | First violation | States | Witness |
+|---|---|---:|---|
+| clamp | ExactLedger | 3 | Admit in RAM, raise pressure, report zero instead of −1 |
+| double | ExactLedger | 4 | Reach running and subtract visible usage twice |
+| forget | ExactLedger | 3 | Enter STARTING and omit its reservation |
+| overbook | SafeDecision | 3 | Raise pressure and admit against only one free unit |
+| skipCheck | SafeDecision | 4 | Admit, raise pressure, start in debt |
+| noGate | OneStartup | 5 | Admit and start both clients in the GPU pool together |
+| earlyCredit | VerifiedCredit | 3 | Raise pressure and credit the stop request immediately |
+| earlyTimer | VerifiedTimers | 3 | Raise pressure and start a timer while stopping |
+| duplicate | UniqueCredit | 4 | Verify one stop and credit four units |
+| lose | LeaseRecovery | 4 | Admit, crash, recover an empty index |
+| leak | LeaseRecovery | 4 | Admit, start, fail and retain the live lease |
