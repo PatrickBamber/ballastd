@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ballastd.probes.protocol import (
+    CgroupProbe,
     DmemProbe,
     DmemRegion,
     GpuMemory,
@@ -15,9 +16,12 @@ from ballastd.probes.protocol import (
     PressureStall,
     RefaultCounters,
     RefaultProbe,
+    WorkloadUsage,
+    WorkloadUsageProbe,
 )
 
 __all__ = [
+    "CgroupProbe",
     "DmemProbe",
     "DmemRegion",
     "GpuMemory",
@@ -30,4 +34,6 @@ __all__ = [
     "PressureStall",
     "RefaultCounters",
     "RefaultProbe",
+    "WorkloadUsage",
+    "WorkloadUsageProbe",
 ]

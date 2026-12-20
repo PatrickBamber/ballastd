@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ballastd.errors import ProbeError
 from ballastd.probes.protocol import (
     DmemRegion,
     GpuMemory,
@@ -11,6 +12,7 @@ from ballastd.probes.protocol import (
     MemoryPressure,
     PressureStall,
     RefaultCounters,
+    WorkloadUsage,
 )
 
 __all__ = ["FakeProbe"]
@@ -34,6 +36,10 @@ class FakeProbe:
     )
     gpus: tuple[GpuMemory, ...] = ()
     dmem: tuple[DmemRegion, ...] = ()
+    workload_usage: dict[str, dict[str, int]] = field(default_factory=dict)
+    """Per-workload per-domain usage; a workload absent here has no cgroup."""
+    populated: dict[str, bool] = field(default_factory=dict)
+    """cgroup path -> populated flag."""
 
     def read_meminfo(self) -> MemInfo:
         return self.meminfo
@@ -49,3 +55,16 @@ class FakeProbe:
 
     def discover_dmem_regions(self) -> tuple[DmemRegion, ...]:
         return self.dmem
+
+    def read_workload_usage(self, workload_id: str, cgroup_path: str) -> WorkloadUsage:
+        if workload_id not in self.workload_usage:
+            raise ProbeError(f"no cgroup for workload {workload_id}")
+        return WorkloadUsage(
+            workload_id=workload_id,
+            cgroup_path=cgroup_path,
+            usage=self.workload_usage[workload_id],
+            populated=self.is_populated(cgroup_path),
+        )
+
+    def is_populated(self, cgroup_path: str) -> bool:
+        return self.populated.get(cgroup_path, False)

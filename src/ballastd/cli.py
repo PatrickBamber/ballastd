@@ -6,7 +6,6 @@ daemon-facing commands arrive with the HTTP API in Milestone 2.
 
 from __future__ import annotations
 
-import tomllib
 from pathlib import Path
 
 import click
@@ -14,7 +13,7 @@ from pydantic import ValidationError
 
 from ballastd import __version__
 from ballastd.config import load_config
-from ballastd.errors import StateStoreError
+from ballastd.errors import ConfigError, StateStoreError
 from ballastd.store import StateStore
 
 __all__ = ["main"]
@@ -34,13 +33,13 @@ def config() -> None:
 
 
 @config.command("check")
-@click.argument("path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("path", type=click.Path(path_type=Path))
 def config_check(path: Path) -> None:
     """Strictly validate a ballastd TOML config file."""
     try:
         cfg = load_config(path)
-    except tomllib.TOMLDecodeError as exc:
-        click.echo(f"invalid TOML: {exc}", err=True)
+    except ConfigError as exc:
+        click.echo(f"{exc.code}: {exc}", err=True)
         raise SystemExit(_EXIT_INVALID) from exc
     except ValidationError as exc:
         click.echo(f"invalid configuration:\n{exc}", err=True)
@@ -58,14 +57,14 @@ def state() -> None:
 
 
 @state.command("check")
-@click.argument("path", type=click.Path(dir_okay=False, path_type=Path))
+@click.argument("path", type=click.Path(path_type=Path))
 def state_check(path: Path) -> None:
-    """Validate a state store and report its schema version (fails closed)."""
+    """Fully validate a state store without modifying it (fails closed)."""
     try:
-        with StateStore.open(path) as store:
+        with StateStore.open(path, read_only=True) as store:
             click.echo(
                 f"ok: schema version {store.schema_version}, journal {store.journal_mode}, "
-                f"{len(store.list_workloads())} workload(s)"
+                f"{len(store.list_workloads())} workload(s), {len(store.list_leases())} lease(s)"
             )
     except StateStoreError as exc:
         click.echo(f"{exc.code}: {exc}", err=True)

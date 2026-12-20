@@ -1,29 +1,43 @@
 """Leases: which owner holds a workload, bound to an exact process identity.
 
-* A lease is created when a workload is admitted and is **unarmed**: its TTL
-  and idle timers do not run while the workload waits for evictions, so a
-  long eviction never eats into the owner's lease.
-* :func:`arm` starts the timers; the orchestrator calls it with the time at
-  which eviction was verified complete (the moment the workload may start).
+Formal correspondence (``formal/BallastdLedger.tla``): a lease is created at
+admission (``Admit``: ``live`` and ``timers`` gain the workload), which only
+happens after any eviction switch is verified. So the lease is created **armed**
+at the reservation instant; :func:`arm` exists for leases built in two steps.
+
 * :func:`bind` attaches the launched process's identity exactly once. The
-  identity is ``(boot_id, pid, start_time_ticks)`` plus the cgroup, so a
-  recycled PID is never mistaken for the leased process.
-* :func:`renew` and :func:`check_release` are owner-checked.
+  identity is ``(boot_id, pid, start_time_ticks)``, so a recycled PID is never
+  mistaken for the leased process, plus the cgroup that contains it.
+* :func:`renew` is owner-checked, refuses an expired lease (no resurrection),
+  refuses a lease whose process belongs to a previous boot, and never moves a
+  clock backwards.
+* Every change bumps ``revision`` so the store can reject stale writers.
 
 All functions are pure: they return new immutable :class:`Lease` values.
+Clock-ordering violations raise :class:`~ballastd.errors.LeaseTimeError`.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Self
 
-from pydantic import Field, model_validator
+from pydantic import AfterValidator, Field, model_validator
 from pydantic.types import Strict
 
-from ballastd.errors import LeaseAlreadyArmed, LeaseAlreadyBound, LeaseOwnerMismatch
-from ballastd.strict import Identifier, NonEmptyStr, PositiveSeconds, StrictModel, TimestampNs
+from ballastd.errors import (
+    LeaseAlreadyArmed,
+    LeaseAlreadyBound,
+    LeaseError,
+    LeaseExpired,
+    LeaseOwnerMismatch,
+    LeaseTimeError,
+)
+from ballastd.strict import MAX_BYTES, Identifier, PositiveSeconds, StrictModel, TimestampNs
 
 __all__ = [
+    "BootId",
+    "CgroupPath",
     "Lease",
     "ProcessIdentity",
     "arm",
@@ -32,37 +46,67 @@ __all__ = [
     "expires_at_ns",
     "is_expired",
     "renew",
+    "validate_cgroup_path",
 ]
 
 _NS = 1_000_000_000
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_SEGMENT_RE = re.compile(r"[A-Za-z0-9@:_.+-]+")
+#: Linux PID_MAX_LIMIT.
+_PID_MAX = 2**22
+
+
+def validate_cgroup_path(path: str) -> str:
+    """Accept only canonical, non-root cgroup v2 paths below the hierarchy root.
+
+    Rejects ``/`` (the root cgroup), empty segments, ``.``/``..`` traversal,
+    trailing slashes and any character outside a conservative set, so a later
+    join onto ``/sys/fs/cgroup`` can never escape or target the root.
+    """
+    if not path.startswith("/") or path == "/" or path.endswith("/"):
+        raise ValueError("cgroup_path must be an absolute, non-root path without trailing '/'")
+    for segment in path[1:].split("/"):
+        if segment in ("", ".", "..") or _SEGMENT_RE.fullmatch(segment) is None:
+            raise ValueError(f"invalid cgroup path segment {segment!r}")
+    return path
+
+
+def _validate_boot_id(value: str) -> str:
+    if _UUID_RE.fullmatch(value) is None:
+        raise ValueError("boot_id must be a canonical lowercase UUID")
+    return value
+
+
+BootId = Annotated[str, Strict(), AfterValidator(_validate_boot_id)]
+CgroupPath = Annotated[str, Strict(), Field(max_length=4096), AfterValidator(validate_cgroup_path)]
 
 
 class ProcessIdentity(StrictModel):
-    """Identity of a launched process that survives PID reuse.
+    """Identity of a launched workload process that survives PID reuse.
 
     ``start_time_ticks`` is field 22 of ``/proc/<pid>/stat``; ``boot_id`` is
-    ``/proc/sys/kernel/random/boot_id``. Together with the PID they uniquely
-    identify one process instance across the host's lifetime.
+    ``/proc/sys/kernel/random/boot_id``. Together with the PID they identify
+    one process instance across the host's lifetime. ``cgroup_path`` is the
+    workload's cgroup v2 scope (relative to the hierarchy root), which is the
+    unit of containment, usage accounting and release verification.
     """
 
-    boot_id: NonEmptyStr
-    pid: Annotated[int, Strict(), Field(gt=0, le=2**22)]
-    start_time_ticks: Annotated[int, Strict(), Field(ge=0)]
-    cgroup_path: NonEmptyStr | None = None
-    """cgroup v2 path relative to the unified hierarchy root, e.g. ``/ballast.slice/w1.scope``."""
-
-    @model_validator(mode="after")
-    def _cgroup_is_absolute(self) -> Self:
-        if self.cgroup_path is not None and not self.cgroup_path.startswith("/"):
-            raise ValueError("cgroup_path must start with '/'")
-        return self
+    boot_id: BootId
+    pid: Annotated[int, Strict(), Field(gt=0, le=_PID_MAX)]
+    start_time_ticks: Annotated[int, Strict(), Field(ge=0, le=MAX_BYTES)]
+    cgroup_path: CgroupPath
 
     def same_process(self, other: ProcessIdentity) -> bool:
+        """Same process *instance* (ignores cgroup membership)."""
         return (self.boot_id, self.pid, self.start_time_ticks) == (
             other.boot_id,
             other.pid,
             other.start_time_ticks,
         )
+
+    def same_containment(self, other: ProcessIdentity) -> bool:
+        """Same instance *and* still in the same cgroup: required before managing it."""
+        return self.same_process(other) and self.cgroup_path == other.cgroup_path
 
 
 class Lease(StrictModel):
@@ -77,13 +121,19 @@ class Lease(StrictModel):
     process: ProcessIdentity | None = None
     armed_at_ns: TimestampNs | None = None
     last_renewed_at_ns: TimestampNs | None = None
+    revision: Annotated[int, Strict(), Field(ge=0, le=MAX_BYTES)] = 0
 
     @model_validator(mode="after")
     def _times_ordered(self) -> Self:
         if self.armed_at_ns is not None and self.armed_at_ns < self.created_at_ns:
             raise ValueError("armed_at_ns precedes created_at_ns")
-        if self.last_renewed_at_ns is not None and self.last_renewed_at_ns < self.created_at_ns:
-            raise ValueError("last_renewed_at_ns precedes created_at_ns")
+        if self.last_renewed_at_ns is not None:
+            if self.armed_at_ns is None:
+                raise ValueError("an unarmed lease cannot have been renewed")
+            if self.last_renewed_at_ns < self.armed_at_ns:
+                raise ValueError("last_renewed_at_ns precedes armed_at_ns")
+        if (deadline := expires_at_ns(self)) is not None and deadline > MAX_BYTES:
+            raise ValueError("lease deadline is not representable")
         return self
 
     @property
@@ -91,28 +141,56 @@ class Lease(StrictModel):
         return self.armed_at_ns is not None
 
 
+def _seconds_to_ns(seconds: float) -> int:
+    return max(1, round(seconds * _NS))
+
+
 def _require_owner(lease: Lease, owner: str) -> None:
     if owner != lease.owner:
         raise LeaseOwnerMismatch(f"lease {lease.lease_id} is not owned by {owner!r}")
 
 
+def _evolve(lease: Lease, **changes: object) -> Lease:
+    data = {**lease.model_dump(), **changes, "revision": lease.revision + 1}
+    deadline = expires_at_ns(lease.model_construct(**data))
+    if deadline is not None and deadline > MAX_BYTES:
+        raise LeaseTimeError(f"lease {lease.lease_id} deadline is not representable")
+    return Lease.model_validate(data)
+
+
 def bind(lease: Lease, process: ProcessIdentity) -> Lease:
     if lease.process is not None:
         raise LeaseAlreadyBound(lease.lease_id)
-    return Lease.model_validate({**lease.model_dump(), "process": process.model_dump()})
+    return _evolve(lease, process=process.model_dump())
 
 
 def arm(lease: Lease, *, eviction_verified_at_ns: int) -> Lease:
     """Start the lease timers once eviction for this workload is verified complete."""
     if lease.armed_at_ns is not None:
         raise LeaseAlreadyArmed(lease.lease_id)
-    return Lease.model_validate({**lease.model_dump(), "armed_at_ns": eviction_verified_at_ns})
+    if eviction_verified_at_ns < lease.created_at_ns:
+        raise LeaseTimeError(f"lease {lease.lease_id}: arming before creation")
+    return _evolve(lease, armed_at_ns=eviction_verified_at_ns)
 
 
-def renew(lease: Lease, *, owner: str, now_ns: int) -> Lease:
-    """Owner-checked renewal; resets the idle timer (it does not arm an unarmed lease)."""
+def renew(lease: Lease, *, owner: str, now_ns: int, boot_id: str) -> Lease:
+    """Owner-checked renewal; resets the idle timer.
+
+    Raises :class:`LeaseExpired` if the lease already expired at ``now_ns`` or
+    its bound process belongs to a different boot (it cannot still be running),
+    and :class:`LeaseTimeError` if ``now_ns`` would move a clock backwards.
+    """
     _require_owner(lease, owner)
-    return Lease.model_validate({**lease.model_dump(), "last_renewed_at_ns": now_ns})
+    if lease.armed_at_ns is None:
+        raise LeaseError(f"lease {lease.lease_id} is not armed")
+    if lease.process is not None and lease.process.boot_id != boot_id:
+        raise LeaseExpired(f"lease {lease.lease_id} belongs to a previous boot")
+    latest = max(lease.armed_at_ns, lease.last_renewed_at_ns or 0)
+    if now_ns < latest:
+        raise LeaseTimeError(f"lease {lease.lease_id}: renewal at {now_ns} precedes {latest}")
+    if is_expired(lease, now_ns=now_ns):
+        raise LeaseExpired(f"lease {lease.lease_id} expired; it cannot be renewed")
+    return _evolve(lease, last_renewed_at_ns=now_ns)
 
 
 def check_release(lease: Lease, *, owner: str) -> None:
@@ -126,10 +204,10 @@ def expires_at_ns(lease: Lease) -> int | None:
         return None
     deadlines: list[int] = []
     if lease.ttl_s is not None:
-        deadlines.append(lease.armed_at_ns + round(lease.ttl_s * _NS))
+        deadlines.append(lease.armed_at_ns + _seconds_to_ns(lease.ttl_s))
     if lease.idle_ttl_s is not None:
         idle_from = max(lease.armed_at_ns, lease.last_renewed_at_ns or 0)
-        deadlines.append(idle_from + round(lease.idle_ttl_s * _NS))
+        deadlines.append(idle_from + _seconds_to_ns(lease.idle_ttl_s))
     return min(deadlines) if deadlines else None
 
 

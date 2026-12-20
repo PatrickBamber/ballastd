@@ -6,10 +6,11 @@ import tomllib
 from pathlib import Path
 from typing import Annotated, Self
 
-from pydantic import BeforeValidator, Field, model_validator
+from pydantic import BeforeValidator, Field, field_validator, model_validator
 from pydantic.types import Strict
 
-from ballastd.strict import NonEmptyStr, StrictModel, require_sequence
+from ballastd.errors import ConfigError
+from ballastd.strict import SafeText, StrictModel, require_sequence
 from ballastd.topology import Topology
 from ballastd.workload import WorkloadSpec
 
@@ -19,14 +20,22 @@ DEFAULT_PORT = 7433
 
 
 class ApiConfig(StrictModel):
-    host: NonEmptyStr = "127.0.0.1"
+    host: SafeText = "127.0.0.1"
     """Bind address. Loopback by default; any other address is an explicit operator choice."""
     port: Annotated[int, Strict(), Field(ge=1, le=65535)] = DEFAULT_PORT
 
+    @field_validator("host")
+    @classmethod
+    def _no_whitespace(cls, host: str) -> str:
+        if host != host.strip() or " " in host:
+            raise ValueError("host must not contain whitespace")
+        return host
+
 
 class DaemonConfig(StrictModel):
-    state_dir: NonEmptyStr
-    """Directory holding ``ballastd.db``. Relative paths resolve against the config file."""
+    state_dir: SafeText
+    """Directory holding ``ballastd.db``. :func:`load_config` resolves a relative
+    path against the directory containing the config file."""
     api: ApiConfig = Field(default_factory=ApiConfig)
     topology: Topology
     workloads: Annotated[tuple[WorkloadSpec, ...], BeforeValidator(require_sequence)] = ()
@@ -41,14 +50,31 @@ class DaemonConfig(StrictModel):
             unknown = sorted(set(w.charges) - known)
             if unknown:
                 raise ValueError(f"workload {w.name!r} charges unknown domains {unknown}")
+            for pool_id, total in self.topology.aggregate_by_pool(w.charges).items():
+                pool = self.topology.pool(pool_id)
+                if total > pool.capacity_bytes - pool.floor_bytes:
+                    raise ValueError(
+                        f"workload {w.name!r} charges {total} bytes on pool {pool_id!r}, "
+                        "more than capacity minus floor"
+                    )
         return self
 
 
 def load_config(path: Path) -> DaemonConfig:
-    """Parse and strictly validate a TOML config file.
+    """Read, parse and strictly validate a TOML config file.
 
-    Raises :class:`tomllib.TOMLDecodeError` or :class:`pydantic.ValidationError`.
+    Raises :class:`~ballastd.errors.ConfigError` if the file cannot be read or
+    decoded, and :class:`pydantic.ValidationError` if its content is invalid.
+    A relative ``state_dir`` is resolved against the config file's directory.
     """
-    with path.open("rb") as fh:
-        data = tomllib.load(fh)
-    return DaemonConfig.model_validate(data)
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"cannot read config {path}: {exc}") from exc
+    config = DaemonConfig.model_validate(data)
+    state_dir = Path(config.state_dir)
+    if state_dir.is_absolute():
+        return config
+    resolved = (path.parent.resolve() / state_dir).resolve()
+    return DaemonConfig.model_validate({**config.model_dump(), "state_dir": str(resolved)})

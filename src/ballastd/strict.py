@@ -2,36 +2,63 @@
 
 Every Pydantic model in ballastd derives from :class:`StrictModel`, which
 forbids unknown fields (so typos such as ``dryRun`` or ``estimated_gb`` fail
-loudly), rejects NaN/inf and is immutable.
+loudly), rejects NaN/inf and is immutable, including nested mappings, which
+are frozen into :class:`FrozenDict`.
 
 Scalars use explicitly strict annotated types below instead of relying on
-Pydantic's lax coercion: integers never come from floats, booleans or numeric
-strings, and memory is always an integer number of bytes.
+Pydantic's lax coercion: integers never come from floats, booleans or bare
+numeric strings, and memory is always an integer number of bytes. A byte
+quantity may be written as a string only with an explicit IEC unit
+(``"16GiB"``).
+
+Constraint metadata (``Field``) is always attached to the inner type and the
+``BeforeValidator`` wraps it from outside, so generated JSON Schema (OpenAPI,
+MCP tool schemas) uses standard ``minimum``/``maximum``/``minItems`` keywords.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Annotated
+from collections.abc import Callable, Iterable, Mapping
+from enum import Enum
+from typing import Annotated, Any, NoReturn, TypeVar
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StringConstraints,
+)
 from pydantic.types import Strict
 
 __all__ = [
     "MAX_BYTES",
     "ByteCount",
+    "FrozenDict",
+    "FrozenMap",
     "Identifier",
+    "NonEmptyFrozenMap",
     "NonEmptyStr",
+    "PositiveByteCount",
     "PositiveSeconds",
+    "SafeText",
     "SignedBytes",
     "StrictModel",
     "TimestampNs",
+    "enum_input",
+    "freeze_mapping",
     "parse_byte_quantity",
     "require_sequence",
 ]
 
-#: Upper bound for any byte quantity: fits a signed 64-bit SQLite INTEGER.
+#: Upper bound for any byte quantity or timestamp: a signed 64-bit SQLite INTEGER.
 MAX_BYTES = 2**63 - 1
+
+#: Smallest accepted duration: 1 ms. Anything smaller is a configuration error and
+#: could round to a zero-length timer.
+MIN_SECONDS = 1e-3
 
 _UNITS: dict[str, int] = {
     "B": 1,
@@ -41,16 +68,20 @@ _UNITS: dict[str, int] = {
     "TiB": 2**40,
     "PiB": 2**50,
 }
-_QUANTITY_RE = re.compile(r"^(?P<n>[0-9]+)\s*(?P<unit>B|KiB|MiB|GiB|TiB|PiB)?$")
+_QUANTITY_RE = re.compile(r"[0-9]+(?:B|KiB|MiB|GiB|TiB|PiB)")
+_SPLIT_RE = re.compile(r"(?P<n>[0-9]+)(?P<unit>[A-Za-z]+)")
+
+K = TypeVar("K")
+V = TypeVar("V")
 
 
 def parse_byte_quantity(value: object) -> object:
     """Normalise a byte quantity to ``int``.
 
-    Accepts a non-boolean ``int`` or a string of the form ``"<digits>[unit]"``
-    with a binary (IEC) unit, e.g. ``"16GiB"``. Floats, booleans, fractional or
-    decimal-unit strings, exponents, NaN and inf are rejected: memory accounting
-    is exact integer bytes. Range checks are applied afterwards by ``Field``.
+    Accepts a non-boolean ``int`` or a string ``"<digits><unit>"`` with a binary
+    (IEC) unit and no whitespace, e.g. ``"16GiB"`` or ``"512B"``. Bare numeric
+    strings, floats, booleans, fractional or decimal-unit strings, exponents,
+    NaN and inf are rejected. Range checks are applied afterwards by ``Field``.
     """
     if isinstance(value, bool):
         raise ValueError("byte quantities must be integers, not booleans")
@@ -59,12 +90,14 @@ def parse_byte_quantity(value: object) -> object:
     if isinstance(value, float):
         raise ValueError("byte quantities must be integer bytes, not floats")
     if isinstance(value, str):
-        match = _QUANTITY_RE.fullmatch(value.strip())
-        if match is None:
+        if _QUANTITY_RE.fullmatch(value) is None:
             raise ValueError(
-                f"byte quantity strings must be '<integer>[B|KiB|MiB|GiB|TiB|PiB]', got {value!r}"
+                "byte quantity strings must be '<integer><unit>' with unit "
+                f"B|KiB|MiB|GiB|TiB|PiB and no whitespace, got {value!r}"
             )
-        return int(match["n"]) * _UNITS[match["unit"] or "B"]
+        match = _SPLIT_RE.fullmatch(value)
+        assert match is not None  # noqa: S101 - guaranteed by _QUANTITY_RE
+        return int(match["n"]) * _UNITS[match["unit"]]
     return value  # let the strict int validator produce the type error
 
 
@@ -80,6 +113,41 @@ def require_sequence(value: object) -> object:
     if isinstance(value, list | tuple):
         return tuple(value)
     raise ValueError(f"expected a list, got {type(value).__name__}")
+
+
+class FrozenDict(dict[K, V]):
+    """A ``dict`` that refuses mutation; serialises like a plain dict."""
+
+    __slots__ = ()
+
+    def _immutable(self, *_: object, **__: object) -> NoReturn:
+        raise TypeError("FrozenDict is immutable")
+
+    __setitem__ = _immutable
+    __delitem__ = _immutable
+    clear = _immutable
+    pop = _immutable
+    popitem = _immutable
+    setdefault = _immutable
+    update = _immutable
+    __ior__ = _immutable
+
+    def __hash__(self) -> int:  # type: ignore[override]
+        return hash(frozenset(self.items()))
+
+    def __reduce__(self) -> tuple[Callable[..., Any], tuple[Iterable[tuple[K, V]]]]:
+        return (FrozenDict, (list(self.items()),))
+
+
+def freeze_mapping(value: Mapping[K, V]) -> Mapping[K, V]:
+    return value if isinstance(value, FrozenDict) else FrozenDict(value)
+
+
+def enum_input(value: object) -> object:
+    """``BeforeValidator`` for lax enum fields: only members or ``str`` values, never bytes."""
+    if isinstance(value, Enum | str):
+        return value
+    raise ValueError(f"expected a string enum value, got {type(value).__name__}")
 
 
 class StrictModel(BaseModel):
@@ -101,10 +169,14 @@ class StrictModel(BaseModel):
 
 #: Non-negative integer bytes; accepts ints or IEC strings such as ``"16GiB"``.
 ByteCount = Annotated[
-    int,
+    Annotated[int, Strict(), Field(ge=0, le=MAX_BYTES)],
     BeforeValidator(parse_byte_quantity),
-    Strict(),
-    Field(ge=0, le=MAX_BYTES),
+]
+
+#: Strictly positive integer bytes (e.g. pool capacity).
+PositiveByteCount = Annotated[
+    Annotated[int, Strict(), Field(gt=0, le=MAX_BYTES)],
+    BeforeValidator(parse_byte_quantity),
 ]
 
 #: Signed integer bytes, used only for *outputs* such as headroom (may be negative).
@@ -117,10 +189,28 @@ Identifier = Annotated[
     StringConstraints(pattern=r"^[a-z0-9][a-z0-9._:-]{0,62}$"),
 ]
 
+#: Non-blank text without control characters (NUL, newline, ...).
+SafeText = Annotated[
+    str,
+    Strict(),
+    StringConstraints(
+        min_length=1, pattern=r"^[^\x00-\x1f\x7f]*[^\x00-\x20\x7f][^\x00-\x1f\x7f]*$"
+    ),
+]
+
 NonEmptyStr = Annotated[str, Strict(), StringConstraints(min_length=1)]
 
-#: A finite, strictly positive duration in seconds (ints accepted, bools not).
-PositiveSeconds = Annotated[float, Strict(), Field(gt=0, le=10 * 365 * 24 * 3600)]
+#: A finite duration in seconds, at least 1 ms (ints accepted, bools not).
+PositiveSeconds = Annotated[float, Strict(), Field(ge=MIN_SECONDS, le=10 * 365 * 24 * 3600)]
 
 #: A non-negative integer timestamp in nanoseconds (monotonic or wall, per field docs).
 TimestampNs = Annotated[int, Strict(), Field(ge=0, le=MAX_BYTES)]
+
+
+#: Immutable mapping field: validated like a dict, stored as a :class:`FrozenDict`.
+FrozenMap = Annotated[Mapping[K, V], AfterValidator(freeze_mapping)]
+
+#: As :data:`FrozenMap`, requiring at least one entry (``minProperties: 1``).
+NonEmptyFrozenMap = Annotated[
+    Annotated[Mapping[K, V], Field(min_length=1)], AfterValidator(freeze_mapping)
+]

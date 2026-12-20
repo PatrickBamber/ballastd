@@ -2,14 +2,17 @@
 
 * A **pool** is a physical memory resource with its own availability counter:
   the single shared pool of a unified-memory (UMA) system, a discrete GPU's
-  VRAM, or host RAM on a split-pool machine.
+  VRAM, or host RAM on a split-pool machine. Each pool carries a **safety
+  floor**: headroom that admission must always leave free (``Floor`` in the
+  formal model).
 * A **domain** is what a workload declares charges against (e.g. ``host``,
   ``gpu0``, ``gpu0-gtt``). The topology maps every domain to exactly one pool.
 
 On a UMA machine ``host`` and ``gpu0`` both map to the unified pool, so a
 workload's host and GPU charges are summed against the same headroom; on a
 discrete-GPU machine they land on separate pools. AMD GTT (GPU-mapped system
-memory) is modelled as a ``gtt`` domain that maps to the host RAM pool.
+memory) is modelled as a ``gtt`` domain that maps to the host RAM pool and
+names the device it belongs to.
 """
 
 from __future__ import annotations
@@ -21,7 +24,15 @@ from typing import Annotated, Self, TypeAlias
 from pydantic import BeforeValidator, Field, model_validator
 
 from ballastd.errors import UnknownDomain, UnknownPool
-from ballastd.strict import ByteCount, Identifier, NonEmptyStr, StrictModel, require_sequence
+from ballastd.strict import (
+    ByteCount,
+    Identifier,
+    PositiveByteCount,
+    SafeText,
+    StrictModel,
+    enum_input,
+    require_sequence,
+)
 
 __all__ = [
     "DomainId",
@@ -31,6 +42,7 @@ __all__ = [
     "PoolId",
     "PoolKind",
     "Topology",
+    "normalize_device",
 ]
 
 #: Plain aliases used by the pure-logic modules (validated as ``Identifier`` at the edge).
@@ -64,34 +76,54 @@ _ALLOWED_POOLS: Mapping[DomainKind, frozenset[PoolKind]] = {
 }
 
 
+def normalize_device(selector: str) -> str:
+    """Canonical form of a device selector, used to detect aliases of one device."""
+    return selector.strip().lower()
+
+
 class MemoryPool(StrictModel):
     id: Identifier
-    kind: Annotated[PoolKind, Field(strict=False)]
-    capacity_bytes: ByteCount
-    device: NonEmptyStr | None = None
+    kind: Annotated[PoolKind, Field(strict=False), BeforeValidator(enum_input)]
+    capacity_bytes: PositiveByteCount
+    floor_bytes: ByteCount
+    """Safety floor: admission and startup always leave at least this much headroom."""
+    device: SafeText | None = None
     """Device selector for VRAM pools, e.g. ``nvidia:0`` or a PCI bus id."""
 
     @model_validator(mode="after")
-    def _device_matches_kind(self) -> Self:
+    def _check(self) -> Self:
         if self.kind is PoolKind.VRAM and self.device is None:
             raise ValueError(f"vram pool {self.id!r} must name its device")
         if self.kind is PoolKind.RAM and self.device is not None:
             raise ValueError(f"ram pool {self.id!r} must not name a device")
+        if self.floor_bytes >= self.capacity_bytes:
+            raise ValueError(f"pool {self.id!r}: floor_bytes must be below capacity_bytes")
         return self
 
 
 class MemoryDomain(StrictModel):
     id: Identifier
-    kind: Annotated[DomainKind, Field(strict=False)]
+    kind: Annotated[DomainKind, Field(strict=False), BeforeValidator(enum_input)]
     pool: Identifier
+    device: SafeText | None = None
+    """Device this domain belongs to (GPU and GTT domains); lets probes attribute usage."""
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.kind is DomainKind.HOST and self.device is not None:
+            raise ValueError(f"host domain {self.id!r} must not name a device")
+        return self
 
 
 class Topology(StrictModel):
     """Validated mapping of memory domains to pools for one host."""
 
-    pools: Annotated[tuple[MemoryPool, ...], BeforeValidator(require_sequence), Field(min_length=1)]
+    pools: Annotated[
+        Annotated[tuple[MemoryPool, ...], Field(min_length=1)], BeforeValidator(require_sequence)
+    ]
     domains: Annotated[
-        tuple[MemoryDomain, ...], BeforeValidator(require_sequence), Field(min_length=1)
+        Annotated[tuple[MemoryDomain, ...], Field(min_length=1)],
+        BeforeValidator(require_sequence),
     ]
 
     @model_validator(mode="after")
@@ -102,6 +134,10 @@ class Topology(StrictModel):
         domain_ids = [d.id for d in self.domains]
         if len(set(domain_ids)) != len(domain_ids):
             raise ValueError("domain ids must be unique")
+
+        devices = [normalize_device(p.device) for p in self.pools if p.device is not None]
+        if len(set(devices)) != len(devices):
+            raise ValueError("two pools name the same physical device")
 
         kinds = {p.id: p.kind for p in self.pools}
         unified = [p for p in self.pools if p.kind is PoolKind.UNIFIED]
@@ -160,11 +196,24 @@ class Topology(StrictModel):
     # -- constructors for common shapes ------------------------------------------------
 
     @classmethod
-    def unified(cls, *, capacity_bytes: int, gpu_domains: tuple[str, ...] = ("gpu0",)) -> Self:
+    def unified(
+        cls,
+        *,
+        capacity_bytes: int,
+        floor_bytes: int,
+        gpu_domains: tuple[str, ...] = ("gpu0",),
+    ) -> Self:
         """A UMA host: one ``unified`` pool shared by ``host`` and every GPU domain."""
         return cls.model_validate(
             {
-                "pools": [{"id": "unified", "kind": "unified", "capacity_bytes": capacity_bytes}],
+                "pools": [
+                    {
+                        "id": "unified",
+                        "kind": "unified",
+                        "capacity_bytes": capacity_bytes,
+                        "floor_bytes": floor_bytes,
+                    }
+                ],
                 "domains": [
                     {"id": "host", "kind": "host", "pool": "unified"},
                     *({"id": g, "kind": "device", "pool": "unified"} for g in gpu_domains),
@@ -177,23 +226,37 @@ class Topology(StrictModel):
         cls,
         *,
         ram_bytes: int,
-        vram: Mapping[str, tuple[str, int]],
+        ram_floor_bytes: int,
+        vram: Mapping[str, tuple[str, int, int]],
         gtt_domains: Mapping[str, str] | None = None,
     ) -> Self:
         """A discrete-GPU host.
 
-        ``vram`` maps a device domain id to ``(device selector, capacity_bytes)``;
+        ``vram`` maps a device domain id to ``(device selector, capacity, floor)``;
         each gets its own VRAM pool named ``<domain>-vram``. ``gtt_domains`` maps
-        optional GTT domain ids onto the RAM pool (value is a label only).
+        GTT domain ids to the device selector they belong to; they charge the RAM pool.
         """
-        pools: list[dict[str, object]] = [{"id": "ram", "kind": "ram", "capacity_bytes": ram_bytes}]
+        pools: list[dict[str, object]] = [
+            {
+                "id": "ram",
+                "kind": "ram",
+                "capacity_bytes": ram_bytes,
+                "floor_bytes": ram_floor_bytes,
+            }
+        ]
         domains: list[dict[str, object]] = [{"id": "host", "kind": "host", "pool": "ram"}]
-        for domain_id, (device, capacity) in vram.items():
+        for domain_id, (device, capacity, floor) in vram.items():
             pool_id = f"{domain_id}-vram"
             pools.append(
-                {"id": pool_id, "kind": "vram", "capacity_bytes": capacity, "device": device}
+                {
+                    "id": pool_id,
+                    "kind": "vram",
+                    "capacity_bytes": capacity,
+                    "floor_bytes": floor,
+                    "device": device,
+                }
             )
-            domains.append({"id": domain_id, "kind": "device", "pool": pool_id})
-        for gtt_id in gtt_domains or {}:
-            domains.append({"id": gtt_id, "kind": "gtt", "pool": "ram"})
+            domains.append({"id": domain_id, "kind": "device", "pool": pool_id, "device": device})
+        for gtt_id, device in (gtt_domains or {}).items():
+            domains.append({"id": gtt_id, "kind": "gtt", "pool": "ram", "device": device})
         return cls.model_validate({"pools": pools, "domains": domains})

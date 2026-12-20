@@ -3,83 +3,202 @@
 Every error raised deliberately by ballastd derives from :class:`BallastError`
 so callers (HTTP layer, CLI, MCP server) can map them to stable error codes.
 Validation of untrusted input is *not* in this hierarchy: it surfaces as
-:class:`pydantic.ValidationError` (HTTP 422 semantics).
+:class:`pydantic.ValidationError` (HTTP 422 semantics). Internal invariants
+(clock ordering, lifecycle, persistence) never raise ``ValidationError``.
 """
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING, ClassVar
+
+if TYPE_CHECKING:
+    from ballastd.ledger import GateDecision
+
+__all__ = [
+    "AlreadyReleased",
+    "BallastError",
+    "ConfigError",
+    "DriverError",
+    "DuplicateWorkload",
+    "GateClosed",
+    "InvalidSweep",
+    "InvalidTransition",
+    "LeaseAlreadyArmed",
+    "LeaseAlreadyBound",
+    "LeaseConflict",
+    "LeaseError",
+    "LeaseExpired",
+    "LeaseOwnerMismatch",
+    "LeaseTimeError",
+    "LedgerError",
+    "ProbeError",
+    "StaleObservation",
+    "StateStoreBusy",
+    "StateStoreConflict",
+    "StateStoreCorrupt",
+    "StateStoreError",
+    "StateStoreExists",
+    "StateStoreMissing",
+    "StateStoreSchemaMismatch",
+    "StateStoreUnavailable",
+    "SwitchLocked",
+    "TopologyError",
+    "UnknownDomain",
+    "UnknownLease",
+    "UnknownPool",
+    "UnknownWorkload",
+    "UnsatisfiableCharge",
+]
 
 
 class BallastError(Exception):
     """Base class for all deliberate ballastd errors."""
 
-    code: str = "ballast_error"
+    code: ClassVar[str] = "ballast_error"
+
+
+class ConfigError(BallastError):
+    """The configuration file could not be read or decoded (not a schema error)."""
+
+    code: ClassVar[str] = "config_error"
 
 
 # -- lifecycle ---------------------------------------------------------------
 
 
 class InvalidTransition(BallastError):
-    code = "invalid_transition"
+    code: ClassVar[str] = "invalid_transition"
+
+
+# -- topology ----------------------------------------------------------------
+
+
+class TopologyError(BallastError):
+    code: ClassVar[str] = "topology_error"
+
+
+class UnknownDomain(TopologyError):
+    code: ClassVar[str] = "unknown_domain"
+
+
+class UnknownPool(TopologyError):
+    code: ClassVar[str] = "unknown_pool"
 
 
 # -- ledger ------------------------------------------------------------------
 
 
 class LedgerError(BallastError):
-    code = "ledger_error"
+    code: ClassVar[str] = "ledger_error"
 
 
 class UnknownWorkload(LedgerError):
-    code = "unknown_workload"
+    code: ClassVar[str] = "unknown_workload"
 
 
 class DuplicateWorkload(LedgerError):
-    code = "duplicate_workload"
+    code: ClassVar[str] = "duplicate_workload"
 
 
-class UnknownDomain(LedgerError):
-    code = "unknown_domain"
+class UnsatisfiableCharge(LedgerError):
+    """A workload charges more than a pool can ever provide (capacity minus floor)."""
 
-
-class UnknownPool(LedgerError):
-    code = "unknown_pool"
+    code: ClassVar[str] = "unsatisfiable_charge"
 
 
 class AlreadyReleased(LedgerError):
     """A workload's release was already verified; memory is credited at most once."""
 
-    code = "already_released"
+    code: ClassVar[str] = "already_released"
 
 
 class StaleObservation(LedgerError):
-    """An observation older than the latest one for the same pool was offered."""
+    """A probe sweep is not newer than the one already applied."""
 
-    code = "stale_observation"
+    code: ClassVar[str] = "stale_observation"
+
+
+class InvalidSweep(LedgerError):
+    """A probe sweep is incomplete or physically impossible; nothing was applied."""
+
+    code: ClassVar[str] = "invalid_sweep"
+
+
+class SwitchLocked(LedgerError):
+    """Another workload's eviction switch owns a pool this workload needs."""
+
+    code: ClassVar[str] = "switch_locked"
 
 
 class GateClosed(LedgerError):
-    """The per-domain startup gate refused a STARTING transition."""
+    """The admission or startup gate refused the request."""
 
-    code = "gate_closed"
+    code: ClassVar[str] = "gate_closed"
+
+    def __init__(self, decision: GateDecision) -> None:
+        self.decision = decision
+        parts = []
+        for check in decision.blocking:
+            if check.headroom is None:
+                parts.append(f"{check.pool_id}: unobserved")
+            else:
+                parts.append(
+                    f"{check.pool_id}: need {check.required} bytes, headroom {check.headroom}"
+                )
+        parts.extend(decision.reasons)
+        super().__init__(f"{decision.workload_id} blocked: " + "; ".join(parts))
 
 
 # -- leases ------------------------------------------------------------------
 
 
 class LeaseError(BallastError):
-    code = "lease_error"
+    code: ClassVar[str] = "lease_error"
+
+
+class UnknownLease(LeaseError):
+    code: ClassVar[str] = "unknown_lease"
 
 
 class LeaseOwnerMismatch(LeaseError):
-    code = "lease_owner_mismatch"
+    code: ClassVar[str] = "lease_owner_mismatch"
 
 
 class LeaseAlreadyBound(LeaseError):
-    code = "lease_already_bound"
+    code: ClassVar[str] = "lease_already_bound"
 
 
 class LeaseAlreadyArmed(LeaseError):
-    code = "lease_already_armed"
+    code: ClassVar[str] = "lease_already_armed"
+
+
+class LeaseExpired(LeaseError):
+    """The lease expired, or its process belongs to a previous boot; it cannot be revived."""
+
+    code: ClassVar[str] = "lease_expired"
+
+
+class LeaseTimeError(LeaseError):
+    """A timestamp would move a lease clock backwards or out of range."""
+
+    code: ClassVar[str] = "lease_time_error"
+
+
+class LeaseConflict(LeaseError):
+    """A concurrent or stale writer changed the lease first."""
+
+    code: ClassVar[str] = "lease_conflict"
+
+
+# -- drivers / probes --------------------------------------------------------
+
+
+class DriverError(BallastError):
+    code: ClassVar[str] = "driver_error"
+
+
+class ProbeError(BallastError):
+    code: ClassVar[str] = "probe_error"
 
 
 # -- state store -------------------------------------------------------------
@@ -88,20 +207,38 @@ class LeaseAlreadyArmed(LeaseError):
 class StateStoreError(BallastError):
     """Base for state store failures. The daemon must refuse to run on these."""
 
-    code = "state_store_error"
+    code: ClassVar[str] = "state_store_error"
 
 
 class StateStoreMissing(StateStoreError):
-    code = "state_store_missing"
+    code: ClassVar[str] = "state_store_missing"
 
 
 class StateStoreExists(StateStoreError):
-    code = "state_store_exists"
+    code: ClassVar[str] = "state_store_exists"
 
 
 class StateStoreCorrupt(StateStoreError):
-    code = "state_store_corrupt"
+    code: ClassVar[str] = "state_store_corrupt"
 
 
 class StateStoreSchemaMismatch(StateStoreError):
-    code = "state_store_schema_mismatch"
+    code: ClassVar[str] = "state_store_schema_mismatch"
+
+
+class StateStoreBusy(StateStoreError):
+    """Another writer holds the database lock beyond the busy timeout (not corruption)."""
+
+    code: ClassVar[str] = "state_store_busy"
+
+
+class StateStoreUnavailable(StateStoreError):
+    """I/O, permission, read-only or disk-full failure (not corruption)."""
+
+    code: ClassVar[str] = "state_store_unavailable"
+
+
+class StateStoreConflict(StateStoreError):
+    """A write conflicts with existing rows (duplicate id, missing parent, broken invariant)."""
+
+    code: ClassVar[str] = "state_store_conflict"

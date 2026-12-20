@@ -1,12 +1,22 @@
 """Driver protocol.
 
 A driver launches a workload from a validated :class:`~ballastd.workload.LaunchSpec`
-(argv only, never a shell string), returns the launched process's
-:class:`~ballastd.lease.ProcessIdentity`, and answers liveness questions about
-that *exact* identity (so a recycled PID is never confused with the original).
+(argv only, never a shell string) inside a dedicated cgroup v2 scope named
+from the ``workload_id``, and returns the launched process's
+:class:`~ballastd.lease.ProcessIdentity`.
 
-Real drivers (plain process in a transient cgroup v2 scope, systemd-run) arrive
-in Milestone 2.
+Release verification is cgroup-scoped: :meth:`Driver.is_drained` is true only
+once *no* process remains in the workload's cgroup. AI workloads routinely
+spawn worker children (engine cores, DDP ranks, uvicorn workers) that can
+outlive the main PID while still holding memory, so main-PID liveness
+(:meth:`Driver.is_alive`) is never sufficient to credit released memory.
+
+After a daemon restart, surviving workloads are no longer children of the
+daemon and cannot be reaped: :meth:`Driver.exit_status` may then stay
+``None`` forever. Callers must rely on :meth:`Driver.is_drained`, not on exit
+status, to verify release.
+
+Real drivers (transient cgroup v2 scope, systemd-run) arrive in Milestone 2.
 """
 
 from __future__ import annotations
@@ -26,7 +36,7 @@ __all__ = ["Driver", "ExitStatus"]
 class ExitStatus(StrictModel):
     """How a process ended. Exactly one of ``returncode`` / ``signal`` is set."""
 
-    returncode: Annotated[int, Strict()] | None = None
+    returncode: Annotated[int, Strict(), Field(ge=0, le=255)] | None = None
     signal: Annotated[int, Strict(), Field(gt=0, lt=128)] | None = None
 
     @model_validator(mode="after")
@@ -38,22 +48,26 @@ class ExitStatus(StrictModel):
 
 @runtime_checkable
 class Driver(Protocol):
-    def launch(self, spec: LaunchSpec) -> ProcessIdentity:
-        """Start the process described by ``spec`` (``execve(argv)``; no shell)."""
+    def launch(self, workload_id: str, spec: LaunchSpec) -> ProcessIdentity:
+        """Start ``spec`` (``execve(argv)``, no shell) in a cgroup scope for ``workload_id``."""
         ...
 
     def request_stop(self, process: ProcessIdentity) -> None:
-        """Ask the process to exit gracefully (e.g. SIGTERM to its cgroup)."""
+        """Ask the workload to exit gracefully (SIGTERM to every process in its cgroup)."""
         ...
 
     def kill(self, process: ProcessIdentity) -> None:
-        """Forcefully terminate the process and its cgroup."""
+        """Forcefully terminate every process in the workload's cgroup."""
         ...
 
     def is_alive(self, process: ProcessIdentity) -> bool:
-        """True iff *this* process instance (pid + start time + boot id) still exists."""
+        """True iff *this* main process instance (pid + start time + boot id) still exists."""
+        ...
+
+    def is_drained(self, process: ProcessIdentity) -> bool:
+        """True iff the workload's cgroup contains no process at all (release verified)."""
         ...
 
     def exit_status(self, process: ProcessIdentity) -> ExitStatus | None:
-        """The exit status once the process has been reaped, else ``None``."""
+        """The main process's exit status if this daemon reaped it; may stay ``None``."""
         ...

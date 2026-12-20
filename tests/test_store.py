@@ -1,44 +1,91 @@
-"""SQLite WAL state store: atomicity and fail-closed opening."""
+"""SQLite WAL state store: atomic domain operations and fail-closed opening."""
 
 from __future__ import annotations
 
+import contextlib
+import os
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from ballastd.errors import (
     InvalidTransition,
+    LeaseAlreadyBound,
+    LeaseConflict,
+    LeaseExpired,
+    LeaseOwnerMismatch,
+    StateStoreBusy,
+    StateStoreConflict,
     StateStoreCorrupt,
     StateStoreError,
     StateStoreExists,
     StateStoreMissing,
     StateStoreSchemaMismatch,
+    StateStoreUnavailable,
+    UnknownLease,
+    UnknownWorkload,
 )
-from ballastd.lease import Lease, ProcessIdentity, arm, bind
+from ballastd.lease import Lease, ProcessIdentity, arm
 from ballastd.lifecycle import WorkloadState
 from ballastd.store import DB_FILENAME, SCHEMA_VERSION, StateStore, WorkloadRecord
+from tests.helpers import BOOT_ID
 
 GIB = 2**30
+S = WorkloadState
+NS = 1_000_000_000
 
 
-def _record(wid: str = "w1", state: WorkloadState = WorkloadState.PENDING) -> WorkloadRecord:
+def _record(wid: str = "w1", owner: str = "agent-a") -> WorkloadRecord:
     return WorkloadRecord(
         workload_id=wid,
         spec_name="llama",
-        state=state,
+        owner=owner,
+        state=S.PENDING,
         charges={"gpu0": 40 * GIB, "host": 4 * GIB},
         created_at_ns=1,
         updated_at_ns=1,
     )
 
 
+def _lease(wid: str = "w1", lid: str = "l1", owner: str = "agent-a", at: int = 5) -> Lease:
+    return arm(
+        Lease(lease_id=lid, workload_id=wid, owner=owner, created_at_ns=at, idle_ttl_s=60.0),
+        eviction_verified_at_ns=at,
+    ).model_copy(update={"revision": 0})
+
+
+def _proc(pid: int = 10) -> ProcessIdentity:
+    return ProcessIdentity(
+        boot_id=BOOT_ID, pid=pid, start_time_ticks=3, cgroup_path="/ballast.slice/w1.scope"
+    )
+
+
+def _running(store: StateStore, wid: str = "w1", lid: str = "l1") -> None:
+    store.insert_workload(_record(wid))
+    store.reserve_workload(wid, _lease(wid, lid), now_ns=5)
+    store.transition_workload(wid, S.STARTING, now_ns=6)
+    store.bind_lease(lid, owner="agent-a", process=_proc())
+    store.transition_workload(wid, S.RUNNING, now_ns=7)
+
+
 def _populated(tmp_path: Path) -> Path:
     path = tmp_path / DB_FILENAME
     with StateStore.create(path) as s:
-        for i in range(50):
+        for i in range(30):
             s.insert_workload(_record(f"w{i}"))
+        _running(s, "run", "lrun")
     return path
+
+
+def _tamper(path: Path, *sql: str) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    for stmt in sql:
+        conn.execute(stmt)
+    conn.commit()
+    conn.close()
 
 
 class TestHappyPath:
@@ -47,67 +94,256 @@ class TestHappyPath:
             assert s.journal_mode == "wal"
             assert s.schema_version == SCHEMA_VERSION
 
-    def test_roundtrip_workload_and_lease(self, tmp_path: Path) -> None:
-        path = tmp_path / DB_FILENAME
-        lease = arm(
-            bind(
-                Lease(
-                    lease_id="l1",
-                    workload_id="w1",
-                    owner="agent-a",
-                    created_at_ns=5,
-                    ttl_s=60.0,
-                    idle_ttl_s=None,
-                ),
-                ProcessIdentity(boot_id="b", pid=10, start_time_ticks=3, cgroup_path="/x"),
-            ),
-            eviction_verified_at_ns=7,
-        )
-        with StateStore.create(path) as s:
-            s.insert_workload(_record())
-            s.put_lease(lease)
-        with StateStore.open(path) as s:
-            assert s.get_workload("w1") == _record()
-            assert s.get_lease("l1") == lease
-            assert s.delete_lease("l1")
-            assert s.get_lease("l1") is None
-
-    def test_transition_is_validated_and_persisted(self, tmp_path: Path) -> None:
+    def test_full_lifecycle_roundtrip(self, tmp_path: Path) -> None:
         path = tmp_path / DB_FILENAME
         with StateStore.create(path) as s:
-            s.insert_workload(_record())
-            s.transition_workload("w1", WorkloadState.EVICTING, now_ns=10)
-            with pytest.raises(InvalidTransition):
-                s.transition_workload("w1", WorkloadState.RUNNING, now_ns=11)
+            _running(s)
+            s.renew_lease("l1", owner="agent-a", now_ns=8, boot_id=BOOT_ID)
         with StateStore.open(path) as s:
             rec = s.get_workload("w1")
             assert rec is not None
-            assert rec.state is WorkloadState.EVICTING
-            assert rec.updated_at_ns == 10
+            assert rec.state is S.RUNNING
+            lease = s.get_lease_by_workload("w1")
+            assert lease is not None
+            assert lease.process == _proc()
+            assert lease.last_renewed_at_ns == 8
+            assert s.list_leases() == (lease,)
+            s.request_release("l1", owner="agent-a", workload_id="w1", now_ns=9)
+            s.finish_workload("w1", S.STOPPED, now_ns=10)
+            assert s.get_lease("l1") is None
+        with StateStore.open(path) as s:
+            assert s.list_leases() == ()
 
-    def test_transaction_rolls_back_atomically(self, tmp_path: Path) -> None:
-        path = tmp_path / DB_FILENAME
-
-        def insert_two_then_fail(s: StateStore) -> None:
-            with s.transaction():
-                s.insert_workload(_record("a"))
-                s.insert_workload(_record("b"))
-                raise RuntimeError("boom")
-
-        with StateStore.create(path) as s:
-            with pytest.raises(RuntimeError, match="boom"):
-                insert_two_then_fail(s)
-            assert s.list_workloads() == ()
-
-    def test_lease_owner_cannot_be_overwritten(self, tmp_path: Path) -> None:
+    def test_release_of_reservation_closes_immediately(self, tmp_path: Path) -> None:
         with StateStore.create(tmp_path / DB_FILENAME) as s:
             s.insert_workload(_record())
-            base = Lease(lease_id="l1", workload_id="w1", owner="agent-a", created_at_ns=1)
-            s.put_lease(base)
-            hijack = Lease(lease_id="l1", workload_id="w1", owner="agent-b", created_at_ns=1)
+            s.reserve_workload("w1", _lease(), now_ns=5)
+            rec = s.request_release("l1", owner="agent-a", workload_id="w1", now_ns=6)
+            assert rec.state is S.STOPPED
+            assert s.list_leases() == ()
+
+    def test_transition_is_validated(self, tmp_path: Path) -> None:
+        with StateStore.create(tmp_path / DB_FILENAME) as s:
+            s.insert_workload(_record())
+            s.transition_workload("w1", S.EVICTING, now_ns=10)
+            with pytest.raises(InvalidTransition):
+                s.transition_workload("w1", S.RUNNING, now_ns=11)
+            with pytest.raises(TypeError):
+                s.transition_workload("w1", "reserved", now_ns=11)  # type: ignore[arg-type]
+            with pytest.raises(InvalidTransition):
+                s.transition_workload("w1", S.RESERVED, now_ns=11)
+
+
+class TestLeaseWrites:
+    """P0-05 (Astra) / Gemini #2: lease state changes only through guarded operations."""
+
+    def test_no_unrestricted_upsert(self) -> None:
+        assert not hasattr(StateStore, "put_lease")
+        assert not hasattr(StateStore, "delete_lease")
+
+    def test_cannot_rebind_or_unbind(self, tmp_path: Path) -> None:
+        with StateStore.create(tmp_path / DB_FILENAME) as s:
+            _running(s)
+            with pytest.raises(LeaseAlreadyBound):
+                s.bind_lease("l1", owner="agent-a", process=_proc(pid=11))
+            lease = s.get_lease("l1")
+            assert lease is not None
+            assert lease.process == _proc()
+
+    def test_bind_and_renew_are_owner_checked(self, tmp_path: Path) -> None:
+        with StateStore.create(tmp_path / DB_FILENAME) as s:
+            s.insert_workload(_record())
+            s.reserve_workload("w1", _lease(), now_ns=5)
+            with pytest.raises(LeaseOwnerMismatch):
+                s.bind_lease("l1", owner="agent-b", process=_proc())
+            with pytest.raises(LeaseOwnerMismatch):
+                s.renew_lease("l1", owner="agent-b", now_ns=6, boot_id=BOOT_ID)
+            with pytest.raises(LeaseOwnerMismatch):
+                s.request_release("l1", owner="agent-b", workload_id="w1", now_ns=6)
+            with pytest.raises(LeaseConflict):
+                s.request_release("l1", owner="agent-a", workload_id="w2", now_ns=6)
+
+    def test_expired_lease_cannot_be_renewed_in_store(self, tmp_path: Path) -> None:
+        with StateStore.create(tmp_path / DB_FILENAME) as s:
+            _running(s)
+            with pytest.raises(LeaseExpired):
+                s.renew_lease("l1", owner="agent-a", now_ns=5 + 60 * NS, boot_id=BOOT_ID)
+            lease = s.get_lease("l1")
+            assert lease is not None
+            assert lease.last_renewed_at_ns is None
+
+    def test_stale_writer_rejected(self, tmp_path: Path) -> None:
+        path = tmp_path / DB_FILENAME
+        with StateStore.create(path) as s:
+            s.insert_workload(_record())
+            s.reserve_workload("w1", _lease(), now_ns=5)
+        with StateStore.open(path) as a, StateStore.open(path) as b:
+            stale = a.get_lease("l1")
+            assert stale is not None
+            b.renew_lease("l1", owner="agent-a", now_ns=7, boot_id=BOOT_ID)
+            with a.transaction(), pytest.raises(LeaseConflict):
+                a._write_lease(stale, stale.model_copy(update={"revision": 1}))
+
+    def test_reserve_requires_fresh_armed_lease_for_same_owner(self, tmp_path: Path) -> None:
+        with StateStore.create(tmp_path / DB_FILENAME) as s:
+            s.insert_workload(_record())
+            unarmed = Lease(lease_id="l1", workload_id="w1", owner="agent-a", created_at_ns=5)
+            with pytest.raises(StateStoreConflict):
+                s.reserve_workload("w1", unarmed, now_ns=5)
+            with pytest.raises(StateStoreConflict):
+                s.reserve_workload("w1", _lease(owner="agent-b"), now_ns=5)
+            with pytest.raises(StateStoreConflict):
+                s.reserve_workload("w1", _lease(wid="w2"), now_ns=5)
+            assert s.list_leases() == ()
+
+    def test_unknown_lease(self, tmp_path: Path) -> None:
+        with StateStore.create(tmp_path / DB_FILENAME) as s, pytest.raises(UnknownLease):
+            s.renew_lease("nope", owner="a", now_ns=1, boot_id=BOOT_ID)
+
+
+class TestLifecycleInvariants:
+    """P0-06 (Astra) / Gemini #3: persisted lifecycle and leases stay consistent."""
+
+    def test_running_requires_bound_lease(self, tmp_path: Path) -> None:
+        with StateStore.create(tmp_path / DB_FILENAME) as s:
+            s.insert_workload(_record())
+            s.reserve_workload("w1", _lease(), now_ns=5)
+            s.transition_workload("w1", S.STARTING, now_ns=6)
+            with pytest.raises(StateStoreConflict):
+                s.transition_workload("w1", S.RUNNING, now_ns=7)
+
+    def test_only_pending_can_be_inserted(self, tmp_path: Path) -> None:
+        rec = _record().model_copy(update={"state": S.STARTING})
+        with StateStore.create(tmp_path / DB_FILENAME) as s, pytest.raises(StateStoreConflict):
+            s.insert_workload(rec)
+
+    def test_record_requires_charges(self) -> None:
+        with pytest.raises(ValueError, match="at least 1"):
+            WorkloadRecord.model_validate({**_record().model_dump(), "charges": {}})
+
+    def test_duplicate_insert_is_a_conflict(self, tmp_path: Path) -> None:
+        with StateStore.create(tmp_path / DB_FILENAME) as s:
+            s.insert_workload(_record())
+            with pytest.raises(StateStoreConflict):
+                s.insert_workload(_record())
+
+    @pytest.mark.parametrize(
+        ("sql", "match"),
+        [
+            (("DELETE FROM workload_charges WHERE workload_id = 'w3'",), "invalid workload row"),
+            (("DELETE FROM leases WHERE workload_id = 'run'",), "has no lease"),
+            (
+                (
+                    "UPDATE leases SET boot_id = NULL, pid = NULL, start_time_ticks = NULL,"
+                    " cgroup_path = NULL WHERE workload_id = 'run'",
+                ),
+                "has no process",
+            ),
+            (("UPDATE workloads SET state = 'stopped' WHERE workload_id = 'run'",), "still holds"),
+            (("UPDATE leases SET owner = 'agent-z' WHERE workload_id = 'run'",), "not owned"),
+            (("UPDATE leases SET owner = 'INVALID OWNER!!' WHERE workload_id = 'run'",), "lease"),
+            (("DELETE FROM workloads WHERE workload_id = 'run'",), "foreign key"),
+            (
+                ("INSERT INTO workload_charges VALUES ('ghost', 'gpu0', 1)",),
+                "foreign key",
+            ),
+        ],
+    )
+    def test_open_rejects_inconsistent_state(
+        self, tmp_path: Path, sql: tuple[str, ...], match: str
+    ) -> None:
+        path = _populated(tmp_path)
+        _tamper(path, *sql)
+        with pytest.raises(StateStoreCorrupt, match=match):
+            StateStore.open(path)
+        with pytest.raises(StateStoreCorrupt):
+            StateStore.open(path, read_only=True)
+
+
+class TestTransactions:
+    """P1-04 (Astra) / Gemini #4: savepoint nesting and guarded commit/rollback."""
+
+    def test_caught_inner_failure_rolls_back_only_inner_writes(self, tmp_path: Path) -> None:
+        with StateStore.create(tmp_path / DB_FILENAME) as s:
+            with s.transaction():
+                s.insert_workload(_record("a"))
+                try:
+                    with s.transaction():
+                        s.insert_workload(_record("b"))
+                        raise RuntimeError("inner")
+                except RuntimeError:
+                    pass
+                s.insert_workload(_record("c"))
+            assert [r.workload_id for r in s.list_workloads()] == ["a", "c"]
+
+    def test_failing_domain_op_inside_outer_transaction_leaves_no_trace(
+        self, tmp_path: Path
+    ) -> None:
+        with StateStore.create(tmp_path / DB_FILENAME) as s:
+            s.insert_workload(_record())
+            with s.transaction(), contextlib.suppress(StateStoreConflict):
+                s.reserve_workload("w1", _lease(owner="agent-b"), now_ns=5)
+            rec = s.get_workload("w1")
+            assert rec is not None
+            assert rec.state is S.PENDING
+            assert s.list_leases() == ()
+
+    def test_outer_failure_rolls_back_everything(self, tmp_path: Path) -> None:
+        def run(s: StateStore) -> None:
+            with s.transaction():
+                s.insert_workload(_record("a"))
+                with s.transaction():
+                    s.insert_workload(_record("b"))
+                raise RuntimeError("boom")
+
+        with StateStore.create(tmp_path / DB_FILENAME) as s:
+            with pytest.raises(RuntimeError, match="boom"):
+                run(s)
+            assert s.list_workloads() == ()
+
+    def test_failed_commit_rolls_back_and_raises_store_error(self, tmp_path: Path) -> None:
+        class FailingCommit:
+            def __init__(self, conn: sqlite3.Connection) -> None:
+                self.conn = conn
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self.conn, name)
+
+            def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
+                if sql == "COMMIT":
+                    raise sqlite3.OperationalError("disk I/O error")
+                return self.conn.execute(sql, *args)
+
+        with StateStore.create(tmp_path / DB_FILENAME) as s:
+            real = s._live()
+            s._conn = FailingCommit(real)  # type: ignore[assignment]
             with pytest.raises(StateStoreError):
-                s.put_lease(hijack)
-            assert s.get_lease("l1") == base
+                s.insert_workload(_record("a"))
+            assert not real.in_transaction
+            s._conn = real
+            assert s.list_workloads() == ()
+            s.insert_workload(_record("b"))  # the connection is still usable
+
+    def test_busy_is_not_reported_as_corruption(self, tmp_path: Path) -> None:
+        path = tmp_path / DB_FILENAME
+        StateStore.create(path).close()
+        writer = sqlite3.connect(path, isolation_level=None)
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            with StateStore.open(path) as s:
+                s._live().execute("PRAGMA busy_timeout = 0")
+                with pytest.raises(StateStoreBusy):
+                    s.insert_workload(_record())
+                assert not s._live().in_transaction
+                assert s.list_workloads() == ()
+        finally:
+            writer.execute("ROLLBACK")
+            writer.close()
+
+    def test_read_only_store_rejects_writes(self, tmp_path: Path) -> None:
+        path = _populated(tmp_path)
+        with StateStore.open(path, read_only=True) as s, pytest.raises(StateStoreUnavailable):
+            s.insert_workload(_record("new"))
 
 
 class TestFailClosed:
@@ -131,6 +367,10 @@ class TestFailClosed:
             StateStore.create(path)
         assert not path.exists()
 
+    def test_create_in_missing_directory_is_wrapped(self, tmp_path: Path) -> None:
+        with pytest.raises(StateStoreUnavailable):
+            StateStore.create(tmp_path / "missing" / DB_FILENAME)
+
     def test_empty_file(self, tmp_path: Path) -> None:
         path = tmp_path / DB_FILENAME
         path.write_bytes(b"")
@@ -152,13 +392,13 @@ class TestFailClosed:
         path.write_bytes(data[:cut])
         with pytest.raises(StateStoreError):
             StateStore.open(path)
-        assert path.read_bytes() == data[:cut]  # never repaired or recreated
+        assert path.read_bytes() == data[:cut]
 
     def test_corrupted_pages(self, tmp_path: Path) -> None:
         path = _populated(tmp_path)
         data = bytearray(path.read_bytes())
         page_size = int.from_bytes(data[16:18], "big")
-        for i in range(page_size, len(data)):  # scribble over everything after page 1
+        for i in range(page_size, len(data)):
             data[i] = 0xA5
         path.write_bytes(bytes(data))
         with pytest.raises(StateStoreCorrupt):
@@ -166,42 +406,73 @@ class TestFailClosed:
 
     def test_unknown_schema_version(self, tmp_path: Path) -> None:
         path = _populated(tmp_path)
-        conn = sqlite3.connect(path)
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
-        conn.commit()
-        conn.close()
+        _tamper(path, f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
         with pytest.raises(StateStoreSchemaMismatch, match="schema version"):
             StateStore.open(path)
 
     def test_foreign_sqlite_database(self, tmp_path: Path) -> None:
         path = tmp_path / DB_FILENAME
-        conn = sqlite3.connect(path)
-        conn.execute("CREATE TABLE something (x INTEGER)")
-        conn.commit()
-        conn.close()
+        _tamper(path, "CREATE TABLE something (x INTEGER)")
         with pytest.raises(StateStoreSchemaMismatch, match="not a ballastd"):
             StateStore.open(path)
 
-    def test_missing_table(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            ("DROP TABLE leases",),
+            ("CREATE INDEX extra ON workloads (owner)",),
+            # Weakened constraints with the same table names (P1-03).
+            (
+                "PRAGMA writable_schema = ON",
+                "UPDATE sqlite_schema SET sql = replace(sql, 'CHECK (charge_bytes >= 0)', '')"
+                " WHERE name = 'workload_charges'",
+            ),
+        ],
+    )
+    def test_schema_must_match_exactly(self, tmp_path: Path, sql: tuple[str, ...]) -> None:
         path = _populated(tmp_path)
-        conn = sqlite3.connect(path)
-        conn.execute("DROP TABLE leases")
-        conn.commit()
-        conn.close()
+        _tamper(path, *sql)
         with pytest.raises(StateStoreCorrupt):
             StateStore.open(path)
-
-    def test_invalid_row_is_corruption(self, tmp_path: Path) -> None:
-        path = _populated(tmp_path)
-        conn = sqlite3.connect(path)
-        conn.execute("UPDATE workloads SET spec_name = 'NOT VALID' WHERE workload_id = 'w0'")
-        conn.commit()
-        conn.close()
-        with StateStore.open(path) as s, pytest.raises(StateStoreCorrupt):
-            s.get_workload("w0")
 
     def test_directory_instead_of_file(self, tmp_path: Path) -> None:
         path = tmp_path / DB_FILENAME
         path.mkdir()
         with pytest.raises(StateStoreCorrupt):
             StateStore.open(path)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    def test_unreadable_file_is_unavailable_not_corrupt(self, tmp_path: Path) -> None:
+        path = _populated(tmp_path)
+        path.chmod(0)
+        try:
+            with pytest.raises(StateStoreUnavailable):
+                StateStore.open(path)
+        finally:
+            path.chmod(0o600)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    def test_read_only_open_works_on_read_only_file_and_changes_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        path = _populated(tmp_path)
+        before = path.read_bytes()
+        path.chmod(0o444)
+        try:
+            with StateStore.open(path, read_only=True) as s:
+                assert len(s.list_workloads()) == 31
+            assert path.read_bytes() == before
+        finally:
+            path.chmod(0o600)
+
+
+def test_no_raw_sqlite_errors_escape(tmp_path: Path) -> None:
+    """Gemini #6: CRUD failures surface as domain errors, never raw sqlite3 errors."""
+    path = _populated(tmp_path)
+    with StateStore.open(path) as s:
+        with pytest.raises(StateStoreConflict):
+            s.insert_workload(_record("run"))
+        with pytest.raises(UnknownWorkload):
+            s.reserve_workload("ghost", _lease("ghost"), now_ns=1)
+        with pytest.raises(StateStoreConflict):  # lease_id collision with an existing lease
+            s.reserve_workload("w0", _lease("w0", lid="lrun"), now_ns=1)
