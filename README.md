@@ -34,6 +34,37 @@ Status: **v0.1.0 in development**. Not yet released.
 
 See [SCOPE.md](SCOPE.md) for v0.1.0 boundaries and non-goals.
 
+## Development
+
+Requires Python 3.11+.
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+
+.venv/bin/pytest                 # unit + Hypothesis property tests
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
+.venv/bin/mypy                   # strict
+```
+
+Set `HYPOTHESIS_PROFILE=ci` for a longer property-test run.
+
+Source layout (`src/ballastd/`):
+
+| Module | Contents |
+| --- | --- |
+| `strict.py` | Strict Pydantic base model and integer-byte / identifier / duration types |
+| `topology.py` | Memory pools (unified, VRAM, RAM) and the domain-to-pool mapping |
+| `lifecycle.py` | Workload state machine |
+| `ledger.py` | Charge ledger, headroom equation, per-domain startup gate |
+| `lease.py` | Owner-checked leases bound to process identity |
+| `workload.py` | Workload profiles and argv-only launch specs |
+| `drivers/`, `probes/` | Driver and probe protocols, plus deterministic fakes |
+| `config.py`, `api/schemas.py` | Strict TOML config and HTTP API schemas |
+| `store/` | Fail-closed SQLite (WAL) state store |
+| `cli.py` | `ballast` command-line entry point |
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
