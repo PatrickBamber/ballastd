@@ -10,6 +10,7 @@ memory pools. CLI: `ballast`. Python ≥ 3.11, Apache-2.0.
 .venv/bin/pytest -q                  # all tests, incl. real-daemon E2E (tests/test_e2e_daemon.py)
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 .venv/bin/mypy src tests             # strict
+python3 scripts/check_hygiene.py     # tracked-file OSS hygiene scan
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
 ballast mcp --transport stdio|streamable-http
@@ -44,10 +45,11 @@ All must pass with zero warnings before committing. Verification runbook:
 
 ## HTTP API
 
-`GET /health` (open) · `GET /ready` · `GET /status` · `POST /plan` ·
-`GET|POST /leases` · `POST /leases/{id}/renew` · `DELETE /leases/{id}` ·
-`GET /workloads` · `POST /workloads/{id}/stop` · `GET /profiles` ·
-`POST /profiles/{name}/activate` · `POST /mcp`. Errors: `{"error": {"code", "message", "details"}}`.
+`GET /health` (open) · `GET /ready` · `GET /status` · `GET /doctor` ·
+`POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
+`DELETE /leases/{id}` · `GET /workloads` · `POST /workloads/{id}/stop` ·
+`GET /profiles` · `POST /profiles/{name}/activate` · `POST /mcp`.
+Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools
 
