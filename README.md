@@ -68,7 +68,8 @@ Service details:
   example `BALLASTD_MUTATE_TOKEN=...`. Pick another file with `--env-file`.
   launchd has no `EnvironmentFile`, so there `--env-file PATH` (no default) is
   passed to `ballast serve --env-file PATH` in the plist's
-  `ProgramArguments`, and `install` checks the file first. Tokens are never
+  `ProgramArguments`, and `install` checks the file, its tokens and bind
+  safety first. Tokens are never
   written into the unit or plist.
 - `ballast serve --env-file PATH` reads the token variables itself. The file
   must be a regular file (not a symlink) owned by the daemon's user with mode

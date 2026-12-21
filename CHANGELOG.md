@@ -87,6 +87,21 @@ Current state: `0.1.0.dev0` (pre-release, in development).
 
 ### Fixed
 
+- Interrogate review of the Phase 3 `--env-file` work:
+  - An unknown variable name is no longer echoed: a bare padded base32/base64
+    token (`MZXW6===`) parses as `KEY=` and would have reached stderr or the
+    launchd log.
+  - `service install` for launchd now also validates the token values (length,
+    commas, printable) and bind safety (`--host` or the config's `api.host`), so
+    an empty file, missing `--env-file` or short token on a non-loopback bind
+    fails at install with exit 2 instead of a `KeepAlive` crash loop.
+  - `os.fstat`/`os.read` errors on the token file exit 2 (`env_file_invalid`)
+    instead of a traceback.
+  - `serve --env-file` no longer lets Click stat the path first, so a directory
+    or symlink-to-directory gets the same `env_file_invalid` error.
+  - `service --env-file` refuses `""`, `.` and `..` components (checked
+    lexically, never resolving symlinks).
+
 - Interrogate review of the Phase 1 install flow:
   - `ballast service`: `--env-file` and log directories must be absolute
     paths, and `--env-file` was refused for launchd (Phase 3 now passes it to
