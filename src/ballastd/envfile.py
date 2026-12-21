@@ -152,8 +152,14 @@ def _value(raw: str, where: str) -> str:
     return value
 
 
-def parse_env_text(text: str, path: Path, allowed: Collection[str]) -> dict[str, str]:
-    """Parse the strict ``KEY=VALUE`` syntax described in the module docstring."""
+def parse_env_text(
+    text: str, path: Path, allowed: Collection[str], *, ignore_unknown: bool = False
+) -> dict[str, str]:
+    """Parse the strict ``KEY=VALUE`` syntax described in the module docstring.
+
+    ``ignore_unknown`` (the ``ballast`` client reading the service's env file)
+    skips lines whose key is not allowed, without validating or naming them.
+    """
     values: dict[str, str] = {}
     first_line: dict[str, int] = {}
     allowed_list = ", ".join(sorted(allowed))
@@ -168,6 +174,8 @@ def parse_env_text(text: str, path: Path, allowed: Collection[str]) -> dict[str,
         if not sep or _KEY_RE.fullmatch(key) is None:
             raise EnvFileError(f"{where}: expected KEY=VALUE")
         if key not in allowed:
+            if ignore_unknown:
+                continue
             # Never echo the name: a bare base32/base64 token ("MZXW6===") parses as KEY=.
             raise EnvFileError(f"{where}: variable is not allowed here (allowed: {allowed_list})")
         if key in values:
@@ -180,11 +188,16 @@ def parse_env_text(text: str, path: Path, allowed: Collection[str]) -> dict[str,
 
 
 def read_env_file(
-    path: Path, allowed: Collection[str], *, euid: int | None = None
+    path: Path,
+    allowed: Collection[str],
+    *,
+    euid: int | None = None,
+    ignore_unknown: bool = False,
 ) -> dict[str, str]:
     """Securely read ``path`` and return its ``KEY -> VALUE`` pairs.
 
     ``euid`` (default: this process's) is the uid that must own the file.
+    ``ignore_unknown`` skips keys outside ``allowed`` (see :func:`parse_env_text`).
     Raises :class:`EnvFileError` (exit 2) for any problem, or
     :class:`~ballastd.errors.PlatformUnsupportedError` off POSIX.
     """
@@ -200,7 +213,7 @@ def read_env_file(
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise EnvFileError(f"--env-file {path} is not valid UTF-8") from None
-    return parse_env_text(text, path, allowed)
+    return parse_env_text(text, path, allowed, ignore_unknown=ignore_unknown)
 
 
 def merge_environment(environ: Mapping[str, str], loaded: Mapping[str, str]) -> dict[str, str]:

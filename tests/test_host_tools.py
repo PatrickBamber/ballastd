@@ -298,7 +298,7 @@ def test_cli_state_check_json(tmp_path: Path) -> None:
     db = tmp_path / DB_FILENAME
     StateStore.create(db).close()
     ok = CliRunner().invoke(main, ["state", "check", str(db), "--json"])
-    assert json.loads(ok.output)["schema_version"] == 2
+    assert json.loads(ok.output)["schema_version"] == 3
     db.write_bytes(b"garbage")
     bad = CliRunner().invoke(main, ["state", "check", str(db), "--json"])
     assert bad.exit_code == EXIT_INVALID
@@ -388,7 +388,7 @@ def test_renewer_ignores_failure_after_finish() -> None:
 
     client = Mock()
     client.call.side_effect = renew
-    renewer = _Renewer(client, "lease", "agent", 0.01)
+    renewer = _Renewer(client, "/leases/lease/renew", "agent", 0.01, "run")
     renewer.start()
     assert entered.wait(2)
     assert renewer.finish() is None

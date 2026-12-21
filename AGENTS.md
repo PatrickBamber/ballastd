@@ -13,9 +13,12 @@ memory pools. CLI: `ballast`. Python ≥ 3.11, Apache-2.0.
 python3 scripts/check_hygiene.py     # tracked-file OSS hygiene scan
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--env-file F]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
+ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [-- CMD…]
+ballast reservations|drain [--close]
 ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
 ballast service install|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd] [--dry-run]
+ballast service uninstall --drain [--force]   # POST /drain first; fails closed unless --force
 ```
 
 `ballastd` is an alias entry point for `ballast`.
@@ -41,6 +44,8 @@ All must pass with zero warnings before committing. Verification runbook:
 | `delegation.py` | `cgroup_parent = "auto"` → `<delegated unit cgroup>/workloads` (daemon in `supervisor` leaf) |
 | `service.py` | systemd unit / launchd plist rendering, atomic install, injectable `Runner` |
 | `mcp/clientconfig.py` | `ballast mcp config` snippets (token via env var reference only) |
+| `reservation.py` | `Reservation` model (TTL, owner, boot) for memory held outside a workload; ledger `ReservationEntry` + store table `reservations` (schema v3) |
+| `clientconf.py` | Client endpoint/token resolution: flags → `BALLAST_*` env → role token env → `~/.config/ballastd/ballastd.{toml,env}` → default |
 
 ## Invariants (do not break)
 
@@ -48,6 +53,12 @@ All must pass with zero warnings before committing. Verification runbook:
 - Never bind a non-loopback address without bearer tokens (`ensure_bind_allowed`, exit 2).
 - Tokens: ≥16 chars, compared with `hmac.compare_digest` against all tokens; `mutate` ⊇ `read`.
 - Memory is credited back only after *verified* release (driver + cgroup drained + fresh sweep).
+- Active reservations count against headroom everywhere (plan, lease, reservation); their
+  evictions take the same pool switch locks and verified release as workloads. `drain`
+  releases through the same verified path and reports, never hides, what stayed charged.
+- The client reads tokens only from flags, env and the invoking user's own
+  `ballastd.env` via `envfile.read_env_file` (fail-closed checks); warnings never contain
+  token values or unknown key names.
 - Store and ledger mutate together in one synchronous critical section; recovery runs before serving.
 - Drivers launch argv only; there is no shell mode.
 - A `docker` workload's scope is its container cgroup (outside `cgroup_parent`); only
@@ -82,7 +93,8 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /health` (open) · `GET /ready` · `GET /status` · `GET /doctor` ·
 `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
 `DELETE /leases/{id}` · `GET /workloads` · `POST /workloads/{id}/stop` ·
-`GET /profiles` · `POST /profiles/{name}/activate` · `POST /mcp`.
+`GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
+`POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools
@@ -94,10 +106,17 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | `acquire_lease` | mutate | `workload`, `owner`, `ttl_s?`, `idle_ttl_s?` |
 | `release_lease` | mutate | `lease_id`, `owner` |
 | `doctor` | read | none |
+| `list_reservations` | read | none |
+| `reserve_memory` | mutate | `bytes` xor `size`, `owner`, `pool?`, `ttl_s?`, `label?`, `evict?` |
+| `renew_reservation` | mutate | `reservation_id`, `owner`, `ttl_s?` |
+| `release_reservation` | mutate | `reservation_id`, `owner` |
+| `drain` | mutate | `close?` |
 
 Agents: `plan_workload` before `acquire_lease`; always `release_lease` when done.
+For work ballastd does not launch, `reserve_memory` and always `release_reservation`.
 
 ## CLI exit codes
 
 0 ok · 1 check failed (incl. service manager failure, `service status` not running) · 2 invalid input/config (incl. `platform_unsupported`) · 3 daemon unreachable ·
-4 refused (4xx) · 5 auth (401/403) · 6 unavailable (5xx) · 7 lease lost (`run`) · 127 not executable (`run`).
+4 refused (4xx) · 5 auth (401/403) · 6 unavailable (5xx) · 7 lease/reservation lost (`run`/`reserve`) ·
+127 not executable (`run`/`reserve`). `drain` and `service uninstall --drain` exit 1 when something could not be released.

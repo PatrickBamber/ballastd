@@ -1,0 +1,382 @@
+"""HTTP + MCP tests for memory reservations and drain (fake driver, real lifespan)."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ballastd.api.auth import AuthConfig
+from ballastd.api.runtime import ServerSettings
+from ballastd.api.server import create_app
+from ballastd.config import DaemonConfig
+from ballastd.orchestrator import InsufficientMemory
+from tests.asgi import AsgiClient, running
+from tests.test_api import GIB, MUTATE, READ, make_config, run_app
+
+
+def _rpc(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }
+
+
+async def _reserve(c: AsgiClient, **body: Any) -> Any:
+    resp = await c.request("POST", "/reservations", {"owner": "bench", **body})
+    assert resp.status == 201, resp.data
+    return resp.data
+
+
+def _pool(status: dict[str, Any]) -> dict[str, Any]:
+    (pool,) = status["pools"]
+    assert isinstance(pool, dict)
+    return pool
+
+
+@pytest.mark.parametrize(
+    ("body", "fragment"),
+    [
+        ({"owner": "o"}, "exactly one"),
+        ({"owner": "o", "bytes": 1, "size": "1GiB"}, "exactly one"),
+        ({"owner": "o", "bytes": 0}, "greater than 0"),
+        ({"owner": "o", "bytes": -5}, "greater than 0"),
+        ({"owner": "o", "bytes": "1024"}, "integer"),
+        ({"owner": "o", "bytes": 1.5}, "integer"),
+        ({"owner": "o", "size": "twelve gigs"}, ""),
+        ({"owner": "o", "size": "0GiB"}, ""),
+        ({"owner": "o", "bytes": 1, "ttl_s": 0}, ""),
+        ({"owner": "o", "bytes": 1, "ttl_s": 10**9}, ""),
+        ({"owner": "o", "bytes": 1, "label": "two\nlines"}, ""),
+        ({"owner": "o", "bytes": 1, "evict": "no"}, ""),
+        ({"owner": "o", "bytes": 1, "colour": "red"}, "extra"),
+        ({"bytes": 1}, "owner"),
+    ],
+)
+def test_reserve_request_validation(tmp_path: Path, body: dict[str, Any], fragment: str) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        resp = await c.request("POST", "/reservations", body)
+        assert resp.status == 422, resp.data
+        assert resp.data["error"]["code"] == "validation_error"
+        assert fragment.lower() in str(resp.data).lower()
+        assert (await c.request("GET", "/reservations")).data == []
+
+    run_app(tmp_path, scenario)
+
+
+def test_reservation_lifecycle_and_status(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        data = await _reserve(c, size="12GiB", ttl_s=120, label="4k render")
+        r = data["reservation"]
+        assert (r["pool"], r["bytes"], r["owner"], r["label"]) == (
+            "unified",
+            12 * GIB,
+            "bench",
+            "4k render",
+        )
+        assert r["ttl_s"] == 120
+        assert 0 < r["expires_in_s"] <= 120
+        assert data["evicted"] == []
+        rid = r["reservation_id"]
+
+        status = (await c.request("GET", "/status")).data
+        pool = _pool(status)
+        assert pool["reserved_bytes"] == 12 * GIB
+        assert pool["debt_bytes"] == 0  # existing fields unchanged
+        assert pool["headroom_bytes"] == 52 * GIB
+        assert [x["reservation_id"] for x in status["reservations"]] == [rid]
+        listed = (await c.request("GET", "/reservations")).data
+        assert [x["reservation_id"] for x in listed] == [rid]
+
+        renew = await c.request("POST", f"/reservations/{rid}/renew", {"owner": "bench"})
+        assert renew.status == 200, renew.data
+        assert renew.data["ttl_s"] == 120
+        assert renew.data["renewed_at_ns"] >= r["renewed_at_ns"]
+        shorter = await c.request(
+            "POST", f"/reservations/{rid}/renew", {"owner": "bench", "ttl_s": 30}
+        )
+        assert shorter.data["ttl_s"] == 30
+        wrong = await c.request("POST", f"/reservations/{rid}/renew", {"owner": "thief"})
+        assert wrong.status == 409
+        assert wrong.data["error"]["code"] == "reservation_owner_mismatch"
+        stolen = await c.request("DELETE", f"/reservations/{rid}", {"owner": "thief"})
+        assert stolen.status == 409
+        no_owner = await c.request("DELETE", f"/reservations/{rid}")
+        assert no_owner.status == 422
+        extra = await c.request(
+            "POST", f"/reservations/{rid}/renew", {"owner": "bench", "idle_ttl_s": 1}
+        )
+        assert extra.status == 422
+
+        rel = await c.request("DELETE", f"/reservations/{rid}", {"owner": "bench"})
+        assert rel.status == 200, rel.data
+        assert rel.data["reservation_id"] == rid
+        status = (await c.request("GET", "/status")).data
+        assert _pool(status)["reserved_bytes"] == 0
+        assert _pool(status)["headroom_bytes"] == 64 * GIB
+        assert status["reservations"] == []
+
+        for method, path, body in (
+            ("DELETE", f"/reservations/{rid}", {"owner": "bench"}),
+            ("POST", f"/reservations/{rid}/renew", {"owner": "bench"}),
+        ):
+            gone = await c.request(method, path, body)
+            assert gone.status == 404
+            assert gone.data["error"]["code"] == "unknown_reservation"
+
+    run_app(tmp_path, scenario)
+
+
+def test_reservation_blocks_plans_leases_and_other_reservations(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        await _reserve(c, bytes=40 * GIB, evict=False)  # headroom 24 GiB, floor 4
+        plan = (await c.request("POST", "/plan", {"workload": "small"})).data
+        assert plan["feasible"]  # 20 + 4 <= 24
+        plan = (await c.request("POST", "/plan", {"workload": "big"})).data
+        assert not plan["feasible"]  # 45 never fits beside a 40 GiB reservation
+        big = await c.request("POST", "/leases", {"workload": "big", "owner": "a"})
+        assert big.status == 409
+        assert big.data["error"]["code"] == InsufficientMemory.code
+
+        second = await c.request(
+            "POST", "/reservations", {"owner": "b", "size": "21GiB", "evict": False}
+        )
+        assert second.status == 409
+        assert second.data["error"]["code"] == InsufficientMemory.code
+        fits = await c.request("POST", "/reservations", {"owner": "b", "size": "20GiB"})
+        assert fits.status == 201, fits.data
+        status = (await c.request("GET", "/status")).data
+        assert _pool(status)["reserved_bytes"] == 60 * GIB
+        assert len(status["reservations"]) == 2
+        small = await c.request("POST", "/leases", {"workload": "small", "owner": "a"})
+        assert small.status == 409
+
+        too_big = await c.request("POST", "/reservations", {"owner": "b", "size": "128GiB"})
+        assert too_big.status == 409
+        unknown_pool = await c.request(
+            "POST", "/reservations", {"owner": "b", "bytes": 1, "pool": "vram9"}
+        )
+        assert unknown_pool.status == 404
+        assert unknown_pool.data["error"]["code"] == "unknown_pool"
+
+    run_app(tmp_path, scenario)
+
+
+def test_reservation_evicts_lower_priority_but_never_pinned(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        small = (await c.request("POST", "/leases", {"workload": "small", "owner": "a"})).data
+        pinned = (await c.request("POST", "/leases", {"workload": "pinned", "owner": "p"})).data
+        # headroom 64 - 30 = 34 < 40 + 4: only by evicting "small"
+        refused = await c.request(
+            "POST", "/reservations", {"owner": "r", "size": "40GiB", "evict": False}
+        )
+        assert refused.status == 409
+        assert "evict=false" in refused.data["error"]["message"]
+        assert [x["owner"] for x in (await c.request("GET", "/leases")).data] == ["a", "p"]
+
+        data = await _reserve(c, size="40GiB")
+        assert data["evicted"] == [small["workload_id"]]
+        assert data["plan"]["victims"] == [small["workload_id"]]
+        assert [x["owner"] for x in (await c.request("GET", "/leases")).data] == ["p"]
+
+        # 64 - 10 (pinned) - 40 = 14 < 20 + 4: pinned is protected, nothing else evictable
+        more = await c.request("POST", "/reservations", {"owner": "r", "size": "20GiB"})
+        assert more.status == 409
+        assert more.data["error"]["code"] == InsufficientMemory.code
+        workloads = (await c.request("GET", "/workloads")).data
+        assert [w["workload_id"] for w in workloads] == [pinned["workload_id"]]
+
+    run_app(tmp_path, scenario)
+
+
+def test_reservation_ttl_expires_via_runtime_loops(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        data = await _reserve(c, size="8GiB", ttl_s=0.2)
+        rid = data["reservation"]["reservation_id"]
+        for _ in range(100):
+            if not (await c.request("GET", "/reservations")).data:
+                break
+            await asyncio.sleep(0.05)
+        assert (await c.request("GET", "/reservations")).data == []
+        status = (await c.request("GET", "/status")).data
+        assert _pool(status)["reserved_bytes"] == 0
+        gone = await c.request("POST", f"/reservations/{rid}/renew", {"owner": "bench"})
+        assert gone.status in (404, 410)
+
+    run_app(tmp_path, scenario)
+
+
+def test_reservation_survives_restart(tmp_path: Path) -> None:
+    rid: list[str] = []
+
+    async def first(c: AsgiClient) -> None:
+        data = await _reserve(c, size="16GiB", ttl_s=600, label="kept")
+        rid.append(data["reservation"]["reservation_id"])
+
+    async def second(c: AsgiClient) -> None:
+        listed = (await c.request("GET", "/reservations")).data
+        assert [(x["reservation_id"], x["label"]) for x in listed] == [(rid[0], "kept")]
+        assert _pool((await c.request("GET", "/status")).data)["reserved_bytes"] == 16 * GIB
+        rel = await c.request("DELETE", f"/reservations/{rid[0]}", {"owner": "bench"})
+        assert rel.status == 200
+
+    run_app(tmp_path, first)
+    run_app(tmp_path, second)
+
+
+def test_reservations_require_pool_on_multi_pool_hosts(tmp_path: Path) -> None:
+    raw = make_config(tmp_path).model_dump(mode="json")
+    raw["topology"] = {
+        "pools": [
+            {"id": "ram", "kind": "ram", "capacity_bytes": 64 * GIB, "floor_bytes": 4 * GIB},
+            {
+                "id": "vram0",
+                "kind": "vram",
+                "capacity_bytes": 24 * GIB,
+                "floor_bytes": GIB,
+                "device": "nvidia:0",
+            },
+        ],
+        "domains": [
+            {"id": "host", "kind": "host", "pool": "ram"},
+            {"id": "gpu0", "kind": "device", "pool": "vram0"},
+        ],
+    }
+    config = DaemonConfig.model_validate(raw)
+
+    async def main() -> None:
+        settings = ServerSettings(config=config, driver="fake", auth=AuthConfig())
+        async with running(create_app(settings)) as c:
+            missing = await c.request("POST", "/reservations", {"owner": "o", "size": "1GiB"})
+            assert missing.status == 422
+            assert missing.data["error"]["code"] == "invalid_reservation"
+            ok = await c.request(
+                "POST", "/reservations", {"owner": "o", "size": "8GiB", "pool": "vram0"}
+            )
+            assert ok.status == 201, ok.data
+            pools = {p["pool"]: p for p in (await c.request("GET", "/status")).data["pools"]}
+            assert pools["vram0"]["reserved_bytes"] == 8 * GIB
+            assert pools["ram"]["reserved_bytes"] == 0
+
+    asyncio.run(main())
+
+
+def test_drain_releases_everything(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        small = (await c.request("POST", "/leases", {"workload": "small", "owner": "a"})).data
+        pinned = (await c.request("POST", "/leases", {"workload": "pinned", "owner": "p"})).data
+        rsv = (await _reserve(c, size="4GiB"))["reservation"]
+
+        empty_body = await c.request("POST", "/drain", {"close": False, "force": True})
+        assert empty_body.status == 422
+        drained = await c.request("POST", "/drain")
+        assert drained.status == 200, drained.data
+        d = drained.data
+        assert d["ok"] is True
+        assert d["errors"] == []
+        assert d["released_reservations"] == [rsv["reservation_id"]]
+        assert sorted(x["lease_id"] for x in d["released_leases"]) == sorted(
+            [small["lease"]["lease_id"], pinned["lease"]["lease_id"]]
+        )
+        assert sorted(d["stopped_workloads"]) == sorted(
+            [small["workload_id"], pinned["workload_id"]]
+        )
+        status = (await c.request("GET", "/status")).data
+        assert status["reservations"] == []
+        assert _pool(status)["debt_bytes"] == 0
+        assert _pool(status)["reserved_bytes"] == 0
+        assert (await c.request("GET", "/leases")).data == []
+
+        # Without close the daemon keeps serving; draining again is a no-op.
+        again = (await c.request("POST", "/drain", {})).data
+        assert again["ok"] is True
+        assert again["released_leases"] == [] == again["released_reservations"]
+        ok = await c.request("POST", "/leases", {"workload": "small", "owner": "a"})
+        assert ok.status == 201
+
+        closed = await c.request("POST", "/drain", {"close": True})
+        assert closed.data["ok"] is True
+        assert closed.data["stopped_workloads"] == [ok.data["workload_id"]]
+        for path, body in (
+            ("/leases", {"workload": "small", "owner": "a"}),
+            ("/reservations", {"owner": "a", "bytes": 1}),
+        ):
+            refused = await c.request("POST", path, body)
+            assert refused.status == 503, refused.data
+
+    run_app(tmp_path, scenario)
+
+
+def test_reservation_and_drain_scopes(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        body = {"owner": "o", "size": "1GiB"}
+        assert (await c.request("GET", "/reservations")).status == 401
+        assert (await c.request("GET", "/reservations", token=READ)).status == 200
+        for method, path, payload in (
+            ("POST", "/reservations", body),
+            ("POST", "/reservations/x/renew", {"owner": "o"}),
+            ("DELETE", "/reservations/x", {"owner": "o"}),
+            ("POST", "/drain", None),
+        ):
+            assert (await c.request(method, path, payload)).status == 401
+            forbidden = await c.request(method, path, payload, token=READ)
+            assert forbidden.status == 403, (path, forbidden.data)
+        assert (await c.request("POST", "/reservations", body, token=MUTATE)).status == 201
+        assert (await c.request("POST", "/drain", token=MUTATE)).data["ok"] is True
+
+    run_app(tmp_path, scenario, auth=AuthConfig.from_tokens(read=[READ], mutate=[MUTATE]))
+
+
+def test_mcp_reservation_tools(tmp_path: Path) -> None:
+    async def call(c: AsgiClient, name: str, args: dict[str, Any], token: str) -> Any:
+        resp = await c.request("POST", "/mcp", _rpc(name, args), token=token)
+        assert resp.status == 200, resp.data
+        return resp.data["result"]
+
+    async def forbidden(c: AsgiClient, name: str, args: dict[str, Any]) -> None:
+        resp = await c.request("POST", "/mcp", _rpc(name, args), token=READ)
+        assert resp.status == 403, resp.data
+        assert resp.data["error"]["data"] == {"required_scope": "mutate"}
+
+    async def scenario(c: AsgiClient) -> None:
+        await forbidden(c, "reserve_memory", {"owner": "agent", "size": "2GiB"})
+        bad = await call(c, "reserve_memory", {"owner": "agent", "size": "2GiB", "x": 1}, MUTATE)
+        assert bad["isError"] is True
+        assert bad["structuredContent"]["error"]["code"] == "validation_error"
+        both = await call(
+            c, "reserve_memory", {"owner": "agent", "bytes": 1, "size": "1GiB"}, MUTATE
+        )
+        assert both["isError"] is True
+
+        made = await call(c, "reserve_memory", {"owner": "agent", "size": "2GiB"}, MUTATE)
+        assert made["isError"] is False
+        rid = made["structuredContent"]["reservation"]["reservation_id"]
+        listed = await call(c, "list_reservations", {}, READ)
+        assert [x["reservation_id"] for x in listed["structuredContent"]["reservations"]] == [rid]
+        status = await call(c, "get_status", {}, READ)
+        assert status["structuredContent"]["pools"][0]["reserved_bytes"] == 2 * GIB
+
+        renewed = await call(
+            c, "renew_reservation", {"reservation_id": rid, "owner": "agent", "ttl_s": 60}, MUTATE
+        )
+        assert renewed["structuredContent"]["ttl_s"] == 60
+        wrong = await call(c, "release_reservation", {"reservation_id": rid, "owner": "x"}, MUTATE)
+        assert wrong["isError"] is True
+        assert wrong["structuredContent"]["error"]["code"] == "reservation_owner_mismatch"
+        released = await call(
+            c, "release_reservation", {"reservation_id": rid, "owner": "agent"}, MUTATE
+        )
+        assert released["isError"] is False
+
+        await call(c, "acquire_lease", {"workload": "small", "owner": "agent"}, MUTATE)
+        await forbidden(c, "drain", {})
+        drained = await call(c, "drain", {}, MUTATE)
+        assert drained["isError"] is False
+        assert drained["structuredContent"]["ok"] is True
+        assert len(drained["structuredContent"]["stopped_workloads"]) == 1
+
+    run_app(tmp_path, scenario, auth=AuthConfig.from_tokens(read=[READ], mutate=[MUTATE]))

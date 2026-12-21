@@ -17,7 +17,8 @@ Guarantees:
     STOPPING); the lease is armed and owned by the workload's owner;
   - RUNNING/STOPPING leases are bound to a process (STARTING may be unbound:
     the daemon may have crashed between launch and bind); a RESERVED lease is
-    never bound (nothing was launched yet).
+    never bound (nothing was launched yet);
+  - every memory reservation row is a valid :class:`~ballastd.reservation.Reservation`.
 
   Any failure raises a :class:`~ballastd.errors.StateStoreError`; state is
   never silently recreated or wiped.
@@ -55,6 +56,7 @@ from ballastd.errors import (
     InvalidTransition,
     LeaseConflict,
     LeaseError,
+    ReservationConflict,
     StateStoreBusy,
     StateStoreConflict,
     StateStoreCorrupt,
@@ -64,6 +66,7 @@ from ballastd.errors import (
     StateStoreSchemaMismatch,
     StateStoreUnavailable,
     UnknownLease,
+    UnknownReservation,
     UnknownWorkload,
 )
 from ballastd.lease import Lease, ProcessIdentity, bind, check_release, renew
@@ -74,6 +77,8 @@ from ballastd.lifecycle import (
     check_transition,
     require_state,
 )
+from ballastd.reservation import Reservation, check_owner
+from ballastd.reservation import renew as renew_reservation
 from ballastd.store.lock import check_state_dir
 from ballastd.store.schema import (
     APPLICATION_ID,
@@ -137,6 +142,33 @@ _SELECT_LEASES = (
     " FROM leases ORDER BY lease_id"
 )
 _PROCESS_FIELDS = ("boot_id", "pid", "start_time_ticks", "cgroup_path")
+_RESERVATION_FIELDS = (
+    "reservation_id",
+    "pool_id",
+    "bytes",
+    "owner",
+    "label",
+    "boot_id",
+    "ttl_s",
+    "created_at_ns",
+    "renewed_at_ns",
+    "expires_at_ns",
+    "revision",
+)
+_INSERT_RESERVATION = (
+    "INSERT INTO reservations (reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s,"
+    " created_at_ns, renewed_at_ns, expires_at_ns, revision)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_SELECT_RESERVATION = (
+    "SELECT reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s, created_at_ns,"
+    " renewed_at_ns, expires_at_ns, revision FROM reservations WHERE reservation_id = ?"
+)
+_SELECT_RESERVATIONS = (
+    "SELECT reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s, created_at_ns,"
+    " renewed_at_ns, expires_at_ns, revision FROM reservations"
+    " ORDER BY created_at_ns, reservation_id"
+)
 
 
 class WorkloadRecord(StrictModel):
@@ -635,7 +667,82 @@ class StateStore:
                 return current
             return self.transition_workload(workload_id, _S.STOPPING, now_ns=now_ns)
 
+    # -- memory reservations ---------------------------------------------------------------
+
+    def insert_reservation(self, reservation: Reservation) -> Reservation:
+        """Persist a newly admitted reservation (revision 0, unique id)."""
+        if reservation.revision != 0:
+            raise StateStoreConflict("a new reservation must be at revision 0")
+        with self.transaction(), _wrapped(f"inserting reservation {reservation.reservation_id}"):
+            conn = self._live()
+            if conn.execute(_SELECT_RESERVATION, (reservation.reservation_id,)).fetchone():
+                raise StateStoreConflict(f"reservation {reservation.reservation_id} already exists")
+            conn.execute(
+                _INSERT_RESERVATION,
+                tuple(getattr(reservation, f) for f in _RESERVATION_FIELDS),
+            )
+        return reservation
+
+    def get_reservation(self, reservation_id: str) -> Reservation | None:
+        with _wrapped(f"reading reservation {reservation_id}"):
+            row = self._live().execute(_SELECT_RESERVATION, (reservation_id,)).fetchone()
+        return None if row is None else _reservation_from_row(row)
+
+    def list_reservations(self) -> tuple[Reservation, ...]:
+        with _wrapped("listing reservations"):
+            return _read_reservations(self._live())
+
+    def renew_reservation(
+        self,
+        reservation_id: str,
+        *,
+        owner: str,
+        now_ns: int,
+        boot_id: str,
+        ttl_s: float | None = None,
+    ) -> Reservation:
+        """Owner-checked renewal against the persisted row (no resurrection, CAS on revision)."""
+        with self.transaction():
+            current = self._require_reservation(reservation_id)
+            updated = renew_reservation(
+                current, owner=owner, now_ns=now_ns, boot_id=boot_id, ttl_s=ttl_s
+            )
+            with _wrapped(f"updating reservation {reservation_id}"):
+                cur = self._live().execute(
+                    "UPDATE reservations SET ttl_s = ?, renewed_at_ns = ?, expires_at_ns = ?,"
+                    " revision = ? WHERE reservation_id = ? AND revision = ?",
+                    (
+                        updated.ttl_s,
+                        updated.renewed_at_ns,
+                        updated.expires_at_ns,
+                        updated.revision,
+                        reservation_id,
+                        current.revision,
+                    ),
+                )
+            if cur.rowcount != 1:
+                raise ReservationConflict(f"reservation {reservation_id} changed concurrently")
+            return updated
+
+    def delete_reservation(self, reservation_id: str, *, owner: str | None) -> Reservation:
+        """Remove a reservation. ``owner=None`` is daemon-privileged (expiry, drain)."""
+        with self.transaction():
+            current = self._require_reservation(reservation_id)
+            if owner is not None:
+                check_owner(current, owner)
+            with _wrapped(f"deleting reservation {reservation_id}"):
+                self._live().execute(
+                    "DELETE FROM reservations WHERE reservation_id = ?", (reservation_id,)
+                )
+            return current
+
     # -- internals -------------------------------------------------------------------------
+
+    def _require_reservation(self, reservation_id: str) -> Reservation:
+        reservation = self.get_reservation(reservation_id)
+        if reservation is None:
+            raise UnknownReservation(reservation_id)
+        return reservation
 
     def _require_workload(self, workload_id: str) -> WorkloadRecord:
         with _wrapped(f"reading workload {workload_id}"):
@@ -751,6 +858,19 @@ def validate_contents(conn: sqlite3.Connection, path: Path) -> None:
                 raise StateStoreCorrupt(f"reserved workload {wid} is bound to a process")
         elif lease is not None:
             raise StateStoreCorrupt(f"{record.state.value} workload {wid} still holds a lease")
+    _read_reservations(conn)  # every row must be a valid reservation
+
+
+def _read_reservations(conn: sqlite3.Connection) -> tuple[Reservation, ...]:
+    rows = conn.execute(_SELECT_RESERVATIONS).fetchall()
+    return tuple(_reservation_from_row(r) for r in rows)
+
+
+def _reservation_from_row(row: tuple[object, ...]) -> Reservation:
+    try:
+        return Reservation.model_validate(dict(zip(_RESERVATION_FIELDS, row, strict=True)))
+    except ValidationError as exc:
+        raise StateStoreCorrupt(f"invalid reservation row {row[0]!r}: {exc}") from exc
 
 
 def _read_workloads(conn: sqlite3.Connection) -> tuple[WorkloadRecord, ...]:

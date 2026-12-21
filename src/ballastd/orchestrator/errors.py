@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AdmissionTimeout",
+    "Draining",
     "EvictionFailed",
     "InsufficientMemory",
     "OrchestratorError",
@@ -48,10 +49,10 @@ class InsufficientMemory(OrchestratorError):
 
     code: ClassVar[str] = "insufficient_memory"
 
-    def __init__(self, workload_id: str, plan: EvictionPlan) -> None:
+    def __init__(self, workload_id: str, plan: EvictionPlan, *, detail: str | None = None) -> None:
         self.workload_id = workload_id
         self.plan = plan
-        super().__init__(f"{workload_id}: {plan.describe()}")
+        super().__init__(f"{workload_id}: {detail or plan.describe()}")
 
 
 class EvictionFailed(OrchestratorError):
@@ -92,3 +93,9 @@ class ShuttingDown(OrchestratorError):
     """The daemon is shutting down and admits no new workloads."""
 
     code: ClassVar[str] = "shutting_down"
+
+
+class Draining(OrchestratorError):
+    """A drain is releasing everything; no new leases or reservations meanwhile."""
+
+    code: ClassVar[str] = "draining"

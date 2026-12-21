@@ -470,7 +470,18 @@ def test_mcp_stdio(auth_daemon: Daemon) -> None:
 
     assert replies[1]["result"]["protocolVersion"] == "2025-06-18"
     names = {t["name"] for t in replies[2]["result"]["tools"]}
-    assert names == {"get_status", "plan_workload", "acquire_lease", "release_lease", "doctor"}
+    assert names == {
+        "get_status",
+        "plan_workload",
+        "acquire_lease",
+        "release_lease",
+        "doctor",
+        "list_reservations",
+        "reserve_memory",
+        "renew_reservation",
+        "release_reservation",
+        "drain",
+    }
     assert replies[3]["result"]["structuredContent"]["pools"][0]["pool"] == "unified"
     assert replies[4]["result"]["isError"] is True  # unknown field rejected
     assert replies[5]["result"]["isError"] is False
@@ -703,3 +714,113 @@ def test_uds_only_and_calibrate(tmp_path: Path, marker: str) -> None:
         assert json.loads(report.stdout)["pools"][0]["pool"] == "unified"
     finally:
         daemon.stop()
+
+
+# -- reservations, drain, client autodiscovery -----------------------------------------
+
+
+def test_reserve_cli_eviction_and_drain(daemon: Daemon, marker: str) -> None:
+    api = daemon.client()
+    check = (
+        "import json, os, sys, urllib.request as u; "
+        "s = json.load(u.urlopen(sys.argv[1] + '/status')); "
+        "print(os.environ['BALLAST_RESERVATION_ID'], s['pools'][0]['reserved_bytes']); "
+        "raise SystemExit(5)"
+    )
+    held = ballast(
+        "reserve", "30GiB", "--url", daemon.url, "--ttl", "5", "--label", "e2e",
+        "--", sys.executable, "-c", check, daemon.url,
+    )  # fmt: skip
+    assert held.returncode == 5, held.stderr
+    rid, reserved = held.stdout.split()
+    assert rid.startswith("rsv-")
+    assert int(reserved) == 30 * GIB
+    assert f"released {rid}" in held.stderr
+    assert api.call("GET", "/reservations") == []
+
+    # A reservation evicts the evictable "alpha" (20) but never the pinned "beta" (16).
+    alpha = api.call("POST", "/leases", {"workload": "alpha", "owner": "a"})
+    api.call("POST", "/leases", {"workload": "beta", "owner": "b"})
+    alpha_pid = alpha["lease"]["pid"]
+    refused = ballast("reserve", "30GiB", "--url", daemon.url, "--no-evict", "--", "true")
+    assert refused.returncode == 4, refused.stderr
+    made = api.call("POST", "/reservations", {"owner": "r", "size": "30GiB", "ttl_s": 600})
+    assert made["evicted"] == [alpha["workload_id"]]
+    wait_for(lambda: not pid_alive(alpha_pid), 10, "alpha evicted")
+    too_much = api.request("POST", "/reservations", {"owner": "r", "size": "20GiB"})
+    assert too_much.status == 409  # 64 - 16 (pinned) - 30 = 18 < 20 + 4
+
+    listed = ballast("reservations", "--url", daemon.url, "--json")
+    assert [r["reservation_id"] for r in json.loads(listed.stdout)] == [
+        made["reservation"]["reservation_id"]
+    ]
+    drained = ballast("drain", "--url", daemon.url, "--json")
+    assert drained.returncode == 0, drained.stderr
+    report = json.loads(drained.stdout)
+    assert report["ok"] is True
+    assert report["released_reservations"] == [made["reservation"]["reservation_id"]]
+    assert [x["owner"] for x in report["released_leases"]] == ["b"]
+    wait_for(lambda: not [p for p in marked_pids(marker) if pid_alive(p)], 10, "drained")
+    status = api.call("GET", "/status")
+    assert status["pools"][0]["debt_bytes"] == 0
+    assert status["pools"][0]["reserved_bytes"] == 0
+    assert status["reservations"] == [] == status["leases"]
+
+
+def test_reserve_hold_releases_on_sigterm(daemon: Daemon) -> None:
+    proc = subprocess.Popen(  # noqa: S603 - our own CLI
+        [*BALLAST, "reserve", "8GiB", "--owner", "holder", "--ttl", "2", "--url", daemon.url],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    api = daemon.client()
+    wait_for(lambda: len(api.call("GET", "/reservations")) == 1, 20, "reservation made")
+    time.sleep(2.5)  # outlives its TTL only because it is renewed
+    assert len(api.call("GET", "/reservations")) == 1
+    proc.send_signal(signal.SIGTERM)
+    _, err = proc.communicate(timeout=30)
+    assert proc.returncode == 128 + signal.SIGTERM, err
+    assert "released rsv-" in err
+    assert api.call("GET", "/reservations") == []
+
+
+def test_reservation_survives_sigkill_restart(daemon: Daemon) -> None:
+    api = daemon.client()
+    kept = api.call("POST", "/reservations", {"owner": "k", "size": "12GiB", "ttl_s": 600})
+    api.call("POST", "/reservations", {"owner": "x", "size": "1GiB", "ttl_s": 0.5})
+    rid = kept["reservation"]["reservation_id"]
+    daemon.kill9()
+    time.sleep(0.6)  # the short one expires while the daemon is down
+    daemon.start()
+    api = daemon.client()
+    status = api.call("GET", "/status")
+    assert [r["reservation_id"] for r in status["reservations"]] == [rid]
+    assert status["pools"][0]["reserved_bytes"] == 12 * GIB
+    api.call("DELETE", f"/reservations/{rid}", {"owner": "k"})
+    assert api.call("GET", "/status")["pools"][0]["reserved_bytes"] == 0
+
+
+def test_client_autodiscovers_user_config_and_env_file(auth_daemon: Daemon) -> None:
+    xdg = auth_daemon.directory / "xdg"
+    conf = xdg / "ballastd"
+    conf.mkdir(parents=True)
+    (conf / "ballastd.toml").write_text(f'[api]\nhost = "0.0.0.0"\nport = {auth_daemon.port}\n')
+    env_file = conf / "ballastd.env"
+    env_file.write_text(f"BALLASTD_READ_TOKEN={READ}\nBALLASTD_MUTATE_TOKEN={MUTATE}\n")
+    env_file.chmod(0o600)
+    env = {"XDG_CONFIG_HOME": str(xdg)}
+
+    status = ballast("status", "--json", env=env)
+    assert status.returncode == 0, status.stderr
+    assert json.loads(status.stdout)["pools"][0]["pool"] == "unified"
+    reserved = ballast("reserve", "1GiB", "--", "true", env=env)
+    assert reserved.returncode == 0, reserved.stderr
+    drained = ballast("drain", env=env)
+    assert drained.returncode == 0, drained.stderr
+
+    env_file.chmod(0o644)  # insecure: ignored with a warning that never shows the value
+    insecure = ballast("status", env=env)
+    assert insecure.returncode == 5
+    assert "not using tokens" in insecure.stderr
+    assert READ not in insecure.stderr + insecure.stdout

@@ -24,6 +24,9 @@ eligible: STARTING, RESERVED and STOPPING workloads are never chosen. Victims
 are taken greedily in candidate order until every deficit is covered, then
 redundant victims are pruned in reverse order (most-preferred-to-keep first),
 so a plan never stops a workload it does not need.
+
+:func:`plan_reservation` plans a pool-level memory reservation the same way:
+its "charge" is the reserved byte count on one pool.
 """
 
 from __future__ import annotations
@@ -41,6 +44,7 @@ __all__ = [
     "VictimInfo",
     "WorkloadPolicy",
     "plan_eviction",
+    "plan_reservation",
     "release_gain",
 ]
 
@@ -152,8 +156,33 @@ def plan_eviction(
     ``workload_id`` names the target if it is already registered in the ledger
     (it is then never its own victim, and its own switch lock is ignored).
     """
+    return _plan(ledger, _required(ledger.topology, charges), candidates, workload_id)
+
+
+def plan_reservation(
+    ledger: ChargeLedger,
+    pool_id: PoolId,
+    nbytes: int,
+    candidates: Iterable[VictimInfo],
+    *,
+    reservation_id: str | None = None,
+) -> EvictionPlan:
+    """Plan the victims needed to reserve ``nbytes`` on ``pool_id`` (dry run).
+
+    ``reservation_id`` names the reservation if it already switches (its own
+    switch lock is then ignored).
+    """
+    required = {pool_id: ledger.topology.pool(pool_id).floor_bytes + nbytes}
+    return _plan(ledger, required, candidates, reservation_id)
+
+
+def _plan(
+    ledger: ChargeLedger,
+    required: Mapping[PoolId, int],
+    candidates: Iterable[VictimInfo],
+    workload_id: str | None,
+) -> EvictionPlan:
     topology = ledger.topology
-    required = _required(topology, charges)
     headroom = {p: ledger.pool_headroom(p).headroom for p in required}
 
     reasons: list[str] = []
@@ -186,7 +215,7 @@ def _eligible(
     candidates: Iterable[VictimInfo],
     target: str | None,
 ) -> list[VictimInfo]:
-    claimed = {v for e in ledger.entries() for v in e.victims}
+    claimed = ledger.claimed_victims()
     best: dict[str, VictimInfo] = {}
     for info in candidates:
         # Deduplicate deterministically: keep the most evictable reading of each id.

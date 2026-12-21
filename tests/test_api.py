@@ -364,7 +364,18 @@ def test_mcp_http(tmp_path: Path) -> None:
         assert note.body == b""
         tools = (await c.request("POST", "/mcp", _rpc("tools/list"), token=READ)).data
         names = [t["name"] for t in tools["result"]["tools"]]
-        assert names == ["get_status", "plan_workload", "acquire_lease", "release_lease", "doctor"]
+        assert names == [
+            "get_status",
+            "plan_workload",
+            "acquire_lease",
+            "release_lease",
+            "doctor",
+            "list_reservations",
+            "reserve_memory",
+            "renew_reservation",
+            "release_reservation",
+            "drain",
+        ]
 
         status = await c.request(
             "POST", "/mcp", _rpc("tools/call", {"name": "get_status"}), token=READ
