@@ -13,8 +13,10 @@ spans lines (journald). The same fields are attached to the record as
 
 Every ``reservation.*`` line also carries its pool's telemetry just after the
 decision, as ``pool:bytes`` values: ``observed_available``, ``debt``,
-``reserved``, ``observed_headroom`` (before reservations), ``headroom`` (the
-conservative admission bound) and ``floor``. Observed amounts come from the last
+``reserved`` (nominal size of all reservations), ``reservation_debt`` (what they
+still owe), ``observed_headroom`` (before reservations), ``headroom`` (what every
+gate uses: ``observed_headroom - reservation_debt``) and ``floor``. ``attribution``
+is ``cgroup``, ``pid`` or ``unattributed`` (held in full). Observed amounts come from the last
 probe sweep, so memory an external job just allocated or freed shows up on a later line.
 A reservation dropped by crash recovery is logged before the first sweep, with
 every amount unknown (``pool:-``).
@@ -41,6 +43,7 @@ AuditEvent = Literal[
     "lease.release",
     "lease.expire",
     "reservation.create",
+    "reservation.attribute",
     "reservation.renew",
     "reservation.release",
     "reservation.expire",

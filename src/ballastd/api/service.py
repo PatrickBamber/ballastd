@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,17 +30,19 @@ from ballastd.api.schemas import (
     PsiView,
     ReadyResponse,
     RecoveryActionView,
+    ReservationAttributeBody,
     ReservationView,
     ReserveRequest,
     ReserveResponse,
     StatusResponse,
     WorkloadSummary,
 )
-from ballastd.errors import BallastError, UnknownWorkload
+from ballastd.errors import BallastError, UnknownReservation, UnknownWorkload
 from ballastd.lease import Lease, TimerChoice, expires_at_ns
+from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
 from ballastd.orchestrator import EvictionPlan, WorkloadBusy
-from ballastd.reservation import Reservation
+from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.store import DB_FILENAME, WorkloadRecord
 
 __all__ = ["BallastService"]
@@ -94,7 +97,14 @@ class BallastService:
         )
 
     def _reservation_view(self, reservation: Reservation) -> ReservationView:
-        now = self.runtime.orchestrator.now_ns()
+        orch = self.runtime.orchestrator
+        now = orch.now_ns()
+        target = reservation.target
+        entry: ReservationEntry | None
+        try:
+            entry = orch.ledger.reservation(reservation.reservation_id)
+        except UnknownReservation:  # just released
+            entry = None
         return ReservationView(
             reservation_id=reservation.reservation_id,
             pool=reservation.pool_id,
@@ -106,6 +116,11 @@ class BallastService:
             renewed_at_ns=reservation.renewed_at_ns,
             expires_at_ns=reservation.expires_at_ns,
             expires_in_s=(reservation.expires_at_ns - now) / _NS,
+            attribution=reservation.attribution,
+            cgroup=target.cgroup_path if isinstance(target, CgroupTarget) else None,
+            pid=target.pid if isinstance(target, PidTarget) else None,
+            usage_bytes=None if entry is None else entry.usage,
+            debt_bytes=None if entry is None else entry.debt,
         )
 
     def _summary(self, record: WorkloadRecord) -> WorkloadSummary:
@@ -172,11 +187,10 @@ class BallastService:
                 checks["admission"] = CheckView(ok=True, detail="open")
         except RuntimeError as exc:
             checks["orchestrator"] = CheckView(ok=False, detail=str(exc))
-        max_age = 3 * rt.config.daemon.sweep_interval_s + 5.0
         age = None if rt.last_sweep_ok is None else time.monotonic() - rt.last_sweep_ok
         if rt.last_sweep_error is not None:
             checks["probe_sweep"] = CheckView(ok=False, detail=rt.last_sweep_error)
-        elif age is None or age > max_age:
+        elif age is None or age > rt.sweep_max_age_s:
             checks["probe_sweep"] = CheckView(ok=False, detail="no recent successful sweep")
         else:
             checks["probe_sweep"] = CheckView(ok=True, detail=f"last sweep {age:.1f}s ago")
@@ -205,6 +219,8 @@ class BallastService:
             if record is not None and record.state in CHARGED_STATES:
                 workloads.append(self._summary(record))
         report = rt.recovery
+        age = orch.sweep_age_s()
+        swept_at = orch.last_sweep_at
         return StatusResponse(
             version=__version__,
             driver=rt.settings.driver,
@@ -217,6 +233,12 @@ class BallastService:
             workloads=tuple(sorted(workloads, key=lambda w: w.workload_id)),
             leases=tuple(self._lease_view(lease) for lease in orch.store.list_leases()),
             reservations=self.reservations(),
+            last_sweep_at=None
+            if swept_at is None
+            else datetime.fromtimestamp(swept_at, UTC).isoformat(timespec="milliseconds"),
+            last_sweep_age_s=age,
+            last_sweep_error=rt.last_sweep_error,
+            sweep_stale=age is None or age > rt.sweep_max_age_s,
             starting={p: tuple(ws) for p, ws in st.starting.items()},
             stopping=tuple(sorted(st.stopping)),
             inflight=tuple(sorted(st.inflight)),
@@ -379,12 +401,30 @@ class BallastService:
             ttl_s=request.ttl_s,
             label=request.label,
             evict=request.evict,
+            cgroup=request.cgroup,
+            pid=request.pid,
+            boot_id=request.boot_id,
         )
         rid = result.reservation.reservation_id
         return ReserveResponse(
             reservation=self._reservation_view(result.reservation),
             evicted=result.evicted,
             plan=None if result.plan is None else plan_view(rid, result.plan),
+        )
+
+    async def attribute_reservation(
+        self, reservation_id: str, request: ReservationAttributeBody
+    ) -> ReservationView:
+        """Name the cgroup or process that uses a reservation (owner-checked, once)."""
+        orch = self.runtime.orchestrator
+        return self._reservation_view(
+            await orch.attribute_reservation(
+                reservation_id,
+                request.owner,
+                cgroup=request.cgroup,
+                pid=request.pid,
+                boot_id=request.boot_id,
+            )
         )
 
     def renew_reservation(

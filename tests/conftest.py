@@ -38,4 +38,6 @@ def _isolated_client_config(tmp_path_factory: pytest.TempPathFactory) -> Iterato
         mp.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("xdg-config")))
         for name in _CLIENT_ENV:
             mp.delenv(name, raising=False)
+        # Never create real systemd scopes on this host (tests opt in with a fake one).
+        mp.setenv("BALLAST_SCOPE", "0")
         yield

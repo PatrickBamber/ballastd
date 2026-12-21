@@ -64,6 +64,7 @@ from ballastd.errors import BallastError, LedgerError, UnknownPool
 from ballastd.lease import Lease, is_expired
 from ballastd.ledger import ChargeLedger
 from ballastd.lifecycle import CHARGED_STATES, LAUNCHED_STATES, WorkloadState
+from ballastd.orchestrator.attribution import ReservationAttributor
 from ballastd.orchestrator.engine import (
     Orchestrator,
     OrchestratorConfig,
@@ -154,7 +155,10 @@ def restore_ledger(
             ) from exc
     for reservation in sorted(reservations, key=lambda r: r.reservation_id):
         ledger.restore_reservation(
-            reservation.reservation_id, reservation.pool_id, reservation.bytes
+            reservation.reservation_id,
+            reservation.pool_id,
+            reservation.bytes,
+            attributed=reservation.target is not None,
         )
     return ledger
 
@@ -214,6 +218,7 @@ async def recover(
     policies: Mapping[str, WorkloadPolicy] | None = None,
     guard: ThrashGuard | None = None,
     readiness: ReadinessCheck | None = None,
+    attributor: ReservationAttributor | None = None,
     config: OrchestratorConfig | None = None,
     clock: Callable[[], int] = time.monotonic_ns,
     expected_cgroup: Callable[[str], str] | None = None,
@@ -280,6 +285,7 @@ async def recover(
         policies=policies,
         guard=guard,
         readiness=readiness,
+        attributor=attributor,
         config=config,
         clock=now,
     )

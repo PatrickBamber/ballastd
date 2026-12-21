@@ -12,13 +12,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Observed vs conservative headroom telemetry**: pools in `GET /status` and
   MCP `get_status` gain `capacity_bytes`, `observed_headroom_bytes`
-  (`observed_available + release_credit - debt`, before reservations) and
+  (`observed_available + release_credit - debt`, before reservations),
   `admissible_bytes` (`headroom - floor`, the largest new charge that fits
-  without eviction; negative below the floor). `headroom_bytes` is unchanged
-  and still what every gate uses: reservations are unattributed, so they are
-  subtracted in full even once their memory is in use. `ballast status` shows
-  `admissible=`, and with active reservations also `observed_headroom=` and a
+  without eviction; negative below the floor), `reservation_debt_bytes` (the part
+  of `reserved_bytes` still held) and `unattributed_reserved_bytes`.
+  `headroom_bytes` is `observed_headroom - reservation_debt` and still what every
+  gate uses. `ballast status` shows `admissible=`, with active reservations also
+  `reservation_debt=`, and only with unattributed ones `observed_headroom=` and a
   one-line note.
+- **Attributed reservations**: a reservation can name the cgroup or process that
+  uses its memory. It then holds only `max(0, bytes - usage)`, measured on every
+  sweep like a workload, instead of being counted twice.
+  - `ballast reserve SIZE -- CMD` runs CMD in a transient systemd user scope and
+    attributes the reservation to it (`--no-scope` or `BALLAST_SCOPE=0` turns this
+    off). `--cgroup PATH` and `--pid PID` name a job that already runs.
+  - `POST /reservations` and MCP `reserve_memory` accept `cgroup` or `pid`, plus
+    `boot_id` (refused if it isn't the daemon host's).
+    `POST /reservations/{id}/attribution` names the target afterwards, once.
+  - Without a measurable target the reservation is held in full, as before, and
+    is shown as `unattributed` in the API, CLI and audit log. Targets that overlap
+    a workload or another reservation are refused, or left unmeasured if the
+    overlap appears later.
+  - State store schema v4 (forward-only from v3; existing reservations stay
+    unattributed). New audit event `reservation.attribute`; `reservation.*` lines
+    gain `attribution` and `reservation_debt`.
+- **Sweep health in status**: `GET /status` gains `last_sweep_at`,
+  `last_sweep_age_s`, `last_sweep_error` and `sweep_stale`, and `ballast status`
+  prints `SWEEP FAILING` or `SWEEP STALE` when the figures are old.
 - **Reservation audit telemetry**: `reservation.create|renew|release|expire`
   lines carry their pool's `observed_available`, `debt`, `reserved`,
   `observed_headroom`, `headroom` and `floor` (`pool:bytes`, observed at the
@@ -67,8 +87,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Active reservations count against headroom for `POST /plan`, `POST /leases`
     and other reservations. The pure ledger tracks them, and they lock their
     pool while their evictions run. Pool status gains `reserved_bytes`, and
-    `GET /status` gains a `reservations` list; the existing fields are
-    unchanged.
+    `GET /status` gains a `reservations` list.
   - Creating one (`evict`, default true) evicts lower-priority evictable
     workloads, with verified release, before the memory is granted.
     `evictable = false` workloads and safety floors are respected. With
@@ -193,6 +212,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Unified-memory GPU allocations were missed**: on DGX Spark / GB10,
+  `cudaMalloc` takes system RAM that no cgroup is charged for, so
+  `memory.current` missed most of a model's memory and the workload kept owing
+  what it already used. NVML's per-process figures are now added for every process
+  in the scope (native and Docker). VRAM of discrete GPUs is not affected. A
+  missing or `[N/A]` figure keeps the charge held and logs a warning.
+- **Page cache counted as used**: usage is now
+  `max(0, memory.current - inactive_file)`. Shared memory still counts. If
+  `memory.stat` can't be read, all of `memory.current` counts. Memory in use by
+  workloads is never reported as available too, so a warm cache can't fail a sweep.
+- **`ballast calibrate --cgroup`** recommends a charge from the highest combined
+  sample (working set plus unified-memory GPU) instead of `memory.peak`, which
+  included page cache and missed GPU memory. `--json` gains
+  `cgroup_working_set_bytes`, `cgroup_gpu_bytes` and `gpu_problem`.
+- **Web pages could change state through a browser**: only `/mcp` checked
+  `Origin`. Every method but `GET`, `HEAD` and `OPTIONS` now refuses a non-loopback
+  `Origin` and, without tokens over TCP, a non-loopback `Host` (DNS rebinding) with
+  403.
 - Reservations/drain hardening after review:
   - Runtime shutdown now waits for in-flight reservation admissions and
     drains before closing the state store.

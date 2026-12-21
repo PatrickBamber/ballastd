@@ -13,7 +13,7 @@ memory pools. CLI: `ballast`. Python ≥ 3.11, Apache-2.0.
 python3 scripts/check_hygiene.py     # tracked-file OSS hygiene scan
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--env-file F]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
-ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [-- CMD…]
+ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [--cgroup P | --pid N] [--no-scope] [-- CMD…]
 ballast reservations|drain [--close]
 ballast lease acquire W [--owner O] [--ttl S|never] [--idle-ttl S|never]   # standing lease, waits for readiness
 ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # owner default: cli-<user>
@@ -46,7 +46,10 @@ All must pass with zero warnings before committing. Verification runbook:
 | `delegation.py` | `cgroup_parent = "auto"` → `<delegated unit cgroup>/workloads` (daemon in `supervisor` leaf) |
 | `service.py` | systemd unit / launchd plist rendering, atomic install, injectable `Runner` |
 | `mcp/clientconfig.py` | `ballast mcp config` snippets (token via env var reference only) |
-| `reservation.py` | `Reservation` model (TTL, owner, boot) for memory held outside a workload; ledger `ReservationEntry` + store table `reservations` (schema v3) |
+| `reservation.py` | `Reservation` model (TTL, owner, boot) for memory held outside a workload; optional attribution target (cgroup or PID); ledger `ReservationEntry` + store table `reservations` (schema v4) |
+| `orchestrator/attribution.py` | Resolves reservation targets on the host and keeps them disjoint from workload scopes and each other |
+| `probes/usage.py` | `SharedGpuUsage`: NVML per-process memory of unified-memory GPUs, used by sweeps, reservations and `calibrate` |
+| `transientscope.py` | `systemd-run --user --scope` for `ballast reserve -- CMD` |
 | `readiness.py` | `[workloads.readiness]` probes (loopback HTTP GET / TCP connect, validated at load); STARTING -> RUNNING only once it passes |
 | `audit.py` | `ballastd.audit` INFO decision log: one `event=... key=value` line per admission/eviction/lease/reservation/workload transition/drain |
 | `clientconf.py` | Client endpoint/token resolution: flags → `BALLAST_*` env → role token env → `~/.config/ballastd/ballastd.{toml,env}` → default |
@@ -60,8 +63,18 @@ All must pass with zero warnings before committing. Verification runbook:
 - Active reservations count against headroom everywhere (plan, lease, reservation); their
   evictions take the same pool switch locks and verified release as workloads. `drain`
   releases through the same verified path and reports, never hides, what stayed charged.
-- Gates use only the conservative `headroom` (reservations subtracted in full: they are
-  unattributed). `observed_headroom` ignores reservations and is telemetry only.
+- Usage of a scope = `max(0, memory.current - inactive_file)` (never minus `file`: it
+  includes shmem) + NVML memory of its processes on `shared_memory` GPUs. VRAM of a
+  discrete GPU never counts in a unified/RAM pool. Unknown is never zero: on unified
+  memory it stays out of the usage (the charge stays held), in a VRAM pool the sweep fails.
+- Gates use only `headroom = observed_headroom - reservation_debt`. An attributed and
+  measured reservation owes `max(0, bytes - usage)`, any other its full size.
+  `observed_headroom` ignores reservations and is telemetry only.
+- A reservation target is set at most once, belongs to this boot, and never overlaps a
+  workload scope or another target (checked on request and on every sweep; an
+  overlapping, unreadable or implausible one is held in full and cannot fail a sweep).
+- Every method but GET/HEAD/OPTIONS passes `BrowserGate` (after auth): non-loopback `Origin` ->
+  403; without tokens over TCP also a non-loopback `Host`. GET routes must not change state.
 - The client reads tokens only from flags, env and the invoking user's own
   `ballastd.env` via `envfile.read_env_file` (fail-closed checks); warnings never contain
   token values or unknown key names. The env file's tokens go only to the daemon its
@@ -117,7 +130,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
 `DELETE /leases/{id}` · `GET /workloads` · `POST /workloads/{id}/stop` ·
 `GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
-`POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
+`POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools
@@ -130,13 +143,14 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | `release_lease` | mutate | `lease_id`, `owner` |
 | `doctor` | read | none |
 | `list_reservations` | read | none |
-| `reserve_memory` | mutate | `bytes` xor `size`, `owner`, `pool?`, `ttl_s?`, `label?`, `evict?` |
+| `reserve_memory` | mutate | `bytes` xor `size`, `owner`, `pool?`, `ttl_s?`, `label?`, `evict?`, `cgroup?` or `pid?`, `boot_id?` |
 | `renew_reservation` | mutate | `reservation_id`, `owner`, `ttl_s?` |
 | `release_reservation` | mutate | `reservation_id`, `owner` |
 | `drain` | mutate | `close?` |
 
 Agents: `plan_workload` before `acquire_lease`; always `release_lease` when done.
-For work ballastd does not launch, `reserve_memory` and always `release_reservation`.
+For work ballastd does not launch, `reserve_memory` (with its `cgroup` or `pid` if known)
+and always `release_reservation`.
 
 ## CLI exit codes
 

@@ -395,6 +395,7 @@ def test_status_shows_observed_and_conservative_headroom(
     }
     if reserved:
         expected["observed_headroom"] = "48.00GiB"
+        expected["reservation_debt"] = "12.00GiB"  # an older daemon attributes nothing
     assert figures == expected
     notes = [x for x in human.output.splitlines() if "conservative admission bound" in x]
     assert len(notes) == (1 if reserved else 0)
@@ -413,7 +414,10 @@ def test_status_notes_reservations_once_and_tolerates_older_daemons(xdg: Path, s
     stub.routes[("GET", "/ready")] = (200, {"ready": True, "checks": {}})
     result = CliRunner().invoke(main, ["status", "--url", stub.url])
     assert result.exit_code == 0, result.output
-    assert "headroom=45.00GiB admissible=- observed_headroom=-" in result.output
+    assert (
+        "headroom=45.00GiB admissible=- reservation_debt=3.00GiB observed_headroom=-"
+        in result.output
+    )
     assert result.output.count("conservative admission bound") == 1
 
 

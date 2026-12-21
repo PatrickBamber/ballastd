@@ -7,6 +7,8 @@
   lease/workload mutations. ``GET /health`` is always open (liveness only).
   Authentication runs before any body is read, so an unauthenticated request
   is always 401, never 422.
+* State-changing requests a foreign web page could cause are refused with 403,
+  with or without tokens (:func:`~ballastd.api.auth.browser_refusal`).
 * Every request body is a strict model: unknown fields (e.g. ``dryRun``) are
   rejected with HTTP 422. Every error, including unknown routes (404), wrong
   methods (405) and unexpected failures (500), uses the ``{"error": {...}}``
@@ -30,7 +32,6 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import Depends, FastAPI, Request
@@ -43,7 +44,13 @@ from starlette.types import ASGIApp, Receive, Send
 from starlette.types import Scope as AsgiScope
 
 from ballastd import __version__, hostos
-from ballastd.api.auth import AuthConfig, Scope, bearer_token, ensure_bind_allowed, is_loopback_host
+from ballastd.api.auth import (
+    AuthConfig,
+    Scope,
+    bearer_token,
+    browser_refusal,
+    ensure_bind_allowed,
+)
 from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings, build_components
 from ballastd.api.schemas import (
     AcquireRequest,
@@ -52,6 +59,7 @@ from ballastd.api.schemas import (
     OwnerRequest,
     PlanRequest,
     ReleaseBody,
+    ReservationAttributeBody,
     ReservationOwnerBody,
     ReservationRenewBody,
     ReserveRequest,
@@ -243,6 +251,44 @@ class AuthGate:
         await self.app(scope, receive, send)
 
 
+#: Methods that never change state; every other one passes :class:`BrowserGate`.
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+class BrowserGate:
+    """ASGI middleware: refuse state-changing requests caused by a foreign web page.
+
+    It guards by method, not by route, so a new mutating route cannot forget it.
+    """
+
+    def __init__(self, app: ASGIApp, auth: AuthConfig) -> None:
+        self.app = app
+        self.auth = auth
+
+    async def __call__(self, scope: AsgiScope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["method"] not in _SAFE_METHODS:
+            headers = Headers(scope=scope)
+            server = scope.get("server")
+            why = browser_refusal(
+                headers.get("origin"),
+                headers.get("host"),
+                auth_enabled=self.auth.enabled,
+                over_tcp=server is None or server[1] is not None,  # (path, None): Unix socket
+            )
+            if why is not None:
+                await JSONResponse(error_body("forbidden", why), status_code=403)(
+                    scope, receive, send
+                )
+                return
+        await self.app(scope, receive, send)
+
+
+def install_gates(app: FastAPI, auth: AuthConfig) -> None:
+    """Authentication first (401), then the browser check (403), then the routes."""
+    app.add_middleware(BrowserGate, auth=auth)
+    app.add_middleware(AuthGate, auth=auth)  # the last one added runs first
+
+
 _HTTP_CODES = {404: "not_found", 405: "method_not_allowed"}
 
 
@@ -278,17 +324,7 @@ def _service(request: Request) -> BallastService:
 # -- MCP over streamable HTTP ----------------------------------------------------------
 
 
-def _origin_allowed(origin: str | None) -> bool:
-    """DNS-rebinding protection: browsers may only reach /mcp from a loopback origin."""
-    if origin is None:
-        return True
-    host = urlsplit(origin).hostname
-    return host is not None and is_loopback_host(host)
-
-
-async def mcp_endpoint(  # noqa: PLR0911 - one early return per transport rule
-    request: Request, server: McpServer, auth: AuthConfig
-) -> Response:
+async def mcp_endpoint(request: Request, server: McpServer, auth: AuthConfig) -> Response:
     """POST-only streamable-HTTP transport answering with ``application/json``."""
     if request.method != "POST":
         return JSONResponse(
@@ -297,8 +333,6 @@ async def mcp_endpoint(  # noqa: PLR0911 - one early return per transport rule
             headers={"Allow": "POST"},
         )
     scopes = resolve_scopes(auth, request.headers.get("authorization"))
-    if not _origin_allowed(request.headers.get("origin")):
-        return JSONResponse(error_body("forbidden", "origin not allowed"), status_code=403)
     version = request.headers.get("mcp-protocol-version")
     if version is not None and version not in SUPPORTED_PROTOCOL_VERSIONS:
         return JSONResponse(
@@ -354,7 +388,7 @@ def create_app(
     app.state.auth = settings.auth
     app.state.runtime = runtime
     app.state.service = service
-    app.add_middleware(AuthGate, auth=settings.auth)
+    install_gates(app, settings.auth)
     install_error_handlers(app)
     mcp = McpServer(_local_backend(service))
 
@@ -425,6 +459,12 @@ def create_app(
     @app.post("/reservations")
     async def reserve(body: ReserveRequest, _: Mutate, request: Request) -> JSONResponse:
         return _json(await _service(request).reserve(body), 201)
+
+    @app.post("/reservations/{reservation_id}/attribution")
+    async def attribute_reservation(
+        reservation_id: str, body: ReservationAttributeBody, _: Mutate, request: Request
+    ) -> JSONResponse:
+        return _json(await _service(request).attribute_reservation(reservation_id, body))
 
     @app.post("/reservations/{reservation_id}/renew")
     async def renew_reservation(

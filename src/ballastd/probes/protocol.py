@@ -11,9 +11,10 @@ Protocol                Source                                          Impl.
 ``RefaultProbe``        ``/proc/vmstat`` workingset/major faults        M2
 ``GpuMemoryProbe``      NVML (NVIDIA) or AMD sysfs (``mem_info_*``)     M2
 ``DmemProbe``           cgroup v2 ``dmem.capacity`` discovery           M2
-``WorkloadUsageProbe``  per-workload cgroup ``memory.current``,         M2
-                        ``dmem.current``, NVML per-process VRAM,
-                        AMD ``fdinfo`` VRAM/GTT
+``WorkloadUsageProbe``  per-workload cgroup working set,                M2
+                        ``memory.current - inactive_file``
+``GpuProcessProbe``     NVML per-process device memory (dedicated       M2
+                        VRAM, or unified memory outside the cgroup)
 ``CgroupProbe``         cgroup v2 ``cgroup.events`` ``populated``,      M2
                         ``memory.stat`` user pages, scope removal
 ======================  ==============================================  =========
@@ -56,8 +57,10 @@ __all__ = [
     "MemoryPressure",
     "PressureProbe",
     "PressureStall",
+    "ProcessUsageProbe",
     "RefaultCounters",
     "RefaultProbe",
+    "ScopeMemory",
     "ScopeState",
     "WorkloadUsage",
     "WorkloadUsageProbe",
@@ -169,7 +172,30 @@ class GpuProcessMemory(StrictModel):
     vendor: Annotated[GpuVendor, Field(strict=False), BeforeValidator(enum_input)]
     index: _Count
     pid: Annotated[int, Strict(), Field(gt=0)]
-    used_bytes: ByteCount
+    used_bytes: ByteCount | None
+    """``None``: the driver would not say (``[N/A]``). Unknown is never zero, so every
+    consumer must decide what it means: a VRAM pool's sweep fails, a unified pool
+    leaves it out of the usage (the charge then stays owed)."""
+
+
+class ScopeMemory(StrictModel):
+    """Host memory one cgroup v2 scope is charged for, at one instant.
+
+    ``memory.current`` also counts clean page cache nobody uses any more. The
+    kernel reports it as ``inactive_file`` and ``MemAvailable`` already counts it
+    as available, so it must be subtracted or it would be counted twice.
+    ``file`` is the wrong counter for that: it includes ``shmem`` (tmpfs,
+    ``/dev/shm``, CUDA IPC segments), which cannot be dropped.
+    """
+
+    current_bytes: ByteCount
+    inactive_file_bytes: ByteCount = 0
+    """0 when ``memory.stat`` does not say: nothing is then subtracted."""
+
+    @property
+    def working_set(self) -> int:
+        """``max(0, memory.current - inactive_file)`` (the two reads are not atomic)."""
+        return max(0, self.current_bytes - self.inactive_file_bytes)
 
 
 class DmemRegion(StrictModel):
@@ -231,6 +257,16 @@ class WorkloadUsageProbe(Protocol):
         Raises :class:`~ballastd.errors.ScopeGone` only when the cgroup verifiably
         no longer exists; any other failure is a :class:`~ballastd.errors.ProbeError`
         and must never be read as zero usage.
+        """
+        ...
+
+
+@runtime_checkable
+class ProcessUsageProbe(Protocol):
+    def read_process_usage(self, pid: int, start_time_ticks: int) -> int:
+        """Host memory only this process instance accounts for.
+
+        Raises :class:`~ballastd.errors.ScopeGone` once that instance has ended.
         """
         ...
 

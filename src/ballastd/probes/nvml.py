@@ -4,7 +4,9 @@ Unified-memory GPUs (e.g. the GB10 of DGX Spark) have no dedicated VRAM:
 NVML refuses ``nvmlDeviceGetMemoryInfo`` and ``nvidia-smi`` reports every
 memory counter as ``[N/A]``. Such a GPU is still reported, flagged
 ``shared_memory`` with zero VRAM counters, so inventory (``doctor``,
-``init --detect``) shows it without inventing a VRAM pool.
+``init --detect``) shows it without inventing a VRAM pool. Per-process figures
+*are* reported there: memory a process allocates through the driver, taken from
+system RAM but charged to no cgroup (see :mod:`ballastd.probes.usage`).
 """
 
 import csv
@@ -20,7 +22,16 @@ from ballastd.probes.protocol import GpuMemory, GpuProcessMemory, GpuVendor
 
 _MIB = 1024**2
 #: ``nvidia-smi`` spellings of a counter the device does not have.
-_UNAVAILABLE = frozenset({"[N/A]", "N/A", "[Not Supported]", "Not Supported"})
+_UNAVAILABLE = frozenset(
+    {
+        "[N/A]",
+        "N/A",
+        "[Not Supported]",
+        "Not Supported",
+        "[Insufficient Permissions]",
+        "Insufficient Permissions",
+    }
+)
 
 
 def _text(value: Any) -> str | None:
@@ -139,15 +150,13 @@ class NvmlProbe:
     def read_gpu_process_memory(self) -> tuple[GpuProcessMemory, ...]:
         """Device memory per process *per GPU* (a process on two GPUs yields two rows).
 
-        An unknown per-process figure (``[N/A]``, ``None``) raises: it must never
-        be read as zero usage.
+        An unknown per-process figure (``[N/A]``) is a row with ``used_bytes=None``,
+        never zero usage.
         """
         rows: list[GpuProcessMemory] = []
 
         def collect(api: Any, handle: Any, index: int) -> None:
             for entry in api.nvmlDeviceGetComputeRunningProcesses(handle):
-                if entry.usedGpuMemory is None:
-                    raise ProbeError("compute memory unavailable")
                 rows.append(_process_row(index, entry.pid, entry.usedGpuMemory))
 
         with reading("NVIDIA processes"):
@@ -158,13 +167,16 @@ class NvmlProbe:
             for gpu_uuid, pid, mib in self._query("compute-apps=gpu_uuid,pid,used_memory"):
                 if gpu_uuid not in index_of:
                     raise ProbeError("compute process on an unknown GPU")
-                rows.append(_process_row(index_of[gpu_uuid], count(pid), count(mib) * _MIB))
+                used = None if mib in _UNAVAILABLE else count(mib) * _MIB
+                rows.append(_process_row(index_of[gpu_uuid], count(pid), used))
             return tuple(rows)
 
     def read_process_memory(self) -> dict[int, int]:
-        """Device memory per PID, summed across GPUs."""
+        """Device memory per PID, summed across GPUs; an unknown figure raises."""
         usage: dict[int, int] = {}
         for row in self.read_gpu_process_memory():
+            if row.used_bytes is None:
+                raise ProbeError("compute memory unavailable")
             usage[row.pid] = usage.get(row.pid, 0) + row.used_bytes
         return usage
 
@@ -181,5 +193,5 @@ def _shared(index: int, uuid: str | None, name: str | None) -> GpuMemory:
     )
 
 
-def _process_row(index: int, pid: int, used: int) -> GpuProcessMemory:
+def _process_row(index: int, pid: int, used: int | None) -> GpuProcessMemory:
     return GpuProcessMemory(vendor=GpuVendor.NVIDIA, index=index, pid=pid, used_bytes=used)

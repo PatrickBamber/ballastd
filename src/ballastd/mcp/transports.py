@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response
 
 from ballastd.api.auth import AuthConfig
-from ballastd.api.server import AuthGate, install_error_handlers, mcp_endpoint
+from ballastd.api.server import install_error_handlers, install_gates, mcp_endpoint
 from ballastd.mcp.server import McpServer, parse_error_response
 
 __all__ = ["create_mcp_app", "run_stdio"]
@@ -60,7 +60,7 @@ async def run_stdio(
 def create_mcp_app(server: McpServer, auth: AuthConfig) -> FastAPI:
     """A standalone app exposing only ``/mcp`` (tools proxy to the daemon)."""
     app = FastAPI(title="ballastd-mcp", docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(AuthGate, auth=auth)
+    install_gates(app, auth)
     install_error_handlers(app)
 
     @app.api_route("/mcp", methods=["GET", "POST", "DELETE"], include_in_schema=False)
