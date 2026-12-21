@@ -64,13 +64,29 @@ def _rmdir_tree(path: Path) -> None:
 
 
 def _not_found(exc: BaseException) -> bool:
-    """True iff ``exc`` was caused by ``ENOENT`` (never ``EACCES``/``EPERM``/``EIO``)."""
+    """True iff ``exc`` was caused by ``ENOENT``/``ESRCH`` (never ``EACCES``/``EPERM``/``EIO``)."""
     seen: BaseException | None = exc
     while seen is not None:
-        if isinstance(seen, FileNotFoundError):
+        if isinstance(seen, FileNotFoundError | ProcessLookupError):
             return True
         seen = seen.__cause__
     return False
+
+
+def _read_at(directory: int, name: str) -> bytes:
+    with os.fdopen(os.open(name, os.O_RDONLY, dir_fd=directory), "rb") as file:
+        return file.read()
+
+
+def _pss_anon(rollup: bytes) -> int:
+    for line in rollup.decode("ascii").splitlines():
+        key, _, raw = line.partition(":")
+        if key == "Pss_Anon":
+            value, unit = raw.split()
+            if unit != "kB":
+                raise ValueError(key)
+            return count(value) * 1024
+    raise KeyError("Pss_Anon")
 
 
 class CgroupV2Probe:
@@ -90,6 +106,14 @@ class CgroupV2Probe:
         if "/" in name or name in (".", "..") or path.is_symlink():
             raise ProbeError("invalid cgroup file")
         return path
+
+    def read_cgroup_inode(self, cgroup_path: str) -> int:
+        """Identifies the cgroup itself: another one created at the same path has another.
+
+        On cgroupfs this is the cgroup id, which is not reused while the host is up.
+        """
+        with reading("cgroup identity"):
+            return self.path(cgroup_path).stat().st_ino
 
     def read_pids(self, cgroup_path: str) -> tuple[int, ...]:
         with reading("cgroup.procs"):
@@ -315,45 +339,54 @@ class CgroupV2Probe:
                 regions.append(DmemRegion(name=name, capacity_bytes=count(size)))
             return tuple(regions)
 
+    @staticmethod
+    def _parse_stat(pid: int, raw: bytes) -> tuple[str, int, int]:
+        prefix, sep, tail = raw.rpartition(b") ")
+        if pid <= 0 or not sep or not prefix.startswith(f"{pid} (".encode()):
+            raise ProbeError("invalid stat")
+        fields = tail.decode("ascii").split()
+        return fields[0], count(fields[19]), count(fields[21]) * os.sysconf("SC_PAGE_SIZE")
+
     def _stat(self, pid: int) -> tuple[str, int, int]:
         with reading("process stat"):
-            raw = (self.proc.root / str(int(pid)) / "stat").read_bytes()
-            prefix, sep, tail = raw.rpartition(b") ")
-            if pid <= 0 or not sep or not prefix.startswith(f"{pid} (".encode()):
-                raise ProbeError("invalid stat")
-            fields = tail.decode("ascii").split()
-            return fields[0], count(fields[19]), count(fields[21]) * os.sysconf("SC_PAGE_SIZE")
+            return self._parse_stat(pid, (self.proc.root / str(int(pid)) / "stat").read_bytes())
 
     def read_rss(self, pid: int) -> int:
         return self._stat(pid)[2]
 
-    def read_anon_rss(self, pid: int) -> int:
-        """``RssAnon``: memory only this process can account for.
-
-        Resident file and shared pages may belong to other processes too, so
-        they are left out rather than attributed to one of them.
-        """
-        with reading("process memory"):
-            for line in (self.proc.root / str(int(pid)) / "status").read_text().splitlines():
-                key, _, raw = line.partition(":")
-                if key == "RssAnon":
-                    value, unit = raw.split()
-                    if unit != "kB":
-                        raise ValueError(key)
-                    return count(value) * 1024
-            raise KeyError("RssAnon")
-
     def read_process_usage(self, pid: int, start_time_ticks: int) -> int:
-        """:meth:`read_anon_rss` of one process instance; :class:`ScopeGone` if it ended."""
+        """``Pss_Anon`` of one process instance: its share of the anonymous memory it maps.
+
+        ``RssAnon`` would count pages a fork still shares (copy on write) once in
+        every process; proportional shares never add up to more than exists. File
+        and shared-memory pages are left out, as other processes may use them too.
+
+        Everything is read through one descriptor of ``/proc/<pid>``, which never
+        leads to a later process with the same PID, and the identity is checked
+        again afterwards. :class:`ScopeGone` if this instance has ended; any other
+        failure (``smaps_rollup`` needs ptrace access, i.e. usually the same user)
+        raises :class:`ProbeError`: unknown memory must not be credited.
+        """
+        gone = ScopeGone(f"process {pid} no longer exists")
         try:
-            state, ticks, _ = self._stat(pid)
-            if ticks != start_time_ticks or state in ("Z", "X", "x"):
-                raise ScopeGone(f"process {pid} no longer exists")
-            return self.read_anon_rss(pid)
+            with reading("process memory"):
+                proc = os.open(self.proc.root / str(int(pid)), os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    self._require_instance(proc, pid, start_time_ticks, gone)
+                    used = _pss_anon(_read_at(proc, "smaps_rollup"))
+                    self._require_instance(proc, pid, start_time_ticks, gone)
+                finally:
+                    os.close(proc)
+                return used
         except ProbeError as exc:
             if _not_found(exc):
-                raise ScopeGone(f"process {pid} no longer exists") from exc
+                raise gone from exc
             raise
+
+    def _require_instance(self, proc: int, pid: int, ticks: int, gone: ScopeGone) -> None:
+        state, started, _ = self._parse_stat(pid, _read_at(proc, "stat"))
+        if started != ticks or state in ("Z", "X", "x"):
+            raise gone
 
     def read_start_time(self, pid: int) -> int:
         return self._stat(pid)[1]

@@ -243,7 +243,8 @@ def test_calibrate_recommends_floor_and_charge(tmp_path: Path) -> None:
         gpus=(GpuMemory(vendor=nvidia, index=0, shared_memory=True, vram_total=0, vram_used=0),),
         pid_groups={7: "/job/worker", 8: "/other"},
     )
-    on_gpu = iter([1, 3, 2])  # the combined peak is the second sample
+    # Read before and after the cgroup; the combined peak is the second sample.
+    on_gpu = iter([1, 1, 3, 3, 2, 2])
 
     class Processes:
         def read_gpu_process_memory(self) -> tuple[GpuProcessMemory, ...]:

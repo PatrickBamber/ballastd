@@ -33,12 +33,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     is shown as `unattributed` in the API, CLI and audit log. Targets that overlap
     a workload or another reservation are refused, or left unmeasured if the
     overlap appears later.
+  - A target is one instance: a cgroup is recorded with its inode, a process with
+    its start time, and a later one at the same path or PID isn't credited. A
+    process is credited its proportional share (`Pss_Anon`) of anonymous memory, so
+    a fork's shared pages count once.
   - State store schema v4 (forward-only from v3; existing reservations stay
     unattributed). New audit event `reservation.attribute`; `reservation.*` lines
     gain `attribution` and `reservation_debt`.
 - **Sweep health in status**: `GET /status` gains `last_sweep_at`,
   `last_sweep_age_s`, `last_sweep_error` and `sweep_stale`, and `ballast status`
-  prints `SWEEP FAILING` or `SWEEP STALE` when the figures are old.
+  prints `SWEEP FAILING` or `SWEEP STALE` when the figures are old. Age and error
+  cover periodic sweeps and those made for requests, also in `/ready`.
 - **Reservation audit telemetry**: `reservation.create|renew|release|expire`
   lines carry their pool's `observed_available`, `debt`, `reserved`,
   `observed_headroom`, `headroom` and `floor` (`pool:bytes`, observed at the
@@ -217,7 +222,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `memory.current` missed most of a model's memory and the workload kept owing
   what it already used. NVML's per-process figures are now added for every process
   in the scope (native and Docker). VRAM of discrete GPUs is not affected. A
-  missing or `[N/A]` figure keeps the charge held and logs a warning.
+  missing or `[N/A]` figure keeps the charge held and logs a warning. NVML is read
+  before and after host memory and the lower figure counts, so memory that moves
+  between the two during a sweep (or a `calibrate` sample) isn't added up twice.
 - **Page cache counted as used**: usage is now
   `max(0, memory.current - inactive_file)`. Shared memory still counts. If
   `memory.stat` can't be read, all of `memory.current` counts. Memory in use by

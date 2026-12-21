@@ -799,8 +799,9 @@ class _HeldSession:
         """Seconds without a successful renewal after which the daemon has expired it."""
         return None
 
-    def _spawn(self, command: tuple[str, ...], env: dict[str, str]) -> subprocess.Popen[bytes]:
-        return subprocess.Popen(list(command), env=env)  # noqa: S603 - user argv
+    def _prepare(self, command: tuple[str, ...]) -> tuple[str, ...]:
+        """The argv to run COMMAND with. Anything slow belongs here: nothing is held yet."""
+        return command
 
     def _started(self, child: subprocess.Popen[bytes]) -> None:
         """COMMAND is running (and already receives forwarded signals)."""
@@ -839,11 +840,12 @@ class _HeldSession:
             while not self.stop_holding.wait(0.5):
                 pass
             return self._interrupted()
+        env = {**os.environ, **self._env()}
+        # Keep this check and Popen adjacent: COMMAND must not start once the lease is lost.
         if self.stop_holding.is_set() or (self.renewer and self.renewer.lost is not None):
             return self._interrupted() or EXIT_LEASE_LOST
-        env = {**os.environ, **self._env()}
         try:
-            self.child = self._spawn(command, env)
+            self.child = subprocess.Popen(list(command), env=env)  # noqa: S603 - user argv
         except OSError as exc:
             self._say(f"cannot execute {command[0]!r}: {exc}")
             return EXIT_NOT_EXECUTABLE
@@ -866,6 +868,9 @@ class _HeldSession:
     def run(self, command: tuple[str, ...], *, renew_every: float | None, as_json: bool) -> int:
         previous = {s: signal.signal(s, self._forward) for s in (signal.SIGINT, signal.SIGTERM)}
         try:
+            command = self._prepare(command)
+            if self.received:  # nothing to release yet
+                return self._interrupted()
             every = self._acquire(as_json)
             return self._hold(command, renew_every or every)
         finally:
@@ -999,15 +1004,16 @@ class _ReservationSession(_HeldSession):
             "whatever the command allocates"
         )
 
-    def _spawn(self, command: tuple[str, ...], env: dict[str, str]) -> subprocess.Popen[bytes]:
+    def _prepare(self, command: tuple[str, ...]) -> tuple[str, ...]:
+        # Finding out whether scopes work can take seconds, so do it before reserving.
         # A command that does not exist is not worth a scope: Popen reports it best.
-        if self.scoped and shutil.which(command[0]) is not None:
+        if self.scoped and command and shutil.which(command[0]) is not None:
             unit = new_unit()
             prefix = scope_prefix(unit)
             if prefix is not None:
                 self.unit = unit
-                command = (*prefix, *command)
-        return super()._spawn(command, env)
+                return (*prefix, *command)
+        return command
 
     def _started(self, child: subprocess.Popen[bytes]) -> None:
         if "cgroup" in self.body or "pid" in self.body:

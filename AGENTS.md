@@ -65,14 +65,21 @@ All must pass with zero warnings before committing. Verification runbook:
   releases through the same verified path and reports, never hides, what stayed charged.
 - Usage of a scope = `max(0, memory.current - inactive_file)` (never minus `file`: it
   includes shmem) + NVML memory of its processes on `shared_memory` GPUs. VRAM of a
-  discrete GPU never counts in a unified/RAM pool. Unknown is never zero: on unified
+  discrete GPU never counts in a unified/RAM pool. NVML is read before and after host
+  memory (`SharedGpuUsage.around`) and each process gets the lower figure; availability is
+  read first and last. A process target uses `Pss_Anon`, never `RssAnon` (forks share pages). Unknown is never zero: on unified
   memory it stays out of the usage (the charge stays held), in a VRAM pool the sweep fails.
 - Gates use only `headroom = observed_headroom - reservation_debt`. An attributed and
   measured reservation owes `max(0, bytes - usage)`, any other its full size.
   `observed_headroom` ignores reservations and is telemetry only.
-- A reservation target is set at most once, belongs to this boot, and never overlaps a
-  workload scope or another target (checked on request and on every sweep; an
-  overlapping, unreadable or implausible one is held in full and cannot fail a sweep).
+- A reservation target is set at most once, belongs to this boot, is one instance (cgroup
+  inode, or PID + start time; confirmed after every measurement), and never overlaps a
+  workload scope or another target. That is checked in the same synchronous step that
+  records it (`_check_claim`, symmetric) and on every sweep; an overlapping, replaced,
+  unreadable or implausible one is held in full and cannot fail a sweep.
+- `last_sweep_error`/`sweep_age_s` live on the orchestrator and describe every sweep.
+- `ballast run|reserve` do slow work in `_prepare`, before anything is held; the
+  "still held?" check stays directly before `Popen`.
 - Every method but GET/HEAD/OPTIONS passes `BrowserGate` (after auth): non-loopback `Origin` ->
   403; without tokens over TCP also a non-loopback `Host`. GET routes must not change state.
 - The client reads tokens only from flags, env and the invoking user's own

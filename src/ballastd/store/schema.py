@@ -88,10 +88,12 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         expires_at_ns   INTEGER NOT NULL CHECK (expires_at_ns > renewed_at_ns),
         revision        INTEGER NOT NULL CHECK (revision >= 0),
         target_cgroup   TEXT,
+        target_inode    INTEGER CHECK (target_inode IS NULL OR target_inode > 0),
         target_pid      INTEGER CHECK (
                             target_pid IS NULL OR (target_pid > 0 AND target_pid <= 4194304)),
         target_start    INTEGER CHECK (target_start IS NULL OR target_start >= 0),
-        CHECK ((target_pid IS NULL) = (target_start IS NULL)
+        CHECK ((target_cgroup IS NULL) = (target_inode IS NULL)
+               AND (target_pid IS NULL) = (target_start IS NULL)
                AND (target_cgroup IS NULL OR target_pid IS NULL))
     ) STRICT
     """,

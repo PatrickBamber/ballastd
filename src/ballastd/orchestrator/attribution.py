@@ -6,30 +6,39 @@ then uses is subtracted from what the reservation still owes, so attributing
 the same bytes twice would hand out memory that does not exist. Targets are
 therefore kept disjoint from every workload scope and from each other:
 
-* :func:`conflict` refuses an overlapping target when it is requested;
+* :func:`conflict` refuses an overlapping target when it is requested, whichever
+  of the two was named first;
 * :func:`measurable` checks again on every sweep, because a container can start
   inside a reserved cgroup, or a process can move, long after that. A target
   that overlaps is left *unmeasured* and its reservation is held in full.
+
+Paths and PIDs are reused, so a target also carries the identity of the one
+instance that was named (inode, start time): :func:`is_current` tells whether
+the path or PID still leads to it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from ballastd.errors import ProbeError, ReservationInvalid
 from ballastd.lease import validate_cgroup_path
 from ballastd.probes.cgroup_v2 import CgroupV2Probe
-from ballastd.probes.usage import CgroupOf, in_scope
+from ballastd.probes.protocol import TargetProbe
+from ballastd.probes.usage import in_scope
 from ballastd.reservation import AttributionTarget, CgroupTarget, PidTarget
 from ballastd.topology import PoolId
 
 __all__ = [
     "AttributedHold",
+    "Claim",
     "HostAttributor",
     "ReservationAttributor",
     "conflict",
+    "group_of",
+    "is_current",
     "measurable",
 ]
 
@@ -42,6 +51,37 @@ class AttributedHold:
     target: AttributionTarget
 
 
+@dataclass(frozen=True, slots=True)
+class Claim:
+    """A target and the cgroup its memory is charged to."""
+
+    target: AttributionTarget
+    group: str | None
+    """The target's own cgroup, or the one its process is in now (``None``: it ended)."""
+
+
+def is_current(target: AttributionTarget, probe: TargetProbe) -> bool:
+    """Do the target's path or PID still lead to the instance that was named?
+
+    Cgroup inodes and (PID, start time) pairs do not come back, so if this holds
+    after a measurement, it held during the measurement as well.
+    """
+    if isinstance(target, CgroupTarget):
+        return probe.read_cgroup_inode(target.cgroup_path) == target.cgroup_inode
+    return probe.read_start_time(target.pid) == target.start_time_ticks
+
+
+def group_of(target: AttributionTarget, probe: TargetProbe) -> str | None:
+    """The cgroup to compare with others (``None``: the named process has ended)."""
+    if isinstance(target, CgroupTarget):
+        return target.cgroup_path
+    group = probe.group_of_pid(target.pid)
+    try:
+        return group if group is not None and is_current(target, probe) else None
+    except ProbeError:  # ended meanwhile; if not, a sweep cannot credit it either
+        return None
+
+
 @runtime_checkable
 class ReservationAttributor(Protocol):
     """Turns a client's cgroup path or PID into a verified target (synchronous I/O)."""
@@ -50,7 +90,7 @@ class ReservationAttributor(Protocol):
 
     def resolve_pid(self, pid: int) -> PidTarget: ...
 
-    def group_of_pid(self, pid: int) -> str | None: ...
+    def group_of(self, target: AttributionTarget) -> str | None: ...
 
 
 class HostAttributor:
@@ -62,10 +102,15 @@ class HostAttributor:
     def resolve_cgroup(self, path: str) -> CgroupTarget:
         try:
             group = validate_cgroup_path(path)
+            target = CgroupTarget(
+                cgroup_path=group, cgroup_inode=self._cgroups.read_cgroup_inode(group)
+            )
             self._cgroups.read_scope_memory(group)
+            if not is_current(target, self._cgroups):
+                raise ProbeError("it was replaced meanwhile")
         except (ProbeError, ValueError) as exc:
             raise ReservationInvalid(f"cannot measure cgroup {path!r}: {exc}") from exc
-        return CgroupTarget(cgroup_path=group)
+        return target
 
     def resolve_pid(self, pid: int) -> PidTarget:
         try:
@@ -75,56 +120,63 @@ class HostAttributor:
             raise ReservationInvalid(f"cannot measure process {pid}: {exc}") from exc
         return target
 
-    def group_of_pid(self, pid: int) -> str | None:
-        return self._cgroups.group_of_pid(pid)
+    def group_of(self, target: AttributionTarget) -> str | None:
+        try:
+            return group_of(target, self._cgroups)
+        except ProbeError as exc:
+            raise ReservationInvalid(f"cannot tell what a reservation measures: {exc}") from exc
 
 
-def _overlap(a: str, b: str) -> bool:
-    return in_scope(a, b) or in_scope(b, a)
+def _overlap(target: AttributionTarget, group: str | None, scope: str) -> bool:
+    """Does ``target`` (now in cgroup ``group``) share memory with the cgroup ``scope``?"""
+    if group is not None and in_scope(group, scope):
+        return True
+    # A cgroup covers its descendants; a process only itself.
+    return isinstance(target, CgroupTarget) and in_scope(scope, target.cgroup_path)
 
 
-def conflict(
-    target: AttributionTarget,
-    group: str | None,
-    workload_scopes: Iterable[str],
-    others: Iterable[AttributionTarget],
-) -> str | None:
-    """Why ``target`` would count memory someone else already accounts for, if it would.
+def _same_memory(a: Claim, b: Claim) -> bool:
+    """Could some memory be counted for both? Symmetric."""
+    if isinstance(b.target, CgroupTarget):
+        return _overlap(a.target, a.group, b.target.cgroup_path)
+    if isinstance(a.target, CgroupTarget):
+        return _overlap(b.target, b.group, a.target.cgroup_path)
+    return a.target == b.target
 
-    ``group`` is the cgroup of a :class:`PidTarget`'s process (``None``: gone).
-    """
-    held = tuple(others)
-    claims = {scope: f"workload scope {scope}" for scope in workload_scopes}
-    for other in held:
-        if isinstance(other, CgroupTarget):
-            claims.setdefault(other.cgroup_path, f"{other.cgroup_path}, held by a reservation")
+
+def _name(target: AttributionTarget) -> str:
     if isinstance(target, CgroupTarget):
-        path = target.cgroup_path
-        clash = next((why for scope, why in claims.items() if _overlap(path, scope)), None)
-        return None if clash is None else f"{path} overlaps {clash}"
-    if any(isinstance(other, PidTarget) and other.pid == target.pid for other in held):
-        return f"process {target.pid} already belongs to another reservation"
-    clash = next(
-        (why for scope, why in claims.items() if group is not None and in_scope(group, scope)),
-        None,
-    )
-    return None if clash is None else f"process {target.pid} runs in {clash}"
+        return target.cgroup_path
+    return f"process {target.pid}"
+
+
+def conflict(claim: Claim, workload_scopes: Iterable[str], others: Iterable[Claim]) -> str | None:
+    """Why ``claim`` would count memory someone else already accounts for, if it would."""
+    name = _name(claim.target)
+    for scope in workload_scopes:
+        if _overlap(claim.target, claim.group, scope):
+            return f"{name} overlaps workload scope {scope}"
+    for other in others:
+        if _same_memory(claim, other):
+            return f"{name} overlaps {_name(other.target)}, held by another reservation"
+    return None
 
 
 def measurable(
-    workload_scopes: Iterable[str], holds: Mapping[str, AttributedHold], group_of_pid: CgroupOf
+    workload_scopes: Iterable[str],
+    holds: Mapping[str, AttributedHold],
+    group_of_target: Callable[[AttributionTarget], str | None],
 ) -> dict[str, AttributedHold]:
     """The holds whose target overlaps nothing else, so its usage may be attributed."""
     scopes = tuple(workload_scopes)
-    out: dict[str, AttributedHold] = {}
+    claims: dict[str, Claim] = {}
     for rid, hold in holds.items():
-        group = None
-        if isinstance(hold.target, PidTarget):
-            try:
-                group = group_of_pid(hold.target.pid)
-            except ProbeError:
-                continue
-        others = [h.target for other, h in holds.items() if other != rid]
-        if conflict(hold.target, group, scopes, others) is None:
-            out[rid] = hold
-    return out
+        try:
+            claims[rid] = Claim(hold.target, group_of_target(hold.target))
+        except ProbeError:  # not measured itself, so it cannot count anything twice
+            continue
+    return {
+        rid: holds[rid]
+        for rid, claim in claims.items()
+        if conflict(claim, scopes, (c for other, c in claims.items() if other != rid)) is None
+    }

@@ -158,8 +158,9 @@ exit 2 with `platform_unsupported` instead of running.
     only what CMD doesn't use yet stays held, so its memory isn't counted twice.
     `--no-scope` (or `BALLAST_SCOPE=0`) turns this off.
   - To attribute a job that already runs, use `--cgroup PATH` (a service or a
-    container) or `--pid PID` (that one process, without its children). A
-    container started by CMD runs in Docker's cgroup, not in CMD's scope, so
+    container) or `--pid PID` (that one process, without its children; the
+    daemon's user must be allowed to read its `smaps_rollup`, which usually means
+    it runs as the same user). A container started by CMD runs in Docker's cgroup, not in CMD's scope, so
     `ballast reserve … -- docker run …` needs `--cgroup` to count it.
   - Without a target, or when the target can't be measured, the reservation is
     `UNATTRIBUTED` and held in full. The CLI says so. See
@@ -281,6 +282,11 @@ measured is never assumed to be free: if NVML is missing or reports `[N/A]` on a
 unified-memory host, the daemon logs a warning and keeps that part of the charge
 held. On a discrete GPU the sweep fails instead.
 
+A sweep can't read everything at one instant. GPU memory on a unified-memory host
+therefore counts only as far as a process held it both before and after the host
+memory was read, and available memory is the lower of a reading before and one
+after. Memory that moves from the GPU to the host meanwhile is never counted twice.
+
 *Active* page cache counts as used, although the kernel could reclaim part of it.
 A workload that rereads its model files may therefore look larger than its
 anonymous memory. That can only lower headroom.
@@ -308,13 +314,15 @@ Each pool in `GET /status` and `ballast status --json` reports:
 `GET /status` also reports `last_sweep_at`, `last_sweep_age_s`,
 `last_sweep_error` and `sweep_stale`. When the last sweep failed or is too old,
 `ballast status` prints `SWEEP FAILING` or `SWEEP STALE` below the pools; the
-figures are then those of the last good sweep.
+figures are then those of the last good sweep. They describe the most recent sweep
+of any kind, periodic or made for a request.
 
 ### Reservations and headroom
 
 An attributed reservation holds `max(0, reserved - usage)`, where usage is
-measured on every sweep as above. For `--pid` it is the process's own anonymous
-memory plus its GPU memory. As the job allocates, `observed_available_bytes`
+measured on every sweep as above. For `--pid` it is the process's proportional
+share of its anonymous memory (`Pss_Anon`, so pages it still shares with a forked
+process aren't credited twice) plus its GPU memory. As the job allocates, `observed_available_bytes`
 falls and the held part shrinks by the same amount, so `headroom_bytes` doesn't
 move. When a 12 GiB reservation's job has allocated 10 GiB, 2 GiB stay held.
 
@@ -325,8 +333,10 @@ work that runs the machine out of memory. `ballast status` then adds
 `observed_headroom=` and a note.
 
 A target can be named once and must not overlap a workload or another
-reservation. If an overlap appears later, or the target can't be read, the
-reservation is held in full until that is resolved.
+reservation, whichever was named first. If an overlap appears later, or the target
+can't be read, the reservation is held in full until that is resolved. A target is
+one particular cgroup (by inode) or process (by start time): another one that later
+gets the same path or PID isn't credited.
 
 ## Scope
 

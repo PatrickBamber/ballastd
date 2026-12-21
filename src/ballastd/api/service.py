@@ -9,7 +9,6 @@ to status codes and MCP to tool errors.
 from __future__ import annotations
 
 import asyncio
-import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -187,9 +186,10 @@ class BallastService:
                 checks["admission"] = CheckView(ok=True, detail="open")
         except RuntimeError as exc:
             checks["orchestrator"] = CheckView(ok=False, detail=str(exc))
-        age = None if rt.last_sweep_ok is None else time.monotonic() - rt.last_sweep_ok
-        if rt.last_sweep_error is not None:
-            checks["probe_sweep"] = CheckView(ok=False, detail=rt.last_sweep_error)
+        orch = rt.orchestrator_or_none
+        age = None if orch is None else orch.sweep_age_s()
+        if orch is not None and orch.last_sweep_error is not None:
+            checks["probe_sweep"] = CheckView(ok=False, detail=orch.last_sweep_error)
         elif age is None or age > rt.sweep_max_age_s:
             checks["probe_sweep"] = CheckView(ok=False, detail="no recent successful sweep")
         else:
@@ -237,7 +237,7 @@ class BallastService:
             if swept_at is None
             else datetime.fromtimestamp(swept_at, UTC).isoformat(timespec="milliseconds"),
             last_sweep_age_s=age,
-            last_sweep_error=rt.last_sweep_error,
+            last_sweep_error=orch.last_sweep_error,
             sweep_stale=age is None or age > rt.sweep_max_age_s,
             starting={p: tuple(ws) for p, ws in st.starting.items()},
             stopping=tuple(sorted(st.stopping)),

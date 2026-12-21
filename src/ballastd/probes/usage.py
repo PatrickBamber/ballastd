@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import TypeVar
 
 from ballastd.errors import ProbeError
 from ballastd.probes.protocol import GpuMemory, GpuMemoryProbe, GpuProcessProbe
@@ -35,6 +36,8 @@ log = logging.getLogger("ballastd")
 
 #: ``pid -> cgroup path`` of a live process, or ``None`` if it no longer exists.
 CgroupOf = Callable[[int], str | None]
+
+_T = TypeVar("_T")
 
 
 def in_scope(group: str, scope: str) -> bool:
@@ -64,8 +67,16 @@ class SharedGpuReading:
     def scope_bytes(self, scope: str) -> int:
         return sum(p.used_bytes for p in self.in_scope(scope))
 
-    def pid_bytes(self, pid: int) -> int:
-        return sum(p.used_bytes for p in self.processes if p.pid == pid)
+    def lower_of(self, other: SharedGpuReading) -> SharedGpuReading:
+        """What every process held in *both* readings (in the same cgroup)."""
+        then = {(p.pid, p.group, p.gpu.index): p.used_bytes for p in other.processes}
+        kept = (
+            replace(p, used_bytes=min(p.used_bytes, then.get((p.pid, p.group, p.gpu.index), 0)))
+            for p in self.processes
+        )
+        return SharedGpuReading(
+            tuple(p for p in kept if p.used_bytes), self.problem or other.problem
+        )
 
 
 class SharedGpuUsage:
@@ -93,6 +104,18 @@ class SharedGpuUsage:
                     reading.problem,
                 )
         return reading
+
+    def around(self, read_host: Callable[[], _T]) -> tuple[SharedGpuReading, _T]:
+        """GPU memory held both before and after ``read_host()``, and its result.
+
+        A job can free GPU memory and allocate host memory between two reads.
+        Added up, a single GPU reading and a later host reading would then report
+        memory that never existed at one time, and so create headroom. What was
+        held on both sides of the host reading was there during it.
+        """
+        before = self.read()
+        host = read_host()
+        return (before.lower_of(self.read()) if before.processes else before), host
 
     def _shared(self) -> dict[tuple[str, int], GpuMemory]:
         if self._inventory is None:

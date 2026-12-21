@@ -477,8 +477,8 @@ class StatusResponse(StrictModel):
     """When the figures above were observed (UTC, ISO 8601)."""
     last_sweep_age_s: Annotated[float, Strict(), Field(ge=0)] | None = None
     last_sweep_error: StrictStr | None = None
-    """Why the most recent background sweep failed (``None``: it succeeded). The figures
-    are then those of the last good one."""
+    """Why the most recent sweep failed, periodic or for a request (``None``: it succeeded).
+    The figures are then those of the last good one."""
     sweep_stale: StrictBool = False
     """The last good sweep is too old to trust (``/ready`` fails as well)."""
 

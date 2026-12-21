@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
-from collections.abc import Coroutine, Iterator, Mapping
+import sys
+from collections.abc import Callable, Coroutine, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from ballastd.drivers.fake import FakeDriver
 from ballastd.errors import (
@@ -32,13 +35,15 @@ from ballastd.ledger import ChargeLedger, PoolHeadroom, ProbeSweep
 from ballastd.orchestrator import InsufficientMemory, Orchestrator, ProbeSweepSource, recover
 from ballastd.orchestrator.attribution import (
     AttributedHold,
+    Claim,
     HostAttributor,
     conflict,
     measurable,
 )
-from ballastd.probes import CgroupV2Probe, LinuxUMAProbe, NvmlProbe, SharedGpuUsage
+from ballastd.probes import CgroupV2Probe, LinuxUMAProbe, NvmlProbe, SharedGpuUsage, cgroup_v2
 from ballastd.probes.fake import FakeProbe
 from ballastd.probes.protocol import GpuMemory, GpuProcessMemory, GpuVendor, ScopeMemory
+from ballastd.probes.usage import SharedGpuProcess, SharedGpuReading
 from ballastd.reservation import AttributionTarget, CgroupTarget, PidTarget
 from ballastd.store import StateStore
 from ballastd.topology import Topology
@@ -52,6 +57,16 @@ SPARK = Topology.unified(capacity_bytes=TOTAL, floor_bytes=8 * GIB, gpu_domains=
 DOCKER = "/system.slice/docker-0123.scope"
 GB10 = GpuMemory(vendor=GpuVendor.NVIDIA, index=0, vram_total=0, vram_used=0, shared_memory=True)
 JOB = "/user.slice/user-1000.slice/user@1000.service/app.slice/ballast-reserve-1.scope"
+
+
+def rollup(pss_anon: int) -> str:
+    """``/proc/<pid>/smaps_rollup`` as the kernel prints it (the fields that matter)."""
+    return (
+        "aaaa0000-ffff0000 ---p 00000000 00:00 0                          [rollup]\n"
+        f"Rss:            {pss_anon // 1024} kB\n"
+        f"Pss_Anon:       {pss_anon // 1024} kB\n"
+        "Pss_File:              0 kB\n"
+    )
 
 
 @dataclass
@@ -102,7 +117,7 @@ class SparkHost:
         for name in ("memory.current", "memory.stat", "cgroup.events", "cgroup.procs"):
             (self.cg / group[1:] / name).unlink()
         (self.cg / group[1:]).rmdir()
-        for name in ("stat", "status", "cgroup"):
+        for name in ("stat", "smaps_rollup", "cgroup"):
             (self.proc / str(scope.pid) / name).unlink()
         self.refresh()
 
@@ -131,7 +146,7 @@ class SparkHost:
             proc = self.proc / str(s.pid)
             self.put(proc / "cgroup", f"0::{group}")
             self.put(proc / "stat", f"{s.pid} (job) S " + "0 " * 18 + "77 0 3")
-            self.put(proc / "status", f"Name:\tjob\nRssAnon:\t{s.anon // 1024} kB\n")
+            self.put(proc / "smaps_rollup", rollup(s.anon))
 
     def _smi(self, argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
         if not self.has_gpu:
@@ -150,6 +165,17 @@ class SparkHost:
         ]
         return subprocess.CompletedProcess(argv, 0, "".join(rows))
 
+    def on(self, group: str) -> AttributedHold:
+        """The cgroup that is at ``group`` now, as a daemon would record it."""
+        return hold(cgroup(group, self.groups.read_cgroup_inode(group)))
+
+    def replace(self, group: str, **changes: Any) -> None:
+        """Another cgroup (and process) takes the place of the one at ``group``."""
+        path = self.cg / group[1:]
+        path.rename(self.root / f"dead-{len(list(self.root.iterdir()))}")  # keeps its inode
+        self.scopes[group] = Scope(pid=self.scopes[group].pid + 500)
+        self.set(group, **changes)
+
     # -- wiring (as ballastd.api.runtime does it) ---------------------------------------
 
     def shared(self) -> SharedGpuUsage:
@@ -162,7 +188,7 @@ class SparkHost:
             self.groups,
             cgroup_of=self.groups.group_of_pid,
             shared_gpus=self.shared(),
-            processes=self.groups,
+            targets=self.groups,
         )
 
 
@@ -186,8 +212,13 @@ def hold(target: AttributionTarget, pool: str = "unified") -> AttributedHold:
     return AttributedHold(pool, target)
 
 
+def cgroup(path: str, inode: int = 1) -> CgroupTarget:
+    return CgroupTarget(cgroup_path=path, cgroup_inode=inode)
+
+
 def on(group: str) -> AttributedHold:
-    return hold(CgroupTarget(cgroup_path=group))
+    """A cgroup of a FakeProbe, or one whose identity does not matter."""
+    return hold(cgroup(group))
 
 
 def run(coro: Coroutine[Any, Any, None]) -> None:
@@ -242,9 +273,107 @@ class TestProcessUsage:
 
     def test_unreadable_is_an_error(self, spark: SparkHost) -> None:
         pid = spark.set(JOB, anon=GIB).pid
-        (spark.proc / str(pid) / "status").write_text("Name:\tjob\n")
+        (spark.proc / str(pid) / "smaps_rollup").write_text("Rss: 4 kB\n")
         with pytest.raises(ProbeError):
             spark.groups.read_process_usage(pid, 77)
+
+
+FORK = """
+import os, sys, time
+block = bytearray(48 << 20)
+block[::4096] = b"x" * len(block[::4096])
+ready, child_ready = os.pipe()
+child = os.fork()
+if child == 0:
+    os.write(child_ready, b".")
+    time.sleep(60)
+    os._exit(0)
+os.read(ready, 1)
+print(child, flush=True)
+sys.stdin.read()
+os.kill(child, 9)
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs a real /proc")
+def test_memory_shared_by_a_fork_is_not_credited_twice() -> None:
+    """Copy-on-write pages are in the RssAnon of parent *and* child."""
+    probe = CgroupV2Probe()
+    with subprocess.Popen(  # noqa: S603 - our own marker script
+        [sys.executable, "-c", FORK, "ballast-test"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as parent:
+        assert parent.stdout is not None
+        pids = (parent.pid, int(parent.stdout.readline()))
+
+        def rss_anon(pid: int) -> int:
+            status = Path(f"/proc/{pid}/status").read_text()
+            return int(status.partition("RssAnon:")[2].split()[0]) * 1024
+
+        used = [probe.read_process_usage(pid, probe.read_start_time(pid)) for pid in pids]
+        rss = [rss_anon(pid) for pid in pids]
+        assert parent.stdin is not None
+        parent.stdin.close()
+    assert min(rss) > 48 * MIB  # each maps the whole block ...
+    assert min(used) > 0
+    assert sum(used) < 1.2 * max(rss)  # ... which exists once
+
+
+class TestPidReuse:
+    """The PID may pass to another process between any two reads."""
+
+    @pytest.mark.parametrize("at", ["stat", "smaps_rollup"])
+    def test_replacement_is_never_read(
+        self, spark: SparkHost, monkeypatch: pytest.MonkeyPatch, at: str
+    ) -> None:
+        pid = spark.set(JOB, anon=GIB).pid
+        proc = spark.proc / str(pid)
+        read = cgroup_v2._read_at
+        swapped: list[str] = []
+
+        def reuse_before(directory: int, name: str) -> bytes:
+            if name == at and not swapped:
+                swapped.append(name)
+                proc.rename(spark.root / "dead")
+                spark.put(proc / "stat", f"{pid} (new) S " + "0 " * 18 + "99 0 3")
+                spark.put(proc / "smaps_rollup", rollup(50 * GIB))
+            return read(directory, name)
+
+        monkeypatch.setattr(cgroup_v2, "_read_at", reuse_before)
+        assert spark.groups.read_process_usage(pid, 77) == GIB  # still the old one's directory
+        assert swapped
+
+    def test_identity_is_checked_after_the_memory(
+        self, spark: SparkHost, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = spark.set(JOB, anon=GIB).pid
+        read = cgroup_v2._read_at
+
+        def ends_after(directory: int, name: str) -> bytes:
+            data = read(directory, name)
+            if name == "smaps_rollup":
+                spark.put(spark.proc / str(pid) / "stat", f"{pid} (new) S " + "0 " * 18 + "99 0 3")
+            return data
+
+        monkeypatch.setattr(cgroup_v2, "_read_at", ends_after)
+        with pytest.raises(ScopeGone):
+            spark.groups.read_process_usage(pid, 77)
+
+    def test_no_permission_is_not_zero(
+        self, spark: SparkHost, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = spark.set(JOB, anon=GIB, gpu=GIB).pid
+        read = cgroup_v2._read_at
+
+        def denied(directory: int, name: str) -> bytes:
+            if name == "smaps_rollup":
+                raise PermissionError(13, "ptrace")
+            return read(directory, name)
+
+        monkeypatch.setattr(cgroup_v2, "_read_at", denied)
+        target = PidTarget(pid=pid, start_time_ticks=77)
+        assert spark.sweeper().read({}, {"r": hold(target)}).held == {}
+        with pytest.raises(ReservationInvalid, match="cannot measure"):
+            HostAttributor(spark.groups).resolve_pid(pid)
 
 
 # -- per-process memory of unified-memory GPUs --------------------------------------------------
@@ -257,7 +386,7 @@ class TestSharedGpuUsage:
         spark.set(DOCKER + "9", gpu=7 * GIB)  # a sibling that merely shares the prefix
         reading = spark.shared().read()
         assert reading.scope_bytes(DOCKER) == 37 * GIB
-        assert reading.pid_bytes(a.pid) == 36 * GIB
+        assert [p.used_bytes for p in reading.processes if p.pid == a.pid] == [36 * GIB]
         assert reading.problem is None
 
     def test_vram_of_a_discrete_gpu_is_not_system_ram(self) -> None:
@@ -340,6 +469,32 @@ def test_smi_process_row_without_a_figure_is_unknown_not_zero(spark: SparkHost) 
 # -- sweeps ----------------------------------------------------------------------------------
 
 
+def after_first_snapshot(
+    spark: SparkHost, monkeypatch: pytest.MonkeyPatch, change: Callable[[], object]
+) -> None:
+    """Apply ``change`` right after NVML's processes were read for the first time."""
+    read = spark.nvml.read_gpu_process_memory
+    done: list[object] = []
+
+    def then_change() -> tuple[GpuProcessMemory, ...]:
+        rows = read()
+        if not done:
+            done.append(change())
+        return rows
+
+    monkeypatch.setattr(spark.nvml, "read_gpu_process_memory", then_change)
+
+
+def move_before_host_read(spark: SparkHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every scope turns its GPU memory into host memory after the first NVML snapshot."""
+
+    def move() -> None:
+        for group, scope in list(spark.scopes.items()):
+            spark.set(group, anon=scope.anon + (scope.gpu or 0), gpu=0)
+
+    after_first_snapshot(spark, monkeypatch, move)
+
+
 class TestSweep:
     def test_cuda_malloc_is_seen(self, spark: SparkHost) -> None:
         """The defect of 0.2.0: +512 MiB cudaMalloc moved the cgroup by nothing."""
@@ -395,6 +550,48 @@ class TestSweep:
         spark.linux.read_meminfo = allocate_after_first_read  # type: ignore[method-assign]
         assert sweeper.read({"w": process(DOCKER)}).available["unified"] == spark.free()
 
+    def test_memory_moving_from_gpu_to_host_counts_once(
+        self, spark: SparkHost, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The job frees 20 GiB of GPU memory and allocates 20 GiB of host memory mid-sweep."""
+        spark.set(DOCKER, gpu=20 * GIB)
+        spark.set(JOB, gpu=10 * GIB)
+        move_before_host_read(spark, monkeypatch)
+        reading = spark.sweeper().read({"w": process(DOCKER)}, {"r": spark.on(JOB)})
+        assert sum(reading.usage["w"].values()) == 20 * GIB
+        assert reading.held == {"r": 10 * GIB}
+
+    def test_restarted_or_moved_gpu_process_is_not_carried_over(self) -> None:
+        def reading(*rows: tuple[int, str, int]) -> SharedGpuReading:
+            return SharedGpuReading(tuple(SharedGpuProcess(p, g, GB10, n) for p, g, n in rows))
+
+        before = reading((1, "/a", 5), (2, "/a", 5), (3, "/a", 5), (4, "/a", 5))
+        after = reading((1, "/a", 9), (2, "/b", 5), (3, "/a", 2), (6, "/a", 5))
+        assert before.lower_of(after) == reading((1, "/a", 5), (3, "/a", 2))
+
+    def test_vram_allocated_during_a_sweep_is_not_available(self) -> None:
+        def card(index: int, used: int) -> GpuMemory:
+            return GpuMemory(
+                vendor=GpuVendor.NVIDIA, index=index, vram_total=24 * GIB, vram_used=used
+            )
+
+        class Allocating(FakeProbe):
+            def read_gpu_process_memory(self) -> tuple[GpuProcessMemory, ...]:
+                self.gpus = (card(0, 20 * GIB), card(1, 0))
+                return (
+                    GpuProcessMemory(vendor=GpuVendor.NVIDIA, index=0, pid=9, used_bytes=20 * GIB),
+                )
+
+        probe = Allocating(
+            gpus=(card(0, 0), card(1, 0)), workload_usage={"w": {}}, pid_groups={9: DOCKER}
+        )
+        sweeper = ProbeSweepSource(
+            SPLIT, probe, probe, probe, gpu_processes=probe, cgroup_of=probe.group_of_pid
+        )
+        reading = sweeper.read({"w": process(DOCKER, 9)})
+        assert reading.usage["w"] == {"gpu0": 20 * GIB}
+        assert reading.available["gpu0-vram"] == 4 * GIB
+
     def test_vram_pool_with_unknown_figure_fails_the_sweep(self) -> None:
         gpus = tuple(
             GpuMemory(vendor=GpuVendor.NVIDIA, index=i, vram_total=24 * GIB, vram_used=GIB)
@@ -418,30 +615,59 @@ class TestSweep:
 class TestHeld:
     def test_cgroup_target_is_measured_like_a_workload(self, spark: SparkHost) -> None:
         spark.set(JOB, anon=2 * GIB, inactive=GIB, gpu=3 * GIB)
-        assert spark.sweeper().read({}, {"r": on(JOB)}).held == {"r": 5 * GIB}
+        assert spark.sweeper().read({}, {"r": spark.on(JOB)}).held == {"r": 5 * GIB}
 
     def test_pid_target_is_that_process_only(self, spark: SparkHost) -> None:
         pid = spark.set(JOB, anon=2 * GIB, shmem=GIB, gpu=3 * GIB).pid
         target = hold(PidTarget(pid=pid, start_time_ticks=77))
         assert spark.sweeper().read({}, {"r": target}).held == {"r": 5 * GIB}
         reused = hold(PidTarget(pid=pid, start_time_ticks=78))
-        assert spark.sweeper().read({}, {"r": reused}).held == {"r": 0}
+        assert spark.sweeper().read({}, {"r": reused}).held == {}
 
-    def test_gone_target_uses_nothing(self, spark: SparkHost) -> None:
+    def test_gone_target_is_not_credited(self, spark: SparkHost) -> None:
         spark.set(JOB, anon=GIB)
+        target = spark.on(JOB)
         spark.end(JOB)
-        assert spark.sweeper().read({}, {"r": on(JOB)}).held == {"r": 0}
+        assert spark.sweeper().read({}, {"r": target}).held == {}
+
+    def test_another_cgroup_at_the_same_path_is_not_credited(self, spark: SparkHost) -> None:
+        spark.set(JOB, anon=GIB, gpu=GIB)
+        target = spark.on(JOB)
+        assert spark.sweeper().read({}, {"r": target}).held == {"r": 2 * GIB}
+        spark.replace(JOB, anon=30 * GIB, gpu=8 * GIB)
+        assert spark.on(JOB) != target
+        assert spark.sweeper().read({}, {"r": target}).held == {}
+
+    @pytest.mark.parametrize("by", ["cgroup", "pid"])
+    def test_replaced_during_the_sweep(
+        self, spark: SparkHost, monkeypatch: pytest.MonkeyPatch, by: str
+    ) -> None:
+        pid = spark.set(JOB, gpu=GIB).pid
+        target = spark.on(JOB) if by == "cgroup" else hold(PidTarget(pid=pid, start_time_ticks=77))
+        after_first_snapshot(
+            spark,
+            monkeypatch,
+            lambda: (
+                spark.replace(JOB, anon=30 * GIB)
+                if by == "cgroup"
+                else spark.put(
+                    spark.proc / str(pid) / "stat", f"{pid} (new) S " + "0 " * 18 + "99 0 3"
+                )
+            ),
+        )
+        assert spark.sweeper().read({}, {"r": target}).held == {}
 
     def test_unmeasurable_target_is_left_out(self, spark: SparkHost) -> None:
         spark.set(JOB, anon=GIB)
         (spark.cg / JOB[1:] / "memory.current").write_text("junk")
-        assert spark.sweeper().read({}, {"r": on(JOB)}).held == {}
+        assert spark.sweeper().read({}, {"r": spark.on(JOB)}).held == {}
 
     def test_target_overlapping_a_workload_is_left_out(self, spark: SparkHost) -> None:
         spark.set(DOCKER, anon=GIB)
         workloads = {"w": process(DOCKER)}
-        for target in (on(DOCKER), on("/system.slice"), on(DOCKER + "/worker")):
-            reading = spark.sweeper().read(workloads, {"r": target})
+        spark.set(DOCKER + "/worker")
+        for path in (DOCKER, "/system.slice", DOCKER + "/worker"):
+            reading = spark.sweeper().read(workloads, {"r": spark.on(path)})
             assert reading.held == {}
             assert reading.usage["w"] == {"host": GIB}
 
@@ -461,7 +687,13 @@ class TestHeld:
             gpu_processes=(row(9, 0, 4), row(10, 0, 2), row(10, 1, 7), row(11, 0, 1)),
         )
         sweeper = ProbeSweepSource(
-            SPLIT, probe, probe, probe, gpu_processes=probe, cgroup_of=probe.group_of_pid
+            SPLIT,
+            probe,
+            probe,
+            probe,
+            gpu_processes=probe,
+            cgroup_of=probe.group_of_pid,
+            targets=probe,
         )
         reading = sweeper.read({"w": process(DOCKER, 9)}, {"r": hold(on(JOB).target, "gpu0-vram")})
         assert reading.held == {"r": 2 * GIB}  # its own pool only
@@ -469,6 +701,21 @@ class TestHeld:
 
 
 # -- keeping targets disjoint ------------------------------------------------------------------
+
+
+def claim(target: AttributionTarget, group: str | None = None) -> Claim:
+    return Claim(target, target.cgroup_path if isinstance(target, CgroupTarget) else group)
+
+
+_PATHS = st.sampled_from(["/a", "/a/b", "/a/b/c", "/ab", "/c"])
+CLAIMS = st.one_of(
+    _PATHS.map(lambda path: claim(cgroup(path))),
+    st.builds(
+        lambda pid, group: claim(PidTarget(pid=pid, start_time_ticks=1), group),
+        st.integers(1, 3),
+        st.none() | _PATHS,
+    ),
+)
 
 
 class TestConflict:
@@ -485,23 +732,46 @@ class TestConflict:
         ],
     )
     def test_cgroups(self, target: str, clashes: bool) -> None:
-        why = conflict(CgroupTarget(cgroup_path=target), None, ["/a/b"], [on("/held").target])
+        why = conflict(claim(cgroup(target)), ["/a/b"], [claim(cgroup("/held"))])
         assert (why is not None) is clashes
 
     def test_pids(self) -> None:
         pid = PidTarget(pid=5, start_time_ticks=1)
-        assert conflict(pid, "/free", ["/a"], []) is None
-        assert conflict(pid, None, ["/a"], []) is None
-        assert conflict(pid, "/a/b", ["/a"], []) is not None
-        assert conflict(pid, "/held", [], [on("/held").target]) is not None
-        assert conflict(pid, "/x", [], [PidTarget(pid=5, start_time_ticks=1)]) is not None
+        assert conflict(claim(pid, "/free"), ["/a"], []) is None
+        assert conflict(claim(pid, None), ["/a"], []) is None
+        assert conflict(claim(pid, "/a/b"), ["/a"], []) is not None
+        assert conflict(claim(pid, "/x"), [], [claim(pid, "/x")]) is not None
+
+    @pytest.mark.parametrize(
+        ("group", "clashes"), [("/held", True), ("/held/x", True), ("/", False), (None, False)]
+    )
+    def test_pid_and_cgroup_conflict_in_either_order(
+        self, group: str | None, clashes: bool
+    ) -> None:
+        process = claim(PidTarget(pid=5, start_time_ticks=1), group)
+        scope = claim(cgroup("/held"))
+        assert (conflict(process, [], [scope]) is not None) is clashes
+        assert (conflict(scope, [], [process]) is not None) is clashes
+
+    @given(st.lists(CLAIMS, min_size=2, max_size=2))
+    def test_symmetric(self, pair: list[Claim]) -> None:
+        a, b = pair
+        assert (conflict(a, [], [b]) is None) == (conflict(b, [], [a]) is None)
 
     def test_neither_of_two_overlapping_holds_is_measured(self) -> None:
-        holds = {"a": on("/x"), "b": on("/x/y"), "c": on("/z")}
-        assert set(measurable([], holds, lambda _pid: None)) == {"c"}
+        pid = PidTarget(pid=5, start_time_ticks=1)
+        holds = {"a": on("/x"), "b": on("/x/y"), "c": on("/z"), "d": on("/p"), "e": hold(pid)}
+        groups = {pid: "/p/q"}
+
+        def group(target: AttributionTarget) -> str | None:
+            return target.cgroup_path if isinstance(target, CgroupTarget) else groups[target]
+
+        assert set(measurable([], holds, group)) == {"c"}
 
     def test_unknown_group_of_a_pid_is_not_measured(self) -> None:
-        def fails(_pid: int) -> str | None:
+        def fails(target: AttributionTarget) -> str | None:
+            if isinstance(target, CgroupTarget):
+                return target.cgroup_path
             raise ProbeError("denied")
 
         holds = {"p": hold(PidTarget(pid=5, start_time_ticks=1)), "c": on("/z")}
@@ -668,7 +938,7 @@ class TestEngine:
 
         async def scenario() -> None:
             res = (await r.orch.reserve(40 * GIB, "me", ttl_s=60.0, cgroup=JOB)).reservation
-            assert res.target == CgroupTarget(cgroup_path=JOB)
+            assert res.target == spark.on(JOB).target
             await r.orch.sweep()
             assert r.pool.reservation_debt == 10 * GIB
 
@@ -708,6 +978,134 @@ class TestEngine:
         spark.put(spark.cg / "user.slice/memory.current", "1")
         run(scenario())
 
+    def test_pid_first_then_its_cgroup(self, spark: SparkHost, store: StateStore) -> None:
+        r = rig(spark, store)
+        pid = spark.set(JOB, anon=GIB).pid
+
+        async def scenario() -> None:
+            await r.orch.reserve(GIB, "me", ttl_s=60.0, pid=pid)
+            with pytest.raises(ReservationInvalid, match=f"overlaps process {pid}"):
+                await r.orch.reserve(GIB, "you", ttl_s=60.0, cgroup=JOB)
+            other = (await r.orch.reserve(GIB, "you", ttl_s=60.0)).reservation.reservation_id
+            with pytest.raises(ReservationInvalid, match="counted twice"):
+                await r.orch.attribute_reservation(other, "you", cgroup=JOB)
+            spark.end(JOB)  # a process that ended blocks nobody
+            spark.set(JOB, anon=GIB, pid=pid + 1)
+            await r.orch.attribute_reservation(other, "you", cgroup=JOB)
+
+        run(scenario())
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [("cgroup", "cgroup"), ("pid", "pid"), ("pid", "cgroup"), ("cgroup", "pid")],
+    )
+    @pytest.mark.parametrize("attribute", [False, True])
+    def test_concurrent_claims_on_one_job(
+        self,
+        spark: SparkHost,
+        store: StateStore,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        first: str,
+        second: str,
+        attribute: bool,
+    ) -> None:
+        r = rig(spark, store)
+        targets: dict[str, dict[str, Any]] = {
+            "cgroup": {"cgroup": JOB},
+            "pid": {"pid": spark.set(JOB, anon=GIB).pid},
+        }
+
+        sweep, sweeping, both = r.orch.sweep, [], asyncio.Event()
+
+        async def together() -> ProbeSweep:
+            """Neither request goes on before the other one resolved its target, too."""
+            sweeping.append(1)
+            if len(sweeping) == 2:
+                both.set()
+            await asyncio.wait_for(both.wait(), 10)
+            return await sweep()
+
+        monkeypatch.setattr(r.orch, "sweep", together)
+
+        async def claim_by(owner: str, kind: str) -> object:
+            if not attribute:
+                return await r.orch.reserve(GIB, owner, ttl_s=60.0, **targets[kind])
+            rid = (await r.orch.reserve(GIB, owner, ttl_s=60.0)).reservation.reservation_id
+            return await r.orch.attribute_reservation(rid, owner, **targets[kind])
+
+        async def scenario() -> None:
+            results = await asyncio.gather(
+                claim_by("a", first), claim_by("b", second), return_exceptions=True
+            )
+            refused = [x for x in results if isinstance(x, BaseException)]
+            assert len(refused) == 1, results
+            assert isinstance(refused[0], ReservationInvalid)
+            assert "counted twice" in str(refused[0])
+            assert r.pool.attributed == GIB
+            assert not r.orch.critical_held
+
+        run(scenario())
+
+    def test_workload_that_starts_in_the_target_meanwhile(
+        self, spark: SparkHost, store: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The claim is checked again when the reservation is made, not only at first."""
+        r = rig(spark, store)
+
+        async def scenario() -> None:
+            await r.orch.acquire("late", "agent", workload_id="late")
+            ((_, proc, _),) = r.driver.launched
+            scope = proc.cgroup_path
+            spark.set(scope, anon=GIB)
+            leases = store.list_leases
+            monkeypatch.setattr(store, "list_leases", tuple)  # not started yet
+            sweep = r.orch.sweep
+
+            async def started_during_sweep() -> ProbeSweep:
+                monkeypatch.setattr(store, "list_leases", leases)
+                return await sweep()
+
+            monkeypatch.setattr(r.orch, "sweep", started_during_sweep)
+            with pytest.raises(ReservationInvalid, match="overlaps workload scope"):
+                await r.orch.reserve(GIB, "me", ttl_s=60.0, cgroup=scope)
+            assert store.list_reservations() == ()
+
+        run(scenario())
+
+    def test_job_replaced_at_the_same_path(self, spark: SparkHost, store: StateStore) -> None:
+        r = rig(spark, store)
+        spark.set(JOB, gpu=30 * GIB)
+
+        async def scenario() -> None:
+            await r.orch.reserve(40 * GIB, "me", ttl_s=60.0, cgroup=JOB)
+            await r.orch.sweep()
+            assert r.pool.reservation_debt == 10 * GIB
+            spark.replace(JOB, gpu=30 * GIB)
+            await r.orch.sweep()
+            assert r.pool.reservation_debt == 40 * GIB
+
+        run(scenario())
+
+    def test_last_sweep_error_follows_every_sweep(
+        self, spark: SparkHost, store: StateStore
+    ) -> None:
+        r = rig(spark, store)
+
+        async def scenario() -> None:
+            await r.orch.sweep()
+            assert not r.orch.last_sweep_error
+            meminfo = (spark.proc / "meminfo").read_text()
+            (spark.proc / "meminfo").write_text("junk")
+            with pytest.raises(ProbeError):
+                await r.orch.reserve(GIB, "me", ttl_s=60.0)  # its own sweep fails
+            assert (r.orch.last_sweep_error or "").startswith("ProbeError: ")
+            (spark.proc / "meminfo").write_text(meminfo)
+            await r.orch.reserve(GIB, "me", ttl_s=60.0)
+            assert r.orch.last_sweep_error is None
+
+        run(scenario())
+
     def test_container_started_inside_a_reserved_cgroup(
         self, spark: SparkHost, store: StateStore
     ) -> None:
@@ -719,7 +1117,7 @@ class TestEngine:
             ((_, proc, _),) = r.driver.launched
             parent = proc.cgroup_path.rpartition("/")[0]
             spark.set(proc.cgroup_path, anon=30 * GIB)
-            reading = spark.sweeper().read({"late": proc}, {"r": on(parent)})
+            reading = spark.sweeper().read({"late": proc}, {"r": spark.on(parent)})
             assert reading.held == {}
 
         run(scenario())
@@ -792,3 +1190,19 @@ def test_calibrate_takes_the_combined_peak(spark: SparkHost) -> None:
     assert result.cgroup_peak_bytes == 56 * GIB
     assert (result.cgroup_working_set_bytes, result.cgroup_gpu_bytes) == (20 * GIB, 36 * GIB)
     assert result.gpu_problem is None
+
+
+def test_calibrate_does_not_add_up_memory_that_moved(
+    spark: SparkHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spark.set(DOCKER, gpu=20 * GIB)
+    move_before_host_read(spark, monkeypatch)
+    result = calibrate(
+        SPARK,
+        samples=1,
+        cgroup=DOCKER,
+        meminfo=spark.linux,
+        cgroups=spark.groups,
+        shared_gpus=spark.shared(),
+    )
+    assert result.cgroup_peak_bytes == 20 * GIB
