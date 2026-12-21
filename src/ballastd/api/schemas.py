@@ -268,21 +268,21 @@ class WorkloadView(StrictModel):
 class PoolHeadroomView(StrictModel):
     pool: Identifier
     kind: Annotated[PoolKind, Field(strict=False), BeforeValidator(enum_input)]
-    capacity_bytes: ByteCount
-    """Physical size of the pool."""
+    capacity_bytes: ByteCount | None = None
+    """Physical size of the pool (``None`` only from daemons before 0.2.0)."""
     floor_bytes: ByteCount
     observed_available_bytes: ByteCount | None
     release_credit_bytes: ByteCount
     debt_bytes: ByteCount
     """Outstanding workload charges."""
-    observed_headroom_bytes: SignedBytes | None
+    observed_headroom_bytes: SignedBytes | None = None
     """``observed_available + release_credit - debt``: before reservations, telemetry only."""
     headroom_bytes: SignedBytes | None
     """Conservative admission bound: ``observed_headroom_bytes - reserved_bytes``.
 
     Reservations are unattributed, so they are held in full even once their
     memory is in use. Unclamped: negative means the pool is overcommitted."""
-    admissible_bytes: SignedBytes | None
+    admissible_bytes: SignedBytes | None = None
     """``headroom_bytes - floor_bytes``: largest new charge that fits without eviction
     (unclamped: negative means headroom is below the floor)."""
     reserved_bytes: ByteCount = 0

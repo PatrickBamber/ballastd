@@ -60,11 +60,16 @@ from enum import StrEnum
 
 from ballastd.audit import audit
 from ballastd.drivers.protocol import Driver, ScopeOwner
-from ballastd.errors import BallastError, LedgerError
+from ballastd.errors import BallastError, LedgerError, UnknownPool
 from ballastd.lease import Lease, is_expired
 from ballastd.ledger import ChargeLedger
 from ballastd.lifecycle import CHARGED_STATES, LAUNCHED_STATES, WorkloadState
-from ballastd.orchestrator.engine import Orchestrator, OrchestratorConfig, ReadinessCheck
+from ballastd.orchestrator.engine import (
+    Orchestrator,
+    OrchestratorConfig,
+    ReadinessCheck,
+    audit_reservation,
+)
 from ballastd.orchestrator.errors import RecoveryBlocked
 from ballastd.orchestrator.planner import WorkloadPolicy
 from ballastd.orchestrator.psi_guard import ThrashGuard
@@ -157,31 +162,43 @@ def restore_ledger(
 def _recover_reservations(
     store: StateStore, topology: Topology, boot_id: str, now_ns: int
 ) -> tuple[list[Reservation], list[tuple[str, str]]]:
-    """Keep live reservations of this boot; drop (durably) the rest, with the reason."""
+    """Keep live reservations of this boot; drop (durably) the rest, with the reason.
+
+    Each drop is audited at once, before the first sweep: a recovery that is
+    blocked later must not hide it. Its pool telemetry is therefore unknown.
+    """
     kept: list[Reservation] = []
     dropped: list[tuple[str, str]] = []
     probe = ChargeLedger(topology)
     for reservation in store.list_reservations():
         rid = reservation.reservation_id
         why = None
+        reason = ""  # the audit line's stable code for ``why``
         if reservation.boot_id != boot_id:
-            why = f"made in boot {reservation.boot_id}"
+            why, reason = f"made in boot {reservation.boot_id}", "previous_boot"
         elif max(reservation.created_at_ns, reservation.renewed_at_ns) > now_ns:
             # The monotonic clock went backwards: a reboot under a constant boot id
             # (fake driver, macOS). Its expiry is meaningless on this clock.
-            why = "timestamped in the future (clock reset)"
+            why, reason = "timestamped in the future (clock reset)", "clock_reset"
         elif reservation_expired(reservation, now_ns=now_ns):
-            why = "expired"
+            why = reason = "expired"
         else:
             try:
                 probe.check_reservation(rid, reservation.pool_id, reservation.bytes)
             except BallastError as exc:
                 why = f"no longer fits the topology: {exc}"
+                reason = "unknown_pool" if isinstance(exc, UnknownPool) else "exceeds_pool"
         if why is None:
             kept.append(reservation)
         else:
             store.delete_reservation(rid, owner=None)
             dropped.append((rid, why))
+            audit_reservation(
+                "reservation.expire" if reason == "expired" else "reservation.release",
+                reservation,
+                None,
+                reason=reason,
+            )
     return kept, dropped
 
 

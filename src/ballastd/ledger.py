@@ -211,8 +211,6 @@ class ReleaseCredit:
 @dataclass(frozen=True, slots=True)
 class PoolHeadroom:
     pool_id: PoolId
-    capacity: int
-    """Physical size of the pool, from the topology."""
     floor: int
     observed_available: int | None
     release_credit: int
@@ -220,6 +218,8 @@ class PoolHeadroom:
     """Outstanding workload charges."""
     reserved: int = 0
     """Bytes held by active memory reservations."""
+    capacity: int = 0
+    """Physical size of the pool, from the topology."""
 
     @property
     def observed_headroom(self) -> int | None:
@@ -353,12 +353,12 @@ class ChargeLedger:
         reserved = sum(r.debt for r in self._reservations.values() if r.pool_id == pool_id)
         return PoolHeadroom(
             pool_id=pool_id,
-            capacity=pool.capacity_bytes,
             floor=pool.floor_bytes,
             observed_available=None if obs is None else obs.available_bytes,
             release_credit=credit,
             debt=debt,
             reserved=reserved,
+            capacity=pool.capacity_bytes,
         )
 
     def headroom(self) -> dict[PoolId, PoolHeadroom]:
