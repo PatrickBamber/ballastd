@@ -38,6 +38,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
 from functools import wraps
 from pathlib import Path
@@ -91,11 +92,21 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 # -- output helpers --------------------------------------------------------------------
 
 
-def _fail(exit_code: int, code: str, message: str, *, as_json: bool = False) -> NoReturn:
+def _fail(
+    exit_code: int,
+    code: str,
+    message: str,
+    *,
+    as_json: bool = False,
+    details: Any = None,
+) -> NoReturn:
     """Exit with ``exit_code``: ``code: message`` on stderr, and the error envelope on
-    stdout when ``as_json``."""
+    stdout when ``as_json`` (with ``details`` when given)."""
     if as_json:
-        click.echo(json.dumps({"error": {"code": code, "message": message}}, sort_keys=True))
+        error: dict[str, Any] = {"code": code, "message": message}
+        if details is not None:
+            error["details"] = details
+        click.echo(json.dumps({"error": error}, sort_keys=True))
     click.echo(f"{code}: {message}", err=True)
     raise SystemExit(exit_code)
 
@@ -156,7 +167,8 @@ def _connection_options(func: _F) -> _F:
                 default=None,
                 help="Bearer token. Default: env BALLAST_TOKEN / BALLASTD_TOKEN, then the "
                 "command's role variable (BALLASTD_READ_TOKEN or BALLASTD_MUTATE_TOKEN), then "
-                "~/.config/ballastd/ballastd.env (mode 0600). Prefer env over the flag.",
+                "~/.config/ballastd/ballastd.env (mode 0600; only for the local daemon, never "
+                "for an explicit --url/--uds/BALLAST_URL/BALLAST_UDS). Prefer env over the flag.",
             ),
             click.option(
                 "--timeout", type=float, default=600.0, show_default=True, help="Seconds."
@@ -179,8 +191,11 @@ def _resolve_client(
     timeout: float,
     *,
     as_json: bool = False,
+    config_dir: Path | None = None,
 ) -> BallastClient:
-    conn = resolve_connection(role, url=url, uds=uds, token=token, warn=_warn)
+    conn = resolve_connection(
+        role, url=url, uds=uds, token=token, warn=_warn, config_dir=config_dir
+    )
     return _make_client(conn.url, conn.uds, conn.token, timeout, as_json=as_json)
 
 
@@ -454,7 +469,7 @@ def _local_status(path: Path, as_json: bool) -> None:
 
 
 @main.command()
-@client_options("read")
+@_connection_options
 @click.option(
     "--state",
     "state_path",
@@ -463,14 +478,22 @@ def _local_status(path: Path, as_json: bool) -> None:
     help="Read this state store read-only instead of querying the daemon.",
 )
 @json_option
-def status(client: BallastClient, state_path: Path | None, as_json: bool) -> None:
-    """Show memory pools, headroom, workloads, leases and PSI state.
+def status(
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    state_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Show memory pools, headroom, workloads, leases, reservations and PSI state.
 
     Exits 1 if the daemon reports itself inconsistent or not ready.
     """
-    if state_path is not None:
+    if state_path is not None:  # offline: no daemon, so no endpoint/token discovery
         _local_status(state_path, as_json)
         return
+    client = _resolve_client("read", url, uds, token, timeout, as_json=as_json)
     data = _client_errors(as_json, lambda: client.call("GET", "/status"))
     ready = _client_errors(as_json, lambda: client.request("GET", "/ready"))
     if ready.status not in (200, 503):
@@ -512,8 +535,26 @@ def plan(client: BallastClient, workload: str, as_json: bool) -> None:
 
 
 class _Renewer(threading.Thread):
+    """Renews a lease/reservation every ``every_s`` until :meth:`finish`.
+
+    The hold is declared lost (``on_lost``) when the daemon says it is gone
+    (404/409/410), when the token is rejected (401/403: retrying cannot help),
+    or, with ``ttl_s``, once no renewal has succeeded for ``ttl_s`` seconds of
+    local monotonic time, so the daemon has certainly expired it. Transient
+    failures are reported and retried; unexpected errors never kill the
+    thread silently.
+    """
+
     def __init__(
-        self, client: BallastClient, path: str, owner: str, every_s: float, prog: str
+        self,
+        client: BallastClient,
+        path: str,
+        owner: str,
+        every_s: float,
+        prog: str,
+        *,
+        ttl_s: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__(name="ballast-renew", daemon=True)
         self._client = client
@@ -521,6 +562,11 @@ class _Renewer(threading.Thread):
         self._owner = owner
         self._every = every_s
         self._prog = prog
+        self._ttl = ttl_s
+        self._clock = clock
+        # Measured after the hold was granted, so it is never earlier than the
+        # daemon's own expiry: a local deadline past it means "certainly expired".
+        self._last_ok = clock()
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._lost: str | None = None
@@ -541,21 +587,40 @@ class _Renewer(threading.Thread):
             self._stop_event.set()
             return self._lost
 
+    def _lose(self, reason: str) -> None:
+        with self._lock:
+            if self._stop_event.is_set():
+                return
+            self._lost = reason
+        self.on_lost()
+
+    def _renew_once(self) -> str | None:
+        """One renewal attempt; the loss reason if the hold is gone for good."""
+        try:
+            self._client.call("POST", self._path, {"owner": self._owner})
+        except ApiError as exc:
+            if exc.status in (401, 403, 404, 409, 410):
+                return f"{exc.code}: {exc.message}"
+            click.echo(f"ballast {self._prog}: renew failed: {exc}", err=True)
+        except DaemonUnreachable as exc:
+            click.echo(f"ballast {self._prog}: renew failed: {exc}", err=True)
+        except Exception as exc:  # noqa: BLE001 - the renew thread must never die silently
+            click.echo(
+                f"ballast {self._prog}: renew failed unexpectedly: {type(exc).__name__}: {exc}",
+                err=True,
+            )
+        else:
+            self._last_ok = self._clock()
+            return None
+        if self._ttl is not None and self._clock() - self._last_ok >= self._ttl:
+            return f"expired: no successful renewal for {self._ttl:g}s"
+        return None
+
     def run(self) -> None:
         while not self._stop_event.wait(self._every):
-            try:
-                self._client.call("POST", self._path, {"owner": self._owner})
-            except ApiError as exc:
-                if exc.status in (404, 409, 410):
-                    with self._lock:
-                        if self._stop_event.is_set():
-                            return
-                        self._lost = f"{exc.code}: {exc.message}"
-                    self.on_lost()
-                    return
-                click.echo(f"ballast {self._prog}: renew failed: {exc}", err=True)
-            except DaemonUnreachable as exc:
-                click.echo(f"ballast {self._prog}: renew failed: {exc}", err=True)
+            if (reason := self._renew_once()) is not None:
+                self._lose(reason)
+                return
 
 
 def _check_intervals(as_json: bool, *values: float | None, what: str = "lease intervals") -> None:
@@ -651,6 +716,10 @@ class _HeldSession:
     def _env(self) -> dict[str, str]:
         raise NotImplementedError
 
+    def _ttl(self) -> float | None:
+        """Seconds without a successful renewal after which the daemon has expired it."""
+        return None
+
     # -- mechanics ---------------------------------------------------------------
 
     def _say(self, message: str) -> None:
@@ -719,7 +788,9 @@ class _HeldSession:
 
     def _hold(self, command: tuple[str, ...], every: float) -> int:
         path = f"{self._resource()}/renew"
-        renewer = self.renewer = _Renewer(self.client, path, self.owner, every, self.prog)
+        renewer = self.renewer = _Renewer(
+            self.client, path, self.owner, every, self.prog, ttl_s=self._ttl()
+        )
         renewer.on_lost = self._lost
         code = 0
         try:
@@ -744,12 +815,15 @@ class _LeaseSession(_HeldSession):
     def __init__(self, client: BallastClient, owner: str, body: dict[str, Any]) -> None:
         super().__init__(client, owner, body)
         self.workload_id = ""
+        self.idle_ttl_s: float | None = None
 
     def _acquire(self, as_json: bool) -> float:
         acquired = _client_errors(as_json, lambda: self.client.call("POST", "/leases", self.body))
         lease = acquired["lease"]
         self.workload_id = acquired["workload_id"]
         self.held_id = lease["lease_id"]
+        idle = lease.get("idle_ttl_s")
+        self.idle_ttl_s = float(idle) if idle else None
         if as_json:
             click.echo(json.dumps(acquired, sort_keys=True))
         self._say(f"acquired {self.held_id} for {self.workload_id}")
@@ -761,15 +835,23 @@ class _LeaseSession(_HeldSession):
     def _env(self) -> dict[str, str]:
         return {"BALLAST_LEASE_ID": self.held_id, "BALLAST_WORKLOAD_ID": self.workload_id}
 
+    def _ttl(self) -> float | None:
+        return self.idle_ttl_s  # renewals reset the idle timer
+
 
 #: ``ballast reserve`` renews every TTL/3, kept within these bounds (seconds).
 RESERVE_RENEW_BOUNDS = (0.05, 60.0)
 
 
 def default_renew_interval(ttl_s: float) -> float:
-    """TTL / 3, clamped to :data:`RESERVE_RENEW_BOUNDS`."""
+    """TTL / 3, clamped to :data:`RESERVE_RENEW_BOUNDS`, and never above TTL / 2.
+
+    The lower bound only avoids busy renewal loops; it must never push the
+    period up to (or past) the TTL, or the reservation would expire between
+    renewals.
+    """
     low, high = RESERVE_RENEW_BOUNDS
-    return min(max(ttl_s / 3, low), high)
+    return min(max(ttl_s / 3, low), high, ttl_s / 2)
 
 
 class _ReservationSession(_HeldSession):
@@ -795,6 +877,10 @@ class _ReservationSession(_HeldSession):
 
     def _resource(self) -> str:
         return f"/reservations/{quote_segment(self.held_id)}"
+
+    def _ttl(self) -> float | None:
+        ttl = self.reservation.get("ttl_s")
+        return float(ttl) if ttl else None
 
     def _env(self) -> dict[str, str]:
         return {
@@ -866,6 +952,7 @@ def reserve(
     with COMMAND's exit status (7 if the reservation was lost).
     """
     from ballastd.reservation import MAX_RESERVATION_TTL_S  # noqa: PLC0415
+    from ballastd.strict import MIN_SECONDS  # noqa: PLC0415
 
     _check_intervals(as_json, ttl_s, renew_every, what="--ttl and --renew-every")
     _refuse_json_with_command(as_json, command)
@@ -878,6 +965,13 @@ def reserve(
             EXIT_INVALID,
             "invalid_argument",
             f"--ttl must be at most {MAX_RESERVATION_TTL_S:g}s (renewal keeps it alive)",
+            as_json=as_json,
+        )
+    if ttl_s < MIN_SECONDS:
+        _fail(
+            EXIT_INVALID,
+            "invalid_argument",
+            f"--ttl must be at least {MIN_SECONDS:g}s",
             as_json=as_json,
         )
     if renew_every is not None and renew_every >= ttl_s:
@@ -1144,31 +1238,13 @@ def calibrate(
     default="stdio",
     show_default=True,
 )
-@click.option(
-    "--url",
-    envvar="BALLAST_URL",
-    default=DEFAULT_URL,
-    show_default=True,
-    help="Daemon base URL (env BALLAST_URL).",
-)
-@click.option(
-    "--uds",
-    envvar="BALLAST_UDS",
-    default=None,
-    help="Talk to the daemon over this Unix socket instead (env BALLAST_UDS).",
-)
-@click.option(
-    "--token",
-    envvar=["BALLAST_TOKEN", "BALLASTD_TOKEN"],
-    default=None,
-    help="Bearer token (env BALLAST_TOKEN or BALLASTD_TOKEN; prefer env over the flag).",
-)
+@_connection_options
 @click.option(
     "--token-env",
     default=None,
-    help="Read the daemon bearer token from this env var instead (overrides --token).",
+    help="Read the daemon bearer token from this env var instead (overrides --token; "
+    "if it is unset or empty, the usual mutate-role resolution applies).",
 )
-@click.option("--timeout", type=float, default=600.0, show_default=True, help="Seconds.")
 @click.option(
     "--host", default="127.0.0.1", show_default=True, help="streamable-http bind address."
 )
@@ -1177,7 +1253,7 @@ def calibrate(
 @click.option("--mutate-token-env", default="BALLASTD_MUTATE_TOKEN", show_default=True)
 def mcp(
     transport: str,
-    url: str,
+    url: str | None,
     uds: str | None,
     token: str | None,
     token_env: str | None,
@@ -1191,14 +1267,16 @@ def mcp(
 
     The daemon also serves MCP itself at /mcp (streamable HTTP). Run
     `ballast mcp config --client ...` for a client configuration snippet.
+    The daemon endpoint and token resolve like any mutating command (see
+    `ballast drain --help`); --token-env, when its variable is set, wins.
     """
     if click.get_current_context().invoked_subcommand is not None:
         return  # e.g. `mcp config`: needs no daemon client
     if token_env is not None:
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", token_env) is None:
             _fail(EXIT_INVALID, "invalid_argument", f"invalid --token-env {token_env!r}")
-        token = os.environ.get(token_env) or None
-    client = _make_client(url, uds, token, timeout)
+        token = os.environ.get(token_env) or token
+    client = _resolve_client("mutate", url, uds, token, timeout)
     from ballastd.mcp.backends import RemoteBackend  # noqa: PLC0415
     from ballastd.mcp.server import McpServer  # noqa: PLC0415
     from ballastd.mcp.transports import create_mcp_app, run_stdio  # noqa: PLC0415
@@ -1608,6 +1686,7 @@ def _drain_before_uninstall(
                 "drain_failed",
                 f"{len(data['errors'])} item(s) could not be released; {keep}",
                 as_json=as_json,
+                details={"drain": data},
             )
         return data, ["drain left items unreleased (see drain.errors); uninstalled anyway"]
     released = len(data.get("released_leases") or [])
@@ -1661,7 +1740,17 @@ def service_uninstall(
             notes.append("not installed: nothing to drain")
         elif drain_first:
             svc.uninstall_preflight(platform, scope, path)  # type: ignore[arg-type]
-            client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+            # The installed daemon's own config/env file: /etc/ballastd for --scope system.
+            paths = svc.service_paths(platform, scope)  # type: ignore[arg-type]
+            client = _resolve_client(
+                "mutate",
+                url,
+                uds,
+                token,
+                timeout,
+                as_json=as_json,
+                config_dir=paths.config.parent,
+            )
             drained, notes = _drain_before_uninstall(client, force=force, as_json=as_json)
         report = svc.uninstall(
             platform,

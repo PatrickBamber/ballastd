@@ -157,8 +157,16 @@ class BallastService:
         except (BallastError, RuntimeError) as exc:
             checks["store"] = CheckView(ok=False, detail=str(exc))
         try:
-            inconsistent = rt.orchestrator.status().inconsistent
+            st = rt.orchestrator.status()
+            inconsistent = st.inconsistent
             checks["orchestrator"] = CheckView(ok=inconsistent is None, detail=inconsistent or "")
+            # Not ready while new leases/reservations are refused (drain or shutdown).
+            if rt.orchestrator.closing:
+                checks["admission"] = CheckView(ok=False, detail="closed: restart to admit")
+            elif st.draining:
+                checks["admission"] = CheckView(ok=False, detail="draining")
+            else:
+                checks["admission"] = CheckView(ok=True, detail="open")
         except RuntimeError as exc:
             checks["orchestrator"] = CheckView(ok=False, detail=str(exc))
         max_age = 3 * rt.config.daemon.sweep_interval_s + 5.0

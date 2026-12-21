@@ -261,7 +261,12 @@ def test_cli_mcp_reads_custom_token_env(monkeypatch: pytest.MonkeyPatch) -> None
     env = {"MY_TOKEN": "m" * 16, "BALLASTD_TOKEN": "d" * 16}
     assert CliRunner().invoke(main, ["mcp", "--token-env", "MY_TOKEN"], env=env).exit_code == 0
     assert CliRunner().invoke(main, ["mcp"], env=env).exit_code == 0
+    # An unset --token-env variable falls back to the usual (mutate-role) resolution.
     assert CliRunner().invoke(main, ["mcp", "--token-env", "UNSET_VAR"], env=env).exit_code == 0
-    assert tokens == ["m" * 16, "d" * 16, None]
+    no_tokens = {"BALLASTD_TOKEN": "", "MY_TOKEN": ""}
+    assert (
+        CliRunner().invoke(main, ["mcp", "--token-env", "MY_TOKEN"], env=no_tokens).exit_code == 0
+    )
+    assert tokens == ["m" * 16, "d" * 16, "d" * 16, None]
     bad = CliRunner().invoke(main, ["mcp", "--token-env", "1BAD"])
     assert bad.exit_code == EXIT_INVALID

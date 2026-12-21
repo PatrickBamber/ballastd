@@ -58,7 +58,12 @@ All must pass with zero warnings before committing. Verification runbook:
   releases through the same verified path and reports, never hides, what stayed charged.
 - The client reads tokens only from flags, env and the invoking user's own
   `ballastd.env` via `envfile.read_env_file` (fail-closed checks); warnings never contain
-  token values or unknown key names.
+  token values or unknown key names. The env file's tokens go only to the daemon its
+  directory configures (endpoint from that `ballastd.toml` or the default), never to an
+  explicit `--url`/`--uds`/`BALLAST_URL`/`BALLAST_UDS`.
+- Runtime shutdown (`Orchestrator.drain`) waits for launches, stops, reservation
+  admissions and `drain_all` before the store closes. `drain_all(close=True)` closes
+  admission only after a clean drain; `/ready` is false while draining or closed.
 - Store and ledger mutate together in one synchronous critical section; recovery runs before serving.
 - Drivers launch argv only; there is no shell mode.
 - A `docker` workload's scope is its container cgroup (outside `cgroup_parent`); only

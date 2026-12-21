@@ -22,7 +22,11 @@ lists contribute their first entry)
    ``BALLASTD_MUTATE_TOKEN``; mutating commands only ``BALLASTD_MUTATE_TOKEN``;
 4. the same names (``BALLAST_TOKEN``, ``BALLASTD_TOKEN``, then the role's
    variables) from the user's default env file
-   (``$XDG_CONFIG_HOME/ballastd/ballastd.env``), read with the daemon's own
+   (``$XDG_CONFIG_HOME/ballastd/ballastd.env``), **only** when the endpoint is
+   the local daemon described by the same directory (its ``ballastd.toml`` or
+   the default URL). An explicit ``--url``/``--uds``/``BALLAST_URL``/
+   ``BALLAST_UDS`` may point at any host, and the local daemon's tokens are
+   never sent there. The file is read with the daemon's own
    fail-closed checks (:func:`ballastd.envfile.read_env_file`: no symlink,
    regular file owned by this user, mode 0600, at most 64 KiB). An insecure or
    malformed file is ignored with a warning that never contains a value, and
@@ -35,6 +39,7 @@ is importable on every OS; the env file is POSIX-only and skipped elsewhere.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import tomllib
 from collections.abc import Callable, Mapping
@@ -89,13 +94,22 @@ def user_config_dir(home: Path | None = None, environ: Mapping[str, str] | None 
 
 
 def client_host(bind_host: str) -> str:
-    """The URL host a local client should use to reach a daemon bound to ``bind_host``."""
+    """The URL host a local client should use to reach a daemon bound to ``bind_host``.
+
+    Any spelling of an unspecified (wildcard) address maps to loopback of the
+    same family: ``0.0.0.0`` to ``127.0.0.1``; ``::``, ``0::0``, ``::0``... to
+    ``[::1]``.
+    """
     bare = bind_host.strip("[]")
-    if bare in ("0.0.0.0", ""):  # noqa: S104 - mapping a wildcard bind to loopback
+    if not bare:
         return "127.0.0.1"
-    if bare == "::":
-        return "[::1]"
-    return f"[{bare}]" if ":" in bare else bare
+    try:
+        address = ipaddress.ip_address(bare.split("%", 1)[0])
+    except ValueError:
+        return bare  # a host name
+    if address.is_unspecified:
+        return "127.0.0.1" if address.version == 4 else "[::1]"
+    return f"[{bare}]" if address.version == 6 else bare
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,7 +178,10 @@ def resolve_connection(
     environ = os.environ if environ is None else environ
     directory = user_config_dir(environ=environ) if config_dir is None else config_dir
     endpoint_url, endpoint_uds, source = _resolve_endpoint(url, uds, environ, directory, warn)
-    chosen, token_source = _resolve_token(role, token, environ, directory, warn)
+    # The env file holds the tokens of the daemon this directory configures: use it only
+    # for that daemon, never for an endpoint the caller pointed somewhere else.
+    local = source in (str(directory / CONFIG_FILENAME), "default")
+    chosen, token_source = _resolve_token(role, token, environ, directory if local else None, warn)
     return Connection(
         url=endpoint_url,
         uds=endpoint_uds,
@@ -200,16 +217,18 @@ def _resolve_token(
     role: Role,
     token: str | None,
     environ: Mapping[str, str],
-    directory: Path,
+    directory: Path | None,
     warn: Callable[[str], None],
 ) -> tuple[str | None, str | None]:
-    """``(token, source)``: flag, then environment, then the user's env file."""
+    """``(token, source)``: flag, then environment, then ``directory``'s env file (if any)."""
     if (explicit := _first_token(token)) is not None:
         return explicit, "--token"
     names = (*CLIENT_TOKEN_ENV, *role_token_vars(role))
     for name in names:
         if value := _first_token(environ.get(name)):
             return value, name
+    if directory is None:
+        return None, None
     env_path = directory / ENV_FILENAME
     loaded = _env_file_tokens(env_path, warn)
     for name in names:
