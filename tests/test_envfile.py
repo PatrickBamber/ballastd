@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from ballastd import cli
+from ballastd import cli, envfile
 from ballastd import service as svc
 from ballastd.api import server as api_server
 from ballastd.api.auth import AuthConfig, Scope
@@ -202,7 +202,8 @@ def test_malformed_lines_are_refused(tmp_path: Path, line: str, match: str) -> N
 @pytest.mark.parametrize("key", ["PATH", "LD_PRELOAD", "BALLASTD_TOKEN", "BALLASTD_CONFIG"])
 def test_unknown_keys_are_refused(tmp_path: Path, key: str) -> None:
     path = token_file(tmp_path / "t.env", f"{key}={SECRET}\n")
-    error = _refused(path, f"{key} is not allowed")
+    error = _refused(path, "variable is not allowed")
+    assert key not in str(error)  # never echoed (see the bare-token regression below)
     assert "BALLASTD_MUTATE_TOKEN, BALLASTD_READ_TOKEN" in str(error)
 
 
@@ -439,10 +440,10 @@ def launchd_spec(env_file: Path | None, **kwargs: Any) -> ServiceSpec:
 
 
 def test_launchd_spec_passes_env_file_to_serve() -> None:
-    spec = launchd_spec(Path("/example/.config/ballastd/ballastd.env"), host="0.0.0.0", port=7)
+    spec = launchd_spec(Path("/etc/ballastd/tokens.env"), host="0.0.0.0", port=7)
     assert spec.argv() == (
         str(EXE), "serve", "--config", str(CONFIG), "--host", "0.0.0.0", "--port", "7",
-        "--env-file", "/example/.config/ballastd/ballastd.env",
+        "--env-file", "/etc/ballastd/tokens.env",
     )  # fmt: skip
     assert "--env-file" not in launchd_spec(None).argv()
 
@@ -565,3 +566,200 @@ def test_cli_service_install_launchd_with_env_file(
     assert "chmod 600" in refused.output
     assert READ not in refused.output
     assert stat.S_IMODE(tokens.stat().st_mode) == 0o640  # never "fixed" behind the user's back
+
+
+# -- regression: interrogate review of the --env-file implementation -------------------
+
+BARE_BASE32 = "MZXW6YTBOI5W243FMV2GK3TUN5ZGK==="  # padded: splits on "=" into a valid "KEY"
+BARE_BASE64 = "c2VjcmV0X3Rva2VuX3ZhbHVlXzAxMjM0NQ=="
+
+
+@pytest.mark.parametrize("bare", [BARE_BASE32, BARE_BASE64])
+def test_bare_padded_token_line_is_never_echoed(tmp_path: Path, bare: str) -> None:
+    """P1-1: a token pasted without ``KEY=`` parses as an unknown key; never print it."""
+    path = token_file(tmp_path / "t.env", f"BALLASTD_READ_TOKEN={READ}\n{bare}\n")
+    with pytest.raises(EnvFileError, match="line 2: variable is not allowed") as exc:
+        read_env_file(path, TOKEN_ENV_DEFAULTS)
+    stem = bare.rstrip("=")
+    assert stem not in str(exc.value)
+    assert stem[:8] not in str(exc.value)
+
+
+def test_bare_padded_token_is_not_echoed_by_serve(
+    fake_config: Path, tmp_path: Path, captured: list[AuthConfig]
+) -> None:
+    path = token_file(tmp_path / "t.env", f"{BARE_BASE32}\n")
+    result = serve(fake_config, "--env-file", str(path))
+    assert result.exit_code == cli.EXIT_INVALID
+    assert BARE_BASE32.rstrip("=") not in result.output
+    assert captured == []
+
+
+class _BrokenOs:
+    """``os`` for ``ballastd.envfile`` only, with one call failing like a dying disk."""
+
+    def __init__(self, broken: str) -> None:
+        self.broken = broken
+
+    def __getattr__(self, name: str) -> Any:
+        if name == self.broken:
+
+            def fail(*args: Any) -> Any:
+                raise OSError(5, "Input/output error")
+
+            return fail
+        return getattr(os, name)
+
+
+@pytest.mark.parametrize("call", ["fstat", "read"])
+def test_fstat_and_read_errors_fail_closed(
+    tokens: Path, monkeypatch: pytest.MonkeyPatch, call: str
+) -> None:
+    """P1-3: an OSError after open (e.g. EIO) is an EnvFileError, never a traceback."""
+    monkeypatch.setattr(envfile, "os", _BrokenOs(call))
+    with pytest.raises(EnvFileError, match=r"cannot be read \(Input/output error\)"):
+        read_env_file(tokens, TOKEN_ENV_DEFAULTS)
+
+
+@pytest.mark.parametrize("call", ["fstat", "read"])
+def test_serve_read_error_exits_2(
+    fake_config: Path,
+    tokens: Path,
+    captured: list[AuthConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    call: str,
+) -> None:
+    monkeypatch.setattr(envfile, "os", _BrokenOs(call))
+    result = serve(fake_config, "--env-file", str(tokens))
+    assert result.exit_code == cli.EXIT_INVALID
+    assert result.stderr.startswith("env_file_invalid: ")
+    assert isinstance(result.exception, SystemExit)
+    assert captured == []
+
+
+def test_serve_env_file_directory_and_symlink_to_directory(
+    fake_config: Path, tmp_path: Path, captured: list[AuthConfig]
+) -> None:
+    """P1-4: no Click pre-stat; both reach envfile and fail uniformly."""
+    directory = tmp_path / "tokens.d"
+    directory.mkdir(mode=0o700)
+    link = tmp_path / "link.d"
+    link.symlink_to(directory)
+    plain = serve(fake_config, "--env-file", str(directory))
+    assert plain.exit_code == cli.EXIT_INVALID
+    assert plain.stderr.startswith("env_file_invalid: ")
+    assert "not a regular file" in plain.stderr
+    linked = serve(fake_config, "--env-file", str(link))
+    assert linked.exit_code == cli.EXIT_INVALID
+    assert linked.stderr.startswith("env_file_invalid: ")
+    assert "symbolic link" in linked.stderr
+    assert captured == []
+
+
+def _install(path: Path, tmp_path: Path, **kwargs: Any) -> Any:
+    return svc.install(
+        launchd_spec(path, **kwargs),
+        tmp_path / "p.plist",
+        runner=FakeRunner(),
+        euid=os.geteuid(),
+        uid=501,
+        system="darwin",
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "match"),
+    [
+        ("BALLASTD_MUTATE_TOKEN=tooshort\n", "at least 16"),
+        (f"BALLASTD_MUTATE_TOKEN={MUTATE},\n", "empty token"),
+        (f"BALLASTD_READ_TOKEN={READ},,{MUTATE}\n", "empty token"),
+        ("BALLASTD_READ_TOKEN=tok\u00a0en-0123456789abcdef\n", "printable|whitespace"),
+    ],
+)
+def test_launchd_install_validates_token_values(tmp_path: Path, text: str, match: str) -> None:
+    """P1-2: tokens ``serve`` would reject are rejected before the plist is written."""
+    path = token_file(tmp_path / "t.env", text)
+    with pytest.raises(ServiceError, match=match) as exc:
+        _install(path, tmp_path)
+    assert exc.value.invalid
+    assert "tooshort" not in str(exc.value)
+    assert not (tmp_path / "p.plist").exists()
+
+
+def test_launchd_install_refuses_non_loopback_without_tokens(tmp_path: Path) -> None:
+    """P1-2: an empty/comment-only file or no --env-file cannot back a LAN bind."""
+    empty = token_file(tmp_path / "t.env", "# tokens go here\n")
+    for env_file in (empty, None):
+        runner = FakeRunner()
+        with pytest.raises(ServiceError, match="without bearer-token auth") as exc:
+            svc.install(
+                launchd_spec(env_file),
+                tmp_path / "p.plist",
+                runner=runner,
+                euid=os.geteuid(),
+                uid=501,
+                system="darwin",
+                bind_host="0.0.0.0",
+            )
+        assert exc.value.invalid
+        assert runner.calls == []
+        assert not (tmp_path / "p.plist").exists()
+    with pytest.raises(ServiceError, match="pass --env-file"):
+        _install(None, tmp_path, host="0.0.0.0")  # type: ignore[arg-type]
+    # Loopback without tokens and LAN with tokens are both fine.
+    _install(empty, tmp_path)
+    good = token_file(tmp_path / "good.env", f"BALLASTD_MUTATE_TOKEN={MUTATE}\n")
+    _install(good, tmp_path, host="0.0.0.0")
+
+
+def test_cli_launchd_install_checks_bind_from_config(
+    mac_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-2: the config's ``api.host`` counts when --host is not given."""
+    runner = FakeRunner()
+    monkeypatch.setattr(svc, "run_command", runner)
+    monkeypatch.setattr(os, "getuid", lambda: 501)
+    config = mac_home / ".config/ballastd/ballastd.toml"
+    config.write_text(config.read_text().replace('host = "127.0.0.1"', 'host = "0.0.0.0"'))
+    plist = mac_home / "Library/LaunchAgents/dev.ballastd.daemon.plist"
+    bare = CliRunner().invoke(cli.main, ["service", "install", "--executable", str(EXE)])
+    assert bare.exit_code == cli.EXIT_INVALID, bare.output
+    assert "without bearer-token auth" in bare.output
+    assert not plist.exists()
+    short = token_file(tmp_path / "short.env", "BALLASTD_MUTATE_TOKEN=tooshort\n")
+    weak = CliRunner().invoke(
+        cli.main, ["service", "install", "--executable", str(EXE), "--env-file", str(short)]
+    )
+    assert weak.exit_code == cli.EXIT_INVALID
+    assert "at least 16" in weak.output
+    assert "tooshort" not in weak.output
+    good = token_file(tmp_path / "good.env", f"BALLASTD_MUTATE_TOKEN={MUTATE}\n")
+    ok = CliRunner().invoke(
+        cli.main, ["service", "install", "--executable", str(EXE), "--env-file", str(good)]
+    )
+    assert ok.exit_code == 0, ok.output
+    assert plist.exists()
+    assert runner.calls
+    dry = CliRunner().invoke(
+        cli.main, ["service", "install", "--executable", str(EXE), "--dry-run"]
+    )
+    assert dry.exit_code == 0, dry.output  # --dry-run checks nothing on the host
+
+
+@pytest.mark.parametrize("bad", ["", ".", "..", "../t.env", "/etc/./t.env", "/etc/../t.env",
+                                 "a/../t.env"])  # fmt: skip
+def test_service_env_file_rejects_dot_components(mac_home: Path, bad: str) -> None:
+    """P2-1: lexical check, no ``.resolve()`` (which would follow symlinks)."""
+    result = CliRunner().invoke(
+        cli.main, ["service", "print", "--executable", str(EXE), "--env-file", bad]
+    )
+    assert result.exit_code == cli.EXIT_INVALID, result.output
+    assert "'.' or '..'" in result.output
+
+
+def test_service_spec_rejects_dot_dot_env_file() -> None:
+    with pytest.raises(ServiceError, match=r"'\.' or '\.\.'") as exc:
+        launchd_spec(Path("/etc/ballastd/../tokens.env"))
+    assert exc.value.invalid
+    assert svc.has_dot_components("/a/./b")
+    assert not svc.has_dot_components("/a/..b/.env")

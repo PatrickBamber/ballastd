@@ -60,8 +60,9 @@ All must pass with zero warnings before committing. Verification runbook:
   launchd plists pass `serve --env-file PATH` instead (launchd has no `EnvironmentFile`).
 - `serve --env-file` (`envfile.py`) opens with `O_NOFOLLOW|O_NONBLOCK`, checks the fd
   (regular, owned by euid, mode `& 0o077 == 0`, ≤ 64 KiB), allows only the token env
-  names, refuses a key also set in the environment, never echoes values and never
-  exports them to `os.environ`.
+  names, refuses a key also set in the environment, never echoes values (nor unknown
+  key names: a bare base32 token parses as `KEY=`) and never exports them to `os.environ`.
+  launchd `service install` checks the file, token values and bind safety up front.
 - `ballastd.cli` (and every module) imports on Windows: no top-level `fcntl`/`pwd`/`grp`/
   `resource`/`termios`, no unguarded `os.getuid`/`geteuid`/`fchmod`/`signal.SIGKILL`.
   POSIX-only paths (daemon, state store, Unix sockets, drivers, `service`) go through

@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ballastd import __version__, hostos
+from ballastd.api.auth import AuthConfig, ensure_bind_allowed
 from ballastd.delegation import SERVICE_UNIT, SUPERVISOR_LEAF
 from ballastd.envfile import TOKEN_ENV_DEFAULTS, read_env_file
 from ballastd.errors import ConfigError
@@ -55,6 +56,7 @@ __all__ = [
     "ServiceReport",
     "ServiceSpec",
     "exec_start",
+    "has_dot_components",
     "install",
     "launchd_domain",
     "preflight",
@@ -259,6 +261,11 @@ class ServiceSpec:
         for name, path in named:
             if path is not None and not path.is_absolute():
                 raise ServiceError(f"{name} must be an absolute path: {path}", invalid=True)
+        if self.env_file is not None and has_dot_components(self.env_file):
+            raise ServiceError(
+                f"--env-file must not contain '.' or '..' components: {self.env_file}",
+                invalid=True,
+            )
         for optional in (self.executable, self.config, self.env_file, self.log_dir):
             if optional is not None:
                 _check_text(str(optional))
@@ -280,6 +287,12 @@ class ServiceSpec:
         if self.platform == "launchd" and self.env_file is not None:
             args += ["--env-file", str(self.env_file)]  # systemd: EnvironmentFile= instead
         return tuple(args)
+
+
+def has_dot_components(path: Path | str) -> bool:
+    """``""``, ``"."`` or a ``..`` component (checked lexically: never resolves symlinks)."""
+    text = str(path)
+    return text in ("", ".") or any(part in (".", "..") for part in text.split("/"))
 
 
 def _check_text(value: str) -> str:
@@ -567,16 +580,24 @@ def install(
     uid: int | None = None,
     system: str | None = None,
     user_name: str | None = None,
+    bind_host: str | None = None,
 ) -> ServiceReport:
-    """Write the unit/plist and register it with the service manager."""
+    """Write the unit/plist and register it with the service manager.
+
+    ``bind_host`` is the address the daemon will bind (``--host`` or the config's
+    ``api.host``; default ``spec.host``). For launchd, whose plist carries no tokens,
+    the ``--env-file`` tokens and bind safety are checked here exactly as ``serve``
+    will check them, so a bad install fails now instead of crash-looping under
+    ``KeepAlive``.
+    """
     euid = hostos.geteuid(_SERVICE) if euid is None else euid
     uid = hostos.getuid(_SERVICE) if uid is None else uid
     report = ServiceReport(spec.platform, spec.scope, path, dry_run=dry_run)
     enable = spec.enable
     if not dry_run:
         preflight(spec.platform, spec.scope, path, force=force, euid=euid, system=system)
-        if spec.platform == "launchd" and spec.env_file is not None:
-            _check_env_file(spec.env_file, euid)
+        if spec.platform == "launchd":
+            _check_launchd_auth(spec, euid, bind_host or spec.host)
     data = render(spec)
     run = _Executor(report, runner, dry_run=dry_run)
     if not dry_run:
@@ -604,12 +625,20 @@ def install(
     return report
 
 
-def _check_env_file(path: Path, euid: int) -> None:
-    """launchd: ``serve --env-file`` fails closed, so refuse a file it would refuse."""
+def _check_launchd_auth(spec: ServiceSpec, euid: int, bind_host: str | None) -> None:
+    """launchd: refuse what ``serve`` would refuse at startup (file, tokens, bind)."""
     try:
-        read_env_file(path, TOKEN_ENV_DEFAULTS, euid=euid)
+        loaded = {}
+        if spec.env_file is not None:
+            loaded = read_env_file(spec.env_file, TOKEN_ENV_DEFAULTS, euid=euid)
+        auth = AuthConfig.from_env(
+            loaded, read_var="BALLASTD_READ_TOKEN", mutate_var="BALLASTD_MUTATE_TOKEN"
+        )
+        if bind_host is not None:
+            ensure_bind_allowed(bind_host, auth)
     except ConfigError as exc:
-        raise ServiceError(str(exc), invalid=True) from None
+        hint = "" if spec.env_file is not None else " (launchd: pass --env-file with the tokens)"
+        raise ServiceError(f"{exc}{hint}", invalid=True) from None
 
 
 def _register_systemd(spec: ServiceSpec, run: _Executor, *, enable: bool, start: bool) -> None:

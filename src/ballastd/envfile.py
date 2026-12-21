@@ -20,6 +20,7 @@ Syntax (strict; anything else is an error naming only the line number):
   not contain whitespace, quotes, ``\\``, ``$``, a backtick or control
   characters, and must not be empty;
 * each key may appear once, and only the daemon's token variables are allowed
+  (an unknown name is never echoed: a stray bare token may look like ``KEY=``)
   (``BALLASTD_READ_TOKEN`` / ``BALLASTD_MUTATE_TOKEN``, or the names given by
   ``--read-token-env`` / ``--mutate-token-env``).
 
@@ -95,8 +96,15 @@ def _open(path: Path) -> int:
         raise EnvFileError(f"--env-file {path} {reason}") from None
 
 
+def _unreadable(path: Path, exc: OSError) -> EnvFileError:
+    return EnvFileError(f"--env-file {path} cannot be read ({exc.strerror or exc.errno})")
+
+
 def _check_descriptor(fd: int, path: Path, euid: int) -> None:
-    info = os.fstat(fd)
+    try:
+        info = os.fstat(fd)
+    except OSError as exc:
+        raise _unreadable(path, exc) from None
     if not stat.S_ISREG(info.st_mode):
         raise EnvFileError(f"--env-file {path} is not a regular file")
     if info.st_uid != euid:
@@ -118,7 +126,10 @@ def _read(fd: int, path: Path) -> bytes:
     chunks: list[bytes] = []
     size = 0
     while True:
-        chunk = os.read(fd, MAX_ENV_FILE_BYTES + 1 - size)
+        try:
+            chunk = os.read(fd, MAX_ENV_FILE_BYTES + 1 - size)
+        except OSError as exc:
+            raise _unreadable(path, exc) from None
         if not chunk:
             return b"".join(chunks)
         chunks.append(chunk)
@@ -157,7 +168,8 @@ def parse_env_text(text: str, path: Path, allowed: Collection[str]) -> dict[str,
         if not sep or _KEY_RE.fullmatch(key) is None:
             raise EnvFileError(f"{where}: expected KEY=VALUE")
         if key not in allowed:
-            raise EnvFileError(f"{where}: {key} is not allowed here (allowed: {allowed_list})")
+            # Never echo the name: a bare base32/base64 token ("MZXW6===") parses as KEY=.
+            raise EnvFileError(f"{where}: variable is not allowed here (allowed: {allowed_list})")
         if key in values:
             raise EnvFileError(
                 f"{where}: {key} is set more than once (first on line {first_line[key]})"
