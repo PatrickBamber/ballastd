@@ -26,6 +26,7 @@ from ballastd.strict import (
     require_sequence,
 )
 from ballastd.topology import PoolKind
+from ballastd.workload import WorkloadDriver
 
 __all__ = [
     "AcquireRequest",
@@ -261,6 +262,7 @@ class AcquireResponse(StrictModel):
 
 class ProfileView(StrictModel):
     name: Identifier
+    driver: WorkloadDriver = "process"
     charges: FrozenMap[Identifier, ByteCount]
     argv: tuple[StrictStr, ...]
     startup_timeout_s: PositiveSeconds

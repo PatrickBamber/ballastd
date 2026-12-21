@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Annotated
+from typing import Annotated, Literal, Self
 
-from pydantic import BeforeValidator, Field, StrictStr, field_validator
+from pydantic import BeforeValidator, Field, StrictStr, field_validator, model_validator
 
 from ballastd.strict import (
     ByteCount,
@@ -19,9 +19,87 @@ from ballastd.strict import (
     require_sequence,
 )
 
-__all__ = ["LaunchSpec", "WorkloadSpec"]
+__all__ = ["LaunchSpec", "WorkloadDriver", "WorkloadSpec", "validate_docker_args"]
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+#: How one workload is started under the daemon's ``process`` driver:
+#: ``process``: a native argv process in its own delegated cgroup scope;
+#: ``docker``: ``docker run`` of a container (``argv[0]`` is the image) whose
+#: memory is accounted from the container's own cgroup.
+WorkloadDriver = Literal["process", "docker"]
+
+#: ``docker run`` flags whose effect ballastd owns: the container's name, its
+#: ``ballastd.*`` labels, its cgroup placement (outside the delegated subtree)
+#: and its lifecycle (detached, never auto-removed or restarted behind the
+#: ledger's back).
+_DOCKER_OWNED_FLAGS = frozenset(
+    {"--name", "--detach", "--rm", "--restart", "--label-file", "--cgroup-parent"}
+)
+#: Short ``docker run`` flags that take a value (the rest of a cluster is that value).
+_DOCKER_SHORT_VALUED = frozenset("aceGhlmpuvw")
+_LABEL_PREFIX = "ballastd."
+
+
+def validate_docker_args(args: tuple[str, ...]) -> tuple[str, ...]:
+    """Reject ``docker run`` options that would undermine ballastd's ownership.
+
+    Raises :class:`ValueError` for NUL bytes, a ``--`` separator (ballastd puts
+    its own before the image), ``--name``, ``-d``/``--detach``, ``--rm``,
+    ``--restart``, ``--label-file``, ``--cgroup-parent`` and any ``ballastd.*`` label, in every
+    spelling (``--flag=value``, ``-l value``, ``-lvalue`` and clusters such as
+    ``-itd``).
+    """
+    label_next = False
+    for arg in args:
+        if "\x00" in arg:
+            raise ValueError("docker_args entries must not contain NUL bytes")
+        if label_next:
+            label_next = False
+            _check_label(arg)
+        elif arg == "--":
+            raise ValueError("docker_args must not contain '--' (ballastd adds it before argv)")
+        elif arg.startswith("--"):
+            label_next = _check_long_flag(arg)
+        elif arg.startswith("-"):
+            label_next = _check_short_flags(arg)
+    if label_next:
+        raise ValueError("docker_args ends with a label flag that has no value")
+    return args
+
+
+def _check_long_flag(arg: str) -> bool:
+    """Check ``--flag[=value]``; ``True`` iff the next argument is a label."""
+    flag, eq, value = arg.partition("=")
+    if flag in _DOCKER_OWNED_FLAGS:
+        raise ValueError(f"docker_args must not set {flag}: ballastd owns it")
+    if flag != "--label":
+        return False
+    if eq:
+        _check_label(value)
+        return False
+    return True
+
+
+def _check_short_flags(arg: str) -> bool:
+    """Check a short-flag cluster (``-it``, ``-p8000:8000``); ``True`` iff a label follows."""
+    for index, flag in enumerate(arg[1:], start=2):
+        if flag == "d":
+            raise ValueError("docker_args must not set -d: ballastd owns it")
+        if flag in _DOCKER_SHORT_VALUED:
+            value = arg[index:].removeprefix("=")
+            if flag != "l":
+                return False
+            if value:
+                _check_label(value)
+                return False
+            return True
+    return False
+
+
+def _check_label(label: str) -> None:
+    if label.startswith(_LABEL_PREFIX):
+        raise ValueError(f"docker_args must not set {_LABEL_PREFIX}* labels: ballastd owns them")
 
 
 def _argv(value: object) -> object:
@@ -39,6 +117,10 @@ class LaunchSpec(StrictModel):
     env: FrozenMap[NonEmptyStr, StrictStr] = Field(default_factory=dict)
     """Extra environment variables layered over the daemon's minimal base environment."""
     cwd: NonEmptyStr | None = None
+    driver: WorkloadDriver = "process"
+    """Set from :attr:`WorkloadSpec.driver`, so the launching driver sees it."""
+    docker_args: Annotated[tuple[NonEmptyStr, ...], BeforeValidator(require_sequence)] = ()
+    """``docker run`` options placed before the image (``driver = "docker"`` only)."""
 
     @field_validator("argv")
     @classmethod
@@ -68,11 +150,24 @@ class LaunchSpec(StrictModel):
             raise ValueError("cwd must not contain NUL or control characters")
         return cwd
 
+    @field_validator("docker_args")
+    @classmethod
+    def _valid_docker_args(cls, args: tuple[str, ...]) -> tuple[str, ...]:
+        return validate_docker_args(args)
+
+    @model_validator(mode="after")
+    def _docker_args_need_docker(self) -> Self:
+        if self.docker_args and self.driver != "docker":
+            raise ValueError('docker_args requires driver = "docker"')
+        return self
+
 
 class WorkloadSpec(StrictModel):
     """A declarative workload profile from configuration."""
 
     name: Identifier
+    driver: WorkloadDriver = "process"
+    """``process`` (native, default) or ``docker`` (``launch.argv[0]`` is the image)."""
     launch: LaunchSpec
     charges: NonEmptyFrozenMap[Identifier, ByteCount]
     """Declared peak memory per memory domain, in bytes (or IEC strings such as ``"16GiB"``)."""
@@ -80,3 +175,23 @@ class WorkloadSpec(StrictModel):
     stop_grace_s: PositiveSeconds = 30.0
     ttl_s: PositiveSeconds | None = None
     idle_ttl_s: PositiveSeconds | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _launch_inherits_driver(cls, data: object) -> object:
+        """Hand the workload's ``driver`` to its launch spec (one source of truth)."""
+        if not isinstance(data, Mapping):
+            return data
+        driver = data.get("driver", "process")
+        launch = data.get("launch")
+        if isinstance(launch, LaunchSpec) and "driver" not in launch.model_fields_set:
+            launch = LaunchSpec.model_validate({**launch.model_dump(), "driver": driver})
+        elif isinstance(launch, Mapping) and "driver" not in launch:
+            launch = {**launch, "driver": driver}
+        return {**data, "launch": launch}
+
+    @model_validator(mode="after")
+    def _driver_matches_launch(self) -> Self:
+        if self.launch.driver != self.driver:
+            raise ValueError("launch.driver must match the workload's driver")
+        return self
