@@ -260,6 +260,11 @@ def serve(
         _fail(EXIT_INVALID, "invalid_argument", "--demo and --fake are mutually exclusive")
     cfg = _load_config_or_exit(config_path)
     driver: DriverKind = "demo" if demo else "fake" if fake else cfg.daemon.driver
+    if driver in ("process", "demo"):
+        try:
+            hostos.require_linux(f"the {driver!r} driver (`ballast serve`)")
+        except PlatformUnsupportedError as exc:
+            _unsupported(exc)
     socket_path = uds or (Path(cfg.api.uds) if cfg.api.uds else None)
     if no_tcp and socket_path is None:
         _fail(EXIT_INVALID, "invalid_argument", "--no-tcp requires --uds")
@@ -550,10 +555,18 @@ class _LeaseSession:
         self.child: subprocess.Popen[bytes] | None = None
         self.received: list[int] = []
 
+    def _signal_child(self, signum: int) -> None:
+        if self.child is None or self.child.poll() is not None:
+            return
+        if hostos.is_windows():
+            # Popen.send_signal only knows SIGTERM/CTRL_* there; SIGINT raises ValueError.
+            self.child.terminate()
+        else:
+            self.child.send_signal(signum)
+
     def _forward(self, signum: int, _frame: object) -> None:
         self.received.append(signum)
-        if self.child is not None and self.child.poll() is None:
-            self.child.send_signal(signum)
+        self._signal_child(signum)
         self.stop_holding.set()
 
     def _lost(self) -> None:
@@ -584,8 +597,8 @@ class _LeaseSession:
             click.echo(f"ballast run: cannot execute {command[0]!r}: {exc}", err=True)
             return EXIT_NOT_EXECUTABLE
         # A signal or renewal failure can land inside Popen, before child is assigned.
-        if self.stop_holding.is_set() and self.child.poll() is None:
-            self.child.send_signal(self.received[0] if self.received else signal.SIGTERM)
+        if self.stop_holding.is_set():
+            self._signal_child(self.received[0] if self.received else signal.SIGTERM)
         rc = self.child.wait()
         return 128 - rc if rc < 0 else rc
 
@@ -1025,6 +1038,8 @@ def _require_service_host(as_json: bool = False) -> None:
 def _service_fail(exc: Exception, as_json: bool) -> NoReturn:
     from ballastd.service import ServiceError  # noqa: PLC0415
 
+    if isinstance(exc, PlatformUnsupportedError):
+        _unsupported(exc, as_json=as_json)
     invalid = isinstance(exc, ServiceError) and exc.invalid
     code = "invalid_argument" if invalid else "service_failed"
     _fail(EXIT_INVALID if invalid else EXIT_FAILED, code, str(exc), as_json=as_json)
@@ -1143,7 +1158,7 @@ def service_print(
     try:
         spec, _ = _service_spec(platform_name, scope, config_path, host, port, executable, env_file)
         data = render(spec)
-    except ServiceError as exc:
+    except (ServiceError, PlatformUnsupportedError) as exc:
         _service_fail(exc, False)
     click.echo(data.decode("utf-8"), nl=False)
 
@@ -1185,7 +1200,7 @@ def service_install(
         )
         if not dry_run:  # wrong host or privileges beat a missing config
             svc.preflight(spec.platform, spec.scope, paths.unit, force=force)
-    except svc.ServiceError as exc:
+    except (svc.ServiceError, PlatformUnsupportedError) as exc:
         _service_fail(exc, as_json)
     notes: list[str] = []
     if spec.config.is_file():
@@ -1213,7 +1228,7 @@ def service_install(
             runner=svc.run_command,
             user_name=user_name,
         )
-    except (svc.ServiceError, OSError) as exc:
+    except (svc.ServiceError, PlatformUnsupportedError, OSError) as exc:
         _service_fail(exc, as_json)
     report.notes[:0] = notes
     _emit(as_json, report.to_json(), lambda: _human_service(report.to_json()))
@@ -1239,7 +1254,7 @@ def service_uninstall(scope: str, platform_name: str, dry_run: bool, as_json: bo
             dry_run=dry_run,
             runner=svc.run_command,
         )
-    except (svc.ServiceError, OSError) as exc:
+    except (svc.ServiceError, PlatformUnsupportedError, OSError) as exc:
         _service_fail(exc, as_json)
     _emit(as_json, report.to_json(), lambda: _human_service(report.to_json()))
 
@@ -1257,7 +1272,7 @@ def service_status(scope: str, platform_name: str, as_json: bool) -> None:
         platform = svc.resolve_platform(platform_name)
         path = svc.service_paths(platform, scope).unit  # type: ignore[arg-type]
         report = svc.status(platform, scope, path, runner=svc.run_command)  # type: ignore[arg-type]
-    except svc.ServiceError as exc:
+    except (svc.ServiceError, PlatformUnsupportedError) as exc:
         _service_fail(exc, as_json)
     _emit(as_json, report.to_json(), lambda: _human_service(report.to_json()))
     if not report.state.get("running"):
