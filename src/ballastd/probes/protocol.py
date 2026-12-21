@@ -57,11 +57,11 @@ __all__ = [
     "MemoryPressure",
     "PressureProbe",
     "PressureStall",
-    "ProcessUsageProbe",
     "RefaultCounters",
     "RefaultProbe",
     "ScopeMemory",
     "ScopeState",
+    "TargetProbe",
     "WorkloadUsage",
     "WorkloadUsageProbe",
 ]
@@ -262,11 +262,26 @@ class WorkloadUsageProbe(Protocol):
 
 
 @runtime_checkable
-class ProcessUsageProbe(Protocol):
-    def read_process_usage(self, pid: int, start_time_ticks: int) -> int:
-        """Host memory only this process instance accounts for.
+class TargetProbe(Protocol):
+    """Identity and memory of what a reservation names: a cgroup or one process.
 
-        Raises :class:`~ballastd.errors.ScopeGone` once that instance has ended.
+    Paths and PIDs are reused; a cgroup's inode and a process's start time tell
+    the instance that was named from a later one.
+    """
+
+    def read_cgroup_inode(self, cgroup_path: str) -> int: ...
+
+    def read_start_time(self, pid: int) -> int: ...
+
+    def group_of_pid(self, pid: int) -> str | None:
+        """The cgroup ``pid`` is in now, or ``None`` if there is no such process."""
+        ...
+
+    def read_process_usage(self, pid: int, start_time_ticks: int) -> int:
+        """Host memory attributable to this process instance alone.
+
+        Raises :class:`~ballastd.errors.ScopeGone` once that instance has ended,
+        and :class:`~ballastd.errors.ProbeError` if its memory cannot be read.
         """
         ...
 

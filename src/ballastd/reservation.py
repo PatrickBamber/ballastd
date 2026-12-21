@@ -86,6 +86,8 @@ class CgroupTarget(StrictModel):
 
     kind: Literal["cgroup"] = "cgroup"
     cgroup_path: CgroupPath
+    cgroup_inode: Annotated[int, Strict(), Field(ge=1, le=MAX_BYTES)]
+    """Tells the cgroup from a later one at the same path."""
 
 
 class PidTarget(StrictModel):

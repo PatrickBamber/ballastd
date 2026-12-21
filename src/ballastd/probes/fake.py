@@ -47,6 +47,11 @@ class FakeProbe:
     gpu_processes: tuple[GpuProcessMemory, ...] = ()
     pid_groups: dict[int, str] = field(default_factory=dict)
     """pid -> cgroup path; a pid absent here no longer exists."""
+    start_times: dict[int, int] = field(default_factory=dict)
+    """pid -> start time in ticks (default 1)."""
+    inodes: dict[str, int] = field(default_factory=dict)
+    """cgroup path -> inode (default 1)."""
+    process_usage: dict[int, int] = field(default_factory=dict)
 
     def read_meminfo(self) -> MemInfo:
         return self.meminfo
@@ -65,6 +70,19 @@ class FakeProbe:
 
     def group_of_pid(self, pid: int) -> str | None:
         return self.pid_groups.get(pid)
+
+    def read_cgroup_inode(self, cgroup_path: str) -> int:
+        return self.inodes.get(cgroup_path, 1)
+
+    def read_start_time(self, pid: int) -> int:
+        if pid not in self.pid_groups:
+            raise ScopeGone(f"process {pid} no longer exists")
+        return self.start_times.get(pid, 1)
+
+    def read_process_usage(self, pid: int, start_time_ticks: int) -> int:
+        if self.read_start_time(pid) != start_time_ticks:
+            raise ScopeGone(f"process {pid} no longer exists")
+        return self.process_usage.get(pid, 0)
 
     def discover_dmem_regions(self) -> tuple[DmemRegion, ...]:
         return self.dmem

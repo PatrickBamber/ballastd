@@ -159,17 +159,19 @@ _RESERVATION_FIELDS = (
 _INSERT_RESERVATION = (
     "INSERT INTO reservations (reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s,"
     " created_at_ns, renewed_at_ns, expires_at_ns, revision,"
-    " target_cgroup, target_pid, target_start)"
-    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    " target_cgroup, target_inode, target_pid, target_start)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _SELECT_RESERVATION = (
     "SELECT reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s, created_at_ns,"
-    " renewed_at_ns, expires_at_ns, revision, target_cgroup, target_pid, target_start"
+    " renewed_at_ns, expires_at_ns, revision,"
+    " target_cgroup, target_inode, target_pid, target_start"
     " FROM reservations WHERE reservation_id = ?"
 )
 _SELECT_RESERVATIONS = (
     "SELECT reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s, created_at_ns,"
-    " renewed_at_ns, expires_at_ns, revision, target_cgroup, target_pid, target_start"
+    " renewed_at_ns, expires_at_ns, revision,"
+    " target_cgroup, target_inode, target_pid, target_start"
     " FROM reservations ORDER BY created_at_ns, reservation_id"
 )
 
@@ -749,8 +751,8 @@ class StateStore:
                 return current
             with _wrapped(f"updating reservation {reservation_id}"):
                 cur = self._live().execute(
-                    "UPDATE reservations SET target_cgroup = ?, target_pid = ?, target_start = ?,"
-                    " revision = ? WHERE reservation_id = ? AND revision = ?",
+                    "UPDATE reservations SET target_cgroup = ?, target_inode = ?, target_pid = ?,"
+                    " target_start = ?, revision = ? WHERE reservation_id = ? AND revision = ?",
                     (
                         *_target_columns(updated),
                         updated.revision,
@@ -904,18 +906,22 @@ def _read_reservations(conn: sqlite3.Connection) -> tuple[Reservation, ...]:
     return tuple(_reservation_from_row(r) for r in rows)
 
 
-def _target_columns(reservation: Reservation) -> tuple[str | None, int | None, int | None]:
+def _target_columns(
+    reservation: Reservation,
+) -> tuple[str | None, int | None, int | None, int | None]:
     target = reservation.target
     if isinstance(target, PidTarget):
-        return None, target.pid, target.start_time_ticks
-    return None if target is None else target.cgroup_path, None, None
+        return None, None, target.pid, target.start_time_ticks
+    if target is None:
+        return None, None, None, None
+    return target.cgroup_path, target.cgroup_inode, None, None
 
 
 def _reservation_from_row(row: tuple[object, ...]) -> Reservation:
-    *fields, cgroup, pid, start = row
+    *fields, cgroup, inode, pid, start = row
     target: dict[str, object] | None = None
     if cgroup is not None:
-        target = {"kind": "cgroup", "cgroup_path": cgroup}
+        target = {"kind": "cgroup", "cgroup_path": cgroup, "cgroup_inode": inode}
     elif pid is not None:
         target = {"kind": "pid", "pid": pid, "start_time_ticks": start}
     try:

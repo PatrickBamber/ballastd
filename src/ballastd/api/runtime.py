@@ -21,7 +21,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -123,7 +122,7 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
         gpu_processes=nvidia if needs_gpu else None,
         cgroup_of=cgroups.group_of_pid,
         shared_gpus=SharedGpuUsage(nvidia, nvidia, cgroups.group_of_pid),
-        processes=cgroups,
+        targets=cgroups,
     )
     guard = ThrashGuard(proc, proc) if config.daemon.psi_guard else None
     native = ProcessDriver(parent=concrete_cgroup_parent(config.daemon), probe=cgroups)
@@ -170,11 +169,14 @@ class DaemonRuntime:
         self.components: Components | None = None
         self.recovery: RecoveryReport | None = None
         self.migration: MigrationReport | None = None
-        self.last_sweep_ok: float | None = None
-        self.last_sweep_error: str | None = None
         self.last_reap_error: str | None = None
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
+
+    @property
+    def orchestrator_or_none(self) -> Orchestrator | None:
+        """The engine, or ``None`` before the daemon started (``/ready`` must answer then)."""
+        return self._orchestrator
 
     @property
     def orchestrator(self) -> Orchestrator:
@@ -296,7 +298,6 @@ class DaemonRuntime:
         self._store = store
         self._orchestrator = orchestrator
         self.recovery = report
-        self.last_sweep_ok = time.monotonic()  # recovery ran a successful sweep
         for rid, why in report.dropped_reservations:
             log.warning("recovery: dropped reservation %s (%s)", rid, why)
         for action in report.actions:
@@ -324,14 +325,9 @@ class DaemonRuntime:
             try:
                 await self.orchestrator.sweep()
             except BallastError as exc:
-                self.last_sweep_error = f"{type(exc).__name__}: {exc}"
                 log.warning("probe sweep failed: %s", exc)
-            except Exception as exc:  # a crashed loop must be visible, not silent
-                self.last_sweep_error = f"{type(exc).__name__}: {exc}"
+            except Exception:  # visible as the orchestrator's last_sweep_error, too
                 log.exception("probe sweep crashed")
-            else:
-                self.last_sweep_ok = time.monotonic()
-                self.last_sweep_error = None
             await self._sleep(interval)
 
     async def _reap_loop(self, reaper: Reaper) -> None:

@@ -13,6 +13,7 @@ import tomllib
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from ballastd.config import DEFAULT_PORT, DaemonConfig
@@ -301,10 +302,10 @@ def calibrate(
         with suppress(BallastError):
             psi.append(pressure.read_memory_pressure().some.avg10)
         if cgroup is not None and shared_gpus is not None:
-            on_gpu = shared_gpus.read()
+            # Memory that moves between the two reads must not count in both.
+            on_gpu, memory = shared_gpus.around(partial(groups.read_scope_memory, cgroup))
             gpu_problem = gpu_problem or on_gpu.problem
-            working_set = groups.read_scope_memory(cgroup).working_set
-            seen_use.append((working_set, on_gpu.scope_bytes(cgroup)))
+            seen_use.append((memory.working_set, on_gpu.scope_bytes(cgroup)))
         if i + 1 < samples:
             sleep(interval_s)
     pools = []
