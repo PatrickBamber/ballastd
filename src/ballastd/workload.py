@@ -46,9 +46,16 @@ def validate_docker_args(args: tuple[str, ...]) -> tuple[str, ...]:
 
     Raises :class:`ValueError` for NUL bytes, a ``--`` separator (ballastd puts
     its own before the image), ``--name``, ``-d``/``--detach``, ``--rm``,
-    ``--restart``, ``--label-file``, ``--cgroup-parent`` and any ``ballastd.*`` label, in every
-    spelling (``--flag=value``, ``-l value``, ``-lvalue`` and clusters such as
-    ``-itd``).
+    ``--restart``, ``--label-file``, ``--cgroup-parent`` and any ``ballastd.*``
+    label, in every spelling (``--flag=value``, ``-l value``, ``-lvalue``,
+    ``-l=value`` and clusters such as ``-itd``).
+
+    Every token starting with ``-`` is checked as a flag. The only token
+    skipped as a value is the one after a bare ``-l``/``--label``, and that one
+    may not start with ``-``: whatever docker makes of an argument this
+    validator reads as a value, it cannot be a flag. (The reverse, a value
+    read here as a flag, only rejects more.) The driver also verifies the
+    created container's name, label, cgroup and lifecycle after launch.
     """
     label_next = False
     for arg in args:
@@ -56,6 +63,8 @@ def validate_docker_args(args: tuple[str, ...]) -> tuple[str, ...]:
             raise ValueError("docker_args entries must not contain NUL bytes")
         if label_next:
             label_next = False
+            if arg.startswith("-"):
+                raise ValueError(f"docker_args label value must not start with '-': {arg!r}")
             _check_label(arg)
         elif arg == "--":
             raise ValueError("docker_args must not contain '--' (ballastd adds it before argv)")
@@ -87,11 +96,11 @@ def _check_short_flags(arg: str) -> bool:
         if flag == "d":
             raise ValueError("docker_args must not set -d: ballastd owns it")
         if flag in _DOCKER_SHORT_VALUED:
-            value = arg[index:].removeprefix("=")
+            inline = arg[index:]
             if flag != "l":
                 return False
-            if value:
-                _check_label(value)
+            if inline:  # ``-lvalue`` or ``-l=value``: ``=`` consumes the value, even if empty
+                _check_label(inline.removeprefix("="))
                 return False
             return True
     return False

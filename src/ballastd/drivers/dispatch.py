@@ -11,14 +11,19 @@ it works the same after a daemon restart as in the process that launched it:
   the ``ballastd.workload_id`` label; its container id comes from the path.
   Containers this instance launched are remembered by identity.
 
-Anything else is foreign and fails closed. Native workloads never invoke the
-``docker`` CLI, except for reclaiming a launch this instance never saw, whose
-kind cannot be known (the runtime only builds this driver when a workload is
-configured with ``driver = "docker"``).
+Anything else is foreign and fails closed.
+
+The runtime always uses this driver in ``process`` mode, so a container keeps
+being managed after its profile is removed from the configuration. Native
+workloads never invoke the ``docker`` CLI: it runs only to launch a docker
+workload, to handle a container cgroup, or to reclaim a launch whose kind
+this instance never saw (after a restart), and then only if the CLI is
+installed. Without it, ballastd could never have created a container.
 """
 
 from __future__ import annotations
 
+import shutil
 import threading
 from collections.abc import Callable
 
@@ -33,12 +38,20 @@ __all__ = ["DispatchDriver"]
 
 
 class DispatchDriver:
-    def __init__(self, process: ProcessDriver, docker: Callable[[str], DockerDriver]) -> None:
+    def __init__(
+        self,
+        process: ProcessDriver,
+        docker: Callable[[str], DockerDriver],
+        *,
+        docker_installed: Callable[[], bool] = lambda: shutil.which("docker") is not None,
+    ) -> None:
         """``docker(ref)`` builds a driver for one container, by name or full id."""
         self.process = process
         self._docker = docker
+        self._docker_installed = docker_installed
         self._kinds: dict[str, WorkloadDriver] = {}
         self._containers: dict[ProcessIdentity, DockerDriver] = {}
+        self._reclaimers: dict[str, DockerDriver] = {}
         self._lock = threading.Lock()
 
     def scope_for(self, workload_id: str) -> str:
@@ -49,10 +62,13 @@ class DispatchDriver:
             self._kinds[workload_id] = spec.driver
         if spec.driver == "process":
             return self.process.launch(workload_id, spec)
-        container = self._docker(container_name(workload_id))
-        identity = container.launch(workload_id, spec)
+        identity = self._docker(container_name(workload_id)).launch(workload_id, spec)
+        container_id = container_id_of(identity.cgroup_path)
+        if container_id is None:  # pragma: no cover - DockerDriver.launch verified it
+            raise DriverError(f"unexpected container scope {identity.cgroup_path}")
         with self._lock:
-            self._containers[identity] = container
+            # Names can be reassigned (rename, remove + recreate); ids cannot.
+            self._containers[identity] = self._docker(container_id)
         return identity
 
     def _container(self, process: ProcessIdentity) -> DockerDriver | None:
@@ -106,8 +122,16 @@ class DispatchDriver:
         released = True
         if kind != "docker":
             released = self.process.reclaim_scope(workload_id)
-        if kind != "process":
-            released = self._docker(container_name(workload_id)).reclaim_scope(workload_id) and (
-                released
-            )
+        if kind == "docker" or (kind is None and self._docker_installed()):
+            with self._lock:
+                container = self._reclaimers.get(workload_id)
+                if container is None:
+                    # One driver per workload across polls: it remembers the cgroup.
+                    container = self._docker(container_name(workload_id))
+                    self._reclaimers[workload_id] = container
+            if container.reclaim_scope(workload_id):
+                with self._lock:
+                    self._reclaimers.pop(workload_id, None)
+            else:
+                released = False
         return released

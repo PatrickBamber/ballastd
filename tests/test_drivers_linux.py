@@ -1,3 +1,4 @@
+import json
 import subprocess
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -72,19 +73,42 @@ def test_systemd(probe: Mock, *, user: bool) -> None:
     assert d.is_drained(PROCESS)
 
 
+def info_result() -> subprocess.CompletedProcess[str]:
+    return result(
+        json.dumps(
+            {
+                "id": "c" * 64,
+                "name": "/job",
+                "labels": {"ballastd.workload_id": "job"},
+                "stop_signal": None,
+                "auto_remove": False,
+                "restart": {"Name": "no"},
+            }
+        )
+    )
+
+
 @pytest.mark.parametrize("existing", [True, False])
 def test_docker(probe: Mock, *, existing: bool) -> None:
     runner = Mock(return_value=result(CONTAINER))
     d = DockerDriver("job", probe=probe, runner=runner, existing=existing)
     assert isinstance(d, Driver)
-    assert d.launch("job", SPEC) == PROCESS
+    if existing:
+        assert d.launch("job", SPEC) == PROCESS
+    else:
+        # A new container is verified after launch: its own docker scope, name and label.
+        scoped = PROCESS.model_copy(update={"cgroup_path": f"/docker/{'c' * 64}"})
+        probe.identity.return_value = scoped
+        runner.side_effect = [result("c" * 64 + "\n"), result(CONTAINER), info_result()]
+        assert d.launch("job", SPEC) == scoped
+        runner.side_effect = None
+        probe.identity.return_value = PROCESS
     args = runner.call_args_list[0].args[0]
     if existing:
         assert args == ["docker", "start", "job"]
     else:
         assert args[-3:] == ["--", *SPEC.argv]
-    info = '{"id":"c1","name":"/job","labels":null,"stop_signal":""}'
-    runner.side_effect = [result(CONTAINER), result(info), result()]
+    runner.side_effect = [result(CONTAINER), info_result(), result()]
     d.request_stop(PROCESS)
     # A non-blocking stop signal: the engine, not docker, owns the grace period.
     assert runner.call_args.args[0] == ["docker", "kill", "--signal=SIGTERM", "job"]

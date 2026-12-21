@@ -452,7 +452,8 @@ def test_openapi_and_production_wiring(tmp_path: Path) -> None:
     assert expected <= set(spec["paths"])
     # Building production components is side-effect free (no cgroup is created here).
     components = build_components(cfg, "process")
-    assert type(components.driver).__name__ == "ProcessDriver"
+    # Always the dispatcher in process mode; native workloads never invoke docker.
+    assert type(components.driver).__name__ == "DispatchDriver"
     assert components.guard is not None
     assert not (tmp_path / "state").exists()
 
