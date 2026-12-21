@@ -17,6 +17,15 @@ from typing import Any
 from pydantic import ValidationError
 
 from ballastd.config import DaemonConfig, DaemonOptions, load_config
+from ballastd.delegation import (
+    SERVICE_UNIT,
+    SUPERVISOR_LEAF,
+    WORKLOADS_LEAF,
+    delegation_base,
+    read_self_cgroup,
+    resolve_auto,
+    service_cgroup,
+)
 from ballastd.errors import BallastError
 from ballastd.lease import validate_cgroup_path
 from ballastd.probes import HardwareDetector, HardwareReport
@@ -100,8 +109,8 @@ def describe_gpu(gpu: GpuMemory) -> str:
 
 
 _DELEGATION_HINT = (
-    "set [daemon] cgroup_parent to a cgroup subtree delegated to the daemon's user "
-    "(e.g. a systemd unit with Delegate=yes)"
+    'set [daemon] cgroup_parent = "auto" and run the daemon with `ballast service install` '
+    "(systemd Delegate=yes), or point it at a cgroup subtree delegated to the daemon's user"
 )
 
 
@@ -161,6 +170,76 @@ def _check_delegation(cgroup_root: Path, parent: str) -> DoctorCheck:  # noqa: P
     return check(CheckStatus.OK, f"{parent} will be created under writable {shown}")
 
 
+_AUTO_HINT = (
+    "install the daemon as a service with `ballast service install` (Delegate=yes), "
+    "or set an explicit cgroup_parent"
+)
+
+
+def _check_auto_delegation(  # noqa: PLR0911 - one return per diagnosis
+    cgroup_root: Path, proc_root: Path, uid: int
+) -> DoctorCheck:
+    """``cgroup_parent = "auto"``: check the delegated subtree the service gets.
+
+    Inside the service (e.g. ``GET /doctor``) this is the daemon's own cgroup;
+    from a shell it is the cgroup systemd creates for ``ballastd.service``.
+    """
+
+    def check(status: CheckStatus, detail: str) -> DoctorCheck:
+        return DoctorCheck("cgroup_delegation", status, detail)
+
+    try:
+        own = read_self_cgroup(proc_root)
+    except BallastError as exc:
+        return check(CheckStatus.WARN, f"auto: {exc}")
+    leaf = own.rpartition("/")[2]
+    if leaf in (SUPERVISOR_LEAF, SERVICE_UNIT):
+        try:
+            resolved = resolve_auto(cgroup_root, proc_root)
+        except BallastError as exc:
+            return check(CheckStatus.WARN, f"auto: {exc}")
+        return check(
+            CheckStatus.OK,
+            f"auto -> {resolved.parent} (delegated to the running daemon; "
+            "memory accounting available)",
+        )
+    expected = service_cgroup(uid)
+    parent = f"{expected}/{WORKLOADS_LEAF}"
+    directory = cgroup_root / expected.lstrip("/")
+    if directory.is_dir():
+        if not os.access(directory, os.W_OK | os.X_OK):
+            return check(
+                CheckStatus.WARN,
+                f"auto: {expected} exists but is not writable by this user (missing "
+                f"Delegate=yes?); {_AUTO_HINT}",
+            )
+        if "memory" not in (_words(directory / "cgroup.controllers") or []):
+            return check(
+                CheckStatus.WARN,
+                f"auto: the memory controller is not delegated to {expected}; {_AUTO_HINT}",
+            )
+        base = delegation_base(expected)
+        return check(
+            CheckStatus.OK,
+            f"auto -> {parent} ({base} is delegated to this user with memory accounting)",
+        )
+    slice_dir = directory.parent
+    if not slice_dir.is_dir():
+        slice_dir = slice_dir.parent  # app.slice appears with the first user app
+    shown = "/" + str(slice_dir.relative_to(cgroup_root)).removeprefix(".")
+    if not slice_dir.is_dir() or "memory" not in (_words(slice_dir / "cgroup.controllers") or []):
+        return check(
+            CheckStatus.WARN,
+            f"auto: no memory-capable systemd manager cgroup at {shown} for uid {uid}; "
+            + _AUTO_HINT,
+        )
+    return check(
+        CheckStatus.OK,
+        f"auto -> {parent} once {SERVICE_UNIT} runs (systemd delegates {expected}; "
+        f"{shown} offers memory accounting)",
+    )
+
+
 def _config_error(exc: BallastError | ValidationError) -> str:
     if isinstance(exc, ValidationError):
         first = exc.errors(include_url=False)[0]
@@ -214,6 +293,7 @@ def run_doctor(  # noqa: PLR0912 - a flat list of independent checks
     state_path: Path | None = None,
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
+    uid: int | None = None,
 ) -> DoctorReport:
     """Run every check. ``config`` (an already-loaded config, e.g. the daemon's own)
     takes precedence over ``config_path``."""
@@ -264,7 +344,11 @@ def run_doctor(  # noqa: PLR0912 - a flat list of independent checks
             checks.append(DoctorCheck("config", CheckStatus.FAIL, _config_error(exc)))
 
     options = cfg.daemon if cfg is not None else DaemonOptions()
-    if options.driver == "process":
+    if options.driver == "process" and options.cgroup_parent == "auto":
+        checks.append(
+            _check_auto_delegation(cgroup_root, proc_root, os.getuid() if uid is None else uid)
+        )
+    elif options.driver == "process":
         checks.append(_check_delegation(cgroup_root, options.cgroup_parent))
     else:
         checks.append(

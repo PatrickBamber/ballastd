@@ -1,0 +1,185 @@
+"""``ballast mcp config`` snippets, and backward compatibility of ``ballast mcp``."""
+
+from __future__ import annotations
+
+import json
+import tomllib
+from typing import Any
+
+import pytest
+from click.testing import CliRunner
+from hypothesis import given
+from hypothesis import strategies as st
+
+from ballastd import cli
+from ballastd.cli import EXIT_INVALID, main
+from ballastd.client import DaemonUnreachable
+from ballastd.mcp.clientconfig import CLIENTS, McpClient, McpTransport, render_snippet
+
+TRANSPORTS: tuple[McpTransport, ...] = ("stdio", "streamable-http")
+EXE = "/opt/ballast/bin/ballast"
+STDIO_ARGS = ["mcp", "--transport", "stdio", "--url", "http://127.0.0.1:7433"]
+
+
+def load(client: McpClient, transport: McpTransport, **kw: Any) -> dict[str, Any]:
+    snippet = render_snippet(client, transport, executable=EXE, **kw)
+    servers: dict[str, Any] = (
+        tomllib.loads(snippet.content)["mcp_servers"]
+        if snippet.format == "toml"
+        else json.loads(snippet.content)["mcpServers"]
+    )
+    return servers
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+@pytest.mark.parametrize("transport", TRANSPORTS)
+def test_every_snippet_parses_and_never_embeds_secrets(
+    client: McpClient, transport: McpTransport
+) -> None:
+    snippet = render_snippet(client, transport, executable=EXE)
+    assert snippet.format == ("toml" if client == "codex" else "json")
+    assert "BALLASTD_TOKEN" in snippet.content
+    server = load(client, transport)["ballastd"]
+    if transport == "stdio":
+        assert server["command"] == EXE
+        assert server["args"] == STDIO_ARGS
+    else:
+        assert server["url"] == "http://127.0.0.1:7433/mcp"
+    assert snippet.to_json()["content"] == snippet.content
+    unauthenticated = render_snippet(client, transport, executable=EXE, token_env=None)
+    assert "TOKEN" not in unauthenticated.content
+    assert "Authorization" not in unauthenticated.content
+
+
+def test_client_specific_forms() -> None:
+    claude = load("claude-code", "stdio")["ballastd"]
+    assert claude["type"] == "stdio"
+    assert claude["env"] == {"BALLASTD_TOKEN": "${BALLASTD_TOKEN:-}"}
+    claude_http = load("claude-code", "streamable-http")["ballastd"]
+    assert claude_http["type"] == "http"
+    assert claude_http["headers"] == {"Authorization": "Bearer ${BALLASTD_TOKEN:-}"}
+    cursor = load("cursor", "streamable-http")["ballastd"]
+    assert cursor["headers"] == {"Authorization": "Bearer ${env:BALLASTD_TOKEN}"}
+    assert load("cursor", "stdio")["ballastd"]["env"] == {"BALLASTD_TOKEN": "${env:BALLASTD_TOKEN}"}
+    codex = load("codex", "stdio")["ballastd"]
+    assert codex["env_vars"] == ["BALLASTD_TOKEN"]
+    assert load("codex", "streamable-http")["ballastd"] == {
+        "url": "http://127.0.0.1:7433/mcp",
+        "bearer_token_env_var": "BALLASTD_TOKEN",
+    }
+    assert load("generic", "streamable-http")["ballastd"]["type"] == "streamable-http"
+
+
+def test_custom_name_url_and_token_env() -> None:
+    servers = load(
+        "codex",
+        "stdio",
+        name="gpu-box",
+        url="https://127.0.0.1:9000/",
+        token_env="MY_TOKEN",  # noqa: S106
+    )
+    assert servers["gpu-box"]["args"][-1] == "https://127.0.0.1:9000"
+    assert servers["gpu-box"]["env_vars"] == ["MY_TOKEN"]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"name": "bad name"},
+        {"name": "x]\n[evil"},
+        {"name": ""},
+        {"token_env": "1X"},
+        {"token_env": "A-B"},
+        {"url": "ftp://x"},
+        {"url": "http://a b"},
+    ],
+)
+def test_invalid_inputs(kwargs: dict[str, str]) -> None:
+    with pytest.raises(ValueError, match="invalid"):
+        render_snippet("codex", "stdio", **kwargs)
+
+
+@given(st.text(st.characters(codec="utf-8"), min_size=1))
+def test_executable_is_escaped(executable: str) -> None:
+    for client in ("codex", "generic"):
+        snippet = render_snippet(client, "stdio", executable=executable)
+        if snippet.format == "toml":
+            assert (
+                tomllib.loads(snippet.content)["mcp_servers"]["ballastd"]["command"] == executable
+            )
+        else:
+            assert json.loads(snippet.content)["mcpServers"]["ballastd"]["command"] == executable
+
+
+# -- CLI -------------------------------------------------------------------------------
+
+
+def test_cli_mcp_config() -> None:
+    result = CliRunner().invoke(
+        main,
+        ["mcp", "config", "--client", "codex", "--transport", "streamable-http"],
+    )
+    assert result.exit_code == 0, result.output
+    assert tomllib.loads(result.stdout)["mcp_servers"]["ballastd"]["url"].endswith("/mcp")
+    assert "~/.codex/config.toml" in result.stderr
+    as_json = CliRunner().invoke(
+        main, ["mcp", "config", "--client", "claude-code", "--json", "--executable", EXE]
+    )
+    assert as_json.exit_code == 0, as_json.output
+    data = json.loads(as_json.stdout)
+    assert data["client"] == "claude-code"
+    assert json.loads(data["content"])["mcpServers"]["ballastd"]["command"] == EXE
+    no_token = CliRunner().invoke(main, ["mcp", "config", "--no-token"])
+    assert "TOKEN" not in no_token.stdout
+    bad = CliRunner().invoke(main, ["mcp", "config", "--name", "a b", "--json"])
+    assert bad.exit_code == EXIT_INVALID
+    assert json.loads(bad.stdout)["error"]["code"] == "invalid_argument"
+
+
+def test_cli_mcp_config_default_executable_is_absolute() -> None:
+    result = CliRunner().invoke(main, ["mcp", "config", "--client", "generic"])
+    command = json.loads(result.stdout)["mcpServers"]["ballastd"]["command"]
+    assert command == "ballast" or command.startswith("/")
+
+
+def test_cli_mcp_server_options_still_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``ballast mcp --transport ...`` (no subcommand) still runs the server."""
+    seen: list[str] = []
+
+    async def fake_stdio(server: object) -> None:
+        seen.append(type(server).__name__)
+
+    from ballastd.mcp import transports  # noqa: PLC0415
+
+    monkeypatch.setattr(transports, "run_stdio", fake_stdio)
+    result = CliRunner().invoke(
+        main, ["mcp", "--transport", "stdio", "--url", "http://127.0.0.1:1"]
+    )
+    assert result.exit_code == 0, result.output
+    assert seen == ["McpServer"]
+    refused = CliRunner().invoke(
+        main, ["mcp", "--transport", "streamable-http", "--host", "0.0.0.0"]
+    )
+    assert refused.exit_code == EXIT_INVALID
+    help_text = CliRunner().invoke(main, ["mcp", "--help"]).output
+    assert "--transport" in help_text
+    assert "config" in help_text
+
+
+@pytest.mark.parametrize("var", ["BALLAST_TOKEN", "BALLASTD_TOKEN"])
+def test_client_token_env_vars(monkeypatch: pytest.MonkeyPatch, var: str) -> None:
+    tokens: list[str | None] = []
+
+    class Recorder:
+        def __init__(self, url: str, *, uds: str | None, token: str | None, timeout: float):
+            tokens.append(token)
+
+        def call(self, *_: object) -> dict[str, Any]:
+            raise DaemonUnreachable("stop here")
+
+    monkeypatch.delenv("BALLAST_TOKEN", raising=False)
+    monkeypatch.delenv("BALLASTD_TOKEN", raising=False)
+    monkeypatch.setattr(cli, "BallastClient", Recorder)
+    CliRunner().invoke(main, ["plan", "w"], env={var: "t" * 16})
+    CliRunner().invoke(main, ["plan", "w"], env={var: ""})
+    assert tokens == ["t" * 16, None]
