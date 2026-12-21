@@ -29,6 +29,7 @@ from pathlib import Path
 
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed
 from ballastd.config import DEFAULT_PORT, DaemonConfig, DriverKind, concrete_cgroup_parent
+from ballastd.drivers.docker import container_id_of
 from ballastd.drivers.protocol import Driver
 from ballastd.errors import BallastError
 from ballastd.lifecycle import WorkloadState
@@ -98,6 +99,8 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
         host = SyntheticHost(topology, demo.is_alive)
         host.bind_boot(boot_id)
         return Components(demo, host, host, boot_id)
+    from ballastd.drivers.dispatch import DispatchDriver  # noqa: PLC0415
+    from ballastd.drivers.docker import DockerDriver  # noqa: PLC0415
     from ballastd.drivers.process import ProcessDriver  # noqa: PLC0415
 
     cgroups = CgroupV2Probe()
@@ -116,13 +119,9 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
     )
     guard = ThrashGuard(proc, proc) if config.daemon.psi_guard else None
     native = ProcessDriver(parent=concrete_cgroup_parent(config.daemon), probe=cgroups)
-    workload_driver: Driver = native
-    if any(w.driver == "docker" for w in config.workloads):
-        # Only then may the daemon need the docker CLI; native-only hosts never call it.
-        from ballastd.drivers.dispatch import DispatchDriver  # noqa: PLC0415
-        from ballastd.drivers.docker import DockerDriver  # noqa: PLC0415
-
-        workload_driver = DispatchDriver(native, lambda ref: DockerDriver(ref, probe=cgroups))
+    # Always dispatch, so a container outlives the removal of its profile; native
+    # workloads never invoke the docker CLI (see DispatchDriver).
+    workload_driver = DispatchDriver(native, lambda ref: DockerDriver(ref, probe=cgroups))
     return Components(
         workload_driver,
         sweeper,
@@ -237,15 +236,12 @@ class DaemonRuntime:
             for lease in leases
         ):
             raise RecoveryBlocked("unbound legacy launch has no recorded scope")
-        # A docker workload's scope is its container's cgroup, outside the parent.
-        containers = {w.name for w in self.config.workloads if w.driver == "docker"}
+        # A docker workload's scope is its container's cgroup, outside the parent;
+        # it is recognised by path, so it does not depend on the current profiles.
         if driver == "process" and any(
             lease.process is not None
             and lease.process.cgroup_path.rpartition("/")[0] != parent
-            and (
-                (record := store.get_workload(lease.workload_id)) is None
-                or record.spec_name not in containers
-            )
+            and container_id_of(lease.process.cgroup_path) is None
             for lease in leases
         ):
             raise RecoveryBlocked("active scope outside configured cgroup_parent")

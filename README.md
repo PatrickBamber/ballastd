@@ -134,8 +134,8 @@ labelled `ballastd.workload_id`, reads its memory from the container's own cgrou
 signal, kills it after `stop_grace_s`, and removes it once release is verified.
 `docker_args` may not set `--name`, `-d`/`--detach`, `--rm`, `--restart`,
 `--cgroup-parent`, `--label-file` or `ballastd.*` labels. The daemon's user
-needs access to the docker socket; hosts without docker workloads never call
-the docker CLI. Pre-pull images: `docker run` (including any pull) is bounded
+needs access to the docker socket; native workloads never call the docker CLI,
+and a running container stays managed even if its profile is removed. Pre-pull images: `docker run` (including any pull) is bounded
 at 15 minutes.
 
 ```toml

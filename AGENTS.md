@@ -52,8 +52,11 @@ All must pass with zero warnings before committing. Verification runbook:
 - Drivers launch argv only; there is no shell mode.
 - A `docker` workload's scope is its container cgroup (outside `cgroup_parent`); only
   containers labelled `ballastd.workload_id` are ever stopped or removed, `docker_args`
-  never sets name/detach/rm/restart/cgroup-parent/`ballastd.*` labels, and the docker
-  CLI is never invoked unless a configured workload uses `driver = "docker"`.
+  never sets name/detach/rm/restart/cgroup-parent/`ballastd.*` labels, and a container is
+  removed only after it exited and its cgroup is released. `process` mode always uses
+  `DispatchDriver` (a container outlives its profile's removal), but native workloads never
+  invoke the docker CLI: only docker launches, container cgroups, or reclaiming an
+  unknown-kind launch with the CLI installed do.
 - Tests never touch host services: use `fake`/`demo` drivers, temp dirs, loopback, marker-tagged children.
 - No personal paths, LAN/VPN IPs, secrets or org names in tracked files.
 - `cgroup_parent = "auto"` is resolved (and the subtree prepared) before the runtime

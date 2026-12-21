@@ -167,12 +167,27 @@ def test_docker_args_require_the_docker_driver() -> None:
         ("--label",),
         ("--",),
         ("a\x00b",),
+        # Regressions: an inline ``=`` consumes the label value, even when empty ...
+        ("-l=", "--rm"),
+        ("-il=", "--rm"),
+        ("-l=", "-d"),
+        # ... and a value-taking flag can never hide a forbidden flag after it.
+        ("-h", "-l", "--rm"),
+        ("--entrypoint", "--label", "--rm"),
+        ("-l", "--name=x"),
+        ("--label", "-d"),
+        ("-l", "-itd"),
         "--gpus all",
     ],
 )
 def test_docker_args_reject_owned_flags(bad: object) -> None:
     with pytest.raises(ValidationError):
         LaunchSpec.model_validate({"argv": ["img"], "driver": "docker", "docker_args": bad})
+
+
+def test_inline_empty_label_value_consumes_nothing() -> None:
+    assert validate_docker_args(("-l=", "--gpus", "all")) == ("-l=", "--gpus", "all")
+    assert validate_docker_args(("-il=", "-p", "1:1")) == ("-il=", "-p", "1:1")
 
 
 def test_docker_args_accept_gpu_port_volume_flags() -> None:
@@ -260,6 +275,8 @@ class Container:
     stop_signal: str = ""
     ignores_signal: bool = False
     """Ignore the graceful stop signal (only ``docker kill`` ends it)."""
+    auto_remove: bool = False
+    restart: str = "no"
 
 
 @dataclass
@@ -273,6 +290,7 @@ class DockerHost(FakeProbe):
     path_usage: dict[str, int] = field(default_factory=dict)
     pinned: set[str] = field(default_factory=set)
     rm_fails: bool = False
+    port_taken: bool = False
     capacity: int = 64 * GIB
     _next: int = 4000
 
@@ -323,13 +341,32 @@ class DockerHost(FakeProbe):
         return subprocess.CompletedProcess(argv, code, out, err)
 
     def _run(self, args: list[str]) -> tuple[int, str, str]:
-        name = args[args.index("--name") + 1]
+        # Like docker's flag parser: options stop at ``--``, and the last one wins.
+        opts = args[: args.index("--")]
+        name = [opts[i + 1] for i, a in enumerate(opts) if a == "--name"][-1]
         if name in self.containers:
-            return 125, "", f'Conflict. The container name "/{name}" is already in use'
-        labels = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "--label")
+            return (
+                125,
+                "",
+                (
+                    f'docker: Error response from daemon: Conflict. The container name "/{name}" '
+                    'is already in use by container "0123". You have to remove (or rename) it.'
+                ),
+            )
+        labels = dict(opts[i + 1].split("=", 1) for i, a in enumerate(opts) if a == "--label")
         self._next += 1
         c = Container(f"{self._next:064x}", name, self._next, labels, args)
+        c.auto_remove = "--rm" in opts
+        c.restart = next((a.split("=", 1)[1] for a in opts if a.startswith("--restart=")), "no")
         self.containers[name] = c
+        if self.port_taken:
+            c.status, c.pid = "created", 0  # created, but starting it failed
+            return (
+                125,
+                "",
+                "Error starting userland proxy: listen tcp4 0.0.0.0:8000: bind: "
+                + ("address already in use"),
+            )
         scope = self.scope(c)
         self.pid_groups[c.pid] = scope
         self.populated[scope] = True
@@ -352,6 +389,8 @@ class DockerHost(FakeProbe):
                 "name": "/" + c.name,
                 "labels": c.labels or None,
                 "stop_signal": c.stop_signal or None,  # docker omits an unset one
+                "auto_remove": c.auto_remove,
+                "restart": {"Name": c.restart, "MaximumRetryCount": 0},
             }
         return 0, json.dumps(out), ""
 
@@ -420,9 +459,13 @@ def native_mock() -> Mock:
     return process
 
 
-def dispatch(host: DockerHost, process: Mock | None = None) -> DispatchDriver:
+def dispatch(
+    host: DockerHost, process: Mock | None = None, *, installed: bool = True
+) -> DispatchDriver:
     return DispatchDriver(
-        cast(ProcessDriver, process or native_mock()), lambda ref: docker(host, ref)
+        cast(ProcessDriver, process or native_mock()),
+        lambda ref: docker(host, ref),
+        docker_installed=lambda: installed,
     )
 
 
@@ -431,7 +474,12 @@ def dispatch(host: DockerHost, process: Mock | None = None) -> DispatchDriver:
 
 def test_container_names_and_scope_ids() -> None:
     assert container_name("vllm-0123456789ab") == "ballastd-vllm-0123456789ab"
-    assert container_name("a:b") == "ballastd-a_b"
+    # Injective over every valid workload id, although docker names forbid ``:``.
+    names = {container_name(w) for w in ("a:b", "a_b", "a_.b", "a__b", "a:_b", "a_:b", "a::b")}
+    assert len(names) == 7
+    assert container_name("a:b") == "ballastd-a_.b"
+    with pytest.raises(DriverError):
+        container_name("a@b")  # a valid driver target, but not a docker name
     cid = "ab" * 32
     assert container_id_of(f"/system.slice/docker-{cid}.scope") == cid
     assert container_id_of(f"/docker/{cid}") == cid
@@ -481,6 +529,44 @@ def test_docker_launch_refuses_a_foreign_name_and_bad_args(host: DockerHost) -> 
     assert "ballastd-x" not in host.containers
 
 
+@pytest.mark.parametrize(
+    ("smuggled", "why"),
+    [
+        (("--name", "evil"), "name or label"),
+        (("--label", f"{WORKLOAD_LABEL}=other"), "name or label"),
+        (("--rm",), "removed or restarted"),
+        (("--restart=always",), "removed or restarted"),
+    ],
+)
+def test_launch_verifies_the_created_container(
+    host: DockerHost, monkeypatch: pytest.MonkeyPatch, smuggled: tuple[str, ...], why: str
+) -> None:
+    """Defence in depth: even with the validator bypassed, a container docker
+    created differently from what ballastd asked for is removed, never adopted."""
+    monkeypatch.setattr("ballastd.drivers.docker.validate_docker_args", lambda args: args)
+    spec = LaunchSpec.model_construct(
+        argv=("img",), env={}, cwd=None, driver="docker", docker_args=smuggled
+    )
+    run_flags = ["--detach", "--name", "ballastd-w", "--label", f"{WORKLOAD_LABEL}=w"]
+    with pytest.raises(DriverError, match=why):
+        docker(host, "ballastd-w").launch("w", spec)
+    # ballastd's own options precede docker_args, so they stay options.
+    assert host.calls[0][2:7] == run_flags
+    assert host.containers == {}
+
+
+def test_port_conflict_is_not_a_name_conflict(host: DockerHost) -> None:
+    """Regression: "address already in use" left a created container behind."""
+    host.port_taken = True
+    d = dispatch(host)
+    with pytest.raises(DriverError) as caught:
+        d.launch("vllm-1", docker_spec("vllm", GIB).launch)
+    assert not isinstance(caught.value, LaunchRejected)
+    assert host.containers["ballastd-vllm-1"].status == "created"
+    assert d.reclaim_scope("vllm-1")  # what the engine does after a non-rejected failure
+    assert "ballastd-vllm-1" not in host.containers
+
+
 def test_docker_run_may_pull_for_longer(host: DockerHost) -> None:
     seen: list[float] = []
 
@@ -525,6 +611,14 @@ def test_request_stop_uses_the_image_stop_signal(host: DockerHost) -> None:
     assert d.exit_status(process) is not None
 
 
+def test_lowercase_stop_signal_is_accepted(host: DockerHost) -> None:
+    d = docker(host, "ballastd-w")
+    process = d.launch("w", docker_spec("w", GIB).launch)
+    host.containers["ballastd-w"].stop_signal = "sigusr1"
+    d.request_stop(process)
+    assert host.calls[-1] == ["docker", "kill", "--signal=SIGUSR1", "ballastd-w"]
+
+
 def test_release_verification_after_container_removal(host: DockerHost) -> None:
     d = docker(host, "ballastd-w")
     process = d.launch("w", docker_spec("w", GIB).launch)
@@ -554,19 +648,53 @@ def test_reclaim_scope(host: DockerHost) -> None:
     d = docker(host, "ballastd-w")
     assert d.reclaim_scope("w")  # nothing there
     process = d.launch("w", docker_spec("w", GIB).launch)
+    cid = host.containers["ballastd-w"].id
     assert d.reclaim_scope("w")
-    assert host.calls[-2] == ["docker", "rm", "--force", "ballastd-w"]
+    # Killed first, removed by immutable id only after the cgroup was released.
+    verbs = [c[1:] for c in host.calls if c[1] in ("kill", "rm")]
+    assert verbs == [["kill", cid], ["rm", cid]]
     assert "ballastd-w" not in host.containers
     assert not d.is_alive(process)
     assert d.is_drained(process)
-    # A container that survives removal, or a cgroup that still pins pages, fails closed.
+    # A container that survives removal fails closed, and is retried.
     d.launch("w", docker_spec("w", GIB).launch)
     host.rm_fails = True
     assert not d.reclaim_scope("w")
     host.rm_fails = False
-    host.pinned.add(DockerHost.scope(host.containers["ballastd-w"]))
-    assert not d.reclaim_scope("w")
+    assert d.reclaim_scope("w")
+
+
+def test_reclaim_keeps_the_container_while_its_cgroup_is_pinned(host: DockerHost) -> None:
+    """Regression: removing first made poll 2 see no container and report success."""
+    d = docker(host, "ballastd-w")
+    d.launch("w", docker_spec("w", GIB).launch)
+    container = host.containers["ballastd-w"]
+    scope = DockerHost.scope(container)
+    host.pinned.add(scope)
+    for _ in range(3):  # every poll: killed, but the scope still pins pages
+        assert not d.reclaim_scope("w")
+        assert "ballastd-w" in host.containers  # the retry anchor stays
+        assert container.status == "exited"
+    assert not any(c[1] == "rm" for c in host.calls)
+    # A fresh driver (no memory of the PID's cgroup) still finds the scope by id.
+    assert not docker(host, "ballastd-w").reclaim_scope("w")
+    host.pinned.discard(scope)
+    host.scope_states[scope] = ScopeState.RELEASED
+    assert d.reclaim_scope("w")
     assert "ballastd-w" not in host.containers
+    assert docker(host, "ballastd-w").reclaim_scope("w")
+
+
+def test_reclaim_checks_the_cgroup_of_an_exited_container(host: DockerHost) -> None:
+    """``state.pid == 0`` no longer skips the cgroup check."""
+    d = docker(host, "ballastd-w")
+    d.launch("w", docker_spec("w", GIB).launch)
+    container = host.containers["ballastd-w"]
+    host.pinned.add(DockerHost.scope(container))
+    host._exit(container, 0)
+    assert container.pid == 0
+    assert not docker(host, "ballastd-w").reclaim_scope("w")
+    assert "ballastd-w" in host.containers
 
 
 def test_reclaim_never_touches_a_foreign_container(host: DockerHost) -> None:
@@ -679,6 +807,37 @@ def test_dispatch_reclaims_by_kind(host: DockerHost) -> None:
     assert not d.reclaim_scope("other")
 
 
+def test_dispatch_never_calls_docker_on_hosts_without_it(host: DockerHost) -> None:
+    process = native_mock()
+    process.launch.side_effect = lambda wid, spec: native_identity(wid)
+    process.reclaim_scope.return_value = True
+    d = dispatch(host, process, installed=False)
+    native = d.launch("llama-1", LaunchSpec(argv=("/bin/llama",)))
+    d.kill(native)
+    d.finalize(native)
+    assert d.reclaim_scope("llama-1")
+    assert DispatchDriver(  # unknown kind after a restart, no docker CLI: native scope only
+        cast(ProcessDriver, process), lambda ref: docker(host, ref), docker_installed=lambda: False
+    ).reclaim_scope("starting-9")
+    assert host.calls == []
+
+
+def test_dispatch_targets_the_container_id_not_its_name(host: DockerHost) -> None:
+    d = dispatch(host)
+    process = d.launch("vllm-1", docker_spec("vllm", GIB).launch)
+    container = host.containers.pop("ballastd-vllm-1")
+    # Someone renames ours and starts a foreign container under the old name.
+    container.name = "renamed"
+    host.containers["renamed"] = container
+    host.containers["ballastd-vllm-1"] = Container("9" * 64, "ballastd-vllm-1", 1, {}, [])
+    d.kill(process)
+    assert host.calls[-1] == ["docker", "kill", container.id]
+    assert host.containers["ballastd-vllm-1"].status == "running"
+    d.finalize(process)
+    assert "renamed" not in host.containers
+    assert "ballastd-vllm-1" in host.containers
+
+
 def test_dispatch_launch_failure_is_reclaimable(host: DockerHost) -> None:
     process = native_mock()
     d = dispatch(host, process)
@@ -732,29 +891,34 @@ NATIVE = WorkloadSpec.model_validate(
 
 
 @linux_only
-def test_native_only_hosts_never_need_docker(tmp_path: Path) -> None:
-    components = build_components(_config(tmp_path, NATIVE), "process")
-    assert type(components.driver) is ProcessDriver
-    mixed = build_components(_config(tmp_path, NATIVE, docker_spec("vllm", GIB)), "process")
-    assert isinstance(mixed.driver, DispatchDriver)
-    assert mixed.driver.process.parent == "/ballast"
+def test_process_mode_always_dispatches(tmp_path: Path) -> None:
+    """A container stays managed after its profile is removed (native-only config)."""
+    for workloads in ((NATIVE,), (NATIVE, docker_spec("vllm", GIB))):
+        driver = build_components(_config(tmp_path, *workloads), "process").driver
+        assert isinstance(driver, DispatchDriver)
+        assert driver.process.parent == "/ballast"
 
 
-@pytest.mark.parametrize(("kind", "allowed"), [("docker", True), ("process", False)])
-def test_launch_context_accepts_container_scopes_of_docker_workloads(
-    tmp_path: Path, kind: str, allowed: bool
-) -> None:
-    sim = SimHost(UMA)  # its scopes live outside /ballast, like container cgroups
-    spec = WorkloadSpec.model_validate(
-        {"name": "llm", "driver": kind, "launch": {"argv": ["img"]}, "charges": {"host": GIB}}
-    )
+@pytest.mark.parametrize(
+    ("scope", "allowed"),
+    [
+        (f"/system.slice/docker-{'a' * 64}.scope", True),
+        (f"/docker/{'a' * 64}", True),
+        ("/ballast.slice/llm-1.scope", False),
+    ],
+)
+def test_launch_context_accepts_container_scopes(tmp_path: Path, scope: str, allowed: bool) -> None:
+    """Recognised by path: no docker profile needs to remain configured."""
+    sim = SimHost(UMA)
+    sim.fake.scope_for = lambda workload_id: scope  # type: ignore[method-assign]
     (tmp_path / "state").mkdir(mode=0o700)
     store = StateStore.create(tmp_path / "state" / "ballastd.db")
     try:
-        orch = make_orchestrator(sim, store, [spec])
+        orch = make_orchestrator(sim, store, [NATIVE])
         asyncio.run(orch.acquire("llm", "agent", workload_id="llm-1"))
-        cfg = _config(tmp_path, spec)
-        runtime = DaemonRuntime(ServerSettings(config=cfg, driver="process", tcp=False))
+        runtime = DaemonRuntime(
+            ServerSettings(config=_config(tmp_path, NATIVE), driver="process", tcp=False)
+        )
         if allowed:
             runtime._check_launch_context(store)
             assert (tmp_path / "state" / "launch-context").read_text() == "process /ballast"
@@ -816,6 +980,7 @@ def test_container_memory_is_credited_once_and_evicted_cleanly(
         assert unified.headroom == 26 * GIB
         assert orch.ledger.entry("vllm-1").usage == {"host": 33 * GIB}
 
+        vllm_id = host.containers[container_name("vllm-1")].id
         plan = orch.plan("big")
         assert plan.feasible
         assert plan.victims == ("vllm-1",)
@@ -824,9 +989,9 @@ def test_container_memory_is_credited_once_and_evicted_cleanly(
         record = store.get_workload("vllm-1")
         assert record is not None
         assert record.state is WorkloadState.STOPPED
-        # Stopped through docker and removed: no orphaned GPU container.
+        # Stopped through docker (by immutable id) and removed: no orphaned GPU container.
         assert container_name("vllm-1") not in host.containers
-        assert ["docker", "kill", "--signal=SIGTERM", container_name("vllm-1")] in host.calls
+        assert ["docker", "kill", "--signal=SIGTERM", vllm_id] in host.calls
         await orch.sweep()
         assert orch.status().headroom["unified"].observed_available == 25 * GIB
 
