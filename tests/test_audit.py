@@ -31,6 +31,7 @@ from ballastd.store import DB_FILENAME, StateStore
 from tests.test_orchestrator import run
 from tests.test_orchestrator_harness import (
     GIB,
+    SPLIT,
     UMA,
     ManualClock,
     SimHost,
@@ -39,6 +40,14 @@ from tests.test_orchestrator_harness import (
 )
 
 S = WorkloadState
+TELEMETRY = (
+    "observed_available",
+    "debt",
+    "reserved",
+    "observed_headroom",
+    "headroom",
+    "floor",
+)
 
 
 @pytest.fixture
@@ -324,6 +333,78 @@ def test_reservation_lifecycle_and_drain_events(
         kept_id = kept.reservation.reservation_id
         assert only(audit_log, "reservation.release", reservation_id=kept_id)["reason"] == "drain"
         assert only(audit_log, "workload.stopping", workload_id="high")["reason"] == "drain"
+
+    run(scenario())
+
+
+def test_reservation_events_carry_pool_telemetry(
+    store: StateStore, audit_log: pytest.LogCaptureFixture
+) -> None:
+    """Every reservation event logs observed and conservative headroom of its own pool only."""
+    clock = ManualClock()
+    host = SimHost(SPLIT)
+    host.usage["w"] = {"host": 5 * GIB}
+    orch = make_orchestrator(host, store, [spec("w", {"host": 8 * GIB})], clock=clock)
+
+    def telemetry(event: str, rid: str) -> dict[str, int]:
+        fields = only(audit_log, event, reservation_id=rid)
+        assert (fields["pool"], fields["bytes"]) == ("ram", 12 * GIB)
+        (line,) = [
+            r.getMessage()
+            for r in audit_log.records
+            if r.name == AUDIT_LOGGER and f"event={event} reservation_id={rid} " in r.getMessage()
+        ]
+        assert "\n" not in line
+        parsed = dict(token.split("=", 1) for token in line.split(" "))
+        out: dict[str, int] = {}
+        for key in TELEMETRY:
+            assert parsed[key] == fields[key]
+            pool, amount = parsed[key].split(":")
+            assert pool == "ram"
+            out[key] = int(amount) // GIB
+        assert out["observed_headroom"] - out["headroom"] == out["reserved"]
+        return out
+
+    async def scenario() -> None:
+        await orch.acquire("w", "agent", workload_id="w")  # uses 5 of its 8 GiB: debt 3
+        made = await orch.reserve(12 * GIB, "render", pool_id="ram", ttl_s=60)
+        rid = made.reservation.reservation_id
+        assert telemetry("reservation.create", rid) == {
+            "observed_available": 59,
+            "debt": 3,
+            "reserved": 12,
+            "observed_headroom": 56,
+            "headroom": 44,
+            "floor": 4,
+        }
+        host.external["ram"] = 10 * GIB  # the external job allocates
+        host.refresh()
+        await orch.sweep()
+        orch.renew_reservation(rid, "render")
+        in_use = {
+            "observed_available": 49,
+            "debt": 3,
+            "reserved": 12,
+            "observed_headroom": 46,
+            "headroom": 34,
+            "floor": 4,
+        }
+        assert telemetry("reservation.renew", rid) == in_use
+        orch.release_reservation(rid, "render")
+        assert telemetry("reservation.release", rid) == {
+            **in_use,
+            "reserved": 0,
+            "headroom": 46,
+        }
+
+        short = (await orch.reserve(12 * GIB, "bench", pool_id="ram", ttl_s=1)).reservation
+        clock.advance(2)
+        await Reaper(orch).reap_once()
+        assert telemetry("reservation.expire", short.reservation_id) == {
+            **in_use,
+            "reserved": 0,
+            "headroom": 46,
+        }
 
     run(scenario())
 

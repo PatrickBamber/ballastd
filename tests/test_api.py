@@ -174,7 +174,10 @@ def test_health_ready_status(tmp_path: Path) -> None:
         status = (await c.request("GET", "/status")).data
         (pool,) = status["pools"]
         assert pool["floor_bytes"] == 4 * GIB
+        assert pool["capacity_bytes"] == 64 * GIB
         assert pool["headroom_bytes"] == 64 * GIB
+        assert pool["observed_headroom_bytes"] == 64 * GIB  # nothing reserved: the same
+        assert pool["admissible_bytes"] == 60 * GIB
         assert status["driver"] == "fake"
         assert status["psi"] == {
             "enabled": False,

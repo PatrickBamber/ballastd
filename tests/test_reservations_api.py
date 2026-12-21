@@ -88,6 +88,8 @@ def test_reservation_lifecycle_and_status(tmp_path: Path) -> None:
         assert pool["reserved_bytes"] == 12 * GIB
         assert pool["debt_bytes"] == 0  # existing fields unchanged
         assert pool["headroom_bytes"] == 52 * GIB
+        assert pool["observed_headroom_bytes"] == 64 * GIB
+        assert pool["admissible_bytes"] == 48 * GIB
         assert [x["reservation_id"] for x in status["reservations"]] == [rid]
         listed = (await c.request("GET", "/reservations")).data
         assert [x["reservation_id"] for x in listed] == [rid]
@@ -118,6 +120,8 @@ def test_reservation_lifecycle_and_status(tmp_path: Path) -> None:
         status = (await c.request("GET", "/status")).data
         assert _pool(status)["reserved_bytes"] == 0
         assert _pool(status)["headroom_bytes"] == 64 * GIB
+        assert _pool(status)["observed_headroom_bytes"] == 64 * GIB
+        assert _pool(status)["admissible_bytes"] == 60 * GIB
         assert status["reservations"] == []
 
         for method, path, body in (
