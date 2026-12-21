@@ -675,3 +675,83 @@ def test_serve_on_macos_lets_fake_driver_through(
     assert result.exit_code == 2, result.output
     assert "--no-tcp requires --uds" in result.stderr
     assert "platform_unsupported" not in result.stderr
+
+
+# -- macOS: init --detect -> doctor ------------------------------------------------------
+
+
+@pytest.fixture
+def mac_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A simulated macOS host: no procfs/sysfs, no NVML, 32 GiB of RAM."""
+    from ballastd import probes  # noqa: PLC0415
+
+    real = probes.HardwareDetector
+
+    def detector(*args: Any, **kwargs: Any) -> HardwareDetector:
+        return real(
+            Path("/nonexistent-proc"),
+            Path("/nonexistent-sys"),
+            nvidia=_Cards(),
+            total_memory=lambda: 32 * _GIB,
+        )
+
+    monkeypatch.setattr(probes, "HardwareDetector", detector)
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+
+def test_macos_init_detect_emits_a_config_doctor_accepts(mac_host: None, tmp_path: Path) -> None:
+    out = tmp_path / "ballastd.toml"
+    init = CliRunner().invoke(
+        cli.main, ["init", "--detect", "--state-dir", str(tmp_path / "state"), "-o", str(out)]
+    )
+    assert init.exit_code == 0, init.output
+    text = out.read_text(encoding="utf-8")
+    assert load_config(out).daemon.driver == "fake"
+    assert "Host: darwin" in text
+    assert "never launches workloads" in text
+    assert "cgroup_parent" not in load_config(out).daemon.model_fields_set
+    doctor = CliRunner().invoke(cli.main, ["doctor", "--config", str(out), "--json"])
+    assert doctor.exit_code == 0, doctor.output
+    checks = {c["name"]: c for c in json.loads(doctor.stdout)["checks"]}
+    assert checks["platform_config"]["status"] == "ok"
+    assert checks["platform"]["status"] == "warn"
+    assert all(c["status"] != "fail" for c in checks.values())
+
+
+def test_macos_init_detect_explicit_process_driver_is_a_linux_template(
+    mac_host: None, tmp_path: Path
+) -> None:
+    out = tmp_path / "linux.toml"
+    init = CliRunner().invoke(cli.main, ["init", "--detect", "--driver", "process", "-o", str(out)])
+    assert init.exit_code == 0, init.output
+    assert load_config(out).daemon.driver == "process"
+    assert "template for a Linux host" in out.read_text(encoding="utf-8")
+    doctor = CliRunner().invoke(cli.main, ["doctor", "--config", str(out), "--json"])
+    assert doctor.exit_code == cli.EXIT_FAILED
+    checks = {c["name"]: c for c in json.loads(doctor.stdout)["checks"]}
+    assert checks["platform_config"]["status"] == "fail"
+
+
+def test_macos_init_example_defaults_to_fake(mac_host: None) -> None:
+    result = CliRunner().invoke(cli.main, ["init"])
+    assert result.exit_code == 0, result.output
+    assert 'driver = "fake"' in result.output
+
+
+def test_linux_init_still_defaults_to_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    result = CliRunner().invoke(cli.main, ["init"])
+    assert 'driver = "process"' in result.output
+
+
+def test_doctor_macos_platform_warning_describes_what_works() -> None:
+    report = run_doctor(_native(), system="darwin")
+    (platform,) = (c for c in report.checks if c.name == "platform")
+    assert platform.status is CheckStatus.WARN
+    assert "client" in platform.detail
+    assert "'fake' driver" in platform.detail
+    assert "'process' and 'demo' drivers need Linux" in platform.detail
+    windows = run_doctor(_native(), system="win32")
+    (win,) = (c for c in windows.checks if c.name == "platform")
+    assert "'fake' driver" not in win.detail
+    assert hostos.CLIENT_HINT in win.detail

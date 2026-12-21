@@ -11,7 +11,7 @@ memory pools. CLI: `ballast`. Python ≥ 3.11, MIT.
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 .venv/bin/mypy src tests             # strict
 python3 scripts/check_hygiene.py     # tracked-file OSS hygiene scan
-ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH]
+ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--env-file F]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
 ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
@@ -36,6 +36,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
 | `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`, guarded `flock`, `geteuid`) → `PlatformUnsupportedError` |
+| `envfile.py` | `serve --env-file`: fail-closed bearer-token file loading (POSIX) |
 | `delegation.py` | `cgroup_parent = "auto"` → `<delegated unit cgroup>/workloads` (daemon in `supervisor` leaf) |
 | `service.py` | systemd unit / launchd plist rendering, atomic install, injectable `Runner` |
 | `mcp/clientconfig.py` | `ballast mcp config` snippets (token via env var reference only) |
@@ -56,6 +57,11 @@ All must pass with zero warnings before committing. Verification runbook:
   renders plists only via `plistlib`, quotes `ExecStart=` via `systemd_quote`, writes
   atomically, and never overwrites a unit it did not generate without `--force`.
 - Generated units and MCP snippets reference token env vars; they never contain secrets.
+  launchd plists pass `serve --env-file PATH` instead (launchd has no `EnvironmentFile`).
+- `serve --env-file` (`envfile.py`) opens with `O_NOFOLLOW|O_NONBLOCK`, checks the fd
+  (regular, owned by euid, mode `& 0o077 == 0`, ≤ 64 KiB), allows only the token env
+  names, refuses a key also set in the environment, never echoes values and never
+  exports them to `os.environ`.
 - `ballastd.cli` (and every module) imports on Windows: no top-level `fcntl`/`pwd`/`grp`/
   `resource`/`termios`, no unguarded `os.getuid`/`geteuid`/`fchmod`/`signal.SIGKILL`.
   POSIX-only paths (daemon, state store, Unix sockets, drivers, `service`) go through

@@ -143,6 +143,11 @@ def render_config(
     return text
 
 
+def default_driver(system: str) -> str:
+    """The driver ``ballast init`` picks: the only one macOS can serve is ``fake``."""
+    return "fake" if system == "darwin" else "process"
+
+
 def detected_config(report: HardwareReport, **kwargs: Any) -> str:
     kind = "unified memory" if report.topology.is_unified else "discrete GPU"
     header = [
@@ -152,7 +157,13 @@ def detected_config(report: HardwareReport, **kwargs: Any) -> str:
         *(f"  GPU: {describe_gpu(g)}" for g in report.gpus),
         "Review capacities and floors before use.",
     ]
-    if not report.system.startswith("linux"):
+    if report.system == "darwin" and kwargs.get("driver") == "fake":
+        header[2:2] = [
+            'Host: darwin. driver = "fake" is the only driver that runs on macOS: the daemon',
+            "admits and tracks leases but never launches workloads (`ballast run` still runs",
+            'your command). For real launches use driver = "process" on a Linux host.',
+        ]
+    elif not report.system.startswith("linux"):
         header.insert(
             2,
             f"Host: {report.system}. The ballastd daemon runs on Linux; use this file as a "
