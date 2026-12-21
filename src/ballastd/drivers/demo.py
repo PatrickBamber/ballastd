@@ -26,6 +26,7 @@ from ballastd.drivers.protocol import ExitStatus
 from ballastd.errors import DriverError, ProbeError
 from ballastd.lease import ProcessIdentity
 from ballastd.orchestrator.sweep import SweepReading
+from ballastd.probes.protocol import ScopeState
 from ballastd.topology import Topology
 from ballastd.workload import LaunchSpec
 
@@ -189,6 +190,10 @@ class SyntheticHost:
                 boot_id=self._boot_id, pid=pid, start_time_ticks=ticks, cgroup_path=cgroup_path
             )
         )
+
+    def scope_state(self, cgroup_path: str) -> ScopeState:
+        """Synthetic scopes hold no memory of their own: populated or released."""
+        return ScopeState.POPULATED if self.is_populated(cgroup_path) else ScopeState.RELEASED
 
     def read(self, workloads: Mapping[str, ProcessIdentity | None]) -> SweepReading:
         available = {p.id: p.capacity_bytes for p in self._topology.pools}

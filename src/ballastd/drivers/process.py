@@ -16,12 +16,14 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 from ballastd.drivers.common import Runtime, name, operation, validate_argv
 from ballastd.drivers.protocol import ExitStatus
 from ballastd.errors import DriverError, LaunchRejected, ProbeError
 from ballastd.lease import ProcessIdentity
+from ballastd.probes.protocol import ScopeState
 from ballastd.workload import LaunchSpec
 
 # A fixed helper moves itself before exec so even early forks inherit the group.
@@ -146,24 +148,25 @@ class ProcessDriver(Runtime):
     def reclaim_scope(self, workload_id: str) -> bool:
         group = self.scope_for(workload_id)
         with operation("reclaim scope"):
-            if self.probe.scope_removed(group):
+            state = self.probe.scope_state(group)
+            if state is ScopeState.REMOVED:
                 return True
-            if self.probe.is_populated(group):
+            if state is ScopeState.POPULATED:
                 self.probe.file(group, "cgroup.kill").write_text("1")
                 return False
-            if self.probe.read_memory_current(group):
-                return False
+            if state is ScopeState.PINNED:
+                return False  # user pages outlive the processes: fail closed
             with self._lock:
                 owned = [p for p in self.children if p.cgroup_path == group]
             for process in owned:
                 self.finalize(process)
             # A helper still between fork and scope entry must not be able to
             # enter after recovery. Successful removal closes that race.
-            if not self.probe.scope_removed(group):
-                self.probe.remove_scope(group)
+            self.probe.remove_scope(group)
             return True
 
     def finalize(self, process: ProcessIdentity) -> None:
+        """Reap the child and remove its released scope; idempotent (removed is fine)."""
         with self._lock:
             child = self.children.pop(process, None)
         with operation("finalize scope"):
@@ -208,6 +211,20 @@ class ProcessDriver(Runtime):
         if child is not None:
             with operation("reap process"):
                 child.wait(timeout=self.timeout)
+        self._remove_released_scope(process)
+
+    def _remove_released_scope(self, process: ProcessIdentity) -> None:
+        """Best effort: drop an empty scope so it never outlives its workload.
+
+        Only a :attr:`~ScopeState.RELEASED` scope is removed; a pinned one stays
+        for release verification to see. Failures are left to :meth:`finalize`.
+        """
+        group = process.cgroup_path
+        if group.rpartition("/")[0] != self.parent:
+            return
+        with suppress(ProbeError, OSError):
+            if self.probe.scope_state(group) is ScopeState.RELEASED:
+                self.probe.remove_scope(group)
 
     def exit_status(self, process: ProcessIdentity) -> ExitStatus | None:
         child = self._child(process)

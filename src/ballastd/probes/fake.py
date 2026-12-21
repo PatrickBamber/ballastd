@@ -13,6 +13,7 @@ from ballastd.probes.protocol import (
     MemoryPressure,
     PressureStall,
     RefaultCounters,
+    ScopeState,
     WorkloadUsage,
 )
 
@@ -41,6 +42,8 @@ class FakeProbe:
     """Per-workload per-domain usage; a workload absent here has no cgroup."""
     populated: dict[str, bool] = field(default_factory=dict)
     """cgroup path -> populated flag."""
+    scope_states: dict[str, ScopeState] = field(default_factory=dict)
+    """cgroup path -> forced :class:`ScopeState` (default: from ``populated``)."""
     gpu_processes: tuple[GpuProcessMemory, ...] = ()
     pid_groups: dict[int, str] = field(default_factory=dict)
     """pid -> cgroup path; a pid absent here no longer exists."""
@@ -78,3 +81,8 @@ class FakeProbe:
 
     def is_populated(self, cgroup_path: str) -> bool:
         return self.populated.get(cgroup_path, False)
+
+    def scope_state(self, cgroup_path: str) -> ScopeState:
+        if cgroup_path in self.scope_states:
+            return self.scope_states[cgroup_path]
+        return ScopeState.POPULATED if self.is_populated(cgroup_path) else ScopeState.RELEASED
