@@ -397,6 +397,9 @@ def test_runtime_reclaims_unbound_process_scope(tmp_path: Path) -> None:
             assert (group / "cgroup.kill").read_text() == "1"
             (group / "cgroup.events").write_text("populated 0")
             (group / "memory.current").write_text("0")
+            (group / "memory.stat").write_text(
+                "anon 0\nfile 0\nshmem 0\nunevictable 0\nfile_dirty 0\nfile_writeback 0\n"
+            )
             await starting
         try:
             assert not group.exists()

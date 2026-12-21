@@ -97,7 +97,7 @@ from ballastd.orchestrator.planner import (
 from ballastd.orchestrator.psi_guard import ThrashGuard
 from ballastd.orchestrator.sweep import SweepReading, SweepSource
 from ballastd.orchestrator.verify import ReleaseVerifier
-from ballastd.probes.protocol import CgroupProbe
+from ballastd.probes.protocol import CgroupProbe, ScopeState
 from ballastd.store.sqlite import StateStore, WorkloadRecord
 from ballastd.topology import DomainId, PoolId, Topology
 from ballastd.workload import WorkloadSpec
@@ -860,6 +860,13 @@ class Orchestrator:
         grace = spec.stop_grace_s if spec is not None else self.config.default_stop_grace_s
 
         if not await self._await_release(wid, process, 0.0):
+            check = await asyncio.to_thread(self._verifier.check, process)
+            if check.alive is False and check.drained is True and check.scope is ScopeState.PINNED:
+                # No process is left to signal: a grace period and kill would only
+                # stall recovery, the reaper and shutdown. Keep the charge (fail
+                # closed); the reaper re-checks once the pinned pages are freed.
+                self._unverified[wid] = f"release not verified: {check}"
+                return False
             with suppress(BallastError):
                 await asyncio.to_thread(self._driver.request_stop, process)
             if not await self._await_release(wid, process, grace):
