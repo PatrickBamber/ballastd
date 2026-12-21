@@ -1,12 +1,53 @@
-"""Cgroup containment and procfs identity."""
+"""Cgroup containment and procfs identity.
+
+Release semantics on a real cgroup v2 host
+------------------------------------------
+
+Once every process of a scope has exited (``cgroup.events`` ``populated 0``),
+``memory.current`` is often still non-zero: kernel objects allocated on the
+workload's behalf (dentries, inodes and other slab, per-CPU charge caches)
+stay charged until they are reclaimed or the scope is removed, which
+reparents them. That residual belongs to no process and is not workload
+memory, so it must not block release. User pages can, however, outlive every
+process: page cache, files on a tmpfs, ``/dev/shm`` and memfds (``shmem``),
+their swapped or zswap copies, hugetlb pages and device memory. Those keep
+the scope :attr:`~ScopeState.PINNED` (fail closed).
+
+A scope whose directory is gone is :attr:`~ScopeState.REMOVED` only when the
+read failed with ``ENOENT`` *and* a listing of its ancestors from the mounted
+hierarchy root confirms the absence; ``EACCES``/``EPERM``, a missing mount or
+any other I/O error keeps raising :class:`~ballastd.errors.ProbeError`.
+"""
 
 import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
 
 from ballastd.errors import ProbeError, ScopeGone
 from ballastd.lease import ProcessIdentity, validate_cgroup_path
 from ballastd.probes.linux_uma import LinuxUMAProbe, count, reading
-from ballastd.probes.protocol import DmemRegion, WorkloadUsage
+from ballastd.probes.protocol import DmemRegion, ScopeState, WorkloadUsage
+
+#: ``memory.stat`` counters of user pages; each must be present (fail closed).
+#: ``file`` covers page cache *and* tmpfs/shmem/memfd; ``shmem`` is listed on
+#: its own so a kernel that ever splits them still fails closed.
+_USER_PAGES = ("anon", "file", "shmem")
+#: Optional ``memory.stat`` counters of user pages held in compressed or swap
+#: cache form (present depending on kernel configuration).
+_SWAPPED_PAGES = ("zswap", "zswapped", "swapcached")
+
+_T = TypeVar("_T")
+
+
+def _not_found(exc: BaseException) -> bool:
+    """True iff ``exc`` was caused by ``ENOENT`` (never ``EACCES``/``EPERM``/``EIO``)."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, FileNotFoundError):
+            return True
+        seen = seen.__cause__
+    return False
 
 
 class CgroupV2Probe:
@@ -68,32 +109,104 @@ class CgroupV2Probe:
             return events["populated"] == "1"
 
     def is_drained(self, cgroup_path: str) -> bool:
-        return not self.is_populated(cgroup_path)
+        """No process remains: the scope is unpopulated or confirmed removed."""
+        return self._unless_removed(
+            cgroup_path, lambda: not self.is_populated(cgroup_path), removed=True
+        )
 
     def read_memory_current(self, cgroup_path: str) -> int:
         with reading("memory.current"):
             return count(self.file(cgroup_path, "memory.current").read_text().strip())
 
-    def read_workload_usage(self, workload_id: str, cgroup_path: str) -> WorkloadUsage:
-        """``memory.current`` of the scope; :class:`ScopeGone` only on confirmed removal."""
+    def read_memory_stat(self, cgroup_path: str) -> dict[str, int]:
+        with reading("memory.stat"):
+            rows = self.file(cgroup_path, "memory.stat").read_text().splitlines()
+            stat: dict[str, int] = {}
+            for row in rows:
+                key, value = row.split()
+                if key in stat:
+                    raise ValueError(f"duplicate memory.stat key {key}")
+                stat[key] = count(value)
+            return stat
+
+    def pinned_pages(self, cgroup_path: str) -> dict[str, int]:
+        """Non-zero user-page counters still charged to the scope (empty: none).
+
+        Kernel-only accounting (``kernel``, ``slab*``, ``percpu``, ``sock``,
+        ``kernel_stack``, ``pagetables``, ``vmalloc``) is deliberately ignored.
+        Raises if a required counter is missing or any source is unreadable.
+        """
+        with reading("scope user pages"):
+            stat = self.read_memory_stat(cgroup_path)
+            pinned = {key: stat[key] for key in _USER_PAGES if stat[key]}
+            pinned.update({key: stat[key] for key in _SWAPPED_PAGES if stat.get(key)})
+            scope = self.path(cgroup_path)
+            swap = scope / "memory.swap.current"
+            if swap.is_file() and (used := count(swap.read_text().strip())):
+                pinned["memory.swap.current"] = used
+            for entry in sorted(scope.glob("hugetlb.*.current")):
+                if used := count(entry.read_text().strip()):
+                    pinned[entry.name] = used
+            dmem = scope / "dmem.current"
+            if dmem.is_file():
+                for row in dmem.read_text().splitlines():
+                    region, value = row.split()
+                    if used := count(value):
+                        pinned[f"dmem.current {region}"] = used
+            return pinned
+
+    def scope_state(self, cgroup_path: str) -> ScopeState:
+        """Classify what the scope still holds (see :class:`ScopeState`); fail closed."""
+        return self._unless_removed(
+            cgroup_path, lambda: self._inspect(cgroup_path)[0], removed=ScopeState.REMOVED
+        )
+
+    def _inspect(self, cgroup_path: str) -> tuple[ScopeState, int]:
+        """State and ``memory.current`` of an existing scope."""
+        with reading("scope state"):
+            current = self.read_memory_current(cgroup_path)
+            if self.is_populated(cgroup_path):
+                return ScopeState.POPULATED, current
+            if current and self.pinned_pages(cgroup_path):
+                return ScopeState.PINNED, current
+            return ScopeState.RELEASED, current
+
+    def _unless_removed(self, cgroup_path: str, read: Callable[[], _T], *, removed: _T) -> _T:
+        """``read()``, or ``removed`` iff it failed because the scope is confirmed gone."""
         try:
-            with reading("workload usage"):
-                return WorkloadUsage.model_validate(
-                    {
-                        "workload_id": workload_id,
-                        "cgroup_path": cgroup_path,
-                        "usage": {"host": self.read_memory_current(cgroup_path)},
-                        "populated": self.is_populated(cgroup_path),
-                    }
-                )
+            return read()
         except ProbeError as exc:
-            try:
-                gone = self.scope_removed(cgroup_path)
-            except ProbeError:
-                gone = False
-            if gone:
+            if _not_found(exc) and self._confirmed_removed(cgroup_path):
+                return removed
+            raise
+
+    def _confirmed_removed(self, cgroup_path: str) -> bool:
+        try:
+            return self.scope_removed(cgroup_path)
+        except ProbeError:
+            return False
+
+    def read_workload_usage(self, workload_id: str, cgroup_path: str) -> WorkloadUsage:
+        """``memory.current`` of the scope; :class:`ScopeGone` only on confirmed removal.
+
+        An empty scope holding no user pages reports zero: its kernel-only
+        residual is not workload memory (see :class:`ScopeState`).
+        """
+        try:
+            state, current = self._inspect(cgroup_path)
+        except ProbeError as exc:
+            if _not_found(exc) and self._confirmed_removed(cgroup_path):
                 raise ScopeGone(f"cgroup {cgroup_path} no longer exists") from exc
             raise
+        with reading("workload usage"):
+            return WorkloadUsage.model_validate(
+                {
+                    "workload_id": workload_id,
+                    "cgroup_path": cgroup_path,
+                    "usage": {"host": 0 if state is ScopeState.RELEASED else current},
+                    "populated": state is ScopeState.POPULATED,
+                }
+            )
 
     def delegate_memory(self, group: str) -> None:
         """Ensure ``group`` exists and enables the memory controller for its children.
@@ -111,10 +224,18 @@ class CgroupV2Probe:
             control.write_text("+memory")
 
     def remove_scope(self, group: str) -> None:
-        """Remove an empty, unpopulated scope directory (cgroup files are virtual)."""
+        """Remove a :attr:`~ScopeState.RELEASED` scope directory; idempotent.
+
+        ``rmdir`` succeeds on any unpopulated cgroup and reparents whatever is
+        still charged to it, so a scope that pins user pages is never removed
+        here: that would hide its memory from release verification.
+        """
+        state = self.scope_state(group)
+        if state is ScopeState.REMOVED:
+            return
+        if state is not ScopeState.RELEASED:
+            raise ProbeError(f"{group} is {state.value}; refusing to remove it")
         with reading("scope removal"):
-            if self.is_populated(group):
-                raise ProbeError(f"{group} is still populated")
             self.path(group).rmdir()
 
     @property

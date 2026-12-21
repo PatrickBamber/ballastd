@@ -14,7 +14,8 @@ Protocol                Source                                          Impl.
 ``WorkloadUsageProbe``  per-workload cgroup ``memory.current``,         M2
                         ``dmem.current``, NVML per-process VRAM,
                         AMD ``fdinfo`` VRAM/GTT
-``CgroupProbe``         cgroup v2 ``cgroup.events`` ``populated``       M2
+``CgroupProbe``         cgroup v2 ``cgroup.events`` ``populated``,      M2
+                        ``memory.stat`` user pages, scope removal
 ======================  ==============================================  =========
 
 A daemon sweep reads pool availability (meminfo/GPU) and every launched
@@ -23,7 +24,8 @@ workload's usage at one instant and hands the result to the ledger as one
 
 Release verification is **cgroup-scoped**: a workload's memory is released
 only when its cgroup is no longer populated (no process left, including
-orphaned worker children), not when its main PID exits.
+orphaned worker children), not when its main PID exits, *and* the empty scope
+no longer holds user pages (see :class:`ScopeState`).
 
 All byte quantities are integer bytes; pressure averages are percentages.
 """
@@ -56,6 +58,7 @@ __all__ = [
     "PressureStall",
     "RefaultCounters",
     "RefaultProbe",
+    "ScopeState",
     "WorkloadUsage",
     "WorkloadUsageProbe",
 ]
@@ -232,8 +235,41 @@ class WorkloadUsageProbe(Protocol):
         ...
 
 
+class ScopeState(StrEnum):
+    """What a workload's cgroup scope still holds, for release verification.
+
+    Only :attr:`RELEASED` and :attr:`REMOVED` let a release be credited. A
+    probe that cannot establish one of these states raises instead (fail closed).
+    """
+
+    POPULATED = "populated"
+    """A process (main, worker or orphaned child) remains in the scope."""
+    PINNED = "pinned"
+    """No process remains, but user pages are still charged to the scope:
+    anonymous memory, page cache, tmpfs/shmem/memfd, their swapped or zswap
+    forms, hugetlb pages or device (``dmem``) memory. These can outlive every
+    process (e.g. files left on a tmpfs) and still occupy the pool."""
+    RELEASED = "released"
+    """No process and no user pages remain. ``memory.current`` may still show a
+    small kernel-only residual (slab objects such as dentries/inodes, per-CPU
+    charge caches): it is owned by no process, is not workload memory, and the
+    kernel reparents it to the parent cgroup when the empty scope is removed."""
+    REMOVED = "removed"
+    """The scope directory is confirmed absent in a mounted cgroup v2 hierarchy
+    (``ENOENT`` *and* a successful listing of its ancestors): no process and no
+    charge can remain in it. Permission, mount and I/O failures are never this."""
+
+    @property
+    def released(self) -> bool:
+        return self in (ScopeState.RELEASED, ScopeState.REMOVED)
+
+
 @runtime_checkable
 class CgroupProbe(Protocol):
     def is_populated(self, cgroup_path: str) -> bool:
         """True while any process remains in the cgroup (or its descendants)."""
+        ...
+
+    def scope_state(self, cgroup_path: str) -> ScopeState:
+        """Classify what the scope still holds; raises if it cannot tell."""
         ...
