@@ -10,6 +10,31 @@ Current state: `0.1.0.dev0` (pre-release, in development).
 
 ### Added
 
+- **Workload readiness probes**: `[workloads.readiness]` with `kind = "http"`
+  (loopback `http://` URL, `status_min`/`status_max`, default 2xx) or
+  `kind = "tcp"` (loopback `host`, `port`), plus `interval_s`/`timeout_s`
+  (0.05-300 s, shorter than `startup_timeout_s`), validated strictly at load.
+  A probed workload stays `starting` (full charge, startup slot; last probe
+  result in `GET /status` `workloads[].readiness` and `ballast status`) until
+  the probe passes; a dead process or `startup_timeout_s` fails it with
+  verified release and the probe result as the reason. Crash recovery resumes
+  probing a surviving STARTING workload in the background for the rest of its
+  budget (outcome `readiness_resumed`) instead of stopping it after 30 s.
+  `GET /profiles` gains `readiness` and `acquire_timeout_s`. Profiles without a
+  probe behave as before.
+- **Decision audit log**: `ballastd.audit` INFO lines
+  (`event=... key=value`, single-line, JSON-quoted values) for lease
+  acquire/renew/release/expire, reservation create/renew/release/expire,
+  evictions (victim, charge, reason, per-pool required/headroom/recovered),
+  workload reserved/starting/ready (`elapsed_s`)/stopping/stopped/failed/
+  start_failed, and drain begin/end. `ballast serve` always logs them
+  (`--no-audit-log` to disable) and now prints the level name.
+- **`ballast lease acquire|renew|release|list`**: standing leases from the
+  CLI (owner default `cli-<user>`); `--ttl`/`--idle-ttl` take seconds or
+  `never`. `POST /leases`, `activate` and MCP `acquire_lease` accept
+  `"never"` to disable a profile's default timer. `lease acquire` and `run`
+  extend the client timeout to the profile's `acquire_timeout_s` unless
+  `--timeout` is given.
 - **Memory reservations**
   - Reservations hold memory for work ballastd does not launch (renders,
     benchmarks). They live in a new `reservations` table (schema v3, a

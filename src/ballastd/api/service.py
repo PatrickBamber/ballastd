@@ -36,7 +36,7 @@ from ballastd.api.schemas import (
     WorkloadSummary,
 )
 from ballastd.errors import BallastError, UnknownWorkload
-from ballastd.lease import Lease, expires_at_ns
+from ballastd.lease import Lease, TimerChoice, expires_at_ns
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
 from ballastd.orchestrator import EvictionPlan, WorkloadBusy
 from ballastd.reservation import Reservation
@@ -125,6 +125,9 @@ class BallastService:
             charges=record.charges,
             usage=usage,
             lease_id=None if lease is None else lease.lease_id,
+            readiness=orch.readiness_detail(record.workload_id)
+            if record.state is WorkloadState.STARTING
+            else None,
         )
 
     async def _psi(self) -> PsiView:
@@ -315,6 +318,8 @@ class BallastService:
                     priority=0 if policy is None else policy.priority,
                     evictable=True if policy is None else policy.evictable,
                     active=tuple(sorted(active.get(spec.name, ()))),
+                    readiness=spec.readiness,
+                    acquire_timeout_s=self.runtime.orchestrator.acquire_budget_s(spec.name),
                 )
             )
         return tuple(out)
@@ -326,8 +331,8 @@ class BallastService:
         workload: str,
         owner: str,
         *,
-        ttl_s: float | None = None,
-        idle_ttl_s: float | None = None,
+        ttl_s: TimerChoice = None,
+        idle_ttl_s: TimerChoice = None,
     ) -> AcquireResponse:
         result = await self.runtime.orchestrator.acquire(
             workload, owner, ttl_s=ttl_s, idle_ttl_s=idle_ttl_s
@@ -354,7 +359,7 @@ class BallastService:
             raise UnknownWorkload(workload_id)
         if record.state in TERMINAL_STATES:
             return self._summary(record)
-        task = orch.begin_reap(workload_id, WorkloadState.STOPPED)
+        task = orch.begin_reap(workload_id, WorkloadState.STOPPED, reason="operator_stop")
         if task is None:
             raise WorkloadBusy(
                 f"{workload_id} is {record.state.value} and cannot be stopped right now; retry"

@@ -258,6 +258,24 @@ def main() -> None:
 # -- serve -----------------------------------------------------------------------------
 
 
+def configure_daemon_logging(log_level: str, *, audit: bool = True) -> None:
+    """stderr logging for ``serve``: ``log_level`` for diagnostics, audit lines at INFO.
+
+    The audit logger gets its own level, so its INFO records pass whatever
+    ``--log-level`` says; they reach stderr through the root handler (journald
+    under systemd). uvicorn configures only its own loggers and is unaffected.
+    """
+    from ballastd.audit import AUDIT_LOGGER  # noqa: PLC0415
+
+    logging.basicConfig(
+        level=log_level.upper(),
+        stream=sys.stderr,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    audit_logger = logging.getLogger(AUDIT_LOGGER)
+    audit_logger.setLevel(logging.INFO if audit else logging.CRITICAL + 1)
+
+
 def _token_environ(env_file: Path | None, read_var: str, mutate_var: str) -> Mapping[str, str]:
     """``os.environ`` plus the token variables of ``--env-file`` (never exported)."""
     if env_file is None:
@@ -312,6 +330,15 @@ def _token_environ(env_file: Path | None, read_var: str, mutate_var: str) -> Map
     type=click.Choice(["debug", "info", "warning", "error"]),
     default="warning",
     show_default=True,
+    help="Diagnostics level. Decision audit lines (ballastd.audit) are INFO and logged "
+    "regardless, unless --no-audit-log.",
+)
+@click.option(
+    "--audit-log/--no-audit-log",
+    default=True,
+    show_default=True,
+    help="One structured 'event=... key=value' line on stderr (journald) per admission, "
+    "eviction, lease/reservation/workload transition and drain. Never contains tokens.",
 )
 def serve(
     config_path: Path,
@@ -325,6 +352,7 @@ def serve(
     mutate_token_env: str,
     env_file: Path | None,
     log_level: str,
+    audit_log: bool,
 ) -> None:
     """Run the ballastd daemon (HTTP API + /mcp)."""
     _require_posix("running the ballastd daemon (`ballast serve`)")
@@ -354,9 +382,7 @@ def serve(
         cfg = resolve_config_cgroups(cfg, driver)
     except (ConfigError, PlatformUnsupportedError) as exc:
         _fail(EXIT_INVALID, exc.code, str(exc))
-    logging.basicConfig(
-        level=log_level.upper(), stream=sys.stderr, format="%(asctime)s %(name)s %(message)s"
-    )
+    configure_daemon_logging(log_level, audit=audit_log)
     try:
         settings = ServerSettings(
             config=cfg,
@@ -411,6 +437,8 @@ def _human_status(data: dict[str, Any]) -> str:
     for w in data["workloads"]:
         charges = ", ".join(f"{d}={_gib(b)}" for d, b in sorted(w["charges"].items()))
         lines.append(f"  {w['workload_id']:<30} {w['state']:<9} owner={w['owner']} {charges}")
+        if w.get("readiness"):
+            lines.append(f"    readiness: {w['readiness']}")
     lines.append(f"leases: {len(data['leases'])}")
     for lease in data["leases"]:
         exp = lease.get("expires_in_s")
@@ -673,6 +701,7 @@ def run(
     """
     _check_intervals(as_json, ttl_s, idle_ttl_s, renew_every)
     _refuse_json_with_command(as_json, command)
+    _fit_acquire_timeout(client, workload)
     owner = owner or f"run-{os.getpid()}"
     body: dict[str, Any] = {"workload": workload, "owner": owner}
     if ttl_s is not None:
@@ -989,6 +1018,203 @@ def reserve(
         body["label"] = label
     session = _ReservationSession(client, owner, body)
     raise SystemExit(session.run(command, renew_every=renew_every, as_json=as_json))
+
+
+# -- lease (standing leases, no command) -------------------------------------------------
+
+
+def _parse_timer(
+    _ctx: click.Context, param: click.Parameter, value: str | None
+) -> float | str | None:
+    """``--ttl``/``--idle-ttl``: positive seconds, ``never``, or unset (profile default)."""
+    if value is None or value == "never":
+        return value
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise click.BadParameter(
+            f"{value!r} is neither a number of seconds nor 'never'", param=param
+        ) from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise click.BadParameter(f"{value!r} must be a positive, finite number", param=param)
+    return seconds
+
+
+def default_cli_owner() -> str:
+    """``cli-<user>``: a stable lease owner for the invoking user (valid identifier)."""
+    import getpass  # noqa: PLC0415
+
+    try:
+        user = getpass.getuser()
+    except (OSError, KeyError, ImportError):
+        user = ""
+    slug = re.sub(r"[^a-z0-9._-]+", "-", user.lower()).strip("-._")
+    return f"cli-{slug}"[:63] if slug else "cli"
+
+
+def _fit_acquire_timeout(client: BallastClient, workload: str) -> None:
+    """Without an explicit ``--timeout``, wait as long as the daemon may take to acquire.
+
+    A slow model load (readiness probe up to ``startup_timeout_s``) must not
+    make the client give up on a request the daemon is still serving. The
+    daemon publishes the bound per profile (``acquire_timeout_s``); an older
+    daemon or an unknown profile keeps the default (the POST reports the error).
+    """
+    ctx = click.get_current_context(silent=True)
+    if ctx is None or ctx.get_parameter_source("timeout") is not click.core.ParameterSource.DEFAULT:
+        return
+    try:
+        profiles = client.call("GET", "/profiles")
+    except (ApiError, DaemonUnreachable, ValueError):
+        return
+    for profile in profiles if isinstance(profiles, list) else ():
+        if isinstance(profile, dict) and profile.get("name") == workload:
+            budget = profile.get("acquire_timeout_s")
+            if isinstance(budget, int | float) and math.isfinite(budget) and budget > 0:
+                client.timeout = max(client.timeout, float(budget))
+            return
+
+
+def _expires(lease: dict[str, Any]) -> str:
+    exp = lease.get("expires_in_s")
+    return "never" if exp is None else f"{exp:.0f}s"
+
+
+def _lease_line(lease: dict[str, Any]) -> str:
+    return (
+        f"{lease['lease_id']:<24} {lease['workload_id']:<30} {lease['state']:<9} "
+        f"owner={lease['owner']} expires_in={_expires(lease)}"
+    )
+
+
+@main.group()
+def lease() -> None:
+    """Standing workload leases: acquire, renew, release and list (no wrapped command).
+
+    Unlike `ballast run`, a lease acquired here outlives this command: the
+    workload keeps running until the lease is released, expires, or the
+    operator stops it. Owner defaults to cli-<your user name> for every
+    subcommand, so the same user can renew and release what it acquired.
+    """
+
+
+_OWNER_HELP = "Lease owner id (default: cli-<user>)."
+
+
+@lease.command("acquire")
+@click.argument("workload")
+@click.option("--owner", default=None, help=_OWNER_HELP)
+@click.option(
+    "--ttl",
+    "ttl_s",
+    metavar="SECONDS|never",
+    default=None,
+    callback=_parse_timer,
+    help="Hard lifetime in seconds, or 'never'. Default: the profile's ttl_s (none unless "
+    "configured).",
+)
+@click.option(
+    "--idle-ttl",
+    "idle_ttl_s",
+    metavar="SECONDS|never",
+    default=None,
+    callback=_parse_timer,
+    help="Expire after this many seconds without `lease renew`, or 'never'. Default: the "
+    "profile's idle_ttl_s.",
+)
+@_connection_options
+@json_option
+def lease_acquire(
+    workload: str,
+    owner: str | None,
+    ttl_s: float | str | None,
+    idle_ttl_s: float | str | None,
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Start WORKLOAD (evicting if needed) and hold a standing lease on it.
+
+    Blocks until the workload is running, i.e. its readiness probe passed
+    (`starting` until then; see `ballast status`), or the start failed.
+    `--ttl never --idle-ttl never` gives a lease that never expires, whatever
+    the profile's defaults; omitting both uses the profile's. Without an
+    explicit --timeout the client waits as long as the daemon may take for
+    this profile (its startup_timeout_s plus admission), so slow model loads
+    are not cut short. Release with `ballast lease release LEASE_ID`.
+    """
+    client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+    _fit_acquire_timeout(client, workload)
+    body: dict[str, Any] = {"workload": workload, "owner": owner or default_cli_owner()}
+    if ttl_s is not None:
+        body["ttl_s"] = ttl_s
+    if idle_ttl_s is not None:
+        body["idle_ttl_s"] = idle_ttl_s
+    data = _client_errors(as_json, lambda: client.call("POST", "/leases", body))
+
+    def human() -> str:
+        held = data["lease"]
+        evicted = data.get("evicted") or []
+        note = f"; evicted {', '.join(evicted)}" if evicted else ""
+        return (
+            f"acquired {held['lease_id']} for {data['workload_id']} "
+            f"(state={held['state']} owner={held['owner']} expires_in={_expires(held)}{note})"
+        )
+
+    _emit(as_json, data, human)
+
+
+@lease.command("renew")
+@click.argument("lease_id")
+@click.option("--owner", default=None, help=_OWNER_HELP)
+@client_options("mutate")
+@json_option
+def lease_renew(client: BallastClient, lease_id: str, owner: str | None, as_json: bool) -> None:
+    """Heartbeat LEASE_ID: resets its idle timer (a hard --ttl is not extended)."""
+    path = f"/leases/{quote_segment(lease_id)}/renew"
+    body = {"owner": owner or default_cli_owner()}
+    data = _client_errors(as_json, lambda: client.call("POST", path, body))
+    _emit(as_json, data, lambda: f"renewed {_lease_line(data)}")
+
+
+@lease.command("release")
+@click.argument("lease_id")
+@click.option("--owner", default=None, help=_OWNER_HELP)
+@click.option(
+    "--wait/--no-wait",
+    default=True,
+    show_default=True,
+    help="Wait until the workload's release is verified (memory credited back).",
+)
+@client_options("mutate")
+@json_option
+def lease_release(
+    client: BallastClient, lease_id: str, owner: str | None, wait: bool, as_json: bool
+) -> None:
+    """Release LEASE_ID: the workload is stopped, then credited after verified release."""
+    path = f"/leases/{quote_segment(lease_id)}"
+    body = {"owner": owner or default_cli_owner(), "wait": wait}
+    data = _client_errors(as_json, lambda: client.call("DELETE", path, body))
+    _emit(
+        as_json,
+        data,
+        lambda: f"released {lease_id}: workload {data['workload_id']} is {data['state']}",
+    )
+
+
+@lease.command("list")
+@client_options("read")
+@json_option
+def lease_list(client: BallastClient, as_json: bool) -> None:
+    """List active leases (id, workload, state, owner, expiry)."""
+    data = _client_errors(as_json, lambda: client.call("GET", "/leases"))
+
+    def human() -> str:
+        return "\n".join([f"leases: {len(data)}", *(f"  {_lease_line(x)}" for x in data)])
+
+    _emit(as_json, data, human)
 
 
 @main.command()

@@ -1,0 +1,350 @@
+"""Structured decision audit log (``ballastd.audit``): one INFO record per decision.
+
+Each record carries ``record.audit`` (the structured fields) and renders as a
+single ``event=... key=value`` line. These tests drive the real orchestrator
+(simulated host) and the reaper, and check the fields each decision logs.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import re
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ballastd.audit import AUDIT_LOGGER, audit, format_fields
+from ballastd.cli import configure_daemon_logging
+from ballastd.lifecycle import WorkloadState
+from ballastd.orchestrator import (
+    InsufficientMemory,
+    Orchestrator,
+    Reaper,
+    StartFailed,
+    WorkloadPolicy,
+)
+from ballastd.store import DB_FILENAME, StateStore
+from tests.test_orchestrator import run
+from tests.test_orchestrator_harness import (
+    GIB,
+    UMA,
+    ManualClock,
+    SimHost,
+    make_orchestrator,
+    spec,
+)
+
+S = WorkloadState
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[StateStore]:
+    s = StateStore.create(tmp_path / DB_FILENAME)
+    yield s
+    s.close()
+
+
+@pytest.fixture
+def audit_log(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    caplog.set_level(logging.INFO, logger=AUDIT_LOGGER)
+    return caplog
+
+
+def events(caplog: pytest.LogCaptureFixture, name: str | None = None) -> list[dict[str, Any]]:
+    out = [r.audit for r in caplog.records if r.name == AUDIT_LOGGER]  # type: ignore[attr-defined]
+    return [e for e in out if name is None or e["event"] == name]
+
+
+def only(caplog: pytest.LogCaptureFixture, name: str, **match: object) -> dict[str, Any]:
+    found = [e for e in events(caplog, name) if all(e.get(k) == v for k, v in match.items())]
+    assert len(found) == 1, (name, match, events(caplog))
+    return found[0]
+
+
+def _orchestrator(store: StateStore, clock: ManualClock | None = None) -> Orchestrator:
+    host = SimHost(UMA)
+    for wid in ("low", "high", "big"):
+        host.usage[wid] = {"host": (30 if wid == "big" else 20) * GIB}
+    specs = [
+        spec("low", {"host": 20 * GIB}, idle_ttl_s=5.0),
+        spec("high", {"host": 20 * GIB}),
+        spec("big", {"host": 30 * GIB}),
+    ]
+    policies = {"low": WorkloadPolicy(priority=0), "high": WorkloadPolicy(priority=10)}
+    return make_orchestrator(host, store, specs, policies=policies, clock=clock or ManualClock())
+
+
+# -- format -------------------------------------------------------------------------------
+
+
+def test_format_is_single_line_and_unambiguous() -> None:
+    line = format_fields(
+        "workload.start_failed",
+        {
+            "workload_id": "vllm-1",
+            "reason": 'not ready within 600s (readiness probe http://x: HTTP 503)\nnext="line"',
+            "elapsed_s": 174.8,
+            "whole": 10.0,
+            "ok": True,
+            "label": None,
+            "empty": "",
+        },
+    )
+    assert "\n" not in line
+    assert line.startswith('event=workload.start_failed workload_id=vllm-1 reason="not ready')
+    assert '\\nnext=\\"line\\""' in line
+    assert 'elapsed_s=174.8 whole=10 ok=true label=- empty=""' in line
+
+
+def test_audit_record_carries_structured_fields(audit_log: pytest.LogCaptureFixture) -> None:
+    audit("drain.begin", close=True)
+    (record,) = [r for r in audit_log.records if r.name == AUDIT_LOGGER]
+    assert record.levelno == logging.INFO
+    assert record.getMessage() == "event=drain.begin close=true"
+    assert record.audit == {"event": "drain.begin", "close": True}  # type: ignore[attr-defined]
+
+
+def test_serve_logging_lets_audit_through_at_warning_level() -> None:
+    """``ballast serve --log-level warning`` (the default) still writes audit lines."""
+    root = logging.getLogger()
+    saved = (root.handlers[:], root.level, logging.getLogger(AUDIT_LOGGER).level)
+    stream = io.StringIO()
+    try:
+        root.handlers = []
+        configure_daemon_logging("warning")
+        root.handlers[0].setStream(stream)  # type: ignore[attr-defined]
+        logging.getLogger("ballastd").info("diagnostic noise")
+        logging.getLogger("uvicorn.error").info("uvicorn noise")
+        audit("lease.renew", lease_id="lease-1", owner="cli-me", expires_in_s=None)
+        out = stream.getvalue()
+        assert "noise" not in out
+        assert re.search(
+            r"INFO ballastd\.audit event=lease\.renew lease_id=lease-1 owner=cli-me "
+            r"expires_in_s=-\n$",
+            out,
+        )
+        configure_daemon_logging("warning", audit=False)
+        audit("drain.begin", close=False)
+        assert "drain.begin" not in stream.getvalue()
+    finally:
+        root.handlers, root.level = saved[0], saved[1]
+        logging.getLogger(AUDIT_LOGGER).setLevel(saved[2])
+
+
+# -- lease + workload lifecycle ---------------------------------------------------------
+
+
+def test_lease_and_workload_lifecycle_events(
+    store: StateStore, audit_log: pytest.LogCaptureFixture
+) -> None:
+    orch = _orchestrator(store)
+
+    async def scenario() -> None:
+        result = await orch.acquire("high", "agent", workload_id="high", ttl_s="never")
+        lease_id = result.lease.lease_id
+        acquired = only(audit_log, "lease.acquire", workload_id="high")
+        assert acquired == {
+            "event": "lease.acquire",
+            "lease_id": lease_id,
+            "workload_id": "high",
+            "spec": "high",
+            "owner": "agent",
+            "mode": "new",
+            "ttl_s": None,
+            "idle_ttl_s": None,
+        }
+        reserved = only(audit_log, "workload.reserved", workload_id="high")
+        assert reserved["charge"] == f"unified:{20 * GIB}"
+        assert reserved["owner"] == "agent"
+        assert reserved["headroom"].startswith("unified:")
+        starting = only(audit_log, "workload.starting", workload_id="high")
+        assert starting["readiness"] is None
+        ready = only(audit_log, "workload.ready", workload_id="high")
+        assert ready["lease_id"] == lease_id
+        assert isinstance(ready["elapsed_s"], float)
+        assert ready["elapsed_s"] >= 0
+        assert ready["readiness"] == "alive"
+        assert isinstance(ready["pid"], int)
+        order = [e["event"] for e in events(audit_log) if e.get("workload_id") == "high"]
+        assert order == [
+            "lease.acquire",
+            "workload.reserved",
+            "workload.starting",
+            "workload.ready",
+        ]
+
+        orch.renew(lease_id, "agent")
+        renewed = only(audit_log, "lease.renew", lease_id=lease_id)
+        assert renewed["expires_in_s"] is None  # standing lease
+
+        await orch.release(lease_id, "agent")
+        released = only(audit_log, "lease.release", lease_id=lease_id)
+        assert released["owner"] == "agent"
+        assert released["state"] == "running"
+        stopping = only(audit_log, "workload.stopping", workload_id="high")
+        assert stopping["previous"] == "running"
+        assert stopping["reason"] == "lease_released"
+        stopped = only(audit_log, "workload.stopped", workload_id="high")
+        assert stopped["release"] == "verified"
+        assert stopped["launched"] is True
+        assert stopped["previous"] == "stopping"
+
+    run(scenario())
+
+
+def test_eviction_events_name_victim_charge_and_pool_context(
+    store: StateStore, audit_log: pytest.LogCaptureFixture
+) -> None:
+    orch = _orchestrator(store)
+
+    async def scenario() -> None:
+        await orch.acquire("high", "a", workload_id="high")
+        await orch.acquire("low", "a", workload_id="low")
+        result = await orch.acquire("big", "b", workload_id="big")
+        assert result.evicted == ("low",)
+        eviction = only(audit_log, "eviction", victim="low")
+        assert eviction["requester"] == "big"
+        assert eviction["reason"] == "admission"
+        assert eviction["victim_spec"] == "low"
+        assert eviction["victim_owner"] == "a"
+        assert eviction["charge"] == f"unified:{20 * GIB}"
+        assert eviction["required"] == f"unified:{34 * GIB}"  # floor 4 + charge 30
+        assert eviction["headroom"].startswith("unified:")
+        assert eviction["recovered"] == f"unified:{20 * GIB}"
+        assert only(audit_log, "workload.stopping", workload_id="low")["reason"] == "evicted"
+        assert only(audit_log, "workload.stopped", workload_id="low")["release"] == "verified"
+        assert not events(audit_log, "workload.stopped") or all(
+            e["workload_id"] != "high" for e in events(audit_log, "workload.stopped")
+        )
+
+    run(scenario())
+
+
+def test_failures_are_audited(store: StateStore, audit_log: pytest.LogCaptureFixture) -> None:
+    host = SimHost(UMA)
+    specs = [spec("huge", {"host": 59 * GIB}), spec("flaky", {"host": GIB})]
+    orch = make_orchestrator(host, store, specs, readiness=lambda wid, _: False)
+    host.external["unified"] = 10 * GIB  # unmanaged memory: 59 GiB can no longer fit
+    host.refresh()
+
+    async def scenario() -> None:
+        with pytest.raises(InsufficientMemory):
+            await orch.acquire("huge", "a", workload_id="huge")
+        refused = only(audit_log, "workload.failed", workload_id="huge")
+        assert refused["launched"] is False
+        assert refused["previous"] == "pending"
+        assert "InsufficientMemory" in refused["reason"]
+
+        with pytest.raises(StartFailed):
+            await orch.acquire("flaky", "a", workload_id="flaky")
+        failed_start = only(audit_log, "workload.start_failed", workload_id="flaky")
+        assert "not ready within" in failed_start["reason"]
+        stopping = only(audit_log, "workload.stopping", workload_id="flaky")
+        assert stopping["reason"] == "start_failed"
+        failed = only(audit_log, "workload.failed", workload_id="flaky")
+        assert failed["launched"] is True
+        assert failed["release"] == "verified"
+
+    run(scenario())
+
+
+def test_reaper_lease_expiry_is_audited(
+    store: StateStore, audit_log: pytest.LogCaptureFixture
+) -> None:
+    clock = ManualClock()
+    orch = _orchestrator(store, clock)
+
+    async def scenario() -> None:
+        result = await orch.acquire("low", "agent", workload_id="low")
+        clock.advance(6)  # idle_ttl_s = 5
+        (reaped,) = await Reaper(orch).reap_once()
+        assert reaped.released
+        expired = only(audit_log, "lease.expire", lease_id=result.lease.lease_id)
+        assert expired == {
+            "event": "lease.expire",
+            "lease_id": result.lease.lease_id,
+            "workload_id": "low",
+            "owner": "agent",
+            "reason": "idle_expired",
+        }
+        stopping = only(audit_log, "workload.stopping", workload_id="low")
+        assert stopping["reason"] == "idle_expired"
+        assert only(audit_log, "workload.stopped", workload_id="low")["release"] == "verified"
+
+    run(scenario())
+
+
+# -- reservations + drain ----------------------------------------------------------------
+
+
+def test_reservation_lifecycle_and_drain_events(
+    store: StateStore, audit_log: pytest.LogCaptureFixture
+) -> None:
+    clock = ManualClock()
+    orch = _orchestrator(store, clock)
+
+    async def scenario() -> None:
+        made = await orch.reserve(GIB, "render", ttl_s=60, label="blender job")
+        rid = made.reservation.reservation_id
+        created = only(audit_log, "reservation.create", reservation_id=rid)
+        assert created["owner"] == "render"
+        assert created["pool"] == "unified"
+        assert created["bytes"] == GIB
+        assert created["ttl_s"] == 60
+        assert created["label"] == "blender job"
+        orch.renew_reservation(rid, "render", ttl_s=120)
+        assert only(audit_log, "reservation.renew", reservation_id=rid)["ttl_s"] == 120
+        orch.release_reservation(rid, "render")
+        assert only(audit_log, "reservation.release", reservation_id=rid)["reason"] == "owner"
+
+        short = await orch.reserve(GIB, "bench", ttl_s=1)
+        clock.advance(2)
+        orch.expire_reservations()
+        expired = only(
+            audit_log, "reservation.expire", reservation_id=short.reservation.reservation_id
+        )
+        assert expired["reason"] == "expired"
+        assert expired["owner"] == "bench"
+
+        await orch.acquire("high", "agent", workload_id="high")
+        kept = await orch.reserve(GIB, "render", ttl_s=60)
+        report = await orch.drain_all()
+        assert report.ok
+        assert only(audit_log, "drain.begin") == {"event": "drain.begin", "close": False}
+        end = only(audit_log, "drain.end")
+        assert end["ok"] is True
+        assert end["released_leases"] == 1
+        assert end["released_reservations"] == 1
+        assert end["stopped"] == "high"
+        assert end["errors"] == 0
+        kept_id = kept.reservation.reservation_id
+        assert only(audit_log, "reservation.release", reservation_id=kept_id)["reason"] == "drain"
+        assert only(audit_log, "workload.stopping", workload_id="high")["reason"] == "drain"
+
+    run(scenario())
+
+
+def test_audit_lines_never_contain_secrets(
+    store: StateStore, audit_log: pytest.LogCaptureFixture
+) -> None:
+    """Workload env (where secrets live) and argv never reach the audit log."""
+    secret = "hf_" + "s" * 32
+    host = SimHost(UMA)
+    workload = spec(
+        "vllm",
+        {"host": GIB},
+        launch={"argv": ["/usr/bin/vllm", f"--api-key={secret}"], "env": {"HF_TOKEN": secret}},
+    )
+    orch = make_orchestrator(host, store, [workload])
+
+    async def scenario() -> None:
+        result = await orch.acquire("vllm", "agent")
+        await orch.release(result.lease.lease_id, "agent")
+
+    run(scenario())
+    text = "\n".join(r.getMessage() for r in audit_log.records)
+    assert events(audit_log)
+    assert secret not in text

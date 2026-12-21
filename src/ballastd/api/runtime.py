@@ -327,12 +327,12 @@ class DaemonRuntime:
                 return
             try:
                 for result in await reaper.reap_once():
-                    log.warning(
-                        "reaped %s (%s): released=%s",
-                        result.decision.workload_id,
-                        result.decision.reason.value,
-                        result.released,
-                    )
+                    if not result.released:  # verified releases are in the audit log
+                        log.warning(
+                            "reaped %s (%s): release not verified yet; charge kept",
+                            result.decision.workload_id,
+                            result.decision.reason.value,
+                        )
                 self.last_reap_error = None
             except BallastError as exc:
                 self.last_reap_error = f"{type(exc).__name__}: {exc}"
