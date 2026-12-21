@@ -216,6 +216,7 @@ def simulated(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     state.write_bytes(b"SQLite format 3\x00")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("BALLAST", "PYTEST"))}
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    env["XDG_CONFIG_HOME"] = str(workdir / "xdg")  # never this host's ballastd config/tokens
     done = subprocess.run(  # noqa: S603 - our own interpreter and harness
         [sys.executable, "-c", _HARNESS, str(workdir), str(config), str(state)],
         capture_output=True,
@@ -611,7 +612,7 @@ class _Child:
 
 
 def _session(child: _Child) -> Any:
-    session = cli._LeaseSession(BallastClient(), "owner")
+    session = cli._LeaseSession(BallastClient(), "owner", {})
     session.child = child  # type: ignore[assignment]
     return session
 

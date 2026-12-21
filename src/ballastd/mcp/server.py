@@ -26,7 +26,16 @@ from pydantic import ValidationError
 
 from ballastd import __version__
 from ballastd.api.auth import Scope
-from ballastd.api.schemas import AcquireRequest, NoArguments, PlanRequest, ReleaseRequest
+from ballastd.api.schemas import (
+    AcquireRequest,
+    DrainRequest,
+    NoArguments,
+    PlanRequest,
+    ReleaseRequest,
+    ReservationReleaseArgs,
+    ReservationRenewArgs,
+    ReserveRequest,
+)
 from ballastd.errors import BallastError
 from ballastd.strict import StrictModel
 
@@ -82,6 +91,11 @@ class Backend(Protocol):
     async def acquire_lease(self, request: AcquireRequest) -> JsonObject: ...
     async def release_lease(self, request: ReleaseRequest) -> JsonObject: ...
     async def doctor(self) -> JsonObject: ...
+    async def list_reservations(self) -> JsonObject: ...
+    async def reserve_memory(self, request: ReserveRequest) -> JsonObject: ...
+    async def renew_reservation(self, request: ReservationRenewArgs) -> JsonObject: ...
+    async def release_reservation(self, request: ReservationReleaseArgs) -> JsonObject: ...
+    async def drain(self, request: DrainRequest) -> JsonObject: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +149,26 @@ async def _doctor(backend: Backend, _: NoArguments) -> JsonObject:
     return await backend.doctor()
 
 
+async def _list_reservations(backend: Backend, _: NoArguments) -> JsonObject:
+    return await backend.list_reservations()
+
+
+async def _reserve(backend: Backend, args: ReserveRequest) -> JsonObject:
+    return await backend.reserve_memory(args)
+
+
+async def _renew_reservation(backend: Backend, args: ReservationRenewArgs) -> JsonObject:
+    return await backend.renew_reservation(args)
+
+
+async def _release_reservation(backend: Backend, args: ReservationReleaseArgs) -> JsonObject:
+    return await backend.release_reservation(args)
+
+
+async def _drain(backend: Backend, args: DrainRequest) -> JsonObject:
+    return await backend.drain(args)
+
+
 TOOLS: tuple[Tool, ...] = (
     Tool(
         "get_status",
@@ -183,6 +217,57 @@ TOOLS: tuple[Tool, ...] = (
         NoArguments,
         Scope.READ,
         _doctor,
+    ),
+    Tool(
+        "list_reservations",
+        "List memory reservations",
+        "Active memory reservations (pool, bytes, owner, expiry). Read-only.",
+        NoArguments,
+        Scope.READ,
+        _list_reservations,
+    ),
+    Tool(
+        "reserve_memory",
+        "Reserve memory",
+        'Hold `bytes` (or `size`, e.g. "12GiB") of a memory pool for work ballastd does not '
+        "launch (a one-shot render or benchmark), evicting lower-priority evictable workloads "
+        "if needed (`evict`, default true). Expires after `ttl_s` unless renewed with "
+        "renew_reservation. Always release_reservation when done.",
+        ReserveRequest,
+        Scope.MUTATE,
+        _reserve,
+        read_only=False,
+    ),
+    Tool(
+        "renew_reservation",
+        "Renew memory reservation",
+        "Extend a reservation you own: it then expires `ttl_s` (default: its TTL) from now.",
+        ReservationRenewArgs,
+        Scope.MUTATE,
+        _renew_reservation,
+        read_only=False,
+    ),
+    Tool(
+        "release_reservation",
+        "Release memory reservation",
+        "Release a reservation you own; its bytes count as headroom again immediately.",
+        ReservationReleaseArgs,
+        Scope.MUTATE,
+        _release_reservation,
+        read_only=False,
+        destructive=True,
+    ),
+    Tool(
+        "drain",
+        "Drain the daemon",
+        "Operator teardown: release EVERY reservation and stop EVERY leased workload (any "
+        "owner), verifying each release. Reports what could not be released. `close` keeps "
+        "refusing new work until the daemon restarts.",
+        DrainRequest,
+        Scope.MUTATE,
+        _drain,
+        read_only=False,
+        destructive=True,
     ),
 )
 
@@ -299,7 +384,8 @@ class McpServer:
                 "serverInfo": {"name": "ballastd", "title": "ballastd", "version": __version__},
                 "instructions": (
                     "ballastd coordinates memory-heavy local AI workloads. Call plan_workload "
-                    "before acquire_lease, and always release_lease when finished."
+                    "before acquire_lease, and always release_lease when finished. For work "
+                    "ballastd does not launch, reserve_memory and always release_reservation."
                 ),
             }
         if method == "ping":

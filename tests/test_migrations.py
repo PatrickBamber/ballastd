@@ -104,7 +104,8 @@ def _digest(path: Path) -> str:
 def test_v1_to_v2_preserves_data(tmp_path: Path) -> None:
     path = _v1_db(tmp_path / DB_FILENAME, SCHEMA_SNAPSHOTS[1], *_V1_ROWS)
     report = migrate(path)
-    assert (report.from_version, report.to_version, report.migrated) == (1, 2, True)
+    assert (report.from_version, report.to_version, report.migrated) == (1, SCHEMA_VERSION, True)
+    assert report.applied == tuple(m.description for m in MIGRATIONS)
     with StateStore.open(path) as store:
         assert store.schema_version == SCHEMA_VERSION
         run = store.get_workload("run")
@@ -262,6 +263,6 @@ def test_migration_framework_rules(tmp_path: Path) -> None:
 
     before = _digest(path)
     with pytest.raises(StateStoreCorrupt, match="produced a wrong schema"):
-        migrate(path, migrations=(Migration(1, 2, "broken", broken),))
+        migrate(path, migrations=(Migration(1, 2, "broken", broken), *MIGRATIONS[1:]))
     assert _digest(path) == before
     assert migrate(path).migrated

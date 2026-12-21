@@ -38,6 +38,17 @@ can never push ``available + credit`` above physical capacity. Credits are
 discarded when the next sweep is applied, and a workload can be released
 exactly once, so memory is credited at most once.
 
+Memory reservations (:mod:`ballastd.reservation`) are pool-level holds for
+work ballastd does not launch. An *active* reservation owes its full size::
+
+    headroom(p) = ... - Σ_{r active, pool(r) = p} bytes(r)
+
+and is admitted by the same rule as a workload (``headroom(p) >= floor(p) +
+bytes``, no switch lock held by anyone else). A reservation that must evict
+first takes the pool's eviction switch exactly like an EVICTING workload (it
+owes nothing yet, its victims move to STOPPING) and becomes active only once
+every victim's release is verified.
+
 ``headroom`` is never clamped: a negative value is a visible overcommit.
 This module has no I/O and no clock: every time value is passed in.
 """
@@ -57,6 +68,7 @@ from ballastd.errors import (
     StaleObservation,
     SwitchLocked,
     UnknownDomain,
+    UnknownReservation,
     UnknownWorkload,
     UnsatisfiableCharge,
 )
@@ -82,6 +94,7 @@ __all__ = [
     "PoolObservation",
     "ProbeSweep",
     "ReleaseCredit",
+    "ReservationEntry",
 ]
 
 _S = WorkloadState
@@ -118,6 +131,23 @@ class LedgerEntry:
         if self.state in CHARGED_STATES:
             return max(0, charge - self.usage.get(domain_id, 0))
         return 0
+
+
+@dataclass(frozen=True, slots=True)
+class ReservationEntry:
+    """A pool-level memory hold (see :mod:`ballastd.reservation`)."""
+
+    reservation_id: str
+    pool_id: PoolId
+    bytes: int
+    active: bool = True
+    """``False`` while its eviction switch runs: it locks the pool but owes nothing yet."""
+    victims: frozenset[str] = frozenset()
+    """While switching: the workloads whose verified release it waits for."""
+
+    @property
+    def debt(self) -> int:
+        return self.bytes if self.active else 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,13 +208,16 @@ class PoolHeadroom:
     observed_available: int | None
     release_credit: int
     debt: int
+    """Outstanding workload charges."""
+    reserved: int = 0
+    """Bytes held by active memory reservations."""
 
     @property
     def headroom(self) -> int | None:
         """Unclamped headroom; ``None`` when the pool has not been observed yet."""
         if self.observed_available is None:
             return None
-        return self.observed_available + self.release_credit - self.debt
+        return self.observed_available + self.release_credit - self.debt - self.reserved
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +243,7 @@ class PoolCheck:
 class GateKind:
     ADMISSION = "admission"
     STARTUP = "startup"
+    RESERVATION = "reservation"
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +270,7 @@ class ChargeLedger:
         self._topology = topology
         self._entries: dict[str, LedgerEntry] = {}
         self._finished: dict[str, WorkloadState] = {}
+        self._reservations: dict[str, ReservationEntry] = {}
         self._observations: dict[PoolId, PoolObservation] = {}
         self._generation = 0
         self._observed_at_ns = 0
@@ -288,25 +323,66 @@ class ChargeLedger:
             for domain_id in entry.charges:
                 if self._topology.pool_of(domain_id) == pool_id:
                     debt += entry.debt(domain_id)
+        reserved = sum(r.debt for r in self._reservations.values() if r.pool_id == pool_id)
         return PoolHeadroom(
             pool_id=pool_id,
             floor=pool.floor_bytes,
             observed_available=None if obs is None else obs.available_bytes,
             release_credit=credit,
             debt=debt,
+            reserved=reserved,
         )
 
     def headroom(self) -> dict[PoolId, PoolHeadroom]:
         return {p: self.pool_headroom(p) for p in self._topology.pool_ids}
 
     def locked_pools(self, *, exclude: str | None = None) -> dict[PoolId, str]:
-        """Pools owned by an eviction switch, mapped to the switching workload."""
+        """Pools owned by an eviction switch, mapped to the switching workload/reservation."""
         locks: dict[PoolId, str] = {}
         for entry in self._entries.values():
             if entry.state is _S.EVICTING and entry.workload_id != exclude:
                 for domain_id in entry.charges:
                     locks.setdefault(self._topology.pool_of(domain_id), entry.workload_id)
+        for res in self._reservations.values():
+            if not res.active and res.reservation_id != exclude:
+                locks.setdefault(res.pool_id, res.reservation_id)
         return locks
+
+    def claimed_victims(self) -> frozenset[str]:
+        """Workloads already being evicted by some switch (workload or reservation)."""
+        claimed = {v for e in self._entries.values() for v in e.victims}
+        claimed.update(v for r in self._reservations.values() for v in r.victims)
+        return frozenset(claimed)
+
+    def reservation(self, reservation_id: str) -> ReservationEntry:
+        try:
+            return self._reservations[reservation_id]
+        except KeyError:
+            raise UnknownReservation(reservation_id) from None
+
+    def reservations(self) -> tuple[ReservationEntry, ...]:
+        return tuple(self._reservations.values())
+
+    def reservation_gate(self, reservation_id: str, pool_id: PoolId, nbytes: int) -> GateDecision:
+        """Admission guard of a memory reservation: same rule as a workload's ``Admit``.
+
+        ``headroom(pool) >= floor + nbytes``, the pool is not locked by another
+        switch, and (if the reservation evicted first) every victim is verified released.
+        """
+        self._topology.pool(pool_id)
+        _check_bytes("reservation bytes", nbytes)
+        reasons: list[str] = []
+        locks = self.locked_pools(exclude=reservation_id)
+        if pool_id in locks:
+            reasons.append(f"{pool_id}: locked by eviction switch of {locks[pool_id]}")
+        prior = self._reservations.get(reservation_id)
+        if prior is not None:
+            pending = sorted(v for v in prior.victims if v not in self._finished)
+            if pending:
+                reasons.append(f"victims not verified released: {', '.join(pending)}")
+        ph = self.pool_headroom(pool_id)
+        check = PoolCheck(pool_id, (), ph.floor + nbytes, ph.headroom)
+        return GateDecision(reservation_id, GateKind.RESERVATION, (check,), tuple(reasons))
 
     def starting_in(self, pool_id: PoolId) -> tuple[str, ...]:
         return tuple(
@@ -426,20 +502,26 @@ class ChargeLedger:
         decision = self.admission_gate(workload_id)
         if decision.allowed:
             raise InvalidTransition(f"{workload_id} can be admitted without eviction")
-        claimed = {v for e in self._entries.values() for v in e.victims}
+        self._claim_victims(workload_id, mine, targets)
+        return self._replace(entry, state=_S.EVICTING, victims=targets)
+
+    def _claim_victims(
+        self, switch: str, pools: frozenset[PoolId], targets: frozenset[str]
+    ) -> None:
+        """Validate eviction victims, then move them to STOPPING (shared by both switches)."""
+        claimed = self.claimed_victims()
         for victim in sorted(targets):
             ventry = self.entry(victim)
             if ventry.state not in _EVICTABLE:
                 raise InvalidTransition(f"victim {victim} is {ventry.state.value}")
             if victim in claimed:
                 raise SwitchLocked(f"victim {victim} already belongs to another switch")
-            if not (self.pools_of(victim) & mine):
-                raise LedgerError(f"victim {victim} shares no pool with {workload_id}")
+            if not (self.pools_of(victim) & pools):
+                raise LedgerError(f"victim {victim} shares no pool with {switch}")
         for victim in sorted(targets):
             ventry = self._entries[victim]
             if ventry.state is not _S.STOPPING:
                 self._replace(ventry, state=_S.STOPPING)
-        return self._replace(entry, state=_S.EVICTING, victims=targets)
 
     def reserve(self, workload_id: str) -> GateDecision:
         """Formal ``Admit``: atomically check the admission gate and record the reservation."""
@@ -515,6 +597,82 @@ class ChargeLedger:
         self._finished[workload_id] = final_state
         self._credits = (*self._credits, *new_credits)
         return tuple(new_credits)
+
+    # -- write side: memory reservations ---------------------------------------------------
+
+    def check_reservation(self, reservation_id: str, pool_id: PoolId, nbytes: int) -> None:
+        """Validate a reservation's pool and size (``UnsatisfiableCharge`` if it can never fit)."""
+        pool = self._topology.pool(pool_id)
+        _check_bytes("reservation bytes", nbytes)
+        if nbytes <= 0:
+            raise LedgerError(f"reservation {reservation_id} must hold at least one byte")
+        if nbytes > pool.capacity_bytes - pool.floor_bytes:
+            raise UnsatisfiableCharge(
+                f"reservation {reservation_id} asks {nbytes} bytes on {pool_id}; at most "
+                f"{pool.capacity_bytes - pool.floor_bytes} can ever be reserved"
+            )
+
+    def _require_matching(self, reservation_id: str, pool_id: PoolId, nbytes: int) -> None:
+        prior = self._reservations.get(reservation_id)
+        if prior is None:
+            return
+        if prior.active:
+            raise LedgerError(f"reservation {reservation_id} already exists")
+        if (prior.pool_id, prior.bytes) != (pool_id, nbytes):
+            raise LedgerError(f"reservation {reservation_id} switched for a different amount")
+
+    def begin_reservation_eviction(
+        self, reservation_id: str, pool_id: PoolId, nbytes: int, victims: Iterable[str]
+    ) -> ReservationEntry:
+        """``BeginSwitch`` for a reservation: lock ``pool_id`` and move victims to STOPPING.
+
+        Same rules as :meth:`begin_eviction`: only when the reservation is blocked
+        on capacity alone, with launched victims in that pool that no other switch
+        claims. The switching reservation owes nothing until :meth:`reserve_memory`.
+        """
+        self.check_reservation(reservation_id, pool_id, nbytes)
+        if reservation_id in self._reservations:
+            raise LedgerError(f"reservation {reservation_id} already exists")
+        targets = frozenset(victims)
+        if not targets:
+            raise LedgerError("an eviction switch needs at least one victim")
+        locks = self.locked_pools(exclude=reservation_id)
+        if pool_id in locks:
+            raise SwitchLocked(f"{reservation_id}: pool {pool_id} is locked by another switch")
+        decision = self.reservation_gate(reservation_id, pool_id, nbytes)
+        if decision.allowed:
+            raise InvalidTransition(f"{reservation_id} can be reserved without eviction")
+        self._claim_victims(reservation_id, frozenset({pool_id}), targets)
+        entry = ReservationEntry(reservation_id, pool_id, nbytes, active=False, victims=targets)
+        self._reservations[reservation_id] = entry
+        return entry
+
+    def reserve_memory(self, reservation_id: str, pool_id: PoolId, nbytes: int) -> GateDecision:
+        """Atomically check the reservation gate and record the active reservation."""
+        self.check_reservation(reservation_id, pool_id, nbytes)
+        self._require_matching(reservation_id, pool_id, nbytes)
+        decision = self.reservation_gate(reservation_id, pool_id, nbytes)
+        if not decision.allowed:
+            raise GateClosed(decision)
+        self._reservations[reservation_id] = ReservationEntry(reservation_id, pool_id, nbytes)
+        return decision
+
+    def restore_reservation(
+        self, reservation_id: str, pool_id: PoolId, nbytes: int
+    ) -> ReservationEntry:
+        """Recovery: re-register a persisted, already-admitted reservation (no gate)."""
+        self.check_reservation(reservation_id, pool_id, nbytes)
+        if reservation_id in self._reservations:
+            raise LedgerError(f"reservation {reservation_id} already exists")
+        entry = ReservationEntry(reservation_id, pool_id, nbytes)
+        self._reservations[reservation_id] = entry
+        return entry
+
+    def cancel_reservation(self, reservation_id: str) -> ReservationEntry:
+        """Drop a reservation (released, expired or an abandoned switch); frees its pool."""
+        entry = self.reservation(reservation_id)
+        del self._reservations[reservation_id]
+        return entry
 
     # -- write side: observations -------------------------------------------------------
 

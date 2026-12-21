@@ -59,7 +59,10 @@ Expect: `ballastd ... listening on http://127.0.0.1:17433, unix:... (driver=demo
 | Dry-run plan | `ballast plan alpha --json` | `feasible: true`; `ballast status --json` shows no workloads |
 | Lease wrapper | `ballast run alpha --owner me -- python3 -c 'import os;print(os.environ["BALLAST_LEASE_ID"])'` | prints `lease-…`, exit 0, `released` on stderr; `GET /leases` empty |
 | Unix socket | `ballast status --uds "$WORK/sock"` | same status over UDS (socket mode 0600) |
-| MCP stdio | `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \| ballast mcp --transport stdio` | five tools, each `additionalProperties: false` |
+| Reservation | `ballast reserve 30GiB --label verify -- sh -c 'echo $BALLAST_RESERVATION_ID; ballast status'` | prints `rsv-…`, status shows `reserved=30.00GiB` and the reservation; afterwards `released` on stderr, `GET /reservations` empty |
+| Reservation vs leases | `ballast reserve 50GiB` (hold), then `ballast plan alpha` | plan infeasible (exit 1) until the reserve process gets SIGINT/SIGTERM |
+| Drain | `ballast run alpha -- sleep 600 &` then `ballast drain` | `drain: ok`, the lease released and its workload stopped (verified); exit 1 if anything stayed charged |
+| MCP stdio | `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \| ballast mcp --transport stdio` | ten tools, each `additionalProperties: false` |
 | MCP HTTP | `curl -s -XPOST $BALLAST_URL/mcp -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status"}}'` | `result.isError: false` |
 
 ## 3. Auth and bind safety

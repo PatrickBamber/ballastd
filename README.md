@@ -85,7 +85,15 @@ Service details:
   adopts them through crash recovery.
 - `uninstall` only stops and removes a unit or plist that `ballast`
   generated. If none is installed it does nothing; if deregistration fails it
-  keeps the file and exits 1.
+  keeps the file and exits 1. Because of `KillMode=process`, workloads keep
+  running after a plain uninstall. `uninstall --drain` first calls the
+  running daemon's `POST /drain`: it releases every reservation and stops every
+  leased workload with verified release. If the drain fails, nothing is
+  uninstalled unless you pass `--force`.
+- `install` keeps the unit's `--host`/`--port` consistent with the config's
+  `[api]`: a flag equal to the config's value is dropped, and one that differs
+  is kept with a note, because local `ballast` clients read the config to find
+  the daemon.
 
 macOS status: `ballast` works as a client (`--url` / `BALLAST_URL`), and the
 daemon can serve locally with the `fake` driver, which admits and tracks
@@ -104,16 +112,47 @@ exit 2 with `platform_unsupported` instead of running.
 ## Interfaces
 
 - `ballast` CLI (also installed as `ballastd`): `serve`, `status`, `plan`,
-  `run`, `init --detect`, `doctor`, `calibrate`, `config check`, `state check`,
+  `run`, `reserve`, `reservations`, `drain`, `init --detect`, `doctor`,
+  `calibrate`, `config check`, `state check`,
   `service install|uninstall|status|print`, `mcp`, `mcp config`. Most
   commands accept `--json`.
 - Local HTTP API on `127.0.0.1:7433` (optional Unix socket). Binding any other
   address requires scoped bearer tokens (`BALLASTD_READ_TOKEN`,
-  `BALLASTD_MUTATE_TOKEN`). Clients send their token from `BALLASTD_TOKEN`
-  (or `BALLAST_TOKEN`).
+  `BALLASTD_MUTATE_TOKEN`).
+- Client connection (first match wins). Endpoint: `--uds`/`--url`, then
+  `BALLAST_UDS`/`BALLAST_URL`, then `[api]` `host`/`port` of
+  `~/.config/ballastd/ballastd.toml` (`$XDG_CONFIG_HOME` respected; a wildcard
+  `0.0.0.0`/`::` bind maps to loopback), then `http://127.0.0.1:7433`.
+  Token: `--token`, then `BALLAST_TOKEN`/`BALLASTD_TOKEN`, then the daemon
+  variables (read commands: `BALLASTD_READ_TOKEN`, then
+  `BALLASTD_MUTATE_TOKEN`; mutating commands: `BALLASTD_MUTATE_TOKEN`), then
+  the same names from `~/.config/ballastd/ballastd.env`. The env file is read
+  with the same checks as `serve --env-file` (no symlink, owned by you, mode
+  0600, at most 64 KiB). An insecure file is ignored with a warning, and no
+  token value is ever printed. So after `ballast service install` on the same
+  host, `ballast status` works without flags.
+- Memory reservations, for work ballastd does not launch (renders,
+  benchmarks): `ballast reserve 12GiB [--pool P] [--ttl S] [--label L]
+  [--no-evict] -- CMD...` holds the memory while CMD runs.
+  `BALLAST_RESERVATION_ID` is exported to CMD, the reservation is renewed in
+  the background (every TTL/3 by default) and released on exit or
+  SIGINT/SIGTERM, and CMD's exit status is forwarded. Without CMD it holds the
+  reservation until signalled.
+  - A reservation counts against the pool's headroom for plans, leases and
+    other reservations. It can evict lower-priority evictable workloads
+    (verified), but never `evictable = false` ones or the safety floor.
+  - It persists across daemon restarts and expires after its TTL unless
+    renewed.
+  - HTTP: `GET|POST /reservations`, `POST /reservations/{id}/renew`,
+    `DELETE /reservations/{id}`.
+- `ballast drain [--close]` (`POST /drain`): releases all reservations and
+  stops all leased workloads with verified release. It reports anything it
+  could not release and then exits 1.
 - MCP server for AI agents: `ballast mcp --transport stdio` (a proxy to the
   daemon), or streamable HTTP served by the daemon at `/mcp`. Tools:
-  `get_status`, `plan_workload`, `acquire_lease`, `release_lease`, `doctor`.
+  `get_status`, `plan_workload`, `acquire_lease`, `release_lease`, `doctor`,
+  `list_reservations`, `reserve_memory`, `renew_reservation`,
+  `release_reservation`, `drain`.
   `ballast mcp config --client claude-code|codex|cursor|generic
   [--transport stdio|streamable-http]` prints a ready-to-paste client entry.
   The entry refers to `BALLASTD_TOKEN` (choose another with `--token-env`;
@@ -123,6 +162,8 @@ exit 2 with `platform_unsupported` instead of running.
 ```sh
 ballast serve --config ballastd.toml          # foreground, instead of the service
 ballast run my-model -- ./my-agent --task x   # lease held for the command's lifetime
+ballast reserve 12GiB -- ./render.sh          # memory held for an unmanaged command
+ballast drain                                  # release everything (verified)
 ```
 
 Container workloads: under the `process` driver a workload may set

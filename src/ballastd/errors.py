@@ -34,6 +34,11 @@ __all__ = [
     "LedgerError",
     "PlatformUnsupportedError",
     "ProbeError",
+    "ReservationConflict",
+    "ReservationError",
+    "ReservationExpired",
+    "ReservationInvalid",
+    "ReservationOwnerMismatch",
     "ScopeGone",
     "StaleObservation",
     "StateStoreBusy",
@@ -50,6 +55,7 @@ __all__ = [
     "UnknownDomain",
     "UnknownLease",
     "UnknownPool",
+    "UnknownReservation",
     "UnknownWorkload",
     "UnsatisfiableCharge",
 ]
@@ -202,6 +208,39 @@ class LeaseConflict(LeaseError):
     """A concurrent or stale writer changed the lease first."""
 
     code: ClassVar[str] = "lease_conflict"
+
+
+# -- memory reservations ----------------------------------------------------
+
+
+class ReservationError(BallastError):
+    code: ClassVar[str] = "reservation_error"
+
+
+class UnknownReservation(ReservationError):
+    code: ClassVar[str] = "unknown_reservation"
+
+
+class ReservationOwnerMismatch(ReservationError):
+    code: ClassVar[str] = "reservation_owner_mismatch"
+
+
+class ReservationExpired(ReservationError):
+    """The reservation expired (or belongs to a previous boot); it cannot be renewed."""
+
+    code: ClassVar[str] = "reservation_expired"
+
+
+class ReservationInvalid(ReservationError):
+    """The request cannot name a reservation target (e.g. no pool on a multi-pool host)."""
+
+    code: ClassVar[str] = "invalid_reservation"
+
+
+class ReservationConflict(ReservationError):
+    """A concurrent or stale writer changed the reservation first."""
+
+    code: ClassVar[str] = "reservation_conflict"
 
 
 # -- drivers / probes --------------------------------------------------------

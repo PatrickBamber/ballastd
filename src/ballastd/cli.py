@@ -11,13 +11,18 @@ Exit codes (stable, for scripts and agents):
 4     request refused by the daemon (404/409/410/422: unknown, conflict, ...)
 5     authentication/authorization failed (401/403)
 6     daemon unavailable or internal error (5xx), or the server failed to start
-7     ``run``: the lease was lost while the command was running
-127   ``run``: the command could not be executed
+7     ``run``/``reserve``: the lease/reservation was lost while the command ran
+127   ``run``/``reserve``: the command could not be executed
 ====  ==========================================================================
 
 With ``--json``, results go to stdout as JSON and so does every failure, as
-``{"error": {"code", "message"}}`` (``run`` with a COMMAND refuses ``--json``:
-stdout belongs to COMMAND). Diagnostics always go to stderr.
+``{"error": {"code", "message"}}`` (``run``/``reserve`` with a COMMAND refuse
+``--json``: stdout belongs to COMMAND). Diagnostics always go to stderr.
+
+Client commands find the daemon and their bearer token as described in
+:mod:`ballastd.clientconf`: flags, then ``BALLAST_*`` variables, then the
+role's daemon token variable, then the user's default ``ballastd.toml`` /
+``ballastd.env`` (what ``ballast service install`` uses), then loopback 7433.
 """
 
 from __future__ import annotations
@@ -49,6 +54,7 @@ from ballastd.client import (
     DaemonUnreachable,
     quote_segment,
 )
+from ballastd.clientconf import Role, resolve_connection
 from ballastd.config import DaemonConfig, DriverKind, load_config
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
@@ -130,33 +136,70 @@ def json_option(func: _F) -> _F:
     )
 
 
-def client_options(func: _F) -> _F:
-    @click.option(
-        "--url",
-        envvar="BALLAST_URL",
-        default=DEFAULT_URL,
-        show_default=True,
-        help="Daemon base URL (env BALLAST_URL).",
-    )
-    @click.option(
-        "--uds",
-        envvar="BALLAST_UDS",
-        default=None,
-        help="Talk to the daemon over this Unix socket instead (env BALLAST_UDS).",
-    )
-    @click.option(
-        "--token",
-        envvar=["BALLAST_TOKEN", "BALLASTD_TOKEN"],
-        default=None,
-        help="Bearer token (env BALLAST_TOKEN or BALLASTD_TOKEN; prefer env over the flag).",
-    )
-    @click.option("--timeout", type=float, default=600.0, show_default=True, help="Seconds.")
-    @wraps(func)
-    def wrapper(url: str, uds: str | None, token: str | None, timeout: float, **kwargs: Any) -> Any:
-        client = _make_client(url, uds, token, timeout, as_json=kwargs.get("as_json", False))
-        return func(client=client, **kwargs)
+def _connection_options(func: _F) -> _F:
+    """``--url/--uds/--token/--timeout``, unresolved (see :func:`client_options`)."""
+    for option in reversed(
+        (
+            click.option(
+                "--url",
+                default=None,
+                help="Daemon base URL. Default: env BALLAST_URL, else [api] host/port of "
+                "~/.config/ballastd/ballastd.toml, else " + DEFAULT_URL + ".",
+            ),
+            click.option(
+                "--uds",
+                default=None,
+                help="Talk to the daemon over this Unix socket instead (env BALLAST_UDS).",
+            ),
+            click.option(
+                "--token",
+                default=None,
+                help="Bearer token. Default: env BALLAST_TOKEN / BALLASTD_TOKEN, then the "
+                "command's role variable (BALLASTD_READ_TOKEN or BALLASTD_MUTATE_TOKEN), then "
+                "~/.config/ballastd/ballastd.env (mode 0600). Prefer env over the flag.",
+            ),
+            click.option(
+                "--timeout", type=float, default=600.0, show_default=True, help="Seconds."
+            ),
+        )
+    ):
+        func = option(func)
+    return func
 
-    return wrapper  # type: ignore[return-value]
+
+def _warn(message: str) -> None:
+    click.echo(f"ballast: warning: {message}", err=True)
+
+
+def _resolve_client(
+    role: Role,
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    *,
+    as_json: bool = False,
+) -> BallastClient:
+    conn = resolve_connection(role, url=url, uds=uds, token=token, warn=_warn)
+    return _make_client(conn.url, conn.uds, conn.token, timeout, as_json=as_json)
+
+
+def client_options(role: Role) -> Callable[[_F], _F]:
+    """Inject ``client``: a daemon client resolved for a ``read`` or ``mutate`` command."""
+
+    def decorate(func: _F) -> _F:
+        @_connection_options
+        @wraps(func)
+        def wrapper(
+            url: str | None, uds: str | None, token: str | None, timeout: float, **kwargs: Any
+        ) -> Any:
+            as_json = bool(kwargs.get("as_json", False))
+            client = _resolve_client(role, url, uds, token, timeout, as_json=as_json)
+            return func(client=client, **kwargs)
+
+        return wrapper  # type: ignore[return-value]
+
+    return decorate
 
 
 def _make_client(
@@ -347,7 +390,7 @@ def _human_status(data: dict[str, Any]) -> str:
         lines.append(
             f"  {p['pool']:<14} {p['kind']:<8} available={_gib(p['observed_available_bytes'])} "
             f"floor={_gib(p['floor_bytes'])} debt={_gib(p['debt_bytes'])} "
-            f"headroom={_gib(p['headroom_bytes'])}"
+            f"reserved={_gib(p.get('reserved_bytes', 0))} headroom={_gib(p['headroom_bytes'])}"
         )
     lines.append(f"workloads: {len(data['workloads'])}")
     for w in data["workloads"]:
@@ -361,6 +404,9 @@ def _human_status(data: dict[str, Any]) -> str:
             f"  {lease['lease_id']:<24} {lease['workload_id']:<30} owner={lease['owner']} "
             f"expires_in={until}"
         )
+    reservations = data.get("reservations") or []
+    lines.append(f"reservations: {len(reservations)}")
+    lines += [f"  {_reservation_line(r)}" for r in reservations]
     psi = data["psi"]
     if psi["enabled"]:
         lines.append(
@@ -372,6 +418,14 @@ def _human_status(data: dict[str, Any]) -> str:
     if data.get("inconsistent"):
         lines.append(f"INCONSISTENT: {data['inconsistent']}")
     return "\n".join(lines)
+
+
+def _reservation_line(r: dict[str, Any]) -> str:
+    label = f" label={r['label']!r}" if r.get("label") else ""
+    return (
+        f"{r['reservation_id']:<18} {r['pool']:<10} {_gib(r['bytes'])} owner={r['owner']} "
+        f"expires_in={r['expires_in_s']:.0f}s{label}"
+    )
 
 
 def _local_status(path: Path, as_json: bool) -> None:
@@ -400,7 +454,7 @@ def _local_status(path: Path, as_json: bool) -> None:
 
 
 @main.command()
-@client_options
+@client_options("read")
 @click.option(
     "--state",
     "state_path",
@@ -431,7 +485,7 @@ def status(client: BallastClient, state_path: Path | None, as_json: bool) -> Non
 
 @main.command()
 @click.argument("workload")
-@client_options
+@client_options("read")
 @json_option
 def plan(client: BallastClient, workload: str, as_json: bool) -> None:
     """Dry run: would WORKLOAD fit now, and what would be evicted? Changes nothing."""
@@ -454,16 +508,19 @@ def plan(client: BallastClient, workload: str, as_json: bool) -> None:
         raise SystemExit(EXIT_FAILED)
 
 
-# -- run (lease wrapper) ---------------------------------------------------------------
+# -- run / reserve (held lease or reservation around a command) ------------------------
 
 
 class _Renewer(threading.Thread):
-    def __init__(self, client: BallastClient, lease_id: str, owner: str, every_s: float) -> None:
+    def __init__(
+        self, client: BallastClient, path: str, owner: str, every_s: float, prog: str
+    ) -> None:
         super().__init__(name="ballast-renew", daemon=True)
         self._client = client
-        self._path = f"/leases/{quote_segment(lease_id)}/renew"
+        self._path = path
         self._owner = owner
         self._every = every_s
+        self._prog = prog
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._lost: str | None = None
@@ -475,7 +532,7 @@ class _Renewer(threading.Thread):
             return self._lost
 
     def finish(self) -> str | None:
-        """Stop renewing; return why the lease was lost *before* that, if it was.
+        """Stop renewing; return why the hold was lost *before* that, if it was.
 
         Atomic with respect to the renew thread: a renewal still in flight that
         fails afterwards (e.g. 404 because we just released) is not a loss.
@@ -496,9 +553,26 @@ class _Renewer(threading.Thread):
                         self._lost = f"{exc.code}: {exc.message}"
                     self.on_lost()
                     return
-                click.echo(f"ballast run: renew failed: {exc}", err=True)
+                click.echo(f"ballast {self._prog}: renew failed: {exc}", err=True)
             except DaemonUnreachable as exc:
-                click.echo(f"ballast run: renew failed: {exc}", err=True)
+                click.echo(f"ballast {self._prog}: renew failed: {exc}", err=True)
+
+
+def _check_intervals(as_json: bool, *values: float | None, what: str = "lease intervals") -> None:
+    if any(x is not None and (not math.isfinite(x) or x <= 0) for x in values):
+        _fail(
+            EXIT_INVALID, "invalid_argument", f"{what} must be positive and finite", as_json=as_json
+        )
+
+
+def _refuse_json_with_command(as_json: bool, command: tuple[str, ...]) -> None:
+    if as_json and command:
+        _fail(
+            EXIT_INVALID,
+            "invalid_argument",
+            "--json cannot be combined with COMMAND (stdout belongs to COMMAND)",
+            as_json=True,
+        )
 
 
 @main.command(context_settings={"ignore_unknown_options": True})
@@ -513,7 +587,7 @@ class _Renewer(threading.Thread):
     default=None,
     help="Heartbeat period (default: idle TTL / 3, else 30s).",
 )
-@client_options
+@client_options("mutate")
 @json_option
 def run(
     client: BallastClient,
@@ -532,48 +606,55 @@ def run(
     releases it when COMMAND exits or on SIGINT/SIGTERM. Without COMMAND the
     lease is held until SIGINT/SIGTERM. Exits with COMMAND's exit status.
     """
-    if any(
-        x is not None and (not math.isfinite(x) or x <= 0) for x in (ttl_s, idle_ttl_s, renew_every)
-    ):
-        _fail(
-            EXIT_INVALID,
-            "invalid_argument",
-            "lease intervals must be positive and finite",
-            as_json=as_json,
-        )
-    if as_json and command:
-        _fail(
-            EXIT_INVALID,
-            "invalid_argument",
-            "--json cannot be combined with COMMAND (stdout belongs to COMMAND)",
-            as_json=True,
-        )
+    _check_intervals(as_json, ttl_s, idle_ttl_s, renew_every)
+    _refuse_json_with_command(as_json, command)
     owner = owner or f"run-{os.getpid()}"
     body: dict[str, Any] = {"workload": workload, "owner": owner}
     if ttl_s is not None:
         body["ttl_s"] = ttl_s
     if idle_ttl_s is not None:
         body["idle_ttl_s"] = idle_ttl_s
-    session = _LeaseSession(client, owner)
-    raise SystemExit(session.run(body, command, renew_every=renew_every, as_json=as_json))
+    session = _LeaseSession(client, owner, body)
+    raise SystemExit(session.run(command, renew_every=renew_every, as_json=as_json))
 
 
-class _LeaseSession:
-    """Runs (or holds) under a lease; always releases it unless it was lost.
+class _HeldSession:
+    """Runs (or holds) under a lease or reservation; always releases it unless it was lost.
 
-    SIGINT/SIGTERM handlers are installed *before* the lease is requested, so a
-    signal that arrives while acquiring still releases the lease once it exists.
+    SIGINT/SIGTERM handlers are installed *before* it is requested, so a signal
+    that arrives while acquiring still releases it once it exists.
     """
 
-    def __init__(self, client: BallastClient, owner: str) -> None:
+    prog = "run"
+    noun = "lease"
+
+    def __init__(self, client: BallastClient, owner: str, body: dict[str, Any]) -> None:
         self.client = client
         self.owner = owner
-        self.workload_id = ""
-        self.lease_id = ""
+        self.body = body
+        self.held_id = ""
         self.renewer: _Renewer | None = None
         self.stop_holding = threading.Event()
         self.child: subprocess.Popen[bytes] | None = None
         self.received: list[int] = []
+
+    # -- hooks -------------------------------------------------------------------
+
+    def _acquire(self, as_json: bool) -> float:
+        """Acquire (exit on failure), set ``held_id``; return the default renew period."""
+        raise NotImplementedError
+
+    def _resource(self) -> str:
+        """API path of the held lease/reservation."""
+        raise NotImplementedError
+
+    def _env(self) -> dict[str, str]:
+        raise NotImplementedError
+
+    # -- mechanics ---------------------------------------------------------------
+
+    def _say(self, message: str) -> None:
+        click.echo(f"ballast {self.prog}: {message}", err=True)
 
     def _signal_child(self, signum: int) -> None:
         if self.child is None or self.child.poll() is not None:
@@ -591,7 +672,7 @@ class _LeaseSession:
 
     def _lost(self) -> None:
         lost = self.renewer.lost if self.renewer is not None else None
-        click.echo(f"ballast run: lease lost: {lost}", err=True)
+        self._say(f"{self.noun} lost: {lost}")
         if self.child is not None and self.child.poll() is None:
             self.child.terminate()
         self.stop_holding.set()
@@ -606,15 +687,11 @@ class _LeaseSession:
             return self._interrupted()
         if self.stop_holding.is_set() or (self.renewer and self.renewer.lost is not None):
             return self._interrupted() or EXIT_LEASE_LOST
-        env = {
-            **os.environ,
-            "BALLAST_LEASE_ID": self.lease_id,
-            "BALLAST_WORKLOAD_ID": self.workload_id,
-        }
+        env = {**os.environ, **self._env()}
         try:
             self.child = subprocess.Popen(list(command), env=env)  # noqa: S603 - user argv
         except OSError as exc:
-            click.echo(f"ballast run: cannot execute {command[0]!r}: {exc}", err=True)
+            self._say(f"cannot execute {command[0]!r}: {exc}")
             return EXIT_NOT_EXECUTABLE
         # A signal or renewal failure can land inside Popen, before child is assigned.
         if self.stop_holding.is_set():
@@ -624,40 +701,25 @@ class _LeaseSession:
 
     def _release(self) -> bool:
         try:
-            self.client.call(
-                "DELETE", f"/leases/{quote_segment(self.lease_id)}", {"owner": self.owner}
-            )
+            self.client.call("DELETE", self._resource(), {"owner": self.owner})
         except (ApiError, DaemonUnreachable) as exc:
-            click.echo(f"ballast run: release failed: {exc}", err=True)
+            self._say(f"release failed: {exc}")
             return False
-        click.echo(f"ballast run: released {self.lease_id}", err=True)
+        self._say(f"released {self.held_id}")
         return True
 
-    def run(
-        self,
-        body: dict[str, Any],
-        command: tuple[str, ...],
-        *,
-        renew_every: float | None,
-        as_json: bool,
-    ) -> int:
+    def run(self, command: tuple[str, ...], *, renew_every: float | None, as_json: bool) -> int:
         previous = {s: signal.signal(s, self._forward) for s in (signal.SIGINT, signal.SIGTERM)}
         try:
-            acquired = _client_errors(as_json, lambda: self.client.call("POST", "/leases", body))
-            lease = acquired["lease"]
-            self.workload_id = acquired["workload_id"]
-            self.lease_id = lease["lease_id"]
-            if as_json:
-                click.echo(json.dumps(acquired, sort_keys=True))
-            click.echo(f"ballast run: acquired {self.lease_id} for {self.workload_id}", err=True)
-            every = renew_every or (lease.get("idle_ttl_s") or 90.0) / 3
-            return self._hold(command, every)
+            every = self._acquire(as_json)
+            return self._hold(command, renew_every or every)
         finally:
             for s, handler in previous.items():
                 signal.signal(s, handler)
 
     def _hold(self, command: tuple[str, ...], every: float) -> int:
-        renewer = self.renewer = _Renewer(self.client, self.lease_id, self.owner, every)
+        path = f"{self._resource()}/renew"
+        renewer = self.renewer = _Renewer(self.client, path, self.owner, every, self.prog)
         renewer.on_lost = self._lost
         code = 0
         try:
@@ -673,6 +735,223 @@ class _LeaseSession:
             if renewer.is_alive():
                 renewer.join(timeout=1.0)
         return EXIT_LEASE_LOST if lost is not None else code
+
+
+class _LeaseSession(_HeldSession):
+    prog = "run"
+    noun = "lease"
+
+    def __init__(self, client: BallastClient, owner: str, body: dict[str, Any]) -> None:
+        super().__init__(client, owner, body)
+        self.workload_id = ""
+
+    def _acquire(self, as_json: bool) -> float:
+        acquired = _client_errors(as_json, lambda: self.client.call("POST", "/leases", self.body))
+        lease = acquired["lease"]
+        self.workload_id = acquired["workload_id"]
+        self.held_id = lease["lease_id"]
+        if as_json:
+            click.echo(json.dumps(acquired, sort_keys=True))
+        self._say(f"acquired {self.held_id} for {self.workload_id}")
+        return float(lease.get("idle_ttl_s") or 90.0) / 3
+
+    def _resource(self) -> str:
+        return f"/leases/{quote_segment(self.held_id)}"
+
+    def _env(self) -> dict[str, str]:
+        return {"BALLAST_LEASE_ID": self.held_id, "BALLAST_WORKLOAD_ID": self.workload_id}
+
+
+#: ``ballast reserve`` renews every TTL/3, kept within these bounds (seconds).
+RESERVE_RENEW_BOUNDS = (0.05, 60.0)
+
+
+def default_renew_interval(ttl_s: float) -> float:
+    """TTL / 3, clamped to :data:`RESERVE_RENEW_BOUNDS`."""
+    low, high = RESERVE_RENEW_BOUNDS
+    return min(max(ttl_s / 3, low), high)
+
+
+class _ReservationSession(_HeldSession):
+    prog = "reserve"
+    noun = "reservation"
+
+    def __init__(self, client: BallastClient, owner: str, body: dict[str, Any]) -> None:
+        super().__init__(client, owner, body)
+        self.reservation: dict[str, Any] = {}
+
+    def _acquire(self, as_json: bool) -> float:
+        created = _client_errors(
+            as_json, lambda: self.client.call("POST", "/reservations", self.body)
+        )
+        res = self.reservation = created["reservation"]
+        self.held_id = res["reservation_id"]
+        if as_json:
+            click.echo(json.dumps(created, sort_keys=True))
+        evicted = created.get("evicted") or []
+        note = f" (evicted {', '.join(evicted)})" if evicted else ""
+        self._say(f"reserved {_gib(res['bytes'])} on {res['pool']} as {self.held_id}{note}")
+        return default_renew_interval(float(res["ttl_s"]))
+
+    def _resource(self) -> str:
+        return f"/reservations/{quote_segment(self.held_id)}"
+
+    def _env(self) -> dict[str, str]:
+        return {
+            "BALLAST_RESERVATION_ID": self.held_id,
+            "BALLAST_RESERVATION_POOL": str(self.reservation.get("pool", "")),
+            "BALLAST_RESERVATION_BYTES": str(self.reservation.get("bytes", "")),
+        }
+
+
+def parse_size(text: str) -> int:
+    """``"12GiB"`` (IEC units) or a plain integer byte count; ``ValueError`` otherwise."""
+    from ballastd.strict import MAX_BYTES, parse_byte_quantity  # noqa: PLC0415
+
+    try:
+        value: object = int(text) if text.isdigit() else parse_byte_quantity(text)
+    except ValueError as exc:
+        raise ValueError(f"invalid size {text!r}: {exc}") from None
+    if not isinstance(value, int) or not 0 < value <= MAX_BYTES:
+        raise ValueError(f"size must be a positive byte count such as 12GiB, got {text!r}")
+    return value
+
+
+@main.command(context_settings={"ignore_unknown_options": True})
+@click.argument("size")
+@click.argument("command", nargs=-1, type=click.UNPROCESSED)
+@click.option("--pool", default=None, help="Pool to reserve in (optional on single-pool hosts).")
+@click.option("--owner", default=None, help="Reservation owner id (default: reserve-<pid>).")
+@click.option(
+    "--ttl",
+    "ttl_s",
+    type=float,
+    default=300.0,
+    show_default=True,
+    help="Lifetime in seconds; renewed while held (max 86400).",
+)
+@click.option(
+    "--renew-every",
+    type=click.FloatRange(min=0.05),
+    default=None,
+    help="Renewal period (default: TTL / 3, between 0.05s and 60s).",
+)
+@click.option("--label", default=None, help="What the memory is for (shown in status).")
+@click.option(
+    "--no-evict",
+    is_flag=True,
+    help="Fail instead of evicting lower-priority evictable workloads.",
+)
+@client_options("mutate")
+@json_option
+def reserve(
+    client: BallastClient,
+    size: str,
+    command: tuple[str, ...],
+    pool: str | None,
+    owner: str | None,
+    ttl_s: float,
+    renew_every: float | None,
+    label: str | None,
+    no_evict: bool,
+    as_json: bool,
+) -> None:
+    """Reserve SIZE (e.g. 12GiB) of memory while running COMMAND (argv, after --).
+
+    For work ballastd does not launch (renders, benchmarks): the reservation
+    counts against the pool's headroom, so no lease or other reservation can
+    take that memory meanwhile. Runs COMMAND with BALLAST_RESERVATION_ID set,
+    renews the reservation and releases it when COMMAND exits or on
+    SIGINT/SIGTERM. Without COMMAND it is held until SIGINT/SIGTERM. Exits
+    with COMMAND's exit status (7 if the reservation was lost).
+    """
+    from ballastd.reservation import MAX_RESERVATION_TTL_S  # noqa: PLC0415
+
+    _check_intervals(as_json, ttl_s, renew_every, what="--ttl and --renew-every")
+    _refuse_json_with_command(as_json, command)
+    try:
+        nbytes = parse_size(size)
+    except ValueError as exc:
+        _fail(EXIT_INVALID, "invalid_argument", str(exc), as_json=as_json)
+    if ttl_s > MAX_RESERVATION_TTL_S:
+        _fail(
+            EXIT_INVALID,
+            "invalid_argument",
+            f"--ttl must be at most {MAX_RESERVATION_TTL_S:g}s (renewal keeps it alive)",
+            as_json=as_json,
+        )
+    if renew_every is not None and renew_every >= ttl_s:
+        _fail(
+            EXIT_INVALID,
+            "invalid_argument",
+            "--renew-every must be shorter than --ttl, or the reservation expires",
+            as_json=as_json,
+        )
+    owner = owner or f"reserve-{os.getpid()}"
+    body: dict[str, Any] = {"bytes": nbytes, "owner": owner, "ttl_s": ttl_s, "evict": not no_evict}
+    if pool is not None:
+        body["pool"] = pool
+    if label is not None:
+        body["label"] = label
+    session = _ReservationSession(client, owner, body)
+    raise SystemExit(session.run(command, renew_every=renew_every, as_json=as_json))
+
+
+@main.command()
+@client_options("read")
+@json_option
+def reservations(client: BallastClient, as_json: bool) -> None:
+    """List active memory reservations."""
+    data = _client_errors(as_json, lambda: client.call("GET", "/reservations"))
+
+    def human() -> str:
+        lines = [f"reservations: {len(data)}"]
+        lines += [f"  {_reservation_line(r)}" for r in data]
+        return "\n".join(lines)
+
+    _emit(as_json, data, human)
+
+
+def _human_drain(data: dict[str, Any]) -> str:
+    leases = data.get("released_leases") or []
+    reservations = data.get("released_reservations") or []
+    stopped = data.get("stopped_workloads") or []
+    errors = data.get("errors") or []
+    lines = [
+        f"drained: {len(leases)} lease(s), {len(reservations)} reservation(s); "
+        f"stopped {len(stopped)} workload(s) with verified release"
+    ]
+    lines += [
+        f"  lease {x['lease_id']} (workload {x['workload_id']}, owner {x['owner']})" for x in leases
+    ]
+    lines += [f"  reservation {rid}" for rid in reservations]
+    if errors:
+        lines.append(f"errors: {len(errors)}")
+        lines += [f"  {e['kind']} {e['id']}: {e['code']}: {e['message']}" for e in errors]
+    else:
+        lines.append("drain: ok")
+    return "\n".join(lines)
+
+
+@main.command()
+@click.option(
+    "--close",
+    is_flag=True,
+    help="Keep refusing new leases and reservations until the daemon restarts.",
+)
+@client_options("mutate")
+@json_option
+def drain(client: BallastClient, close: bool, as_json: bool) -> None:
+    """Release ALL reservations and stop ALL leased workloads (verified release).
+
+    The clean teardown for a daemon whose service uses KillMode=process: running
+    workloads otherwise outlive a service stop. Exits 1 if anything could not
+    be released.
+    """
+    data = _client_errors(as_json, lambda: client.call("POST", "/drain", {"close": close}))
+    _emit(as_json, data, lambda: _human_drain(data))
+    if data.get("errors"):
+        raise SystemExit(EXIT_FAILED)
 
 
 # -- init / doctor / calibrate ---------------------------------------------------------
@@ -1131,6 +1410,32 @@ def _service_spec(
     return spec, paths
 
 
+def _align_with_config(spec: Any, api: Any) -> tuple[Any, list[str]]:
+    """Keep the unit's --host/--port and the config's [api] from silently drifting apart.
+
+    A flag equal to the config's value is dropped (the config stays the single
+    source of truth); a differing one is kept, with a note that local ``ballast``
+    clients (which read the config's [api]) will not find the daemon.
+    """
+    import dataclasses  # noqa: PLC0415
+
+    notes: list[str] = []
+    changes: dict[str, Any] = {}
+    for field_name, configured in (("host", api.host), ("port", api.port)):
+        flag = getattr(spec, field_name)
+        if flag is None:
+            continue
+        if flag == configured:
+            changes[field_name] = None
+            continue
+        notes.append(
+            f"--{field_name} {flag} overrides {field_name} = {configured!r} in [api] of "
+            f"{spec.config}: `ballast` clients read the config and will not find the daemon. "
+            f"Set {field_name} = {flag!r} under [api] there instead (then omit --{field_name})"
+        )
+    return (dataclasses.replace(spec, **changes) if changes else spec), notes
+
+
 def _service_options(func: _F) -> _F:
     for option in reversed(
         (
@@ -1192,6 +1497,10 @@ def service_print(
     _require_service_host()
     try:
         spec, _ = _service_spec(platform_name, scope, config_path, host, port, executable, env_file)
+        if spec.config.is_file():
+            spec, notes = _align_with_config(spec, _load_config_or_exit(spec.config).api)
+            for note in notes:
+                _warn(note)
         data = render(spec)
     except (ServiceError, PlatformUnsupportedError) as exc:
         _service_fail(exc, False)
@@ -1240,7 +1549,11 @@ def service_install(
     notes: list[str] = []
     bind_host = spec.host
     if spec.config.is_file():
-        bind_host = spec.host or _load_config_or_exit(spec.config, as_json=as_json).api.host
+        api = _load_config_or_exit(spec.config, as_json=as_json).api
+        bind_host = spec.host or api.host
+        spec, notes = _align_with_config(spec, api)
+        for note in notes:
+            _warn(note)
     elif dry_run:
         notes.append(f"{spec.config} does not exist yet: ballast init --detect -o {spec.config}")
     else:
@@ -1271,29 +1584,100 @@ def service_install(
     _emit(as_json, report.to_json(), lambda: _human_service(report.to_json()))
 
 
+def _drain_before_uninstall(
+    client: BallastClient, *, force: bool, as_json: bool
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """``POST /drain`` (closing the daemon to new work); fail closed unless ``force``."""
+    keep = "the service was left installed; fix it, or pass --force to uninstall anyway"
+    try:
+        data = client.call("POST", "/drain", {"close": True})
+    except DaemonUnreachable as exc:
+        if not force:
+            _fail(EXIT_UNREACHABLE, "drain_failed", f"{exc}; {keep}", as_json=as_json)
+        return None, [f"drain skipped, daemon unreachable ({exc}); uninstalled anyway (--force)"]
+    except ApiError as exc:
+        if not force:
+            _fail(_api_exit(exc), exc.code, f"drain failed: {exc.message}; {keep}", as_json=as_json)
+        return None, [f"drain failed ({exc.code}: {exc.message}); uninstalled anyway (--force)"]
+    if data.get("errors"):
+        if not force:
+            if not as_json:
+                click.echo(_human_drain(data), err=True)
+            _fail(
+                EXIT_FAILED,
+                "drain_failed",
+                f"{len(data['errors'])} item(s) could not be released; {keep}",
+                as_json=as_json,
+            )
+        return data, ["drain left items unreleased (see drain.errors); uninstalled anyway"]
+    released = len(data.get("released_leases") or [])
+    reserved = len(data.get("released_reservations") or [])
+    return data, [f"drained first: {released} lease(s) and {reserved} reservation(s) released"]
+
+
 @service.command("uninstall")
 @_SCOPE
 @_PLATFORM
 @click.option("--dry-run", is_flag=True, help="Show what would be removed and run.")
+@click.option(
+    "--drain",
+    "drain_first",
+    is_flag=True,
+    help="First release all reservations and stop all leased workloads via the running "
+    "daemon (POST /drain, verified release), then remove the service. Without it, "
+    "workloads keep running (KillMode=process / AbandonProcessGroup).",
+)
+@click.option("--force", is_flag=True, help="With --drain: uninstall even if the drain fails.")
+@_connection_options
 @json_option
-def service_uninstall(scope: str, platform_name: str, dry_run: bool, as_json: bool) -> None:
-    """Stop, disable and remove the ballastd service."""
+def service_uninstall(
+    scope: str,
+    platform_name: str,
+    dry_run: bool,
+    drain_first: bool,
+    force: bool,
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Stop, disable and remove the ballastd service (optionally draining it first).
+
+    --url/--uds/--token only matter with --drain; they resolve like any
+    mutating client command (see `ballast drain`).
+    """
     from ballastd import service as svc  # noqa: PLC0415
 
     _require_service_host(as_json)
+    drained: dict[str, Any] | None = None
+    notes: list[str] = []
     try:
         platform = svc.resolve_platform(platform_name)
         path = svc.service_paths(platform, scope).unit  # type: ignore[arg-type]
+        if drain_first and dry_run:
+            notes.append("would drain the daemon first (POST /drain) and stop on failure")
+        elif drain_first and not (path.exists() or path.is_symlink()):
+            notes.append("not installed: nothing to drain")
+        elif drain_first:
+            svc.uninstall_preflight(platform, scope, path)  # type: ignore[arg-type]
+            client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+            drained, notes = _drain_before_uninstall(client, force=force, as_json=as_json)
         report = svc.uninstall(
             platform,
             scope,  # type: ignore[arg-type]
             path,
             dry_run=dry_run,
             runner=svc.run_command,
+            drained=drained is not None and not drained.get("errors"),
         )
     except (svc.ServiceError, PlatformUnsupportedError, OSError) as exc:
         _service_fail(exc, as_json)
-    _emit(as_json, report.to_json(), lambda: _human_service(report.to_json()))
+    report.notes[:0] = notes
+    data = report.to_json()
+    if drained is not None:
+        data["drain"] = drained
+    _emit(as_json, data, lambda: _human_service(data))
 
 
 @service.command("status")

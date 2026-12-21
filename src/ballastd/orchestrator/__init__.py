@@ -10,14 +10,18 @@ Typical daemon startup::
 from __future__ import annotations
 
 from ballastd.orchestrator.engine import (
+    DrainFailure,
+    DrainReport,
     Orchestrator,
     OrchestratorConfig,
     OrchestratorStatus,
     ReadinessCheck,
+    ReserveResult,
     StartResult,
 )
 from ballastd.orchestrator.errors import (
     AdmissionTimeout,
+    Draining,
     EvictionFailed,
     InsufficientMemory,
     OrchestratorError,
@@ -41,6 +45,7 @@ from ballastd.orchestrator.planner import (
     VictimInfo,
     WorkloadPolicy,
     plan_eviction,
+    plan_reservation,
     release_gain,
 )
 from ballastd.orchestrator.psi_guard import (
@@ -63,6 +68,9 @@ from ballastd.orchestrator.verify import ReleaseCheck, ReleaseVerifier
 
 __all__ = [
     "AdmissionTimeout",
+    "DrainFailure",
+    "DrainReport",
+    "Draining",
     "DriverLiveness",
     "EvictionFailed",
     "EvictionPlan",
@@ -88,6 +96,7 @@ __all__ = [
     "RecoveryReport",
     "ReleaseCheck",
     "ReleaseVerifier",
+    "ReserveResult",
     "ShuttingDown",
     "StartFailed",
     "StartResult",
@@ -103,6 +112,7 @@ __all__ = [
     "WorkloadPolicy",
     "evaluate",
     "plan_eviction",
+    "plan_reservation",
     "recover",
     "refault_rates",
     "release_gain",

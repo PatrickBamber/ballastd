@@ -1,4 +1,4 @@
-"""SQLite schema for ``ballastd.db`` (schema version 2).
+"""SQLite schema for ``ballastd.db`` (schema version 3).
 
 Bump :data:`SCHEMA_VERSION` for any change and add an explicit migration; an
 unknown version is never opened. On open, the stored schema must match these
@@ -27,7 +27,7 @@ DB_FILENAME = "ballastd.db"
 #: ``PRAGMA application_id``: ASCII "BLST". Distinguishes our files from other SQLite DBs.
 APPLICATION_ID = 0x424C5354
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _STATES = ", ".join(f"'{s.value}'" for s in WorkloadState)
 
@@ -70,6 +70,22 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         CHECK ((boot_id IS NULL) = (pid IS NULL)
                AND (pid IS NULL) = (start_time_ticks IS NULL)
                AND (pid IS NULL) = (cgroup_path IS NULL))
+    ) STRICT
+    """,
+    # v3: pool-level memory reservations for work ballastd does not launch.
+    """
+    CREATE TABLE reservations (
+        reservation_id  TEXT    PRIMARY KEY NOT NULL,
+        pool_id         TEXT    NOT NULL,
+        bytes           INTEGER NOT NULL CHECK (bytes > 0),
+        owner           TEXT    NOT NULL,
+        label           TEXT,
+        boot_id         TEXT    NOT NULL,
+        ttl_s           REAL    NOT NULL CHECK (ttl_s >= 0.001),
+        created_at_ns   INTEGER NOT NULL CHECK (created_at_ns >= 0),
+        renewed_at_ns   INTEGER NOT NULL CHECK (renewed_at_ns >= created_at_ns),
+        expires_at_ns   INTEGER NOT NULL CHECK (expires_at_ns > renewed_at_ns),
+        revision        INTEGER NOT NULL CHECK (revision >= 0)
     ) STRICT
     """,
 )

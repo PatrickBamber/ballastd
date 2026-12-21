@@ -282,6 +282,8 @@ class DaemonRuntime:
         self._orchestrator = orchestrator
         self.recovery = report
         self.last_sweep_ok = time.monotonic()  # recovery ran a successful sweep
+        for rid, why in report.dropped_reservations:
+            log.warning("recovery: dropped reservation %s (%s)", rid, why)
         for action in report.actions:
             log.warning(
                 "recovery: %s %s -> %s (%s) %s",

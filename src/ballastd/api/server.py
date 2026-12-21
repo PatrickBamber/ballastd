@@ -48,9 +48,13 @@ from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings, buil
 from ballastd.api.schemas import (
     AcquireRequest,
     ActivateRequest,
+    DrainRequest,
     OwnerRequest,
     PlanRequest,
     ReleaseBody,
+    ReservationOwnerBody,
+    ReservationRenewBody,
+    ReserveRequest,
     StopRequest,
 )
 from ballastd.api.service import BallastService
@@ -65,8 +69,16 @@ from ballastd.errors import (
     LeaseOwnerMismatch,
     LedgerError,
     ProbeError,
+    ReservationConflict,
+    ReservationError,
+    ReservationExpired,
+    ReservationInvalid,
+    ReservationOwnerMismatch,
     StateStoreError,
+    TopologyError,
     UnknownLease,
+    UnknownPool,
+    UnknownReservation,
     UnknownWorkload,
 )
 from ballastd.mcp.server import (
@@ -77,6 +89,7 @@ from ballastd.mcp.server import (
 )
 from ballastd.orchestrator import (
     AdmissionTimeout,
+    Draining,
     EvictionFailed,
     InsufficientMemory,
     OrchestratorInconsistent,
@@ -106,8 +119,14 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (UnknownSpec, 404),
     (UnknownLease, 404),
     (UnknownWorkload, 404),
+    (UnknownReservation, 404),
+    (UnknownPool, 404),
     (LeaseOwnerMismatch, 409),
+    (ReservationOwnerMismatch, 409),
     (LeaseExpired, 410),
+    (ReservationExpired, 410),
+    (ReservationInvalid, 422),
+    (ReservationConflict, 409),
     (InsufficientMemory, 409),
     (EvictionFailed, 409),
     (WorkloadBusy, 409),
@@ -117,13 +136,16 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (OrchestratorInconsistent, 503),
     (RecoveryBlocked, 503),
     (ShuttingDown, 503),
+    (Draining, 503),
     (StateStoreError, 503),
     (ProbeError, 503),
     (StartFailed, 502),
     (DriverError, 502),
     (ConfigError, 400),
     (LeaseError, 409),
+    (ReservationError, 409),
     (LedgerError, 409),
+    (TopologyError, 400),
 )
 
 
@@ -395,6 +417,32 @@ def create_app(
         lease_id: str, body: ReleaseBody, _: Mutate, request: Request
     ) -> JSONResponse:
         return _json(await _service(request).release(lease_id, body.owner, wait=body.wait))
+
+    @app.get("/reservations")
+    async def reservations(_: Read, request: Request) -> JSONResponse:
+        return _json(_service(request).reservations())
+
+    @app.post("/reservations")
+    async def reserve(body: ReserveRequest, _: Mutate, request: Request) -> JSONResponse:
+        return _json(await _service(request).reserve(body), 201)
+
+    @app.post("/reservations/{reservation_id}/renew")
+    async def renew_reservation(
+        reservation_id: str, body: ReservationRenewBody, _: Mutate, request: Request
+    ) -> JSONResponse:
+        view = _service(request).renew_reservation(reservation_id, body.owner, ttl_s=body.ttl_s)
+        return _json(view)
+
+    @app.delete("/reservations/{reservation_id}")
+    async def release_reservation(
+        reservation_id: str, body: ReservationOwnerBody, _: Mutate, request: Request
+    ) -> JSONResponse:
+        return _json(_service(request).release_reservation(reservation_id, body.owner))
+
+    @app.post("/drain")
+    async def drain(_: Mutate, request: Request, body: DrainRequest | None = None) -> JSONResponse:
+        close = False if body is None else body.close
+        return _json(await _service(request).drain(close=close))
 
     @app.get("/workloads")
     async def workloads(_: Read, request: Request, include_finished: bool = False) -> JSONResponse:
