@@ -19,9 +19,9 @@ Rules:
   uninitialised (``user_version = 0``), future or unknown versions raise a
   :class:`~ballastd.errors.StateStoreError`.
 
-To add schema v3: freeze the current ``SCHEMA_STATEMENTS`` as ``_V2_STATEMENTS``
+To add schema v4: freeze the current ``SCHEMA_STATEMENTS`` as ``_V3_STATEMENTS``
 here, put the new statements in :mod:`ballastd.store.schema`, bump
-``SCHEMA_VERSION`` and append ``Migration(2, 3, ...)`` to :data:`MIGRATIONS`.
+``SCHEMA_VERSION`` and append ``Migration(3, 4, ...)`` to :data:`MIGRATIONS`.
 """
 
 from __future__ import annotations
@@ -110,9 +110,58 @@ _V1_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+_V2_STATES = (
+    "'pending', 'evicting', 'reserved', 'starting', 'running', 'stopping', 'stopped', 'failed'"
+)
+
+#: Schema v2 exactly as released (owners, armed leases, revisions). Never edit.
+_V2_STATEMENTS: tuple[str, ...] = (
+    f"""
+    CREATE TABLE workloads (
+        workload_id   TEXT    PRIMARY KEY NOT NULL,
+        spec_name     TEXT    NOT NULL,
+        owner         TEXT    NOT NULL,
+        state         TEXT    NOT NULL CHECK (state IN ({_V2_STATES})),
+        created_at_ns INTEGER NOT NULL CHECK (created_at_ns >= 0),
+        updated_at_ns INTEGER NOT NULL CHECK (updated_at_ns >= created_at_ns)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE workload_charges (
+        workload_id  TEXT    NOT NULL REFERENCES workloads (workload_id) ON DELETE CASCADE,
+        domain_id    TEXT    NOT NULL,
+        charge_bytes INTEGER NOT NULL CHECK (charge_bytes >= 0),
+        PRIMARY KEY (workload_id, domain_id)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE leases (
+        lease_id            TEXT    PRIMARY KEY NOT NULL,
+        workload_id         TEXT    NOT NULL UNIQUE
+                                    REFERENCES workloads (workload_id) ON DELETE CASCADE,
+        owner               TEXT    NOT NULL,
+        created_at_ns       INTEGER NOT NULL CHECK (created_at_ns >= 0),
+        ttl_s               REAL    CHECK (ttl_s IS NULL OR ttl_s >= 0.001),
+        idle_ttl_s          REAL    CHECK (idle_ttl_s IS NULL OR idle_ttl_s >= 0.001),
+        boot_id             TEXT,
+        pid                 INTEGER CHECK (pid IS NULL OR (pid > 0 AND pid <= 4194304)),
+        start_time_ticks    INTEGER CHECK (start_time_ticks IS NULL OR start_time_ticks >= 0),
+        cgroup_path         TEXT,
+        armed_at_ns         INTEGER NOT NULL CHECK (armed_at_ns >= created_at_ns),
+        last_renewed_at_ns  INTEGER CHECK (
+                                last_renewed_at_ns IS NULL OR last_renewed_at_ns >= armed_at_ns),
+        revision            INTEGER NOT NULL CHECK (revision >= 0),
+        CHECK ((boot_id IS NULL) = (pid IS NULL)
+               AND (pid IS NULL) = (start_time_ticks IS NULL)
+               AND (pid IS NULL) = (cgroup_path IS NULL))
+    ) STRICT
+    """,
+)
+
 #: The exact schema statements of every version this build can read or produce.
 SCHEMA_SNAPSHOTS: Mapping[int, tuple[str, ...]] = {
     1: _V1_STATEMENTS,
+    2: _V2_STATEMENTS,
     SCHEMA_VERSION: SCHEMA_STATEMENTS,
 }
 
@@ -161,7 +210,7 @@ def _v1_to_v2(conn: sqlite3.Connection) -> None:
     """
     for table in ("leases", "workload_charges", "workloads"):
         conn.execute(f"ALTER TABLE {table} RENAME TO v1_{table}")
-    for stmt in SCHEMA_STATEMENTS:
+    for stmt in _V2_STATEMENTS:
         conn.execute(stmt)
     conn.execute(
         "INSERT INTO workloads (workload_id, spec_name, owner, state, created_at_ns,"
@@ -189,9 +238,18 @@ def _v1_to_v2(conn: sqlite3.Connection) -> None:
         conn.execute(f"DROP TABLE {table}")
 
 
+def _v2_to_v3(conn: sqlite3.Connection) -> None:
+    """v2 -> v3: add the (empty) ``reservations`` table; existing rows are untouched."""
+    created = [s for s in SCHEMA_STATEMENTS if s not in _V2_STATEMENTS]
+    if len(created) != 1 or "CREATE TABLE reservations" not in created[0]:
+        raise StateStoreSchemaMismatch("schema v3 must add exactly the reservations table")
+    conn.execute(created[0])
+
+
 #: Every known step, in order. Append only.
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 2, "owners on workloads, armed leases with revisions", _v1_to_v2),
+    Migration(2, 3, "memory reservations", _v2_to_v3),
 )
 
 

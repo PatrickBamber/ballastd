@@ -40,6 +40,21 @@ mutation (fail closed) until restarted through crash recovery. The same
 happens when a launch failed and the driver cannot prove its scope is empty:
 the row stays STARTING (charged) and recovery reconciles the scope.
 
+Memory reservations
+-------------------
+A reservation (:mod:`ballastd.reservation`) holds bytes of one pool for work
+ballastd does not launch. :meth:`Orchestrator.reserve` admits it through the
+same loop as a workload: fresh sweep, atomic gate check plus durable insert,
+otherwise an eviction plan whose victims are stopped and verified released
+before the reservation is committed (the reservation holds the pool's
+eviction switch meanwhile, so nothing else can take the freed memory).
+Expired reservations are dropped on every sweep and by the reaper, so they
+stop counting as soon as their deadline passes.
+
+:meth:`Orchestrator.drain_all` is the operator's clean teardown: it refuses new
+admissions, releases every reservation and stops every leased workload with
+verified release, and reports anything it could not release.
+
 Usage attribution
 -----------------
 Observed usage is attributed by *physical pool*, not by domain name: usage a
@@ -53,6 +68,7 @@ memory is never silently dropped.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 import uuid
@@ -70,6 +86,7 @@ from ballastd.errors import (
     LeaseExpired,
     LedgerError,
     ProbeError,
+    ReservationInvalid,
     StaleObservation,
     UnknownDomain,
     UnknownLease,
@@ -80,6 +97,7 @@ from ballastd.ledger import ChargeLedger, LedgerEntry, PoolHeadroom, ProbeSweep
 from ballastd.lifecycle import LAUNCHED_STATES, WorkloadState
 from ballastd.orchestrator.errors import (
     AdmissionTimeout,
+    Draining,
     EvictionFailed,
     InsufficientMemory,
     OrchestratorInconsistent,
@@ -93,25 +111,32 @@ from ballastd.orchestrator.planner import (
     VictimInfo,
     WorkloadPolicy,
     plan_eviction,
+    plan_reservation,
 )
 from ballastd.orchestrator.psi_guard import ThrashGuard
 from ballastd.orchestrator.sweep import SweepReading, SweepSource
 from ballastd.orchestrator.verify import ReleaseVerifier
 from ballastd.probes.protocol import CgroupProbe, ScopeState
+from ballastd.reservation import Reservation
+from ballastd.reservation import is_expired as reservation_expired
 from ballastd.store.sqlite import StateStore, WorkloadRecord
 from ballastd.topology import DomainId, PoolId, Topology
 from ballastd.workload import WorkloadSpec
 
 __all__ = [
+    "DrainFailure",
+    "DrainReport",
     "Orchestrator",
     "OrchestratorConfig",
     "OrchestratorStatus",
     "ReadinessCheck",
+    "ReserveResult",
     "StartResult",
 ]
 
 _S = WorkloadState
 _T = TypeVar("_T")
+log = logging.getLogger("ballastd")
 
 #: ``(workload_id, process) -> ready``; synchronous, always called off the event loop.
 ReadinessCheck = Callable[[str, ProcessIdentity], bool]
@@ -156,6 +181,38 @@ class StartResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ReserveResult:
+    reservation: Reservation
+    plan: EvictionPlan | None
+    """The eviction plan that was executed, if any."""
+    evicted: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DrainFailure:
+    kind: str
+    """``lease`` or ``reservation``."""
+    id: str
+    code: str
+    message: str
+    workload_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DrainReport:
+    released_leases: tuple[Lease, ...]
+    """Leases whose workload was cancelled or stopped with verified release."""
+    released_reservations: tuple[Reservation, ...]
+    stopped_workloads: tuple[str, ...]
+    """Workloads that were running and whose release was verified."""
+    errors: tuple[DrainFailure, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+
+@dataclass(frozen=True, slots=True)
 class OrchestratorStatus:
     generation: int
     headroom: Mapping[PoolId, PoolHeadroom]
@@ -168,6 +225,9 @@ class OrchestratorStatus:
     """Workloads whose last stop attempt could not verify release, with the reason."""
     unattributed: Mapping[str, int] = field(default_factory=dict)
     """Observed bytes per workload in pools it holds no charge in (blocks release)."""
+    reserving: frozenset[str] = frozenset()
+    """Memory reservations still being admitted (possibly evicting)."""
+    draining: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +312,8 @@ class Orchestrator:
         self._finalizer = driver if isinstance(driver, Finalizer) else None
         self._last_ns = 0
         self._inflight: set[str] = set()
+        self._reserving: set[str] = set()
+        self._draining = 0
         self._stops: dict[str, asyncio.Task[bool]] = {}
         self._launches: set[asyncio.Task[None]] = set()
         self._closing = False
@@ -316,6 +378,8 @@ class Orchestrator:
             inconsistent=self._inconsistent,
             unverified=dict(self._unverified),
             unattributed={w: b for w, b in self._unattributed.items() if b},
+            reserving=frozenset(self._reserving),
+            draining=self._draining > 0,
         )
 
     def plan(self, spec_name: str) -> EvictionPlan:
@@ -377,7 +441,9 @@ class Orchestrator:
             if verifying is not None:
                 targets[verifying[0]] = verifying[1]
             reading = await asyncio.to_thread(self._sweeper.read, targets)
-            return self._apply_reading(reading, observed_at)
+            sweep = self._apply_reading(reading, observed_at)
+        self.expire_reservations()
+        return sweep
 
     def _sweep_targets(self) -> dict[str, ProcessIdentity | None]:
         targets: dict[str, ProcessIdentity | None] = {}
@@ -498,6 +564,8 @@ class Orchestrator:
         self._require_consistent()
         if self._closing:
             raise ShuttingDown("the daemon is shutting down; no new workloads are admitted")
+        if self._draining:
+            raise Draining("a drain is in progress; no new leases or reservations are admitted")
 
     def _require_unexpired(self, lease_id: str) -> None:
         lease = self._store.get_lease(lease_id)
@@ -629,6 +697,286 @@ class Orchestrator:
             last = lease.last_renewed_at_ns or lease.armed_at_ns or lease.created_at_ns
             out.append(VictimInfo(wid, policy.priority, last, policy.evictable))
         return out
+
+    # -- memory reservations ---------------------------------------------------------------
+
+    def resolve_pool(self, pool_id: str | None) -> str:
+        """The named pool (must exist), or the only pool of a single-pool topology."""
+        topology = self._ledger.topology
+        if pool_id is not None:
+            topology.pool(pool_id)  # UnknownPool
+            return pool_id
+        if len(topology.pool_ids) != 1:
+            raise ReservationInvalid(
+                f"this host has {len(topology.pool_ids)} memory pools "
+                f"({', '.join(topology.pool_ids)}); name one with `pool`"
+            )
+        return topology.pool_ids[0]
+
+    async def reserve(
+        self,
+        nbytes: int,
+        owner: str,
+        *,
+        pool_id: str | None = None,
+        ttl_s: float,
+        label: str | None = None,
+        evict: bool = True,
+        reservation_id: str | None = None,
+    ) -> ReserveResult:
+        """Reserve ``nbytes`` of a pool for ``owner`` (external / one-shot work).
+
+        Admitted like a workload: a fresh sweep, then an atomic gate check and
+        durable insert. If the pool is short and ``evict`` is set, lower-priority
+        evictable RUNNING workloads are stopped and their release verified first
+        (pinned workloads, the safety floor and other reservations are never
+        touched). Raises :class:`InsufficientMemory` when it cannot fit.
+        """
+        pool = self.resolve_pool(pool_id)
+        rid = reservation_id or f"rsv-{self._new_id()}"
+        self._ledger.check_reservation(rid, pool, nbytes)  # never-satisfiable sizes fail fast
+        await self._check_admission()
+        if rid in self._reserving:
+            raise ReservationInvalid(f"reservation {rid} is already being admitted")
+        self._reserving.add(rid)
+        try:
+            return await self._admit_reservation(
+                rid, pool, nbytes, owner, ttl_s=ttl_s, label=label, evict=evict
+            )
+        except BaseException:
+            self._abandon_reservation_switch(rid)
+            raise
+        finally:
+            self._reserving.discard(rid)
+            self._notify()
+
+    async def _admit_reservation(
+        self,
+        rid: str,
+        pool: str,
+        nbytes: int,
+        owner: str,
+        *,
+        ttl_s: float,
+        label: str | None,
+        evict: bool,
+    ) -> ReserveResult:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.config.admission_timeout_s
+
+        def build() -> Reservation:
+            return Reservation.create(
+                reservation_id=rid,
+                pool_id=pool,
+                bytes_=nbytes,
+                owner=owner,
+                boot_id=self._boot_id,
+                ttl_s=ttl_s,
+                now_ns=self.now_ns(),
+                label=label,
+            )
+
+        while True:
+            await self.sweep()
+            await self._check_admission()
+            reservation = self._try_reserve_memory(build)
+            if reservation is not None:
+                return ReserveResult(reservation, None, ())
+            candidates = self._victim_candidates()
+            plan = plan_reservation(
+                self._ledger, pool, nbytes, candidates if evict else (), reservation_id=rid
+            )
+            if plan.feasible and plan.needs_eviction:
+                return await self._evict_then_reserve_memory(rid, plan, build)
+            if not plan.reasons and not plan.feasible and not self._relief_pending(rid, plan):
+                detail = None
+                if not evict:
+                    could = plan_reservation(
+                        self._ledger, pool, nbytes, candidates, reservation_id=rid
+                    )
+                    if could.feasible:
+                        detail = f"{could.describe()}, but eviction is disabled (evict=false)"
+                raise InsufficientMemory(rid, plan, detail=detail)
+            if loop.time() >= deadline:
+                raise AdmissionTimeout(f"{rid}: reservation still blocked: {plan.describe()}")
+            await self._wait_change(self.config.poll_interval_s)
+
+    def _try_reserve_memory(self, build: Callable[[], Reservation]) -> Reservation | None:
+        """Gate check and durable insert of an active reservation, atomically."""
+        reservation = build()
+        rid, pool, nbytes = reservation.reservation_id, reservation.pool_id, reservation.bytes
+        if not self._ledger.reservation_gate(rid, pool, nbytes).allowed:
+            return None
+        return self._commit(
+            "reserve memory",
+            lambda: self._store.insert_reservation(reservation),
+            lambda: self._ledger.reserve_memory(rid, pool, nbytes),
+        )
+
+    async def _evict_then_reserve_memory(
+        self, rid: str, plan: EvictionPlan, build: Callable[[], Reservation]
+    ) -> ReserveResult:
+        pool = plan.pools[0].pool_id
+        nbytes = plan.pools[0].required - self._ledger.topology.pool(pool).floor_bytes
+        now = self.now_ns()
+
+        def store_ops() -> None:
+            for victim in sorted(plan.victims):
+                record = self._store.get_workload(victim)
+                if record is not None and record.state is _S.RUNNING:
+                    self._store.transition_workload(victim, _S.STOPPING, now_ns=now)
+
+        self._commit(
+            "begin reservation eviction",
+            store_ops,
+            lambda: self._ledger.begin_reservation_eviction(rid, pool, nbytes, plan.victims),
+        )
+        tasks = [self.stop_workload(v, _S.STOPPED) for v in plan.victims]
+        # Shielded: cancelling this request must not abandon a victim mid-stop.
+        results = await asyncio.gather(*(asyncio.shield(t) for t in tasks))
+        if not all(results):
+            failed = sorted(v for v, ok in zip(plan.victims, results, strict=True) if not ok)
+            raise EvictionFailed(f"{rid}: release of {', '.join(failed)} could not be verified")
+        await self.sweep()
+        await self._check_admission()
+        reservation = self._try_reserve_memory(build)
+        if reservation is None:
+            raise GateClosed(self._ledger.reservation_gate(rid, pool, nbytes))
+        return ReserveResult(reservation, plan, plan.victims)
+
+    def _abandon_reservation_switch(self, rid: str) -> None:
+        """A failed/cancelled reservation request gives up its eviction switch (if any)."""
+        try:
+            entry = self._ledger.reservation(rid)
+        except BallastError:
+            return
+        if entry.active:
+            return
+        with self._critical():
+            self._ledger.cancel_reservation(rid)
+        self._notify()
+
+    def renew_reservation(self, rid: str, owner: str, *, ttl_s: float | None = None) -> Reservation:
+        """Owner-checked renewal: the reservation now expires ``ttl_s`` from now."""
+        with self._critical():
+            return self._store.renew_reservation(
+                rid, owner=owner, now_ns=self.now_ns(), boot_id=self._boot_id, ttl_s=ttl_s
+            )
+
+    def release_reservation(self, rid: str, owner: str | None) -> Reservation:
+        """Release a reservation (``owner=None``: daemon-privileged), freeing its bytes."""
+        return self._commit(
+            "release reservation",
+            lambda: self._store.delete_reservation(rid, owner=owner),
+            lambda: self._ledger.cancel_reservation(rid),
+        )
+
+    def expire_reservations(self) -> tuple[Reservation, ...]:
+        """Drop every reservation whose deadline passed (sweeps and the reaper call this)."""
+        if self._inconsistent is not None:
+            return ()
+        now = self.now_ns()
+        expired = [r for r in self._store.list_reservations() if reservation_expired(r, now_ns=now)]
+        dropped = tuple(self.release_reservation(r.reservation_id, None) for r in expired)
+        for r in dropped:
+            log.warning(
+                "reservation %s (owner %s, %d bytes on %s) expired",
+                r.reservation_id,
+                r.owner,
+                r.bytes,
+                r.pool_id,
+            )
+        return dropped
+
+    # -- drain -------------------------------------------------------------------------------
+
+    async def drain_all(self, *, close: bool = False) -> DrainReport:
+        """Release every reservation and stop every leased workload (operator teardown).
+
+        New leases and reservations are refused while it runs (and afterwards
+        too with ``close``, until the daemon restarts). Requests already being
+        admitted are given ``admission_timeout_s`` to settle. Every stop goes
+        through the verified-release path; anything that could not be released
+        is reported in :attr:`DrainReport.errors` (and keeps its charge).
+        """
+        self._require_consistent()
+        if close:
+            self.begin_shutdown()
+        self._draining += 1
+        self._notify()
+        try:
+            await self._settle_admissions()
+            errors: list[DrainFailure] = []
+            reservations = self._drain_reservations(errors)
+            leases, stopped = await self._drain_leases(errors)
+            return DrainReport(leases, reservations, stopped, tuple(errors))
+        finally:
+            self._draining -= 1
+            self._notify()
+
+    async def _settle_admissions(self) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.config.admission_timeout_s
+        while (self._inflight or self._reserving) and loop.time() < deadline:
+            await self._wait_change(self.config.poll_interval_s)
+
+    def _drain_reservations(self, errors: list[DrainFailure]) -> tuple[Reservation, ...]:
+        released: list[Reservation] = []
+        for rid in sorted(self._reserving):
+            errors.append(
+                DrainFailure("reservation", rid, "reservation_busy", "still being admitted")
+            )
+        for reservation in self._store.list_reservations():
+            rid = reservation.reservation_id
+            try:
+                released.append(self.release_reservation(rid, None))
+            except BallastError as exc:
+                errors.append(DrainFailure("reservation", rid, exc.code, str(exc)))
+        return tuple(released)
+
+    async def _drain_leases(
+        self, errors: list[DrainFailure]
+    ) -> tuple[tuple[Lease, ...], tuple[str, ...]]:
+        released: list[Lease] = []
+        stopping: list[tuple[Lease, asyncio.Task[bool]]] = []
+        for lease in self._store.list_leases():
+            wid = lease.workload_id
+            if wid in self._inflight:
+                errors.append(
+                    DrainFailure("lease", lease.lease_id, "workload_busy", "still starting", wid)
+                )
+                continue
+            try:
+                state = self._ledger.entry(wid).state
+                if state is _S.RESERVED:
+                    self._cancel_unlaunched(wid)
+                    released.append(lease)
+                    continue
+                if state in (_S.STARTING, _S.RUNNING):
+                    self.mark_stopping(wid)
+                stopping.append((lease, self.stop_workload(wid, _S.STOPPED)))
+            except BallastError as exc:
+                errors.append(DrainFailure("lease", lease.lease_id, exc.code, str(exc), wid))
+        results = await asyncio.gather(*(asyncio.shield(t) for _, t in stopping))
+        stopped: list[str] = []
+        for (lease, _), ok in zip(stopping, results, strict=True):
+            wid = lease.workload_id
+            if ok:
+                released.append(lease)
+                stopped.append(wid)
+            else:
+                why = self._unverified.get(wid, "release could not be verified")
+                errors.append(DrainFailure("lease", lease.lease_id, "release_unverified", why, wid))
+        return tuple(released), tuple(stopped)
+
+    def _cancel_unlaunched(self, wid: str) -> None:
+        """Formal ``Close`` of a RESERVED workload: nothing was launched, drop the charge."""
+        now = self.now_ns()
+        self._commit(
+            "cancel reservation",
+            lambda: self._store.finish_workload(wid, _S.STOPPED, now_ns=now),
+            lambda: self._ledger.transition(wid, _S.STOPPED),
+        )
 
     # -- start ---------------------------------------------------------------------------
 

@@ -12,7 +12,7 @@ Interfaces: `ballast` CLI (also installed as `ballastd`), loopback HTTP API (def
 4. `ballast service install` - systemd user unit (`Delegate=yes`); `--dry-run` / `ballast service print` preview it; `ballast service status` exits 0 only when running
 5. `ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]` - prints a client entry that reads the bearer token from `$BALLASTD_TOKEN` (never inlined)
 
-Exit codes: 0 ok, 1 check failed / service manager error / service not running, 2 invalid input or config, 3 daemon unreachable, 4 refused, 5 auth, 6 unavailable. macOS: `--platform launchd` renders a LaunchAgent, but the daemon itself is Linux-only for now.
+Exit codes: 0 ok, 1 check failed / service manager error / service not running, 2 invalid input or config, 3 daemon unreachable, 4 refused, 5 auth, 6 unavailable, 7 lease/reservation lost. macOS: `--platform launchd` renders a LaunchAgent, but the daemon itself is Linux-only for now.
 
 ## Agent workflow
 
@@ -20,7 +20,11 @@ Exit codes: 0 ok, 1 check failed / service manager error / service not running, 
 2. `acquire_lease {workload, owner}` - starts the configured profile; returns `lease.lease_id`.
 3. Use the workload; renew via `POST /leases/{id}/renew {owner}` if it has an idle TTL, or wrap a command with `ballast run <workload> -- <argv>`.
 4. `release_lease {lease_id, owner}` - always, when done.
-5. `get_status` for pools, headroom, safety floors, leases, PSI; `doctor` for host health.
+5. `get_status` for pools, headroom, safety floors, leases, reservations, PSI; `doctor` for host health.
+
+Memory for work ballastd does not launch (a render, a benchmark): `reserve_memory {size: "12GiB", owner}` (or `bytes`; `pool` on multi-pool hosts; `evict` defaults to true, never touching `evictable = false` workloads), renew with `renew_reservation {reservation_id, owner}` before `ttl_s` (default 300) runs out, and always `release_reservation {reservation_id, owner}`. CLI: `ballast reserve 12GiB -- <argv>` does all three. Operator teardown: `drain` / `ballast drain` releases everything with verified release.
+
+The CLI finds a local daemon without flags: `[api]` of `~/.config/ballastd/ballastd.toml` and tokens from `~/.config/ballastd/ballastd.env` (mode 0600), after `--url`/`--token`, `BALLAST_URL`, `BALLAST_TOKEN`/`BALLASTD_TOKEN` and `BALLASTD_READ_TOKEN`/`BALLASTD_MUTATE_TOKEN`.
 
 ## Docs
 

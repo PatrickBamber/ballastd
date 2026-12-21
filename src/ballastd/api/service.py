@@ -18,6 +18,9 @@ from ballastd.api.runtime import DaemonRuntime
 from ballastd.api.schemas import (
     AcquireResponse,
     CheckView,
+    DrainedLeaseView,
+    DrainErrorView,
+    DrainResponse,
     LeaseView,
     PlanResponse,
     PoolHeadroomView,
@@ -26,6 +29,9 @@ from ballastd.api.schemas import (
     PsiView,
     ReadyResponse,
     RecoveryActionView,
+    ReservationView,
+    ReserveRequest,
+    ReserveResponse,
     StatusResponse,
     WorkloadSummary,
 )
@@ -33,6 +39,7 @@ from ballastd.errors import BallastError, UnknownWorkload
 from ballastd.lease import Lease, expires_at_ns
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
 from ballastd.orchestrator import EvictionPlan, WorkloadBusy
+from ballastd.reservation import Reservation
 from ballastd.store import DB_FILENAME, WorkloadRecord
 
 __all__ = ["BallastService"]
@@ -84,6 +91,21 @@ class BallastService:
             ttl_s=lease.ttl_s,
             idle_ttl_s=lease.idle_ttl_s,
             pid=None if lease.process is None else lease.process.pid,
+        )
+
+    def _reservation_view(self, reservation: Reservation) -> ReservationView:
+        now = self.runtime.orchestrator.now_ns()
+        return ReservationView(
+            reservation_id=reservation.reservation_id,
+            pool=reservation.pool_id,
+            bytes=reservation.bytes,
+            owner=reservation.owner,
+            label=reservation.label,
+            ttl_s=reservation.ttl_s,
+            created_at_ns=reservation.created_at_ns,
+            renewed_at_ns=reservation.renewed_at_ns,
+            expires_at_ns=reservation.expires_at_ns,
+            expires_in_s=(reservation.expires_at_ns - now) / _NS,
         )
 
     def _summary(self, record: WorkloadRecord) -> WorkloadSummary:
@@ -183,6 +205,7 @@ class BallastService:
             ),
             workloads=tuple(sorted(workloads, key=lambda w: w.workload_id)),
             leases=tuple(self._lease_view(lease) for lease in orch.store.list_leases()),
+            reservations=self.reservations(),
             starting={p: tuple(ws) for p, ws in st.starting.items()},
             stopping=tuple(sorted(st.stopping)),
             inflight=tuple(sorted(st.inflight)),
@@ -244,6 +267,12 @@ class BallastService:
         state = Path(cfg.state_dir) / DB_FILENAME
         report = await asyncio.to_thread(lambda: run_doctor(config=cfg, state_path=state))
         return report.to_json()
+
+    def reservations(self) -> tuple[ReservationView, ...]:
+        """Active memory reservations, oldest first."""
+        return tuple(
+            self._reservation_view(r) for r in self.runtime.orchestrator.store.list_reservations()
+        )
 
     def leases(self) -> tuple[LeaseView, ...]:
         return tuple(self._lease_view(lease) for lease in self.runtime.store.list_leases())
@@ -327,3 +356,53 @@ class BallastService:
         current = orch.store.get_workload(workload_id)
         assert current is not None  # noqa: S101 - workloads are never deleted
         return self._summary(current)
+
+    async def reserve(self, request: ReserveRequest) -> ReserveResponse:
+        """Hold memory for external work (evicting if allowed and needed)."""
+        result = await self.runtime.orchestrator.reserve(
+            request.byte_count,
+            request.owner,
+            pool_id=request.pool,
+            ttl_s=request.ttl_s,
+            label=request.label,
+            evict=request.evict,
+        )
+        rid = result.reservation.reservation_id
+        return ReserveResponse(
+            reservation=self._reservation_view(result.reservation),
+            evicted=result.evicted,
+            plan=None if result.plan is None else plan_view(rid, result.plan),
+        )
+
+    def renew_reservation(
+        self, reservation_id: str, owner: str, *, ttl_s: float | None = None
+    ) -> ReservationView:
+        orch = self.runtime.orchestrator
+        return self._reservation_view(orch.renew_reservation(reservation_id, owner, ttl_s=ttl_s))
+
+    def release_reservation(self, reservation_id: str, owner: str) -> ReservationView:
+        orch = self.runtime.orchestrator
+        return self._reservation_view(orch.release_reservation(reservation_id, owner))
+
+    async def drain(self, *, close: bool = False) -> DrainResponse:
+        """Release every reservation and stop every leased workload (verified)."""
+        report = await self.runtime.orchestrator.drain_all(close=close)
+        return DrainResponse(
+            ok=report.ok,
+            released_leases=tuple(
+                DrainedLeaseView(lease_id=x.lease_id, workload_id=x.workload_id, owner=x.owner)
+                for x in report.released_leases
+            ),
+            released_reservations=tuple(r.reservation_id for r in report.released_reservations),
+            stopped_workloads=report.stopped_workloads,
+            errors=tuple(
+                DrainErrorView(
+                    kind="lease" if e.kind == "lease" else "reservation",
+                    id=e.id,
+                    workload_id=e.workload_id,
+                    code=e.code,
+                    message=e.message,
+                )
+                for e in report.errors
+            ),
+        )

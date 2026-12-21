@@ -1,0 +1,218 @@
+"""Where the ``ballast`` client finds the daemon, and which bearer token it sends.
+
+Resolution order, first match wins (each step is unit-tested):
+
+**Endpoint**
+
+1. ``--uds`` / ``--url`` flags;
+2. ``BALLAST_UDS`` / ``BALLAST_URL`` environment variables;
+3. the ``[api]`` ``host``/``port`` of the user's default daemon config
+   (``$XDG_CONFIG_HOME/ballastd/ballastd.toml``, else ``~/.config/ballastd/...``:
+   the file ``ballast service install --scope user`` runs the daemon with). A
+   wildcard bind address is mapped to loopback: ``0.0.0.0`` to ``127.0.0.1``,
+   ``::`` to ``[::1]``;
+4. ``http://127.0.0.1:7433``.
+
+**Token** (each candidate is skipped when empty; comma-separated daemon token
+lists contribute their first entry)
+
+1. ``--token``;
+2. ``BALLAST_TOKEN``, then ``BALLASTD_TOKEN``;
+3. the role's daemon variable: read commands use ``BALLASTD_READ_TOKEN`` then
+   ``BALLASTD_MUTATE_TOKEN``; mutating commands only ``BALLASTD_MUTATE_TOKEN``;
+4. the same names (``BALLAST_TOKEN``, ``BALLASTD_TOKEN``, then the role's
+   variables) from the user's default env file
+   (``$XDG_CONFIG_HOME/ballastd/ballastd.env``), read with the daemon's own
+   fail-closed checks (:func:`ballastd.envfile.read_env_file`: no symlink,
+   regular file owned by this user, mode 0600, at most 64 KiB). An insecure or
+   malformed file is ignored with a warning that never contains a value, and
+   unrelated keys in it are skipped without being named.
+
+The defaults only ever come from the invoking user's own config directory, so
+``sudo`` or a shared host never hands one user's token to another. This module
+is importable on every OS; the env file is POSIX-only and skipped elsewhere.
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from pydantic import ValidationError
+
+from ballastd.config import DEFAULT_PORT, ApiConfig
+from ballastd.errors import BallastError
+
+__all__ = [
+    "CLIENT_TOKEN_ENV",
+    "CONFIG_FILENAME",
+    "DEFAULT_URL",
+    "ENV_FILENAME",
+    "Connection",
+    "Role",
+    "client_host",
+    "resolve_connection",
+    "role_token_vars",
+    "user_config_dir",
+]
+
+Role = Literal["read", "mutate"]
+
+DEFAULT_URL = f"http://127.0.0.1:{DEFAULT_PORT}"
+CONFIG_FILENAME = "ballastd.toml"
+ENV_FILENAME = "ballastd.env"
+#: Client-side token variables, in precedence order.
+CLIENT_TOKEN_ENV = ("BALLAST_TOKEN", "BALLASTD_TOKEN")
+_READ_VAR = "BALLASTD_READ_TOKEN"
+_MUTATE_VAR = "BALLASTD_MUTATE_TOKEN"
+
+
+def role_token_vars(role: Role) -> tuple[str, ...]:
+    """Daemon token variables a command of ``role`` may fall back to, in order."""
+    return (_READ_VAR, _MUTATE_VAR) if role == "read" else (_MUTATE_VAR,)
+
+
+def user_config_dir(home: Path | None = None, environ: Mapping[str, str] | None = None) -> Path:
+    """``$XDG_CONFIG_HOME/ballastd`` (if absolute), else ``~/.config/ballastd``.
+
+    The same directory ``ballast service`` uses for ``--scope user``.
+    """
+    environ = os.environ if environ is None else environ
+    xdg = environ.get("XDG_CONFIG_HOME", "")
+    if xdg and Path(xdg).is_absolute():
+        return Path(xdg) / "ballastd"
+    return (Path.home() if home is None else home) / ".config" / "ballastd"
+
+
+def client_host(bind_host: str) -> str:
+    """The URL host a local client should use to reach a daemon bound to ``bind_host``."""
+    bare = bind_host.strip("[]")
+    if bare in ("0.0.0.0", ""):  # noqa: S104 - mapping a wildcard bind to loopback
+        return "127.0.0.1"
+    if bare == "::":
+        return "[::1]"
+    return f"[{bare}]" if ":" in bare else bare
+
+
+@dataclass(frozen=True, slots=True)
+class Connection:
+    url: str
+    uds: str | None
+    token: str | None
+    endpoint_source: str
+    """Where the endpoint came from (``--url``, ``BALLAST_URL``, a config path, ``default``)."""
+    token_source: str | None
+    """Where the token came from (a flag, variable or ``<env file>:<VAR>``); never the value."""
+
+
+def _first_token(value: str | None) -> str | None:
+    """First non-empty entry of a (possibly comma-separated) token variable."""
+    if not value:
+        return None
+    for part in value.split(","):
+        if part.strip():
+            return part.strip()
+    return None
+
+
+def _config_endpoint(path: Path, warn: Callable[[str], None]) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+        api = ApiConfig.model_validate(data.get("api", {}))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValidationError) as exc:
+        reason = type(exc).__name__ if isinstance(exc, ValidationError) else str(exc)
+        warn(f"ignoring {path}: cannot read its [api] section ({reason})")
+        return None
+    return f"http://{client_host(api.host)}:{api.port}"
+
+
+def _env_file_tokens(path: Path, warn: Callable[[str], None]) -> dict[str, str]:
+    if not (path.exists() or path.is_symlink()):
+        return {}
+    from ballastd.envfile import read_env_file  # noqa: PLC0415 - only when the file exists
+
+    allowed = {*CLIENT_TOKEN_ENV, _READ_VAR, _MUTATE_VAR}
+    try:
+        return read_env_file(path, allowed, ignore_unknown=True)
+    except BallastError as exc:  # EnvFileError / PlatformUnsupportedError: never values
+        warn(f"not using tokens from {path}: {exc}")
+        return {}
+
+
+def resolve_connection(
+    role: Role,
+    *,
+    url: str | None = None,
+    uds: str | None = None,
+    token: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    config_dir: Path | None = None,
+    warn: Callable[[str], None] = lambda _: None,
+) -> Connection:
+    """Resolve the daemon endpoint and bearer token (see the module docstring).
+
+    ``url``/``uds``/``token`` are the explicit flags (``None`` when not given).
+    ``config_dir`` defaults to :func:`user_config_dir`.
+    """
+    environ = os.environ if environ is None else environ
+    directory = user_config_dir(environ=environ) if config_dir is None else config_dir
+    endpoint_url, endpoint_uds, source = _resolve_endpoint(url, uds, environ, directory, warn)
+    chosen, token_source = _resolve_token(role, token, environ, directory, warn)
+    return Connection(
+        url=endpoint_url,
+        uds=endpoint_uds,
+        token=chosen,
+        endpoint_source=source,
+        token_source=token_source,
+    )
+
+
+def _resolve_endpoint(
+    url: str | None,
+    uds: str | None,
+    environ: Mapping[str, str],
+    directory: Path,
+    warn: Callable[[str], None],
+) -> tuple[str, str | None, str]:
+    """``(url, uds, source)``: flags, then environment, then the config, then the default."""
+    if uds is not None:
+        return DEFAULT_URL, uds, "--uds"
+    if url is not None:
+        return url, None, "--url"
+    if environ.get("BALLAST_UDS"):
+        return DEFAULT_URL, environ["BALLAST_UDS"], "BALLAST_UDS"
+    if environ.get("BALLAST_URL"):
+        return environ["BALLAST_URL"], None, "BALLAST_URL"
+    config = directory / CONFIG_FILENAME
+    if (from_config := _config_endpoint(config, warn)) is not None:
+        return from_config, None, str(config)
+    return DEFAULT_URL, None, "default"
+
+
+def _resolve_token(
+    role: Role,
+    token: str | None,
+    environ: Mapping[str, str],
+    directory: Path,
+    warn: Callable[[str], None],
+) -> tuple[str | None, str | None]:
+    """``(token, source)``: flag, then environment, then the user's env file."""
+    if (explicit := _first_token(token)) is not None:
+        return explicit, "--token"
+    names = (*CLIENT_TOKEN_ENV, *role_token_vars(role))
+    for name in names:
+        if value := _first_token(environ.get(name)):
+            return value, name
+    env_path = directory / ENV_FILENAME
+    loaded = _env_file_tokens(env_path, warn)
+    for name in names:
+        if value := _first_token(loaded.get(name)):
+            return value, f"{env_path}:{name}"
+    return None, None

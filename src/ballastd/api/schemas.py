@@ -7,13 +7,29 @@ having the field silently ignored.
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal, Self
 
-from pydantic import BeforeValidator, Field, StrictBool, StrictFloat, StrictInt, StrictStr
+from pydantic import (
+    BeforeValidator,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    StringConstraints,
+    model_validator,
+)
+from pydantic.types import Strict
 
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
+from ballastd.reservation import (
+    DEFAULT_RESERVATION_TTL_S,
+    ReservationLabel,
+    ReservationTtl,
+)
 from ballastd.strict import (
+    MAX_BYTES,
     ByteCount,
     FrozenMap,
     Identifier,
@@ -23,6 +39,7 @@ from ballastd.strict import (
     StrictModel,
     TimestampNs,
     enum_input,
+    parse_byte_quantity,
     require_sequence,
 )
 from ballastd.topology import PoolKind
@@ -33,6 +50,10 @@ __all__ = [
     "AcquireResponse",
     "ActivateRequest",
     "CheckView",
+    "DrainErrorView",
+    "DrainRequest",
+    "DrainResponse",
+    "DrainedLeaseView",
     "ErrorDetail",
     "ErrorEnvelope",
     "ErrorResponse",
@@ -51,6 +72,13 @@ __all__ = [
     "ReleaseBody",
     "ReleaseRequest",
     "RenewRequest",
+    "ReservationOwnerBody",
+    "ReservationReleaseArgs",
+    "ReservationRenewArgs",
+    "ReservationRenewBody",
+    "ReservationView",
+    "ReserveRequest",
+    "ReserveResponse",
     "StatusResponse",
     "StopRequest",
     "WorkloadSummary",
@@ -120,6 +148,80 @@ class NoArguments(StrictModel):
     """Tools that take no arguments still reject unknown ones."""
 
 
+PositiveBytes = Annotated[int, Strict(), Field(gt=0, le=MAX_BYTES)]
+#: Human-readable size such as ``"12GiB"`` (IEC units, see ``parse_byte_quantity``).
+SizeText = Annotated[str, Strict(), StringConstraints(min_length=2, max_length=32)]
+
+
+class ReserveRequest(StrictModel):
+    """Body of ``POST /reservations`` (and the ``reserve_memory`` MCP tool).
+
+    Exactly one of ``bytes`` (integer) or ``size`` (e.g. ``"12GiB"``) is required.
+    ``pool`` may be omitted only on a single-pool host.
+    """
+
+    bytes: PositiveBytes | None = None
+    size: SizeText | None = None
+    pool: Identifier | None = None
+    owner: Identifier
+    ttl_s: ReservationTtl = DEFAULT_RESERVATION_TTL_S
+    label: ReservationLabel | None = None
+    evict: StrictBool = True
+    """Stop lower-priority evictable workloads if the pool is short (never pinned ones)."""
+
+    @model_validator(mode="after")
+    def _one_amount(self) -> Self:
+        if (self.bytes is None) == (self.size is None):
+            raise ValueError('give exactly one of `bytes` (integer) or `size` (e.g. "12GiB")')
+        if self.size is not None:
+            amount = parse_byte_quantity(self.size)
+            if not isinstance(amount, int) or not 0 < amount <= MAX_BYTES:
+                raise ValueError(f"size must be between 1B and {MAX_BYTES} bytes")
+        return self
+
+    @property
+    def byte_count(self) -> int:
+        """The requested size in bytes (validated)."""
+        if self.bytes is not None:
+            return self.bytes
+        amount = parse_byte_quantity(self.size)
+        assert isinstance(amount, int)  # noqa: S101 - checked by the validator
+        return amount
+
+
+class ReservationRenewBody(StrictModel):
+    """Body of ``POST /reservations/{reservation_id}/renew``."""
+
+    owner: Identifier
+    ttl_s: ReservationTtl | None = None
+    """New lifetime from now (default: the reservation's current TTL)."""
+
+
+class ReservationOwnerBody(StrictModel):
+    """Body of ``DELETE /reservations/{reservation_id}`` (like ``DELETE /leases/{id}``)."""
+
+    owner: Identifier
+
+
+class ReservationRenewArgs(ReservationRenewBody):
+    """``renew_reservation`` MCP tool arguments."""
+
+    reservation_id: Identifier
+
+
+class ReservationReleaseArgs(ReservationOwnerBody):
+    """``release_reservation`` MCP tool arguments."""
+
+    reservation_id: Identifier
+
+
+class DrainRequest(StrictModel):
+    """Optional body of ``POST /drain``."""
+
+    close: StrictBool = False
+    """Keep refusing new leases and reservations afterwards, until the daemon restarts."""
+
+
 # -- responses -------------------------------------------------------------------
 
 
@@ -162,8 +264,11 @@ class PoolHeadroomView(StrictModel):
     observed_available_bytes: ByteCount | None
     release_credit_bytes: ByteCount
     debt_bytes: ByteCount
+    """Outstanding workload charges."""
     headroom_bytes: SignedBytes | None
     """Unclamped: negative means the pool is overcommitted."""
+    reserved_bytes: ByteCount = 0
+    """Held by active memory reservations (already subtracted from ``headroom_bytes``)."""
 
     @classmethod
     def from_ledger(cls, ph: PoolHeadroom, kind: PoolKind) -> PoolHeadroomView:
@@ -175,6 +280,7 @@ class PoolHeadroomView(StrictModel):
             release_credit_bytes=ph.release_credit,
             debt_bytes=ph.debt,
             headroom_bytes=ph.headroom,
+            reserved_bytes=ph.reserved,
         )
 
 
@@ -229,6 +335,51 @@ class CheckView(StrictModel):
     detail: StrictStr = ""
 
 
+class ReservationView(StrictModel):
+    reservation_id: Identifier
+    pool: Identifier
+    bytes: PositiveBytes
+    owner: Identifier
+    label: StrictStr | None = None
+    ttl_s: PositiveSeconds
+    created_at_ns: TimestampNs
+    renewed_at_ns: TimestampNs
+    expires_at_ns: TimestampNs
+    """Daemon monotonic clock; use ``expires_in_s`` for a relative deadline."""
+    expires_in_s: StrictFloat
+
+
+class ReserveResponse(StrictModel):
+    reservation: ReservationView
+    evicted: tuple[Identifier, ...]
+    plan: PlanResponse | None
+    """The eviction plan that was executed, if any (``workload`` is the reservation id)."""
+
+
+class DrainedLeaseView(StrictModel):
+    lease_id: Identifier
+    workload_id: Identifier
+    owner: Identifier
+
+
+class DrainErrorView(StrictModel):
+    kind: Literal["lease", "reservation"]
+    id: Identifier
+    workload_id: Identifier | None = None
+    code: NonEmptyStr
+    message: StrictStr
+
+
+class DrainResponse(StrictModel):
+    ok: StrictBool
+    """``True`` iff ``errors`` is empty."""
+    released_leases: tuple[DrainedLeaseView, ...]
+    released_reservations: tuple[Identifier, ...]
+    stopped_workloads: tuple[Identifier, ...]
+    """Workload ids that were running and whose release was verified."""
+    errors: tuple[DrainErrorView, ...]
+
+
 class ReadyResponse(StrictModel):
     ready: StrictBool
     checks: FrozenMap[StrictStr, CheckView]
@@ -251,6 +402,8 @@ class StatusResponse(StrictModel):
     psi: PsiView
     recovery: tuple[RecoveryActionView, ...]
     """What startup crash recovery did."""
+    reservations: tuple[ReservationView, ...] = ()
+    """Active memory reservations (their bytes are each pool's ``reserved_bytes``)."""
 
 
 class AcquireResponse(StrictModel):

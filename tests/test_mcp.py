@@ -10,7 +10,14 @@ from typing import Any
 import pytest
 
 from ballastd.api.auth import Scope
-from ballastd.api.schemas import AcquireRequest, ReleaseRequest
+from ballastd.api.schemas import (
+    AcquireRequest,
+    DrainRequest,
+    ReleaseRequest,
+    ReservationReleaseArgs,
+    ReservationRenewArgs,
+    ReserveRequest,
+)
 from ballastd.mcp import SUPPORTED_PROTOCOL_VERSIONS, McpServer, ToolFailure
 from ballastd.mcp.server import FORBIDDEN, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND
 from ballastd.mcp.transports import run_stdio
@@ -40,6 +47,24 @@ class StubBackend:
 
     async def doctor(self) -> dict[str, Any]:
         return {"ok": True}
+
+    async def list_reservations(self) -> dict[str, Any]:
+        return {"reservations": []}
+
+    async def reserve_memory(self, request: ReserveRequest) -> dict[str, Any]:
+        self.calls.append(("reserve", request))
+        return {"reservation": {"reservation_id": "rsv-1", "bytes": request.byte_count}}
+
+    async def renew_reservation(self, request: ReservationRenewArgs) -> dict[str, Any]:
+        self.calls.append(("renew_reservation", request))
+        return {"reservation_id": request.reservation_id}
+
+    async def release_reservation(self, request: ReservationReleaseArgs) -> dict[str, Any]:
+        raise ToolFailure("reservation_owner_mismatch", "not yours")
+
+    async def drain(self, request: DrainRequest) -> dict[str, Any]:
+        self.calls.append(("drain", request))
+        return {"ok": True, "errors": []}
 
 
 def handle(message: object, scopes: frozenset[Scope] | None = None) -> Any:
@@ -125,6 +150,11 @@ class TestTools:
             "acquire_lease",
             "release_lease",
             "doctor",
+            "list_reservations",
+            "reserve_memory",
+            "renew_reservation",
+            "release_reservation",
+            "drain",
         }
         for tool in tools:
             schema = tool["inputSchema"]

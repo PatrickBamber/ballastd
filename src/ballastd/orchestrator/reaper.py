@@ -13,6 +13,8 @@ Each pass inspects every RUNNING or STOPPING workload that is not busy
   moved to STOPPING, so a renewal that lands during the scan wins.
 * **Stuck stops** (final state STOPPED): STOPPING rows whose previous stop
   attempt could not verify release are retried.
+* **Expired memory reservations** are dropped (their bytes stop counting
+  against headroom); see :meth:`Reaper.expire_reservations`.
 
 Reaping always goes through the orchestrator's stop path: graceful stop, kill
 after the grace period, cgroup-drain verification and a fresh sweep before
@@ -30,6 +32,7 @@ from ballastd.lease import Lease, is_expired
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator.engine import Orchestrator
 from ballastd.orchestrator.liveness import DriverLiveness, ProcessLiveness, ProcessStatus
+from ballastd.reservation import Reservation
 
 __all__ = ["ReapDecision", "ReapReason", "ReapResult", "Reaper", "expiry_reason"]
 
@@ -87,6 +90,8 @@ class Reaper:
     def __init__(self, orchestrator: Orchestrator, liveness: ProcessLiveness | None = None) -> None:
         self._orch = orchestrator
         self._liveness = liveness or DriverLiveness(orchestrator.driver, orchestrator.boot_id)
+        self.expired_reservations: tuple[Reservation, ...] = ()
+        """Reservations dropped by the most recent pass."""
 
     async def scan(self) -> tuple[ReapDecision, ...]:
         """Decide what to reap (no state changes)."""
@@ -114,7 +119,15 @@ class Reaper:
                     decisions.append(ReapDecision(wid, lease.lease_id, reason))
         return tuple(sorted(decisions, key=lambda d: d.workload_id))
 
+    def expire_reservations(self) -> tuple[Reservation, ...]:
+        """Drop every memory reservation whose TTL elapsed; return what was dropped."""
+        expired = self._orch.expire_reservations()
+        self.expired_reservations = expired
+        return expired
+
     async def reap_once(self) -> tuple[ReapResult, ...]:
+        """Expire reservations, then reap workloads (results cover workloads only)."""
+        self.expire_reservations()
         decisions = await self.scan()
         started: list[tuple[ReapDecision, asyncio.Task[bool]]] = []
         for decision in decisions:

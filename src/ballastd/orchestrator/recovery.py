@@ -35,6 +35,11 @@ dead main PID / STOPPING    stopped and drained (orphaned children are killed);
                             STOPPING and keeps its charge, and the reaper
                             retries.
 ==========================  ==================================================
+
+Memory reservations are restored into the ledger as they were admitted (no
+gate re-run). A reservation from a previous boot, one already past its
+deadline, or one that no longer fits the configured topology is dropped and
+reported in :attr:`RecoveryReport.dropped_reservations`.
 """
 
 from __future__ import annotations
@@ -56,6 +61,8 @@ from ballastd.orchestrator.planner import WorkloadPolicy
 from ballastd.orchestrator.psi_guard import ThrashGuard
 from ballastd.orchestrator.sweep import SweepSource
 from ballastd.probes.protocol import CgroupProbe, ScopeState
+from ballastd.reservation import Reservation
+from ballastd.reservation import is_expired as reservation_expired
 from ballastd.store.migrations import MigrationReport
 from ballastd.store.sqlite import StateStore, WorkloadRecord
 from ballastd.topology import Topology
@@ -97,6 +104,9 @@ class RecoveryReport:
     boot_id: str
     actions: tuple[RecoveryAction, ...]
     migration: MigrationReport | None = None
+    restored_reservations: tuple[str, ...] = ()
+    dropped_reservations: tuple[tuple[str, str], ...] = ()
+    """``(reservation_id, why)`` of reservations discarded during recovery."""
 
     def outcome(self, workload_id: str) -> RecoveryOutcome:
         for action in self.actions:
@@ -105,7 +115,11 @@ class RecoveryReport:
         raise KeyError(workload_id)
 
 
-def restore_ledger(topology: Topology, records: Iterable[WorkloadRecord]) -> ChargeLedger:
+def restore_ledger(
+    topology: Topology,
+    records: Iterable[WorkloadRecord],
+    reservations: Iterable[Reservation] = (),
+) -> ChargeLedger:
     """Formal ``Recover``: rebuild the volatile ledger from durable charged rows.
 
     Entries are restored in their persisted state without re-running the
@@ -123,7 +137,38 @@ def restore_ledger(topology: Topology, records: Iterable[WorkloadRecord]) -> Cha
             raise RecoveryBlocked(
                 f"persisted workload {record.workload_id} no longer fits the topology: {exc}"
             ) from exc
+    for reservation in sorted(reservations, key=lambda r: r.reservation_id):
+        ledger.restore_reservation(
+            reservation.reservation_id, reservation.pool_id, reservation.bytes
+        )
     return ledger
+
+
+def _recover_reservations(
+    store: StateStore, topology: Topology, boot_id: str, now_ns: int
+) -> tuple[list[Reservation], list[tuple[str, str]]]:
+    """Keep live reservations of this boot; drop (durably) the rest, with the reason."""
+    kept: list[Reservation] = []
+    dropped: list[tuple[str, str]] = []
+    probe = ChargeLedger(topology)
+    for reservation in store.list_reservations():
+        rid = reservation.reservation_id
+        why = None
+        if reservation.boot_id != boot_id:
+            why = f"made in boot {reservation.boot_id}"
+        elif reservation_expired(reservation, now_ns=now_ns):
+            why = "expired"
+        else:
+            try:
+                probe.check_reservation(rid, reservation.pool_id, reservation.bytes)
+            except BallastError as exc:
+                why = f"no longer fits the topology: {exc}"
+        if why is None:
+            kept.append(reservation)
+        else:
+            store.delete_reservation(rid, owner=None)
+            dropped.append((rid, why))
+    return kept, dropped
 
 
 async def recover(
@@ -191,7 +236,8 @@ async def recover(
             continue
         survivors.append((record, lease))
 
-    ledger = restore_ledger(topology, (r for r, _ in survivors))
+    reservations, dropped = _recover_reservations(store, topology, boot_id, now())
+    ledger = restore_ledger(topology, (r for r, _ in survivors), reservations)
     orchestrator = Orchestrator(
         store=store,
         ledger=ledger,
@@ -228,7 +274,13 @@ async def recover(
         )
     actions.extend(results)
     actions.sort(key=lambda a: a.workload_id)
-    return orchestrator, RecoveryReport(boot_id, tuple(actions), migration)
+    return orchestrator, RecoveryReport(
+        boot_id,
+        tuple(actions),
+        migration,
+        restored_reservations=tuple(r.reservation_id for r in reservations),
+        dropped_reservations=tuple(dropped),
+    )
 
 
 async def _settle_unrecorded(

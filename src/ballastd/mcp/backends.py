@@ -6,7 +6,14 @@ import asyncio
 from collections.abc import Callable
 from typing import Any
 
-from ballastd.api.schemas import AcquireRequest, ReleaseRequest
+from ballastd.api.schemas import (
+    AcquireRequest,
+    DrainRequest,
+    ReleaseRequest,
+    ReservationReleaseArgs,
+    ReservationRenewArgs,
+    ReserveRequest,
+)
 from ballastd.api.service import BallastService
 from ballastd.client import ApiError, BallastClient, DaemonUnreachable, quote_segment
 from ballastd.mcp.server import JsonObject, ToolFailure
@@ -39,6 +46,26 @@ class LocalBackend:
     async def doctor(self) -> JsonObject:
         return await self._service().doctor()
 
+    async def list_reservations(self) -> JsonObject:
+        views = self._service().reservations()
+        return {"reservations": [v.model_dump(mode="json") for v in views]}
+
+    async def reserve_memory(self, request: ReserveRequest) -> JsonObject:
+        return (await self._service().reserve(request)).model_dump(mode="json")
+
+    async def renew_reservation(self, request: ReservationRenewArgs) -> JsonObject:
+        view = self._service().renew_reservation(
+            request.reservation_id, request.owner, ttl_s=request.ttl_s
+        )
+        return view.model_dump(mode="json")
+
+    async def release_reservation(self, request: ReservationReleaseArgs) -> JsonObject:
+        view = self._service().release_reservation(request.reservation_id, request.owner)
+        return view.model_dump(mode="json")
+
+    async def drain(self, request: DrainRequest) -> JsonObject:
+        return (await self._service().drain(close=request.close)).model_dump(mode="json")
+
 
 class RemoteBackend:
     """Proxies tools to a running daemon over its HTTP API (stdio / standalone MCP)."""
@@ -46,13 +73,16 @@ class RemoteBackend:
     def __init__(self, client: BallastClient) -> None:
         self._client = client
 
-    async def _call(self, method: str, path: str, body: object = None) -> JsonObject:
+    async def _raw(self, method: str, path: str, body: object = None) -> Any:
         try:
-            data: Any = await asyncio.to_thread(self._client.call, method, path, body)
+            return await asyncio.to_thread(self._client.call, method, path, body)
         except ApiError as exc:
             raise ToolFailure(exc.code, exc.message, exc.details or None) from exc
         except DaemonUnreachable as exc:
             raise ToolFailure("daemon_unreachable", str(exc)) from exc
+
+    async def _call(self, method: str, path: str, body: object = None) -> JsonObject:
+        data = await self._raw(method, path, body)
         if not isinstance(data, dict):
             raise ToolFailure("bad_response", "daemon returned a non-object response")
         return data
@@ -74,3 +104,24 @@ class RemoteBackend:
     async def doctor(self) -> JsonObject:
         """The *daemon's* host, config and state (authenticated), never this proxy's."""
         return await self._call("GET", "/doctor")
+
+    async def list_reservations(self) -> JsonObject:
+        data = await self._raw("GET", "/reservations")
+        if not isinstance(data, list):
+            raise ToolFailure("bad_response", "daemon returned a non-list response")
+        return {"reservations": data}
+
+    async def reserve_memory(self, request: ReserveRequest) -> JsonObject:
+        return await self._call("POST", "/reservations", request.model_dump(exclude_none=True))
+
+    async def renew_reservation(self, request: ReservationRenewArgs) -> JsonObject:
+        body = request.model_dump(exclude_none=True, exclude={"reservation_id"})
+        path = f"/reservations/{quote_segment(request.reservation_id)}/renew"
+        return await self._call("POST", path, body)
+
+    async def release_reservation(self, request: ReservationReleaseArgs) -> JsonObject:
+        path = f"/reservations/{quote_segment(request.reservation_id)}"
+        return await self._call("DELETE", path, {"owner": request.owner})
+
+    async def drain(self, request: DrainRequest) -> JsonObject:
+        return await self._call("POST", "/drain", request.model_dump())

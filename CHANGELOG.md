@@ -10,6 +10,64 @@ Current state: `0.1.0.dev0` (pre-release, in development).
 
 ### Added
 
+- **Memory reservations**
+  - Reservations hold memory for work ballastd does not launch (renders,
+    benchmarks). They live in a new `reservations` table (schema v3, a
+    forward-only migration from v2) and persist across restarts. Recovery drops
+    reservations from a previous boot, expired ones, and ones that no longer
+    fit the topology.
+  - Active reservations count against headroom for `POST /plan`, `POST /leases`
+    and other reservations. The pure ledger tracks them, and they lock their
+    pool while their evictions run. Pool status gains `reserved_bytes`, and
+    `GET /status` gains a `reservations` list; the existing fields are
+    unchanged.
+  - Creating one (`evict`, default true) evicts lower-priority evictable
+    workloads, with verified release, before the memory is granted.
+    `evictable = false` workloads and safety floors are respected. With
+    `evict=false`, or when the request is infeasible, it is refused with HTTP
+    409 `insufficient_memory`.
+  - Reservations expire after `ttl_s` (default 300, at most 86400) unless
+    renewed. The reaper and every sweep expire them.
+  - HTTP: `POST /reservations` takes `bytes` or `size` (e.g. `"12GiB"`, exactly
+    one), plus `pool` (optional on single-pool hosts), `owner`, `ttl_s`,
+    `label` and `evict`. Also `GET /reservations`,
+    `POST /reservations/{id}/renew` (the owner must match; optional `ttl_s`)
+    and `DELETE /reservations/{id}` (owner in the body).
+  - MCP tools: `list_reservations`, `reserve_memory`, `renew_reservation`,
+    `release_reservation`.
+  - `ballast reserve SIZE [--pool] [--owner] [--ttl] [--renew-every] [--label]
+    [--no-evict] [--json] [-- CMD...]` exports `BALLAST_RESERVATION_ID` (and
+    `_POOL`, `_BYTES`) to CMD and renews every TTL/3 (clamped to
+    0.05 s–60 s). It always releases on exit or SIGINT/SIGTERM and forwards
+    CMD's exit status. Without CMD it holds until signalled. `ballast
+    reservations` lists them, and `ballast status` shows `reserved=`.
+- **Clean teardown**
+  - `POST /drain` (mutate scope; `{"close": true}` keeps refusing new work
+    until restart) releases every reservation and stops every leased workload
+    through the verified-release path. It returns `released_leases`,
+    `released_reservations`, `stopped_workloads`, `errors` and `ok`. While it
+    runs, new leases and reservations get 503 `draining`. Also available as
+    the MCP tool `drain` and as `ballast drain [--close] [--json]` (exit 1 on
+    errors).
+  - `ballast service uninstall --drain [--force]` drains the running daemon
+    before stopping, disabling and removing the unit. If the drain fails, it
+    fails closed (exit 3/4/5/1, the unit stays installed) unless `--force`.
+    Without `--drain` the behavior is unchanged.
+- **Client connection discovery** (`clientconf.py`)
+  - Endpoint order: flags, then `BALLAST_UDS`/`BALLAST_URL`, then `[api]` of
+    `~/.config/ballastd/ballastd.toml` (wildcard binds map to loopback), then
+    the default.
+  - Token order: `--token`, then `BALLAST_TOKEN`/`BALLASTD_TOKEN`, then the
+    role's daemon variable (read commands: `BALLASTD_READ_TOKEN`, then
+    `BALLASTD_MUTATE_TOKEN`; mutating commands: `BALLASTD_MUTATE_TOKEN`), then
+    the same names from `~/.config/ballastd/ballastd.env`.
+  - The env file goes through the `serve --env-file` checks. An insecure or
+    malformed file is ignored with a warning that never contains a value, and
+    unrelated keys are skipped without being named.
+  - `ballast service install|print` keeps `--host`/`--port` and the config's
+    `[api]` from drifting apart: equal flags are dropped, and differing ones
+    get a note.
+
 - **macOS (Phase 3)**
   - `ballast serve --env-file PATH` reads bearer tokens from a strict
     `KEY=VALUE` file (`envfile.py`). It is opened with `O_NOFOLLOW` (and
