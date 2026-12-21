@@ -65,8 +65,20 @@ Service details:
   unless you pass `--force`.
 - Bearer tokens, which non-loopback binds require, go in the optional
   `EnvironmentFile` `~/.config/ballastd/ballastd.env` (mode 0600), for
-  example `BALLASTD_MUTATE_TOKEN=...`. Pick another file with `--env-file`
-  (systemd only). Tokens are never written into the unit.
+  example `BALLASTD_MUTATE_TOKEN=...`. Pick another file with `--env-file`.
+  launchd has no `EnvironmentFile`, so there `--env-file PATH` (no default) is
+  passed to `ballast serve --env-file PATH` in the plist's
+  `ProgramArguments`, and `install` checks the file first. Tokens are never
+  written into the unit or plist.
+- `ballast serve --env-file PATH` reads the token variables itself. The file
+  must be a regular file (not a symlink) owned by the daemon's user with mode
+  0600 or stricter, at most 64 KiB. Syntax: `KEY=VALUE` lines, blank lines and
+  `#` comments, an optional `export ` prefix and one optional pair of matching
+  quotes; no escapes or `$` expansion, no whitespace in values. Only
+  `BALLASTD_READ_TOKEN` / `BALLASTD_MUTATE_TOKEN` (or the names given by
+  `--read-token-env` / `--mutate-token-env`) are allowed, each once. A
+  variable set both in the environment and in the file is an error: neither
+  takes precedence. Values are never exported to workloads or logged.
 - `KillMode=process` (launchd: `AbandonProcessGroup`): stopping or
   restarting the service leaves running workloads alone, and the next start
   adopts them through crash recovery.
@@ -74,11 +86,14 @@ Service details:
   generated. If none is installed it does nothing; if deregistration fails it
   keeps the file and exits 1.
 
-macOS status: `ballast service --platform launchd` renders and installs a
-launchd LaunchAgent (`~/Library/LaunchAgents/dev.ballastd.daemon.plist`),
-generated with `plistlib` and tested on Linux CI. The daemon's probes and
-`process` driver still need Linux `/proc` and cgroup v2, and it hasn't been
-run on a real Mac yet, so macOS (including Apple Silicon) isn't supported.
+macOS status: `ballast` works as a client (`--url` / `BALLAST_URL`), and the
+daemon can serve locally with the `fake` driver, which admits and tracks
+leases but never launches workloads (`ballast run` still runs your command).
+`ballast init` defaults to `fake` there, so `init --detect` -> `doctor
+--config` passes. The `process` and `demo` drivers need Linux (`/proc`,
+cgroup v2, PSI). `ballast service --platform launchd` renders and installs a
+LaunchAgent (`~/Library/LaunchAgents/dev.ballastd.daemon.plist`), generated
+with `plistlib` and tested on Linux CI; it has not yet been run on a real Mac.
 
 Windows status: client only. `ballast` installs and runs there for remote
 commands (`--url` / `BALLAST_URL`), `init --detect`, `doctor` and

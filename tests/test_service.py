@@ -770,9 +770,7 @@ def test_cli_service_uninstall_dry_run_and_status_launchd(home: Path, runner: Fa
     assert "running: False" in status.output
 
 
-def test_cli_env_file_is_absolute_and_systemd_only(
-    home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cli_env_file_is_absolute(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(home)
     unit = CliRunner().invoke(
         main,
@@ -790,10 +788,11 @@ def test_cli_env_file_is_absolute_and_systemd_only(
     launchd = CliRunner().invoke(
         main,
         ["service", "print", "--platform", "launchd", "--executable", str(EXE),
-         "--env-file", "/etc/x.env"],
+         "--env-file", "x.env"],
     )  # fmt: skip
-    assert launchd.exit_code == EXIT_INVALID
-    assert "systemd only" in launchd.output
+    assert launchd.exit_code == 0, launchd.output
+    arguments = plistlib.loads(launchd.output.encode())["ProgramArguments"]
+    assert arguments[-2:] == ["--env-file", f"{home}/x.env"]
 
 
 def test_cli_preflight_before_config_missing(
@@ -825,8 +824,9 @@ def test_spec_requires_absolute_env_file_and_log_dir() -> None:
         with pytest.raises(ServiceError, match="absolute") as exc:
             spec("systemd", "user", **{field_name: Path("relative")})
         assert exc.value.invalid
-    with pytest.raises(ServiceError, match="systemd only"):
-        spec("launchd", env_file=Path("/etc/x.env"))
+    for platform in ("systemd", "launchd"):
+        with pytest.raises(ServiceError, match="absolute"):
+            spec(platform, env_file=Path("x.env"))
 
 
 @pytest.mark.parametrize("bad", ["", "."])

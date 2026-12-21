@@ -324,7 +324,17 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
     system = sys.platform if system is None else system
     linux = system.startswith("linux")
     checks: list[DoctorCheck] = []
-    if not linux:
+    if system == "darwin":
+        checks.append(
+            DoctorCheck(
+                "platform",
+                CheckStatus.WARN,
+                "darwin: ballast works here as a client (--url / BALLAST_URL) and can serve "
+                "locally with the 'fake' driver (admission and leases only; it never launches "
+                "workloads); the 'process' and 'demo' drivers need Linux (cgroup v2, PSI, /proc)",
+            )
+        )
+    elif not linux:
         checks.append(
             DoctorCheck(
                 "platform",
@@ -400,6 +410,14 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
                     f"this config (driver {options.driver!r}) cannot be served on {system}: "
                     "run the daemon on Linux"
                     + ("" if system == "win32" else " (only the 'fake' driver runs here)"),
+                )
+            )
+        elif cfg is not None:
+            checks.append(
+                DoctorCheck(
+                    "platform_config",
+                    CheckStatus.OK,
+                    f"the 'fake' driver can be served on {system} (leases only; no launches)",
                 )
             )
     elif options.driver == "process" and options.cgroup_parent == "auto":
