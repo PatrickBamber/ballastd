@@ -461,7 +461,12 @@ def test_parse_size_and_renew_interval() -> None:
             parse_size(bad)
     assert default_renew_interval(300) == 60.0
     assert default_renew_interval(30) == 10.0
-    assert default_renew_interval(0.01) == 0.05
+    # The 0.05s floor never pushes the period to (or past) the TTL.
+    assert default_renew_interval(0.06) == 0.03
+    assert default_renew_interval(0.05) == 0.025
+    assert default_renew_interval(0.01) == 0.005
+    for ttl in (0.001, 0.02, 0.05, 0.1, 0.15, 1.0, 180.0, 86400.0):
+        assert 0 < default_renew_interval(ttl) < ttl
 
 
 @pytest.mark.parametrize(
@@ -682,7 +687,9 @@ def test_uninstall_drain_fails_closed(installed: tuple[Path, _Runner], stub: Stu
     args = ["service", "uninstall", "--platform", "systemd", "--drain", "--url", stub.url]
     refused = CliRunner().invoke(main, [*args, "--json"])
     assert refused.exit_code == EXIT_FAILED, refused.output
-    assert json.loads(refused.stdout)["error"]["code"] == "drain_failed"
+    error = json.loads(refused.stdout)["error"]
+    assert error["code"] == "drain_failed"
+    assert error["details"]["drain"]["errors"][0]["id"] == "lease-1"
     assert unit.exists()
     assert runner.calls == []
 
@@ -740,3 +747,310 @@ def test_uninstall_without_drain_is_unchanged(installed: tuple[Path, _Runner], s
     assert "drain" not in json.loads(result.stdout)
     assert stub.seen == []
     assert not unit.exists()
+
+
+# -- regression: interrogate findings on 4e9baf7 ---------------------------------------
+
+
+@posix_only
+class TestEnvFileOnlyForLocalDaemon:
+    """The user's ballastd.env tokens never go to an endpoint the caller pointed elsewhere."""
+
+    def _files(self, directory: Path) -> None:
+        _write(directory / "ballastd.toml", "[api]\nport = 7500\n")
+        _write(directory / "ballastd.env", f"BALLASTD_MUTATE_TOKEN={SECRET}\n")
+
+    @pytest.mark.parametrize(
+        ("kw", "environ"),
+        [
+            ({"url": "http://203.0.113.9:7433"}, {}),
+            ({"uds": "/run/elsewhere.sock"}, {}),
+            ({}, {"BALLAST_URL": "http://203.0.113.9:7433"}),
+            ({}, {"BALLAST_UDS": "/run/elsewhere.sock"}),
+            # even an explicit URL equal to the local one: the caller chose it
+            ({"url": "http://127.0.0.1:7500"}, {}),
+        ],
+    )
+    def test_explicit_endpoint_never_gets_file_tokens(
+        self, tmp_path: Path, kw: dict[str, str], environ: dict[str, str]
+    ) -> None:
+        self._files(tmp_path)
+        conn = resolve_connection(
+            "mutate", url=kw.get("url"), uds=kw.get("uds"), environ=environ, config_dir=tmp_path
+        )
+        assert conn.token is None
+        assert conn.token_source is None
+
+    def test_explicit_endpoint_still_uses_flags_and_env(self, tmp_path: Path) -> None:
+        self._files(tmp_path)
+        url = "http://203.0.113.9:7433"
+        assert (
+            resolve_connection(
+                "mutate", url=url, token="t" * 20, environ={}, config_dir=tmp_path
+            ).token
+            == "t" * 20
+        )
+        env = {"BALLASTD_MUTATE_TOKEN": "e" * 20}
+        assert resolve_connection("mutate", url=url, environ=env, config_dir=tmp_path).token == (
+            "e" * 20
+        )
+
+    def test_local_config_and_default_endpoints_get_file_tokens(self, tmp_path: Path) -> None:
+        self._files(tmp_path)
+        from_config = resolve_connection("mutate", environ={}, config_dir=tmp_path)
+        assert (from_config.url, from_config.token) == ("http://127.0.0.1:7500", SECRET)
+        (tmp_path / "ballastd.toml").unlink()
+        default = resolve_connection("mutate", environ={}, config_dir=tmp_path)
+        assert (default.url, default.endpoint_source, default.token) == (
+            DEFAULT_URL,
+            "default",
+            SECRET,
+        )
+
+    def test_cli_explicit_url_sends_no_file_token(self, xdg: Path, stub: Stub) -> None:
+        stub.routes[("GET", "/status")] = (200, STATUS)
+        stub.routes[("GET", "/ready")] = (200, {"ready": True, "checks": {}})
+        _write(xdg / "ballastd.env", f"BALLASTD_READ_TOKEN={SECRET}\n")
+        result = CliRunner().invoke(main, ["status", "--json", "--url", stub.url])
+        assert result.exit_code == 0, result.output
+        assert [a for _, _, a, _ in stub.seen] == [None, None]
+
+
+@pytest.mark.parametrize(
+    ("bind", "url_host"),
+    [
+        ("0::0", "[::1]"),
+        ("0:0:0:0:0:0:0:0", "[::1]"),
+        ("[0::]", "[::1]"),
+        ("::0", "[::1]"),
+        ("0.0.0.0", "127.0.0.1"),
+        ("", "127.0.0.1"),
+        ("::ffff:127.0.0.1", "[::ffff:127.0.0.1]"),
+        ("example.test", "example.test"),
+    ],
+)
+def test_client_host_maps_every_unspecified_spelling(bind: str, url_host: str) -> None:
+    assert client_host(bind) == url_host
+
+
+def test_status_state_never_resolves_a_daemon(
+    xdg: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ballastd import cli  # noqa: PLC0415
+    from ballastd.store import DB_FILENAME, StateStore  # noqa: PLC0415
+
+    def boom(*_: object, **__: object) -> None:
+        raise AssertionError("status --state must not resolve a daemon connection")
+
+    monkeypatch.setattr(cli, "resolve_connection", boom)
+    _write(xdg / "ballastd.toml", "[api\n")  # would warn if it were read
+    db = tmp_path / DB_FILENAME
+    StateStore.create(db).close()
+    result = CliRunner().invoke(main, ["status", "--state", str(db), "--json"])
+    assert result.exit_code == 0, result.output
+    assert "warning" not in result.stderr
+
+
+def test_reserve_rejects_ttl_below_minimum(stub: Stub) -> None:
+    result = CliRunner().invoke(main, ["reserve", "1GiB", "--ttl", "0.0005", "--url", stub.url])
+    assert result.exit_code == EXIT_INVALID
+    assert "--ttl must be at least" in result.output
+    assert stub.seen == []
+
+
+def test_reserve_short_ttl_default_renewal_keeps_it_alive(stub: Stub) -> None:
+    stub.routes[("POST", "/reservations")] = (
+        201,
+        {"reservation": _reservation(ttl_s=0.06), "evicted": []},
+    )
+    stub.routes[("POST", "/reservations/rsv-1/renew")] = (200, _reservation(ttl_s=0.06))
+    stub.routes[("DELETE", "/reservations/rsv-1")] = (200, _reservation(ttl_s=0.06))
+    result = CliRunner().invoke(
+        main,
+        ["reserve", "1GiB", "--ttl", "0.06", "--url", stub.url, "--",
+         sys.executable, "-c", "import time; time.sleep(0.4)"],
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    renewals = stub.calls().count(("POST", "/reservations/rsv-1/renew"))
+    assert renewals >= 0.4 / 0.06  # every 0.03s, i.e. well within the TTL
+
+
+# -- _Renewer --------------------------------------------------------------------------
+
+
+class _FakeClient:
+    def __init__(self, *errors: BaseException | None) -> None:
+        self.errors = list(errors)
+        self.calls = 0
+
+    def call(self, *_: object) -> object:
+        self.calls += 1
+        error = self.errors.pop(0) if self.errors else None
+        if error is not None:
+            raise error
+        return {}
+
+
+def _api_error(status: int, code: str) -> BaseException:
+    from ballastd.client import ApiError, ApiResponse  # noqa: PLC0415
+
+    return ApiError(ApiResponse(status, {"error": {"code": code, "message": code}}))
+
+
+def _renewer(client: _FakeClient, **kw: Any) -> Any:
+    from ballastd.cli import _Renewer  # noqa: PLC0415
+
+    renewer = _Renewer(client, "/reservations/r/renew", "me", 0.01, "reserve", **kw)  # type: ignore[arg-type]
+    lost = threading.Event()
+    renewer.on_lost = lost.set
+    return renewer, lost
+
+
+@pytest.mark.parametrize(("status", "code"), [(401, "unauthorized"), (403, "forbidden")])
+def test_renewer_auth_failure_is_fatal(status: int, code: str) -> None:
+    client = _FakeClient(_api_error(status, code))
+    renewer, lost = _renewer(client)
+    renewer.start()
+    assert lost.wait(2)
+    renewer.join(2)
+    assert renewer.lost == f"{code}: {code}"
+    assert client.calls == 1  # no pointless retries with a rejected token
+
+
+def test_renewer_gives_up_once_ttl_has_certainly_passed() -> None:
+    from ballastd.client import DaemonUnreachable  # noqa: PLC0415
+
+    now = [100.0]
+    client = _FakeClient(None, *[DaemonUnreachable("down")] * 1000)
+
+    def clock() -> float:
+        now[0] += 0.5  # half a TTL per read
+        return now[0]
+
+    renewer, lost = _renewer(client, ttl_s=2.0, clock=clock)
+    renewer.start()
+    assert lost.wait(5)
+    renewer.join(2)
+    assert renewer.lost is not None
+    assert renewer.lost.startswith("expired")
+    assert 2 <= client.calls < 10
+
+
+def test_renewer_transient_failures_within_ttl_are_retried() -> None:
+    from ballastd.client import DaemonUnreachable  # noqa: PLC0415
+
+    client = _FakeClient(DaemonUnreachable("blip"), _api_error(503, "unavailable"), None, None)
+    renewer, lost = _renewer(client, ttl_s=60.0)
+    renewer.start()
+    deadline = time.monotonic() + 5
+    while client.calls < 5 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert renewer.finish() is None
+    renewer.join(2)
+    assert not lost.is_set()
+
+
+def test_renewer_survives_unexpected_exceptions(capsys: pytest.CaptureFixture[str]) -> None:
+    client = _FakeClient(RuntimeError("boom"), ValueError("bad json"), None)
+    renewer, lost = _renewer(client)
+    renewer.start()
+    deadline = time.monotonic() + 5
+    while client.calls < 4 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert renewer.is_alive()  # the thread did not die
+    assert renewer.finish() is None
+    renewer.join(2)
+    assert not lost.is_set()
+    err = capsys.readouterr().err
+    assert "renew failed unexpectedly: RuntimeError: boom" in err
+
+
+# -- ballast mcp resolves like other clients -------------------------------------------
+
+
+@posix_only
+def test_mcp_uses_client_resolution(xdg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ballastd import cli  # noqa: PLC0415
+    from ballastd.mcp import transports  # noqa: PLC0415
+
+    seen: list[tuple[str, str | None]] = []
+
+    class Recorder:
+        target = "recorded"
+
+        def __init__(self, url: str, *, uds: str | None, token: str | None, timeout: float):
+            seen.append((url, token))
+
+    async def fake_stdio(server: object) -> None:
+        return None
+
+    monkeypatch.setattr(transports, "run_stdio", fake_stdio)
+    monkeypatch.setattr(cli, "BallastClient", Recorder)
+    monkeypatch.setattr("ballastd.mcp.backends.RemoteBackend", lambda client: client)
+    _write(xdg / "ballastd.toml", '[api]\nhost = "::"\nport = 7999\n')
+    _write(xdg / "ballastd.env", f"BALLASTD_MUTATE_TOKEN={SECRET}\nBALLASTD_READ_TOKEN={TOKEN_R}\n")
+
+    assert CliRunner().invoke(main, ["mcp"], env={"MY": ""}).exit_code == 0
+    assert (
+        CliRunner().invoke(main, ["mcp", "--token-env", "MY"], env={"MY": "x" * 20}).exit_code == 0
+    )
+    assert CliRunner().invoke(main, ["mcp", "--url", "http://127.0.0.1:1"]).exit_code == 0
+    assert seen == [
+        ("http://[::1]:7999", SECRET),  # config endpoint + mutate token from the env file
+        ("http://[::1]:7999", "x" * 20),  # --token-env wins
+        ("http://127.0.0.1:1", None),  # explicit endpoint: no file token
+    ]
+
+
+# -- service uninstall --drain: system scope and JSON details ---------------------------
+
+
+def test_uninstall_system_scope_drain_uses_system_config(
+    xdg: Path, tmp_path: Path, stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "linux" or os.name != "posix":
+        pytest.skip("systemd flow")
+    etc = tmp_path / "etc" / "ballastd"
+    unit = tmp_path / "system" / "ballastd.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text(render_systemd_unit(_spec(scope="system", config=etc / "ballastd.toml")))
+    real_paths = svc.service_paths
+
+    def paths(platform: Any, scope: Any, **kw: Any) -> svc.ServicePaths:
+        if scope == "system":
+            return svc.ServicePaths(
+                unit=unit, config=etc / "ballastd.toml", env_file=etc / "ballastd.env"
+            )
+        return real_paths(platform, scope, **kw)
+
+    runner = _Runner()
+    monkeypatch.setattr(svc, "service_paths", paths)
+    monkeypatch.setattr(svc, "uninstall_preflight", lambda *a, **k: None)  # needs root
+    monkeypatch.setattr(svc, "run_command", runner)
+    # The user's own files point elsewhere with another token; they must be ignored.
+    _write(xdg / "ballastd.toml", "[api]\nport = 1\n")
+    _write(xdg / "ballastd.env", "BALLASTD_MUTATE_TOKEN=" + "u" * 24 + "\n")
+    _write(etc / "ballastd.toml", f"[api]\nport = {stub.port}\n")
+    _write(etc / "ballastd.env", f"BALLASTD_MUTATE_TOKEN={SECRET}\n")
+    failure = {
+        **DRAINED,
+        "ok": False,
+        "errors": [
+            {"kind": "reservation", "id": "rsv-9", "workload_id": None,
+             "code": "reservation_busy", "message": "still being admitted"},
+        ],
+    }  # fmt: skip
+    stub.routes[("POST", "/drain")] = (200, failure)
+
+    result = CliRunner().invoke(
+        main,
+        ["service", "uninstall", "--scope", "system", "--platform", "systemd", "--drain",
+         "--json"],
+    )  # fmt: skip
+    assert result.exit_code == EXIT_FAILED, result.output
+    assert stub.seen == [("POST", "/drain", f"Bearer {SECRET}", {"close": True})]
+    error = json.loads(result.stdout)["error"]
+    assert error["code"] == "drain_failed"
+    assert error["details"]["drain"]["errors"][0]["id"] == "rsv-9"  # not hidden in JSON mode
+    assert unit.exists()
+    assert runner.calls == []

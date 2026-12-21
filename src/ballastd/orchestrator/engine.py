@@ -893,15 +893,16 @@ class Orchestrator:
     async def drain_all(self, *, close: bool = False) -> DrainReport:
         """Release every reservation and stop every leased workload (operator teardown).
 
-        New leases and reservations are refused while it runs (and afterwards
-        too with ``close``, until the daemon restarts). Requests already being
-        admitted are given ``admission_timeout_s`` to settle. Every stop goes
-        through the verified-release path; anything that could not be released
-        is reported in :attr:`DrainReport.errors` (and keeps its charge).
+        New leases and reservations are refused while it runs. With ``close``
+        a *clean* drain (no errors) also keeps refusing them until the daemon
+        restarts; a failed drain does not, so a daemon whose teardown was
+        aborted (e.g. ``service uninstall --drain`` failing closed) keeps
+        serving. Requests already being admitted are given
+        ``admission_timeout_s`` to settle. Every stop goes through the
+        verified-release path; anything that could not be released is
+        reported in :attr:`DrainReport.errors` (and keeps its charge).
         """
         self._require_consistent()
-        if close:
-            self.begin_shutdown()
         self._draining += 1
         self._notify()
         try:
@@ -909,6 +910,8 @@ class Orchestrator:
             errors: list[DrainFailure] = []
             reservations = self._drain_reservations(errors)
             leases, stopped = await self._drain_leases(errors)
+            if close and not errors:
+                self.begin_shutdown()
             return DrainReport(leases, reservations, stopped, tuple(errors))
         finally:
             self._draining -= 1
@@ -1319,12 +1322,14 @@ class Orchestrator:
         return self._closing
 
     async def drain(self) -> None:
-        """Wait for every in-progress launch and stop to settle.
+        """Wait for every in-progress launch, stop, reservation admission and drain to settle.
 
         Uses :func:`asyncio.wait`, so cancelling the drain (e.g. a shutdown
-        timeout) never cancels the launches or stops themselves.
+        timeout) never cancels the launches or stops themselves. Reservation
+        admissions and ``drain_all`` calls are waited for too, so the runtime
+        never closes the store underneath them.
         """
-        while self._stops or self._launches or self._inflight:
+        while self._stops or self._launches or self._inflight or self._reserving or self._draining:
             if self._stops or self._launches:
                 await asyncio.wait({*self._stops.values(), *self._launches})
             else:

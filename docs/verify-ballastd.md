@@ -54,7 +54,7 @@ Expect: `ballastd ... listening on http://127.0.0.1:17433, unix:... (driver=demo
 
 | Behavior | Command | Expected |
 | --- | --- | --- |
-| Liveness / readiness | `curl -s $BALLAST_URL/health; curl -s $BALLAST_URL/ready` | `ok`; `ready: true` with recovery/store/orchestrator/probe_sweep/background/reaper checks |
+| Liveness / readiness | `curl -s $BALLAST_URL/health; curl -s $BALLAST_URL/ready` | `ok`; `ready: true` with recovery/store/orchestrator/admission/probe_sweep/background/reaper checks (`admission` fails while draining or after `drain --close`) |
 | Strict validation | `curl -s -XPOST $BALLAST_URL/plan -H 'content-type: application/json' -d '{"workload":"alpha","dryRun":true}' -w '%{http_code}'` | `422`, `error.code = validation_error`, `loc` ends in `dryRun` |
 | Dry-run plan | `ballast plan alpha --json` | `feasible: true`; `ballast status --json` shows no workloads |
 | Lease wrapper | `ballast run alpha --owner me -- python3 -c 'import os;print(os.environ["BALLAST_LEASE_ID"])'` | prints `lease-…`, exit 0, `released` on stderr; `GET /leases` empty |

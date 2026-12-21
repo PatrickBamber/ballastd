@@ -145,6 +145,31 @@ Current state: `0.1.0.dev0` (pre-release, in development).
 
 ### Fixed
 
+- Reservations/drain hardening after review:
+  - Runtime shutdown now waits for in-flight reservation admissions and
+    drains before closing the state store.
+  - `drain {"close": true}` closes admission only after a clean drain, so a
+    failed `service uninstall --drain` no longer wedges the daemon. `/ready`
+    gains an `admission` check that fails while draining or closed.
+  - Recovery drops reservations timestamped ahead of the monotonic clock
+    (a reboot under a constant boot id: `--fake`, macOS).
+  - The v2->v3 migration uses frozen DDL.
+- Client:
+  - `ballastd.env` tokens are no longer sent to an explicit
+    `--url`/`--uds`/`BALLAST_URL`/`BALLAST_UDS` endpoint.
+  - `ballast mcp` resolves its endpoint and token like the other commands.
+  - `service uninstall --scope system --drain` reads `/etc/ballastd`.
+  - `status --state` no longer resolves a daemon.
+  - Every spelling of an unspecified IPv6 bind address maps to `[::1]`.
+- `ballast reserve`/`run`:
+  - `--ttl` below 1 ms is rejected.
+  - The default renewal period stays below the TTL.
+  - Renewal treats 401/403 as fatal and gives up once no renewal has
+    succeeded for a full TTL.
+  - Unexpected errors no longer kill the renew thread silently.
+  - `service uninstall --drain --json` includes the drain report in
+    `error.details`.
+
 - Interrogate review of the Phase 3 `--env-file` work:
   - An unknown variable name is no longer echoed: a bare padded base32/base64
     token (`MZXW6===`) parses as `KEY=` and would have reached stderr or the

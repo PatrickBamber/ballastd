@@ -126,7 +126,11 @@ exit 2 with `platform_unsupported` instead of running.
   Token: `--token`, then `BALLAST_TOKEN`/`BALLASTD_TOKEN`, then the daemon
   variables (read commands: `BALLASTD_READ_TOKEN`, then
   `BALLASTD_MUTATE_TOKEN`; mutating commands: `BALLASTD_MUTATE_TOKEN`), then
-  the same names from `~/.config/ballastd/ballastd.env`. The env file is read
+  the same names from `~/.config/ballastd/ballastd.env`, but only when the
+  endpoint is that local daemon (from its `ballastd.toml` or the default URL):
+  an explicit `--url`/`--uds`/`BALLAST_URL`/`BALLAST_UDS` never receives the
+  file's tokens. `ballast mcp` resolves the same way (mutate role;
+  `--token-env` wins when set). The env file is read
   with the same checks as `serve --env-file` (no symlink, owned by you, mode
   0600, at most 64 KiB). An insecure file is ignored with a warning, and no
   token value is ever printed. So after `ballast service install` on the same
@@ -147,7 +151,10 @@ exit 2 with `platform_unsupported` instead of running.
     `DELETE /reservations/{id}`.
 - `ballast drain [--close]` (`POST /drain`): releases all reservations and
   stops all leased workloads with verified release. It reports anything it
-  could not release and then exits 1.
+  could not release and then exits 1. `--close` keeps refusing new work (and
+  `/ready` reports `admission` not ok) until restart, but only after a clean
+  drain: a failed drain leaves the daemon serving. `service uninstall
+  --scope system --drain` uses `/etc/ballastd/ballastd.{toml,env}`.
 - MCP server for AI agents: `ballast mcp --transport stdio` (a proxy to the
   daemon), or streamable HTTP served by the daemon at `/mcp`. Tools:
   `get_status`, `plan_workload`, `acquire_lease`, `release_lease`, `doctor`,

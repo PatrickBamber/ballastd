@@ -19,9 +19,11 @@ Rules:
   uninitialised (``user_version = 0``), future or unknown versions raise a
   :class:`~ballastd.errors.StateStoreError`.
 
-To add schema v4: freeze the current ``SCHEMA_STATEMENTS`` as ``_V3_STATEMENTS``
-here, put the new statements in :mod:`ballastd.store.schema`, bump
-``SCHEMA_VERSION`` and append ``Migration(3, 4, ...)`` to :data:`MIGRATIONS`.
+To add schema v4: v3 is already frozen here (``_V3_STATEMENTS``; a test pins
+it to the live schema while ``SCHEMA_VERSION == 3``). Put the new statements in
+:mod:`ballastd.store.schema`, bump ``SCHEMA_VERSION`` and append
+``Migration(3, 4, ...)`` to :data:`MIGRATIONS`, with its DDL written literally
+in the step (never derived from the live schema).
 """
 
 from __future__ import annotations
@@ -158,10 +160,33 @@ _V2_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+#: The ``reservations`` table exactly as schema v3 released it. Never edit: a
+#: future v4 changes it in its own migration step, after ``_v2_to_v3`` ran.
+_V3_RESERVATIONS = """
+    CREATE TABLE reservations (
+        reservation_id  TEXT    PRIMARY KEY NOT NULL,
+        pool_id         TEXT    NOT NULL,
+        bytes           INTEGER NOT NULL CHECK (bytes > 0),
+        owner           TEXT    NOT NULL,
+        label           TEXT,
+        boot_id         TEXT    NOT NULL,
+        ttl_s           REAL    NOT NULL CHECK (ttl_s >= 0.001),
+        created_at_ns   INTEGER NOT NULL CHECK (created_at_ns >= 0),
+        renewed_at_ns   INTEGER NOT NULL CHECK (renewed_at_ns >= created_at_ns),
+        expires_at_ns   INTEGER NOT NULL CHECK (expires_at_ns > renewed_at_ns),
+        revision        INTEGER NOT NULL CHECK (revision >= 0)
+    ) STRICT
+    """
+
+#: Schema v3 exactly as released (v2 + reservations). Never edit.
+_V3_STATEMENTS: tuple[str, ...] = (*_V2_STATEMENTS, _V3_RESERVATIONS)
+
 #: The exact schema statements of every version this build can read or produce.
+#: (When v4 lands, keep 3 -> ``_V3_STATEMENTS`` and add ``4: SCHEMA_STATEMENTS``.)
 SCHEMA_SNAPSHOTS: Mapping[int, tuple[str, ...]] = {
     1: _V1_STATEMENTS,
     2: _V2_STATEMENTS,
+    3: _V3_STATEMENTS,
     SCHEMA_VERSION: SCHEMA_STATEMENTS,
 }
 
@@ -239,11 +264,12 @@ def _v1_to_v2(conn: sqlite3.Connection) -> None:
 
 
 def _v2_to_v3(conn: sqlite3.Connection) -> None:
-    """v2 -> v3: add the (empty) ``reservations`` table; existing rows are untouched."""
-    created = [s for s in SCHEMA_STATEMENTS if s not in _V2_STATEMENTS]
-    if len(created) != 1 or "CREATE TABLE reservations" not in created[0]:
-        raise StateStoreSchemaMismatch("schema v3 must add exactly the reservations table")
-    conn.execute(created[0])
+    """v2 -> v3: add the (empty) ``reservations`` table; existing rows are untouched.
+
+    Uses the frozen v3 DDL, never the live schema, so later versions cannot
+    change what this step produces.
+    """
+    conn.execute(_V3_RESERVATIONS)
 
 
 #: Every known step, in order. Append only.

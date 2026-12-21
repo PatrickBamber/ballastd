@@ -693,3 +693,160 @@ class TestRecovery:
             assert rid == "rsv-gone"
             assert "no longer fits" in why
             assert reopened.list_reservations() == ()
+
+
+# -- regression: interrogate findings on 4e9baf7 ---------------------------------------
+
+
+class TestShutdownWaitsForReservationsAndDrains:
+    """``Orchestrator.drain()`` (runtime shutdown) must not return mid-reserve/mid-drain."""
+
+    def test_waits_for_reservation_admission(self, store: StateStore) -> None:
+        host, orch = _uma_orch(store)
+        host.behaviour["small"] = "stubborn"  # eviction takes a SIGKILL round
+
+        async def scenario() -> None:
+            await orch.acquire("small", "a", workload_id="small")
+            reserving = asyncio.ensure_future(orch.reserve(50 * GIB, "r", ttl_s=60.0))
+            while not orch.status().reserving:
+                await asyncio.sleep(0)
+            orch.begin_shutdown()  # as DaemonRuntime.stop() does, before closing the store
+            shutdown = asyncio.ensure_future(orch.drain())
+            await asyncio.sleep(0)
+            assert not shutdown.done()  # the admission is still running
+            await shutdown
+            # drain() returned only after the admission settled (here: refused by the
+            # shutdown once its eviction finished), so the store can be closed safely.
+            assert reserving.done()
+            assert not orch.status().reserving
+            with pytest.raises(ShuttingDown):
+                reserving.result()
+            assert orch.store.list_reservations() == ()
+            assert_consistent(orch)
+
+        run(scenario())
+
+    def test_waits_for_drain_all(self, store: StateStore) -> None:
+        _, orch = _uma_orch(store)
+
+        async def scenario() -> None:
+            # A drain_all between its steps (no stop or launch task outstanding yet).
+            orch._draining += 1
+            shutdown = asyncio.ensure_future(orch.drain())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert not shutdown.done()
+            orch._draining -= 1
+            orch._notify()
+            await asyncio.wait_for(shutdown, 2.0)
+
+        run(scenario())
+
+    def test_waits_for_drain_all_end_to_end(self, store: StateStore) -> None:
+        host, orch = _uma_orch(store)
+        host.behaviour["small"] = "stubborn"
+
+        async def scenario() -> None:
+            await orch.acquire("small", "a", workload_id="small")
+            draining = asyncio.ensure_future(orch.drain_all())
+            while not orch.status().draining:
+                await asyncio.sleep(0)
+            await orch.drain()
+            assert draining.done()  # drain_all finished before shutdown could close the store
+            assert draining.result().ok
+
+        run(scenario())
+
+    def test_idle_drain_returns_immediately(self, store: StateStore) -> None:
+        _, orch = _uma_orch(store)
+        run(asyncio.wait_for(orch.drain(), 1.0))
+
+
+class TestDrainClose:
+    def test_clean_close_refuses_new_work(self, store: StateStore) -> None:
+        _, orch = _uma_orch(store)
+
+        async def scenario() -> None:
+            await orch.acquire("small", "a", workload_id="small")
+            report = await orch.drain_all(close=True)
+            assert report.ok
+            assert orch.closing
+            with pytest.raises(ShuttingDown):
+                await orch.reserve(GIB, "x", ttl_s=60.0)
+
+        run(scenario())
+
+    def test_failed_close_does_not_wedge_the_daemon(self, store: StateStore) -> None:
+        host, orch = _uma_orch(store)
+        host.behaviour["small"] = "unkillable"
+
+        async def scenario() -> None:
+            await orch.acquire("small", "a", workload_id="small")
+            report = await orch.drain_all(close=True)
+            assert not report.ok
+            assert not orch.closing  # the aborted teardown leaves it serving
+            assert not orch.status().draining
+            made = await orch.reserve(GIB, "x", ttl_s=60.0)
+            assert made.reservation.bytes == GIB
+
+        run(scenario())
+
+
+class TestRecoveryClockReset:
+    def test_future_timestamped_reservations_are_dropped(self, tmp_path: Path) -> None:
+        path = tmp_path / DB_FILENAME
+        clock = ManualClock(start_ns=10**12)
+        now = clock()
+        ahead = now + 30 * 10**9  # e.g. persisted before a reboot that reset the clock
+        with StateStore.create(path) as s:
+            s.insert_reservation(
+                Reservation.create(
+                    reservation_id="rsv-future", pool_id="unified", bytes_=GIB, owner="a",
+                    boot_id=BOOT, ttl_s=600.0, now_ns=ahead,
+                )
+            )  # fmt: skip
+            s.insert_reservation(
+                Reservation.create(
+                    reservation_id="rsv-now", pool_id="unified", bytes_=GIB, owner="a",
+                    boot_id=BOOT, ttl_s=600.0, now_ns=now,
+                )
+            )  # fmt: skip
+        host = SimHost(SIM_UMA)
+        with StateStore.open(path) as reopened:
+            orch, report = run(TestRecovery()._recover(host, reopened, clock))
+            assert report.restored_reservations == ("rsv-now",)
+            assert dict(report.dropped_reservations) == {
+                "rsv-future": "timestamped in the future (clock reset)"
+            }
+            assert [r.reservation_id for r in reopened.list_reservations()] == ["rsv-now"]
+            assert orch.ledger.pool_headroom("unified").reserved == GIB
+
+
+class TestFrozenV3Migration:
+    def test_snapshot_3_pins_the_live_schema(self) -> None:
+        from ballastd.store import migrations  # noqa: PLC0415
+
+        assert SCHEMA_VERSION == 3, "freeze v4 per the migrations module docstring"
+        from ballastd.store.schema import SCHEMA_STATEMENTS  # noqa: PLC0415
+
+        assert migrations._V3_STATEMENTS == SCHEMA_STATEMENTS
+        assert SCHEMA_SNAPSHOTS[3] == migrations._V3_STATEMENTS
+
+    def test_v2_to_v3_never_reads_the_live_schema(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ballastd.store import migrations  # noqa: PLC0415
+
+        # A future schema module must not change what the v2 -> v3 step creates.
+        monkeypatch.setattr(migrations, "SCHEMA_STATEMENTS", ("CREATE TABLE v4_only (x)",))
+        path = _v2_db(tmp_path / DB_FILENAME)
+        conn = sqlite3.connect(path)
+        try:
+            migrations._v2_to_v3(conn)
+            names = {
+                row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+            }
+        finally:
+            conn.close()
+        assert "reservations" in names
+        assert "v4_only" not in names

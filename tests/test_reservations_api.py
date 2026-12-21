@@ -176,7 +176,7 @@ def test_reservation_evicts_lower_priority_but_never_pinned(tmp_path: Path) -> N
         )
         assert refused.status == 409
         assert "evict=false" in refused.data["error"]["message"]
-        assert [x["owner"] for x in (await c.request("GET", "/leases")).data] == ["a", "p"]
+        assert sorted(x["owner"] for x in (await c.request("GET", "/leases")).data) == ["a", "p"]
 
         data = await _reserve(c, size="40GiB")
         assert data["evicted"] == [small["workload_id"]]
@@ -380,3 +380,39 @@ def test_mcp_reservation_tools(tmp_path: Path) -> None:
         assert len(drained["structuredContent"]["stopped_workloads"]) == 1
 
     run_app(tmp_path, scenario, auth=AuthConfig.from_tokens(read=[READ], mutate=[MUTATE]))
+
+
+def test_ready_reports_closed_admission_after_drain_close(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        ready = await c.request("GET", "/ready")
+        assert ready.status == 200
+        assert ready.data["checks"]["admission"] == {"ok": True, "detail": "open"}
+        await _reserve(c, size="1GiB")
+        drained = await c.request("POST", "/drain", {"close": True})
+        assert drained.data["ok"] is True
+        closed = await c.request("GET", "/ready")
+        assert closed.status == 503, closed.data
+        assert closed.data["ready"] is False
+        assert closed.data["checks"]["admission"]["ok"] is False
+        assert "closed" in closed.data["checks"]["admission"]["detail"]
+
+    run_app(tmp_path, scenario)
+
+
+def test_ready_is_false_while_draining(tmp_path: Path) -> None:
+    from ballastd.api.service import BallastService  # noqa: PLC0415
+
+    async def scenario(c: AsgiClient) -> None:
+        service = c.app.state.service
+        assert isinstance(service, BallastService)
+        orch = service.runtime.orchestrator
+        orch._draining += 1  # a drain_all in progress
+        try:
+            view = service.ready()
+            assert view.ready is False
+            assert view.checks["admission"].detail == "draining"
+        finally:
+            orch._draining -= 1
+        assert service.ready().ready is True
+
+    run_app(tmp_path, scenario)

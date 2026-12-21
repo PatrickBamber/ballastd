@@ -156,6 +156,10 @@ def _recover_reservations(
         why = None
         if reservation.boot_id != boot_id:
             why = f"made in boot {reservation.boot_id}"
+        elif max(reservation.created_at_ns, reservation.renewed_at_ns) > now_ns:
+            # The monotonic clock went backwards: a reboot under a constant boot id
+            # (fake driver, macOS). Its expiry is meaningless on this clock.
+            why = "timestamped in the future (clock reset)"
         elif reservation_expired(reservation, now_ns=now_ns):
             why = "expired"
         else:
