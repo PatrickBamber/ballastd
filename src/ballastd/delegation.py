@@ -11,8 +11,9 @@ generated unit (``ballast service install``) also sets
 
 The leaf matters: cgroup v2's no-internal-processes rule forbids enabling the
 memory controller for children of a cgroup that still has member processes.
-On systemd without ``DelegateSubgroup=`` the daemon moves itself into
-``supervisor`` at startup, but only when it is the sole member of its cgroup.
+``DelegateSubgroup=`` needs systemd >= 254. On older systemd it is ignored and
+the daemon moves itself into ``supervisor`` at startup, but only when a strict
+read of ``cgroup.procs`` shows it is the sole member of its cgroup.
 
 Everything here except :func:`prepare_delegated_subtree` is read-only.
 """
@@ -36,12 +37,14 @@ __all__ = [
     "delegation_base",
     "parse_proc_cgroup",
     "prepare_delegated_subtree",
+    "read_members",
     "read_self_cgroup",
     "resolve_auto",
     "resolve_config_cgroups",
     "service_cgroup",
     "user_delegation_available",
     "user_manager_cgroup",
+    "workloads_problem",
 ]
 
 AUTO_CGROUP_PARENT = "auto"
@@ -93,8 +96,27 @@ def _dir(cgroup_root: Path, group: str) -> Path:
     return cgroup_root / validate_cgroup_path(group).lstrip("/")
 
 
+def _writable(directory: Path) -> bool:
+    return directory.is_dir() and os.access(directory, os.W_OK | os.X_OK)
+
+
+def read_members(procs: Path) -> set[int]:
+    """PIDs in a ``cgroup.procs`` file; :class:`ConfigError` if unreadable or malformed."""
+    try:
+        words = procs.read_text(encoding="ascii").split()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"cannot read {procs}: {exc}") from exc
+    if not all(w.isdigit() and int(w) > 0 for w in words):
+        raise ConfigError(f"malformed {procs}")
+    return {int(w) for w in words}
+
+
 def user_delegation_available(cgroup_root: Path, uid: int) -> bool:
-    """Would a generated service unit for ``uid`` get a memory-capable delegated cgroup?"""
+    """Would a generated service unit for ``uid`` get a memory-capable delegated cgroup?
+
+    For a regular user the systemd user manager's slice must also be writable
+    by that user (systemd chowns the delegated manager cgroup to its user).
+    """
     slice_group = service_cgroup(uid).rpartition("/")[0]
     manager = cgroup_root / user_manager_cgroup(uid).lstrip("/")
     if uid != 0 and not manager.is_dir():
@@ -103,7 +125,41 @@ def user_delegation_available(cgroup_root: Path, uid: int) -> bool:
     if uid != 0 and not directory.is_dir():
         # app.slice appears with the first app; the manager must offer memory then.
         directory = manager
-    return directory.is_dir() and "memory" in _words(directory / "cgroup.controllers")
+    if not directory.is_dir() or (uid != 0 and not _writable(directory)):
+        return False
+    return "memory" in _words(directory / "cgroup.controllers")
+
+
+def workloads_problem(cgroup_root: Path, base: str) -> str | None:  # noqa: PLR0911
+    """Why ``<base>/workloads`` cannot hold memory-accounted scopes, or ``None`` if it can.
+
+    Read-only. If the child does not exist yet, the base must be writable and
+    able to enable memory for it (no member processes of its own).
+    """
+    base_dir = _dir(cgroup_root, base)
+    workloads = base_dir / WORKLOADS_LEAF
+    shown = f"{base}/{WORKLOADS_LEAF}"
+    try:
+        if workloads.is_dir():
+            if not _writable(workloads):
+                return f"{shown} is not writable by this user"
+            if "memory" not in _words(workloads / "cgroup.controllers"):
+                return f"the memory controller is not available in {shown}"
+            if read_members(workloads / "cgroup.procs"):
+                return f"{shown} has member processes (it must stay empty)"
+            return None
+        if not _writable(base_dir):
+            return f"{base} is not writable by this user"
+        if "memory" not in _words(base_dir / "cgroup.subtree_control") and read_members(
+            base_dir / "cgroup.procs"
+        ):
+            return (
+                f"{base} has member processes, so memory cannot be enabled for {shown} "
+                "(the daemon must run in its supervisor leaf)"
+            )
+    except ConfigError as exc:
+        return str(exc)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,9 +206,11 @@ def resolve_auto(
         raise ConfigError(f"the memory controller is not delegated to {base}; {hint}")
     migrate = base == own
     if migrate:
-        members = {int(m) for m in _words(directory / "cgroup.procs") if m.isdigit()}
-        if members - {pid}:
-            raise ConfigError(f"{base} has other member processes; {hint}")
+        members = read_members(directory / "cgroup.procs")
+        if members != {pid}:
+            raise ConfigError(
+                f"{base} does not contain exactly this daemon ({len(members)} member(s)); {hint}"
+            )
     return AutoDelegation(
         self_cgroup=own, base=base, parent=f"{base}/{WORKLOADS_LEAF}", migrate=migrate
     )
@@ -164,13 +222,17 @@ def prepare_delegated_subtree(
     *,
     pid: int | None = None,
 ) -> None:
-    """Move the daemon into ``supervisor`` (if needed) and enable memory for the base.
+    """Move the daemon into ``supervisor`` (if needed) and ready ``workloads``.
 
-    Idempotent. Writes only inside the delegated base.
+    Enables memory for the base's children, creates ``<base>/workloads``,
+    verifies it is writable, memory-capable and empty, and enables memory for
+    its children (the workload scopes). Idempotent. Writes only inside the
+    delegated base; raises :class:`~ballastd.errors.ConfigError` on any doubt.
     """
     pid = os.getpid() if pid is None else pid
     base = _dir(cgroup_root, resolved.base)
     supervisor = _dir(cgroup_root, resolved.supervisor)
+    workloads = _dir(cgroup_root, resolved.parent)
     try:
         if resolved.migrate:
             supervisor.mkdir(exist_ok=True)
@@ -178,8 +240,18 @@ def prepare_delegated_subtree(
         control = base / "cgroup.subtree_control"
         if "memory" not in _words(control):
             control.write_text("+memory", encoding="ascii")
+        workloads.mkdir(exist_ok=True)
     except OSError as exc:
         raise ConfigError(f"cannot prepare delegated cgroup {resolved.base}: {exc}") from exc
+    problem = workloads_problem(cgroup_root, resolved.base)
+    if problem is not None:
+        raise ConfigError(f"delegated cgroup not usable: {problem}")
+    try:
+        control = workloads / "cgroup.subtree_control"
+        if "memory" not in _words(control):
+            control.write_text("+memory", encoding="ascii")
+    except OSError as exc:
+        raise ConfigError(f"cannot enable memory accounting in {resolved.parent}: {exc}") from exc
 
 
 def resolve_config_cgroups(

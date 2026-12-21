@@ -27,6 +27,7 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -149,13 +150,19 @@ def client_options(func: _F) -> _F:
     @click.option("--timeout", type=float, default=600.0, show_default=True, help="Seconds.")
     @wraps(func)
     def wrapper(url: str, uds: str | None, token: str | None, timeout: float, **kwargs: Any) -> Any:
-        try:
-            client = BallastClient(url, uds=uds, token=token or None, timeout=timeout)
-        except ValueError as exc:
-            _fail(EXIT_INVALID, "invalid_argument", str(exc), as_json=kwargs.get("as_json", False))
+        client = _make_client(url, uds, token, timeout, as_json=kwargs.get("as_json", False))
         return func(client=client, **kwargs)
 
     return wrapper  # type: ignore[return-value]
+
+
+def _make_client(
+    url: str, uds: str | None, token: str | None, timeout: float, *, as_json: bool = False
+) -> BallastClient:
+    try:
+        return BallastClient(url, uds=uds, token=token or None, timeout=timeout)
+    except ValueError as exc:
+        _fail(EXIT_INVALID, "invalid_argument", str(exc), as_json=as_json)
 
 
 def _load_config_or_exit(path: Path, *, as_json: bool = False) -> DaemonConfig:
@@ -229,7 +236,7 @@ def serve(
     log_level: str,
 ) -> None:
     """Run the ballastd daemon (HTTP API + /mcp)."""
-    from ballastd.api.auth import AuthConfig  # noqa: PLC0415 - keep CLI startup light
+    from ballastd.api.auth import AuthConfig, ensure_bind_allowed  # noqa: PLC0415 - light CLI
     from ballastd.api.runtime import ServerSettings  # noqa: PLC0415
     from ballastd.api.server import create_app  # noqa: PLC0415
     from ballastd.api.server import serve as run_server  # noqa: PLC0415
@@ -238,18 +245,21 @@ def serve(
         _fail(EXIT_INVALID, "invalid_argument", "--demo and --fake are mutually exclusive")
     cfg = _load_config_or_exit(config_path)
     driver: DriverKind = "demo" if demo else "fake" if fake else cfg.daemon.driver
-    try:
-        cfg = resolve_config_cgroups(cfg, driver)
-    except ConfigError as exc:
-        _fail(EXIT_INVALID, exc.code, str(exc))
     socket_path = uds or (Path(cfg.api.uds) if cfg.api.uds else None)
     if no_tcp and socket_path is None:
         _fail(EXIT_INVALID, "invalid_argument", "--no-tcp requires --uds")
+    # Validate every input before touching cgroups (resolving "auto" may move this process).
+    try:
+        auth = AuthConfig.from_env(os.environ, read_var=read_token_env, mutate_var=mutate_token_env)
+        if not no_tcp:
+            ensure_bind_allowed(host or cfg.api.host, auth)
+        cfg = resolve_config_cgroups(cfg, driver)
+    except ConfigError as exc:
+        _fail(EXIT_INVALID, exc.code, str(exc))
     logging.basicConfig(
         level=log_level.upper(), stream=sys.stderr, format="%(asctime)s %(name)s %(message)s"
     )
     try:
-        auth = AuthConfig.from_env(os.environ, read_var=read_token_env, mutate_var=mutate_token_env)
         settings = ServerSettings(
             config=cfg,
             driver=driver,
@@ -795,7 +805,31 @@ def calibrate(
     default="stdio",
     show_default=True,
 )
-@client_options
+@click.option(
+    "--url",
+    envvar="BALLAST_URL",
+    default=DEFAULT_URL,
+    show_default=True,
+    help="Daemon base URL (env BALLAST_URL).",
+)
+@click.option(
+    "--uds",
+    envvar="BALLAST_UDS",
+    default=None,
+    help="Talk to the daemon over this Unix socket instead (env BALLAST_UDS).",
+)
+@click.option(
+    "--token",
+    envvar=["BALLAST_TOKEN", "BALLASTD_TOKEN"],
+    default=None,
+    help="Bearer token (env BALLAST_TOKEN or BALLASTD_TOKEN; prefer env over the flag).",
+)
+@click.option(
+    "--token-env",
+    default=None,
+    help="Read the daemon bearer token from this env var instead (overrides --token).",
+)
+@click.option("--timeout", type=float, default=600.0, show_default=True, help="Seconds.")
 @click.option(
     "--host", default="127.0.0.1", show_default=True, help="streamable-http bind address."
 )
@@ -803,8 +837,12 @@ def calibrate(
 @click.option("--read-token-env", default="BALLASTD_READ_TOKEN", show_default=True)
 @click.option("--mutate-token-env", default="BALLASTD_MUTATE_TOKEN", show_default=True)
 def mcp(
-    client: BallastClient,
     transport: str,
+    url: str,
+    uds: str | None,
+    token: str | None,
+    token_env: str | None,
+    timeout: float,
     host: str,
     port: int,
     read_token_env: str,
@@ -816,7 +854,12 @@ def mcp(
     `ballast mcp config --client ...` for a client configuration snippet.
     """
     if click.get_current_context().invoked_subcommand is not None:
-        return
+        return  # e.g. `mcp config`: needs no daemon client
+    if token_env is not None:
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", token_env) is None:
+            _fail(EXIT_INVALID, "invalid_argument", f"invalid --token-env {token_env!r}")
+        token = os.environ.get(token_env) or None
+    client = _make_client(url, uds, token, timeout)
     from ballastd.mcp.backends import RemoteBackend  # noqa: PLC0415
     from ballastd.mcp.server import McpServer  # noqa: PLC0415
     from ballastd.mcp.transports import create_mcp_app, run_stdio  # noqa: PLC0415
@@ -949,9 +992,15 @@ def _service_fail(exc: Exception, as_json: bool) -> NoReturn:
 
 
 def _human_service(data: dict[str, Any]) -> str:
-    verb = "would write" if data["dry_run"] else "wrote" if data["written"] else "unit"
-    if data["removed"]:
-        verb = "removed"
+    dry = data["dry_run"]
+    if data["action"] == "install":
+        verb = "would write" if dry else "wrote" if data["written"] else "unit"
+    elif data["action"] == "uninstall":
+        verb = "would remove" if dry and data["commands"] else "removed"
+        if not data["removed"] and not (dry and data["commands"]):
+            verb = "nothing to remove at"
+    else:
+        verb = "unit"
     lines = [f"{data['platform']} ({data['scope']}): {verb} {data['path']}"]
     prefix = "would run" if data["dry_run"] else "ran"
     lines += [f"  {prefix}: {' '.join(cmd)}" for cmd in data["commands"]]
@@ -968,22 +1017,29 @@ def _service_spec(
     port: int | None,
     executable: Path | None,
     env_file: Path | None,
+    *,
+    enable: bool = True,
 ) -> tuple[Any, Any]:
     from ballastd.service import ServiceSpec, resolve_executable, service_paths  # noqa: PLC0415
     from ballastd.service import resolve_platform as pick  # noqa: PLC0415
 
     platform = pick(platform_name)
     paths = service_paths(platform, scope)  # type: ignore[arg-type]  # click.Choice
-    config = (config_path or paths.config).expanduser()
+    config = (config_path or paths.config).expanduser().absolute()
+    if env_file is not None:
+        env_file = env_file.expanduser().absolute()  # ServiceSpec refuses it for launchd
+    elif platform == "systemd":
+        env_file = paths.env_file
     spec = ServiceSpec(
         platform=platform,
         scope=scope,  # type: ignore[arg-type]
         executable=resolve_executable(executable),
-        config=config if config.is_absolute() else config.absolute(),
-        env_file=(env_file or paths.env_file) if platform == "systemd" else None,
+        config=config,
+        env_file=env_file,
         log_dir=paths.log_dir,
         host=host,
         port=port,
+        enable=enable,
     )
     return spec, paths
 
@@ -1084,8 +1140,10 @@ def service_install(
 
     try:
         spec, paths = _service_spec(
-            platform_name, scope, config_path, host, port, executable, env_file
+            platform_name, scope, config_path, host, port, executable, env_file, enable=enable
         )
+        if not dry_run:  # wrong host or privileges beat a missing config
+            svc.preflight(spec.platform, spec.scope, paths.unit, force=force)
     except svc.ServiceError as exc:
         _service_fail(exc, as_json)
     notes: list[str] = []
@@ -1108,7 +1166,6 @@ def service_install(
         report = svc.install(
             spec,
             paths.unit,
-            enable=enable,
             start=start,
             dry_run=dry_run,
             force=force,

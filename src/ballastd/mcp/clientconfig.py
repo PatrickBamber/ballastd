@@ -12,6 +12,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from ballastd.client import DEFAULT_URL
 
@@ -59,6 +60,26 @@ class McpSnippet:
         }
 
 
+def _check_url(url: str) -> str:
+    """The daemon base URL without a trailing slash; strict, and never echoes credentials."""
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in url):
+        raise ValueError("invalid daemon URL: control or whitespace characters")
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("invalid daemon URL: cannot parse host or port") from exc
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("invalid daemon URL: credentials are not allowed; use a token env var")
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"invalid daemon URL {url!r}: need http(s)://host[:port]")
+    if parts.query or parts.fragment:
+        raise ValueError(f"invalid daemon URL {url!r}: no query or fragment allowed")
+    if port == 0:
+        raise ValueError(f"invalid daemon URL {url!r}: port 0")
+    return url.rstrip("/")
+
+
 def _toml_str(value: str) -> str:
     """A TOML basic string: escape quote, backslash and control characters only."""
     out = []
@@ -100,10 +121,10 @@ def render_snippet(
         raise ValueError(f"invalid server name {name!r} (letters, digits, '-', '_')")
     if token_env is not None and _ENV_RE.fullmatch(token_env) is None:
         raise ValueError(f"invalid environment variable name {token_env!r}")
-    if not url.startswith(("http://", "https://")) or any(c.isspace() for c in url):
-        raise ValueError(f"invalid daemon URL {url!r}")
-    base = url.rstrip("/")
+    base = _check_url(url)
     args = ["mcp", "--transport", "stdio", "--url", base]
+    if token_env is not None:
+        args += ["--token-env", token_env]
     if client == "codex":
         content = _codex(
             transport,

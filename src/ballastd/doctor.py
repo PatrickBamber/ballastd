@@ -25,6 +25,7 @@ from ballastd.delegation import (
     read_self_cgroup,
     resolve_auto,
     service_cgroup,
+    workloads_problem,
 )
 from ballastd.errors import BallastError
 from ballastd.lease import validate_cgroup_path
@@ -198,6 +199,9 @@ def _check_auto_delegation(  # noqa: PLR0911 - one return per diagnosis
             resolved = resolve_auto(cgroup_root, proc_root)
         except BallastError as exc:
             return check(CheckStatus.WARN, f"auto: {exc}")
+        problem = workloads_problem(cgroup_root, resolved.base)
+        if problem is not None:
+            return check(CheckStatus.WARN, f"auto: {problem}; {_AUTO_HINT}")
         return check(
             CheckStatus.OK,
             f"auto -> {resolved.parent} (delegated to the running daemon; "
@@ -218,20 +222,25 @@ def _check_auto_delegation(  # noqa: PLR0911 - one return per diagnosis
                 CheckStatus.WARN,
                 f"auto: the memory controller is not delegated to {expected}; {_AUTO_HINT}",
             )
-        base = delegation_base(expected)
+        problem = workloads_problem(cgroup_root, delegation_base(expected))
+        if problem is not None:
+            return check(CheckStatus.WARN, f"auto: {problem}; {_AUTO_HINT}")
         return check(
             CheckStatus.OK,
-            f"auto -> {parent} ({base} is delegated to this user with memory accounting)",
+            f"auto -> {parent} ({expected} is delegated to this user with memory accounting)",
         )
     slice_dir = directory.parent
-    if not slice_dir.is_dir():
+    if uid != 0 and not slice_dir.is_dir():
         slice_dir = slice_dir.parent  # app.slice appears with the first user app
     shown = "/" + str(slice_dir.relative_to(cgroup_root)).removeprefix(".")
-    if not slice_dir.is_dir() or "memory" not in (_words(slice_dir / "cgroup.controllers") or []):
+    usable = slice_dir.is_dir() and "memory" in (_words(slice_dir / "cgroup.controllers") or [])
+    if usable and uid != 0 and not os.access(slice_dir, os.W_OK | os.X_OK):
+        usable = False
+    if not usable:
         return check(
             CheckStatus.WARN,
-            f"auto: no memory-capable systemd manager cgroup at {shown} for uid {uid}; "
-            + _AUTO_HINT,
+            f"auto: no writable, memory-capable systemd manager cgroup at {shown} for uid "
+            f"{uid}; " + _AUTO_HINT,
         )
     return check(
         CheckStatus.OK,

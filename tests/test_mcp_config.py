@@ -18,7 +18,10 @@ from ballastd.mcp.clientconfig import CLIENTS, McpClient, McpTransport, render_s
 
 TRANSPORTS: tuple[McpTransport, ...] = ("stdio", "streamable-http")
 EXE = "/opt/ballast/bin/ballast"
-STDIO_ARGS = ["mcp", "--transport", "stdio", "--url", "http://127.0.0.1:7433"]
+STDIO_ARGS = [
+    "mcp", "--transport", "stdio", "--url", "http://127.0.0.1:7433",
+    "--token-env", "BALLASTD_TOKEN",
+]  # fmt: skip
 
 
 def load(client: McpClient, transport: McpTransport, **kw: Any) -> dict[str, Any]:
@@ -48,6 +51,7 @@ def test_every_snippet_parses_and_never_embeds_secrets(
     assert snippet.to_json()["content"] == snippet.content
     unauthenticated = render_snippet(client, transport, executable=EXE, token_env=None)
     assert "TOKEN" not in unauthenticated.content
+    assert "--token-env" not in unauthenticated.content
     assert "Authorization" not in unauthenticated.content
 
 
@@ -78,7 +82,7 @@ def test_custom_name_url_and_token_env() -> None:
         url="https://127.0.0.1:9000/",
         token_env="MY_TOKEN",  # noqa: S106
     )
-    assert servers["gpu-box"]["args"][-1] == "https://127.0.0.1:9000"
+    assert servers["gpu-box"]["args"][-3:] == ["https://127.0.0.1:9000", "--token-env", "MY_TOKEN"]
     assert servers["gpu-box"]["env_vars"] == ["MY_TOKEN"]
 
 
@@ -183,3 +187,81 @@ def test_client_token_env_vars(monkeypatch: pytest.MonkeyPatch, var: str) -> Non
     CliRunner().invoke(main, ["plan", "w"], env={var: "t" * 16})
     CliRunner().invoke(main, ["plan", "w"], env={var: ""})
     assert tokens == ["t" * 16, None]
+
+
+# -- regression: interrogate review ------------------------------------------------------
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_custom_token_env_reaches_the_stdio_proxy(client: McpClient) -> None:
+    """The spawned `ballast mcp` is told which variable to read, and the client passes it."""
+    server = load(client, "stdio", token_env="MY_TOKEN")["ballastd"]  # noqa: S106
+    assert server["args"][-2:] == ["--token-env", "MY_TOKEN"]
+    if client == "codex":
+        assert server["env_vars"] == ["MY_TOKEN"]
+    else:
+        assert list(server["env"]) == ["MY_TOKEN"]
+
+
+@pytest.mark.parametrize(
+    ("url", "secret"),
+    [
+        ("http://" + "user:" + "hunter2hunter2" + "@127.0.0.1:7433", "hunter2hunter2"),
+        ("http://" + "hunter2hunter2" + "@127.0.0.1:7433", "hunter2hunter2"),
+        ("http://127.0.0.1:7433/?q=1", None),
+        ("http://127.0.0.1:7433/#frag", None),
+        ("http://127.0.0.1:99999", None),
+        ("http://127.0.0.1:0", None),
+        ("http://127.0.0.1:abc", None),
+        ("http://:7433", None),
+        ("http:///mcp", None),
+        ("ftp://127.0.0.1", None),
+        ("127.0.0.1:7433", None),
+        ("http://127.0.0.1:7433\n", None),
+        ("http://127.0.0.1\x7f", None),
+    ],
+)
+def test_url_validation_is_strict_and_hides_credentials(url: str, secret: str | None) -> None:
+    with pytest.raises(ValueError, match="invalid daemon URL") as exc:
+        render_snippet("generic", "stdio", url=url)
+    if secret is not None:
+        assert secret not in str(exc.value)
+
+
+def test_url_validation_accepts_hosts() -> None:
+    for url in ("http://localhost:7433", "https://[::1]:7433/", "http://127.0.0.1"):
+        render_snippet("generic", "streamable-http", url=url)
+
+
+def test_cli_mcp_config_ignores_bad_daemon_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`mcp config` builds no daemon client, so a bad BALLAST_URL cannot break it."""
+    monkeypatch.setenv("BALLAST_URL", "ftp://bad")
+    result = CliRunner().invoke(main, ["mcp", "config", "--url", "http://127.0.0.1:7433", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["client"] == "generic"
+    broken = CliRunner().invoke(main, ["mcp", "--transport", "stdio"])
+    assert broken.exit_code == EXIT_INVALID  # the server itself still validates it
+
+
+def test_cli_mcp_reads_custom_token_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    tokens: list[str | None] = []
+
+    class Recorder:
+        def __init__(self, url: str, *, uds: str | None, token: str | None, timeout: float):
+            tokens.append(token)
+
+    async def fake_stdio(server: object) -> None:
+        return None
+
+    from ballastd.mcp import transports  # noqa: PLC0415
+
+    monkeypatch.setattr(transports, "run_stdio", fake_stdio)
+    monkeypatch.setattr(cli, "BallastClient", Recorder)
+    monkeypatch.setattr("ballastd.mcp.backends.RemoteBackend", lambda client: client)
+    env = {"MY_TOKEN": "m" * 16, "BALLASTD_TOKEN": "d" * 16}
+    assert CliRunner().invoke(main, ["mcp", "--token-env", "MY_TOKEN"], env=env).exit_code == 0
+    assert CliRunner().invoke(main, ["mcp"], env=env).exit_code == 0
+    assert CliRunner().invoke(main, ["mcp", "--token-env", "UNSET_VAR"], env=env).exit_code == 0
+    assert tokens == ["m" * 16, "d" * 16, None]
+    bad = CliRunner().invoke(main, ["mcp", "--token-env", "1BAD"])
+    assert bad.exit_code == EXIT_INVALID
