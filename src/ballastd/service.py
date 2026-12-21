@@ -12,6 +12,12 @@ restarting the daemon leaves running workloads alone, and the next start adopts
 them through crash recovery, exactly as for a manual ``ballast serve`` restart.
 The launchd plist sets ``AbandonProcessGroup`` for the same reason.
 
+Bearer tokens never appear in a unit or plist. systemd reads them through
+``EnvironmentFile=-`` (optional). launchd has no such directive, so the plist
+passes ``--env-file <path>`` to ``ballast serve``, which reads the file itself
+with strict ownership/mode checks (see :mod:`ballastd.envfile`); ``install``
+checks that file the same way before registering the service.
+
 ``DelegateSubgroup=`` needs systemd >= 254; older versions ignore it, and the
 daemon then moves itself into the ``supervisor`` leaf (see
 :mod:`ballastd.delegation`).
@@ -33,6 +39,8 @@ from typing import Any, Literal
 
 from ballastd import __version__, hostos
 from ballastd.delegation import SERVICE_UNIT, SUPERVISOR_LEAF
+from ballastd.envfile import TOKEN_ENV_DEFAULTS, read_env_file
+from ballastd.errors import ConfigError
 
 __all__ = [
     "LAUNCHD_LABEL",
@@ -232,7 +240,8 @@ class ServiceSpec:
     executable: Path
     config: Path
     env_file: Path | None = None
-    """systemd ``EnvironmentFile=-`` (optional; holds bearer tokens, never rendered inline)."""
+    """Bearer-token file, never rendered inline: systemd ``EnvironmentFile=-`` (optional);
+    launchd ``serve --env-file`` in ``ProgramArguments`` (required to exist at start)."""
     log_dir: Path | None = None
     host: str | None = None
     port: int | None = None
@@ -250,11 +259,6 @@ class ServiceSpec:
         for name, path in named:
             if path is not None and not path.is_absolute():
                 raise ServiceError(f"{name} must be an absolute path: {path}", invalid=True)
-        if self.platform == "launchd" and self.env_file is not None:
-            raise ServiceError(
-                "launchd has no EnvironmentFile; --env-file applies to systemd only",
-                invalid=True,
-            )
         for optional in (self.executable, self.config, self.env_file, self.log_dir):
             if optional is not None:
                 _check_text(str(optional))
@@ -273,6 +277,8 @@ class ServiceSpec:
             args += ["--host", self.host]
         if self.port is not None:
             args += ["--port", str(self.port)]
+        if self.platform == "launchd" and self.env_file is not None:
+            args += ["--env-file", str(self.env_file)]  # systemd: EnvironmentFile= instead
         return tuple(args)
 
 
@@ -569,6 +575,8 @@ def install(
     enable = spec.enable
     if not dry_run:
         preflight(spec.platform, spec.scope, path, force=force, euid=euid, system=system)
+        if spec.platform == "launchd" and spec.env_file is not None:
+            _check_env_file(spec.env_file, euid)
     data = render(spec)
     run = _Executor(report, runner, dry_run=dry_run)
     if not dry_run:
@@ -587,7 +595,21 @@ def install(
             f"bearer tokens (optional): put BALLASTD_READ_TOKEN / BALLASTD_MUTATE_TOKEN in "
             f"{spec.env_file} (mode 0600)"
         )
+    elif spec.env_file is not None:
+        report.notes.append(
+            f"bearer tokens: the daemon reads BALLASTD_READ_TOKEN / BALLASTD_MUTATE_TOKEN from "
+            f"{spec.env_file} (`serve --env-file`); it must exist, be owned by the daemon's "
+            "user and have mode 0600, or the daemon refuses to start"
+        )
     return report
+
+
+def _check_env_file(path: Path, euid: int) -> None:
+    """launchd: ``serve --env-file`` fails closed, so refuse a file it would refuse."""
+    try:
+        read_env_file(path, TOKEN_ENV_DEFAULTS, euid=euid)
+    except ConfigError as exc:
+        raise ServiceError(str(exc), invalid=True) from None
 
 
 def _register_systemd(spec: ServiceSpec, run: _Executor, *, enable: bool, start: bool) -> None:

@@ -33,7 +33,7 @@ import socket
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import wraps
 from pathlib import Path
 from typing import Any, NoReturn, TypeVar
@@ -200,6 +200,15 @@ def main() -> None:
 # -- serve -----------------------------------------------------------------------------
 
 
+def _token_environ(env_file: Path | None, read_var: str, mutate_var: str) -> Mapping[str, str]:
+    """``os.environ`` plus the token variables of ``--env-file`` (never exported)."""
+    if env_file is None:
+        return os.environ
+    from ballastd.envfile import merge_environment, read_env_file  # noqa: PLC0415
+
+    return merge_environment(os.environ, read_env_file(env_file, {read_var, mutate_var}))
+
+
 @main.command()
 @click.option(
     "--config",
@@ -232,6 +241,15 @@ def main() -> None:
     help="Env var holding mutate-scope bearer token(s), comma-separated.",
 )
 @click.option(
+    "--env-file",
+    type=click.Path(path_type=Path, dir_okay=False),
+    default=None,
+    help="Read the token variables from this KEY=VALUE file (POSIX; must be a regular "
+    "file owned by this user, mode 0600, not a symlink). Only the --read-token-env / "
+    "--mutate-token-env names are allowed; a variable set both here and in the "
+    "environment is an error (no precedence). Values are never exported to workloads.",
+)
+@click.option(
     "--log-level",
     type=click.Choice(["debug", "info", "warning", "error"]),
     default="warning",
@@ -247,6 +265,7 @@ def serve(
     fake: bool,
     read_token_env: str,
     mutate_token_env: str,
+    env_file: Path | None,
     log_level: str,
 ) -> None:
     """Run the ballastd daemon (HTTP API + /mcp)."""
@@ -270,7 +289,8 @@ def serve(
         _fail(EXIT_INVALID, "invalid_argument", "--no-tcp requires --uds")
     # Validate every input before touching cgroups (resolving "auto" may move this process).
     try:
-        auth = AuthConfig.from_env(os.environ, read_var=read_token_env, mutate_var=mutate_token_env)
+        environ = _token_environ(env_file, read_token_env, mutate_token_env)
+        auth = AuthConfig.from_env(environ, read_var=read_token_env, mutate_var=mutate_token_env)
         if not no_tcp:
             ensure_bind_allowed(host or cfg.api.host, auth)
         cfg = resolve_config_cgroups(cfg, driver)
@@ -671,8 +691,8 @@ class _LeaseSession:
 @click.option(
     "--driver",
     type=click.Choice(["process", "demo", "fake"]),
-    default="process",
-    show_default=True,
+    default=None,
+    help="Workload driver (default: 'process'; 'fake' on macOS, the only driver it can serve).",
 )
 @click.option("--state-dir", default="state", show_default=True)
 @click.option("--proc-root", type=click.Path(path_type=Path), default=Path("/proc"), hidden=True)
@@ -681,14 +701,14 @@ def init(
     detect: bool,
     output: Path | None,
     force: bool,
-    driver: str,
+    driver: str | None,
     state_dir: str,
     proc_root: Path,
     sys_root: Path,
 ) -> None:
     """Generate a starter ballastd.toml (validated before it is written)."""
     from ballastd.delegation import user_delegation_available  # noqa: PLC0415
-    from ballastd.hostsetup import detected_config, render_config  # noqa: PLC0415
+    from ballastd.hostsetup import default_driver, detected_config, render_config  # noqa: PLC0415
     from ballastd.probes import HardwareDetector  # noqa: PLC0415
     from ballastd.topology import Topology  # noqa: PLC0415
 
@@ -697,6 +717,7 @@ def init(
     try:
         if detect:
             report = HardwareDetector(proc_root, sys_root).detect()
+            driver = driver or default_driver(report.system)
             delegated = report.cgroup_v2 and user_delegation_available(
                 sys_root / "fs/cgroup", hostos.getuid("init --detect")
             )
@@ -710,7 +731,7 @@ def init(
             text = render_config(
                 Topology.unified(capacity_bytes=64 * _GIB, floor_bytes=0),
                 state_dir=state_dir,
-                driver=driver,
+                driver=driver or default_driver(sys.platform),
                 header=[
                     "EXAMPLE ballastd configuration (64 GiB unified memory host).",
                     "Run `ballast init --detect` to generate one for this host.",
@@ -1081,8 +1102,8 @@ def _service_spec(
     paths = service_paths(platform, scope)  # type: ignore[arg-type]  # click.Choice
     config = (config_path or paths.config).expanduser().absolute()
     if env_file is not None:
-        env_file = env_file.expanduser().absolute()  # ServiceSpec refuses it for launchd
-    elif platform == "systemd":
+        env_file = env_file.expanduser().absolute()
+    elif platform == "systemd":  # optional there (EnvironmentFile=-); launchd: opt-in only
         env_file = paths.env_file
     spec = ServiceSpec(
         platform=platform,
@@ -1126,8 +1147,10 @@ def _service_options(func: _F) -> _F:
                 "--env-file",
                 type=click.Path(path_type=Path),
                 default=None,
-                help="systemd EnvironmentFile for bearer tokens (optional file; default "
-                "next to the default config).",
+                help="Bearer-token file (KEY=VALUE, mode 0600). systemd: EnvironmentFile=- "
+                "(optional; default next to the default config). launchd: passed as "
+                "`serve --env-file` (no default; the file must exist and is checked at "
+                "install). Tokens are never written into the unit or plist.",
             ),
         )
     ):

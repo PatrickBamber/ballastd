@@ -10,6 +10,25 @@ Current state: `0.1.0.dev0` (pre-release, in development).
 
 ### Added
 
+- **macOS (Phase 3)**
+  - `ballast serve --env-file PATH` reads bearer tokens from a strict
+    `KEY=VALUE` file (`envfile.py`). It is opened with `O_NOFOLLOW` (and
+    non-blocking) and checked on the open descriptor: a regular file owned by
+    the daemon's user, no group/other permission bits, at most 64 KiB. Only the
+    `--read-token-env` / `--mutate-token-env` names are accepted; malformed
+    lines, duplicate or unknown keys, and a variable set both in the
+    environment and in the file fail with exit 2 (`env_file_invalid`) without
+    echoing any value. Values are never exported to `os.environ`, so workloads
+    cannot inherit them.
+  - `ballast service install|print --platform launchd --env-file PATH` passes
+    `--env-file PATH` in `ProgramArguments` (launchd has no `EnvironmentFile`);
+    `install` checks the file as `serve` would before registering the agent.
+    Tokens are never written into the plist. systemd keeps `EnvironmentFile=-`.
+  - `ballast init` on macOS defaults to the `fake` driver (the only one that
+    runs there), so `init --detect` -> `doctor --config` passes; `--driver
+    process` still renders a Linux template. `doctor`'s macOS platform warning
+    now says macOS works as a client and can serve locally with `fake`.
+
 - **Install and onboarding (Phase 1)**
   - `ballastd` console script, an alias of `ballast`.
   - `cgroup_parent = "auto"` (`delegation.py`): it resolves to
@@ -70,7 +89,8 @@ Current state: `0.1.0.dev0` (pre-release, in development).
 
 - Interrogate review of the Phase 1 install flow:
   - `ballast service`: `--env-file` and log directories must be absolute
-    paths, and `--env-file` is refused for launchd. A `$` in the executable
+    paths, and `--env-file` was refused for launchd (Phase 3 now passes it to
+    `serve --env-file` instead). A `$` in the executable
     path is no longer doubled (systemd never expands `argv[0]`). User units
     no longer get `After=network-online.target`. Plists carry a generator
     marker, so a hand-written plist with the same label counts as foreign.

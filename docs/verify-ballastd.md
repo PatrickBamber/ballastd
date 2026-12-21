@@ -125,6 +125,23 @@ verify` accepts it. The dry run reports `"written": false` and lists the
 using `plutil` on macOS. The MCP snippet references `BALLASTD_TOKEN` and never
 contains a token value.
 
+Bearer-token file (`serve --env-file`, what the launchd plist uses):
+
+```sh
+umask 077; printf 'BALLASTD_MUTATE_TOKEN=%s\n' "$(openssl rand -hex 24)" > "$WORK/tokens.env"
+ballast service print --platform launchd --config "$WORK/onboard/ballastd.toml" \
+  --env-file "$WORK/tokens.env" | grep -c "$(cut -d= -f2 "$WORK/tokens.env")"   # 0
+chmod 644 "$WORK/tokens.env"
+ballast serve --config "$WORK/onboard/ballastd.toml" --fake --env-file "$WORK/tokens.env"; echo $?  # 2
+```
+
+The plist's `ProgramArguments` end with `--env-file <path>` and contain no
+token. `serve` refuses the group/world-readable file with exit `2`
+(`env_file_invalid`, "chmod 600"), as it does a symlink, a non-regular file, a
+file owned by another user, an unknown key or a variable also set in the
+environment; no message contains a token value. On macOS, `init --detect`
+writes `driver = "fake"` and `doctor --config` on it exits `0`.
+
 ## 7. Clean up
 
 ```sh
