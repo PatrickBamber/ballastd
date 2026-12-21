@@ -1,10 +1,13 @@
 """Read-only host report for init and doctor."""
 
+import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from ballastd.errors import ProbeError
 from ballastd.probes.cgroup_v2 import CgroupV2Probe
+from ballastd.probes.host_memory import native_total_memory
 from ballastd.probes.linux_uma import LinuxUMAProbe, reading
 from ballastd.probes.nvml import NvmlProbe
 from ballastd.probes.protocol import GpuMemory, GpuMemoryProbe
@@ -14,13 +17,14 @@ from ballastd.topology import Topology
 
 @dataclass(frozen=True)
 class HardwareReport:
-    boot_id: str
+    boot_id: str | None  # None off Linux (no /proc boot id)
     cgroup_v2: bool
     dmem: bool
     psi: bool
     gpus: tuple[GpuMemory, ...]
     topology: Topology
     warnings: tuple[str, ...]
+    system: str = "linux"  # sys.platform of the inspected host
 
 
 class AllGpus:
@@ -49,12 +53,20 @@ class HardwareDetector:
         sys_root: Path = Path("/sys"),
         *,
         nvidia: GpuMemoryProbe | None = None,
+        system: str | None = None,
+        total_memory: Callable[[], int] = native_total_memory,
     ):
         self.proc = LinuxUMAProbe(proc_root)
         self.groups = CgroupV2Probe(Path(sys_root) / "fs/cgroup", proc_root)
         self.sources = (nvidia or NvmlProbe(), RocmSysfsProbe(sys_root))
+        self.nvidia = self.sources[0]
+        self.system = system
+        self.total_memory = total_memory
 
     def detect(self) -> HardwareReport:
+        system = sys.platform if self.system is None else self.system
+        if not system.startswith("linux"):
+            return self._detect_native(system)
         ram = self.proc.read_meminfo().mem_total
         warnings = []
         cards: list[GpuMemory] = []
@@ -100,4 +112,34 @@ class HardwareDetector:
             tuple(cards),
             topology,
             tuple(warnings),
+            system,
+        )
+
+    def _detect_native(self, system: str) -> HardwareReport:
+        """Inventory without procfs/sysfs: RAM from the OS, NVIDIA GPUs via NVML/nvidia-smi.
+
+        PSI, cgroup v2 and dmem are Linux-only and reported as absent.
+        """
+        ram = self.total_memory()
+        warnings: list[str] = []
+        try:
+            cards = list(self.nvidia.read_gpu_memory())
+        except ProbeError as exc:
+            cards = []
+            warnings.append(str(exc))
+        vram = {
+            f"gpu{i}": (card.selector, card.vram_total - card.vram_reserved, 0)
+            for i, card in enumerate(cards)
+            if not card.shared_memory and card.vram_total - card.vram_reserved
+        }
+        shared = tuple(f"gpu{i}" for i, card in enumerate(cards) if card.shared_memory)
+        with reading("topology"):
+            if vram:
+                topology = Topology.split(ram_bytes=ram, ram_floor_bytes=0, vram=vram)
+            elif shared:
+                topology = Topology.unified(capacity_bytes=ram, floor_bytes=0, gpu_domains=shared)
+            else:
+                topology = Topology.unified(capacity_bytes=ram, floor_bytes=0)
+        return HardwareReport(
+            None, False, False, False, tuple(cards), topology, tuple(warnings), system
         )

@@ -19,6 +19,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
+from ballastd import hostos
 from ballastd.drivers.common import Runtime, name, operation, validate_argv
 from ballastd.drivers.protocol import ExitStatus
 from ballastd.errors import DriverError, LaunchRejected, ProbeError
@@ -52,6 +53,7 @@ class ProcessDriver(Runtime):
         popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
         **kwargs: Any,
     ):
+        hostos.require_linux("the process driver")
         super().__init__(**kwargs)
         self.parent = parent
         self.popen = popen
@@ -76,6 +78,7 @@ class ProcessDriver(Runtime):
                 raise LaunchRejected("scope already occupied")
             read_fd, write_fd = os.pipe()
             try:
+                hostos.require_linux("the process driver")  # start_new_session, pass_fds
                 try:
                     child = self.popen(
                         [

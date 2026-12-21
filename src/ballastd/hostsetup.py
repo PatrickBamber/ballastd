@@ -152,6 +152,12 @@ def detected_config(report: HardwareReport, **kwargs: Any) -> str:
         *(f"  GPU: {describe_gpu(g)}" for g in report.gpus),
         "Review capacities and floors before use.",
     ]
+    if not report.system.startswith("linux"):
+        header.insert(
+            2,
+            f"Host: {report.system}. The ballastd daemon runs on Linux; use this file as a "
+            "template for a Linux host (this host can act as a client via --url).",
+        )
     return render_config(report.topology, header=header, **kwargs)
 
 

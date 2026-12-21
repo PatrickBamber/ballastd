@@ -1,0 +1,506 @@
+"""Windows portability: the client runs without POSIX facilities; daemon paths refuse cleanly.
+
+Two layers:
+
+* A subprocess that *simulates Windows* before ``ballastd`` is imported:
+  ``fcntl``/``pwd``/``grp``/``resource``/``termios`` cannot be imported,
+  ``os.getuid``/``geteuid``/``fchmod`` (and friends), ``signal.SIGKILL`` and
+  ``socket.AF_UNIX`` are gone, and ``sys.platform == "win32"``. It drives the
+  real CLI with click's runner and reports exit codes and output as JSON.
+  Remote commands talk to a stub HTTP server on loopback; nothing touches
+  host services (GPU telemetry is stubbed out).
+* In-process unit tests with ``sys.platform`` monkeypatched to ``win32``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ballastd import hostos
+from ballastd import service as svc
+from ballastd.api.server import _lock_socket_path
+from ballastd.config import load_config
+from ballastd.doctor import CheckStatus, run_doctor
+from ballastd.drivers.demo import DemoDriver
+from ballastd.drivers.process import ProcessDriver
+from ballastd.errors import PlatformUnsupportedError
+from ballastd.hostsetup import detected_config, render_config
+from ballastd.probes import GpuMemory, GpuVendor, HardwareDetector
+from ballastd.probes.host_memory import native_total_memory
+from ballastd.service import ServiceError, resolve_platform, write_atomic
+from ballastd.store import StateStore
+from ballastd.store.lock import StateDirLock, check_state_dir
+from ballastd.topology import PoolKind, Topology
+
+_GIB = 2**30
+
+_HARNESS = r"""
+import importlib
+import importlib.abc
+import json
+import os
+import signal
+import socket
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+# Stdlib and third-party modules that pick a platform backend at import time are
+# loaded first (on real Windows they load their Windows backends); everything from
+# ballastd is imported only after the simulation is in place.
+import asyncio
+import click.testing
+import ctypes
+import fastapi
+import getpass
+import http.client
+import plistlib
+import pydantic
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import uvicorn
+
+assert (asyncio, ctypes, fastapi, getpass, plistlib, pydantic, shutil, sqlite3, subprocess)
+assert (tempfile, uvicorn, http.client)
+
+BLOCKED = {"fcntl", "pwd", "grp", "resource", "termios"}
+
+
+class Blocker(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name.partition(".")[0] in BLOCKED:
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return None
+
+
+for name in [m for m in sys.modules if m.partition(".")[0] in BLOCKED]:
+    del sys.modules[name]
+sys.meta_path.insert(0, Blocker())
+for attr in ("getuid", "geteuid", "getgid", "getegid", "fchmod", "killpg", "pidfd_open"):
+    if hasattr(os, attr):
+        delattr(os, attr)
+del signal.SIGKILL
+del socket.AF_UNIX
+sys.platform = "win32"
+_which = shutil.which
+
+
+def posix_which(*args, **kwargs):  # shutil.which needs _winapi on "win32": not here
+    sys.platform = "linux"
+    try:
+        return _which(*args, **kwargs)
+    finally:
+        sys.platform = "win32"
+
+
+shutil.which = posix_which
+
+import ballastd.cli as cli  # noqa: E402
+from ballastd.probes import host_memory, nvml  # noqa: E402
+
+assert "fcntl" not in sys.modules
+host_memory._windows_total_memory = lambda: 32 * 2**30  # no kernel32 here
+nvml.NvmlProbe.read_gpu_memory = lambda self: ()  # never run nvidia-smi in tests
+
+
+class Stub(BaseHTTPRequestHandler):
+    def _reply(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        body = json.dumps({"stub": True, "path": self.path, "checks": {}, "feasible": True})
+        body = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _reply
+
+    def log_message(self, *args):
+        pass
+
+
+httpd = HTTPServer(("127.0.0.1", 0), Stub)
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+url = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+closed = socket.socket()
+closed.bind(("127.0.0.1", 0))
+dead_url = f"http://127.0.0.1:{closed.getsockname()[1]}"  # bound, never listening
+
+workdir, config, state = sys.argv[1:4]
+commands = {
+    "version": ["--version"],
+    "help": ["--help"],
+    "service_help": ["service", "print", "--help"],
+    "mcp_config": ["mcp", "config", "--client", "claude-code", "--json"],
+    "mcp_config_http": ["mcp", "config", "--transport", "streamable-http", "--url", url],
+    "init_detect": ["init", "--detect", "--state-dir", "state"],
+    "init_detect_file": ["init", "--detect", "-o", os.path.join(workdir, "out.toml")],
+    "doctor": ["doctor", "--json"],
+    "doctor_config": ["doctor", "--config", config, "--json"],
+    "config_check": ["config", "check", config, "--json"],
+    "service_print": ["service", "print"],
+    "service_status": ["service", "status", "--json"],
+    "service_install": ["service", "install", "--dry-run", "--json"],
+    "service_uninstall": ["service", "uninstall", "--json"],
+    "remote_status": ["status", "--url", url, "--json"],
+    "remote_plan": ["plan", "demo", "--url", url, "--json"],
+    "remote_unreachable": ["status", "--url", dead_url, "--json", "--timeout", "5"],
+    "uds_client": ["status", "--uds", os.path.join(workdir, "sock"), "--json"],
+    "serve": ["serve", "--config", config, "--fake", "--port", "0"],
+    "state_check": ["state", "check", state, "--json"],
+    "local_status": ["status", "--state", state, "--json"],
+    "calibrate": ["calibrate", "--json"],
+}
+runner = click.testing.CliRunner()
+results = {}
+for key, argv in commands.items():
+    result = runner.invoke(cli.main, argv, catch_exceptions=True)
+    exc = result.exception
+    crashed = exc is not None and not isinstance(exc, SystemExit)
+    results[key] = {
+        "exit": result.exit_code,
+        "stdout": result.stdout,
+        "stderr": result.stderr,
+        "crash": repr(exc) if crashed else None,
+    }
+results["leaked_posix_modules"] = sorted(BLOCKED & set(sys.modules))
+imports = {}
+for module in (
+    "ballastd.api.server",
+    "ballastd.store",
+    "ballastd.service",
+    "ballastd.doctor",
+    "ballastd.drivers.demo",
+    "ballastd.drivers.process",
+    "ballastd.mcp.transports",
+):
+    try:
+        importlib.import_module(module)
+        imports[module] = None
+    except Exception as exc:  # noqa: BLE001 - reported to the test
+        imports[module] = repr(exc)
+results["module_imports"] = imports
+print("@@RESULTS@@" + json.dumps(results))
+"""
+
+
+@pytest.fixture(scope="module")
+def simulated(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    workdir = tmp_path_factory.mktemp("win")
+    config = workdir / "ballastd.toml"
+    config.write_text(
+        render_config(
+            Topology.unified(capacity_bytes=16 * _GIB, floor_bytes=0),
+            state_dir=str(workdir / "state"),
+            driver="fake",
+        ),
+        encoding="utf-8",
+    )
+    state = workdir / "state.db"
+    state.write_bytes(b"SQLite format 3\x00")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("BALLAST", "PYTEST"))}
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    done = subprocess.run(  # noqa: S603 - our own interpreter and harness
+        [sys.executable, "-c", _HARNESS, str(workdir), str(config), str(state)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        cwd=workdir,
+        env=env,
+    )
+    assert done.returncode == 0, done.stderr
+    marker = next(line for line in done.stdout.splitlines() if line.startswith("@@RESULTS@@"))
+    results: dict[str, Any] = json.loads(marker.removeprefix("@@RESULTS@@"))
+    return results
+
+
+def _ok(simulated: dict[str, Any], key: str, code: int = 0) -> dict[str, Any]:
+    result: dict[str, Any] = simulated[key]
+    assert result["crash"] is None, (key, result)
+    assert result["exit"] == code, (key, result)
+    assert "fcntl" not in result["stderr"], (key, result)
+    assert "Traceback" not in result["stderr"], (key, result)
+    return result
+
+
+def test_simulation_never_imports_posix_modules(simulated: dict[str, Any]) -> None:
+    assert simulated["leaked_posix_modules"] == []
+
+
+def test_daemon_modules_import_without_posix(simulated: dict[str, Any]) -> None:
+    """Importing is safe everywhere; only *using* POSIX-only paths is refused."""
+    assert simulated["module_imports"] == dict.fromkeys(simulated["module_imports"])
+    assert "ballastd.store" in simulated["module_imports"]
+
+
+@pytest.mark.parametrize("key", ["version", "help", "service_help", "mcp_config_http"])
+def test_light_commands_work(simulated: dict[str, Any], key: str) -> None:
+    _ok(simulated, key)
+
+
+def test_version_and_help(simulated: dict[str, Any]) -> None:
+    assert _ok(simulated, "version")["stdout"].startswith("ballast, version ")
+    assert "serve" in _ok(simulated, "help")["stdout"]
+
+
+def test_mcp_config_snippet(simulated: dict[str, Any]) -> None:
+    snippet = json.loads(_ok(simulated, "mcp_config")["stdout"])
+    assert "ballastd" in json.dumps(snippet)
+
+
+def test_init_detect_reports_windows_host_honestly(simulated: dict[str, Any]) -> None:
+    text = _ok(simulated, "init_detect")["stdout"]
+    assert "Host: win32" in text
+    assert "PSI=no, cgroup v2=no" in text
+    assert str(16 * _GIB) not in text  # the host's own RAM (stubbed 32 GiB), not a default
+    assert str(32 * _GIB) in text
+    _ok(simulated, "init_detect_file")
+
+
+def test_doctor_without_config_warns_but_passes(simulated: dict[str, Any]) -> None:
+    report = json.loads(_ok(simulated, "doctor")["stdout"])
+    checks = {c["name"]: c for c in report["checks"]}
+    assert report["ok"] is True
+    assert report["hardware"]["platform"] == "win32"
+    assert report["hardware"]["boot_id"] is None
+    assert report["hardware"]["pools"][0]["capacity_bytes"] == 32 * _GIB
+    assert checks["platform"]["status"] == "warn"
+    assert "--url" in checks["platform"]["detail"]
+    for name in ("psi", "cgroup_v2", "dmem"):
+        assert checks[name]["status"] == "warn"
+        assert "Linux-only" in checks[name]["detail"]
+    assert "cgroup_delegation" not in checks
+
+
+def test_doctor_with_config_fails_honestly_without_crashing(simulated: dict[str, Any]) -> None:
+    report = json.loads(_ok(simulated, "doctor_config", 1)["stdout"])
+    checks = {c["name"]: c for c in report["checks"]}
+    assert report["ok"] is False
+    assert checks["platform_config"]["status"] == "fail"
+    assert "cannot be served on win32" in checks["platform_config"]["detail"]
+    assert checks["config"]["status"] == "ok"
+    _ok(simulated, "config_check")
+
+
+@pytest.mark.parametrize(
+    "key", ["service_print", "service_status", "service_install", "service_uninstall"]
+)
+def test_service_commands_explain_supported_platforms(simulated: dict[str, Any], key: str) -> None:
+    result = _ok(simulated, key, 2)
+    assert "platform_unsupported" in result["stderr"]
+    assert "Linux (systemd) and macOS (launchd)" in result["stderr"]
+    assert "not supported on Windows" in result["stderr"]
+    if key != "service_print":
+        error = json.loads(result["stdout"])["error"]
+        assert error["code"] == "platform_unsupported"
+
+
+def test_remote_http_commands_work(simulated: dict[str, Any]) -> None:
+    status = json.loads(_ok(simulated, "remote_status")["stdout"])
+    assert status["path"] == "/status"
+    assert status["ready"] is True
+    plan = json.loads(_ok(simulated, "remote_plan")["stdout"])
+    assert plan["path"] == "/plan"
+    unreachable = _ok(simulated, "remote_unreachable", 3)
+    assert json.loads(unreachable["stdout"])["error"]["code"] == "daemon_unreachable"
+
+
+def test_unix_socket_client_refused_cleanly(simulated: dict[str, Any]) -> None:
+    result = _ok(simulated, "uds_client", 2)
+    assert "Unix domain sockets are not supported" in result["stderr"]
+
+
+@pytest.mark.parametrize("key", ["serve", "state_check", "local_status", "calibrate"])
+def test_local_daemon_paths_refuse_with_platform_error(simulated: dict[str, Any], key: str) -> None:
+    result = _ok(simulated, key, 2)
+    assert result["stderr"].startswith("platform_unsupported: ")
+    assert "win32" in result["stderr"]
+
+
+# -- in-process: sys.platform == "win32" -----------------------------------------------
+
+
+@pytest.fixture
+def win32(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+
+
+@pytest.mark.usefixtures("win32")
+def test_require_posix_and_linux_raise_typed_error() -> None:
+    with pytest.raises(PlatformUnsupportedError, match="not supported on win32") as info:
+        hostos.require_posix("the thing")
+    assert info.value.code == "platform_unsupported"
+    with pytest.raises(PlatformUnsupportedError):
+        hostos.require_linux("the thing")
+    with pytest.raises(PlatformUnsupportedError):
+        hostos.geteuid("the thing")
+    with pytest.raises(PlatformUnsupportedError):
+        hostos.getuid("the thing")
+
+
+def test_missing_os_functions_raise_typed_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    for attr in ("geteuid", "getuid"):
+        monkeypatch.delattr(os, attr)
+    with pytest.raises(PlatformUnsupportedError):
+        hostos.geteuid("x")
+    with pytest.raises(PlatformUnsupportedError):
+        hostos.getuid("x")
+
+
+def test_missing_fcntl_refuses_lock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    monkeypatch.setattr(hostos, "_HAVE_FLOCK", False)
+    with pytest.raises(PlatformUnsupportedError):
+        StateDirLock.acquire(tmp_path)
+    assert not (tmp_path / "ballastd.lock").exists()
+
+
+@pytest.mark.usefixtures("win32")
+def test_state_store_and_lock_refuse_on_windows(tmp_path: Path) -> None:
+    with pytest.raises(PlatformUnsupportedError):
+        check_state_dir(tmp_path)
+    with pytest.raises(PlatformUnsupportedError):
+        StateDirLock.acquire(tmp_path)
+    with pytest.raises(PlatformUnsupportedError):
+        StateStore.create(tmp_path / "state.db")
+    with pytest.raises(PlatformUnsupportedError):
+        StateStore.open(tmp_path / "state.db", read_only=True)
+
+
+@pytest.mark.usefixtures("win32")
+def test_unix_socket_lock_refuses_on_windows(tmp_path: Path) -> None:
+    with pytest.raises(PlatformUnsupportedError):
+        _lock_socket_path(tmp_path / "ballastd.sock")
+    assert not (tmp_path / "ballastd.sock.lock").exists()
+
+
+@pytest.mark.usefixtures("win32")
+def test_local_drivers_refuse_on_windows() -> None:
+    with pytest.raises(PlatformUnsupportedError, match="demo driver"):
+        DemoDriver()
+    with pytest.raises(PlatformUnsupportedError, match="process driver"):
+        ProcessDriver()
+
+
+def test_service_write_atomic_without_fchmod(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delattr(os, "fchmod")
+    target = tmp_path / "unit"
+    write_atomic(target, b"data", mode=0o600)
+    assert target.read_bytes() == b"data"
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
+def test_service_platform_message_names_supported_managers() -> None:
+    with pytest.raises(ServiceError, match=r"Linux \(systemd\) and macOS \(launchd\)"):
+        resolve_platform("auto", "win32")
+
+
+@pytest.mark.usefixtures("win32")
+def test_service_status_without_uid_raises_typed_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delattr(os, "getuid")
+    with pytest.raises(PlatformUnsupportedError):
+        svc.status("systemd", "user", tmp_path / "unit", runner=lambda argv: svc.CommandResult(0))
+
+
+class _Cards:
+    def __init__(self, *cards: GpuMemory) -> None:
+        self.cards = cards
+
+    def read_gpu_memory(self) -> tuple[GpuMemory, ...]:
+        return self.cards
+
+
+def _native(*cards: GpuMemory) -> HardwareDetector:
+    return HardwareDetector(
+        Path("/nonexistent-proc"),
+        Path("/nonexistent-sys"),
+        nvidia=_Cards(*cards),
+        system="win32",
+        total_memory=lambda: 64 * _GIB,
+    )
+
+
+def test_windows_hardware_detection_uses_native_memory_and_nvidia(tmp_path: Path) -> None:
+    report = _native().detect()
+    assert report.system == "win32"
+    assert report.boot_id is None
+    assert (report.psi, report.cgroup_v2, report.dmem) == (False, False, False)
+    assert report.topology.is_unified
+    assert report.topology.pools[0].capacity_bytes == 64 * _GIB
+
+    card = GpuMemory(
+        vendor=GpuVendor.NVIDIA,
+        index=0,
+        name="Test GPU",
+        vram_total=24 * _GIB,
+        vram_used=_GIB,
+    )
+    split = _native(card).detect()
+    kinds = {p.kind: p.capacity_bytes for p in split.topology.pools}
+    assert kinds[PoolKind.RAM] == 64 * _GIB
+    assert kinds[PoolKind.VRAM] == 24 * _GIB
+    text = detected_config(split, state_dir="state", driver="fake")
+    assert "Host: win32" in text
+    (tmp_path / "detected.toml").write_text(text, encoding="utf-8")
+    assert len(load_config(tmp_path / "detected.toml").topology.pools) == 2
+
+
+def test_windows_doctor_report(tmp_path: Path) -> None:
+    report = run_doctor(_native(), system="win32")
+    statuses = {c.name: c.status for c in report.checks}
+    assert report.ok
+    assert statuses["platform"] is CheckStatus.WARN
+    assert statuses["memory"] is CheckStatus.OK
+    assert report.hardware is not None
+    assert report.hardware["platform"] == "win32"
+
+    config = tmp_path / "ballastd.toml"
+    config.write_text(
+        render_config(
+            Topology.unified(capacity_bytes=16 * _GIB, floor_bytes=0),
+            state_dir=str(tmp_path / "state"),
+            driver="fake",
+        ),
+        encoding="utf-8",
+    )
+    load_config(config)
+    with_config = run_doctor(_native(), config_path=config, system="win32")
+    statuses = {c.name: c.status for c in with_config.checks}
+    assert not with_config.ok
+    assert statuses["platform_config"] is CheckStatus.FAIL
+    assert statuses["state_store"] is CheckStatus.WARN  # needs a POSIX host; not inspected
+
+
+def test_doctor_on_macos_allows_fake_driver_only(tmp_path: Path) -> None:
+    config = tmp_path / "ballastd.toml"
+    for driver, ok in (("fake", True), ("process", False)):
+        config.write_text(
+            render_config(
+                Topology.unified(capacity_bytes=16 * _GIB, floor_bytes=0),
+                state_dir=str(tmp_path / "state"),
+                driver=driver,
+            ),
+            encoding="utf-8",
+        )
+        report = run_doctor(_native(), config_path=config, system="darwin")
+        assert report.ok is ok, report.checks
+
+
+def test_native_total_memory_on_this_host() -> None:
+    assert native_total_memory() > 0
