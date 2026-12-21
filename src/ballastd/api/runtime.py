@@ -341,6 +341,11 @@ class DaemonRuntime:
                 self.last_reap_error = f"{type(exc).__name__}: {exc}"
                 log.exception("reaper pass crashed")
 
+    def begin_shutdown(self) -> None:
+        """Refuse new admissions and end readiness probing (idempotent, never waits)."""
+        if self._orchestrator is not None:
+            self._orchestrator.begin_shutdown()
+
     async def stop(self, drain_timeout_s: float = 30.0) -> None:
         if self._orchestrator is not None:
             self._orchestrator.begin_shutdown()

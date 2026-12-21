@@ -26,9 +26,10 @@ and no credentials in URLs. Everything is validated when the config loads::
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
+import time
 from dataclasses import dataclass
-from http.client import HTTPConnection, HTTPException
 from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
@@ -49,8 +50,9 @@ __all__ = [
 
 #: Upper bound for a probe's ``interval_s`` and ``timeout_s``.
 MAX_PROBE_SECONDS = 300.0
-#: Most response bytes read from a probed endpoint (the body is never used).
-_MAX_BODY = 64 * 1024
+#: Most bytes read looking for the HTTP status line (headers and body are never used).
+_MAX_STATUS_LINE = 8 * 1024
+_STATUS_LINE_RE = re.compile(rb"HTTP/1\.[01] ([1-5][0-9][0-9])(?: [^\r\n]*)?")
 
 ProbeSeconds = Annotated[float, Strict(), Field(ge=0.05, le=MAX_PROBE_SECONDS)]
 HttpStatus = Annotated[int, Strict(), Field(ge=100, le=599)]
@@ -93,6 +95,8 @@ class HttpReadinessProbe(_ProbeTiming):
     @classmethod
     def _loopback_url(cls, url: str) -> str:
         _check_text(url, "readiness url")
+        if not url.isascii():
+            raise ValueError("readiness url must be ASCII (percent-encode other characters)")
         parts = urlsplit(url)
         if parts.scheme != "http":
             raise ValueError("readiness url must use http:// (loopback only, no TLS)")
@@ -103,9 +107,11 @@ class HttpReadinessProbe(_ProbeTiming):
         if not parts.hostname or not is_loopback_host(parts.hostname):
             raise ValueError("readiness url host must be loopback (127.0.0.1, ::1 or localhost)")
         try:
-            _ = parts.port
+            port = parts.port
         except ValueError as exc:
             raise ValueError(f"readiness url has an invalid port: {exc}") from None
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("readiness url has an invalid port: must be 1-65535")
         return url
 
     @model_validator(mode="after")
@@ -153,27 +159,57 @@ class ProbeOutcome:
 
 
 def run_probe(probe: HttpReadinessProbe | TcpReadinessProbe, timeout_s: float) -> ProbeOutcome:
-    """One blocking attempt, bounded by ``timeout_s``; never raises for I/O failures."""
+    """One blocking attempt, finished within ``timeout_s`` in total; never raises for I/O."""
+    deadline = time.monotonic() + timeout_s
     try:
         if isinstance(probe, TcpReadinessProbe):
             with socket.create_connection((probe.host, probe.port), timeout=timeout_s):
                 return ProbeOutcome(ready=True, detail="tcp connect ok")
-        return _http_once(probe, timeout_s)
-    except (OSError, HTTPException, ValueError) as exc:
+        return _http_once(probe, deadline)
+    except (OSError, ValueError) as exc:
         return ProbeOutcome(ready=False, detail=f"{type(exc).__name__}: {exc}")
 
 
-def _http_once(probe: HttpReadinessProbe, timeout_s: float) -> ProbeOutcome:
+def _remaining(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("timed out")
+    return left
+
+
+def _http_once(probe: HttpReadinessProbe, deadline: float) -> ProbeOutcome:
+    """``GET`` and read only the status line, all before ``deadline``.
+
+    Headers and body are never read: a streaming or chunked ``200`` is ready
+    as soon as its status line arrives, and a peer trickling bytes cannot keep
+    the attempt (or its worker thread) alive past ``timeout_s``. A raw socket,
+    so no redirect is followed and no proxy variable is consulted.
+    """
     parts = urlsplit(probe.url)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or 80
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-    # http.client never follows redirects or consults proxy environment variables.
-    conn = HTTPConnection(parts.hostname or "127.0.0.1", parts.port, timeout=timeout_s)
-    try:
-        conn.request("GET", path, headers={"User-Agent": "ballastd-readiness"})
-        response = conn.getresponse()
-        response.read(_MAX_BODY)
-        status = response.status
-    finally:
-        conn.close()
+    authority = f"[{host}]" if ":" in host else host
+    request = (
+        f"GET {path} HTTP/1.1\r\nHost: {authority}:{port}\r\n"
+        "User-Agent: ballastd-readiness\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    ).encode("ascii")
+    with socket.create_connection((host, port), timeout=_remaining(deadline)) as sock:
+        sock.settimeout(_remaining(deadline))
+        sock.sendall(request)
+        received = b""
+        while b"\r\n" not in received:
+            if len(received) > _MAX_STATUS_LINE:
+                raise ValueError("no HTTP status line in the first 8 KiB")
+            sock.settimeout(_remaining(deadline))
+            chunk = sock.recv(1024)
+            if not chunk:
+                raise ConnectionError("connection closed before the status line")
+            received += chunk
+    line = received.split(b"\r\n", 1)[0]
+    match = _STATUS_LINE_RE.fullmatch(line)
+    if match is None:
+        raise ValueError(f"malformed HTTP status line {line[:80]!r}")
+    status = int(match[1])
     ok = probe.status_min <= status <= probe.status_max
     return ProbeOutcome(ready=ok, detail=f"HTTP {status}")

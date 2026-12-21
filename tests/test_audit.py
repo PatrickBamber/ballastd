@@ -18,6 +18,7 @@ import pytest
 
 from ballastd.audit import AUDIT_LOGGER, audit, format_fields
 from ballastd.cli import configure_daemon_logging
+from ballastd.errors import StateStoreUnavailable
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator import (
     InsufficientMemory,
@@ -348,3 +349,67 @@ def test_audit_lines_never_contain_secrets(
     text = "\n".join(r.getMessage() for r in audit_log.records)
     assert events(audit_log)
     assert secret not in text
+
+
+# -- review regressions: audit only what was committed -------------------------------------
+
+
+def test_c1_controls_are_quoted() -> None:
+    line = format_fields("reservation.create", {"label": "job\x9b31mFAKE", "x": "a\u2028b"})
+    assert "\x9b" not in line
+    assert "\u2028" not in line
+    assert 'label="job\\u009b31mFAKE"' in line
+
+
+def test_no_phantom_lease_expire_when_released_after_the_scan(
+    store: StateStore, audit_log: pytest.LogCaptureFixture
+) -> None:
+    clock = ManualClock()
+    orch = _orchestrator(store, clock)
+
+    async def scenario() -> None:
+        result = await orch.acquire("low", "agent", workload_id="low")
+        clock.advance(6)  # idle_ttl_s = 5: due for reaping
+        reaper = Reaper(orch)
+        scan = reaper.scan
+
+        async def racing_scan() -> Any:
+            decisions = await scan()
+            assert [d.workload_id for d in decisions] == ["low"]
+            # The owner releases while the reaper is between its scan and acting.
+            await orch.release(result.lease.lease_id, "agent", wait=False)
+            return decisions
+
+        reaper.scan = racing_scan  # type: ignore[method-assign]
+        await reaper.reap_once()
+        await orch.drain()
+        assert events(audit_log, "lease.expire") == []  # was: a phantom lease.expire
+        assert len(events(audit_log, "lease.release")) == 1
+        assert only(audit_log, "workload.stopped", workload_id="low")["release"] == "verified"
+
+    run(scenario())
+
+
+def test_lease_release_is_audited_only_after_its_commit(
+    store: StateStore, audit_log: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orch = _orchestrator(store)
+
+    async def scenario() -> None:
+        result = await orch.acquire("high", "agent", workload_id="high")
+        lid = result.lease.lease_id
+
+        def refuse(*_: object, **__: object) -> None:
+            raise StateStoreUnavailable("disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "request_release", refuse)
+            with pytest.raises(StateStoreUnavailable):
+                await orch.release(lid, "agent")
+        assert events(audit_log, "lease.release") == []  # was audited despite the failure
+        assert orch.ledger.entry("high").state is S.RUNNING
+        await orch.release(lid, "agent", wait=False)
+        await orch.release(lid, "agent")  # already STOPPING: nothing new committed
+        assert len(events(audit_log, "lease.release")) == 1
+
+    run(scenario())
