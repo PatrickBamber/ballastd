@@ -18,6 +18,7 @@ __all__ = [
     "ApiResponse",
     "BallastClient",
     "DaemonUnreachable",
+    "profile_acquire_timeout",
     "quote_segment",
 ]
 
@@ -104,13 +105,20 @@ class BallastClient:
     def target(self) -> str:
         return f"unix:{self._uds}" if self._uds is not None else self._parts.geturl()
 
-    def _connection(self) -> HTTPConnection:
+    def _connection(self, timeout: float) -> HTTPConnection:
         if self._uds is not None:
-            return _UnixConnection(self._uds, self.timeout)
+            return _UnixConnection(self._uds, timeout)
         cls = HTTPSConnection if self._parts.scheme == "https" else HTTPConnection
-        return cls(self._parts.hostname or "127.0.0.1", self._parts.port, timeout=self.timeout)
+        return cls(self._parts.hostname or "127.0.0.1", self._parts.port, timeout=timeout)
 
-    def request(self, method: str, path: str, body: object = None) -> ApiResponse:
+    def request(
+        self, method: str, path: str, body: object = None, *, timeout: float | None = None
+    ) -> ApiResponse:
+        """One request; ``timeout`` overrides :attr:`timeout` for this call only."""
+        if timeout is not None and (
+            isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0
+        ):
+            raise ValueError("timeout must be a positive, finite number of seconds")
         headers = {"Accept": "application/json"}
         payload: bytes | None = None
         if body is not None:
@@ -119,7 +127,7 @@ class BallastClient:
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         prefix = "" if self._uds is not None else self._parts.path.rstrip("/")
-        conn = self._connection()
+        conn = self._connection(self.timeout if timeout is None else timeout)
         try:
             conn.request(method, prefix + path, body=payload, headers=headers)
             resp = conn.getresponse()
@@ -135,9 +143,33 @@ class BallastClient:
             data = raw.decode("utf-8", "replace")
         return ApiResponse(status, data)
 
-    def call(self, method: str, path: str, body: object = None) -> Any:
+    def call(
+        self, method: str, path: str, body: object = None, *, timeout: float | None = None
+    ) -> Any:
         """Like :meth:`request` but raise :class:`ApiError` on any non-2xx status."""
-        response = self.request(method, path, body)
+        response = self.request(method, path, body, timeout=timeout)
         if not 200 <= response.status < 300:
             raise ApiError(response)
         return response.data
+
+
+def profile_acquire_timeout(client: BallastClient, workload: str) -> float | None:
+    """The daemon's bound on ``POST /leases`` for ``workload`` (``GET /profiles``).
+
+    ``acquire_timeout_s`` covers admission, evictions, the startup gate,
+    readiness up to ``startup_timeout_s`` and a failed start's stop, so a
+    client waiting that long never abandons a request the daemon still serves.
+    ``None`` if the daemon is unreachable, older (no such field) or the
+    profile is unknown (the acquire itself then reports the error).
+    """
+    try:
+        profiles = client.call("GET", "/profiles")
+    except (ApiError, DaemonUnreachable, ValueError):
+        return None
+    for profile in profiles if isinstance(profiles, list) else ():
+        if isinstance(profile, dict) and profile.get("name") == workload:
+            budget = profile.get("acquire_timeout_s")
+            if isinstance(budget, bool) or not isinstance(budget, int | float):
+                return None
+            return float(budget) if math.isfinite(budget) and budget > 0 else None
+    return None

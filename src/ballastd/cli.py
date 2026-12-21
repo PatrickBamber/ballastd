@@ -53,6 +53,7 @@ from ballastd.client import (
     ApiError,
     BallastClient,
     DaemonUnreachable,
+    profile_acquire_timeout,
     quote_segment,
 )
 from ballastd.clientconf import Role, resolve_connection
@@ -1023,20 +1024,25 @@ def reserve(
 # -- lease (standing leases, no command) -------------------------------------------------
 
 
-def _parse_timer(
-    _ctx: click.Context, param: click.Parameter, value: str | None
-) -> float | str | None:
-    """``--ttl``/``--idle-ttl``: positive seconds, ``never``, or unset (profile default)."""
+def _parse_timer(value: str | None, flag: str, *, as_json: bool) -> float | str | None:
+    """``--ttl``/``--idle-ttl``: positive seconds, ``never``, or unset (profile default).
+
+    Validated in the command (not a Click callback) so ``--json`` failures keep
+    the ``{"error": ...}`` envelope on stdout, like ``run`` and ``reserve``.
+    """
     if value is None or value == "never":
         return value
     try:
         seconds = float(value)
     except ValueError:
-        raise click.BadParameter(
-            f"{value!r} is neither a number of seconds nor 'never'", param=param
-        ) from None
+        seconds = math.nan
     if not math.isfinite(seconds) or seconds <= 0:
-        raise click.BadParameter(f"{value!r} must be a positive, finite number", param=param)
+        _fail(
+            EXIT_INVALID,
+            "invalid_argument",
+            f"{flag} must be a positive, finite number of seconds or 'never', got {value!r}",
+            as_json=as_json,
+        )
     return seconds
 
 
@@ -1063,16 +1069,9 @@ def _fit_acquire_timeout(client: BallastClient, workload: str) -> None:
     ctx = click.get_current_context(silent=True)
     if ctx is None or ctx.get_parameter_source("timeout") is not click.core.ParameterSource.DEFAULT:
         return
-    try:
-        profiles = client.call("GET", "/profiles")
-    except (ApiError, DaemonUnreachable, ValueError):
-        return
-    for profile in profiles if isinstance(profiles, list) else ():
-        if isinstance(profile, dict) and profile.get("name") == workload:
-            budget = profile.get("acquire_timeout_s")
-            if isinstance(budget, int | float) and math.isfinite(budget) and budget > 0:
-                client.timeout = max(client.timeout, float(budget))
-            return
+    budget = profile_acquire_timeout(client, workload)
+    if budget is not None:
+        client.timeout = max(client.timeout, budget)
 
 
 def _expires(lease: dict[str, Any]) -> str:
@@ -1109,7 +1108,6 @@ _OWNER_HELP = "Lease owner id (default: cli-<user>)."
     "ttl_s",
     metavar="SECONDS|never",
     default=None,
-    callback=_parse_timer,
     help="Hard lifetime in seconds, or 'never'. Default: the profile's ttl_s (none unless "
     "configured).",
 )
@@ -1118,7 +1116,6 @@ _OWNER_HELP = "Lease owner id (default: cli-<user>)."
     "idle_ttl_s",
     metavar="SECONDS|never",
     default=None,
-    callback=_parse_timer,
     help="Expire after this many seconds without `lease renew`, or 'never'. Default: the "
     "profile's idle_ttl_s.",
 )
@@ -1127,8 +1124,8 @@ _OWNER_HELP = "Lease owner id (default: cli-<user>)."
 def lease_acquire(
     workload: str,
     owner: str | None,
-    ttl_s: float | str | None,
-    idle_ttl_s: float | str | None,
+    ttl_s: str | None,
+    idle_ttl_s: str | None,
     url: str | None,
     uds: str | None,
     token: str | None,
@@ -1145,13 +1142,15 @@ def lease_acquire(
     this profile (its startup_timeout_s plus admission), so slow model loads
     are not cut short. Release with `ballast lease release LEASE_ID`.
     """
+    ttl = _parse_timer(ttl_s, "--ttl", as_json=as_json)
+    idle_ttl = _parse_timer(idle_ttl_s, "--idle-ttl", as_json=as_json)
     client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
     _fit_acquire_timeout(client, workload)
     body: dict[str, Any] = {"workload": workload, "owner": owner or default_cli_owner()}
-    if ttl_s is not None:
-        body["ttl_s"] = ttl_s
-    if idle_ttl_s is not None:
-        body["idle_ttl_s"] = idle_ttl_s
+    if ttl is not None:
+        body["ttl_s"] = ttl
+    if idle_ttl is not None:
+        body["idle_ttl_s"] = idle_ttl
     data = _client_errors(as_json, lambda: client.call("POST", "/leases", body))
 
     def human() -> str:

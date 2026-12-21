@@ -21,6 +21,7 @@ STARTING, unbound           launch unconfirmed. With a scope-owning driver the
 any bound, other boot       reaped (FAILED; STOPPING -> STOPPED): the process
                             cannot have survived a reboot.
 RUNNING, alive              adopted.
+STARTING, lease expired     stopped (STOPPED, ``lease.expire`` audited): never resumed.
 STARTING, alive, probe      kept STARTING (full charge, startup slot) and its
                             ``[workloads.readiness]`` probe resumes in the
                             background for the rest of ``startup_timeout_s``
@@ -57,9 +58,10 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
+from ballastd.audit import audit
 from ballastd.drivers.protocol import Driver, ScopeOwner
 from ballastd.errors import BallastError, LedgerError
-from ballastd.lease import Lease
+from ballastd.lease import Lease, is_expired
 from ballastd.ledger import ChargeLedger
 from ballastd.lifecycle import CHARGED_STATES, LAUNCHED_STATES, WorkloadState
 from ballastd.orchestrator.engine import Orchestrator, OrchestratorConfig, ReadinessCheck
@@ -364,7 +366,18 @@ async def _reconcile(
             return RecoveryAction(
                 wid, state, RecoveryOutcome.LIVENESS_UNKNOWN, state, "liveness unknown; kept"
             )
-    if state is not _S.STOPPING and check.alive is True:
+    expired = state is _S.STARTING and is_expired(lease, now_ns=orchestrator.now_ns())
+    if expired and check.alive is True:
+        # Its lease ran out while the daemon was down: never resume (or adopt) it.
+        audit(
+            "lease.expire",
+            lease_id=lease.lease_id,
+            workload_id=wid,
+            owner=lease.owner,
+            reason="expired_while_starting",
+        )
+        detail = "lease expired before the workload became ready"
+    elif state is not _S.STOPPING and check.alive is True:
         if state is _S.RUNNING:
             return RecoveryAction(wid, state, RecoveryOutcome.ADOPTED, _S.RUNNING)
         spec = orchestrator.specs.get(record.spec_name)
@@ -385,7 +398,7 @@ async def _reconcile(
         detail = why
     else:
         detail = "main process gone" if state is not _S.STOPPING else "stop interrupted"
-    final = _S.STOPPED if state is _S.STOPPING else _S.FAILED
+    final = _S.STOPPED if state is _S.STOPPING or expired else _S.FAILED
     orchestrator.mark_stopping(wid, reason=f"recovery: {detail}")
     if await orchestrator.stop_workload(wid, final):
         return RecoveryAction(wid, state, RecoveryOutcome.STOPPED, final, detail)

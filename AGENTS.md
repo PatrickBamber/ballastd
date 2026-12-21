@@ -74,8 +74,12 @@ All must pass with zero warnings before committing. Verification runbook:
   fragment, redirects or proxies) or TCP connect; `interval_s`/`timeout_s` < `startup_timeout_s`.
   A probed workload stays STARTING (full charge, startup slot) until it passes; recovery resumes
   probing a surviving STARTING row in the background (`readiness_resumed`) instead of blocking.
+  A probing workload is not busy: stop/release/drain/lease expiry end it; shutdown leaves it
+  STARTING (uvicorn's signal handler calls `DaemonRuntime.begin_shutdown` at once).
+  HTTP probes read only the status line, all under one `timeout_s` deadline.
 - Audit lines (logger `ballastd.audit`, via `ballastd.audit.audit`) take typed `AuditEvent` names and only ids,
-  sizes, states, durations and reasons: never tokens, env values or argv. `serve` always lets them
+  sizes, states, durations and reasons: never tokens, env values or argv. Emit them only after
+  the decision's commit succeeded (no phantom events). `serve` always lets them
   through at INFO (unless `--no-audit-log`), whatever `--log-level`.
 - Lease timers: omitted = profile default, `"never"` = no timer (standing lease), else seconds.
 - A `docker` workload's scope is its container cgroup (outside `cgroup_parent`); only

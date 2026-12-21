@@ -597,6 +597,28 @@ def bind_sockets(settings: ServerSettings) -> BoundSockets:
     return bound
 
 
+class _Server(uvicorn.Server):
+    """uvicorn server that tells the runtime about SIGINT/SIGTERM at once.
+
+    uvicorn waits for in-flight requests before the lifespan shutdown runs,
+    and a ``POST /leases`` can be waiting on a readiness probe for up to
+    ``startup_timeout_s``. Refusing admissions as soon as the signal arrives
+    ends that probing (the workload stays STARTING for the next start to
+    resume), the request answers 503 and shutdown proceeds promptly.
+    """
+
+    def __init__(self, config: uvicorn.Config, runtime: DaemonRuntime | None) -> None:
+        super().__init__(config)
+        self.runtime = runtime
+        self.loop: asyncio.AbstractEventLoop | None = None
+
+    def handle_exit(self, sig: int, frame: Any) -> None:
+        super().handle_exit(sig, frame)
+        if self.runtime is not None and self.loop is not None:
+            # Signal handlers may interrupt the loop mid-step: schedule, never call.
+            self.loop.call_soon_threadsafe(self.runtime.begin_shutdown)
+
+
 def serve(
     app: Any,
     settings: ServerSettings,
@@ -613,9 +635,11 @@ def serve(
     config = uvicorn.Config(
         app, log_level=log_level, access_log=False, lifespan="on", server_header=False
     )
-    server = uvicorn.Server(config)
+    runtime = getattr(getattr(app, "state", None), "runtime", None)
+    server = _Server(config, runtime if isinstance(runtime, DaemonRuntime) else None)
 
     async def main() -> None:
+        server.loop = asyncio.get_running_loop()
         task = asyncio.create_task(server.serve(sockets=sockets))
         while not server.started and not task.done():
             await asyncio.sleep(0.02)

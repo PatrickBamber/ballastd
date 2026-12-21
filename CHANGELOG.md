@@ -20,6 +20,12 @@ Current state: `0.1.0.dev0` (pre-release, in development).
   verified release and the probe result as the reason. Crash recovery resumes
   probing a surviving STARTING workload in the background for the rest of its
   budget (outcome `readiness_resumed`) instead of stopping it after 30 s.
+  A probing workload can be stopped, released and drained like a running one;
+  its lease expiring (also across a restart) stops it at once
+  (`reason=expired_while_starting`); SIGTERM/shutdown ends probing promptly
+  and leaves the workload `starting` for the next start to resume. HTTP probes
+  read only the status line within one `timeout_s` deadline (streaming bodies
+  are fine; a trickling peer cannot outlast it).
   `GET /profiles` gains `readiness` and `acquire_timeout_s`. Profiles without a
   probe behave as before.
 - **Decision audit log**: `ballastd.audit` INFO lines
@@ -34,7 +40,8 @@ Current state: `0.1.0.dev0` (pre-release, in development).
   `never`. `POST /leases`, `activate` and MCP `acquire_lease` accept
   `"never"` to disable a profile's default timer. `lease acquire` and `run`
   extend the client timeout to the profile's `acquire_timeout_s` unless
-  `--timeout` is given.
+  `--timeout` is given; the `ballast mcp` HTTP proxy's `acquire_lease` does
+  the same per call. Audit lines are emitted only after the decision commits.
 - **Memory reservations**
   - Reservations hold memory for work ballastd does not launch (renders,
     benchmarks). They live in a new `reservations` table (schema v3, a

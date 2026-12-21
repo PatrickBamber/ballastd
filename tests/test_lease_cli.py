@@ -10,6 +10,7 @@ journald under systemd) are all checked against real processes.
 from __future__ import annotations
 
 import json
+import signal
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -21,8 +22,10 @@ import pytest
 from click.core import ParameterSource
 from click.testing import CliRunner
 
+from ballastd.api.schemas import AcquireRequest, ProfileView
 from ballastd.cli import _fit_acquire_timeout, default_cli_owner, main
-from ballastd.client import DaemonUnreachable
+from ballastd.client import BallastClient, DaemonUnreachable
+from ballastd.mcp.backends import RemoteBackend
 from tests.test_e2e_daemon import (
     BALLAST,
     GIB,
@@ -348,3 +351,155 @@ def test_never_ready_workload_fails_and_releases(daemon: Daemon, marker: str) ->
     assert 'reason="not ready within 2s (readiness probe http://127.0.0.1:' in log
     failed_line = next(x for x in log.splitlines() if "event=workload.failed" in x)
     assert "launched=true release=verified" in failed_line
+
+
+# -- review regressions: timeouts and the --json envelope ------------------------------------
+
+
+@pytest.mark.parametrize("flag", ["--ttl", "--idle-ttl"])
+@pytest.mark.parametrize("value", ["0", "abc"])
+def test_invalid_timer_keeps_the_json_error_envelope(flag: str, value: str) -> None:
+    result = CliRunner().invoke(
+        main, ["lease", "acquire", "alpha", flag, value, "--json", "--url", "http://127.0.0.1:9"]
+    )
+    assert result.exit_code == 2
+    error = json.loads(result.stdout.splitlines()[0])["error"]  # was: empty stdout
+    assert error["code"] == "invalid_argument"
+    assert flag in error["message"]
+
+
+def test_client_timeout_can_be_set_per_call() -> None:
+    import threading  # noqa: PLC0415
+    import time  # noqa: PLC0415
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: PLC0415
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            time.sleep(0.5)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = BallastClient(f"http://127.0.0.1:{server.server_address[1]}", timeout=0.2)
+        with pytest.raises(DaemonUnreachable):
+            client.call("GET", "/slow")
+        assert client.call("GET", "/slow", timeout=5.0) == {}
+        assert client.timeout == 0.2  # never mutated: safe across concurrent MCP calls
+        with pytest.raises(ValueError, match="timeout"):
+            client.call("GET", "/slow", timeout=0)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class _RecordingClient:
+    def __init__(self, profiles: object, timeout: float = 600.0) -> None:
+        self.timeout = timeout
+        self.profiles = profiles
+        self.posts: list[tuple[object, float | None]] = []
+
+    def call(
+        self, method: str, path: str, body: object = None, *, timeout: float | None = None
+    ) -> object:
+        if (method, path) == ("GET", "/profiles"):
+            if isinstance(self.profiles, Exception):
+                raise self.profiles
+            return self.profiles
+        assert (method, path) == ("POST", "/leases")
+        self.posts.append((body, timeout))
+        return {"workload_id": "vllm-1"}
+
+
+@pytest.mark.parametrize(
+    ("profiles", "client_timeout", "expected"),
+    [
+        ([{"name": "vllm", "acquire_timeout_s": 970.0}], 600.0, 970.0),
+        ([{"name": "vllm", "acquire_timeout_s": 60.0}], 600.0, 600.0),  # never shorter
+        ([{"name": "vllm"}], 600.0, None),  # older daemon: the client's own timeout
+        (DaemonUnreachable("down"), 600.0, None),
+    ],
+)
+def test_mcp_proxy_acquire_waits_for_the_profile_budget(
+    profiles: object, client_timeout: float, expected: float | None
+) -> None:
+    import asyncio  # noqa: PLC0415
+
+    client = _RecordingClient(profiles, client_timeout)
+    backend = RemoteBackend(client)  # type: ignore[arg-type]
+    request = AcquireRequest(workload="vllm", owner="agent", ttl_s="never")
+    assert asyncio.run(backend.acquire_lease(request)) == {"workload_id": "vllm-1"}
+    # was: POST /leases always with the proxy's 600 s default
+    assert client.posts == [({"workload": "vllm", "owner": "agent", "ttl_s": "never"}, expected)]
+    assert client.timeout == client_timeout
+
+
+def test_profile_view_accepts_budgets_beyond_the_input_cap() -> None:
+    view = ProfileView.model_validate(
+        {
+            "name": "long",
+            "charges": {"host": 1},
+            "argv": ["x"],
+            "startup_timeout_s": 315_360_000.0,
+            "stop_grace_s": 30.0,
+            "ttl_s": None,
+            "idle_ttl_s": None,
+            "priority": 0,
+            "evictable": True,
+            "acquire_timeout_s": 315_360_034.3,  # was: ValidationError -> GET /profiles 500
+        }
+    )
+    assert view.acquire_timeout_s == 315_360_034.3
+
+
+@linux_only
+def test_sigterm_while_probing_is_prompt_and_restart_resumes(daemon: Daemon, marker: str) -> None:
+    import time  # noqa: PLC0415
+
+    api = daemon.client()
+    acquiring = subprocess.Popen(  # noqa: S603 - our own CLI
+        [*BALLAST, "lease", "acquire", "slowweb", "--url", daemon.url, "--json"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        wait_for(
+            lambda: "HTTP 503" in str((workload_state(daemon, "slowweb") or {}).get("readiness")),
+            20,
+            "slowweb probing",
+        )
+        pids = [p for p in marked_pids(f"{marker}-slowweb") if pid_alive(p)]
+        assert pids
+        began = time.monotonic()
+        daemon.stop()  # SIGTERM; was: blocked until startup_timeout_s (60 s here)
+        assert time.monotonic() - began < 10
+        assert daemon.proc is not None
+        # graceful: uvicorn re-raises the captured SIGTERM after shutdown (a kill is -9)
+        assert daemon.proc.returncode == -signal.SIGTERM
+        assert all(pid_alive(p) for p in pids)  # shutdown never kills a starting workload
+        acquiring.communicate(timeout=10)
+    finally:
+        if acquiring.poll() is None:
+            acquiring.kill()
+
+    daemon.start()
+    api = daemon.client()  # a restart binds a fresh port
+    status = api.call("GET", "/status")
+    (action,) = [a for a in status["recovery"] if a["previous"] == "starting"]
+    assert action["outcome"] == "readiness_resumed"
+    assert action["state"] == "starting"
+    (daemon.directory / "ready").touch()
+    wait_for(
+        lambda: (workload_state(daemon, "slowweb") or {}).get("state") == "running",
+        20,
+        "slowweb running after resume",
+    )
+    assert all(pid_alive(p) for p in pids)  # the same process, adopted

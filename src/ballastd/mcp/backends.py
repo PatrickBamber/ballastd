@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from ballastd.api.schemas import (
@@ -15,7 +16,13 @@ from ballastd.api.schemas import (
     ReserveRequest,
 )
 from ballastd.api.service import BallastService
-from ballastd.client import ApiError, BallastClient, DaemonUnreachable, quote_segment
+from ballastd.client import (
+    ApiError,
+    BallastClient,
+    DaemonUnreachable,
+    profile_acquire_timeout,
+    quote_segment,
+)
 from ballastd.mcp.server import JsonObject, ToolFailure
 
 __all__ = ["LocalBackend", "RemoteBackend"]
@@ -73,16 +80,22 @@ class RemoteBackend:
     def __init__(self, client: BallastClient) -> None:
         self._client = client
 
-    async def _raw(self, method: str, path: str, body: object = None) -> Any:
+    async def _raw(
+        self, method: str, path: str, body: object = None, *, timeout: float | None = None
+    ) -> Any:
         try:
-            return await asyncio.to_thread(self._client.call, method, path, body)
+            return await asyncio.to_thread(
+                partial(self._client.call, method, path, body, timeout=timeout)
+            )
         except ApiError as exc:
             raise ToolFailure(exc.code, exc.message, exc.details or None) from exc
         except DaemonUnreachable as exc:
             raise ToolFailure("daemon_unreachable", str(exc)) from exc
 
-    async def _call(self, method: str, path: str, body: object = None) -> JsonObject:
-        data = await self._raw(method, path, body)
+    async def _call(
+        self, method: str, path: str, body: object = None, *, timeout: float | None = None
+    ) -> JsonObject:
+        data = await self._raw(method, path, body, timeout=timeout)
         if not isinstance(data, dict):
             raise ToolFailure("bad_response", "daemon returned a non-object response")
         return data
@@ -94,7 +107,18 @@ class RemoteBackend:
         return await self._call("POST", "/plan", {"workload": workload})
 
     async def acquire_lease(self, request: AcquireRequest) -> JsonObject:
-        return await self._call("POST", "/leases", request.model_dump(exclude_none=True))
+        """``POST /leases``, waiting as long as the daemon may take for this profile.
+
+        A slow start (readiness up to ``startup_timeout_s``) can outlast the
+        proxy's ``--timeout``; this call alone gets the profile's
+        ``acquire_timeout_s`` when that is longer (never shorter), so the proxy
+        never reports a running acquire as ``daemon_unreachable``.
+        """
+        client = self._client
+        budget = await asyncio.to_thread(profile_acquire_timeout, client, request.workload)
+        timeout = None if budget is None else max(client.timeout, budget)
+        body = request.model_dump(exclude_none=True)
+        return await self._call("POST", "/leases", body, timeout=timeout)
 
     async def release_lease(self, request: ReleaseRequest) -> JsonObject:
         return await self._call(

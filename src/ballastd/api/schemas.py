@@ -436,7 +436,7 @@ class ProfileView(StrictModel):
     """Charged workloads currently running this profile."""
     readiness: ReadinessProbe | None = None
     """The probe that must pass before a workload of this profile is ``running``."""
-    acquire_timeout_s: PositiveSeconds | None = None
+    acquire_timeout_s: Annotated[float, Strict(), Field(gt=0)] | None = None
     """Upper bound on how long ``POST /leases`` for this profile can take
     (admission, evictions, startup gate, readiness and a failed start's stop):
     a client timeout at least this long never gives up on a request the daemon
