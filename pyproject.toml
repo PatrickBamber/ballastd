@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ballastd"
-version = "0.1.0.dev0"
+version = "0.2.0"
 description = "Agent-first local AI resource manager: memory-pool aware admission, leases and startup gating for heavy local workloads."
 readme = "README.md"
 license = "Apache-2.0"
@@ -12,7 +12,7 @@ license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 authors = [{ name = "ballastd contributors" }]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 3 - Alpha",
     "License :: OSI Approved :: Apache Software License",
     # The daemon runs on Linux; the `ballast` client (remote --url commands, init,
     # doctor, mcp config) also runs on macOS and Windows.

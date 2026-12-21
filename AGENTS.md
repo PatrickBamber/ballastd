@@ -60,6 +60,8 @@ All must pass with zero warnings before committing. Verification runbook:
 - Active reservations count against headroom everywhere (plan, lease, reservation); their
   evictions take the same pool switch locks and verified release as workloads. `drain`
   releases through the same verified path and reports, never hides, what stayed charged.
+- Gates use only the conservative `headroom` (reservations subtracted in full: they are
+  unattributed). `observed_headroom` ignores reservations and is telemetry only.
 - The client reads tokens only from flags, env and the invoking user's own
   `ballastd.env` via `envfile.read_env_file` (fail-closed checks); warnings never contain
   token values or unknown key names. The env file's tokens go only to the daemon its

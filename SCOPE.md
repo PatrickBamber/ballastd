@@ -1,9 +1,9 @@
-# ballastd v0.1.0 scope
+# ballastd v0.2.0 scope
 
-This document fixes what v0.1.0 is and is not, so the project stays small
+This document fixes what v0.2.0 is and is not, so the project stays small
 enough to maintain and verify properly.
 
-## In scope for v0.1.0
+## In scope for v0.2.0
 
 - **Single host only.** One `ballastd` daemon per machine, managing that
   machine's workloads.
@@ -12,26 +12,39 @@ enough to maintain and verify properly.
     memory pool.
   - Linux discrete NVIDIA GPUs (VRAM pool + system RAM pool).
   - Linux discrete AMD GPUs (VRAM/GTT pools + system RAM pool).
+  - macOS and Windows as clients of a remote daemon (plus `init`, `doctor` and
+    `mcp config`). On macOS the daemon also serves locally with the `fake`
+    driver, which never launches workloads.
 - **Memory pool model** that represents both unified and split pools from the
   start.
 - **Charge ledger, leases, admission, eviction and per-domain startup gate.**
+- **Memory reservations** for work ballastd does not launch (`ballast reserve`),
+  and a verified **drain** that releases everything (`ballast drain`).
+- **Readiness probes** (loopback HTTP GET or TCP connect): a workload is
+  `running` only once its probe passes.
+- **Headroom telemetry** that separates observed headroom from the conservative
+  bound used for admission.
+- **Decision audit log**: one structured line per admission, eviction, lease,
+  reservation and workload transition.
 - **Crash recovery** from an atomic SQLite (WAL mode) state store, failing
   closed when state is unreadable or corrupt.
-- **Workload drivers** that launch and stop processes via argv only (no shell).
-- **Interfaces:** `ballast` CLI, local HTTP API, and an MCP server for agents.
+- **Workload drivers** that launch and stop processes via argv only (no shell),
+  including single Docker containers (`driver = "docker"`).
+- **Interfaces:** `ballast` CLI (including standing leases with
+  `ballast lease`), local HTTP API, and an MCP server for agents.
 - **Strict configuration and API validation**: unknown fields are rejected.
 - **Declarative workload profiles** in configuration files.
 
-## Non-goals for v0.1.0
+## Non-goals for v0.2.0
 
 - Multi-node or cluster orchestration, scheduling across machines, or remote
   placement.
 - Reimplementing or wrapping inference engines (vLLM, llama.cpp, Ollama, etc.)
   beyond starting, stopping and observing them as processes.
 - Model downloading, conversion, quantization or benchmarking.
-- Container/Kubernetes orchestration.
-- macOS / Apple Silicon support (planned for v0.2.0).
-- Windows support.
+- Kubernetes, Compose or other multi-container orchestration.
+- Launching or managing workloads on macOS / Apple Silicon.
+- Running the daemon on Windows.
 - User accounts, multi-tenant authentication or network-exposed APIs beyond
   the local host/LAN use the operator explicitly configures.
 - A graphical user interface.

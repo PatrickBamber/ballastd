@@ -11,6 +11,12 @@ character is JSON-quoted, so a line always parses back unambiguously and never
 spans lines (journald). The same fields are attached to the record as
 ``record.audit`` (a dict) for structured consumers and tests.
 
+Every ``reservation.*`` line also carries its pool's telemetry just after the
+decision, as ``pool:bytes`` values: ``observed_available``, ``debt``,
+``reserved``, ``observed_headroom`` (before reservations), ``headroom`` (the
+conservative admission bound) and ``floor``. Observed amounts come from the last
+probe sweep, so memory an external job just allocated or freed shows up on a later line.
+
 Only identifiers, sizes, states, durations and reasons are logged: callers
 never pass tokens, environment values or argv, and :func:`audit` takes no
 free-form message.
