@@ -166,6 +166,7 @@ def test_health_ready_status(tmp_path: Path) -> None:
             "recovery",
             "store",
             "orchestrator",
+            "admission",
             "probe_sweep",
             "background",
             "reaper",
