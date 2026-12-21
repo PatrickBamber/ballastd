@@ -23,6 +23,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   lines carry their pool's `observed_available`, `debt`, `reserved`,
   `observed_headroom`, `headroom` and `floor` (`pool:bytes`, observed at the
   last probe sweep). `reservation.renew` also gains `pool` and `bytes`.
+  Reservations dropped by crash recovery are now audited too:
+  `reservation.expire`, or `reservation.release` with `reason=previous_boot`,
+  `clock_reset`, `unknown_pool` or `exceeds_pool`; their telemetry is `pool:-`.
 - **Workload readiness probes**: `[workloads.readiness]` with `kind = "http"`
   (loopback `http://` URL, `status_min`/`status_max`, default 2xx) or
   `kind = "tcp"` (loopback `host`, `port`), plus `interval_s`/`timeout_s`

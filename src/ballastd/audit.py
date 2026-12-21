@@ -16,6 +16,8 @@ decision, as ``pool:bytes`` values: ``observed_available``, ``debt``,
 ``reserved``, ``observed_headroom`` (before reservations), ``headroom`` (the
 conservative admission bound) and ``floor``. Observed amounts come from the last
 probe sweep, so memory an external job just allocated or freed shows up on a later line.
+A reservation dropped by crash recovery is logged before the first sweep, with
+every amount unknown (``pool:-``).
 
 Only identifiers, sizes, states, durations and reasons are logged: callers
 never pass tokens, environment values or argv, and :func:`audit` takes no

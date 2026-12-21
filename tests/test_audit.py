@@ -18,19 +18,25 @@ import pytest
 
 from ballastd.audit import AUDIT_LOGGER, audit, format_fields
 from ballastd.cli import configure_daemon_logging
-from ballastd.errors import StateStoreUnavailable
+from ballastd.errors import ProbeError, StateStoreUnavailable
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator import (
     InsufficientMemory,
     Orchestrator,
     Reaper,
+    RecoveryBlocked,
     StartFailed,
+    SweepReading,
     WorkloadPolicy,
+    recover,
 )
+from ballastd.reservation import Reservation
 from ballastd.store import DB_FILENAME, StateStore
 from tests.test_orchestrator import run
 from tests.test_orchestrator_harness import (
+    BOOT,
     GIB,
+    OTHER_BOOT,
     SPLIT,
     UMA,
     ManualClock,
@@ -38,6 +44,12 @@ from tests.test_orchestrator_harness import (
     make_orchestrator,
     spec,
 )
+
+
+class FailingSweeper:
+    def read(self, targets: object) -> SweepReading:
+        raise ProbeError("no probes")
+
 
 S = WorkloadState
 TELEMETRY = (
@@ -407,6 +419,71 @@ def test_reservation_events_carry_pool_telemetry(
         }
 
     run(scenario())
+
+
+def test_reservations_dropped_by_recovery_are_audited(
+    tmp_path: Path, audit_log: pytest.LogCaptureFixture
+) -> None:
+    clock = ManualClock()
+    now = clock()
+
+    def make(rid: str, **changes: Any) -> Reservation:
+        base: dict[str, Any] = {
+            "reservation_id": rid,
+            "pool_id": "unified",
+            "bytes_": GIB,
+            "owner": "render",
+            "boot_id": BOOT,
+            "ttl_s": 600.0,
+            "now_ns": now,
+        }
+        return Reservation.create(**{**base, **changes})
+
+    host = SimHost(UMA)
+    with StateStore.create(tmp_path / "recovery.db") as db:
+        for reservation in (
+            make("rsv-live"),
+            make("rsv-expired", ttl_s=1.0),
+            make("rsv-boot", boot_id=OTHER_BOOT),
+            make("rsv-clock", now_ns=now + 10**15),
+            make("rsv-pool", pool_id="gone"),
+            make("rsv-size", bytes_=1000 * GIB),
+        ):
+            db.insert_reservation(reservation)
+        clock.advance(2)
+
+        def recovering(sweeper: Any) -> Any:
+            return recover(
+                store=db,
+                topology=UMA,
+                driver=host,
+                sweeper=sweeper,
+                cgroups=host.probe,
+                specs=[],
+                boot_id=BOOT,
+                clock=clock,
+            )
+
+        # Drops are durable even if recovery is blocked, so they are audited even then.
+        with pytest.raises(RecoveryBlocked):
+            run(recovering(FailingSweeper()))
+        run(recovering(make_orchestrator(host, db, [])._sweeper))  # nothing is logged twice
+
+    logged = {e["reservation_id"]: (e["event"], e["reason"], e["pool"]) for e in events(audit_log)}
+    assert len(events(audit_log)) == len(logged)
+    assert logged == {
+        "rsv-expired": ("reservation.expire", "expired", "unified"),
+        "rsv-boot": ("reservation.release", "previous_boot", "unified"),
+        "rsv-clock": ("reservation.release", "clock_reset", "unified"),
+        "rsv-pool": ("reservation.release", "unknown_pool", "gone"),
+        "rsv-size": ("reservation.release", "exceeds_pool", "unified"),
+    }
+    for event in events(audit_log):
+        assert (event["owner"], event["bytes"]) == (
+            "render",
+            (1000 if event["reason"] == "exceeds_pool" else 1) * GIB,
+        )
+        assert {event[key] for key in TELEMETRY} == {f"{event['pool']}:-"}
 
 
 def test_audit_lines_never_contain_secrets(

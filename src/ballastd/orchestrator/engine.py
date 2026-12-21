@@ -289,6 +289,36 @@ def _per_pool(values: Mapping[str, int | None]) -> str:
     return ",".join(f"{p}:{'-' if v is None else v}" for p, v in sorted(values.items())) or "-"
 
 
+#: :class:`PoolHeadroom` amounts logged with every ``reservation.*`` audit line.
+_POOL_TELEMETRY = (
+    "observed_available",
+    "debt",
+    "reserved",
+    "observed_headroom",
+    "headroom",
+    "floor",
+)
+
+
+def audit_reservation(
+    event: AuditEvent,
+    reservation: Reservation,
+    telemetry: PoolHeadroom | None,
+    **fields: AuditValue,
+) -> None:
+    """A ``reservation.*`` audit line with its pool's telemetry (``None``: unknown, ``-``)."""
+    pool, ph = reservation.pool_id, telemetry
+    audit(
+        event,
+        reservation_id=reservation.reservation_id,
+        owner=reservation.owner,
+        pool=pool,
+        bytes=reservation.bytes,
+        **fields,
+        **{f: _per_pool({pool: None if ph is None else getattr(ph, f)}) for f in _POOL_TELEMETRY},
+    )
+
+
 def attribute_usage(
     topology: Topology, charges: Mapping[DomainId, int], observed: Mapping[DomainId, int]
 ) -> tuple[dict[DomainId, int], int]:
@@ -451,22 +481,8 @@ class Orchestrator:
 
         Observed amounts are those of the last applied sweep; no new sweep is made.
         """
-        pool = reservation.pool_id
-        ph = self._ledger.pool_headroom(pool)
-        audit(
-            event,
-            reservation_id=reservation.reservation_id,
-            owner=reservation.owner,
-            pool=pool,
-            bytes=reservation.bytes,
-            **fields,
-            observed_available=_per_pool({pool: ph.observed_available}),
-            debt=_per_pool({pool: ph.debt}),
-            reserved=_per_pool({pool: ph.reserved}),
-            observed_headroom=_per_pool({pool: ph.observed_headroom}),
-            headroom=_per_pool({pool: ph.headroom}),
-            floor=_per_pool({pool: ph.floor}),
-        )
+        telemetry = self._ledger.pool_headroom(reservation.pool_id)
+        audit_reservation(event, reservation, telemetry, **fields)
 
     def _audit_workload(self, event: AuditEvent, wid: str, **fields: AuditValue) -> None:
         """A workload lifecycle audit line with its spec, owner and per-pool charge."""

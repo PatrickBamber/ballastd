@@ -16,7 +16,7 @@ import ballastd.drivers.protocol as drivers
 import ballastd.probes.protocol as probes
 import ballastd.store.sqlite as store
 from ballastd import config, lease, topology, workload
-from ballastd.api.schemas import AcquireRequest, ErrorResponse, ReleaseRequest
+from ballastd.api.schemas import AcquireRequest, ErrorResponse, PoolHeadroomView, ReleaseRequest
 from ballastd.config import DaemonConfig
 from ballastd.strict import MAX_BYTES, StrictModel
 from ballastd.workload import LaunchSpec, WorkloadSpec
@@ -33,6 +33,24 @@ def _all_models() -> list[type[BaseModel]]:
             if isinstance(obj, type) and issubclass(obj, BaseModel) and obj is not StrictModel:
                 found.add(obj)
     return sorted(found, key=lambda m: m.__qualname__)
+
+
+def test_pool_view_accepts_payloads_from_before_0_2_0() -> None:
+    old = {
+        "pool": "unified",
+        "kind": "unified",
+        "floor_bytes": 4 * GIB,
+        "observed_available_bytes": 50 * GIB,
+        "release_credit_bytes": 0,
+        "debt_bytes": 2 * GIB,
+        "headroom_bytes": 36 * GIB,
+        "reserved_bytes": 12 * GIB,
+    }
+    view = PoolHeadroomView.model_validate(old)
+    assert view.headroom_bytes == 36 * GIB
+    assert view.capacity_bytes is None
+    assert view.observed_headroom_bytes is None
+    assert view.admissible_bytes is None
 
 
 @pytest.mark.parametrize("model", _all_models(), ids=lambda m: m.__qualname__)
