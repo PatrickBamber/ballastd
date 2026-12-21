@@ -28,6 +28,7 @@ import math
 from dataclasses import dataclass
 from enum import StrEnum
 
+from ballastd.audit import audit
 from ballastd.lease import Lease, is_expired
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator.engine import Orchestrator
@@ -133,7 +134,18 @@ class Reaper:
         for decision in decisions:
             if not self._still_due(decision):
                 continue
-            task = self._orch.begin_reap(decision.workload_id, decision.final_state)
+            if decision.reason in (ReapReason.TTL_EXPIRED, ReapReason.IDLE_EXPIRED):
+                lease = self._orch.store.get_lease(decision.lease_id)
+                audit(
+                    "lease.expire",
+                    lease_id=decision.lease_id,
+                    workload_id=decision.workload_id,
+                    owner=None if lease is None else lease.owner,
+                    reason=decision.reason.value,
+                )
+            task = self._orch.begin_reap(
+                decision.workload_id, decision.final_state, reason=decision.reason.value
+            )
             if task is not None:
                 started.append((decision, task))
         results = await asyncio.gather(*(asyncio.shield(t) for _, t in started))

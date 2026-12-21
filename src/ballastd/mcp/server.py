@@ -192,8 +192,9 @@ TOOLS: tuple[Tool, ...] = (
         "acquire_lease",
         "Acquire workload lease",
         "Start (evicting lower-priority evictable workloads if needed) a configured workload "
-        "profile and lease it to `owner`. Blocks until the workload is ready or refused. "
-        "Release it with release_lease when done.",
+        "profile and lease it to `owner`. Blocks until the workload is ready (its readiness "
+        'probe passed) or refused. `ttl_s`/`idle_ttl_s`: seconds, or "never" for no timer; '
+        "omit for the profile default. Release it with release_lease when done.",
         AcquireRequest,
         Scope.MUTATE,
         _acquire,

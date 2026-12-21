@@ -21,8 +21,10 @@ from pydantic import (
 )
 from pydantic.types import Strict
 
+from ballastd.lease import TimerRequest
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
+from ballastd.readiness import ReadinessProbe
 from ballastd.reservation import (
     DEFAULT_RESERVATION_TTL_S,
     ReservationLabel,
@@ -92,12 +94,16 @@ _State = Annotated[WorkloadState, Field(strict=False), BeforeValidator(enum_inpu
 
 
 class AcquireRequest(StrictModel):
-    """Ask for a configured workload to be started and leased to ``owner``."""
+    """Ask for a configured workload to be started and leased to ``owner``.
+
+    ``ttl_s`` / ``idle_ttl_s``: seconds, ``"never"`` (no such timer: a standing
+    lease, overriding the profile's default) or omitted (the profile's default).
+    """
 
     workload: Identifier
     owner: Identifier
-    ttl_s: PositiveSeconds | None = None
-    idle_ttl_s: PositiveSeconds | None = None
+    ttl_s: TimerRequest = None
+    idle_ttl_s: TimerRequest = None
 
 
 class RenewRequest(StrictModel):
@@ -134,8 +140,8 @@ class ActivateRequest(StrictModel):
     """Body of ``POST /profiles/{profile_name}/activate``."""
 
     owner: Identifier
-    ttl_s: PositiveSeconds | None = None
-    idle_ttl_s: PositiveSeconds | None = None
+    ttl_s: TimerRequest = None
+    idle_ttl_s: TimerRequest = None
 
 
 class StopRequest(StrictModel):
@@ -247,6 +253,8 @@ class WorkloadSummary(StrictModel):
     charges: FrozenMap[Identifier, ByteCount]
     usage: FrozenMap[Identifier, ByteCount] = Field(default_factory=dict)
     lease_id: Identifier | None = None
+    readiness: StrictStr | None = None
+    """While ``starting``: the last readiness probe result (e.g. ``HTTP 503``)."""
 
 
 class WorkloadView(StrictModel):
@@ -426,6 +434,13 @@ class ProfileView(StrictModel):
     evictable: StrictBool
     active: tuple[Identifier, ...] = ()
     """Charged workloads currently running this profile."""
+    readiness: ReadinessProbe | None = None
+    """The probe that must pass before a workload of this profile is ``running``."""
+    acquire_timeout_s: PositiveSeconds | None = None
+    """Upper bound on how long ``POST /leases`` for this profile can take
+    (admission, evictions, startup gate, readiness and a failed start's stop):
+    a client timeout at least this long never gives up on a request the daemon
+    is still serving."""
 
 
 class ErrorDetail(StrictModel):

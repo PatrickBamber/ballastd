@@ -21,7 +21,14 @@ STARTING, unbound           launch unconfirmed. With a scope-owning driver the
 any bound, other boot       reaped (FAILED; STOPPING -> STOPPED): the process
                             cannot have survived a reboot.
 RUNNING, alive              adopted.
-STARTING, alive             adopted if readiness passes, else stopped.
+STARTING, alive, probe      kept STARTING (full charge, startup slot) and its
+                            ``[workloads.readiness]`` probe resumes in the
+                            background for the rest of ``startup_timeout_s``
+                            (:meth:`Orchestrator.resume_start`): serving is not
+                            delayed by a slow model load, and the workload
+                            becomes RUNNING or is stopped exactly as after a
+                            fresh launch.
+STARTING, alive, no probe   adopted if readiness passes, else stopped.
 liveness unknown            never treated as dead: retried for
                             ``recovery_ready_timeout_s``; a RUNNING row is then
                             kept as is (the reaper re-checks it), a STARTING
@@ -84,6 +91,7 @@ class RecoveryOutcome(StrEnum):
     LAUNCH_UNCONFIRMED = "launch_unconfirmed"
     PREVIOUS_BOOT = "reaped_previous_boot"
     ADOPTED = "adopted"
+    RESUMED = "readiness_resumed"
     STOPPED = "stopped"
     STOP_UNVERIFIED = "stop_unverified"
     LIVENESS_UNKNOWN = "liveness_unknown"
@@ -276,6 +284,9 @@ async def recover(
             f"cannot tell whether starting workload(s) {', '.join(unknown)} are alive; "
             "check the driver and cgroup access, then restart"
         )
+    for action in results:
+        if action.outcome is RecoveryOutcome.RESUMED:
+            orchestrator.resume_start(action.workload_id)
     actions.extend(results)
     actions.sort(key=lambda a: a.workload_id)
     return orchestrator, RecoveryReport(
@@ -356,6 +367,15 @@ async def _reconcile(
     if state is not _S.STOPPING and check.alive is True:
         if state is _S.RUNNING:
             return RecoveryAction(wid, state, RecoveryOutcome.ADOPTED, _S.RUNNING)
+        spec = orchestrator.specs.get(record.spec_name)
+        if spec is not None and spec.readiness is not None:
+            return RecoveryAction(
+                wid,
+                state,
+                RecoveryOutcome.RESUMED,
+                _S.STARTING,
+                f"probing {spec.readiness.target} in the background",
+            )
         ready, why = await orchestrator.check_ready(
             wid, process, orchestrator.config.recovery_ready_timeout_s
         )
@@ -366,7 +386,7 @@ async def _reconcile(
     else:
         detail = "main process gone" if state is not _S.STOPPING else "stop interrupted"
     final = _S.STOPPED if state is _S.STOPPING else _S.FAILED
-    orchestrator.mark_stopping(wid)
+    orchestrator.mark_stopping(wid, reason=f"recovery: {detail}")
     if await orchestrator.stop_workload(wid, final):
         return RecoveryAction(wid, state, RecoveryOutcome.STOPPED, final, detail)
     return RecoveryAction(wid, state, RecoveryOutcome.STOP_UNVERIFIED, _S.STOPPING, detail)
