@@ -24,19 +24,73 @@ Status: **v0.1.0 in development**. Not yet released.
 - **Guards against thrashing.** Memory pressure (PSI) and refault signals can
   block new admissions before the kernel OOM killer fires.
 
-## Interfaces
+## Install and quickstart
 
-- `ballast` command-line interface (`serve`, `status`, `plan`, `run`, `init --detect`,
-  `doctor`, `calibrate`, `config check`, `state check`, `mcp`), with `--json` output
-- Local HTTP API on `127.0.0.1:7433` (optional Unix socket); binding any other
-  address requires scoped bearer tokens (`BALLASTD_READ_TOKEN`, `BALLASTD_MUTATE_TOKEN`)
-- MCP server for AI agents: `ballast mcp --transport stdio`, or streamable HTTP at `/mcp`
-  (tools: `get_status`, `plan_workload`, `acquire_lease`, `release_lease`, `doctor`)
+Requires Linux with cgroup v2 and Python 3.11+. `uv tool install` (or
+`pipx install`) puts two equivalent commands on your `PATH`: `ballast` and
+`ballastd`.
 
 ```sh
-ballast init --detect -o ballastd.toml     # read-only hardware detection
-ballast doctor --config ballastd.toml
-ballast serve --config ballastd.toml
+uv tool install ballastd        # pre-release: run `uv tool install .` in a checkout
+ballast init --detect -o ~/.config/ballastd/ballastd.toml   # read-only hardware detection
+ballast doctor --config ~/.config/ballastd/ballastd.toml   # read-only health checks
+ballast service install         # systemd user service; preview with --dry-run
+ballast service status
+ballast mcp config --client claude-code   # or codex, cursor, generic
+```
+
+`init --detect` sets `cgroup_parent = "auto"` when systemd user delegation is
+available. `ballast service install` writes a user unit to
+`~/.config/systemd/user/ballastd.service` with `Delegate=yes` and
+`DelegateSubgroup=supervisor`. The daemon then runs in
+`<unit cgroup>/supervisor` and creates workload scopes under
+`<unit cgroup>/workloads`, so it doesn't need root. `ballast doctor` checks this
+subtree: before the service starts it checks the cgroup systemd will create,
+and inside the running daemon (`GET /doctor`) it checks the real subtree. If
+`auto` can't be resolved, for example because the daemon isn't running in a
+delegated cgroup of its own, `ballast serve` exits 2 before it binds.
+
+Service details:
+
+- `--scope user` (default) needs no root. To keep the service running after
+  you log out, run `loginctl enable-linger $USER`; `install` prints this hint
+  when lingering is off.
+- `--scope system` writes `/etc/systemd/system/ballastd.service`. It must run
+  as root.
+- `--dry-run` and `ballast service print` show the unit without writing
+  anything. `install` won't overwrite a unit that `ballast` didn't generate
+  unless you pass `--force`.
+- Bearer tokens, which non-loopback binds require, go in the optional
+  `EnvironmentFile` `~/.config/ballastd/ballastd.env` (mode 0600), for
+  example `BALLASTD_MUTATE_TOKEN=...`. They are never written into the unit.
+- `KillMode=process`: stopping or restarting the service leaves running
+  workloads alone, and the next start adopts them through crash recovery.
+
+macOS status: `ballast service --platform launchd` renders and installs a
+launchd LaunchAgent (`~/Library/LaunchAgents/dev.ballastd.daemon.plist`),
+generated with `plistlib` and tested on Linux CI. The daemon's probes and
+`process` driver still need Linux `/proc` and cgroup v2, and it hasn't been
+run on a real Mac yet, so macOS (including Apple Silicon) isn't supported.
+
+## Interfaces
+
+- `ballast` CLI (also installed as `ballastd`): `serve`, `status`, `plan`,
+  `run`, `init --detect`, `doctor`, `calibrate`, `config check`, `state check`,
+  `service install|uninstall|status|print`, `mcp`, `mcp config`. Most
+  commands accept `--json`.
+- Local HTTP API on `127.0.0.1:7433` (optional Unix socket). Binding any other
+  address requires scoped bearer tokens (`BALLASTD_READ_TOKEN`,
+  `BALLASTD_MUTATE_TOKEN`). Clients send their token from `BALLASTD_TOKEN`
+  (or `BALLAST_TOKEN`).
+- MCP server for AI agents: `ballast mcp --transport stdio` (a proxy to the
+  daemon), or streamable HTTP served by the daemon at `/mcp`. Tools:
+  `get_status`, `plan_workload`, `acquire_lease`, `release_lease`, `doctor`.
+  `ballast mcp config --client claude-code|codex|cursor|generic
+  [--transport stdio|streamable-http]` prints a ready-to-paste client entry.
+  The entry refers to `BALLASTD_TOKEN` and never contains the secret.
+
+```sh
+ballast serve --config ballastd.toml          # foreground, instead of the service
 ballast run my-model -- ./my-agent --task x   # lease held for the command's lifetime
 ```
 
@@ -90,6 +144,9 @@ Source layout (`src/ballastd/`):
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio and streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and HTTP/Unix-socket client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config generation, `calibrate` |
+| `delegation.py` | `cgroup_parent = "auto"`: delegated cgroup resolution |
+| `service.py` | `ballast service`: systemd unit / launchd plist rendering and install |
+| `mcp/clientconfig.py` | `ballast mcp config` client snippets |
 
 ## License
 

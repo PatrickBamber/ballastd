@@ -6,15 +6,19 @@ Formal correspondence (``formal/BallastdLedger.tla``):
 Formal action          Engine step
 =====================  =====================================================
 ``Admit``              :meth:`Orchestrator._try_reserve` (ledger ``reserve``
-                       + durable ``reserve_workload`` with an armed lease)
+                       + durable ``reserve_workload`` with an armed lease;
+                       the model's ``timers`` gain the request here, which
+                       for an evicting request happens only after every
+                       victim's release was verified)
 ``BeginSwitch``        :meth:`Orchestrator._begin_eviction`
 ``Verify``             :meth:`Orchestrator._finalize` after release is verified
-``StartTimer``         the lease is created armed at ``Admit``, which for an
-                       evicting request happens only after *every* victim's
-                       release was verified (``EvictionDone``)
 ``Start``              :meth:`Orchestrator._begin_start`
 ``FinishStart``        readiness passed: STARTING -> RUNNING
-``Close``              rollback paths (``_rollback``, failed launch/readiness)
+``Close``              owner release, rejection, cancellation and rollback
+                       paths (``_rollback``, failed launch/readiness)
+``Crash``/``Recover``  daemon exit, then :func:`~ballastd.orchestrator.recovery.recover`
+                       rebuilding the live lease index before serving
+``PressureChange``     external memory pressure observed by the probe sweep
 =====================  =====================================================
 
 Concurrency model

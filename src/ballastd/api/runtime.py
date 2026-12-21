@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed
-from ballastd.config import DEFAULT_PORT, DaemonConfig, DriverKind
+from ballastd.config import DEFAULT_PORT, DaemonConfig, DriverKind, concrete_cgroup_parent
 from ballastd.drivers.protocol import Driver
 from ballastd.errors import BallastError
 from ballastd.lifecycle import WorkloadState
@@ -116,7 +116,7 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
     )
     guard = ThrashGuard(proc, proc) if config.daemon.psi_guard else None
     return Components(
-        ProcessDriver(parent=config.daemon.cgroup_parent, probe=cgroups),
+        ProcessDriver(parent=concrete_cgroup_parent(config.daemon), probe=cgroups),
         sweeper,
         cgroups,
         boot_id,
@@ -210,7 +210,8 @@ class DaemonRuntime:
         """
         marker = Path(self.config.state_dir) / "launch-context"
         driver = self.settings.driver
-        context = driver + (" " + self.config.daemon.cgroup_parent if driver == "process" else "")
+        parent = concrete_cgroup_parent(self.config.daemon) if driver == "process" else ""
+        context = driver + (" " + parent if parent else "")
         leases = store.list_leases()
         if marker.is_symlink() or (
             marker.exists() and (not marker.is_file() or marker.stat().st_nlink != 1)
@@ -229,8 +230,7 @@ class DaemonRuntime:
         ):
             raise RecoveryBlocked("unbound legacy launch has no recorded scope")
         if driver == "process" and any(
-            lease.process is not None
-            and lease.process.cgroup_path.rpartition("/")[0] != self.config.daemon.cgroup_parent
+            lease.process is not None and lease.process.cgroup_path.rpartition("/")[0] != parent
             for lease in leases
         ):
             raise RecoveryBlocked("active scope outside configured cgroup_parent")

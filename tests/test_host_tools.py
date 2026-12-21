@@ -273,6 +273,9 @@ def test_cli_init_example_and_force(tmp_path: Path) -> None:
     again = CliRunner().invoke(main, ["init", "-o", str(out)])
     assert again.exit_code == EXIT_INVALID
     assert CliRunner().invoke(main, ["init", "-o", str(out), "--force"]).exit_code == 0
+    nested = tmp_path / "new/dir/ballastd.toml"
+    assert CliRunner().invoke(main, ["init", "-o", str(nested)]).exit_code == 0
+    assert nested.parent.stat().st_mode & 0o777 == 0o700
 
 
 def test_cli_status_unreachable_and_local_state(tmp_path: Path) -> None:

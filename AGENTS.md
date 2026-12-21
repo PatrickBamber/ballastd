@@ -14,7 +14,11 @@ python3 scripts/check_hygiene.py     # tracked-file OSS hygiene scan
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
 ballast mcp --transport stdio|streamable-http
+ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
+ballast service install|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd] [--dry-run]
 ```
+
+`ballastd` is an alias entry point for `ballast`.
 
 All must pass with zero warnings before committing. Verification runbook:
 `docs/verify-ballastd.md`.
@@ -31,6 +35,9 @@ All must pass with zero warnings before committing. Verification runbook:
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
+| `delegation.py` | `cgroup_parent = "auto"` → `<delegated unit cgroup>/workloads` (daemon in `supervisor` leaf) |
+| `service.py` | systemd unit / launchd plist rendering, atomic install, injectable `Runner` |
+| `mcp/clientconfig.py` | `ballast mcp config` snippets (token via env var reference only) |
 
 ## Invariants (do not break)
 
@@ -42,6 +49,12 @@ All must pass with zero warnings before committing. Verification runbook:
 - Drivers launch argv only; there is no shell mode.
 - Tests never touch host services: use `fake`/`demo` drivers, temp dirs, loopback, marker-tagged children.
 - No personal paths, LAN/VPN IPs, secrets or org names in tracked files.
+- `cgroup_parent = "auto"` is resolved (and the subtree prepared) before the runtime
+  starts; the runtime refuses an unresolved `auto` (`concrete_cgroup_parent`).
+- `ballast service` never runs `systemctl`/`launchctl` in tests (inject a fake `Runner`),
+  renders plists only via `plistlib`, quotes `ExecStart=` via `systemd_quote`, writes
+  atomically, and never overwrites a unit it did not generate without `--force`.
+- Generated units and MCP snippets reference token env vars; they never contain secrets.
 
 ## HTTP API
 
@@ -65,5 +78,5 @@ Agents: `plan_workload` before `acquire_lease`; always `release_lease` when done
 
 ## CLI exit codes
 
-0 ok · 1 check failed · 2 invalid input/config · 3 daemon unreachable ·
+0 ok · 1 check failed (incl. service manager failure, `service status` not running) · 2 invalid input/config · 3 daemon unreachable ·
 4 refused (4xx) · 5 auth (401/403) · 6 unavailable (5xx) · 7 lease lost (`run`) · 127 not executable (`run`).

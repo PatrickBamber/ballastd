@@ -10,6 +10,25 @@ Current state: `0.1.0.dev0` (pre-release, in development).
 
 ### Added
 
+- **Install and onboarding (Phase 1)**
+  - `ballastd` console script, an alias of `ballast`.
+  - `cgroup_parent = "auto"` (`delegation.py`): it resolves to
+    `<delegated unit cgroup>/workloads`, with the daemon in a `supervisor`
+    leaf. `ballast doctor` checks the delegated subtree (and `--config` now
+    also reads `BALLASTD_CONFIG`). `ballast init --detect` writes `auto` when
+    systemd user delegation is available, and `serve` refuses an unresolvable
+    `auto` with exit 2.
+  - `ballast service install|uninstall|status|print` (`service.py`): a systemd
+    user or system unit with `Delegate=yes`, `DelegateSubgroup=supervisor` and
+    `KillMode=process`, or a macOS launchd LaunchAgent/Daemon rendered with
+    `plistlib`. Writes are atomic, `--dry-run` changes nothing, foreign units
+    aren't overwritten without `--force`, and `install` prints a linger hint
+    when lingering is off.
+  - `ballast mcp config --client claude-code|codex|cursor|generic` for stdio
+    and streamable HTTP. The snippets reference `BALLASTD_TOKEN`, which the
+    CLI client now reads as well as `BALLAST_TOKEN`.
+  - `ballast init -o` creates missing parent directories (mode 0700).
+
 - **M1 — Core ledger, schemas, store, and formal model**
   - Bounded TLA+ specification (`formal/BallastdLedger.tla`) and 11 negative
     witness configs verifying headroom accounting, startup gating, verified
@@ -46,3 +65,8 @@ Current state: `0.1.0.dev0` (pre-release, in development).
     (`scripts/check_hygiene.py`), and TLC formal verification.
   - Community and security documentation (`CONTRIBUTING.md`, `SECURITY.md`,
     `CHANGELOG.md`).
+
+### Fixed
+
+- The formal-action table in the orchestrator engine docstring now matches the
+  actions in `formal/BallastdLedger.tla`, and a test keeps the two in sync.

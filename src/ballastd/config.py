@@ -29,6 +29,7 @@ __all__ = [
     "DaemonOptions",
     "DriverKind",
     "WorkloadPolicyConfig",
+    "concrete_cgroup_parent",
     "load_config",
 ]
 
@@ -59,8 +60,11 @@ DriverKind = Literal["process", "demo", "fake"]
 
 class DaemonOptions(StrictModel):
     driver: DriverKind = "process"
-    cgroup_parent: CgroupPath = "/ballast"
-    """Delegated cgroup v2 subtree the ``process`` driver creates workload scopes in."""
+    cgroup_parent: Literal["auto"] | CgroupPath = "/ballast"
+    """Delegated cgroup v2 subtree the ``process`` driver creates workload scopes in.
+
+    ``"auto"``: ``<own delegated cgroup>/workloads``, resolved when the daemon
+    starts (see :mod:`ballastd.delegation`); requires a ``Delegate=yes`` unit."""
     sweep_interval_s: PositiveSeconds = 2.0
     """Background probe sweep period (feeds ``/ready`` and headroom)."""
     reap_interval_s: PositiveSeconds = 5.0
@@ -108,6 +112,13 @@ class DaemonConfig(StrictModel):
         if unknown_policies:
             raise ValueError(f"policies name unknown workloads {unknown_policies}")
         return self
+
+
+def concrete_cgroup_parent(options: DaemonOptions) -> str:
+    """The configured cgroup parent, which must already be resolved (not ``"auto"``)."""
+    if options.cgroup_parent == "auto":
+        raise ConfigError("cgroup_parent 'auto' must be resolved before the runtime starts")
+    return options.cgroup_parent
 
 
 def load_config(path: Path) -> DaemonConfig:
