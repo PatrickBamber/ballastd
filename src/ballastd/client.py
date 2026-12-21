@@ -88,6 +88,8 @@ class BallastClient:
             raise ValueError("timeout must be a positive, finite number of seconds")
         if uds is not None and not uds:
             raise ValueError("the Unix socket path must not be empty")
+        if uds is not None and not hasattr(socket, "AF_UNIX"):
+            raise ValueError("Unix domain sockets are not supported on this platform; use --url")
         parts = urlsplit(url)
         if uds is None:
             if parts.scheme not in ("http", "https") or not parts.hostname:

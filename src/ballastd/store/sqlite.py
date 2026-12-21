@@ -50,6 +50,7 @@ from typing import Annotated, Self
 
 from pydantic import BeforeValidator, Field, ValidationError, model_validator
 
+from ballastd import hostos
 from ballastd.errors import (
     InvalidTransition,
     LeaseConflict,
@@ -222,7 +223,11 @@ def check_db_file(path: Path) -> tuple[int, int]:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise StateStoreCorrupt(f"state store {path} is not a regular file")
-        if st.st_uid != os.geteuid() or st.st_mode & 0o022 or st.st_nlink != 1:
+        if (
+            st.st_uid != hostos.geteuid("the local state store")
+            or st.st_mode & 0o022
+            or st.st_nlink != 1
+        ):
             raise StateStoreCorrupt(f"unsafe owner, permissions or hard links on {path}")
         header = os.read(fd, len(_SQLITE_MAGIC))
     except OSError as exc:

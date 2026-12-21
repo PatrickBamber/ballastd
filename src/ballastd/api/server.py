@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import logging
 import os
@@ -43,7 +42,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Receive, Send
 from starlette.types import Scope as AsgiScope
 
-from ballastd import __version__
+from ballastd import __version__, hostos
 from ballastd.api.auth import AuthConfig, Scope, bearer_token, ensure_bind_allowed, is_loopback_host
 from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings, build_components
 from ballastd.api.schemas import (
@@ -447,12 +446,13 @@ class _UnixSocket:
 def _lock_socket_path(path: Path) -> int:
     """Hold ``<path>.lock`` for the server's lifetime: whoever holds it owns ``path``."""
     lock = Path(f"{path}.lock")
+    hostos.require_posix("serving on a Unix socket")
     try:
         fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except OSError as exc:
         raise ConfigError(f"cannot open socket lock {lock}: {exc}") from exc
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        hostos.flock_exclusive(fd, "serving on a Unix socket")
     except BlockingIOError:
         os.close(fd)
         raise ConfigError(f"{path} is in use by a running server") from None

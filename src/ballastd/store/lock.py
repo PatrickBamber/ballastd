@@ -9,16 +9,19 @@ a stale owner behind.
 
 The directory itself must be trustworthy: a real directory (not a symlink)
 owned by the daemon's user and not writable by group or others.
+
+Both checks are POSIX-only: on Windows they raise
+:class:`~ballastd.errors.PlatformUnsupportedError` (see :mod:`ballastd.hostos`).
 """
 
 from __future__ import annotations
 
-import fcntl
 import os
 import stat
 from pathlib import Path
 from typing import Self
 
+from ballastd import hostos
 from ballastd.errors import StateStoreLocked, StateStoreUnavailable
 
 __all__ = ["LOCK_FILENAME", "StateDirLock", "check_state_dir"]
@@ -28,6 +31,7 @@ LOCK_FILENAME = "ballastd.lock"
 
 def check_state_dir(state_dir: Path) -> None:
     """Refuse a state directory another user could redirect or tamper with."""
+    hostos.require_posix("the local state store")
     try:
         st = state_dir.lstat()
     except OSError as exc:
@@ -36,7 +40,7 @@ def check_state_dir(state_dir: Path) -> None:
         raise StateStoreUnavailable(f"state directory {state_dir} is a symlink; refusing it")
     if not stat.S_ISDIR(st.st_mode):
         raise StateStoreUnavailable(f"state directory {state_dir} is not a directory")
-    if st.st_uid != os.geteuid():
+    if st.st_uid != hostos.geteuid("the local state store"):
         raise StateStoreUnavailable(f"state directory {state_dir} is not owned by this user")
     if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise StateStoreUnavailable(
@@ -60,7 +64,7 @@ class StateDirLock:
         except OSError as exc:
             raise StateStoreUnavailable(f"cannot open lock file {path}: {exc}") from exc
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            hostos.flock_exclusive(fd, "the state directory lock")
         except BlockingIOError:
             os.close(fd)
             raise StateStoreLocked(
@@ -79,7 +83,7 @@ class StateDirLock:
         if self._fd is not None:
             fd, self._fd = self._fd, None
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                hostos.flock_release(fd)
             finally:
                 os.close(fd)
 

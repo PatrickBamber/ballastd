@@ -80,6 +80,11 @@ generated with `plistlib` and tested on Linux CI. The daemon's probes and
 `process` driver still need Linux `/proc` and cgroup v2, and it hasn't been
 run on a real Mac yet, so macOS (including Apple Silicon) isn't supported.
 
+Windows status: client only. `ballast` installs and runs there for remote
+commands (`--url` / `BALLAST_URL`), `init --detect`, `doctor` and
+`mcp config`. The daemon, local state-store commands and `ballast service`
+exit 2 with `platform_unsupported` instead of running.
+
 ## Interfaces
 
 - `ballast` CLI (also installed as `ballastd`): `serve`, `status`, `plan`,

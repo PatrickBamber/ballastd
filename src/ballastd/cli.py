@@ -41,7 +41,7 @@ from typing import Any, NoReturn, TypeVar
 import click
 from pydantic import ValidationError
 
-from ballastd import __version__
+from ballastd import __version__, hostos
 from ballastd.client import (
     DEFAULT_URL,
     ApiError,
@@ -51,8 +51,11 @@ from ballastd.client import (
 )
 from ballastd.config import DaemonConfig, DriverKind, load_config
 from ballastd.delegation import resolve_config_cgroups
-from ballastd.errors import BallastError, ConfigError, StateStoreError
-from ballastd.store import StateStore
+from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
+
+# Keep this module importable on every OS (incl. Windows, where there is no ``fcntl``):
+# the daemon, its state store and the service manager are imported lazily, inside the
+# commands that need them, and fail with ``platform_unsupported`` where unsupported.
 
 __all__ = [
     "EXIT_AUTH",
@@ -165,6 +168,17 @@ def _make_client(
         _fail(EXIT_INVALID, "invalid_argument", str(exc), as_json=as_json)
 
 
+def _unsupported(exc: PlatformUnsupportedError, *, as_json: bool = False) -> NoReturn:
+    _fail(EXIT_INVALID, exc.code, str(exc), as_json=as_json)
+
+
+def _require_posix(feature: str, *, as_json: bool = False) -> None:
+    try:
+        hostos.require_posix(feature)
+    except PlatformUnsupportedError as exc:
+        _unsupported(exc, as_json=as_json)
+
+
 def _load_config_or_exit(path: Path, *, as_json: bool = False) -> DaemonConfig:
     try:
         return load_config(path)
@@ -236,6 +250,7 @@ def serve(
     log_level: str,
 ) -> None:
     """Run the ballastd daemon (HTTP API + /mcp)."""
+    _require_posix("running the ballastd daemon (`ballast serve`)")
     from ballastd.api.auth import AuthConfig, ensure_bind_allowed  # noqa: PLC0415 - light CLI
     from ballastd.api.runtime import ServerSettings  # noqa: PLC0415
     from ballastd.api.server import create_app  # noqa: PLC0415
@@ -254,7 +269,7 @@ def serve(
         if not no_tcp:
             ensure_bind_allowed(host or cfg.api.host, auth)
         cfg = resolve_config_cgroups(cfg, driver)
-    except ConfigError as exc:
+    except (ConfigError, PlatformUnsupportedError) as exc:
         _fail(EXIT_INVALID, exc.code, str(exc))
     logging.basicConfig(
         level=log_level.upper(), stream=sys.stderr, format="%(asctime)s %(name)s %(message)s"
@@ -270,7 +285,7 @@ def serve(
             tcp=not no_tcp,
         )
         app = create_app(settings)
-    except ConfigError as exc:
+    except (ConfigError, PlatformUnsupportedError) as exc:
         _fail(EXIT_INVALID, exc.code, str(exc))
 
     def started(sockets: list[socket.socket]) -> None:
@@ -289,7 +304,7 @@ def serve(
 
     try:
         ok = run_server(app, settings, log_level=log_level, on_started=started)
-    except ConfigError as exc:
+    except (ConfigError, PlatformUnsupportedError) as exc:
         _fail(EXIT_INVALID, exc.code, str(exc))
     except OSError as exc:
         _fail(EXIT_UNAVAILABLE, "bind_failed", str(exc))
@@ -335,6 +350,9 @@ def _human_status(data: dict[str, Any]) -> str:
 
 
 def _local_status(path: Path, as_json: bool) -> None:
+    from ballastd.store import StateStore  # noqa: PLC0415 - POSIX-only
+
+    _require_posix("reading a local state store", as_json=as_json)
     try:
         with StateStore.open(path, read_only=True) as store:
             workloads = [
@@ -667,7 +685,7 @@ def init(
         if detect:
             report = HardwareDetector(proc_root, sys_root).detect()
             delegated = report.cgroup_v2 and user_delegation_available(
-                sys_root / "fs/cgroup", os.getuid()
+                sys_root / "fs/cgroup", hostos.getuid("init --detect")
             )
             text = detected_config(
                 report,
@@ -761,6 +779,14 @@ def calibrate(
     from ballastd.hostsetup import calibrate as run_calibration  # noqa: PLC0415
     from ballastd.probes import HardwareDetector  # noqa: PLC0415
 
+    if not hostos.is_linux():
+        _fail(
+            EXIT_INVALID,
+            "platform_unsupported",
+            f"calibrate samples /proc and cgroup v2 and needs Linux, not {sys.platform}; "
+            + hostos.CLIENT_HINT,
+            as_json=as_json,
+        )
     if not math.isfinite(interval):
         _fail(EXIT_INVALID, "invalid_argument", "interval must be finite", as_json=as_json)
     configured = (
@@ -983,6 +1009,19 @@ _PLATFORM = click.option(
 )
 
 
+def _require_service_host(as_json: bool = False) -> None:
+    """`ballast service` manages systemd/launchd; say so plainly on Windows."""
+    if hostos.is_windows():
+        _fail(
+            EXIT_INVALID,
+            "platform_unsupported",
+            f"`ballast service` manages {hostos.SERVICE_PLATFORMS} services; local service "
+            "management is not supported on Windows. Run the daemon on a Linux host and use "
+            "this one as a client: point ballast at it with --url (or BALLAST_URL)",
+            as_json=as_json,
+        )
+
+
 def _service_fail(exc: Exception, as_json: bool) -> NoReturn:
     from ballastd.service import ServiceError  # noqa: PLC0415
 
@@ -1100,6 +1139,7 @@ def service_print(
     """Print the unit file / plist that `install` would write (touches nothing)."""
     from ballastd.service import ServiceError, render  # noqa: PLC0415
 
+    _require_service_host()
     try:
         spec, _ = _service_spec(platform_name, scope, config_path, host, port, executable, env_file)
         data = render(spec)
@@ -1138,6 +1178,7 @@ def service_install(
 
     from ballastd import service as svc  # noqa: PLC0415
 
+    _require_service_host(as_json)
     try:
         spec, paths = _service_spec(
             platform_name, scope, config_path, host, port, executable, env_file, enable=enable
@@ -1187,6 +1228,7 @@ def service_uninstall(scope: str, platform_name: str, dry_run: bool, as_json: bo
     """Stop, disable and remove the ballastd service."""
     from ballastd import service as svc  # noqa: PLC0415
 
+    _require_service_host(as_json)
     try:
         platform = svc.resolve_platform(platform_name)
         path = svc.service_paths(platform, scope).unit  # type: ignore[arg-type]
@@ -1210,6 +1252,7 @@ def service_status(scope: str, platform_name: str, as_json: bool) -> None:
     """Is the service installed and running? Exits 1 if not running."""
     from ballastd import service as svc  # noqa: PLC0415
 
+    _require_service_host(as_json)
     try:
         platform = svc.resolve_platform(platform_name)
         path = svc.service_paths(platform, scope).unit  # type: ignore[arg-type]
@@ -1264,6 +1307,9 @@ def state() -> None:
 @json_option
 def state_check(path: Path, as_json: bool) -> None:
     """Fully validate a state store without modifying it (fails closed)."""
+    from ballastd.store import StateStore  # noqa: PLC0415 - POSIX-only
+
+    _require_posix("reading a local state store", as_json=as_json)
     try:
         with StateStore.open(path, read_only=True) as store:
             data = {

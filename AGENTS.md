@@ -35,6 +35,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
+| `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`, guarded `flock`, `geteuid`) → `PlatformUnsupportedError` |
 | `delegation.py` | `cgroup_parent = "auto"` → `<delegated unit cgroup>/workloads` (daemon in `supervisor` leaf) |
 | `service.py` | systemd unit / launchd plist rendering, atomic install, injectable `Runner` |
 | `mcp/clientconfig.py` | `ballast mcp config` snippets (token via env var reference only) |
@@ -55,6 +56,11 @@ All must pass with zero warnings before committing. Verification runbook:
   renders plists only via `plistlib`, quotes `ExecStart=` via `systemd_quote`, writes
   atomically, and never overwrites a unit it did not generate without `--force`.
 - Generated units and MCP snippets reference token env vars; they never contain secrets.
+- `ballastd.cli` (and every module) imports on Windows: no top-level `fcntl`/`pwd`/`grp`/
+  `resource`/`termios`, no unguarded `os.getuid`/`geteuid`/`fchmod`/`signal.SIGKILL`.
+  POSIX-only paths (daemon, state store, Unix sockets, drivers, `service`) go through
+  `ballastd.hostos` and fail with `platform_unsupported` (exit 2); client commands,
+  `init`, `doctor` and `mcp config` must keep working (`tests/test_windows_portability.py`).
 
 ## HTTP API
 
@@ -78,5 +84,5 @@ Agents: `plan_workload` before `acquire_lease`; always `release_lease` when done
 
 ## CLI exit codes
 
-0 ok · 1 check failed (incl. service manager failure, `service status` not running) · 2 invalid input/config · 3 daemon unreachable ·
+0 ok · 1 check failed (incl. service manager failure, `service status` not running) · 2 invalid input/config (incl. `platform_unsupported`) · 3 daemon unreachable ·
 4 refused (4xx) · 5 auth (401/403) · 6 unavailable (5xx) · 7 lease lost (`run`) · 127 not executable (`run`).

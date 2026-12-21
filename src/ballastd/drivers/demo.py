@@ -21,6 +21,7 @@ import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from ballastd import hostos
 from ballastd.drivers.common import operation, validate_argv
 from ballastd.drivers.protocol import ExitStatus
 from ballastd.errors import DriverError, ProbeError
@@ -66,6 +67,7 @@ class DemoDriver:
     """Spawns real argv processes; verifies identity via ``/proc`` (pid + start ticks + boot)."""
 
     def __init__(self, proc_root: Path = Path("/proc")) -> None:
+        hostos.require_linux("the demo driver")  # sessions, pidfd signals, /proc identity
         self._proc = proc_root
         self._children: dict[int, subprocess.Popen[bytes]] = {}
         self._lock = threading.Lock()
@@ -76,6 +78,7 @@ class DemoDriver:
 
     def launch(self, workload_id: str, spec: LaunchSpec) -> ProcessIdentity:
         validate_argv(spec.argv)
+        hostos.require_linux("the demo driver")  # start_new_session
         with operation("demo launch"):
             child = subprocess.Popen(  # noqa: S603 - argv only, validated, no shell
                 list(spec.argv),
@@ -126,6 +129,7 @@ class DemoDriver:
         return not self.is_alive(process)
 
     def _signal(self, process: ProcessIdentity, sig: signal.Signals) -> None:
+        hostos.require_linux("the demo driver")  # pidfd_send_signal
         with operation("demo signal"):
             if not self.is_alive(process):
                 return
@@ -144,6 +148,7 @@ class DemoDriver:
         self._signal(process, signal.SIGTERM)
 
     def kill(self, process: ProcessIdentity) -> None:
+        hostos.require_linux("the demo driver")  # signal.SIGKILL does not exist on Windows
         self._signal(process, signal.SIGKILL)
 
     def finalize(self, process: ProcessIdentity) -> None:

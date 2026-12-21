@@ -15,7 +15,8 @@ concurrency:
 jobs:
   ci:
     name: Test & Build (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    # Private repository: self-hosted runner. Switch back to `ubuntu-latest` when public.
+    runs-on: [self-hosted, linux, spark]
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +55,8 @@ jobs:
 
   formal:
     name: TLA+ Model Check (TLC)
-    runs-on: ubuntu-latest
+    # Private repository: self-hosted runner. Switch back to `ubuntu-latest` when public.
+    runs-on: [self-hosted, linux, spark]
 
     steps:
       - name: Checkout
