@@ -115,8 +115,16 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
         cgroup_of=cgroups.group_of_pid,
     )
     guard = ThrashGuard(proc, proc) if config.daemon.psi_guard else None
+    native = ProcessDriver(parent=concrete_cgroup_parent(config.daemon), probe=cgroups)
+    workload_driver: Driver = native
+    if any(w.driver == "docker" for w in config.workloads):
+        # Only then may the daemon need the docker CLI; native-only hosts never call it.
+        from ballastd.drivers.dispatch import DispatchDriver  # noqa: PLC0415
+        from ballastd.drivers.docker import DockerDriver  # noqa: PLC0415
+
+        workload_driver = DispatchDriver(native, lambda ref: DockerDriver(ref, probe=cgroups))
     return Components(
-        ProcessDriver(parent=concrete_cgroup_parent(config.daemon), probe=cgroups),
+        workload_driver,
         sweeper,
         cgroups,
         boot_id,
@@ -229,8 +237,15 @@ class DaemonRuntime:
             for lease in leases
         ):
             raise RecoveryBlocked("unbound legacy launch has no recorded scope")
+        # A docker workload's scope is its container's cgroup, outside the parent.
+        containers = {w.name for w in self.config.workloads if w.driver == "docker"}
         if driver == "process" and any(
-            lease.process is not None and lease.process.cgroup_path.rpartition("/")[0] != parent
+            lease.process is not None
+            and lease.process.cgroup_path.rpartition("/")[0] != parent
+            and (
+                (record := store.get_workload(lease.workload_id)) is None
+                or record.spec_name not in containers
+            )
             for lease in leases
         ):
             raise RecoveryBlocked("active scope outside configured cgroup_parent")

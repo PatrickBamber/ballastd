@@ -37,6 +37,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
 | `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`, guarded `flock`, `geteuid`) → `PlatformUnsupportedError` |
 | `envfile.py` | `serve --env-file`: fail-closed bearer-token file loading (POSIX) |
+| `drivers/docker.py`, `drivers/dispatch.py` | Per-workload `driver = "docker"` containers; `DispatchDriver` routes by `LaunchSpec.driver` at launch and by cgroup path afterwards (also after restart) |
 | `delegation.py` | `cgroup_parent = "auto"` → `<delegated unit cgroup>/workloads` (daemon in `supervisor` leaf) |
 | `service.py` | systemd unit / launchd plist rendering, atomic install, injectable `Runner` |
 | `mcp/clientconfig.py` | `ballast mcp config` snippets (token via env var reference only) |
@@ -49,6 +50,10 @@ All must pass with zero warnings before committing. Verification runbook:
 - Memory is credited back only after *verified* release (driver + cgroup drained + fresh sweep).
 - Store and ledger mutate together in one synchronous critical section; recovery runs before serving.
 - Drivers launch argv only; there is no shell mode.
+- A `docker` workload's scope is its container cgroup (outside `cgroup_parent`); only
+  containers labelled `ballastd.workload_id` are ever stopped or removed, `docker_args`
+  never sets name/detach/rm/restart/cgroup-parent/`ballastd.*` labels, and the docker
+  CLI is never invoked unless a configured workload uses `driver = "docker"`.
 - Tests never touch host services: use `fake`/`demo` drivers, temp dirs, loopback, marker-tagged children.
 - No personal paths, LAN/VPN IPs, secrets or org names in tracked files.
 - `cgroup_parent = "auto"` is resolved (and the subtree prepared) before the runtime

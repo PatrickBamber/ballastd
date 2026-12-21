@@ -1,0 +1,113 @@
+"""Mixed native and container workloads under one ``process``-driver daemon.
+
+Launch dispatches on :attr:`~ballastd.workload.LaunchSpec.driver`. Every later
+operation dispatches on the :class:`~ballastd.lease.ProcessIdentity` alone, so
+it works the same after a daemon restart as in the process that launched it:
+
+* a scope directly under the delegated parent is a native workload
+  (:class:`~ballastd.drivers.process.ProcessDriver`);
+* any other scope must be a docker container cgroup
+  (``.../docker-<id>.scope`` or ``.../docker/<id>``) whose container carries
+  the ``ballastd.workload_id`` label; its container id comes from the path.
+  Containers this instance launched are remembered by identity.
+
+Anything else is foreign and fails closed. Native workloads never invoke the
+``docker`` CLI, except for reclaiming a launch this instance never saw, whose
+kind cannot be known (the runtime only builds this driver when a workload is
+configured with ``driver = "docker"``).
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+
+from ballastd.drivers.docker import DockerDriver, container_id_of, container_name
+from ballastd.drivers.process import ProcessDriver
+from ballastd.drivers.protocol import ExitStatus
+from ballastd.errors import DriverError
+from ballastd.lease import ProcessIdentity
+from ballastd.workload import LaunchSpec, WorkloadDriver
+
+__all__ = ["DispatchDriver"]
+
+
+class DispatchDriver:
+    def __init__(self, process: ProcessDriver, docker: Callable[[str], DockerDriver]) -> None:
+        """``docker(ref)`` builds a driver for one container, by name or full id."""
+        self.process = process
+        self._docker = docker
+        self._kinds: dict[str, WorkloadDriver] = {}
+        self._containers: dict[ProcessIdentity, DockerDriver] = {}
+        self._lock = threading.Lock()
+
+    def scope_for(self, workload_id: str) -> str:
+        return self.process.scope_for(workload_id)
+
+    def launch(self, workload_id: str, spec: LaunchSpec) -> ProcessIdentity:
+        with self._lock:
+            self._kinds[workload_id] = spec.driver
+        if spec.driver == "process":
+            return self.process.launch(workload_id, spec)
+        container = self._docker(container_name(workload_id))
+        identity = container.launch(workload_id, spec)
+        with self._lock:
+            self._containers[identity] = container
+        return identity
+
+    def _container(self, process: ProcessIdentity) -> DockerDriver | None:
+        """The container driver for ``process``, or ``None`` for a native scope."""
+        if process.cgroup_path.rpartition("/")[0] == self.process.parent:
+            return None
+        with self._lock:
+            known = self._containers.get(process)
+        if known is not None:
+            return known
+        container_id = container_id_of(process.cgroup_path)
+        if container_id is None:
+            raise DriverError(f"foreign scope {process.cgroup_path}")
+        container = self._docker(container_id)
+        info = container.info()
+        if info is not None and info.workload_id is None:
+            raise DriverError(f"container {container_id[:12]} is not managed by ballastd")
+        with self._lock:
+            return self._containers.setdefault(process, container)
+
+    def _target(self, process: ProcessIdentity) -> ProcessDriver | DockerDriver:
+        return self._container(process) or self.process
+
+    def request_stop(self, process: ProcessIdentity) -> None:
+        self._target(process).request_stop(process)
+
+    def kill(self, process: ProcessIdentity) -> None:
+        self._target(process).kill(process)
+
+    def stop(self, process: ProcessIdentity, grace: float = 5) -> None:
+        self._target(process).stop(process, grace)
+
+    def is_alive(self, process: ProcessIdentity) -> bool:
+        return self._target(process).is_alive(process)
+
+    def is_drained(self, process: ProcessIdentity) -> bool:
+        return self._target(process).is_drained(process)
+
+    def exit_status(self, process: ProcessIdentity) -> ExitStatus | None:
+        return self._target(process).exit_status(process)
+
+    def finalize(self, process: ProcessIdentity) -> None:
+        self._target(process).finalize(process)
+        with self._lock:
+            self._containers.pop(process, None)
+
+    def reclaim_scope(self, workload_id: str) -> bool:
+        """Reclaim the native scope and the container a launch may have left behind."""
+        with self._lock:
+            kind = self._kinds.get(workload_id)
+        released = True
+        if kind != "docker":
+            released = self.process.reclaim_scope(workload_id)
+        if kind != "process":
+            released = self._docker(container_name(workload_id)).reclaim_scope(workload_id) and (
+                released
+            )
+        return released

@@ -83,8 +83,12 @@ def test_docker(probe: Mock, *, existing: bool) -> None:
         assert args == ["docker", "start", "job"]
     else:
         assert args[-3:] == ["--", *SPEC.argv]
+    info = '{"id":"c1","name":"/job","labels":null,"stop_signal":""}'
+    runner.side_effect = [result(CONTAINER), result(info), result()]
     d.request_stop(PROCESS)
-    assert runner.call_args.args[0] == ["docker", "stop", "job"]
+    # A non-blocking stop signal: the engine, not docker, owns the grace period.
+    assert runner.call_args.args[0] == ["docker", "kill", "--signal=SIGTERM", "job"]
+    runner.side_effect = None
     d.kill(PROCESS)
     runner.return_value = result('{"Pid":0,"Status":"exited","ExitCode":137,"OOMKilled":true}')
     assert d.inspect().oom_killed
