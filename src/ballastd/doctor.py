@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from ballastd import hostos
 from ballastd.config import DaemonConfig, DaemonOptions, load_config
 from ballastd.delegation import (
     SERVICE_UNIT,
@@ -31,7 +33,7 @@ from ballastd.errors import BallastError
 from ballastd.lease import validate_cgroup_path
 from ballastd.probes import HardwareDetector, HardwareReport
 from ballastd.probes.protocol import GpuMemory
-from ballastd.store import DB_FILENAME, StateStore
+from ballastd.store.schema import DB_FILENAME
 from ballastd.topology import PoolKind
 
 __all__ = ["CheckStatus", "DoctorCheck", "DoctorReport", "hardware_summary", "run_doctor"]
@@ -71,6 +73,7 @@ class DoctorReport:
 
 def hardware_summary(report: HardwareReport) -> dict[str, Any]:
     return {
+        "platform": report.system,
         "boot_id": report.boot_id,
         "cgroup_v2": report.cgroup_v2,
         "dmem": report.dmem,
@@ -257,8 +260,18 @@ def _config_error(exc: BallastError | ValidationError) -> str:
     return str(exc)
 
 
-def _check_state(db: Path) -> list[DoctorCheck]:
+def _check_state(db: Path, system: str) -> list[DoctorCheck]:
+    from ballastd.store import StateStore  # noqa: PLC0415 - POSIX-only, keep doctor light
+
     checks: list[DoctorCheck] = []
+    if system == "win32":
+        return [
+            DoctorCheck(
+                "state_store",
+                CheckStatus.WARN,
+                f"not inspected: the local state store needs a POSIX host ({db})",
+            )
+        ]
     if db.is_symlink():
         return [DoctorCheck("state_store", CheckStatus.FAIL, f"{db} is a symlink; refusing it")]
     if not db.exists():
@@ -294,7 +307,7 @@ def _check_state(db: Path) -> list[DoctorCheck]:
     return checks
 
 
-def run_doctor(  # noqa: PLR0912 - a flat list of independent checks
+def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
     detector: HardwareDetector | None = None,
     *,
     config_path: Path | None = None,
@@ -303,10 +316,23 @@ def run_doctor(  # noqa: PLR0912 - a flat list of independent checks
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
     uid: int | None = None,
+    system: str | None = None,
 ) -> DoctorReport:
     """Run every check. ``config`` (an already-loaded config, e.g. the daemon's own)
-    takes precedence over ``config_path``."""
+    takes precedence over ``config_path``. ``system`` defaults to :data:`sys.platform`;
+    off Linux the Linux-only checks are reported as unavailable, never crash."""
+    system = sys.platform if system is None else system
+    linux = system.startswith("linux")
     checks: list[DoctorCheck] = []
+    if not linux:
+        checks.append(
+            DoctorCheck(
+                "platform",
+                CheckStatus.WARN,
+                f"{system}: the ballastd daemon's process and demo drivers need Linux "
+                f"(cgroup v2, PSI, /proc); {hostos.CLIENT_HINT}",
+            )
+        )
     detector = detector or HardwareDetector(proc_root)
     report: HardwareReport | None = None
     try:
@@ -320,6 +346,18 @@ def run_doctor(  # noqa: PLR0912 - a flat list of independent checks
         checks.append(DoctorCheck("memory", CheckStatus.OK, f"{kind}: {pools}"))
         gpus = ", ".join(describe_gpu(g) for g in report.gpus)
         checks.append(DoctorCheck("gpus", CheckStatus.OK, gpus or "none detected"))
+
+    if report is not None and not linux:
+        checks.extend(
+            DoctorCheck(name, CheckStatus.WARN, f"{what} is Linux-only; unavailable on {system}")
+            for name, what in (
+                ("psi", "memory PSI"),
+                ("cgroup_v2", "cgroup v2"),
+                ("dmem", "the dmem controller"),
+            )
+        )
+        checks.extend(DoctorCheck("detector", CheckStatus.WARN, w) for w in report.warnings)
+    elif report is not None:
         checks.append(
             DoctorCheck("psi", CheckStatus.OK, "memory PSI readable")
             if report.psi
@@ -353,9 +391,22 @@ def run_doctor(  # noqa: PLR0912 - a flat list of independent checks
             checks.append(DoctorCheck("config", CheckStatus.FAIL, _config_error(exc)))
 
     options = cfg.daemon if cfg is not None else DaemonOptions()
-    if options.driver == "process" and options.cgroup_parent == "auto":
+    if not linux:
+        if cfg is not None and (system == "win32" or options.driver != "fake"):
+            checks.append(
+                DoctorCheck(
+                    "platform_config",
+                    CheckStatus.FAIL,
+                    f"this config (driver {options.driver!r}) cannot be served on {system}: "
+                    "run the daemon on Linux"
+                    + ("" if system == "win32" else " (only the 'fake' driver runs here)"),
+                )
+            )
+    elif options.driver == "process" and options.cgroup_parent == "auto":
         checks.append(
-            _check_auto_delegation(cgroup_root, proc_root, os.getuid() if uid is None else uid)
+            _check_auto_delegation(
+                cgroup_root, proc_root, hostos.getuid("doctor") if uid is None else uid
+            )
         )
     elif options.driver == "process":
         checks.append(_check_delegation(cgroup_root, options.cgroup_parent))
@@ -390,6 +441,6 @@ def run_doctor(  # noqa: PLR0912 - a flat list of independent checks
         if state_path is None:
             state_path = Path(cfg.state_dir) / DB_FILENAME
     if state_path is not None:
-        checks.extend(_check_state(state_path))
+        checks.extend(_check_state(state_path, system))
 
     return DoctorReport(tuple(checks), hardware_summary(report) if report is not None else None)
