@@ -242,7 +242,7 @@ def _token_environ(env_file: Path | None, read_var: str, mutate_var: str) -> Map
 )
 @click.option(
     "--env-file",
-    type=click.Path(path_type=Path, dir_okay=False),
+    type=click.Path(path_type=Path),  # no Click stat(): envfile checks the open fd
     default=None,
     help="Read the token variables from this KEY=VALUE file (POSIX; must be a regular "
     "file owned by this user, mode 0600, not a symlink). Only the --read-token-env / "
@@ -1091,26 +1091,38 @@ def _service_spec(
     host: str | None,
     port: int | None,
     executable: Path | None,
-    env_file: Path | None,
+    env_file: str | None,
     *,
     enable: bool = True,
 ) -> tuple[Any, Any]:
-    from ballastd.service import ServiceSpec, resolve_executable, service_paths  # noqa: PLC0415
+    from ballastd.service import (  # noqa: PLC0415
+        ServiceError,
+        ServiceSpec,
+        has_dot_components,
+        resolve_executable,
+        service_paths,
+    )
     from ballastd.service import resolve_platform as pick  # noqa: PLC0415
 
     platform = pick(platform_name)
     paths = service_paths(platform, scope)  # type: ignore[arg-type]  # click.Choice
     config = (config_path or paths.config).expanduser().absolute()
+    env_path: Path | None = None
     if env_file is not None:
-        env_file = env_file.expanduser().absolute()
+        if has_dot_components(env_file):  # lexical: never .resolve() (follows symlinks)
+            raise ServiceError(
+                f"--env-file must name a file without '.' or '..' components: {env_file}",
+                invalid=True,
+            )
+        env_path = Path(env_file).expanduser().absolute()
     elif platform == "systemd":  # optional there (EnvironmentFile=-); launchd: opt-in only
-        env_file = paths.env_file
+        env_path = paths.env_file
     spec = ServiceSpec(
         platform=platform,
         scope=scope,  # type: ignore[arg-type]
         executable=resolve_executable(executable),
         config=config,
-        env_file=env_file,
+        env_file=env_path,
         log_dir=paths.log_dir,
         host=host,
         port=port,
@@ -1145,7 +1157,7 @@ def _service_options(func: _F) -> _F:
             ),
             click.option(
                 "--env-file",
-                type=click.Path(path_type=Path),
+                type=click.Path(),  # str: "." components survive for has_dot_components
                 default=None,
                 help="Bearer-token file (KEY=VALUE, mode 0600). systemd: EnvironmentFile=- "
                 "(optional; default next to the default config). launchd: passed as "
@@ -1172,7 +1184,7 @@ def service_print(
     host: str | None,
     port: int | None,
     executable: Path | None,
-    env_file: Path | None,
+    env_file: str | None,
 ) -> None:
     """Print the unit file / plist that `install` would write (touches nothing)."""
     from ballastd.service import ServiceError, render  # noqa: PLC0415
@@ -1200,7 +1212,7 @@ def service_install(
     host: str | None,
     port: int | None,
     executable: Path | None,
-    env_file: Path | None,
+    env_file: str | None,
     enable: bool,
     start: bool,
     dry_run: bool,
@@ -1226,8 +1238,9 @@ def service_install(
     except (svc.ServiceError, PlatformUnsupportedError) as exc:
         _service_fail(exc, as_json)
     notes: list[str] = []
+    bind_host = spec.host
     if spec.config.is_file():
-        _load_config_or_exit(spec.config, as_json=as_json)
+        bind_host = spec.host or _load_config_or_exit(spec.config, as_json=as_json).api.host
     elif dry_run:
         notes.append(f"{spec.config} does not exist yet: ballast init --detect -o {spec.config}")
     else:
@@ -1250,6 +1263,7 @@ def service_install(
             force=force,
             runner=svc.run_command,
             user_name=user_name,
+            bind_host=bind_host,
         )
     except (svc.ServiceError, PlatformUnsupportedError, OSError) as exc:
         _service_fail(exc, as_json)
