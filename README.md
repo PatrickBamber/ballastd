@@ -31,7 +31,7 @@ Requires Linux with cgroup v2 and Python 3.11+. `uv tool install` (or
 `ballastd`.
 
 ```sh
-uv tool install ballastd        # pre-release: run `uv tool install .` in a checkout
+uv tool install ballastd        # from a checkout: uv tool install .
 ballast init --detect -o ~/.config/ballastd/ballastd.toml   # read-only hardware detection
 ballast doctor --config ~/.config/ballastd/ballastd.toml   # read-only health checks
 ballast service install         # systemd user service; preview with --dry-run
@@ -232,7 +232,8 @@ Events: `lease.acquire|renew|release|expire`, `reservation.create|renew|release|
 `eviction`, `workload.reserved|starting|ready|stopping|stopped|failed|start_failed`,
 `drain.begin|end`. `reservation.*` lines also carry the pool's `observed_available`,
 `debt`, `reserved`, `observed_headroom`, `headroom` and `floor` as `pool:bytes`,
-observed at the last probe sweep. Values with spaces are JSON-quoted; tokens are never logged.
+observed at the last probe sweep (`pool:-` when crash recovery dropped the
+reservation, before the first sweep). Values with spaces are JSON-quoted; tokens are never logged.
 `--no-audit-log` turns it off.
 
 The daemon holds an exclusive lock in `state_dir`. Keep its `launch-context` file

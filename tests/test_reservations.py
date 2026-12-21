@@ -23,7 +23,7 @@ from ballastd.errors import (
     UnknownReservation,
     UnsatisfiableCharge,
 )
-from ballastd.ledger import ChargeLedger, ProbeSweep
+from ballastd.ledger import ChargeLedger, PoolHeadroom, ProbeSweep
 from ballastd.lifecycle import CHARGED_STATES, WorkloadState
 from ballastd.orchestrator import (
     AdmissionTimeout,
@@ -190,6 +190,10 @@ class TestLedger:
         ledger.apply_sweep(ProbeSweep(2, 2, {"unified": 13 * GIB}))
         ph = ledger.pool_headroom("unified")
         assert (ph.headroom, ph.admissible) == (GIB, -3 * GIB)
+
+    def test_pool_headroom_positional_order_is_stable(self) -> None:
+        ph = PoolHeadroom("unified", 4, 50, 1, 2, 12)
+        assert (ph.floor, ph.reserved, ph.headroom, ph.capacity) == (4, 12, 37, 0)
 
     def test_unobserved_pool_has_unknown_telemetry(self) -> None:
         ph = ChargeLedger(UMA).pool_headroom("unified")
