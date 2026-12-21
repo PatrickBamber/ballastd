@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import shutil
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -46,7 +47,8 @@ BOOT = "01234567-0123-0123-0123-0123456789ab"
 PARENT = "/ballast"
 RESIDUAL_STAT = (
     "anon 0\nfile 0\nkernel 4096\nkernel_stack 0\npagetables 0\npercpu 0\nsock 0\n"
-    "vmalloc 0\nshmem 0\nzswap 0\nzswapped 0\nslab_reclaimable 4096\n"
+    "vmalloc 0\nshmem 0\nzswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty 0\n"
+    "file_writeback 0\nswapcached 0\nunevictable 0\nslab_reclaimable 4096\n"
     "slab_unreclaimable 0\nslab 4096\n"
 )
 
@@ -135,18 +137,60 @@ def test_kernel_only_residual_in_empty_scope_is_released(root: Path, proc: Path)
     groups.remove_scope("/ballast/job")  # idempotent once removed
 
 
-def test_zero_charge_needs_no_memory_stat(root: Path, proc: Path) -> None:
+def test_zero_memory_current_still_requires_memory_stat(root: Path, proc: Path) -> None:
     path = scope(root, "job", current=0)
+    groups = CgroupV2Probe(root, proc)
+    assert groups.scope_state("/ballast/job") is ScopeState.RELEASED
     (path / "memory.stat").unlink()
-    assert CgroupV2Probe(root, proc).scope_state("/ballast/job") is ScopeState.RELEASED
+    with pytest.raises(ProbeError) as exc:
+        groups.scope_state("/ballast/job")
+    assert not isinstance(exc.value, ScopeGone)
+
+
+@pytest.mark.parametrize(
+    ("extra_file", "stat"),
+    [
+        (("memory.swap.current", "4096"), RESIDUAL_STAT),  # swapped-out tmpfs pages
+        (None, with_stat(zswapped=4096)),
+        (("hugetlb.2MB.current", "2097152"), RESIDUAL_STAT),
+        (("hugetlb.1GB.rsvd.current", "1073741824"), RESIDUAL_STAT),
+        (("dmem.current", "drm/0000:01:00.0/vram0 65536\n"), RESIDUAL_STAT),
+    ],
+)
+def test_pins_outside_memory_current_are_seen_at_zero_current(
+    root: Path, proc: Path, extra_file: tuple[str, str] | None, stat: str
+) -> None:
+    """``memory.current`` excludes swap, hugetlb and dmem: 0 there proves nothing."""
+    path = scope(root, "job", current=0, stat=stat)
+    if extra_file is not None:
+        put(path / extra_file[0], extra_file[1])
+    groups = CgroupV2Probe(root, proc)
+    assert groups.scope_state("/ballast/job") is ScopeState.PINNED
+    with pytest.raises(ProbeError, match="pinned"):
+        groups.remove_scope("/ballast/job")
+    assert path.is_dir()
+
+
+def test_clean_page_cache_does_not_pin_an_empty_scope(root: Path, proc: Path) -> None:
+    """Disk-backed cache (weights, libraries) outlives the process but is reclaimable."""
+    groups = CgroupV2Probe(root, proc)
+    path = scope(root, "job", current=8 << 30, stat=with_stat(file=8 << 30, file_mapped=0))
+    assert groups.pinned_pages("/ballast/job") == {}
+    assert groups.scope_state("/ballast/job") is ScopeState.RELEASED
+    # Never reported as usage: MemAvailable already counts it as available.
+    assert groups.read_workload_usage("job", "/ballast/job").usage["host"] == 0
+    groups.remove_scope("/ballast/job")
+    assert not path.exists()
 
 
 @pytest.mark.parametrize(
     ("extra_file", "stat", "key"),
     [
         (None, with_stat(anon=8192), "anon"),
-        (None, with_stat(file=1 << 20), "file"),  # page cache
         (None, with_stat(file=4096, shmem=4096), "shmem"),  # tmpfs, /dev/shm, memfd
+        (None, with_stat(file=4096, unevictable=4096), "unevictable"),  # ramfs, mlock
+        (None, with_stat(file=4096, file_dirty=4096), "file_dirty"),
+        (None, with_stat(file=4096, file_writeback=4096), "file_writeback"),
         (None, with_stat(zswapped=4096), "zswapped"),
         (("memory.swap.current", "4096"), RESIDUAL_STAT, "memory.swap.current"),
         (("hugetlb.2MB.current", "2097152"), RESIDUAL_STAT, "hugetlb.2MB.current"),
@@ -187,7 +231,13 @@ def test_populated_scope_is_never_released(
 
 @pytest.mark.parametrize(
     "stat",
-    ["file 0\nshmem 0\nkernel 4096\n", "anon 0\nfile 0\nshmem x\n", "anon 0\nanon 0\nfile 0\n"],
+    [
+        with_stat().replace("anon 0\n", ""),
+        with_stat().replace("unevictable 0\n", ""),
+        with_stat().replace("file_dirty 0\n", ""),
+        with_stat().replace("shmem 0", "shmem x"),
+        with_stat() + "anon 0\n",
+    ],
 )
 def test_unreadable_or_incomplete_memory_stat_fails_closed(
     root: Path, proc: Path, stat: str
@@ -441,20 +491,137 @@ def test_recovery_clears_stuck_stopping_rows_fast(root: Path, proc: Path, tmp_pa
         orch.store.close()
 
 
-def test_recovery_keeps_pinned_stopping_row_charged(root: Path, proc: Path, tmp_path: Path) -> None:
+def test_recovery_keeps_pinned_stopping_row_charged_without_stalling(
+    root: Path, proc: Path, tmp_path: Path
+) -> None:
+    """A process-less PINNED scope fails closed at once: nothing is left to signal."""
     path = tmp_path / DB_FILENAME
     store = StateStore.create(path)
     _stuck_stopping(store, "shm")
     store.close()
     pinned = scope(root, "shm", current=1 << 20, stat=with_stat(file=1 << 20, shmem=1 << 20))
-    config = OrchestratorConfig(
-        poll_interval_s=0.001, kill_timeout_s=0.05, default_stop_grace_s=0.05
-    )
-    _, orch, report = asyncio.run(_recover_process_host(root, proc, path, [], config))
+    # Production timings: going through SIGTERM + grace + SIGKILL would take 40 s.
+    config = OrchestratorConfig(poll_interval_s=0.25, kill_timeout_s=10.0)
+    elapsed, orch, report = asyncio.run(_recover_process_host(root, proc, path, ["shm"], config))
     try:
+        assert elapsed < 5, elapsed
+        assert not (pinned / "cgroup.kill").exists()  # no pointless kill either
         assert report.outcome("shm") is RecoveryOutcome.STOP_UNVERIFIED
         assert orch.ledger.entry("shm").state is WorkloadState.STOPPING
         assert "pinned" in orch.status().unverified["shm"]
         assert pinned.is_dir()
     finally:
         orch.store.close()
+
+
+def test_reaper_retry_of_pinned_scope_is_fast_and_releases_once_freed(
+    root: Path, proc: Path, tmp_path: Path
+) -> None:
+    path = tmp_path / DB_FILENAME
+    store = StateStore.create(path)
+    _stuck_stopping(store, "shm")
+    store.close()
+    pinned = scope(root, "shm", current=1 << 20, stat=with_stat(file=1 << 20, shmem=1 << 20))
+    config = OrchestratorConfig(poll_interval_s=0.25, kill_timeout_s=10.0)
+
+    async def scenario() -> None:
+        _, orch, _ = await _recover_process_host(root, proc, path, ["shm"], config)
+        try:
+            started = time.monotonic()
+            assert not await orch.stop_workload("shm", WorkloadState.STOPPED)
+            assert time.monotonic() - started < 2
+            assert orch.ledger.entry("shm").state is WorkloadState.STOPPING  # still charged
+            put(pinned / "memory.stat", RESIDUAL_STAT)  # the tmpfs files were deleted
+            assert await orch.stop_workload("shm", WorkloadState.STOPPED)
+            assert not orch.ledger.entries()
+            assert not pinned.exists()
+        finally:
+            orch.store.close()
+
+    asyncio.run(scenario())
+
+
+# -- hardening of the user-page and removal paths ------------------------------------------
+
+
+def test_unlistable_scope_fails_closed(
+    root: Path, proc: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Traversable but not listable: ``Path.glob`` would have silently found nothing."""
+    groups = CgroupV2Probe(root, proc)
+    path = scope(root, "job")
+    put(path / "hugetlb.2MB.current", "2097152")
+    real = Path.iterdir
+
+    def iterdir(self: Path) -> Iterator[Path]:
+        if self == path:
+            raise PermissionError(errno.EACCES, "denied")
+        return real(self)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    with pytest.raises(ProbeError) as exc:
+        groups.scope_state("/ballast/job")
+    assert not isinstance(exc.value, ScopeGone)
+    with pytest.raises(ProbeError):
+        groups.remove_scope("/ballast/job")
+    assert path.is_dir()
+
+
+def test_pin_files_are_read_through_symlink_checks(root: Path, proc: Path, tmp_path: Path) -> None:
+    groups = CgroupV2Probe(root, proc)
+    path = scope(root, "job")
+    put(tmp_path / "elsewhere", "0")
+    (path / "memory.swap.current").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ProbeError):
+        groups.scope_state("/ballast/job")
+
+
+def test_child_cgroup_named_like_a_pin_file_is_not_read(root: Path, proc: Path) -> None:
+    groups = CgroupV2Probe(root, proc)
+    path = scope(root, "job")
+    (path / "hugetlb.weird.current").mkdir()  # a sub-cgroup, not an interface file
+    assert groups.scope_state("/ballast/job") is ScopeState.RELEASED
+
+
+def test_remove_scope_removes_empty_child_cgroups_bottom_up(root: Path, proc: Path) -> None:
+    groups = CgroupV2Probe(root, proc)
+    path = scope(root, "job")
+    for child in ("worker", "worker/inner", "other"):
+        put(path / child / "cgroup.procs", "")
+        put(path / child / "cgroup.events", "populated 0\n")
+    groups.remove_scope("/ballast/job")
+    assert not path.exists()
+
+
+def test_remove_scope_tolerates_concurrent_removal(
+    root: Path, proc: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ballastd.probes.cgroup_v2 as module  # noqa: PLC0415
+
+    groups = CgroupV2Probe(root, proc)
+    path = scope(root, "job")
+
+    def racing_rmdir(target: Path) -> None:
+        shutil.rmtree(target)  # someone else got there first
+        raise FileNotFoundError(errno.ENOENT, "gone", str(target))
+
+    monkeypatch.setattr(module, "_rmdir_tree", racing_rmdir)
+    groups.remove_scope("/ballast/job")
+    assert not path.exists()
+
+
+def test_remove_scope_enoent_without_confirmed_absence_fails_closed(
+    root: Path, proc: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ballastd.probes.cgroup_v2 as module  # noqa: PLC0415
+
+    groups = CgroupV2Probe(root, proc)
+    path = scope(root, "job")
+
+    def bogus_rmdir(target: Path) -> None:
+        raise FileNotFoundError(errno.ENOENT, "gone?", str(target))
+
+    monkeypatch.setattr(module, "_rmdir_tree", bogus_rmdir)
+    with pytest.raises(ProbeError):
+        groups.remove_scope("/ballast/job")  # the scope is still listed: not removed
+    assert path.is_dir()
