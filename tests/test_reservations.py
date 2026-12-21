@@ -152,6 +152,50 @@ class TestLedger:
         assert ph.debt == 0
         assert ph.headroom == 108 * GIB
 
+    def test_observed_vs_conservative_headroom(self) -> None:
+        """An external job filling its reservation lowers both views by what it allocated."""
+        ledger = _free_ledger()  # 128 GiB, floor 4 GiB
+        ledger.admit("w", {"gpu0": 30 * GIB})
+        ledger.reserve("w")
+        ledger.reserve_memory("rsv-a", "unified", 12 * GIB)
+        before = ledger.pool_headroom("unified")
+        assert before.capacity == 128 * GIB
+        assert before.observed_headroom == 98 * GIB
+        assert before.headroom == 86 * GIB
+        assert before.admissible == 82 * GIB
+
+        ledger.apply_sweep(ProbeSweep(2, 2, {"unified": 118 * GIB}))
+        after = ledger.pool_headroom("unified")
+        assert after.observed_headroom == 88 * GIB
+        assert after.headroom == 76 * GIB  # the job's 10 GiB count twice, on purpose
+        assert after.admissible == 72 * GIB
+
+        ledger.cancel_reservation("rsv-a")
+        freed = ledger.pool_headroom("unified")
+        assert freed.observed_headroom == freed.headroom == 88 * GIB
+
+    def test_gates_use_the_conservative_bound(self) -> None:
+        ledger = _free_ledger()
+        ledger.reserve_memory("rsv-a", "unified", 12 * GIB)
+        ledger.apply_sweep(ProbeSweep(2, 2, {"unified": 20 * GIB}))
+        ph = ledger.pool_headroom("unified")
+        assert ph.admissible == 4 * GIB
+        assert ledger.reservation_gate("rsv-b", "unified", 4 * GIB).allowed
+        # Fits the observed headroom (20 >= 4 + 5), but not the admission bound (8).
+        assert not ledger.reservation_gate("rsv-b", "unified", 4 * GIB + 1).allowed
+
+    def test_admissible_is_negative_below_the_floor(self) -> None:
+        ledger = _free_ledger()
+        ledger.reserve_memory("rsv-a", "unified", 12 * GIB)
+        ledger.apply_sweep(ProbeSweep(2, 2, {"unified": 13 * GIB}))
+        ph = ledger.pool_headroom("unified")
+        assert (ph.headroom, ph.admissible) == (GIB, -3 * GIB)
+
+    def test_unobserved_pool_has_unknown_telemetry(self) -> None:
+        ph = ChargeLedger(UMA).pool_headroom("unified")
+        assert ph.capacity == 128 * GIB
+        assert (ph.observed_headroom, ph.headroom, ph.admissible) == (None, None, None)
+
     def test_reservation_blocks_workload_admission(self) -> None:
         ledger = _free_ledger()
         ledger.reserve_memory("rsv-a", "unified", 100 * GIB)

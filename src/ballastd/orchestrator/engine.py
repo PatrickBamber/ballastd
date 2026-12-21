@@ -444,6 +444,30 @@ class Orchestrator:
         wanted = headroom.keys() if pools is None else pools
         return _per_pool({p: headroom[p].headroom for p in wanted})
 
+    def _audit_reservation(
+        self, event: AuditEvent, reservation: Reservation, **fields: AuditValue
+    ) -> None:
+        """A reservation audit line with its pool's telemetry after the committed decision.
+
+        Observed amounts are those of the last applied sweep; no new sweep is made.
+        """
+        pool = reservation.pool_id
+        ph = self._ledger.pool_headroom(pool)
+        audit(
+            event,
+            reservation_id=reservation.reservation_id,
+            owner=reservation.owner,
+            pool=pool,
+            bytes=reservation.bytes,
+            **fields,
+            observed_available=_per_pool({pool: ph.observed_available}),
+            debt=_per_pool({pool: ph.debt}),
+            reserved=_per_pool({pool: ph.reserved}),
+            observed_headroom=_per_pool({pool: ph.observed_headroom}),
+            headroom=_per_pool({pool: ph.headroom}),
+            floor=_per_pool({pool: ph.floor}),
+        )
+
     def _audit_workload(self, event: AuditEvent, wid: str, **fields: AuditValue) -> None:
         """A workload lifecycle audit line with its spec, owner and per-pool charge."""
         record = self._store.get_workload(wid)
@@ -950,15 +974,8 @@ class Orchestrator:
             lambda: self._store.insert_reservation(reservation),
             lambda: self._ledger.reserve_memory(rid, pool, nbytes),
         )
-        audit(
-            "reservation.create",
-            reservation_id=rid,
-            owner=created.owner,
-            pool=pool,
-            bytes=nbytes,
-            ttl_s=created.ttl_s,
-            label=created.label,
-            headroom=self._headroom_by_pool((pool,)),
+        self._audit_reservation(
+            "reservation.create", created, ttl_s=created.ttl_s, label=created.label
         )
         return created
 
@@ -1012,7 +1029,7 @@ class Orchestrator:
             renewed = self._store.renew_reservation(
                 rid, owner=owner, now_ns=self.now_ns(), boot_id=self._boot_id, ttl_s=ttl_s
             )
-        audit("reservation.renew", reservation_id=rid, owner=owner, ttl_s=renewed.ttl_s)
+        self._audit_reservation("reservation.renew", renewed, ttl_s=renewed.ttl_s)
         return renewed
 
     def release_reservation(
@@ -1024,12 +1041,9 @@ class Orchestrator:
             lambda: self._store.delete_reservation(rid, owner=owner),
             lambda: self._ledger.cancel_reservation(rid),
         )
-        audit(
+        self._audit_reservation(
             "reservation.expire" if reason == "expired" else "reservation.release",
-            reservation_id=rid,
-            owner=released.owner,
-            pool=released.pool_id,
-            bytes=released.bytes,
+            released,
             reason=reason,
         )
         return released

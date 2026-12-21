@@ -350,6 +350,73 @@ def _reservation(rid: str = "rsv-1", ttl_s: float = 300.0) -> dict[str, Any]:
     }
 
 
+def _pool_status(reserved: int, observed_headroom: int) -> dict[str, Any]:
+    gib = 2**30
+    headroom = observed_headroom - reserved
+    return {
+        "pool": "unified",
+        "kind": "unified",
+        "capacity_bytes": 64 * gib,
+        "floor_bytes": 4 * gib,
+        "observed_available_bytes": 50 * gib,
+        "release_credit_bytes": 0,
+        "debt_bytes": 2 * gib,
+        "observed_headroom_bytes": observed_headroom * gib,
+        "headroom_bytes": headroom * gib,
+        "admissible_bytes": (headroom - 4) * gib,
+        "reserved_bytes": reserved * gib,
+    }
+
+
+def _status_with(*pools: dict[str, Any]) -> dict[str, Any]:
+    psi = {"enabled": False}
+    return {**STATUS, "driver": "fake", "generation": 1, "pools": list(pools), "psi": psi}
+
+
+@pytest.mark.parametrize("reserved", [0, 12])
+def test_status_shows_observed_and_conservative_headroom(
+    xdg: Path, stub: Stub, reserved: int
+) -> None:
+    data = _status_with(_pool_status(reserved, 48))
+    stub.routes[("GET", "/status")] = (200, data)
+    stub.routes[("GET", "/ready")] = (200, {"ready": True, "checks": {}})
+
+    human = CliRunner().invoke(main, ["status", "--url", stub.url])
+    assert human.exit_code == 0, human.output
+    (line,) = [x for x in human.output.splitlines() if x.startswith("  unified")]
+    figures = dict(t.split("=", 1) for t in line.split() if "=" in t)
+    expected = {
+        "available": "50.00GiB",
+        "floor": "4.00GiB",
+        "debt": "2.00GiB",
+        "reserved": f"{reserved}.00GiB",
+        "headroom": f"{48 - reserved}.00GiB",
+        "admissible": f"{44 - reserved}.00GiB",
+    }
+    if reserved:
+        expected["observed_headroom"] = "48.00GiB"
+    assert figures == expected
+    notes = [x for x in human.output.splitlines() if "conservative admission bound" in x]
+    assert len(notes) == (1 if reserved else 0)
+
+    as_json = CliRunner().invoke(main, ["status", "--url", stub.url, "--json"])
+    assert as_json.exit_code == 0, as_json.output
+    assert json.loads(as_json.output)["pools"] == data["pools"]
+
+
+def test_status_notes_reservations_once_and_tolerates_older_daemons(xdg: Path, stub: Stub) -> None:
+    old = _pool_status(3, 48)
+    for key in ("capacity_bytes", "observed_headroom_bytes", "admissible_bytes"):
+        del old[key]
+    data = _status_with(old, {**_pool_status(5, 48), "pool": "other"})
+    stub.routes[("GET", "/status")] = (200, data)
+    stub.routes[("GET", "/ready")] = (200, {"ready": True, "checks": {}})
+    result = CliRunner().invoke(main, ["status", "--url", stub.url])
+    assert result.exit_code == 0, result.output
+    assert "headroom=45.00GiB admissible=- observed_headroom=-" in result.output
+    assert result.output.count("conservative admission bound") == 1
+
+
 @posix_only
 def test_cli_discovers_daemon_and_token_from_user_files(xdg: Path, stub: Stub) -> None:
     stub.routes[("GET", "/status")] = (200, STATUS)

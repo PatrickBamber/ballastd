@@ -315,6 +315,7 @@ def test_http_api_cli_and_strict_validation(daemon: Daemon, marker: str) -> None
     assert data["pools"][0]["headroom_bytes"] == 64 * GIB
     human = ballast("status", "--url", daemon.url)
     assert "unified" in human.stdout
+    assert "headroom=64.00GiB admissible=60.00GiB" in human.stdout
     assert human.returncode == 0
 
     # Infeasible plan exits 1; unknown workload is refused (exit 4).
@@ -747,6 +748,13 @@ def test_reserve_cli_eviction_and_drain(daemon: Daemon, marker: str) -> None:
     made = api.call("POST", "/reservations", {"owner": "r", "size": "30GiB", "ttl_s": 600})
     assert made["evicted"] == [alpha["workload_id"]]
     wait_for(lambda: not pid_alive(alpha_pid), 10, "alpha evicted")
+    human = ballast("status", "--url", daemon.url)
+    assert "reserved=30.00GiB headroom=18.00GiB admissible=14.00GiB" in human.stdout
+    assert "observed_headroom=48.00GiB" in human.stdout
+    assert "note: headroom is a conservative admission bound" in human.stdout
+    pool = json.loads(ballast("status", "--url", daemon.url, "--json").stdout)["pools"][0]
+    assert pool["observed_headroom_bytes"] - pool["headroom_bytes"] == pool["reserved_bytes"]
+    assert pool["admissible_bytes"] == pool["headroom_bytes"] - pool["floor_bytes"] == 14 * GIB
     too_much = api.request("POST", "/reservations", {"owner": "r", "size": "20GiB"})
     assert too_much.status == 409  # 64 - 16 (pinned) - 30 = 18 < 20 + 4
 

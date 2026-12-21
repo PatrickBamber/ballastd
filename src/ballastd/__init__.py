@@ -1,12 +1,13 @@
 """ballastd: agent-first local AI resource manager.
 
-Milestone 1 ships the domain contracts only: the memory topology model, the
-pure charge ledger, workload lifecycle, leases, driver/probe protocols, strict
-configuration/API schemas and the fail-closed SQLite state store.
+A single-host daemon that admits, leases, evicts and verifies release of
+memory-heavy local workloads across unified and split memory pools. It holds
+memory reservations for external work, and serves an HTTP API, an MCP server
+and the ``ballast`` CLI.
 """
 
 from __future__ import annotations
 
 __all__ = ["__version__"]
 
-__version__ = "0.1.0.dev0"
+__version__ = "0.2.0"

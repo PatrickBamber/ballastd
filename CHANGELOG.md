@@ -6,10 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-Current state: `0.1.0.dev0` (pre-release, in development).
+## [0.2.0] - 2026-12-21
 
 ### Added
 
+- **Observed vs conservative headroom telemetry**: pools in `GET /status` and
+  MCP `get_status` gain `capacity_bytes`, `observed_headroom_bytes`
+  (`observed_available + release_credit - debt`, before reservations) and
+  `admissible_bytes` (`headroom - floor`, the largest new charge that fits
+  without eviction; negative below the floor). `headroom_bytes` is unchanged
+  and still what every gate uses: reservations are unattributed, so they are
+  subtracted in full even once their memory is in use. `ballast status` shows
+  `admissible=`, and with active reservations also `observed_headroom=` and a
+  one-line note.
+- **Reservation audit telemetry**: `reservation.create|renew|release|expire`
+  lines carry their pool's `observed_available`, `debt`, `reserved`,
+  `observed_headroom`, `headroom` and `floor` (`pool:bytes`, observed at the
+  last probe sweep). `reservation.renew` also gains `pool` and `bytes`.
 - **Workload readiness probes**: `[workloads.readiness]` with `kind = "http"`
   (loopback `http://` URL, `status_min`/`status_max`, default 2xx) or
   `kind = "tcp"` (loopback `host`, `port`), plus `interval_s`/`timeout_s`

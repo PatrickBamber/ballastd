@@ -268,13 +268,23 @@ class WorkloadView(StrictModel):
 class PoolHeadroomView(StrictModel):
     pool: Identifier
     kind: Annotated[PoolKind, Field(strict=False), BeforeValidator(enum_input)]
+    capacity_bytes: ByteCount
+    """Physical size of the pool."""
     floor_bytes: ByteCount
     observed_available_bytes: ByteCount | None
     release_credit_bytes: ByteCount
     debt_bytes: ByteCount
     """Outstanding workload charges."""
+    observed_headroom_bytes: SignedBytes | None
+    """``observed_available + release_credit - debt``: before reservations, telemetry only."""
     headroom_bytes: SignedBytes | None
-    """Unclamped: negative means the pool is overcommitted."""
+    """Conservative admission bound: ``observed_headroom_bytes - reserved_bytes``.
+
+    Reservations are unattributed, so they are held in full even once their
+    memory is in use. Unclamped: negative means the pool is overcommitted."""
+    admissible_bytes: SignedBytes | None
+    """``headroom_bytes - floor_bytes``: largest new charge that fits without eviction
+    (unclamped: negative means headroom is below the floor)."""
     reserved_bytes: ByteCount = 0
     """Held by active memory reservations (already subtracted from ``headroom_bytes``)."""
 
@@ -283,11 +293,14 @@ class PoolHeadroomView(StrictModel):
         return cls(
             pool=ph.pool_id,
             kind=kind,
+            capacity_bytes=ph.capacity,
             floor_bytes=ph.floor,
             observed_available_bytes=ph.observed_available,
             release_credit_bytes=ph.release_credit,
             debt_bytes=ph.debt,
+            observed_headroom_bytes=ph.observed_headroom,
             headroom_bytes=ph.headroom,
+            admissible_bytes=ph.admissible,
             reserved_bytes=ph.reserved,
         )
 

@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-`ballastd` is pre-release (`0.1.0.dev0`). Security fixes target the `main`
-branch only until v0.1.0 is tagged.
+`ballastd` is alpha software (`0.2.0`). Security fixes target the `main` branch
+only.
 
 ## Reporting a vulnerability
 

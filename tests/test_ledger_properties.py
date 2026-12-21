@@ -139,6 +139,24 @@ def test_full_charge_states_ignore_usage(scenario: Scenario, data: st.DataObject
             assert all(e.debt(d) == c for d, c in e.charges.items())
 
 
+@given(scenarios(), st.data())
+def test_reservations_separate_observed_and_conservative_headroom(
+    scenario: Scenario, data: st.DataObject
+) -> None:
+    topo, workloads, available = scenario
+    ledger = build_ledger(topo, workloads, available)
+    unreserved = oracle_headroom(topo, workloads, available)
+    held = dict.fromkeys(topo.pool_ids, 0)
+    for i, pool_id in enumerate(topo.pool_ids):
+        ledger.restore_reservation(f"rsv-{i}", pool_id, amount := data.draw(_BYTES.filter(bool)))
+        held[pool_id] = amount
+    for pool_id, ph in ledger.headroom().items():
+        assert ph.observed_headroom == unreserved[pool_id]
+        assert ph.headroom == unreserved[pool_id] - held[pool_id]
+        assert ph.admissible == ph.headroom - topo.pool(pool_id).floor_bytes
+        assert ph.capacity == topo.pool(pool_id).capacity_bytes
+
+
 @given(st.sampled_from(BIG_TOPOLOGIES), st.data())
 def test_negative_headroom_is_not_clamped(topo: Topology, data: st.DataObject) -> None:
     domain = data.draw(st.sampled_from(topo.domain_ids))

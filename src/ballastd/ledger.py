@@ -8,10 +8,17 @@ Headroom equation, per physical pool ``p``::
     headroom(p) = observed_available(p)
                 + release_credit(p)
                 - Σ_i Σ_{d ∈ domains(i), pool(d) = p} debt(i, d)
+                - Σ_{r active, pool(r) = p} bytes(r)
 
     debt(i, d) = charge(i, d)                                 if state(i) ∈ {RESERVED, STARTING}
                = max(0, charge(i, d) - observed_usage(i, d))  if state(i) ∈ {RUNNING, STOPPING}
                = 0                                            otherwise
+
+The last term holds active memory reservations in full: their users' memory is
+unattributed, so whatever they already allocated is also missing from
+``observed_available`` and is counted twice. ``headroom`` is therefore a
+conservative lower bound, and it is what every gate uses.
+``PoolHeadroom.observed_headroom`` omits that term; it is telemetry only.
 
 Gates (formal ``Admit`` and ``Start``):
 
@@ -204,6 +211,8 @@ class ReleaseCredit:
 @dataclass(frozen=True, slots=True)
 class PoolHeadroom:
     pool_id: PoolId
+    capacity: int
+    """Physical size of the pool, from the topology."""
     floor: int
     observed_available: int | None
     release_credit: int
@@ -213,11 +222,29 @@ class PoolHeadroom:
     """Bytes held by active memory reservations."""
 
     @property
-    def headroom(self) -> int | None:
-        """Unclamped headroom; ``None`` when the pool has not been observed yet."""
+    def observed_headroom(self) -> int | None:
+        """Observed headroom after workload debt, before reservations (telemetry only).
+
+        Never gate on this: it ignores what reservations may still allocate.
+        """
         if self.observed_available is None:
             return None
-        return self.observed_available + self.release_credit - self.debt - self.reserved
+        return self.observed_available + self.release_credit - self.debt
+
+    @property
+    def headroom(self) -> int | None:
+        """Conservative admission bound: reservations are subtracted in full.
+
+        Unclamped; ``None`` when the pool has not been observed yet.
+        """
+        observed = self.observed_headroom
+        return None if observed is None else observed - self.reserved
+
+    @property
+    def admissible(self) -> int | None:
+        """Largest new charge that fits without eviction (unclamped: negative = below floor)."""
+        headroom = self.headroom
+        return None if headroom is None else headroom - self.floor
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,6 +353,7 @@ class ChargeLedger:
         reserved = sum(r.debt for r in self._reservations.values() if r.pool_id == pool_id)
         return PoolHeadroom(
             pool_id=pool_id,
+            capacity=pool.capacity_bytes,
             floor=pool.floor_bytes,
             observed_available=None if obs is None else obs.available_bytes,
             release_credit=credit,

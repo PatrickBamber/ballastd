@@ -425,15 +425,30 @@ def serve(
 # -- status / plan ---------------------------------------------------------------------
 
 
+_RESERVED_NOTE = (
+    "note: headroom is a conservative admission bound; reservations are unattributed, "
+    "so they are held in full on top of available"
+)
+
+
 def _human_status(data: dict[str, Any]) -> str:
     lines = [f"ballastd {data['version']} driver={data['driver']} generation={data['generation']}"]
     lines.append("pools:")
+    any_reserved = False
     for p in data["pools"]:
-        lines.append(
+        reserved = p.get("reserved_bytes", 0)
+        line = (
             f"  {p['pool']:<14} {p['kind']:<8} available={_gib(p['observed_available_bytes'])} "
             f"floor={_gib(p['floor_bytes'])} debt={_gib(p['debt_bytes'])} "
-            f"reserved={_gib(p.get('reserved_bytes', 0))} headroom={_gib(p['headroom_bytes'])}"
+            f"reserved={_gib(reserved)} headroom={_gib(p['headroom_bytes'])} "
+            f"admissible={_gib(p.get('admissible_bytes'))}"
         )
+        if reserved:
+            any_reserved = True
+            line += f" observed_headroom={_gib(p.get('observed_headroom_bytes'))}"
+        lines.append(line)
+    if any_reserved:
+        lines.append(f"  {_RESERVED_NOTE}")
     lines.append(f"workloads: {len(data['workloads'])}")
     for w in data["workloads"]:
         charges = ", ".join(f"{d}={_gib(b)}" for d, b in sorted(w["charges"].items()))

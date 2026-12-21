@@ -6,7 +6,7 @@ and other heavy workloads may use a machine's memory at the same time, so coding
 agents, scripts and humans can start and switch workloads without triggering
 out-of-memory kills or memory thrashing.
 
-Status: **v0.1.0 in development**. Not yet released.
+Status: **v0.2.0 (alpha)**. Interfaces may still change between minor versions.
 
 ## What it does
 
@@ -148,6 +148,9 @@ exit 2 with `platform_unsupported` instead of running.
     (verified), but never `evictable = false` ones or the safety floor.
   - It persists across daemon restarts and expires after its TTL unless
     renewed.
+  - ballastd can't tell which memory belongs to a reservation's job, so it holds
+    the reservation in full on top of the drop in available memory. See
+    [Headroom telemetry](#headroom-telemetry).
   - HTTP: `GET|POST /reservations`, `POST /reservations/{id}/renew`,
     `DELETE /reservations/{id}`.
 - `ballast drain [--close]` (`POST /drain`): releases all reservations and
@@ -227,7 +230,9 @@ stderr (journald: `journalctl --user -u ballastd`), e.g.
 charge=unified:40802189312 elapsed_s=174.8 readiness=http://127.0.0.1:8000/v1/models`.
 Events: `lease.acquire|renew|release|expire`, `reservation.create|renew|release|expire`,
 `eviction`, `workload.reserved|starting|ready|stopping|stopped|failed|start_failed`,
-`drain.begin|end`. Values with spaces are JSON-quoted; tokens are never logged.
+`drain.begin|end`. `reservation.*` lines also carry the pool's `observed_available`,
+`debt`, `reserved`, `observed_headroom`, `headroom` and `floor` as `pool:bytes`,
+observed at the last probe sweep. Values with spaces are JSON-quoted; tokens are never logged.
 `--no-audit-log` turns it off.
 
 The daemon holds an exclusive lock in `state_dir`. Keep its `launch-context` file
@@ -242,9 +247,31 @@ host. The CLI `ballast doctor` checks the local host.
 Agents: start with [AGENTS.md](AGENTS.md) or [llms.txt](llms.txt).
 Verification: [docs/verify-ballastd.md](docs/verify-ballastd.md).
 
+## Headroom telemetry
+
+Each pool in `GET /status` and `ballast status --json` reports:
+
+| Field | Meaning |
+| --- | --- |
+| `capacity_bytes` | Physical size of the pool |
+| `observed_available_bytes` | Free memory at the last probe sweep |
+| `observed_headroom_bytes` | `observed_available + release_credit - debt`: what is left after managed workloads' outstanding charges, before reservations. Telemetry only |
+| `headroom_bytes` | `observed_headroom - reserved`: the conservative bound every admission decision uses |
+| `admissible_bytes` | `headroom - floor`: the largest new charge that fits without eviction; negative when headroom is below the floor |
+
+Once a reservation's job allocates its memory, that memory is counted twice in
+`headroom_bytes`: it is gone from `observed_available_bytes`, and the reservation
+is still subtracted in full. This is deliberate. ballastd can't attribute the
+usage of a process it didn't launch, and assuming the job had finished allocating
+could admit work that runs the machine out of memory. For example, when a 12 GiB
+reservation's job has allocated 10 GiB, `headroom_bytes` is 22 GiB lower than
+before and `observed_headroom_bytes` is 10 GiB lower. Without active reservations
+the two are equal. `ballast status` adds `observed_headroom=` and a note while
+reservations are active.
+
 ## Scope
 
-See [SCOPE.md](SCOPE.md) for v0.1.0 boundaries and non-goals.
+See [SCOPE.md](SCOPE.md) for v0.2.0 boundaries and non-goals.
 
 ## Development
 
