@@ -25,6 +25,8 @@ class Resp:
 class AsgiClient:
     def __init__(self, app: FastAPI) -> None:
         self.app = app
+        self.server: tuple[str, int | None] = ("127.0.0.1", 80)
+        """What uvicorn reports; ``(path, None)`` for a Unix socket."""
 
     async def request(
         self,
@@ -55,7 +57,7 @@ class AsgiClient:
             "query_string": query.encode(),
             "root_path": "",
             "headers": [(k.encode(), v.encode()) for k, v in hdrs.items()],
-            "server": ("127.0.0.1", 80),
+            "server": self.server,
             "client": ("127.0.0.1", 50000),
         }
         sent = False

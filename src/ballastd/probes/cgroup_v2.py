@@ -11,8 +11,10 @@ reparents them. That residual belongs to no process and is not workload
 memory, so it must not block release. Clean, disk-backed page cache
 (binaries, libraries, model weights read from disk) also stays charged after
 exit: the kernel only drops it under pressure, and ``MemAvailable`` already
-counts it as available, so it does not block release either (and is never
-reported as usage, which would count it twice). User pages that cannot simply
+counts it as available, so it does not block release either. Usage is the
+scope's *working set*, ``max(0, memory.current - inactive_file)``, so inactive
+page cache is never reported as usage (see
+:class:`~ballastd.probes.protocol.ScopeMemory`). User pages that cannot simply
 be dropped keep the scope :attr:`~ScopeState.PINNED` (fail closed):
 anonymous memory, tmpfs, ``/dev/shm`` and memfds (``shmem``), ramfs and
 mlocked pages (``unevictable``), dirty or under-writeback page cache, swapped
@@ -33,7 +35,7 @@ from typing import TypeVar
 from ballastd.errors import ProbeError, ScopeGone
 from ballastd.lease import ProcessIdentity, validate_cgroup_path
 from ballastd.probes.linux_uma import LinuxUMAProbe, count, reading
-from ballastd.probes.protocol import DmemRegion, ScopeState, WorkloadUsage
+from ballastd.probes.protocol import DmemRegion, ScopeMemory, ScopeState, WorkloadUsage
 
 #: ``memory.stat`` counters of user pages that dropping clean caches cannot
 #: free; each must be present (fail closed). ``file`` is deliberately absent:
@@ -150,6 +152,20 @@ class CgroupV2Probe:
                 stat[key] = count(value)
             return stat
 
+    def read_scope_memory(self, cgroup_path: str) -> ScopeMemory:
+        """``memory.current`` and the inactive page cache in it.
+
+        An unreadable ``memory.stat``, or one without ``inactive_file``, is not
+        an error: the whole of ``memory.current`` then counts as used.
+        """
+        current = self.read_memory_current(cgroup_path)
+        try:
+            inactive = self.read_memory_stat(cgroup_path).get("inactive_file", 0)
+        except ProbeError:
+            inactive = 0
+        with reading("scope memory"):
+            return ScopeMemory(current_bytes=current, inactive_file_bytes=inactive)
+
     def pinned_pages(self, cgroup_path: str) -> dict[str, int]:
         """Non-zero user-page counters still charged to the scope (empty: none).
 
@@ -187,7 +203,7 @@ class CgroupV2Probe:
         )
 
     def _inspect(self, cgroup_path: str) -> tuple[ScopeState, int]:
-        """State and ``memory.current`` of an existing scope.
+        """State and working set of an existing scope.
 
         Membership is read first: an unpopulated scope cannot be re-entered, so
         the counters read afterwards describe a settled scope. User pages are
@@ -196,12 +212,12 @@ class CgroupV2Probe:
         """
         with reading("scope state"):
             populated = self.is_populated(cgroup_path)
-            current = self.read_memory_current(cgroup_path)
+            used = self.read_scope_memory(cgroup_path).working_set
             if populated:
-                return ScopeState.POPULATED, current
+                return ScopeState.POPULATED, used
             if self.pinned_pages(cgroup_path):
-                return ScopeState.PINNED, current
-            return ScopeState.RELEASED, current
+                return ScopeState.PINNED, used
+            return ScopeState.RELEASED, used
 
     def _unless_removed(self, cgroup_path: str, read: Callable[[], _T], *, removed: _T) -> _T:
         """``read()``, or ``removed`` iff it failed because the scope is confirmed gone."""
@@ -219,13 +235,13 @@ class CgroupV2Probe:
             return False
 
     def read_workload_usage(self, workload_id: str, cgroup_path: str) -> WorkloadUsage:
-        """``memory.current`` of the scope; :class:`ScopeGone` only on confirmed removal.
+        """Working set of the scope; :class:`ScopeGone` only on confirmed removal.
 
         An empty scope holding no user pages reports zero: its kernel-only
         residual is not workload memory (see :class:`ScopeState`).
         """
         try:
-            state, current = self._inspect(cgroup_path)
+            state, used = self._inspect(cgroup_path)
         except ProbeError as exc:
             if _not_found(exc) and self._confirmed_removed(cgroup_path):
                 raise ScopeGone(f"cgroup {cgroup_path} no longer exists") from exc
@@ -235,7 +251,7 @@ class CgroupV2Probe:
                 {
                     "workload_id": workload_id,
                     "cgroup_path": cgroup_path,
-                    "usage": {"host": 0 if state is ScopeState.RELEASED else current},
+                    "usage": {"host": 0 if state is ScopeState.RELEASED else used},
                     "populated": state is ScopeState.POPULATED,
                 }
             )
@@ -310,6 +326,34 @@ class CgroupV2Probe:
 
     def read_rss(self, pid: int) -> int:
         return self._stat(pid)[2]
+
+    def read_anon_rss(self, pid: int) -> int:
+        """``RssAnon``: memory only this process can account for.
+
+        Resident file and shared pages may belong to other processes too, so
+        they are left out rather than attributed to one of them.
+        """
+        with reading("process memory"):
+            for line in (self.proc.root / str(int(pid)) / "status").read_text().splitlines():
+                key, _, raw = line.partition(":")
+                if key == "RssAnon":
+                    value, unit = raw.split()
+                    if unit != "kB":
+                        raise ValueError(key)
+                    return count(value) * 1024
+            raise KeyError("RssAnon")
+
+    def read_process_usage(self, pid: int, start_time_ticks: int) -> int:
+        """:meth:`read_anon_rss` of one process instance; :class:`ScopeGone` if it ended."""
+        try:
+            state, ticks, _ = self._stat(pid)
+            if ticks != start_time_ticks or state in ("Z", "X", "x"):
+                raise ScopeGone(f"process {pid} no longer exists")
+            return self.read_anon_rss(pid)
+        except ProbeError as exc:
+            if _not_found(exc):
+                raise ScopeGone(f"process {pid} no longer exists") from exc
+            raise
 
     def read_start_time(self, pid: int) -> int:
         return self._stat(pid)[1]

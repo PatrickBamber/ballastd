@@ -194,6 +194,7 @@ class TestLedger:
     def test_pool_headroom_positional_order_is_stable(self) -> None:
         ph = PoolHeadroom("unified", 4, 50, 1, 2, 12)
         assert (ph.floor, ph.reserved, ph.headroom, ph.capacity) == (4, 12, 37, 0)
+        assert ph.unattributed == ph.reservation_debt == 12  # unknown is owed in full
 
     def test_unobserved_pool_has_unknown_telemetry(self) -> None:
         ph = ChargeLedger(UMA).pool_headroom("unified")
@@ -372,6 +373,9 @@ class TestStore:
             ("r", "p", 1, "o", None, BOOT_ID, 1.0, 5, 4, 9, 0),  # renewed >= created
             ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 4, 4, 0),  # expires > renewed
             ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, -1),  # revision >= 0
+            ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, 0, None, 5, None),  # pid needs start
+            ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, 0, None, 0, 1),  # pid > 0
+            ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, 0, "/a", 5, 1),  # one target only
         ],
     )
     def test_check_constraints(self, tmp_path: Path, row: tuple[object, ...]) -> None:
@@ -379,8 +383,10 @@ class TestStore:
         StateStore.create(path).close()
         conn = sqlite3.connect(path)
         try:
+            padded = (*row, *(None,) * (14 - len(row)))
+            insert = "INSERT INTO reservations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint"):
-                conn.execute("INSERT INTO reservations VALUES (?,?,?,?,?,?,?,?,?,?,?)", row)
+                conn.execute(insert, padded)
         finally:
             conn.close()
 
@@ -404,9 +410,9 @@ def test_v2_to_v3_migration_adds_reservations(tmp_path: Path) -> None:
     path = _v2_db(tmp_path / DB_FILENAME)
     report = migrate(path)
     assert (report.from_version, report.to_version) == (2, SCHEMA_VERSION)
-    assert report.applied == ("memory reservations",)
+    assert report.applied == ("memory reservations", "reservation attribution targets")
     with StateStore.open(path) as s:
-        assert s.schema_version == 3
+        assert s.schema_version == 4
         assert s.list_reservations() == ()
         done = s.get_workload("done")
         assert done is not None
@@ -870,14 +876,38 @@ class TestRecoveryClockReset:
             assert orch.ledger.pool_headroom("unified").reserved == GIB
 
 
-class TestFrozenV3Migration:
-    def test_snapshot_3_pins_the_live_schema(self) -> None:
+def test_v3_to_v4_keeps_reservations_unattributed(tmp_path: Path) -> None:
+    path = tmp_path / DB_FILENAME
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+    conn.execute("PRAGMA journal_mode = WAL")
+    for stmt in SCHEMA_SNAPSHOTS[3]:
+        conn.execute(stmt)
+    old = make_reservation()
+    conn.execute(
+        "INSERT INTO reservations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            old.reservation_id, old.pool_id, old.bytes, old.owner, old.label, old.boot_id,
+            old.ttl_s, old.created_at_ns, old.renewed_at_ns, old.expires_at_ns, old.revision,
+        ),
+    )  # fmt: skip
+    conn.execute("PRAGMA user_version = 3")
+    conn.close()
+    assert migrate(path).applied == ("reservation attribution targets",)
+    with StateStore.open(path) as s:
+        assert s.list_reservations() == (old,)
+        assert s.list_reservations()[0].attribution == "unattributed"
+
+
+class TestFrozenMigrations:
+    def test_snapshot_4_pins_the_live_schema(self) -> None:
         from ballastd.store import migrations  # noqa: PLC0415
 
-        assert SCHEMA_VERSION == 3, "freeze v4 per the migrations module docstring"
+        assert SCHEMA_VERSION == 4, "freeze v5 per the migrations module docstring"
         from ballastd.store.schema import SCHEMA_STATEMENTS  # noqa: PLC0415
 
-        assert migrations._V3_STATEMENTS == SCHEMA_STATEMENTS
+        assert migrations._V4_STATEMENTS == SCHEMA_STATEMENTS
+        assert SCHEMA_SNAPSHOTS[4] == migrations._V4_STATEMENTS
         assert SCHEMA_SNAPSHOTS[3] == migrations._V3_STATEMENTS
 
     def test_v2_to_v3_never_reads_the_live_schema(
@@ -886,7 +916,7 @@ class TestFrozenV3Migration:
         from ballastd.store import migrations  # noqa: PLC0415
 
         # A future schema module must not change what the v2 -> v3 step creates.
-        monkeypatch.setattr(migrations, "SCHEMA_STATEMENTS", ("CREATE TABLE v4_only (x)",))
+        monkeypatch.setattr(migrations, "SCHEMA_STATEMENTS", ("CREATE TABLE v5_only (x)",))
         path = _v2_db(tmp_path / DB_FILENAME)
         conn = sqlite3.connect(path)
         try:
@@ -897,4 +927,4 @@ class TestFrozenV3Migration:
         finally:
             conn.close()
         assert "reservations" in names
-        assert "v4_only" not in names
+        assert "v5_only" not in names

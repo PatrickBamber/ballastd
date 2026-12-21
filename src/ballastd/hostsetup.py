@@ -13,13 +13,19 @@ import tomllib
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from ballastd.config import DEFAULT_PORT, DaemonConfig
 from ballastd.doctor import describe_gpu
 from ballastd.errors import BallastError, ConfigError, ProbeError
-from ballastd.probes import AllGpus, CgroupV2Probe, HardwareReport, LinuxUMAProbe
+from ballastd.probes import (
+    AllGpus,
+    CgroupV2Probe,
+    HardwareReport,
+    LinuxUMAProbe,
+    NvmlProbe,
+    SharedGpuUsage,
+)
 from ballastd.probes.protocol import GpuMemoryProbe, MemInfoProbe, PressureProbe
 from ballastd.topology import MemoryPool, PoolKind, Topology
 
@@ -204,6 +210,12 @@ class Calibration:
     psi_some_avg10_max: float | None
     cgroup: str | None = None
     cgroup_peak_bytes: int | None = None
+    """Highest *combined* use seen: working set plus unified-memory GPU allocations."""
+    cgroup_working_set_bytes: int | None = None
+    """The two parts of that peak sample."""
+    cgroup_gpu_bytes: int | None = None
+    gpu_problem: str | None = None
+    """Why GPU memory may be missing from the figures (``None``: it is not)."""
     recommended_charge_bytes: int | None = None
 
     def to_json(self) -> dict[str, Any]:
@@ -225,6 +237,9 @@ class Calibration:
             ],
             "cgroup": self.cgroup,
             "cgroup_peak_bytes": self.cgroup_peak_bytes,
+            "cgroup_working_set_bytes": self.cgroup_working_set_bytes,
+            "cgroup_gpu_bytes": self.cgroup_gpu_bytes,
+            "gpu_problem": self.gpu_problem,
             "recommended_charge_bytes": self.recommended_charge_bytes,
         }
 
@@ -243,6 +258,7 @@ def calibrate(
     gpus: GpuMemoryProbe | None = None,
     cgroup: str | None = None,
     cgroups: CgroupV2Probe | None = None,
+    shared_gpus: SharedGpuUsage | None = None,
     configured: Topology | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Calibration:
@@ -250,8 +266,11 @@ def calibrate(
 
     * Floor per pool: the static recommendation, raised to cover twice the
       observed availability swing (background churn) plus 256 MiB.
-    * Charge for ``cgroup``: observed peak (``memory.peak`` if present, else the
-      max of ``memory.current`` samples) plus 10%, rounded up to whole MiB.
+    * Charge for ``cgroup``: the highest sample of what a sweep would attribute
+      to it (working set plus unified-memory GPU allocations of its processes)
+      plus 10%, rounded up to whole MiB. ``memory.peak`` is not used: it includes
+      page cache, misses GPU memory, and peaked at an unknown moment, so it can
+      neither replace nor be added to a sample.
     """
     if samples < 1 or not math.isfinite(interval_s) or interval_s < 0:
         raise ValueError("samples must be >= 1 and interval_s finite and >= 0")
@@ -262,7 +281,12 @@ def calibrate(
         gpus = AllGpus()
     avail: dict[str, list[int]] = {p.id: [] for p in topology.pools}
     psi: list[float] = []
-    current: list[int] = []
+    seen_use: list[tuple[int, int]] = []  # (working set, GPU) of each sample
+    gpu_problem: str | None = None
+    groups = cgroups or CgroupV2Probe()
+    if cgroup is not None and shared_gpus is None:
+        nvidia = NvmlProbe()
+        shared_gpus = SharedGpuUsage(nvidia, nvidia, groups.group_of_pid)
     for i in range(samples):
         free = meminfo.read_meminfo().mem_available
         cards = gpus.read_gpu_memory() if gpus is not None else ()
@@ -276,9 +300,11 @@ def calibrate(
                 avail[pool.id].append(min(free, pool.capacity_bytes))
         with suppress(BallastError):
             psi.append(pressure.read_memory_pressure().some.avg10)
-        if cgroup is not None:
-            probe = cgroups or CgroupV2Probe()
-            current.append(probe.read_memory_current(cgroup))
+        if cgroup is not None and shared_gpus is not None:
+            on_gpu = shared_gpus.read()
+            gpu_problem = gpu_problem or on_gpu.problem
+            working_set = groups.read_scope_memory(cgroup).working_set
+            seen_use.append((working_set, on_gpu.scope_bytes(cgroup)))
         if i + 1 < samples:
             sleep(interval_s)
     pools = []
@@ -302,13 +328,8 @@ def calibrate(
                 recommended_floor_bytes=recommended,
             )
         )
-    peak: int | None = None
-    if cgroup is not None:
-        probe = cgroups or CgroupV2Probe()
-        peak = max(current)
-        peak_file = probe.path(cgroup) / "memory.peak"
-        with suppress(OSError, ValueError, IndexError):
-            peak = max(peak, int(Path(peak_file).read_text(encoding="ascii").split()[0]))
+    top = max(seen_use, key=sum) if seen_use else None
+    peak = None if top is None else sum(top)
     return Calibration(
         samples=samples,
         interval_s=interval_s,
@@ -316,5 +337,8 @@ def calibrate(
         psi_some_avg10_max=max(psi) if psi else None,
         cgroup=cgroup,
         cgroup_peak_bytes=peak,
+        cgroup_working_set_bytes=None if top is None else top[0],
+        cgroup_gpu_bytes=None if top is None else top[1],
+        gpu_problem=gpu_problem,
         recommended_charge_bytes=None if peak is None else _round_up_mib(peak * 11 // 10),
     )

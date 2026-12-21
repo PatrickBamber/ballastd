@@ -21,12 +21,13 @@ from pydantic import (
 )
 from pydantic.types import Strict
 
-from ballastd.lease import TimerRequest
+from ballastd.lease import BootId, CgroupPath, Pid, TimerRequest
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
 from ballastd.readiness import ReadinessProbe
 from ballastd.reservation import (
     DEFAULT_RESERVATION_TTL_S,
+    Attribution,
     ReservationLabel,
     ReservationTtl,
 )
@@ -74,6 +75,7 @@ __all__ = [
     "ReleaseBody",
     "ReleaseRequest",
     "RenewRequest",
+    "ReservationAttributeBody",
     "ReservationOwnerBody",
     "ReservationReleaseArgs",
     "ReservationRenewArgs",
@@ -174,6 +176,20 @@ class ReserveRequest(StrictModel):
     label: ReservationLabel | None = None
     evict: StrictBool = True
     """Stop lower-priority evictable workloads if the pool is short (never pinned ones)."""
+    cgroup: CgroupPath | None = None
+    """The cgroup v2 scope whose processes use this memory (at most one of ``cgroup``
+    and ``pid``). The reservation then owes only what that scope does not use yet;
+    with neither it is held in full for its whole life."""
+    pid: Pid | None = None
+    """The one process (not its children) that uses this memory."""
+    boot_id: BootId | None = None
+    """Boot id of the host ``cgroup``/``pid`` was read on; refused if it is not the daemon's."""
+
+    @model_validator(mode="after")
+    def _one_target(self) -> Self:
+        if self.cgroup is not None and self.pid is not None:
+            raise ValueError("give at most one of `cgroup` and `pid`")
+        return self
 
     @model_validator(mode="after")
     def _one_amount(self) -> Self:
@@ -201,6 +217,21 @@ class ReservationRenewBody(StrictModel):
     owner: Identifier
     ttl_s: ReservationTtl | None = None
     """New lifetime from now (default: the reservation's current TTL)."""
+
+
+class ReservationAttributeBody(StrictModel):
+    """Body of ``POST /reservations/{reservation_id}/attribution``."""
+
+    owner: Identifier
+    cgroup: CgroupPath | None = None
+    pid: Pid | None = None
+    boot_id: BootId | None = None
+
+    @model_validator(mode="after")
+    def _one_target(self) -> Self:
+        if (self.cgroup is None) == (self.pid is None):
+            raise ValueError("give exactly one of `cgroup` and `pid`")
+        return self
 
 
 class ReservationOwnerBody(StrictModel):
@@ -272,21 +303,28 @@ class PoolHeadroomView(StrictModel):
     """Physical size of the pool (``None`` only from daemons before 0.2.0)."""
     floor_bytes: ByteCount
     observed_available_bytes: ByteCount | None
+    """``MemAvailable`` (or free VRAM) in the last sweep: running jobs already used the rest."""
     release_credit_bytes: ByteCount
     debt_bytes: ByteCount
     """Outstanding workload charges."""
     observed_headroom_bytes: SignedBytes | None = None
     """``observed_available + release_credit - debt``: before reservations, telemetry only."""
     headroom_bytes: SignedBytes | None
-    """Conservative admission bound: ``observed_headroom_bytes - reserved_bytes``.
+    """What every admission uses: ``observed_headroom_bytes - reservation_debt_bytes``.
 
-    Reservations are unattributed, so they are held in full even once their
-    memory is in use. Unclamped: negative means the pool is overcommitted."""
+    Exact while ``unattributed_reserved_bytes`` is 0 and every reservation is measured,
+    else a lower bound. Unclamped: negative means the pool is overcommitted."""
     admissible_bytes: SignedBytes | None = None
     """``headroom_bytes - floor_bytes``: largest new charge that fits without eviction
     (unclamped: negative means headroom is below the floor)."""
     reserved_bytes: ByteCount = 0
-    """Held by active memory reservations (already subtracted from ``headroom_bytes``)."""
+    """Nominal size of all active memory reservations."""
+    reservation_debt_bytes: ByteCount | None = None
+    """The part of ``reserved_bytes`` not in use yet, as far as that can be measured. This
+    is what ``headroom_bytes`` subtracts."""
+    unattributed_reserved_bytes: ByteCount | None = None
+    """The part of ``reserved_bytes`` without a cgroup or PID: always owed in full, so once
+    its job allocates, that memory is counted twice."""
 
     @classmethod
     def from_ledger(cls, ph: PoolHeadroom, kind: PoolKind) -> PoolHeadroomView:
@@ -302,6 +340,8 @@ class PoolHeadroomView(StrictModel):
             headroom_bytes=ph.headroom,
             admissible_bytes=ph.admissible,
             reserved_bytes=ph.reserved,
+            reservation_debt_bytes=ph.reservation_debt,
+            unattributed_reserved_bytes=ph.unattributed,
         )
 
 
@@ -368,6 +408,14 @@ class ReservationView(StrictModel):
     expires_at_ns: TimestampNs
     """Daemon monotonic clock; use ``expires_in_s`` for a relative deadline."""
     expires_in_s: StrictFloat
+    attribution: Attribution = "unattributed"
+    """``cgroup`` or ``pid``: its usage is measured. ``unattributed``: held in full."""
+    cgroup: CgroupPath | None = None
+    pid: Pid | None = None
+    usage_bytes: ByteCount | None = None
+    """Used by its target in the last sweep (``None``: unattributed or not measured)."""
+    debt_bytes: ByteCount | None = None
+    """What it still withholds from headroom: ``max(0, bytes - usage_bytes)``."""
 
 
 class ReserveResponse(StrictModel):
@@ -425,6 +473,14 @@ class StatusResponse(StrictModel):
     """What startup crash recovery did."""
     reservations: tuple[ReservationView, ...] = ()
     """Active memory reservations (their bytes are each pool's ``reserved_bytes``)."""
+    last_sweep_at: NonEmptyStr | None = None
+    """When the figures above were observed (UTC, ISO 8601)."""
+    last_sweep_age_s: Annotated[float, Strict(), Field(ge=0)] | None = None
+    last_sweep_error: StrictStr | None = None
+    """Why the most recent background sweep failed (``None``: it succeeded). The figures
+    are then those of the last good one."""
+    sweep_stale: StrictBool = False
+    """The last good sweep is too old to trust (``/ready`` fails as well)."""
 
 
 class AcquireResponse(StrictModel):

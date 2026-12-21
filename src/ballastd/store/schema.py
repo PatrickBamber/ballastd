@@ -1,4 +1,4 @@
-"""SQLite schema for ``ballastd.db`` (schema version 3).
+"""SQLite schema for ``ballastd.db`` (schema version 4).
 
 Bump :data:`SCHEMA_VERSION` for any change and add an explicit migration; an
 unknown version is never opened. On open, the stored schema must match these
@@ -27,7 +27,7 @@ DB_FILENAME = "ballastd.db"
 #: ``PRAGMA application_id``: ASCII "BLST". Distinguishes our files from other SQLite DBs.
 APPLICATION_ID = 0x424C5354
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _STATES = ", ".join(f"'{s.value}'" for s in WorkloadState)
 
@@ -73,6 +73,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     ) STRICT
     """,
     # v3: pool-level memory reservations for work ballastd does not launch.
+    # v4: ``target_*``, the cgroup or the process that uses the reservation (neither: unknown).
     """
     CREATE TABLE reservations (
         reservation_id  TEXT    PRIMARY KEY NOT NULL,
@@ -85,7 +86,13 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at_ns   INTEGER NOT NULL CHECK (created_at_ns >= 0),
         renewed_at_ns   INTEGER NOT NULL CHECK (renewed_at_ns >= created_at_ns),
         expires_at_ns   INTEGER NOT NULL CHECK (expires_at_ns > renewed_at_ns),
-        revision        INTEGER NOT NULL CHECK (revision >= 0)
+        revision        INTEGER NOT NULL CHECK (revision >= 0),
+        target_cgroup   TEXT,
+        target_pid      INTEGER CHECK (
+                            target_pid IS NULL OR (target_pid > 0 AND target_pid <= 4194304)),
+        target_start    INTEGER CHECK (target_start IS NULL OR target_start >= 0),
+        CHECK ((target_pid IS NULL) = (target_start IS NULL)
+               AND (target_cgroup IS NULL OR target_pid IS NULL))
     ) STRICT
     """,
 )

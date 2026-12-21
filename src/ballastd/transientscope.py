@@ -1,0 +1,86 @@
+"""Run a command in its own transient cgroup scope (``systemd-run --user --scope``).
+
+``ballast reserve SIZE -- CMD`` uses this so the daemon can tell CMD's memory
+from everyone else's. With ``--scope`` systemd-run moves *itself* into the new
+scope and then execs CMD, so the process we started, its PID, its standard
+streams, its environment and the signals we send all stay those of CMD.
+
+A user manager is not always there (containers, ``sudo``, minimal hosts, macOS).
+:func:`scope_prefix` finds out by running ``true`` in a scope first, because a
+systemd-run that failed later could not be told from a CMD that failed.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import time
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+
+from ballastd import hostos
+from ballastd.delegation import parse_proc_cgroup
+from ballastd.errors import ConfigError
+
+__all__ = ["new_unit", "scope_prefix", "wait_for_scope"]
+
+Runner = Callable[..., "subprocess.CompletedProcess[str]"]
+
+_BASE = ("systemd-run", "--user", "--scope", "--quiet", "--collect")
+#: systemd >= 254; without it a ``$`` in CMD's argv may be expanded some day.
+_LITERAL = "--expand-environment=no"
+_CHECK_TIMEOUT_S = 5.0
+
+
+def new_unit() -> str:
+    """A unit name nobody else uses (without the ``.scope`` suffix)."""
+    return f"ballast-reserve-{uuid.uuid4().hex}"
+
+
+def scope_prefix(unit: str, *, runner: Runner = subprocess.run) -> tuple[str, ...] | None:
+    """The argv to put before a command so that it runs in ``<unit>.scope``.
+
+    ``None`` if this user cannot create transient scopes here.
+    """
+    if not hostos.is_linux():
+        return None
+    for options in ((*_BASE, _LITERAL), _BASE):
+        check = [*options, f"--unit={new_unit()}", "--", "true"]
+        try:
+            result = runner(
+                check,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=_CHECK_TIMEOUT_S,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode == 0:
+            return (*options, f"--unit={unit}", "--")
+    return None
+
+
+def wait_for_scope(
+    pid: int,
+    unit: str,
+    running: Callable[[], bool],
+    *,
+    timeout_s: float = 5.0,
+    proc_root: Path = Path("/proc"),
+) -> str | None:
+    """The cgroup path of ``<unit>.scope`` once ``pid`` is in it.
+
+    ``None`` if the process ended first or did not get there in time.
+    """
+    deadline = time.monotonic() + timeout_s
+    while running() and time.monotonic() < deadline:
+        try:
+            group = parse_proc_cgroup((proc_root / str(pid) / "cgroup").read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ConfigError):
+            return None
+        if group.rpartition("/")[2] == f"{unit}.scope":
+            return group
+        time.sleep(0.01)
+    return None

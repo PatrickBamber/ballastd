@@ -15,10 +15,7 @@ concurrency:
 jobs:
   ci:
     name: Test & Build (Python ${{ matrix.python-version }})
-    # Private repository: self-hosted runner. Switch back to `ubuntu-latest` when public.
-    # Fork PRs never run on the self-hosted runner, even if visibility changes first.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, spark]
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -56,10 +53,7 @@ jobs:
 
   formal:
     name: TLA+ Model Check (TLC)
-    # Private repository: self-hosted runner. Switch back to `ubuntu-latest` when public.
-    # Fork PRs never run on the self-hosted runner, even if visibility changes first.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, spark]
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout

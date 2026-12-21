@@ -19,10 +19,10 @@ Rules:
   uninitialised (``user_version = 0``), future or unknown versions raise a
   :class:`~ballastd.errors.StateStoreError`.
 
-To add schema v4: v3 is already frozen here (``_V3_STATEMENTS``; a test pins
-it to the live schema while ``SCHEMA_VERSION == 3``). Put the new statements in
+To add schema v5: v4 is already frozen here (``_V4_STATEMENTS``; a test pins
+it to the live schema while ``SCHEMA_VERSION == 4``). Put the new statements in
 :mod:`ballastd.store.schema`, bump ``SCHEMA_VERSION`` and append
-``Migration(3, 4, ...)`` to :data:`MIGRATIONS`, with its DDL written literally
+``Migration(4, 5, ...)`` to :data:`MIGRATIONS`, with its DDL written literally
 in the step (never derived from the live schema).
 """
 
@@ -160,8 +160,8 @@ _V2_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
-#: The ``reservations`` table exactly as schema v3 released it. Never edit: a
-#: future v4 changes it in its own migration step, after ``_v2_to_v3`` ran.
+#: The ``reservations`` table exactly as schema v3 released it. Never edit:
+#: v4 changes it in its own migration step, after ``_v2_to_v3`` ran.
 _V3_RESERVATIONS = """
     CREATE TABLE reservations (
         reservation_id  TEXT    PRIMARY KEY NOT NULL,
@@ -181,12 +181,39 @@ _V3_RESERVATIONS = """
 #: Schema v3 exactly as released (v2 + reservations). Never edit.
 _V3_STATEMENTS: tuple[str, ...] = (*_V2_STATEMENTS, _V3_RESERVATIONS)
 
+#: The ``reservations`` table exactly as schema v4 released it (adds ``target_*``). Never edit.
+_V4_RESERVATIONS = """
+    CREATE TABLE reservations (
+        reservation_id  TEXT    PRIMARY KEY NOT NULL,
+        pool_id         TEXT    NOT NULL,
+        bytes           INTEGER NOT NULL CHECK (bytes > 0),
+        owner           TEXT    NOT NULL,
+        label           TEXT,
+        boot_id         TEXT    NOT NULL,
+        ttl_s           REAL    NOT NULL CHECK (ttl_s >= 0.001),
+        created_at_ns   INTEGER NOT NULL CHECK (created_at_ns >= 0),
+        renewed_at_ns   INTEGER NOT NULL CHECK (renewed_at_ns >= created_at_ns),
+        expires_at_ns   INTEGER NOT NULL CHECK (expires_at_ns > renewed_at_ns),
+        revision        INTEGER NOT NULL CHECK (revision >= 0),
+        target_cgroup   TEXT,
+        target_pid      INTEGER CHECK (
+                            target_pid IS NULL OR (target_pid > 0 AND target_pid <= 4194304)),
+        target_start    INTEGER CHECK (target_start IS NULL OR target_start >= 0),
+        CHECK ((target_pid IS NULL) = (target_start IS NULL)
+               AND (target_cgroup IS NULL OR target_pid IS NULL))
+    ) STRICT
+    """
+
+#: Schema v4 exactly as released (v3 + reservation targets). Never edit.
+_V4_STATEMENTS: tuple[str, ...] = (*_V2_STATEMENTS, _V4_RESERVATIONS)
+
 #: The exact schema statements of every version this build can read or produce.
-#: (When v4 lands, keep 3 -> ``_V3_STATEMENTS`` and add ``4: SCHEMA_STATEMENTS``.)
+#: (When v5 lands, keep 4 -> ``_V4_STATEMENTS`` and add ``5: SCHEMA_STATEMENTS``.)
 SCHEMA_SNAPSHOTS: Mapping[int, tuple[str, ...]] = {
     1: _V1_STATEMENTS,
     2: _V2_STATEMENTS,
     3: _V3_STATEMENTS,
+    4: _V4_STATEMENTS,
     SCHEMA_VERSION: SCHEMA_STATEMENTS,
 }
 
@@ -272,10 +299,25 @@ def _v2_to_v3(conn: sqlite3.Connection) -> None:
     conn.execute(_V3_RESERVATIONS)
 
 
+def _v3_to_v4(conn: sqlite3.Connection) -> None:
+    """v3 -> v4: reservations may name a target; existing ones stay unattributed."""
+    columns = (
+        "reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s, created_at_ns,"
+        " renewed_at_ns, expires_at_ns, revision"
+    )
+    conn.execute("ALTER TABLE reservations RENAME TO v3_reservations")
+    conn.execute(_V4_RESERVATIONS)
+    conn.execute(
+        f"INSERT INTO reservations ({columns}) SELECT {columns} FROM v3_reservations"  # noqa: S608
+    )
+    conn.execute("DROP TABLE v3_reservations")
+
+
 #: Every known step, in order. Append only.
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 2, "owners on workloads, armed leases with revisions", _v1_to_v2),
     Migration(2, 3, "memory reservations", _v2_to_v3),
+    Migration(3, 4, "reservation attribution targets", _v3_to_v4),
 )
 
 

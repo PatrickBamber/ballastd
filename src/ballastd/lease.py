@@ -40,7 +40,9 @@ __all__ = [
     "BootId",
     "CgroupPath",
     "Lease",
+    "Pid",
     "ProcessIdentity",
+    "StartTimeTicks",
     "TimerChoice",
     "TimerRequest",
     "arm",
@@ -105,6 +107,11 @@ BootId = Annotated[str, Strict(), AfterValidator(_validate_boot_id)]
 CgroupPath = Annotated[str, Strict(), Field(max_length=4096), AfterValidator(validate_cgroup_path)]
 
 
+Pid = Annotated[int, Strict(), Field(gt=0, le=_PID_MAX)]
+#: Field 22 of ``/proc/<pid>/stat``; with the boot id it tells apart PID reuse.
+StartTimeTicks = Annotated[int, Strict(), Field(ge=0, le=MAX_BYTES)]
+
+
 class ProcessIdentity(StrictModel):
     """Identity of a launched workload process that survives PID reuse.
 
@@ -116,8 +123,8 @@ class ProcessIdentity(StrictModel):
     """
 
     boot_id: BootId
-    pid: Annotated[int, Strict(), Field(gt=0, le=_PID_MAX)]
-    start_time_ticks: Annotated[int, Strict(), Field(ge=0, le=MAX_BYTES)]
+    pid: Pid
+    start_time_ticks: StartTimeTicks
     cgroup_path: CgroupPath
 
     def same_process(self, other: ProcessIdentity) -> bool:
