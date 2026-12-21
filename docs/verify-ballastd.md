@@ -104,7 +104,28 @@ ballast doctor --json --config "$WORK/detected.toml"
 memory/GPU, PSI, cgroup v2, dmem, delegation and config checks, exits `0`
 (no failures) or `1`, and writes nothing.
 
-## 6. Clean up
+## 6. Onboarding without host changes
+
+```sh
+ballast init --detect -o "$WORK/onboard/ballastd.toml"
+ballast doctor --json --config "$WORK/onboard/ballastd.toml" | jq '.checks[] | select(.name == "cgroup_delegation")'
+ballast service print --config "$WORK/onboard/ballastd.toml" > "$WORK/ballastd.service"
+systemd-analyze verify "$WORK/ballastd.service"
+ballast service install --dry-run --json --config "$WORK/onboard/ballastd.toml"
+ballast service print --platform launchd --config "$WORK/onboard/ballastd.toml" | plutil -lint - 2>/dev/null || true
+ballast mcp config --client codex --transport streamable-http
+```
+
+On a host with systemd user delegation, `init --detect` writes
+`cgroup_parent = "auto"` and `doctor` reports `cgroup_delegation: ok` for
+`…/app.slice/ballastd.service/workloads`. The unit has `Delegate=yes`,
+`DelegateSubgroup=supervisor` and `KillMode=process`, and `systemd-analyze
+verify` accepts it. The dry run reports `"written": false` and lists the
+`systemctl --user` commands without running them. The launchd plist parses,
+using `plutil` on macOS. The MCP snippet references `BALLASTD_TOKEN` and never
+contains a token value.
+
+## 7. Clean up
 
 ```sh
 kill %1 %2 2>/dev/null; pkill -f ballast-verify; rm -rf "$WORK"

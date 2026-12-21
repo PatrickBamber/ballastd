@@ -48,7 +48,8 @@ from ballastd.client import (
     DaemonUnreachable,
     quote_segment,
 )
-from ballastd.config import DaemonConfig, load_config
+from ballastd.config import DaemonConfig, DriverKind, load_config
+from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, StateStoreError
 from ballastd.store import StateStore
 
@@ -141,9 +142,9 @@ def client_options(func: _F) -> _F:
     )
     @click.option(
         "--token",
-        envvar="BALLAST_TOKEN",
+        envvar=["BALLAST_TOKEN", "BALLASTD_TOKEN"],
         default=None,
-        help="Bearer token (env BALLAST_TOKEN; prefer the env var over the flag).",
+        help="Bearer token (env BALLAST_TOKEN or BALLASTD_TOKEN; prefer env over the flag).",
     )
     @click.option("--timeout", type=float, default=600.0, show_default=True, help="Seconds.")
     @wraps(func)
@@ -236,7 +237,11 @@ def serve(
     if demo and fake:
         _fail(EXIT_INVALID, "invalid_argument", "--demo and --fake are mutually exclusive")
     cfg = _load_config_or_exit(config_path)
-    driver = "demo" if demo else "fake" if fake else cfg.daemon.driver
+    driver: DriverKind = "demo" if demo else "fake" if fake else cfg.daemon.driver
+    try:
+        cfg = resolve_config_cgroups(cfg, driver)
+    except ConfigError as exc:
+        _fail(EXIT_INVALID, exc.code, str(exc))
     socket_path = uds or (Path(cfg.api.uds) if cfg.api.uds else None)
     if no_tcp and socket_path is None:
         _fail(EXIT_INVALID, "invalid_argument", "--no-tcp requires --uds")
@@ -265,9 +270,10 @@ def serve(
         if settings.uds is not None:
             where.append(f"unix:{settings.uds}")
         auth_state = "bearer auth" if auth.enabled else "no auth (loopback only)"
+        scopes = f", cgroup_parent={cfg.daemon.cgroup_parent}" if driver == "process" else ""
         click.echo(
             f"ballastd {__version__} listening on {', '.join(where)} "
-            f"(driver={driver}, {auth_state})",
+            f"(driver={driver}{scopes}, {auth_state})",
             err=True,
         )
 
@@ -640,6 +646,7 @@ def init(
     sys_root: Path,
 ) -> None:
     """Generate a starter ballastd.toml (validated before it is written)."""
+    from ballastd.delegation import user_delegation_available  # noqa: PLC0415
     from ballastd.hostsetup import detected_config, render_config  # noqa: PLC0415
     from ballastd.probes import HardwareDetector  # noqa: PLC0415
     from ballastd.topology import Topology  # noqa: PLC0415
@@ -649,7 +656,15 @@ def init(
     try:
         if detect:
             report = HardwareDetector(proc_root, sys_root).detect()
-            text = detected_config(report, state_dir=state_dir, driver=driver)
+            delegated = report.cgroup_v2 and user_delegation_available(
+                sys_root / "fs/cgroup", os.getuid()
+            )
+            text = detected_config(
+                report,
+                state_dir=state_dir,
+                driver=driver,
+                cgroup_parent="auto" if delegated and driver == "process" else None,
+            )
         else:
             text = render_config(
                 Topology.unified(capacity_bytes=64 * _GIB, floor_bytes=0),
@@ -666,13 +681,21 @@ def init(
         click.echo(text, nl=False)
         return
     mode = "w" if force else "x"
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with output.open(mode, encoding="utf-8") as fh:
         fh.write(text)
     click.echo(f"wrote {output}", err=True)
 
 
 @main.command()
-@click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    envvar="BALLASTD_CONFIG",
+    default=None,
+    help="Also check this ballastd.toml, incl. its cgroup_parent (env BALLASTD_CONFIG).",
+)
 @click.option("--state", "state_path", type=click.Path(path_type=Path), default=None)
 @click.option("--proc-root", type=click.Path(path_type=Path), default=Path("/proc"), hidden=True)
 @click.option("--sys-root", type=click.Path(path_type=Path), default=Path("/sys"), hidden=True)
@@ -765,7 +788,7 @@ def calibrate(
 # -- mcp -------------------------------------------------------------------------------
 
 
-@main.command()
+@main.group(invoke_without_command=True)
 @click.option(
     "--transport",
     type=click.Choice(["stdio", "streamable-http"]),
@@ -789,8 +812,11 @@ def mcp(
 ) -> None:
     """MCP server for agents; tools proxy to the running daemon.
 
-    The daemon also serves MCP itself at /mcp (streamable HTTP).
+    The daemon also serves MCP itself at /mcp (streamable HTTP). Run
+    `ballast mcp config --client ...` for a client configuration snippet.
     """
+    if click.get_current_context().invoked_subcommand is not None:
+        return
     from ballastd.mcp.backends import RemoteBackend  # noqa: PLC0415
     from ballastd.mcp.server import McpServer  # noqa: PLC0415
     from ballastd.mcp.transports import create_mcp_app, run_stdio  # noqa: PLC0415
@@ -818,6 +844,324 @@ def mcp(
         access_log=False,
         server_header=False,
     )
+
+
+@mcp.command("config")
+@click.option(
+    "--client",
+    "mcp_client",
+    type=click.Choice(["claude-code", "codex", "cursor", "generic"]),
+    default="generic",
+    show_default=True,
+    help="MCP client to configure.",
+)
+@click.option(
+    "--transport",
+    type=click.Choice(["stdio", "streamable-http"]),
+    default="stdio",
+    show_default=True,
+    help="stdio: spawn `ballast mcp`; streamable-http: connect to the daemon's /mcp.",
+)
+@click.option(
+    "--url",
+    envvar="BALLAST_URL",
+    default=DEFAULT_URL,
+    show_default=True,
+    help="Daemon base URL (env BALLAST_URL).",
+)
+@click.option("--name", default="ballastd", show_default=True, help="Server name in the client.")
+@click.option(
+    "--token-env",
+    default="BALLASTD_TOKEN",
+    show_default=True,
+    help="Env var the client reads the bearer token from (never written into the snippet).",
+)
+@click.option("--no-token", is_flag=True, help="Omit auth (loopback daemon without tokens).")
+@click.option(
+    "--executable",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="ballast executable for stdio (default: this installation's, else `ballast`).",
+)
+@json_option
+def mcp_config(
+    mcp_client: str,
+    transport: str,
+    url: str,
+    name: str,
+    token_env: str,
+    no_token: bool,
+    executable: Path | None,
+    as_json: bool,
+) -> None:
+    """Print an MCP client config snippet for ballastd (writes nothing)."""
+    from ballastd.mcp.clientconfig import render_snippet  # noqa: PLC0415
+    from ballastd.service import ServiceError, resolve_executable  # noqa: PLC0415
+
+    try:
+        exe = str(resolve_executable(executable))
+    except ServiceError:
+        exe = "ballast"
+    try:
+        snippet = render_snippet(
+            mcp_client,  # type: ignore[arg-type]  # constrained by click.Choice
+            transport,  # type: ignore[arg-type]
+            executable=exe,
+            url=url,
+            name=name,
+            token_env=None if no_token else token_env,
+        )
+    except ValueError as exc:
+        _fail(EXIT_INVALID, "invalid_argument", str(exc), as_json=as_json)
+    if as_json:
+        _emit(True, snippet.to_json(), str)
+        return
+    click.echo(snippet.content, nl=False)
+    click.echo(f"# add to: {snippet.where}", err=True)
+
+
+# -- service ---------------------------------------------------------------------------
+
+
+_SCOPE = click.option(
+    "--scope",
+    type=click.Choice(["user", "system"]),
+    default="user",
+    show_default=True,
+    help="user: per-user service (no root); system: system-wide (root).",
+)
+_PLATFORM = click.option(
+    "--platform",
+    "platform_name",
+    type=click.Choice(["auto", "systemd", "launchd"]),
+    default="auto",
+    show_default=True,
+    help="Service manager (auto: systemd on Linux, launchd on macOS).",
+)
+
+
+def _service_fail(exc: Exception, as_json: bool) -> NoReturn:
+    from ballastd.service import ServiceError  # noqa: PLC0415
+
+    invalid = isinstance(exc, ServiceError) and exc.invalid
+    code = "invalid_argument" if invalid else "service_failed"
+    _fail(EXIT_INVALID if invalid else EXIT_FAILED, code, str(exc), as_json=as_json)
+
+
+def _human_service(data: dict[str, Any]) -> str:
+    verb = "would write" if data["dry_run"] else "wrote" if data["written"] else "unit"
+    if data["removed"]:
+        verb = "removed"
+    lines = [f"{data['platform']} ({data['scope']}): {verb} {data['path']}"]
+    prefix = "would run" if data["dry_run"] else "ran"
+    lines += [f"  {prefix}: {' '.join(cmd)}" for cmd in data["commands"]]
+    lines += [f"  {k}: {v}" for k, v in sorted(data.get("state", {}).items())]
+    lines += [f"note: {n}" for n in data["notes"]]
+    return "\n".join(lines)
+
+
+def _service_spec(
+    platform_name: str,
+    scope: str,
+    config_path: Path | None,
+    host: str | None,
+    port: int | None,
+    executable: Path | None,
+    env_file: Path | None,
+) -> tuple[Any, Any]:
+    from ballastd.service import ServiceSpec, resolve_executable, service_paths  # noqa: PLC0415
+    from ballastd.service import resolve_platform as pick  # noqa: PLC0415
+
+    platform = pick(platform_name)
+    paths = service_paths(platform, scope)  # type: ignore[arg-type]  # click.Choice
+    config = (config_path or paths.config).expanduser()
+    spec = ServiceSpec(
+        platform=platform,
+        scope=scope,  # type: ignore[arg-type]
+        executable=resolve_executable(executable),
+        config=config if config.is_absolute() else config.absolute(),
+        env_file=(env_file or paths.env_file) if platform == "systemd" else None,
+        log_dir=paths.log_dir,
+        host=host,
+        port=port,
+    )
+    return spec, paths
+
+
+def _service_options(func: _F) -> _F:
+    for option in reversed(
+        (
+            _SCOPE,
+            _PLATFORM,
+            click.option(
+                "--config",
+                "config_path",
+                type=click.Path(path_type=Path),
+                envvar="BALLASTD_CONFIG",
+                default=None,
+                help="ballastd.toml for the service (default: ~/.config/ballastd/ballastd.toml, "
+                "or /etc/ballastd/ballastd.toml for --scope system; env BALLASTD_CONFIG).",
+            ),
+            click.option("--host", default=None, help="Override the config's bind address."),
+            click.option(
+                "--port", type=click.IntRange(0, 65535), default=None, help="Override the port."
+            ),
+            click.option(
+                "--executable",
+                type=click.Path(path_type=Path),
+                default=None,
+                help="ballast executable to run (default: this installation's).",
+            ),
+            click.option(
+                "--env-file",
+                type=click.Path(path_type=Path),
+                default=None,
+                help="systemd EnvironmentFile for bearer tokens (optional file; default "
+                "next to the default config).",
+            ),
+        )
+    ):
+        func = option(func)
+    return func
+
+
+@main.group()
+def service() -> None:
+    """Run the daemon as a systemd (Linux) or launchd (macOS) service."""
+
+
+@service.command("print")
+@_service_options
+def service_print(
+    scope: str,
+    platform_name: str,
+    config_path: Path | None,
+    host: str | None,
+    port: int | None,
+    executable: Path | None,
+    env_file: Path | None,
+) -> None:
+    """Print the unit file / plist that `install` would write (touches nothing)."""
+    from ballastd.service import ServiceError, render  # noqa: PLC0415
+
+    try:
+        spec, _ = _service_spec(platform_name, scope, config_path, host, port, executable, env_file)
+        data = render(spec)
+    except ServiceError as exc:
+        _service_fail(exc, False)
+    click.echo(data.decode("utf-8"), nl=False)
+
+
+@service.command("install")
+@_service_options
+@click.option("--enable/--no-enable", default=True, show_default=True, help="Start at login/boot.")
+@click.option("--start/--no-start", default=True, show_default=True, help="(Re)start it now.")
+@click.option("--dry-run", is_flag=True, help="Show what would be written and run; change nothing.")
+@click.option("--force", is_flag=True, help="Replace a unit file not generated by ballast.")
+@json_option
+def service_install(
+    scope: str,
+    platform_name: str,
+    config_path: Path | None,
+    host: str | None,
+    port: int | None,
+    executable: Path | None,
+    env_file: Path | None,
+    enable: bool,
+    start: bool,
+    dry_run: bool,
+    force: bool,
+    as_json: bool,
+) -> None:
+    """Install (or update) and start the ballastd service.
+
+    The config must exist and validate (unless --dry-run). With systemd the unit
+    sets Delegate=yes so `cgroup_parent = "auto"` works without root.
+    """
+    import getpass  # noqa: PLC0415
+
+    from ballastd import service as svc  # noqa: PLC0415
+
+    try:
+        spec, paths = _service_spec(
+            platform_name, scope, config_path, host, port, executable, env_file
+        )
+    except svc.ServiceError as exc:
+        _service_fail(exc, as_json)
+    notes: list[str] = []
+    if spec.config.is_file():
+        _load_config_or_exit(spec.config, as_json=as_json)
+    elif dry_run:
+        notes.append(f"{spec.config} does not exist yet: ballast init --detect -o {spec.config}")
+    else:
+        _fail(
+            EXIT_INVALID,
+            "config_missing",
+            f"{spec.config} does not exist; create it with: ballast init --detect -o {spec.config}",
+            as_json=as_json,
+        )
+    try:
+        user_name: str | None = getpass.getuser()
+    except (KeyError, OSError):
+        user_name = None
+    try:
+        report = svc.install(
+            spec,
+            paths.unit,
+            enable=enable,
+            start=start,
+            dry_run=dry_run,
+            force=force,
+            runner=svc.run_command,
+            user_name=user_name,
+        )
+    except (svc.ServiceError, OSError) as exc:
+        _service_fail(exc, as_json)
+    report.notes[:0] = notes
+    _emit(as_json, report.to_json(), lambda: _human_service(report.to_json()))
+
+
+@service.command("uninstall")
+@_SCOPE
+@_PLATFORM
+@click.option("--dry-run", is_flag=True, help="Show what would be removed and run.")
+@json_option
+def service_uninstall(scope: str, platform_name: str, dry_run: bool, as_json: bool) -> None:
+    """Stop, disable and remove the ballastd service."""
+    from ballastd import service as svc  # noqa: PLC0415
+
+    try:
+        platform = svc.resolve_platform(platform_name)
+        path = svc.service_paths(platform, scope).unit  # type: ignore[arg-type]
+        report = svc.uninstall(
+            platform,
+            scope,  # type: ignore[arg-type]
+            path,
+            dry_run=dry_run,
+            runner=svc.run_command,
+        )
+    except (svc.ServiceError, OSError) as exc:
+        _service_fail(exc, as_json)
+    _emit(as_json, report.to_json(), lambda: _human_service(report.to_json()))
+
+
+@service.command("status")
+@_SCOPE
+@_PLATFORM
+@json_option
+def service_status(scope: str, platform_name: str, as_json: bool) -> None:
+    """Is the service installed and running? Exits 1 if not running."""
+    from ballastd import service as svc  # noqa: PLC0415
+
+    try:
+        platform = svc.resolve_platform(platform_name)
+        path = svc.service_paths(platform, scope).unit  # type: ignore[arg-type]
+        report = svc.status(platform, scope, path, runner=svc.run_command)  # type: ignore[arg-type]
+    except svc.ServiceError as exc:
+        _service_fail(exc, as_json)
+    _emit(as_json, report.to_json(), lambda: _human_service(report.to_json()))
+    if not report.state.get("running"):
+        raise SystemExit(EXIT_FAILED)
 
 
 # -- offline checks --------------------------------------------------------------------

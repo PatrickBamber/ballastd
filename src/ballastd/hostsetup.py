@@ -69,6 +69,7 @@ def render_config(
     *,
     state_dir: str = "state",
     driver: str = "process",
+    cgroup_parent: str | None = None,
     header: Iterable[str] = (),
 ) -> str:
     """Render a starter ``ballastd.toml`` for ``topology`` with recommended floors."""
@@ -84,8 +85,23 @@ def render_config(
         "",
         "[daemon]",
         f"driver = {_toml_str(driver)}",
-        "",
     ]
+    if cgroup_parent == "auto":
+        lines += [
+            "# Workload scopes go in <service cgroup>/workloads, delegated by systemd when the",
+            "# daemon runs via `ballast service install` (Delegate=yes). Check: ballast doctor",
+            'cgroup_parent = "auto"',
+        ]
+    elif cgroup_parent is not None:
+        lines += [
+            "# Delegated cgroup v2 subtree (writable by the daemon's user) for workload scopes.",
+            f"cgroup_parent = {_toml_str(cgroup_parent)}",
+        ]
+    else:
+        lines += [
+            '# cgroup_parent = "auto"  # under `ballast service install` (systemd Delegate=yes)',
+        ]
+    lines.append("")
     for pool in topology.pools:
         floor = recommend_floor(pool)
         lines += [
