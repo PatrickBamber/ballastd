@@ -68,5 +68,28 @@ Current state: `0.1.0.dev0` (pre-release, in development).
 
 ### Fixed
 
+- Interrogate review of the Phase 1 install flow:
+  - `ballast service`: `--env-file` and log directories must be absolute
+    paths, and `--env-file` is refused for launchd. A `$` in the executable
+    path is no longer doubled (systemd never expands `argv[0]`). User units
+    no longer get `After=network-online.target`. Plists carry a generator
+    marker, so a hand-written plist with the same label counts as foreign.
+    They also set `AbandonProcessGroup`, and `--no-enable` now sets
+    `RunAtLoad` false.
+  - `uninstall` stops nothing when no unit is installed and never deletes a
+    foreign file or symlink. It keeps the unit and fails when deregistration
+    fails; "not loaded" counts as already removed.
+  - `install` checks platform and privileges before the config, and
+    `status` reports service-manager errors.
+  - `ballast mcp` builds its daemon client only when serving and has a
+    `--token-env` option, which stdio snippets pass on. Snippet URLs are
+    strictly validated, and rejected credentials are never echoed.
+  - `cgroup_parent = "auto"`: self-migration needs an exact, readable
+    `cgroup.procs` membership. The `workloads` child is prepared and verified.
+    Delegation checks require a writable slice for non-root users, and a
+    root doctor no longer reports OK without `/system.slice`.
+  - `serve` validates `--no-tcp`, tokens and bind safety before touching
+    cgroups.
+
 - The formal-action table in the orchestrator engine docstring now matches the
   actions in `formal/BallastdLedger.tla`, and a test keeps the two in sync.

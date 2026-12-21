@@ -44,7 +44,10 @@ available. `ballast service install` writes a user unit to
 `~/.config/systemd/user/ballastd.service` with `Delegate=yes` and
 `DelegateSubgroup=supervisor`. The daemon then runs in
 `<unit cgroup>/supervisor` and creates workload scopes under
-`<unit cgroup>/workloads`, so it doesn't need root. `ballast doctor` checks this
+`<unit cgroup>/workloads`, so it doesn't need root. `DelegateSubgroup=` needs
+systemd 254 or later. Older versions ignore it, and the daemon moves itself into
+`supervisor` at startup, but only if it is the only process in its cgroup;
+otherwise `serve` refuses to start. `ballast doctor` checks this
 subtree: before the service starts it checks the cgroup systemd will create,
 and inside the running daemon (`GET /doctor`) it checks the real subtree. If
 `auto` can't be resolved, for example because the daemon isn't running in a
@@ -62,9 +65,14 @@ Service details:
   unless you pass `--force`.
 - Bearer tokens, which non-loopback binds require, go in the optional
   `EnvironmentFile` `~/.config/ballastd/ballastd.env` (mode 0600), for
-  example `BALLASTD_MUTATE_TOKEN=...`. They are never written into the unit.
-- `KillMode=process`: stopping or restarting the service leaves running
-  workloads alone, and the next start adopts them through crash recovery.
+  example `BALLASTD_MUTATE_TOKEN=...`. Pick another file with `--env-file`
+  (systemd only). Tokens are never written into the unit.
+- `KillMode=process` (launchd: `AbandonProcessGroup`): stopping or
+  restarting the service leaves running workloads alone, and the next start
+  adopts them through crash recovery.
+- `uninstall` only stops and removes a unit or plist that `ballast`
+  generated. If none is installed it does nothing; if deregistration fails it
+  keeps the file and exits 1.
 
 macOS status: `ballast service --platform launchd` renders and installs a
 launchd LaunchAgent (`~/Library/LaunchAgents/dev.ballastd.daemon.plist`),
@@ -87,7 +95,9 @@ run on a real Mac yet, so macOS (including Apple Silicon) isn't supported.
   `get_status`, `plan_workload`, `acquire_lease`, `release_lease`, `doctor`.
   `ballast mcp config --client claude-code|codex|cursor|generic
   [--transport stdio|streamable-http]` prints a ready-to-paste client entry.
-  The entry refers to `BALLASTD_TOKEN` and never contains the secret.
+  The entry refers to `BALLASTD_TOKEN` (choose another with `--token-env`;
+  the stdio proxy receives the same `--token-env`) and never contains the
+  secret.
 
 ```sh
 ballast serve --config ballastd.toml          # foreground, instead of the service
