@@ -559,10 +559,11 @@ def test_late_readiness_is_rejected(store: StateStore) -> None:
 def test_pool_attribution_and_unknown_drainage() -> None:
     from ballastd.orchestrator.engine import attribute_usage  # noqa: PLC0415
     from ballastd.orchestrator.verify import ReleaseCheck  # noqa: PLC0415
+    from ballastd.probes.protocol import ScopeState  # noqa: PLC0415
 
     assert attribute_usage(UMA, {"gpu0": GIB}, {"host": 123}) == ({"gpu0": 123}, 0)
     assert attribute_usage(SPLIT, {"gpu0": GIB}, {"host": 123}) == ({}, 123)
-    assert not ReleaseCheck(False, None, False).verified
+    assert not ReleaseCheck(False, None, ScopeState.RELEASED).verified
 
 
 def test_gpu_usage_by_device_and_cgroup(monkeypatch: pytest.MonkeyPatch) -> None:

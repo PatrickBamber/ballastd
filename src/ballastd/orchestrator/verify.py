@@ -4,7 +4,11 @@ A workload's memory is released only when *all* of these agree:
 
 * the driver says the main process instance is not alive;
 * the driver says the workload's cgroup is drained (no orphaned children);
-* the cgroup probe says the cgroup is not populated.
+* the cgroup probe classifies the scope as
+  :attr:`~ballastd.probes.protocol.ScopeState.RELEASED` (no process and no
+  user pages left; a kernel-only residual is allowed) or
+  :attr:`~ballastd.probes.protocol.ScopeState.REMOVED` (directory confirmed
+  absent). ``POPULATED``, ``PINNED`` and every probe failure fail closed.
 
 The engine additionally requires a fresh probe sweep to attribute zero usage
 to the workload before it credits the memory back to the ledger, so neither
@@ -18,7 +22,7 @@ from dataclasses import dataclass
 from ballastd.drivers.protocol import Driver
 from ballastd.errors import BallastError
 from ballastd.lease import ProcessIdentity
-from ballastd.probes.protocol import CgroupProbe
+from ballastd.probes.protocol import CgroupProbe, ScopeState
 
 __all__ = ["ReleaseCheck", "ReleaseVerifier"]
 
@@ -29,13 +33,18 @@ class ReleaseCheck:
     """Main process alive per the driver (``None``: driver could not tell)."""
     drained: bool | None
     """Cgroup drained per the driver (``None``: the driver could not tell)."""
-    populated: bool | None
-    """Cgroup populated per the probe (``None``: probe failed)."""
+    scope: ScopeState | None
+    """What the scope still holds per the probe (``None``: probe failed)."""
 
     @property
     def verified(self) -> bool:
         """Every source positively agrees; any unknown answer fails closed."""
-        return self.alive is False and self.drained is True and self.populated is False
+        return (
+            self.alive is False
+            and self.drained is True
+            and self.scope is not None
+            and self.scope.released
+        )
 
 
 class ReleaseVerifier:
@@ -54,7 +63,7 @@ class ReleaseVerifier:
         except (BallastError, OSError):
             drained = None
         try:
-            populated: bool | None = self._cgroups.is_populated(process.cgroup_path)
+            scope: ScopeState | None = self._cgroups.scope_state(process.cgroup_path)
         except (BallastError, OSError):
-            populated = None
-        return ReleaseCheck(alive, drained, populated)
+            scope = None
+        return ReleaseCheck(alive, drained, scope)

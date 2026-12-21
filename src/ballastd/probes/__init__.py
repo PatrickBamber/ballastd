@@ -22,6 +22,7 @@ from ballastd.probes.protocol import (
     PressureStall,
     RefaultCounters,
     RefaultProbe,
+    ScopeState,
     WorkloadUsage,
     WorkloadUsageProbe,
 )
@@ -50,6 +51,7 @@ __all__ = [
     "RefaultCounters",
     "RefaultProbe",
     "RocmSysfsProbe",
+    "ScopeState",
     "WorkloadUsage",
     "WorkloadUsageProbe",
 ]

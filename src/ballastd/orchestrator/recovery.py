@@ -27,9 +27,13 @@ liveness unknown            never treated as dead: retried for
                             kept as is (the reaper re-checks it), a STARTING
                             row blocks recovery.
 dead main PID / STOPPING    stopped and drained (orphaned children are killed);
-                            credited only after verified release. If release
-                            cannot be verified the row stays STOPPING and keeps
-                            its charge, and the reaper retries.
+                            credited only after verified release. A dead
+                            process whose scope is empty (kernel-only residual)
+                            or confirmed removed is credited on the first
+                            check, without waiting out the stop grace period.
+                            If release cannot be verified the row stays
+                            STOPPING and keeps its charge, and the reaper
+                            retries.
 ==========================  ==================================================
 """
 
@@ -51,7 +55,7 @@ from ballastd.orchestrator.errors import RecoveryBlocked
 from ballastd.orchestrator.planner import WorkloadPolicy
 from ballastd.orchestrator.psi_guard import ThrashGuard
 from ballastd.orchestrator.sweep import SweepSource
-from ballastd.probes.protocol import CgroupProbe
+from ballastd.probes.protocol import CgroupProbe, ScopeState
 from ballastd.store.migrations import MigrationReport
 from ballastd.store.sqlite import StateStore, WorkloadRecord
 from ballastd.topology import Topology
@@ -241,11 +245,13 @@ async def _settle_unrecorded(
         raise RecoveryBlocked(f"{wid}: cannot establish the scope of an unbound launch")
     path = expected_cgroup(wid)
     try:
-        populated = await asyncio.to_thread(cgroups.is_populated, path)
+        state = await asyncio.to_thread(cgroups.scope_state, path)
     except (BallastError, OSError) as exc:
         raise RecoveryBlocked(f"{wid}: cannot inspect cgroup {path}: {exc}") from exc
-    if populated:
+    if state is ScopeState.POPULATED:
         raise RecoveryBlocked(f"{wid}: cgroup {path} holds processes that were never recorded")
+    if not state.released:
+        raise RecoveryBlocked(f"{wid}: cgroup {path} still pins memory that was never recorded")
     return ""
 
 

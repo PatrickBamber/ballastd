@@ -170,8 +170,11 @@ def test_recursive_membership_and_removal(tmp_path: Path) -> None:
     put(tmp_path / "job/worker/cgroup.procs", "21\n22")
     assert not p.scope_removed("/job")
     assert p.scope_pids("/job") == (20, 21, 22)
+    # A confirmed-removed scope (ENOENT + listing of a mounted root) is drained.
+    assert p.is_drained("/missing")
+    (tmp_path / "cgroup.controllers").unlink()
     with pytest.raises(ProbeError):
-        p.is_drained("/missing")
+        p.is_drained("/missing")  # no mounted hierarchy: never "removed"
 
 
 def test_missing_usage_is_not_a_removed_scope(proc: Path, tmp_path: Path) -> None:
