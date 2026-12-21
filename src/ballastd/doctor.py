@@ -333,7 +333,7 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
                 f"(cgroup v2, PSI, /proc); {hostos.CLIENT_HINT}",
             )
         )
-    detector = detector or HardwareDetector(proc_root)
+    detector = detector or HardwareDetector(proc_root, system=system)
     report: HardwareReport | None = None
     try:
         report = detector.detect()

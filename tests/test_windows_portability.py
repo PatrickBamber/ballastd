@@ -16,23 +16,26 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
-from ballastd import hostos
+from ballastd import cli, hostos
 from ballastd import service as svc
 from ballastd.api.server import _lock_socket_path
+from ballastd.client import BallastClient
 from ballastd.config import load_config
 from ballastd.doctor import CheckStatus, run_doctor
 from ballastd.drivers.demo import DemoDriver
 from ballastd.drivers.process import ProcessDriver
-from ballastd.errors import PlatformUnsupportedError
+from ballastd.errors import PlatformUnsupportedError, ProbeError
 from ballastd.hostsetup import detected_config, render_config
-from ballastd.probes import GpuMemory, GpuVendor, HardwareDetector
+from ballastd.probes import GpuMemory, GpuVendor, HardwareDetector, host_memory
 from ballastd.probes.host_memory import native_total_memory
 from ballastd.service import ServiceError, resolve_platform, write_atomic
 from ballastd.store import StateStore
@@ -85,7 +88,9 @@ class Blocker(importlib.abc.MetaPathFinder):
 for name in [m for m in sys.modules if m.partition(".")[0] in BLOCKED]:
     del sys.modules[name]
 sys.meta_path.insert(0, Blocker())
-for attr in ("getuid", "geteuid", "getgid", "getegid", "fchmod", "killpg", "pidfd_open"):
+for attr in (
+    "getuid", "geteuid", "getgid", "getegid", "fchmod", "killpg", "pidfd_open", "O_DIRECTORY"
+):
     if hasattr(os, attr):
         delattr(os, attr)
 del signal.SIGKILL
@@ -174,7 +179,6 @@ for key, argv in commands.items():
         "stderr": result.stderr,
         "crash": repr(exc) if crashed else None,
     }
-results["leaked_posix_modules"] = sorted(BLOCKED & set(sys.modules))
 imports = {}
 for module in (
     "ballastd.api.server",
@@ -191,6 +195,7 @@ for module in (
     except Exception as exc:  # noqa: BLE001 - reported to the test
         imports[module] = repr(exc)
 results["module_imports"] = imports
+results["leaked_posix_modules"] = sorted(BLOCKED & set(sys.modules))
 print("@@RESULTS@@" + json.dumps(results))
 """
 
@@ -504,3 +509,169 @@ def test_doctor_on_macos_allows_fake_driver_only(tmp_path: Path) -> None:
 
 def test_native_total_memory_on_this_host() -> None:
     assert native_total_memory() > 0
+
+
+def test_service_write_atomic_without_o_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delattr(os, "O_DIRECTORY")
+    target = tmp_path / "unit"
+    write_atomic(target, b"data")
+    assert target.read_bytes() == b"data"
+
+
+# -- macOS physical memory ---------------------------------------------------------------
+
+
+class _FakeLibc:
+    def __init__(self, value: int, rc: int = 0) -> None:
+        self.value = value
+        self.rc = rc
+        self.names: list[bytes] = []
+
+        def sysctlbyname(name: bytes, out: Any, size: Any, new: Any, new_size: int) -> int:
+            self.names.append(name)
+            out._obj.value = self.value  # ctypes.byref keeps the target in ._obj
+            size._obj.value = 8
+            return self.rc
+
+        self.sysctlbyname = sysctlbyname
+
+
+def _no_runner(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    raise AssertionError("sysctl must not run when sysctlbyname works")
+
+
+def test_darwin_memory_via_sysctlbyname() -> None:
+    libc = _FakeLibc(48 * _GIB)
+    assert host_memory._darwin_total_memory(lambda: libc, _no_runner) == 48 * _GIB
+    assert libc.names == [b"hw.memsize"]
+
+
+def test_darwin_memory_falls_back_to_sysctl_tool() -> None:
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=f"{24 * _GIB}\n", stderr="")
+
+    def no_libc() -> Any:
+        raise OSError("no libc")
+
+    assert host_memory._darwin_total_memory(no_libc, runner) == 24 * _GIB
+    assert host_memory._darwin_total_memory(lambda: _FakeLibc(0, rc=-1), runner) == 24 * _GIB
+    assert calls == [["/usr/sbin/sysctl", "-n", "hw.memsize"]] * 2
+
+    def failing(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unknown oid")
+
+    with pytest.raises(ProbeError, match=r"hw\.memsize"):
+        host_memory._darwin_total_memory(no_libc, failing)
+
+
+def test_native_total_memory_dispatches_darwin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(host_memory, "_darwin_total_memory", lambda: 16 * _GIB)
+    monkeypatch.setattr(host_memory, "_sysconf_total_memory", lambda: pytest.fail("sysconf"))
+    assert native_total_memory() == 16 * _GIB
+
+
+def test_sysconf_memory_rejects_non_positive(monkeypatch: pytest.MonkeyPatch) -> None:
+    values = {"SC_PHYS_PAGES": -1, "SC_PAGE_SIZE": -1}
+    monkeypatch.setattr(os, "sysconf", values.__getitem__)
+    with pytest.raises(ProbeError):
+        host_memory._sysconf_total_memory()
+    values["SC_PAGE_SIZE"] = 4096
+    with pytest.raises(ProbeError):
+        host_memory._sysconf_total_memory()
+    values.update(SC_PHYS_PAGES=10, SC_PAGE_SIZE=-1)
+    with pytest.raises(ProbeError):
+        host_memory._sysconf_total_memory()
+    values["SC_PAGE_SIZE"] = 4096
+    assert host_memory._sysconf_total_memory() == 40960
+
+
+# -- ballast run: signal forwarding ------------------------------------------------------
+
+
+class _Child:
+    def __init__(self) -> None:
+        self.calls: list[object] = []
+
+    def poll(self) -> int | None:
+        return None
+
+    def send_signal(self, signum: int) -> None:
+        if sys.platform == "win32" and signum == signal.SIGINT:
+            raise ValueError(f"Unsupported signal: {signum}")  # what Popen does there
+        self.calls.append(signum)
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+
+
+def _session(child: _Child) -> Any:
+    session = cli._LeaseSession(BallastClient(), "owner")
+    session.child = child  # type: ignore[assignment]
+    return session
+
+
+def test_run_forwards_ctrl_c_as_terminate_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    child = _Child()
+    session = _session(child)
+    session._forward(signal.SIGINT, None)
+    assert child.calls == ["terminate"]
+    assert session.received == [signal.SIGINT]
+    assert session.stop_holding.is_set()
+
+
+def test_run_forwards_signal_as_is_on_posix() -> None:
+    child = _Child()
+    _session(child)._forward(signal.SIGINT, None)
+    assert child.calls == [signal.SIGINT]
+
+
+# -- ballast serve on macOS ---------------------------------------------------------------
+
+
+def _fake_config(tmp_path: Path, driver: str) -> Path:
+    config = tmp_path / f"{driver}.toml"
+    config.write_text(
+        render_config(
+            Topology.unified(capacity_bytes=16 * _GIB, floor_bytes=0),
+            state_dir=str(tmp_path / "state"),
+            driver=driver,
+        ),
+        encoding="utf-8",
+    )
+    return config
+
+
+@pytest.mark.parametrize(
+    ("driver", "flags"),
+    [("process", []), ("demo", []), ("fake", ["--demo"])],
+)
+def test_serve_on_macos_refuses_linux_only_drivers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, driver: str, flags: list[str]
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    config = _fake_config(tmp_path, driver)
+    result = CliRunner().invoke(cli.main, ["serve", "--config", str(config), "--port", "0", *flags])
+    assert result.exit_code == 2, result.output
+    assert result.stderr.startswith("platform_unsupported: ")
+    assert "needs Linux" in result.stderr
+    assert not (tmp_path / "state").exists()
+
+
+def test_serve_on_macos_lets_fake_driver_through(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    config = _fake_config(tmp_path, "fake")
+    # --no-tcp without --uds is the next check after the platform gate: reaching it
+    # shows the fake driver passed (without binding or starting anything).
+    result = CliRunner().invoke(cli.main, ["serve", "--config", str(config), "--no-tcp"])
+    assert result.exit_code == 2, result.output
+    assert "--no-tcp requires --uds" in result.stderr
+    assert "platform_unsupported" not in result.stderr
