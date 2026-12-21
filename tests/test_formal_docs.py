@@ -24,6 +24,7 @@ def test_tla_actions_parse() -> None:
     assert tla_actions() == {
         "Admit", "BeginSwitch", "Verify", "Start", "FinishStart", "Close",
         "Crash", "Recover", "PressureChange",
+        "Reserve", "Attribute", "HoldUse", "Unreserve",
     }  # fmt: skip
 
 

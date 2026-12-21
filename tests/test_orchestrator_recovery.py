@@ -392,9 +392,10 @@ def test_runtime_reclaims_unbound_process_scope(tmp_path: Path) -> None:
         second = runtime(settings)
         starting = asyncio.create_task(second.start())
         async with asyncio.timeout(3):
-            while not (group / "cgroup.kill").exists():
+            kill = group / "cgroup.kill"
+            while not kill.exists() or not kill.read_text():  # created, then written
                 await asyncio.sleep(0.001)
-            assert (group / "cgroup.kill").read_text() == "1"
+            assert kill.read_text() == "1"
             (group / "cgroup.events").write_text("populated 0")
             (group / "memory.current").write_text("0")
             (group / "memory.stat").write_text(

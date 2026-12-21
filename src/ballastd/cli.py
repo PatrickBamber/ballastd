@@ -33,6 +33,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -60,6 +61,7 @@ from ballastd.clientconf import Role, resolve_connection
 from ballastd.config import DaemonConfig, DriverKind, load_config
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
+from ballastd.transientscope import new_unit, scope_prefix, wait_for_scope
 
 # Keep this module importable on every OS (incl. Windows, where there is no ``fcntl``):
 # the daemon, its state store and the service manager are imported lazily, inside the
@@ -426,15 +428,15 @@ def serve(
 
 
 _RESERVED_NOTE = (
-    "note: headroom is a conservative admission bound; reservations are unattributed, "
-    "so they are held in full on top of available"
+    "note: headroom is a conservative admission bound; unattributed reservations are "
+    "held in full on top of what their jobs already took from available"
 )
 
 
 def _human_status(data: dict[str, Any]) -> str:
     lines = [f"ballastd {data['version']} driver={data['driver']} generation={data['generation']}"]
     lines.append("pools:")
-    any_reserved = False
+    any_unattributed = False
     for p in data["pools"]:
         reserved = p.get("reserved_bytes", 0)
         line = (
@@ -444,10 +446,15 @@ def _human_status(data: dict[str, Any]) -> str:
             f"admissible={_gib(p.get('admissible_bytes'))}"
         )
         if reserved:
-            any_reserved = True
+            owed = p.get("reservation_debt_bytes")
+            line += f" reservation_debt={_gib(reserved if owed is None else owed)}"
+        # A daemon that does not say attributes nothing.
+        unattributed = p.get("unattributed_reserved_bytes")
+        if reserved if unattributed is None else unattributed:
+            any_unattributed = True
             line += f" observed_headroom={_gib(p.get('observed_headroom_bytes'))}"
         lines.append(line)
-    if any_reserved:
+    if any_unattributed:
         lines.append(f"  {_RESERVED_NOTE}")
     lines.append(f"workloads: {len(data['workloads'])}")
     for w in data["workloads"]:
@@ -474,17 +481,44 @@ def _human_status(data: dict[str, Any]) -> str:
         )
     else:
         lines.append("psi: guard disabled")
+    if (sweep := _sweep_line(data)) is not None:
+        lines.append(sweep)
     if data.get("inconsistent"):
         lines.append(f"INCONSISTENT: {data['inconsistent']}")
     return "\n".join(lines)
+
+
+def _sweep_line(data: dict[str, Any]) -> str | None:
+    """A warning when the pool figures are old or the last sweep failed, else ``None``."""
+    age = data.get("last_sweep_age_s")
+    seen = "never" if age is None else f"{age:.1f}s ago ({data.get('last_sweep_at')})"
+    if error := data.get("last_sweep_error"):
+        return f"SWEEP FAILING: {error}; figures above were observed {seen}"
+    if data.get("sweep_stale"):
+        return f"SWEEP STALE: figures above were observed {seen}"
+    return None
 
 
 def _reservation_line(r: dict[str, Any]) -> str:
     label = f" label={r['label']!r}" if r.get("label") else ""
     return (
         f"{r['reservation_id']:<18} {r['pool']:<10} {_gib(r['bytes'])} owner={r['owner']} "
-        f"expires_in={r['expires_in_s']:.0f}s{label}"
+        f"expires_in={r['expires_in_s']:.0f}s{label} {_attribution_text(r)}"
     )
+
+
+def _attribution_text(r: dict[str, Any]) -> str:
+    kind = r.get("attribution", "unattributed")
+    if kind == "unattributed":
+        return "UNATTRIBUTED (held in full)"
+    where = r.get("cgroup") if kind == "cgroup" else r.get("pid")
+    used = r.get("usage_bytes")
+    state = (
+        "not measured (held in full)"
+        if used is None
+        else f"used={_gib(used)} still_held={_gib(r.get('debt_bytes'))}"
+    )
+    return f"{kind}={where} {state}"
 
 
 def _local_status(path: Path, as_json: bool) -> None:
@@ -765,6 +799,12 @@ class _HeldSession:
         """Seconds without a successful renewal after which the daemon has expired it."""
         return None
 
+    def _spawn(self, command: tuple[str, ...], env: dict[str, str]) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(list(command), env=env)  # noqa: S603 - user argv
+
+    def _started(self, child: subprocess.Popen[bytes]) -> None:
+        """COMMAND is running (and already receives forwarded signals)."""
+
     # -- mechanics ---------------------------------------------------------------
 
     def _say(self, message: str) -> None:
@@ -803,13 +843,14 @@ class _HeldSession:
             return self._interrupted() or EXIT_LEASE_LOST
         env = {**os.environ, **self._env()}
         try:
-            self.child = subprocess.Popen(list(command), env=env)  # noqa: S603 - user argv
+            self.child = self._spawn(command, env)
         except OSError as exc:
             self._say(f"cannot execute {command[0]!r}: {exc}")
             return EXIT_NOT_EXECUTABLE
         # A signal or renewal failure can land inside Popen, before child is assigned.
         if self.stop_holding.is_set():
             self._signal_child(self.received[0] if self.received else signal.SIGTERM)
+        self._started(self.child)
         rc = self.child.wait()
         return 128 - rc if rc < 0 else rc
 
@@ -899,13 +940,45 @@ def default_renew_interval(ttl_s: float) -> float:
     return min(max(ttl_s / 3, low), high, ttl_s / 2)
 
 
+#: How long ``ballast reserve`` waits for the daemon to accept its command's cgroup.
+ATTRIBUTE_TIMEOUT_S = 15.0
+
+
+def _local_boot_id() -> str | None:
+    """This host's boot id, so a daemon elsewhere refuses our cgroups and PIDs."""
+    from ballastd.probes import LinuxUMAProbe  # noqa: PLC0415
+
+    try:
+        return LinuxUMAProbe().read_boot_id()
+    except BallastError:
+        return None
+
+
 class _ReservationSession(_HeldSession):
+    """Also attributes the reservation to COMMAND, so what it allocates is not held twice.
+
+    COMMAND runs in a transient scope of its own, whose cgroup is reported to
+    the daemon as soon as it exists. If any of that is impossible the command
+    still runs, and the reservation is held in full, as we then say.
+    """
+
     prog = "reserve"
     noun = "reservation"
 
-    def __init__(self, client: BallastClient, owner: str, body: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        client: BallastClient,
+        owner: str,
+        body: dict[str, Any],
+        *,
+        scoped: bool = True,
+        boot_id: str | None = None,
+    ) -> None:
         super().__init__(client, owner, body)
         self.reservation: dict[str, Any] = {}
+        self.scoped = scoped and "cgroup" not in body and "pid" not in body
+        self.boot_id = boot_id
+        self.unit: str | None = None
 
     def _acquire(self, as_json: bool) -> float:
         created = _client_errors(
@@ -919,6 +992,49 @@ class _ReservationSession(_HeldSession):
         note = f" (evicted {', '.join(evicted)})" if evicted else ""
         self._say(f"reserved {_gib(res['bytes'])} on {res['pool']} as {self.held_id}{note}")
         return default_renew_interval(float(res["ttl_s"]))
+
+    def _unattributed(self, why: str) -> None:
+        self._say(
+            f"{self.held_id} is unattributed ({why}): it stays held in full, on top of "
+            "whatever the command allocates"
+        )
+
+    def _spawn(self, command: tuple[str, ...], env: dict[str, str]) -> subprocess.Popen[bytes]:
+        # A command that does not exist is not worth a scope: Popen reports it best.
+        if self.scoped and shutil.which(command[0]) is not None:
+            unit = new_unit()
+            prefix = scope_prefix(unit)
+            if prefix is not None:
+                self.unit = unit
+                command = (*prefix, *command)
+        return super()._spawn(command, env)
+
+    def _started(self, child: subprocess.Popen[bytes]) -> None:
+        if "cgroup" in self.body or "pid" in self.body:
+            return
+        if not self.scoped:
+            self._unattributed("no scope requested")
+            return
+        if self.unit is None:
+            self._unattributed("no transient systemd scope available here")
+            return
+        group = wait_for_scope(child.pid, self.unit, lambda: child.poll() is None)
+        if group is None:
+            if child.poll() is None:
+                self._unattributed("the command did not enter its scope")
+            return
+        body: dict[str, Any] = {"owner": self.owner, "cgroup": group}
+        if self.boot_id is not None:
+            body["boot_id"] = self.boot_id
+        try:
+            self.client.call(
+                "POST", f"{self._resource()}/attribution", body, timeout=ATTRIBUTE_TIMEOUT_S
+            )
+        except (ApiError, DaemonUnreachable) as exc:
+            if child.poll() is None:  # else its scope is gone, and so is the question
+                self._unattributed(str(exc))
+        else:
+            self._say(f"attributed {self.held_id} to {group}")
 
     def _resource(self) -> str:
         return f"/reservations/{quote_segment(self.held_id)}"
@@ -973,6 +1089,27 @@ def parse_size(text: str) -> int:
     is_flag=True,
     help="Fail instead of evicting lower-priority evictable workloads.",
 )
+@click.option(
+    "--cgroup",
+    default=None,
+    help="Attribute the memory to this cgroup v2 path on the daemon's host (e.g. "
+    "/system.slice/render.service) instead of COMMAND.",
+)
+@click.option(
+    "--pid",
+    type=click.IntRange(1),
+    default=None,
+    help="Attribute the memory to this one process (not its children) instead of COMMAND.",
+)
+@click.option(
+    "--scope/--no-scope",
+    "scoped",
+    default=True,
+    envvar="BALLAST_SCOPE",
+    show_default=True,
+    help="Run COMMAND in a transient systemd user scope, so its memory is not counted "
+    "twice (env BALLAST_SCOPE=0 turns it off).",
+)
 @client_options("mutate")
 @json_option
 def reserve(
@@ -985,6 +1122,9 @@ def reserve(
     renew_every: float | None,
     label: str | None,
     no_evict: bool,
+    cgroup: str | None,
+    pid: int | None,
+    scoped: bool,
     as_json: bool,
 ) -> None:
     """Reserve SIZE (e.g. 12GiB) of memory while running COMMAND (argv, after --).
@@ -995,6 +1135,10 @@ def reserve(
     renews the reservation and releases it when COMMAND exits or on
     SIGINT/SIGTERM. Without COMMAND it is held until SIGINT/SIGTERM. Exits
     with COMMAND's exit status (7 if the reservation was lost).
+
+    COMMAND's memory is measured through its own systemd scope (or --cgroup /
+    --pid), and only what it does not use yet stays held. Where that is not
+    possible the reservation is "unattributed" and held in full throughout.
     """
     from ballastd.reservation import MAX_RESERVATION_TTL_S  # noqa: PLC0415
     from ballastd.strict import MIN_SECONDS  # noqa: PLC0415
@@ -1032,7 +1176,19 @@ def reserve(
         body["pool"] = pool
     if label is not None:
         body["label"] = label
-    session = _ReservationSession(client, owner, body)
+    if cgroup is not None and pid is not None:
+        _fail(
+            EXIT_INVALID, "invalid_argument", "give at most one of --cgroup, --pid", as_json=as_json
+        )
+    boot_id = _local_boot_id()
+    target: dict[str, Any] = {} if cgroup is None else {"cgroup": cgroup}
+    if pid is not None:
+        target = {"pid": pid}
+    if target:
+        body |= target
+        if boot_id is not None:
+            body["boot_id"] = boot_id
+    session = _ReservationSession(client, owner, body, scoped=scoped, boot_id=boot_id)
     raise SystemExit(session.run(command, renew_every=renew_every, as_json=as_json))
 
 
@@ -1416,7 +1572,10 @@ def doctor(
 @click.option("--samples", type=click.IntRange(1, 3600), default=5, show_default=True)
 @click.option("--interval", type=click.FloatRange(0.0, 60.0), default=1.0, show_default=True)
 @click.option(
-    "--cgroup", default=None, help="Also measure a workload cgroup's peak (e.g. /ballast/x)."
+    "--cgroup",
+    default=None,
+    help="Also measure a workload cgroup's peak use, incl. unified-memory GPU allocations "
+    "(e.g. /ballast/x). Sample while it is under its heaviest load.",
 )
 @json_option
 def calibrate(
@@ -1460,9 +1619,13 @@ def calibrate(
             lines.append(f"  psi some.avg10 max: {result.psi_some_avg10_max}")
         if result.recommended_charge_bytes is not None:
             lines.append(
-                f"  {cgroup}: peak {_gib(result.cgroup_peak_bytes)} -> recommended charge "
+                f"  {cgroup}: peak {_gib(result.cgroup_peak_bytes)} (working set "
+                f"{_gib(result.cgroup_working_set_bytes)} + unified-memory GPU "
+                f"{_gib(result.cgroup_gpu_bytes)}) -> recommended charge "
                 f"{result.recommended_charge_bytes} ({_gib(result.recommended_charge_bytes)})"
             )
+        if result.gpu_problem is not None:
+            lines.append(f"  WARNING: GPU memory may be missing: {result.gpu_problem}")
         return "\n".join(lines)
 
     _emit(as_json, result.to_json(), human)

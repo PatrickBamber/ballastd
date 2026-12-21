@@ -23,6 +23,11 @@ them are treated as security bugs:
 - **Scoped bearer tokens:** tokens must be at least 16 characters, are compared
   with `hmac.compare_digest`, and `mutate` strictly implies `read`. Auth runs
   before request body parsing on all routes except `GET /health`.
+- **No state changes from web pages:** every method but `GET`, `HEAD` and `OPTIONS`
+  is refused (403) if its `Origin` is not a loopback host, with or without tokens.
+  Without tokens a non-loopback `Host` over TCP is refused as well (DNS
+  rebinding). `GET` routes are read-only and are not checked: a daemon without
+  tokens can be read by any local process, and by a page that rebinds its name.
 - **Strict input validation:** every HTTP request, TOML config, and MCP tool
   argument model forbids unknown fields (HTTP 422 / MCP `isError`).
 - **Argv-only execution:** workload drivers invoke argv lists directly; there

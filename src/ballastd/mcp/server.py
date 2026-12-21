@@ -222,7 +222,7 @@ TOOLS: tuple[Tool, ...] = (
     Tool(
         "list_reservations",
         "List memory reservations",
-        "Active memory reservations (pool, bytes, owner, expiry). Read-only.",
+        "Active memory reservations (pool, bytes, owner, expiry, attribution). Read-only.",
         NoArguments,
         Scope.READ,
         _list_reservations,
@@ -233,7 +233,9 @@ TOOLS: tuple[Tool, ...] = (
         'Hold `bytes` (or `size`, e.g. "12GiB") of a memory pool for work ballastd does not '
         "launch (a one-shot render or benchmark), evicting lower-priority evictable workloads "
         "if needed (`evict`, default true). Expires after `ttl_s` unless renewed with "
-        "renew_reservation. Always release_reservation when done.",
+        "renew_reservation. Name the job's `cgroup` or `pid` if you know it: its use is then "
+        "measured and only the rest stays held; otherwise the reservation is unattributed and "
+        "held in full. Always release_reservation when done.",
         ReserveRequest,
         Scope.MUTATE,
         _reserve,

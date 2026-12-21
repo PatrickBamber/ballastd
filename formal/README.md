@@ -21,10 +21,24 @@ A failed stop retains the resident. After verified removal, rollback cancels
 the request and removes any new reservation, lease and timer. Relaunching the
 old workload would require a fresh admission and is outside this model.
 
+One memory reservation of two units may be held in either pool for a job the
+daemon does not launch. It starts *flat* (unattributed: owed in full, whatever
+the job does) and may be attributed once, after which it is *scoped* and owes
+only `max(0, 2 - usage)`. The job allocates and frees between zero and three
+units whenever it likes, also before attribution, beyond its reservation and
+while the daemon is down. Reservation, target and usage survive a crash (the
+target is durable, the usage is physical). The model admits a reservation only
+when it fits: evicting for one uses the same switch, stop and verification steps
+as an evicting workload and is not modelled a second time.
+
 ## Checks
 
 - **ExactLedger** compares signed headroom against an independent count of
-  distinct active requests and physical resident occupancy.
+  distinct active requests, physical resident occupancy and, for a scoped
+  reservation, the larger of its size and its job's usage. It covers every pool
+  without a flat reservation: attributed memory is counted exactly once.
+- **FlatHold** states the price of an unattributed reservation: headroom is too
+  low by exactly the part of the reservation its job already uses, never too high.
 - **SafeDecision** records a violation at admission or startup if the resulting
   physical budget falls below the floor. Later pressure can cause negative debt.
 - **OneStartup** permits at most one STARTING request per pool.
@@ -86,18 +100,18 @@ done
 
 TLC2 2026.12.16.022133 (7c00e6c), Temurin 17, one worker, breadth-first
 search. The reference run passed all invariants and temporal checks with
-4,150 states generated, 1,158 distinct, zero queued and depth 13.
+130,480 states generated, 19,800 distinct, zero queued and depth 16.
 
 ## Failure demonstrations
 
 Each configuration selects one faulty transition or calculation in the same
-module and retains all checks. All eleven produced invariant violations
+module and retains all checks. All fourteen produced invariant violations
 (exit 12). Trace lengths include the initial state. Check the invariant name
 as well as the exit code.
 
 | Configuration | First violation | States | Witness |
 |---|---|---:|---|
-| clamp | ExactLedger | 3 | Admit in RAM, raise pressure, report zero instead of −1 |
+| clamp | FlatHold | 3 | Reserve in RAM, raise pressure, report zero instead of a negative headroom |
 | double | ExactLedger | 4 | Reach running and subtract visible usage twice |
 | forget | ExactLedger | 3 | Enter STARTING and omit its reservation |
 | overbook | SafeDecision | 3 | Raise pressure and admit against only one free unit |
@@ -108,3 +122,6 @@ as well as the exit code.
 | duplicate | UniqueCredit | 4 | Verify one stop and credit four units |
 | lose | LeaseRecovery | 4 | Admit, crash, recover an empty index |
 | leak | LeaseRecovery | 4 | Admit, start, fail and retain the live lease |
+| doubleHold | ExactLedger | 4 | Reserve, attribute, allocate and still owe the full reservation |
+| forgetHold | FlatHold | 2 | Reserve and leave the reservation out of the headroom |
+| overHold | ExactLedger | 4 | Use more than an attributed reservation and credit the excess |

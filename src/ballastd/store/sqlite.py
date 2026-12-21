@@ -77,7 +77,8 @@ from ballastd.lifecycle import (
     check_transition,
     require_state,
 )
-from ballastd.reservation import Reservation, check_owner
+from ballastd.reservation import CgroupTarget, PidTarget, Reservation, check_owner
+from ballastd.reservation import attribute as attribute_reservation
 from ballastd.reservation import renew as renew_reservation
 from ballastd.store.lock import check_state_dir
 from ballastd.store.schema import (
@@ -157,17 +158,19 @@ _RESERVATION_FIELDS = (
 )
 _INSERT_RESERVATION = (
     "INSERT INTO reservations (reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s,"
-    " created_at_ns, renewed_at_ns, expires_at_ns, revision)"
-    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    " created_at_ns, renewed_at_ns, expires_at_ns, revision,"
+    " target_cgroup, target_pid, target_start)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _SELECT_RESERVATION = (
     "SELECT reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s, created_at_ns,"
-    " renewed_at_ns, expires_at_ns, revision FROM reservations WHERE reservation_id = ?"
+    " renewed_at_ns, expires_at_ns, revision, target_cgroup, target_pid, target_start"
+    " FROM reservations WHERE reservation_id = ?"
 )
 _SELECT_RESERVATIONS = (
     "SELECT reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s, created_at_ns,"
-    " renewed_at_ns, expires_at_ns, revision FROM reservations"
-    " ORDER BY created_at_ns, reservation_id"
+    " renewed_at_ns, expires_at_ns, revision, target_cgroup, target_pid, target_start"
+    " FROM reservations ORDER BY created_at_ns, reservation_id"
 )
 
 
@@ -679,7 +682,10 @@ class StateStore:
                 raise StateStoreConflict(f"reservation {reservation.reservation_id} already exists")
             conn.execute(
                 _INSERT_RESERVATION,
-                tuple(getattr(reservation, f) for f in _RESERVATION_FIELDS),
+                (
+                    *(getattr(reservation, f) for f in _RESERVATION_FIELDS),
+                    *_target_columns(reservation),
+                ),
             )
         return reservation
 
@@ -715,6 +721,38 @@ class StateStore:
                         updated.ttl_s,
                         updated.renewed_at_ns,
                         updated.expires_at_ns,
+                        updated.revision,
+                        reservation_id,
+                        current.revision,
+                    ),
+                )
+            if cur.rowcount != 1:
+                raise ReservationConflict(f"reservation {reservation_id} changed concurrently")
+            return updated
+
+    def attribute_reservation(
+        self,
+        reservation_id: str,
+        target: CgroupTarget | PidTarget,
+        *,
+        owner: str,
+        now_ns: int,
+        boot_id: str,
+    ) -> Reservation:
+        """Owner-checked, once-only: record what uses the reservation (CAS on revision)."""
+        with self.transaction():
+            current = self._require_reservation(reservation_id)
+            updated = attribute_reservation(
+                current, target, owner=owner, now_ns=now_ns, boot_id=boot_id
+            )
+            if updated is current:
+                return current
+            with _wrapped(f"updating reservation {reservation_id}"):
+                cur = self._live().execute(
+                    "UPDATE reservations SET target_cgroup = ?, target_pid = ?, target_start = ?,"
+                    " revision = ? WHERE reservation_id = ? AND revision = ?",
+                    (
+                        *_target_columns(updated),
                         updated.revision,
                         reservation_id,
                         current.revision,
@@ -866,9 +904,24 @@ def _read_reservations(conn: sqlite3.Connection) -> tuple[Reservation, ...]:
     return tuple(_reservation_from_row(r) for r in rows)
 
 
+def _target_columns(reservation: Reservation) -> tuple[str | None, int | None, int | None]:
+    target = reservation.target
+    if isinstance(target, PidTarget):
+        return None, target.pid, target.start_time_ticks
+    return None if target is None else target.cgroup_path, None, None
+
+
 def _reservation_from_row(row: tuple[object, ...]) -> Reservation:
+    *fields, cgroup, pid, start = row
+    target: dict[str, object] | None = None
+    if cgroup is not None:
+        target = {"kind": "cgroup", "cgroup_path": cgroup}
+    elif pid is not None:
+        target = {"kind": "pid", "pid": pid, "start_time_ticks": start}
     try:
-        return Reservation.model_validate(dict(zip(_RESERVATION_FIELDS, row, strict=True)))
+        return Reservation.model_validate(
+            {**dict(zip(_RESERVATION_FIELDS, fields, strict=True)), "target": target}
+        )
     except ValidationError as exc:
         raise StateStoreCorrupt(f"invalid reservation row {row[0]!r}: {exc}") from exc
 

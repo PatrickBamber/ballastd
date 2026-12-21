@@ -233,8 +233,24 @@ def test_calibrate_recommends_floor_and_charge(tmp_path: Path) -> None:
             )
 
     put(tmp_path / "cg/job/memory.current", str(3 * GIB))
-    put(tmp_path / "cg/job/memory.peak", str(5 * GIB))
-    from ballastd.probes import CgroupV2Probe  # noqa: PLC0415
+    put(tmp_path / "cg/job/memory.stat", f"inactive_file {GIB}\nfile {2 * GIB}\nshmem {GIB}\n")
+    put(tmp_path / "cg/job/memory.peak", str(50 * GIB))  # page cache of an earlier load: ignored
+    from ballastd.probes import CgroupV2Probe, SharedGpuUsage  # noqa: PLC0415
+    from ballastd.probes.protocol import GpuMemory, GpuProcessMemory, GpuVendor  # noqa: PLC0415
+
+    nvidia = GpuVendor.NVIDIA
+    gpu = FakeProbe(
+        gpus=(GpuMemory(vendor=nvidia, index=0, shared_memory=True, vram_total=0, vram_used=0),),
+        pid_groups={7: "/job/worker", 8: "/other"},
+    )
+    on_gpu = iter([1, 3, 2])  # the combined peak is the second sample
+
+    class Processes:
+        def read_gpu_process_memory(self) -> tuple[GpuProcessMemory, ...]:
+            return tuple(
+                GpuProcessMemory(vendor=nvidia, index=0, pid=pid, used_bytes=used * GIB)
+                for pid, used in ((7, next(on_gpu)), (8, 20))
+            )
 
     sleeps: list[float] = []
     result = calibrate(
@@ -245,6 +261,7 @@ def test_calibrate_recommends_floor_and_charge(tmp_path: Path) -> None:
         pressure=probe,
         cgroup="/job",
         cgroups=CgroupV2Probe(tmp_path / "cg"),
+        shared_gpus=SharedGpuUsage(gpu, Processes(), gpu.group_of_pid),
         configured=UMA,
         sleep=sleeps.append,
     )
@@ -254,6 +271,8 @@ def test_calibrate_recommends_floor_and_charge(tmp_path: Path) -> None:
     assert pool.recommended_floor_bytes == 2 * 7 * GIB + 256 * 2**20
     assert pool.configured_floor_bytes == UMA.pools[0].floor_bytes
     assert result.cgroup_peak_bytes == 5 * GIB
+    assert (result.cgroup_working_set_bytes, result.cgroup_gpu_bytes) == (2 * GIB, 3 * GIB)
+    assert result.gpu_problem is None
     assert result.recommended_charge_bytes == 5632 * 2**20
     assert result.to_json()["pools"][0]["pool"] == "unified"
     with pytest.raises(ValueError, match="samples"):
@@ -298,7 +317,7 @@ def test_cli_state_check_json(tmp_path: Path) -> None:
     db = tmp_path / DB_FILENAME
     StateStore.create(db).close()
     ok = CliRunner().invoke(main, ["state", "check", str(db), "--json"])
-    assert json.loads(ok.output)["schema_version"] == 3
+    assert json.loads(ok.output)["schema_version"] == 4
     db.write_bytes(b"garbage")
     bad = CliRunner().invoke(main, ["state", "check", str(db), "--json"])
     assert bad.exit_code == EXIT_INVALID

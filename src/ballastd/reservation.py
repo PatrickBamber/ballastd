@@ -6,10 +6,16 @@ its TTL elapses. While it is active it counts against the pool's headroom in
 every admission decision (workload leases, plans and other reservations), so
 nothing ballastd admits can silently race the external job.
 
-Because ballastd cannot attribute an external job's memory to the reservation,
-a reservation stays fully charged for its whole life, even after the job has
-allocated (observed availability then drops as well): accounting errs on the
-safe side, exactly like a RESERVED workload.
+A reservation is *attributed* once it names what will use the memory
+(:data:`AttributionTarget`: a cgroup, or one process). Every sweep then measures
+that target exactly like a workload, and the reservation owes only
+``max(0, bytes - usage)``: memory the job has allocated is already missing from
+observed availability and is not counted a second time.
+
+Without a target ballastd cannot tell the job's memory from anyone else's. The
+reservation then stays fully charged for its whole life, even after the job has
+allocated: accounting errs on the safe side, exactly like a RESERVED workload.
+A target is set at most once (:func:`attribute`) and never removed.
 
 Times are the daemon's monotonic clock, so a reservation is bound to the boot
 it was made in (``boot_id``); after a reboot it is void. All functions here are
@@ -18,25 +24,31 @@ pure and return new immutable :class:`Reservation` values.
 
 from __future__ import annotations
 
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import Field, StringConstraints, model_validator
 from pydantic.types import Strict
 
 from ballastd.errors import (
+    ReservationConflict,
     ReservationError,
     ReservationExpired,
     ReservationOwnerMismatch,
 )
-from ballastd.lease import BootId
+from ballastd.lease import BootId, CgroupPath, Pid, StartTimeTicks
 from ballastd.strict import MAX_BYTES, MIN_SECONDS, Identifier, StrictModel, TimestampNs
 
 __all__ = [
     "DEFAULT_RESERVATION_TTL_S",
     "MAX_RESERVATION_TTL_S",
+    "Attribution",
+    "AttributionTarget",
+    "CgroupTarget",
+    "PidTarget",
     "Reservation",
     "ReservationLabel",
     "ReservationTtl",
+    "attribute",
     "check_owner",
     "is_expired",
     "renew",
@@ -65,6 +77,29 @@ ReservationLabel = Annotated[
 ]
 
 
+#: How a reservation's live usage is known (``unattributed``: it is not).
+Attribution = Literal["unattributed", "cgroup", "pid"]
+
+
+class CgroupTarget(StrictModel):
+    """Everything in this cgroup v2 scope and its descendants uses the reservation."""
+
+    kind: Literal["cgroup"] = "cgroup"
+    cgroup_path: CgroupPath
+
+
+class PidTarget(StrictModel):
+    """One process instance (never its children) uses the reservation."""
+
+    kind: Literal["pid"] = "pid"
+    pid: Pid
+    start_time_ticks: StartTimeTicks
+    """Tells the process from a later one with the same PID."""
+
+
+AttributionTarget = Annotated[CgroupTarget | PidTarget, Field(discriminator="kind")]
+
+
 def ttl_ns(ttl_s: float) -> int:
     """A TTL in whole nanoseconds (never zero)."""
     return max(1, round(ttl_s * _NS))
@@ -84,6 +119,12 @@ class Reservation(StrictModel):
     """Creation or last renewal instant (daemon monotonic clock)."""
     expires_at_ns: TimestampNs
     revision: Annotated[int, Strict(), Field(ge=0, le=MAX_BYTES)] = 0
+    target: AttributionTarget | None = None
+    """What uses the memory (``None``: unattributed, held in full)."""
+
+    @property
+    def attribution(self) -> Attribution:
+        return "unattributed" if self.target is None else self.target.kind
 
     @model_validator(mode="after")
     def _times_ordered(self) -> Self:
@@ -105,6 +146,7 @@ class Reservation(StrictModel):
         ttl_s: float,
         now_ns: int,
         label: str | None = None,
+        target: CgroupTarget | PidTarget | None = None,
     ) -> Reservation:
         return cls(
             reservation_id=reservation_id,
@@ -117,6 +159,7 @@ class Reservation(StrictModel):
             created_at_ns=now_ns,
             renewed_at_ns=now_ns,
             expires_at_ns=now_ns + ttl_ns(ttl_s),
+            target=target,
         )
 
 
@@ -130,6 +173,31 @@ def check_owner(reservation: Reservation, owner: str) -> None:
         raise ReservationOwnerMismatch(
             f"reservation {reservation.reservation_id} is not owned by {owner!r}"
         )
+
+
+def attribute(
+    reservation: Reservation,
+    target: CgroupTarget | PidTarget,
+    *,
+    owner: str,
+    now_ns: int,
+    boot_id: str,
+) -> Reservation:
+    """Owner-checked, once only: ``target`` now uses the reserved memory.
+
+    Repeating the same target changes nothing; a different one is refused.
+    """
+    check_owner(reservation, owner)
+    if reservation.boot_id != boot_id or is_expired(reservation, now_ns=now_ns):
+        raise ReservationExpired(f"reservation {reservation.reservation_id} expired")
+    if reservation.target == target:
+        return reservation
+    if reservation.target is not None:
+        raise ReservationConflict(
+            f"reservation {reservation.reservation_id} is already attributed "
+            f"({reservation.attribution})"
+        )
+    return reservation.model_copy(update={"target": target, "revision": reservation.revision + 1})
 
 
 def renew(

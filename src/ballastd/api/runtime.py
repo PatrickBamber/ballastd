@@ -46,8 +46,9 @@ from ballastd.orchestrator import (
     WorkloadPolicy,
     recover,
 )
+from ballastd.orchestrator.attribution import HostAttributor, ReservationAttributor
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
-from ballastd.probes import AllGpus, CgroupV2Probe, LinuxUMAProbe, NvmlProbe
+from ballastd.probes import AllGpus, CgroupV2Probe, LinuxUMAProbe, NvmlProbe, SharedGpuUsage
 from ballastd.probes.protocol import CgroupProbe
 from ballastd.store import DB_FILENAME, StateStore
 from ballastd.store.lock import StateDirLock
@@ -77,6 +78,8 @@ class Components:
     guard: ThrashGuard | None = None
     liveness: ProcessLiveness | None = None
     """Reaper liveness (``None``: the driver's view)."""
+    attributor: ReservationAttributor | None = None
+    """Verifies reservation targets (``None``: this host cannot measure them)."""
 
 
 def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
@@ -109,13 +112,18 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
     needs_gpu = any(p.kind is PoolKind.VRAM for p in topology.pools)
     # Per-process device memory (NVIDIA) is attributed to workload scopes; AMD
     # has no per-process telemetry here, so its VRAM charges stay fully reserved.
+    # A unified-memory GPU has no VRAM pool: what processes allocate through it is
+    # system RAM no cgroup is charged for, so it is always looked for.
+    nvidia = NvmlProbe()
     sweeper = ProbeSweepSource(
         topology,
         proc,
         cgroups,
         AllGpus() if needs_gpu else None,
-        gpu_processes=NvmlProbe() if needs_gpu else None,
+        gpu_processes=nvidia if needs_gpu else None,
         cgroup_of=cgroups.group_of_pid,
+        shared_gpus=SharedGpuUsage(nvidia, nvidia, cgroups.group_of_pid),
+        processes=cgroups,
     )
     guard = ThrashGuard(proc, proc) if config.daemon.psi_guard else None
     native = ProcessDriver(parent=concrete_cgroup_parent(config.daemon), probe=cgroups)
@@ -129,6 +137,7 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
         boot_id,
         guard,
         ProcfsLiveness(boot_id=boot_id),
+        HostAttributor(cgroups),
     )
 
 
@@ -182,6 +191,11 @@ class DaemonRuntime:
     @property
     def config(self) -> DaemonConfig:
         return self.settings.config
+
+    @property
+    def sweep_max_age_s(self) -> float:
+        """Observations older than this are stale (``/ready`` fails, ``/status`` says so)."""
+        return 3 * self.config.daemon.sweep_interval_s + 5.0
 
     @property
     def background_tasks(self) -> tuple[asyncio.Task[None], ...]:
@@ -271,6 +285,7 @@ class DaemonRuntime:
                 boot_id=components.boot_id,
                 policies=policies,
                 guard=components.guard,
+                attributor=components.attributor,
                 config=OrchestratorConfig(admission_timeout_s=cfg.daemon.admission_timeout_s),
                 migration=self.migration,
             )

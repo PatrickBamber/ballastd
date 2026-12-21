@@ -26,14 +26,17 @@ from ballastd.drivers.common import operation, validate_argv
 from ballastd.drivers.protocol import ExitStatus
 from ballastd.errors import DriverError, ProbeError
 from ballastd.lease import ProcessIdentity
+from ballastd.orchestrator.attribution import AttributedHold
 from ballastd.orchestrator.sweep import SweepReading
 from ballastd.probes.protocol import ScopeState
+from ballastd.strict import FrozenDict
 from ballastd.topology import Topology
 from ballastd.workload import LaunchSpec
 
 __all__ = ["DEMO_CGROUP_ROOT", "DemoDriver", "SyntheticHost", "demo_cgroup", "parse_demo_cgroup"]
 
 DEMO_CGROUP_ROOT = "/ballast-demo"
+_NO_HOLDS: Mapping[str, AttributedHold] = FrozenDict()
 _DEMO_RE = re.compile(
     r"/ballast-demo/[a-z0-9][a-z0-9._:-]{0,62}/(?P<pid>[1-9][0-9]*)-(?P<t>[0-9]+)"
 )
@@ -200,6 +203,11 @@ class SyntheticHost:
         """Synthetic scopes hold no memory of their own: populated or released."""
         return ScopeState.POPULATED if self.is_populated(cgroup_path) else ScopeState.RELEASED
 
-    def read(self, workloads: Mapping[str, ProcessIdentity | None]) -> SweepReading:
+    def read(
+        self,
+        workloads: Mapping[str, ProcessIdentity | None],
+        holds: Mapping[str, AttributedHold] = _NO_HOLDS,
+    ) -> SweepReading:
+        # Nothing here is measured, so attributed reservations (refused anyway) stay held.
         available = {p.id: p.capacity_bytes for p in self._topology.pools}
         return SweepReading(available, {w: {} for w in workloads})

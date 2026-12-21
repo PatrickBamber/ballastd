@@ -7,6 +7,9 @@ so timing does not reveal which token (or which prefix) matched.
 
 **Invariant:** the daemon never listens on a non-loopback address unless at
 least one bearer token is configured (:func:`ensure_bind_allowed`).
+
+A loopback bind alone does not keep a web page out: the user's browser runs on
+this host too. :func:`browser_refusal` rejects requests a foreign page caused.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import ipaddress
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from urllib.parse import urlsplit
 
 from ballastd.errors import ConfigError
 
@@ -24,6 +28,7 @@ __all__ = [
     "AuthConfig",
     "Scope",
     "bearer_token",
+    "browser_refusal",
     "ensure_bind_allowed",
     "is_loopback_host",
 ]
@@ -122,3 +127,34 @@ def ensure_bind_allowed(host: str, auth: AuthConfig) -> None:
             f"refusing to bind non-loopback address {host!r} without bearer-token auth; "
             "configure a read and/or mutate token (BALLASTD_READ_TOKEN / BALLASTD_MUTATE_TOKEN)"
         )
+
+
+def _hostname(netloc_url: str) -> str | None:
+    try:
+        return urlsplit(netloc_url).hostname
+    except ValueError:  # e.g. an unterminated IPv6 literal
+        return None
+
+
+def browser_refusal(
+    origin: str | None, host: str | None, *, auth_enabled: bool, over_tcp: bool
+) -> str | None:
+    """Why a request that may change state must be refused, or ``None``.
+
+    * **CSRF**: browsers send ``Origin`` with every cross-origin POST/DELETE, so
+      one that names anything but a loopback host is refused. Other clients send none.
+    * **DNS rebinding**: a page whose own name was re-pointed at 127.0.0.1 is
+      same-origin for the browser, but its ``Host`` still carries that name. Without
+      tokens the daemon only ever listens on loopback, so any other ``Host`` is
+      refused. With tokens (which such a page does not have) the daemon may be
+      reached under any name. No browser can open a Unix socket.
+    """
+    if origin is not None:
+        name = _hostname(origin)
+        if name is None or not is_loopback_host(name):
+            return "origin not allowed"
+    if host is not None and over_tcp and not auth_enabled:
+        name = _hostname(f"//{host}")
+        if name is None or not is_loopback_host(name):
+            return "host not allowed"
+    return None

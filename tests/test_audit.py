@@ -47,7 +47,7 @@ from tests.test_orchestrator_harness import (
 
 
 class FailingSweeper:
-    def read(self, targets: object) -> SweepReading:
+    def read(self, targets: object, holds: object = None) -> SweepReading:
         raise ProbeError("no probes")
 
 
@@ -56,6 +56,7 @@ TELEMETRY = (
     "observed_available",
     "debt",
     "reserved",
+    "reservation_debt",
     "observed_headroom",
     "headroom",
     "floor",
@@ -377,7 +378,7 @@ def test_reservation_events_carry_pool_telemetry(
         assert out["observed_headroom"] - out["headroom"] == out["reserved"]
         return out
 
-    async def scenario() -> None:
+    async def scenario() -> None:  # nothing attributes them: owed in full throughout
         await orch.acquire("w", "agent", workload_id="w")  # uses 5 of its 8 GiB: debt 3
         made = await orch.reserve(12 * GIB, "render", pool_id="ram", ttl_s=60)
         rid = made.reservation.reservation_id
@@ -385,6 +386,7 @@ def test_reservation_events_carry_pool_telemetry(
             "observed_available": 59,
             "debt": 3,
             "reserved": 12,
+            "reservation_debt": 12,
             "observed_headroom": 56,
             "headroom": 44,
             "floor": 4,
@@ -397,6 +399,7 @@ def test_reservation_events_carry_pool_telemetry(
             "observed_available": 49,
             "debt": 3,
             "reserved": 12,
+            "reservation_debt": 12,
             "observed_headroom": 46,
             "headroom": 34,
             "floor": 4,
@@ -406,6 +409,7 @@ def test_reservation_events_carry_pool_telemetry(
         assert telemetry("reservation.release", rid) == {
             **in_use,
             "reserved": 0,
+            "reservation_debt": 0,
             "headroom": 46,
         }
 
@@ -415,6 +419,7 @@ def test_reservation_events_carry_pool_telemetry(
         assert telemetry("reservation.expire", short.reservation_id) == {
             **in_use,
             "reserved": 0,
+            "reservation_debt": 0,
             "headroom": 46,
         }
 

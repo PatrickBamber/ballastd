@@ -20,6 +20,12 @@ Formal action          Engine step
                        paths (``_rollback``, failed launch/readiness)
 ``Crash``/``Recover``  daemon exit, then :func:`~ballastd.orchestrator.recovery.recover`
                        rebuilding the live lease index before serving
+``Reserve``            :meth:`Orchestrator.reserve` committing a reservation
+                       (durable row and ledger entry, owed in full)
+``Attribute``          :meth:`Orchestrator.attribute_reservation`, or a target
+                       named in the reservation request
+``HoldUse``            a sweep measuring the reservation's target (``held``)
+``Unreserve``          reservation release, expiry or drain
 ``PressureChange``     external memory pressure observed by the probe sweep
 =====================  =====================================================
 
@@ -50,6 +56,9 @@ same loop as a workload: fresh sweep, atomic gate check plus durable insert,
 otherwise an eviction plan whose victims are stopped and verified released
 before the reservation is committed (the reservation holds the pool's
 eviction switch meanwhile, so nothing else can take the freed memory).
+A reservation's target (:mod:`ballastd.orchestrator.attribution`) is named when
+it is made or once afterwards (:meth:`Orchestrator.attribute_reservation`);
+sweeps then measure it and only the unused rest stays owed.
 Expired reservations are dropped on every sweep and by the reaper, so they
 stop counting as soon as their deadline passes.
 
@@ -113,6 +122,11 @@ from ballastd.lease import (
 )
 from ballastd.ledger import ChargeLedger, LedgerEntry, PoolHeadroom, ProbeSweep
 from ballastd.lifecycle import LAUNCHED_STATES, WorkloadState
+from ballastd.orchestrator.attribution import (
+    AttributedHold,
+    ReservationAttributor,
+    conflict,
+)
 from ballastd.orchestrator.errors import (
     AdmissionTimeout,
     Draining,
@@ -136,7 +150,7 @@ from ballastd.orchestrator.sweep import SweepReading, SweepSource
 from ballastd.orchestrator.verify import ReleaseVerifier
 from ballastd.probes.protocol import CgroupProbe, ScopeState
 from ballastd.readiness import ProbeOutcome, run_probe
-from ballastd.reservation import Reservation
+from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.reservation import is_expired as reservation_expired
 from ballastd.store.sqlite import StateStore, WorkloadRecord
 from ballastd.topology import DomainId, PoolId, Topology
@@ -294,6 +308,7 @@ _POOL_TELEMETRY = (
     "observed_available",
     "debt",
     "reserved",
+    "reservation_debt",
     "observed_headroom",
     "headroom",
     "floor",
@@ -314,9 +329,17 @@ def audit_reservation(
         owner=reservation.owner,
         pool=pool,
         bytes=reservation.bytes,
+        attribution=reservation.attribution,
         **fields,
         **{f: _per_pool({pool: None if ph is None else getattr(ph, f)}) for f in _POOL_TELEMETRY},
     )
+
+
+def _target_text(reservation: Reservation) -> str | None:
+    target = reservation.target
+    if isinstance(target, PidTarget):
+        return str(target.pid)
+    return None if target is None else target.cgroup_path
 
 
 def attribute_usage(
@@ -361,6 +384,7 @@ class Orchestrator:
         policies: Mapping[str, WorkloadPolicy] | None = None,
         guard: ThrashGuard | None = None,
         readiness: ReadinessCheck | None = None,
+        attributor: ReservationAttributor | None = None,
         config: OrchestratorConfig | None = None,
         clock: Callable[[], int] = time.monotonic_ns,
         new_id: Callable[[], str] = _default_id,
@@ -375,12 +399,14 @@ class Orchestrator:
         self._policies = dict(policies or {})
         self._guard = guard
         self._readiness = readiness
+        self._attributor = attributor
         self.config = config or OrchestratorConfig()
         self._clock = clock
         self._new_id = new_id
         self._scopes = driver if isinstance(driver, ScopeOwner) else None
         self._finalizer = driver if isinstance(driver, Finalizer) else None
         self._last_ns = 0
+        self._last_sweep_at: float | None = None
         self._inflight: set[str] = set()
         #: Bound STARTING workloads whose readiness is being probed. Not busy: an
         #: owner release, operator stop, drain or lease expiry stops them at once.
@@ -429,6 +455,16 @@ class Orchestrator:
         """Injected clock, made non-decreasing."""
         self._last_ns = max(self._last_ns, self._clock())
         return self._last_ns
+
+    @property
+    def last_sweep_at(self) -> float | None:
+        """Wall-clock time (Unix seconds) the last *applied* sweep was taken, whoever asked."""
+        return self._last_sweep_at
+
+    def sweep_age_s(self) -> float | None:
+        """Seconds since that sweep on the monotonic clock (``None`` before the first)."""
+        observed = self._ledger.observed_at_ns
+        return None if observed is None else max(0, self.now_ns() - observed) / 1e9
 
     @property
     def specs(self) -> Mapping[str, WorkloadSpec]:
@@ -569,13 +605,22 @@ class Orchestrator:
         """Read every pool and launched workload off-loop, then apply atomically."""
         async with self._sweep_lock:
             observed_at = self.now_ns()
+            wall = time.time()
             targets = self._sweep_targets()
             if verifying is not None:
                 targets[verifying[0]] = verifying[1]
-            reading = await asyncio.to_thread(self._sweeper.read, targets)
+            reading = await asyncio.to_thread(self._sweeper.read, targets, self._attributed())
             sweep = self._apply_reading(reading, observed_at)
+            self._last_sweep_at = wall
         self.expire_reservations()
         return sweep
+
+    def _attributed(self) -> dict[str, AttributedHold]:
+        return {
+            r.reservation_id: AttributedHold(r.pool_id, r.target)
+            for r in self._store.list_reservations()
+            if r.target is not None
+        }
 
     def _sweep_targets(self) -> dict[str, ProcessIdentity | None]:
         targets: dict[str, ProcessIdentity | None] = {}
@@ -602,7 +647,11 @@ class Orchestrator:
                 )
             try:
                 sweep = ProbeSweep(
-                    self._ledger.generation + 1, observed_at, dict(reading.available), usage
+                    self._ledger.generation + 1,
+                    observed_at,
+                    dict(reading.available),
+                    usage,
+                    dict(reading.held),
                 )
                 self._ledger.apply_sweep(sweep)
             except (InvalidSweep, StaleObservation, TypeError, ValueError) as exc:
@@ -901,6 +950,9 @@ class Orchestrator:
         label: str | None = None,
         evict: bool = True,
         reservation_id: str | None = None,
+        cgroup: str | None = None,
+        pid: int | None = None,
+        boot_id: str | None = None,
     ) -> ReserveResult:
         """Reserve ``nbytes`` of a pool for ``owner`` (external / one-shot work).
 
@@ -909,17 +961,24 @@ class Orchestrator:
         evictable RUNNING workloads are stopped and their release verified first
         (pinned workloads, the safety floor and other reservations are never
         touched). Raises :class:`InsufficientMemory` when it cannot fit.
+
+        ``cgroup`` or ``pid`` attributes it from the start (see
+        :meth:`attribute_reservation`). Admission still needs room for all of
+        ``nbytes``: usage only counts once a sweep measured it.
         """
         pool = self.resolve_pool(pool_id)
         rid = reservation_id or f"rsv-{self._new_id()}"
         self._ledger.check_reservation(rid, pool, nbytes)  # never-satisfiable sizes fail fast
+        target: CgroupTarget | PidTarget | None = None
+        if cgroup is not None or pid is not None:
+            target = await self._resolve_target(rid, cgroup=cgroup, pid=pid, boot_id=boot_id)
         await self._check_admission()
         if rid in self._reserving:
             raise ReservationInvalid(f"reservation {rid} is already being admitted")
         self._reserving.add(rid)
         try:
             return await self._admit_reservation(
-                rid, pool, nbytes, owner, ttl_s=ttl_s, label=label, evict=evict
+                rid, pool, nbytes, owner, ttl_s=ttl_s, label=label, evict=evict, target=target
             )
         except BaseException:
             self._abandon_reservation_switch(rid)
@@ -938,6 +997,7 @@ class Orchestrator:
         ttl_s: float,
         label: str | None,
         evict: bool,
+        target: CgroupTarget | PidTarget | None,
     ) -> ReserveResult:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.config.admission_timeout_s
@@ -952,6 +1012,7 @@ class Orchestrator:
                 ttl_s=ttl_s,
                 now_ns=self.now_ns(),
                 label=label,
+                target=target,
             )
 
         while True:
@@ -988,10 +1049,16 @@ class Orchestrator:
         created = self._commit(
             "reserve memory",
             lambda: self._store.insert_reservation(reservation),
-            lambda: self._ledger.reserve_memory(rid, pool, nbytes),
+            lambda: self._ledger.reserve_memory(
+                rid, pool, nbytes, attributed=reservation.target is not None
+            ),
         )
         self._audit_reservation(
-            "reservation.create", created, ttl_s=created.ttl_s, label=created.label
+            "reservation.create",
+            created,
+            ttl_s=created.ttl_s,
+            label=created.label,
+            target=_target_text(created),
         )
         return created
 
@@ -1038,6 +1105,60 @@ class Orchestrator:
         with self._critical():
             self._ledger.cancel_reservation(rid)
         self._notify()
+
+    async def _resolve_target(
+        self, rid: str, *, cgroup: str | None, pid: int | None, boot_id: str | None
+    ) -> CgroupTarget | PidTarget:
+        """Verify a client's cgroup or PID and that nobody else accounts for its memory."""
+        attributor = self._attributor
+        if attributor is None:
+            raise ReservationInvalid("this daemon cannot measure a reservation's cgroup or process")
+        if boot_id is not None and boot_id != self._boot_id:
+            raise ReservationInvalid("the cgroup or process is on another host (boot id differs)")
+        target: CgroupTarget | PidTarget
+        group: str | None = None
+        if cgroup is not None and pid is None:
+            target = await asyncio.to_thread(attributor.resolve_cgroup, cgroup)
+        elif pid is not None and cgroup is None:
+            target = await asyncio.to_thread(attributor.resolve_pid, pid)
+            group = await asyncio.to_thread(attributor.group_of_pid, pid)
+        else:
+            raise ReservationInvalid("name either a cgroup or a pid")
+        scopes = [x.process.cgroup_path for x in self._store.list_leases() if x.process is not None]
+        others = [
+            r.target
+            for r in self._store.list_reservations()
+            if r.target is not None and r.reservation_id != rid
+        ]
+        if (why := conflict(target, group, scopes, others)) is not None:
+            raise ReservationInvalid(f"its memory would be counted twice: {why}")
+        return target
+
+    async def attribute_reservation(
+        self,
+        rid: str,
+        owner: str,
+        *,
+        cgroup: str | None = None,
+        pid: int | None = None,
+        boot_id: str | None = None,
+    ) -> Reservation:
+        """Name what uses a reservation's memory (owner-checked, once).
+
+        For a job that can only start after its reservation exists. From the
+        next sweep on the reservation owes ``max(0, bytes - usage)``.
+        """
+        self._require_consistent()
+        target = await self._resolve_target(rid, cgroup=cgroup, pid=pid, boot_id=boot_id)
+        updated = self._commit(
+            "attribute reservation",
+            lambda: self._store.attribute_reservation(
+                rid, target, owner=owner, now_ns=self.now_ns(), boot_id=self._boot_id
+            ),
+            lambda: self._ledger.attribute_reservation(rid),
+        )
+        self._audit_reservation("reservation.attribute", updated, target=_target_text(updated))
+        return updated
 
     def renew_reservation(self, rid: str, owner: str, *, ttl_s: float | None = None) -> Reservation:
         """Owner-checked renewal: the reservation now expires ``ttl_s`` from now."""

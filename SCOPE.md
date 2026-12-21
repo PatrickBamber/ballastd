@@ -22,8 +22,12 @@ enough to maintain and verify properly.
   and a verified **drain** that releases everything (`ballast drain`).
 - **Readiness probes** (loopback HTTP GET or TCP connect): a workload is
   `running` only once its probe passes.
-- **Headroom telemetry** that separates observed headroom from the conservative
-  bound used for admission.
+- **Unified-memory usage** as cgroup working set plus NVML per-process GPU memory,
+  for native and Docker workloads (NVIDIA; AMD reports no per-process figures).
+- **Attributed reservations**: a reservation that names a cgroup or process holds
+  only what that job doesn't use yet; any other is held in full.
+- **Headroom telemetry** that separates observed headroom, what reservations still
+  hold and the bound used for admission, and shows how old the figures are.
 - **Decision audit log**: one structured line per admission, eviction, lease,
   reservation and workload transition.
 - **Crash recovery** from an atomic SQLite (WAL mode) state store, failing

@@ -8,17 +8,22 @@ Headroom equation, per physical pool ``p``::
     headroom(p) = observed_available(p)
                 + release_credit(p)
                 - Σ_i Σ_{d ∈ domains(i), pool(d) = p} debt(i, d)
-                - Σ_{r active, pool(r) = p} bytes(r)
+                - Σ_{r, pool(r) = p} hold(r)
 
     debt(i, d) = charge(i, d)                                 if state(i) ∈ {RESERVED, STARTING}
                = max(0, charge(i, d) - observed_usage(i, d))  if state(i) ∈ {RUNNING, STOPPING}
                = 0                                            otherwise
 
-The last term holds active memory reservations in full: their users' memory is
-unattributed, so whatever they already allocated is also missing from
-``observed_available`` and is counted twice. ``headroom`` is therefore a
-conservative lower bound, and it is what every gate uses.
-``PoolHeadroom.observed_headroom`` omits that term; it is telemetry only.
+    hold(r) = max(0, bytes(r) - usage(r))   if r is active, attributed and measured
+            = bytes(r)                      if r is active otherwise
+            = 0                             while r still evicts
+
+An attributed reservation is treated like a RUNNING workload: what its job
+already allocated is missing from ``observed_available`` and no longer owed, so
+nothing is counted twice. An unattributed (or not yet measured) one is held in
+full. Its job's memory is then counted twice and ``headroom`` is a conservative
+lower bound. Every gate uses ``headroom``; ``PoolHeadroom.observed_headroom``
+omits reservations altogether and is telemetry only.
 
 Gates (formal ``Admit`` and ``Start``):
 
@@ -46,10 +51,7 @@ discarded when the next sweep is applied, and a workload can be released
 exactly once, so memory is credited at most once.
 
 Memory reservations (:mod:`ballastd.reservation`) are pool-level holds for
-work ballastd does not launch. An *active* reservation owes its full size::
-
-    headroom(p) = ... - Σ_{r active, pool(r) = p} bytes(r)
-
+work ballastd does not launch. An *active* reservation owes ``hold(r)`` above
 and is admitted by the same rule as a workload (``headroom(p) >= floor(p) +
 bytes``, no switch lock held by anyone else). A reservation that must evict
 first takes the pool's eviction switch exactly like an EVICTING workload (it
@@ -63,7 +65,7 @@ This module has no I/O and no clock: every time value is passed in.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ballastd.errors import (
     AlreadyReleased,
@@ -151,10 +153,21 @@ class ReservationEntry:
     """``False`` while its eviction switch runs: it locks the pool but owes nothing yet."""
     victims: frozenset[str] = frozenset()
     """While switching: the workloads whose verified release it waits for."""
+    attributed: bool = False
+    """Its users' memory can be told apart (a cgroup or process was named)."""
+    usage: int | None = None
+    """Bytes its target used in the last sweep (``None``: not measured)."""
+
+    def __post_init__(self) -> None:
+        if self.usage is not None and not (self.attributed and self.active):
+            raise LedgerError("only an active, attributed reservation has usage")
 
     @property
     def debt(self) -> int:
-        return self.bytes if self.active else 0
+        """Bytes still owed: in full unless usage was measured (zero double-counting)."""
+        if not self.active:
+            return 0
+        return max(0, self.bytes - (self.usage or 0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,12 +178,17 @@ class ProbeSweep:
     (STARTING/RUNNING/STOPPING) workload. Usage for workloads already released
     is accepted (the probe may have sampled before the release) but ignored,
     except for the physical capacity check.
+
+    ``held`` is the measured usage of attributed reservations. It is optional
+    evidence: a reservation missing from it stays held in full, and one
+    released meanwhile is ignored.
     """
 
     generation: int
     observed_at_ns: int
     available: Mapping[PoolId, int]
     usage: Mapping[str, Mapping[DomainId, int]] = field(default_factory=FrozenDict)
+    held: Mapping[str, int] = field(default_factory=_empty)
 
     def __post_init__(self) -> None:
         if isinstance(self.generation, bool) or not isinstance(self.generation, int):
@@ -183,7 +201,10 @@ class ProbeSweep:
         for wid, per_domain in self.usage.items():
             for domain_id, amount in per_domain.items():
                 _check_bytes(f"usage[{wid}][{domain_id}]", amount)
+        for rid, amount in self.held.items():
+            _check_bytes(f"held[{rid}]", amount)
         object.__setattr__(self, "available", freeze_mapping(self.available))
+        object.__setattr__(self, "held", freeze_mapping(self.held))
         object.__setattr__(
             self,
             "usage",
@@ -217,9 +238,27 @@ class PoolHeadroom:
     debt: int
     """Outstanding workload charges."""
     reserved: int = 0
-    """Bytes held by active memory reservations."""
+    """Nominal size of all active memory reservations."""
     capacity: int = 0
     """Physical size of the pool, from the topology."""
+    attributed: int = 0
+    """The part of ``reserved`` whose use can be measured (a cgroup or process is named)."""
+    reserved_in_use: int = 0
+    """The part of ``attributed`` its targets were measured to use already."""
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.reserved_in_use <= self.attributed <= self.reserved:
+            raise LedgerError(f"{self.pool_id}: inconsistent reservation totals")
+
+    @property
+    def reservation_debt(self) -> int:
+        """What reservations still owe: all of ``reserved`` but what is measurably in use."""
+        return self.reserved - self.reserved_in_use
+
+    @property
+    def unattributed(self) -> int:
+        """The part of ``reserved`` whose use is unknown (counted twice once it is used)."""
+        return self.reserved - self.attributed
 
     @property
     def observed_headroom(self) -> int | None:
@@ -233,12 +272,13 @@ class PoolHeadroom:
 
     @property
     def headroom(self) -> int | None:
-        """Conservative admission bound: reservations are subtracted in full.
+        """What every gate uses: ``observed_headroom - reservation_debt``.
 
-        Unclamped; ``None`` when the pool has not been observed yet.
+        Exact when every reservation is measured, else a lower bound. Unclamped;
+        ``None`` when the pool has not been observed yet.
         """
         observed = self.observed_headroom
-        return None if observed is None else observed - self.reserved
+        return None if observed is None else observed - self.reservation_debt
 
     @property
     def admissible(self) -> int | None:
@@ -350,14 +390,16 @@ class ChargeLedger:
             for domain_id in entry.charges:
                 if self._topology.pool_of(domain_id) == pool_id:
                     debt += entry.debt(domain_id)
-        reserved = sum(r.debt for r in self._reservations.values() if r.pool_id == pool_id)
+        active = [r for r in self._reservations.values() if r.pool_id == pool_id and r.active]
         return PoolHeadroom(
             pool_id=pool_id,
             floor=pool.floor_bytes,
             observed_available=None if obs is None else obs.available_bytes,
             release_credit=credit,
             debt=debt,
-            reserved=reserved,
+            reserved=sum(r.bytes for r in active),
+            attributed=sum(r.bytes for r in active if r.attributed),
+            reserved_in_use=sum(r.bytes - r.debt for r in active),
             capacity=pool.capacity_bytes,
         )
 
@@ -675,24 +717,40 @@ class ChargeLedger:
         self._reservations[reservation_id] = entry
         return entry
 
-    def reserve_memory(self, reservation_id: str, pool_id: PoolId, nbytes: int) -> GateDecision:
-        """Atomically check the reservation gate and record the active reservation."""
+    def reserve_memory(
+        self, reservation_id: str, pool_id: PoolId, nbytes: int, *, attributed: bool = False
+    ) -> GateDecision:
+        """Atomically check the reservation gate and record the active reservation.
+
+        It owes its full size until a sweep measured its target (if any).
+        """
         self.check_reservation(reservation_id, pool_id, nbytes)
         self._require_matching(reservation_id, pool_id, nbytes)
         decision = self.reservation_gate(reservation_id, pool_id, nbytes)
         if not decision.allowed:
             raise GateClosed(decision)
-        self._reservations[reservation_id] = ReservationEntry(reservation_id, pool_id, nbytes)
+        self._reservations[reservation_id] = ReservationEntry(
+            reservation_id, pool_id, nbytes, attributed=attributed
+        )
         return decision
 
+    def attribute_reservation(self, reservation_id: str) -> ReservationEntry:
+        """An active reservation now has a target; the next sweep may measure it."""
+        entry = self.reservation(reservation_id)
+        if not entry.active:
+            raise LedgerError(f"reservation {reservation_id} is not active yet")
+        updated = replace(entry, attributed=True)
+        self._reservations[reservation_id] = updated
+        return updated
+
     def restore_reservation(
-        self, reservation_id: str, pool_id: PoolId, nbytes: int
+        self, reservation_id: str, pool_id: PoolId, nbytes: int, *, attributed: bool = False
     ) -> ReservationEntry:
         """Recovery: re-register a persisted, already-admitted reservation (no gate)."""
         self.check_reservation(reservation_id, pool_id, nbytes)
         if reservation_id in self._reservations:
             raise LedgerError(f"reservation {reservation_id} already exists")
-        entry = ReservationEntry(reservation_id, pool_id, nbytes)
+        entry = ReservationEntry(reservation_id, pool_id, nbytes, attributed=attributed)
         self._reservations[reservation_id] = entry
         return entry
 
@@ -706,7 +764,8 @@ class ChargeLedger:
 
     def apply_sweep(self, sweep: ProbeSweep) -> None:
         """Validate a complete sweep, then replace all observations atomically."""
-        launched = self._validate_sweep(sweep)
+        launched, attributed = self._validate_sweep(sweep)
+        held = self._credible_holds(sweep, attributed)
         # All checks passed: commit atomically.
         self._generation = sweep.generation
         self._observed_at_ns = sweep.observed_at_ns
@@ -716,10 +775,42 @@ class ChargeLedger:
         }
         for wid in launched:
             self._replace(self._entries[wid], usage=sweep.usage[wid])
+        self._reservations = {
+            rid: replace(r, usage=held.get(rid)) for rid, r in self._reservations.items()
+        }
         self._credits = ()
 
-    def _validate_sweep(self, sweep: ProbeSweep) -> set[str]:
-        """Reject a stale, incomplete or physically impossible sweep; return launched ids."""
+    @property
+    def observed_at_ns(self) -> int | None:
+        """When the last applied sweep was taken (``None`` before the first)."""
+        return self._observed_at_ns if self._generation else None
+
+    def _credible_holds(
+        self, sweep: ProbeSweep, attributed: Mapping[PoolId, int]
+    ) -> dict[str, int]:
+        """Measured usage of the reservations this sweep may lower the hold of.
+
+        A target is chosen by a client, so an implausible figure must neither
+        create headroom nor fail the sweep: if a pool's reservations would push
+        ``available + usage`` above its capacity, none of them is measured.
+        """
+        by_pool: dict[PoolId, dict[str, int]] = {}
+        for rid, amount in sweep.held.items():
+            entry = self._reservations.get(rid)
+            if entry is not None and entry.active and entry.attributed:
+                by_pool.setdefault(entry.pool_id, {})[rid] = amount
+        held: dict[str, int] = {}
+        for pool_id, usage in by_pool.items():
+            used = sweep.available[pool_id] + attributed[pool_id] + sum(usage.values())
+            if used <= self._topology.pool(pool_id).capacity_bytes:
+                held.update(usage)
+        return held
+
+    def _validate_sweep(self, sweep: ProbeSweep) -> tuple[set[str], dict[PoolId, int]]:
+        """Reject a stale, incomplete or physically impossible sweep.
+
+        Returns the launched ids and the usage attributed to workloads per pool.
+        """
         if not isinstance(sweep, ProbeSweep):
             raise TypeError("apply_sweep expects a ProbeSweep")
         if sweep.generation <= self._generation:
@@ -754,7 +845,7 @@ class ChargeLedger:
                 except UnknownDomain:
                     raise InvalidSweep(f"unknown domain {domain_id!r}") from None
         self._check_capacity(sweep, attributed)
-        return launched
+        return launched, attributed
 
     def _check_capacity(self, sweep: ProbeSweep, attributed: Mapping[PoolId, int]) -> None:
         for pool_id in sorted(attributed):

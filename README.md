@@ -15,7 +15,9 @@ Status: **v0.2.0 (alpha)**. Interfaces may still change between minor versions.
   VRAM and system RAM pools.
 - **Keeps a charge ledger.** Every admitted workload is charged its declared
   memory until its observed usage catches up, so recently started workloads are
-  never forgotten by admission decisions.
+  never forgotten by admission decisions. On unified-memory NVIDIA systems (DGX
+  Spark / GB10) usage includes GPU allocations, which no cgroup accounts for. See
+  [How usage is measured](#how-usage-is-measured).
 - **Leases workloads to owners.** Workloads are leased to the agent or client
   that started them; leases are bound to processes/cgroups and released safely
   on exit, failure or daemon restart.
@@ -119,7 +121,10 @@ exit 2 with `platform_unsupported` instead of running.
   commands accept `--json`.
 - Local HTTP API on `127.0.0.1:7433` (optional Unix socket). Binding any other
   address requires scoped bearer tokens (`BALLASTD_READ_TOKEN`,
-  `BALLASTD_MUTATE_TOKEN`).
+  `BALLASTD_MUTATE_TOKEN`). Every method but `GET`, `HEAD` and `OPTIONS` is refused
+  with 403 when its `Origin` isn't a loopback host. Without tokens a non-loopback
+  `Host` over TCP is refused too, so web pages can't drain or evict through your
+  browser.
 - Client connection (first match wins). Endpoint: `--uds`/`--url`, then
   `BALLAST_UDS`/`BALLAST_URL`, then `[api]` `host`/`port` of
   `~/.config/ballastd/ballastd.toml` (`$XDG_CONFIG_HOME` respected; a wildcard
@@ -148,10 +153,19 @@ exit 2 with `platform_unsupported` instead of running.
     (verified), but never `evictable = false` ones or the safety floor.
   - It persists across daemon restarts and expires after its TTL unless
     renewed.
-  - ballastd can't tell which memory belongs to a reservation's job, so it holds
-    the reservation in full on top of the drop in available memory. See
-    [Headroom telemetry](#headroom-telemetry).
-  - HTTP: `GET|POST /reservations`, `POST /reservations/{id}/renew`,
+  - On Linux with a systemd user manager, CMD runs in its own transient scope
+    (`systemd-run --user --scope`), and the reservation is *attributed* to it:
+    only what CMD doesn't use yet stays held, so its memory isn't counted twice.
+    `--no-scope` (or `BALLAST_SCOPE=0`) turns this off.
+  - To attribute a job that already runs, use `--cgroup PATH` (a service or a
+    container) or `--pid PID` (that one process, without its children). A
+    container started by CMD runs in Docker's cgroup, not in CMD's scope, so
+    `ballast reserve … -- docker run …` needs `--cgroup` to count it.
+  - Without a target, or when the target can't be measured, the reservation is
+    `UNATTRIBUTED` and held in full. The CLI says so. See
+    [Reservations and headroom](#reservations-and-headroom).
+  - HTTP: `GET|POST /reservations` (optional `cgroup` or `pid`, plus `boot_id`),
+    `POST /reservations/{id}/attribution`, `POST /reservations/{id}/renew`,
     `DELETE /reservations/{id}`.
 - `ballast drain [--close]` (`POST /drain`): releases all reservations and
   stops all leased workloads with verified release. It reports anything it
@@ -183,8 +197,9 @@ Container workloads: under the `process` driver a workload may set
 `driver = "docker"`. Its `launch.argv` is then `[image, *command]` and
 `launch.docker_args` holds `docker run` options (`--gpus`, `--ipc=host`, `-p`,
 `-v`, `--entrypoint`, ...). ballastd runs it as container `ballastd-<workload id>`
-labelled `ballastd.workload_id`, reads its memory from the container's own cgroup
-(so it is neither missed nor double-counted), stops it with the image's stop
+labelled `ballastd.workload_id`, measures it by the container's own cgroup, plus
+the unified-memory GPU allocations of the processes in it (see
+[How usage is measured](#how-usage-is-measured)), stops it with the image's stop
 signal, kills it after `stop_grace_s`, and removes it once release is verified.
 `docker_args` may not set `--name`, `-d`/`--detach`, `--rm`, `--restart`,
 `--cgroup-parent`, `--label-file` or `ballastd.*` labels. The daemon's user
@@ -228,10 +243,12 @@ Audit log: `ballast serve` writes one structured INFO line per decision to
 stderr (journald: `journalctl --user -u ballastd`), e.g.
 `ballastd.audit event=workload.ready workload_id=vllm-3f2a spec=vllm owner=cli-me
 charge=unified:40802189312 elapsed_s=174.8 readiness=http://127.0.0.1:8000/v1/models`.
-Events: `lease.acquire|renew|release|expire`, `reservation.create|renew|release|expire`,
+Events: `lease.acquire|renew|release|expire`,
+`reservation.create|attribute|renew|release|expire`,
 `eviction`, `workload.reserved|starting|ready|stopping|stopped|failed|start_failed`,
-`drain.begin|end`. `reservation.*` lines also carry the pool's `observed_available`,
-`debt`, `reserved`, `observed_headroom`, `headroom` and `floor` as `pool:bytes`,
+`drain.begin|end`. `reservation.*` lines also carry `attribution`
+(`unattributed`, `cgroup` or `pid`) and the pool's `observed_available`, `debt`,
+`reserved`, `reservation_debt`, `observed_headroom`, `headroom` and `floor` as `pool:bytes`,
 observed at the last probe sweep (`pool:-` when crash recovery dropped the
 reservation, before the first sweep). Values with spaces are JSON-quoted; tokens are never logged.
 `--no-audit-log` turns it off.
@@ -248,7 +265,31 @@ host. The CLI `ballast doctor` checks the local host.
 Agents: start with [AGENTS.md](AGENTS.md) or [llms.txt](llms.txt).
 Verification: [docs/verify-ballastd.md](docs/verify-ballastd.md).
 
-## Headroom telemetry
+## Memory accounting
+
+### How usage is measured
+
+| Memory | Source |
+| --- | --- |
+| Host memory of a workload | Its cgroup's working set, `max(0, memory.current - inactive_file)`. Shared memory (`shmem`, `/dev/shm`, CUDA IPC) counts as used. If `memory.stat` can't be read, all of `memory.current` counts |
+| GPU memory on unified-memory NVIDIA GPUs (GB10) | NVML's per-process figure for every process in the workload's cgroup, added to the working set. `cudaMalloc` takes system RAM there but charges it to no cgroup, so `memory.current` alone misses it |
+| VRAM of discrete NVIDIA GPUs | NVML's per-process figure, in the GPU's own pool |
+| VRAM of AMD GPUs | Not available per process. The pool's free VRAM is observed, and a workload's VRAM charge stays held in full |
+
+Docker containers and native processes are measured the same way. What can't be
+measured is never assumed to be free: if NVML is missing or reports `[N/A]` on a
+unified-memory host, the daemon logs a warning and keeps that part of the charge
+held. On a discrete GPU the sweep fails instead.
+
+*Active* page cache counts as used, although the kernel could reclaim part of it.
+A workload that rereads its model files may therefore look larger than its
+anonymous memory. That can only lower headroom.
+
+`ballast calibrate --cgroup PATH` samples the same combined figure and recommends
+a charge from its peak. Run it under the workload's heaviest load. It doesn't use
+`memory.peak`, which includes page cache and misses GPU memory.
+
+### Headroom telemetry
 
 Each pool in `GET /status` and `ballast status --json` reports:
 
@@ -256,19 +297,36 @@ Each pool in `GET /status` and `ballast status --json` reports:
 | --- | --- |
 | `capacity_bytes` | Physical size of the pool |
 | `observed_available_bytes` | Free memory at the last probe sweep |
-| `observed_headroom_bytes` | `observed_available + release_credit - debt`: what is left after managed workloads' outstanding charges, before reservations. Telemetry only |
-| `headroom_bytes` | `observed_headroom - reserved`: the conservative bound every admission decision uses |
+| `debt_bytes` | What running workloads were charged but don't use yet |
+| `observed_headroom_bytes` | `observed_available + release_credit - debt`: what is left before reservations. Telemetry only |
+| `reserved_bytes` | Nominal size of all active reservations |
+| `reservation_debt_bytes` | The part of `reserved_bytes` still held |
+| `unattributed_reserved_bytes` | The part of `reserved_bytes` whose use can't be measured |
+| `headroom_bytes` | `observed_headroom - reservation_debt`: what every admission decision uses |
 | `admissible_bytes` | `headroom - floor`: the largest new charge that fits without eviction; negative when headroom is below the floor |
 
-Once a reservation's job allocates its memory, that memory is counted twice in
-`headroom_bytes`: it is gone from `observed_available_bytes`, and the reservation
-is still subtracted in full. This is deliberate. ballastd can't attribute the
-usage of a process it didn't launch, and assuming the job had finished allocating
-could admit work that runs the machine out of memory. For example, when a 12 GiB
-reservation's job has allocated 10 GiB, `headroom_bytes` is 22 GiB lower than
-before and `observed_headroom_bytes` is 10 GiB lower. Without active reservations
-the two are equal. `ballast status` adds `observed_headroom=` and a note while
-reservations are active.
+`GET /status` also reports `last_sweep_at`, `last_sweep_age_s`,
+`last_sweep_error` and `sweep_stale`. When the last sweep failed or is too old,
+`ballast status` prints `SWEEP FAILING` or `SWEEP STALE` below the pools; the
+figures are then those of the last good sweep.
+
+### Reservations and headroom
+
+An attributed reservation holds `max(0, reserved - usage)`, where usage is
+measured on every sweep as above. For `--pid` it is the process's own anonymous
+memory plus its GPU memory. As the job allocates, `observed_available_bytes`
+falls and the held part shrinks by the same amount, so `headroom_bytes` doesn't
+move. When a 12 GiB reservation's job has allocated 10 GiB, 2 GiB stay held.
+
+An unattributed reservation is held in full, so memory its job allocates is
+counted twice: in the same example `headroom_bytes` is 22 GiB lower than before.
+This is deliberate, because assuming the job had finished allocating could admit
+work that runs the machine out of memory. `ballast status` then adds
+`observed_headroom=` and a note.
+
+A target can be named once and must not overlap a workload or another
+reservation. If an overlap appears later, or the target can't be read, the
+reservation is held in full until that is resolved.
 
 ## Scope
 
@@ -309,6 +367,7 @@ Source layout (`src/ballastd/`):
 | `cli.py`, `client.py` | `ballast` CLI and HTTP/Unix-socket client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config generation, `calibrate` |
 | `delegation.py` | `cgroup_parent = "auto"`: delegated cgroup resolution |
+| `transientscope.py` | `ballast reserve -- CMD`: transient systemd user scope |
 | `service.py` | `ballast service`: systemd unit / launchd plist rendering and install |
 | `mcp/clientconfig.py` | `ballast mcp config` client snippets |
 

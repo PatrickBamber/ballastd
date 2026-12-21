@@ -22,11 +22,13 @@ from ballastd.probes.protocol import (
     PressureStall,
     RefaultCounters,
     RefaultProbe,
+    ScopeMemory,
     ScopeState,
     WorkloadUsage,
     WorkloadUsageProbe,
 )
 from ballastd.probes.rocm_sysfs import RocmSysfsProbe
+from ballastd.probes.usage import SharedGpuUsage
 
 __all__ = [
     "AllGpus",
@@ -51,7 +53,9 @@ __all__ = [
     "RefaultCounters",
     "RefaultProbe",
     "RocmSysfsProbe",
+    "ScopeMemory",
     "ScopeState",
+    "SharedGpuUsage",
     "WorkloadUsage",
     "WorkloadUsageProbe",
 ]
