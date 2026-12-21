@@ -58,6 +58,9 @@ Expect: `ballastd ... listening on http://127.0.0.1:17433, unix:... (driver=demo
 | Strict validation | `curl -s -XPOST $BALLAST_URL/plan -H 'content-type: application/json' -d '{"workload":"alpha","dryRun":true}' -w '%{http_code}'` | `422`, `error.code = validation_error`, `loc` ends in `dryRun` |
 | Dry-run plan | `ballast plan alpha --json` | `feasible: true`; `ballast status --json` shows no workloads |
 | Lease wrapper | `ballast run alpha --owner me -- python3 -c 'import os;print(os.environ["BALLAST_LEASE_ID"])'` | prints `lease-…`, exit 0, `released` on stderr; `GET /leases` empty |
+| Standing lease | `ballast lease acquire alpha --ttl never --json`, `ballast lease list`, `ballast lease release <id>` | `lease.state = running`, `expires_in_s: null`; list shows `expires_in=never`; release reports `stopped` |
+| Readiness | add `[workloads.readiness] kind = "tcp"` + `port = <unused port>` to a profile, then `ballast lease acquire` it | `ballast status` shows it `starting` with `readiness: … ConnectionRefusedError`; exit 6 `start_failed` at `startup_timeout_s`, debt back to 0 |
+| Audit log | daemon stderr | one `ballastd.audit event=…` line per lease/reservation/workload transition, eviction and drain (also at the default `--log-level warning`) |
 | Unix socket | `ballast status --uds "$WORK/sock"` | same status over UDS (socket mode 0600) |
 | Reservation | `ballast reserve 30GiB --label verify -- sh -c 'echo $BALLAST_RESERVATION_ID; ballast status'` | prints `rsv-…`, status shows `reserved=30.00GiB` and the reservation; afterwards `released` on stderr, `GET /reservations` empty |
 | Reservation vs leases | `ballast reserve 50GiB` (hold), then `ballast plan alpha` | plan infeasible (exit 1) until the reserve process gets SIGINT/SIGTERM |

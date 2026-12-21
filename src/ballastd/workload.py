@@ -8,6 +8,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BeforeValidator, Field, StrictStr, field_validator, model_validator
 
+from ballastd.readiness import ReadinessProbe
 from ballastd.strict import (
     ByteCount,
     FrozenMap,
@@ -184,6 +185,10 @@ class WorkloadSpec(StrictModel):
     stop_grace_s: PositiveSeconds = 30.0
     ttl_s: PositiveSeconds | None = None
     idle_ttl_s: PositiveSeconds | None = None
+    readiness: ReadinessProbe | None = None
+    """Optional HTTP/TCP probe (``[workloads.readiness]``): the workload stays
+    ``starting`` until it passes, and fails at ``startup_timeout_s`` if it never does.
+    Without one, a launched process that stays alive is ``running`` at once."""
 
     @model_validator(mode="before")
     @classmethod
@@ -203,4 +208,13 @@ class WorkloadSpec(StrictModel):
     def _driver_matches_launch(self) -> Self:
         if self.launch.driver != self.driver:
             raise ValueError("launch.driver must match the workload's driver")
+        return self
+
+    @model_validator(mode="after")
+    def _probe_fits_startup(self) -> Self:
+        probe = self.readiness
+        if probe is not None and max(probe.interval_s, probe.timeout_s) >= self.startup_timeout_s:
+            raise ValueError(
+                "readiness interval_s and timeout_s must be shorter than startup_timeout_s"
+            )
         return self

@@ -18,7 +18,7 @@ Exit codes: 0 ok, 1 check failed / service manager error / service not running, 
 
 1. `plan_workload {workload}` - dry run: feasible? who would be evicted?
 2. `acquire_lease {workload, owner}` - starts the configured profile; returns `lease.lease_id`.
-3. Use the workload; renew via `POST /leases/{id}/renew {owner}` if it has an idle TTL, or wrap a command with `ballast run <workload> -- <argv>`.
+3. Use the workload; renew via `POST /leases/{id}/renew {owner}` if it has an idle TTL, or wrap a command with `ballast run <workload> -- <argv>`. A standing lease from a shell: `ballast lease acquire <workload> --ttl never` (blocks until its readiness probe passes), later `ballast lease release <lease_id>`.
 4. `release_lease {lease_id, owner}` - always, when done.
 5. `get_status` for pools, headroom, safety floors, leases, reservations, PSI; `doctor` for host health.
 

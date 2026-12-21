@@ -55,6 +55,12 @@ entries, draining dead/stopping scopes), TTL/idle/orphan reaping with PID-reuse
 and cgroup checks, the PSI/refault thrash guard, policy-driven multi-victim
 eviction, and 3-way driver/cgroup/fresh-sweep release verification.
 
+Readiness probes (`[workloads.readiness]`) refine **FinishStart**, they do not
+change the model: a STARTING request may already stay STARTING arbitrarily long
+(holding its charge and its pool's startup slot) or Close. Recovery keeping a
+surviving STARTING row STARTING and resuming its probe is the model's Recover,
+which preserves `wal` phases. No TLA+ or schema change was needed.
+
 ## Reproduce
 
 From the repository root with Java 17 on PATH (Java 8 cannot load this jar),

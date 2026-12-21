@@ -112,7 +112,8 @@ exit 2 with `platform_unsupported` instead of running.
 ## Interfaces
 
 - `ballast` CLI (also installed as `ballastd`): `serve`, `status`, `plan`,
-  `run`, `reserve`, `reservations`, `drain`, `init --detect`, `doctor`,
+  `run`, `lease acquire|renew|release|list`, `reserve`, `reservations`, `drain`,
+  `init --detect`, `doctor`,
   `calibrate`, `config check`, `state check`,
   `service install|uninstall|status|print`, `mcp`, `mcp config`. Most
   commands accept `--json`.
@@ -169,6 +170,8 @@ exit 2 with `platform_unsupported` instead of running.
 ```sh
 ballast serve --config ballastd.toml          # foreground, instead of the service
 ballast run my-model -- ./my-agent --task x   # lease held for the command's lifetime
+ballast lease acquire my-model --ttl never    # standing lease; waits until ready
+ballast lease list && ballast lease release lease-…   # owner defaults to cli-<user>
 ballast reserve 12GiB -- ./render.sh          # memory held for an unmanaged command
 ballast drain                                  # release everything (verified)
 ```
@@ -195,6 +198,37 @@ charges = { host = "38GiB" }
 argv = ["vllm/vllm-openai:latest", "--model", "/models/m"]
 docker_args = ["--gpus", "all", "--ipc=host", "-p", "127.0.0.1:8000:8000", "-v", "/models:/models:ro"]
 ```
+
+Readiness: a workload with `[workloads.readiness]` stays `starting` (holding its
+full charge and the pool's startup slot; `ballast status` shows the last probe
+result) until the probe passes, and only then is `running`. If the process exits
+or `startup_timeout_s` passes first, it is stopped with verified release and the
+request fails with the last probe result (HTTP 502 `start_failed`, CLI exit 6).
+Probes are a loopback `http://` GET (2xx by default, `status_min`/`status_max`) or
+a TCP connect, never a command. `POST /leases` answers only once the workload is
+running; `ballast lease acquire` and `ballast run` raise their client timeout to
+the profile's `acquire_timeout_s` (from `GET /profiles`) unless `--timeout` is
+given. A daemon restart during a slow start keeps probing in the background.
+
+```toml
+[[workloads]]
+name = "vllm"
+startup_timeout_s = 600
+[workloads.readiness]
+kind = "http"                      # or: kind = "tcp", port = 8000
+url = "http://127.0.0.1:8000/v1/models"
+interval_s = 2.0                   # defaults: 2.0 / 2.0, status 200..299
+timeout_s = 2.0
+```
+
+Audit log: `ballast serve` writes one structured INFO line per decision to
+stderr (journald: `journalctl --user -u ballastd`), e.g.
+`ballastd.audit event=workload.ready workload_id=vllm-3f2a spec=vllm owner=cli-me
+charge=unified:40802189312 elapsed_s=174.8 readiness=http://127.0.0.1:8000/v1/models`.
+Events: `lease.acquire|renew|release|expire`, `reservation.create|renew|release|expire`,
+`eviction`, `workload.reserved|starting|ready|stopping|stopped|failed|start_failed`,
+`drain.begin|end`. Values with spaces are JSON-quoted; tokens are never logged.
+`--no-audit-log` turns it off.
 
 The daemon holds an exclusive lock in `state_dir`. Keep its `launch-context` file
 with the database. Recovery uses the recorded driver and cgroup parent to find

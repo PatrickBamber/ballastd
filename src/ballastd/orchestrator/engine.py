@@ -13,7 +13,9 @@ Formal action          Engine step
 ``BeginSwitch``        :meth:`Orchestrator._begin_eviction`
 ``Verify``             :meth:`Orchestrator._finalize` after release is verified
 ``Start``              :meth:`Orchestrator._begin_start`
-``FinishStart``        readiness passed: STARTING -> RUNNING
+``FinishStart``        readiness passed: STARTING -> RUNNING (the workload's
+                       ``[workloads.readiness]`` probe, else liveness; a
+                       surviving STARTING row resumes probing after ``Recover``)
 ``Close``              owner release, rejection, cancellation and rollback
                        paths (``_rollback``, failed launch/readiness)
 ``Crash``/``Recover``  daemon exit, then :func:`~ballastd.orchestrator.recovery.recover`
@@ -55,6 +57,13 @@ stop counting as soon as their deadline passes.
 admissions, releases every reservation and stops every leased workload with
 verified release, and reports anything it could not release.
 
+Audit log
+---------
+Every decision (admission, eviction, lease and reservation transitions,
+workload lifecycle transitions, drain) emits one structured INFO line on
+``ballastd.audit`` (:mod:`ballastd.audit`), from the same code path that
+commits it, right after the commit.
+
 Usage attribution
 -----------------
 Observed usage is attributed by *physical pool*, not by domain name: usage a
@@ -77,6 +86,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import TypeVar
 
+from ballastd.audit import AuditEvent, AuditValue, audit
 from ballastd.drivers.protocol import Driver, Finalizer, ScopeOwner
 from ballastd.errors import (
     BallastError,
@@ -92,7 +102,15 @@ from ballastd.errors import (
     UnknownLease,
     UnknownWorkload,
 )
-from ballastd.lease import Lease, ProcessIdentity, check_release, is_expired
+from ballastd.lease import (
+    Lease,
+    ProcessIdentity,
+    TimerChoice,
+    check_release,
+    expires_at_ns,
+    is_expired,
+    resolve_timer,
+)
 from ballastd.ledger import ChargeLedger, LedgerEntry, PoolHeadroom, ProbeSweep
 from ballastd.lifecycle import LAUNCHED_STATES, WorkloadState
 from ballastd.orchestrator.errors import (
@@ -117,6 +135,7 @@ from ballastd.orchestrator.psi_guard import ThrashGuard
 from ballastd.orchestrator.sweep import SweepReading, SweepSource
 from ballastd.orchestrator.verify import ReleaseVerifier
 from ballastd.probes.protocol import CgroupProbe, ScopeState
+from ballastd.readiness import ProbeOutcome, run_probe
 from ballastd.reservation import Reservation
 from ballastd.reservation import is_expired as reservation_expired
 from ballastd.store.sqlite import StateStore, WorkloadRecord
@@ -228,11 +247,14 @@ class OrchestratorStatus:
     reserving: frozenset[str] = frozenset()
     """Memory reservations still being admitted (possibly evicting)."""
     draining: bool = False
+    readiness: Mapping[str, str] = field(default_factory=dict)
+    """Last readiness result of each STARTING workload still being probed."""
 
 
 @dataclass(frozen=True, slots=True)
 class _Request:
     workload_id: str
+    spec_name: str
     owner: str
     lease_id: str
     ttl_s: float | None
@@ -247,6 +269,11 @@ def _retrieve(future: asyncio.Future[None]) -> None:
 
 def _default_id() -> str:
     return uuid.uuid4().hex[:12]
+
+
+def _per_pool(values: Mapping[str, int | None]) -> str:
+    """``pool:bytes,...`` for audit fields (``-`` for an unknown amount)."""
+    return ",".join(f"{p}:{'-' if v is None else v}" for p, v in sorted(values.items())) or "-"
 
 
 def attribute_usage(
@@ -319,6 +346,7 @@ class Orchestrator:
         self._closing = False
         self._unverified: dict[str, str] = {}
         self._unattributed: dict[str, int] = {}
+        self._probing: dict[str, str] = {}
         self._changed = asyncio.Event()
         self._sweep_lock = asyncio.Lock()
         self._in_critical = False
@@ -356,6 +384,11 @@ class Orchestrator:
         self._last_ns = max(self._last_ns, self._clock())
         return self._last_ns
 
+    @property
+    def specs(self) -> Mapping[str, WorkloadSpec]:
+        """Configured workload profiles by name."""
+        return dict(self._specs)
+
     def spec(self, name: str) -> WorkloadSpec:
         try:
             return self._specs[name]
@@ -380,7 +413,46 @@ class Orchestrator:
             unattributed={w: b for w, b in self._unattributed.items() if b},
             reserving=frozenset(self._reserving),
             draining=self._draining > 0,
+            readiness=dict(self._probing),
         )
+
+    def _charge_by_pool(self, charges: Mapping[DomainId, int]) -> str:
+        return _per_pool(dict(self._ledger.topology.aggregate_by_pool(charges)))
+
+    def _headroom_by_pool(self, pools: Iterable[PoolId] | None = None) -> str:
+        headroom = self._ledger.headroom()
+        wanted = headroom.keys() if pools is None else pools
+        return _per_pool({p: headroom[p].headroom for p in wanted})
+
+    def _audit_workload(self, event: AuditEvent, wid: str, **fields: AuditValue) -> None:
+        """A workload lifecycle audit line with its spec, owner and per-pool charge."""
+        record = self._store.get_workload(wid)
+        base: dict[str, AuditValue] = {"workload_id": wid}
+        if record is not None:
+            base |= {
+                "spec": record.spec_name,
+                "owner": record.owner,
+                "charge": self._charge_by_pool(record.charges),
+            }
+        audit(event, **base, **fields)
+
+    def readiness_detail(self, wid: str) -> str | None:
+        """The last readiness probe result of a STARTING workload still being probed."""
+        return self._probing.get(wid)
+
+    def acquire_budget_s(self, spec_name: str) -> float:
+        """Upper bound on how long :meth:`acquire` of ``spec_name`` can take.
+
+        Admission (``admission_timeout_s``), stopping eviction victims (their
+        grace period plus kill and drain), the startup gate (another
+        ``admission_timeout_s``), ``startup_timeout_s`` of readiness, and
+        stopping the workload again if it never became ready, plus a margin.
+        """
+        spec = self.spec(spec_name)
+        cfg = self.config
+        grace = max([cfg.default_stop_grace_s, *(s.stop_grace_s for s in self._specs.values())])
+        stop = grace + 2 * cfg.kill_timeout_s
+        return 2 * cfg.admission_timeout_s + 2 * stop + spec.startup_timeout_s + 30.0
 
     def plan(self, spec_name: str) -> EvictionPlan:
         """Dry run: what admitting ``spec_name`` now would evict. Mutates nothing."""
@@ -488,10 +560,13 @@ class Orchestrator:
         *,
         workload_id: str | None = None,
         lease_id: str | None = None,
-        ttl_s: float | None = None,
-        idle_ttl_s: float | None = None,
+        ttl_s: TimerChoice = None,
+        idle_ttl_s: TimerChoice = None,
     ) -> StartResult:
         """Admit (evicting if needed), start and verify readiness of a workload.
+
+        ``ttl_s``/``idle_ttl_s``: ``None`` takes the profile's default,
+        ``"never"`` disables that timer (a standing lease), seconds set it.
 
         Before launch, any failure or cancellation rolls the request back: its
         reservation and charge are released, its lease is dropped and the
@@ -527,10 +602,11 @@ class Orchestrator:
             lease, plan, evicted = await self._admit(
                 _Request(
                     wid,
+                    spec.name,
                     owner,
                     lid,
-                    spec.ttl_s if ttl_s is None else ttl_s,
-                    spec.idle_ttl_s if idle_ttl_s is None else idle_ttl_s,
+                    resolve_timer(ttl_s, spec.ttl_s),
+                    resolve_timer(idle_ttl_s, spec.idle_ttl_s),
                 )
             )
             await self._await_startup_gate(wid, lid)
@@ -542,9 +618,9 @@ class Orchestrator:
             launch.add_done_callback(self._launches.discard)
             launch.add_done_callback(_retrieve)
             await asyncio.shield(launch)
-        except BaseException:
+        except BaseException as exc:
             if not handed_over:
-                self._rollback(wid)
+                self._rollback(wid, f"{type(exc).__name__}: {exc}")
             raise
         finally:
             if not handed_over:
@@ -572,7 +648,7 @@ class Orchestrator:
         if lease is None or is_expired(lease, now_ns=self.now_ns()):
             raise LeaseExpired(f"lease {lease_id} expired before its workload started")
 
-    def _rollback(self, wid: str) -> None:
+    def _rollback(self, wid: str, why: str) -> None:
         """Formal ``Close`` for a request that never launched: drop charge and lease."""
         try:
             entry = self._ledger.entry(wid)
@@ -590,6 +666,10 @@ class Orchestrator:
         except BallastError as exc:
             if self._inconsistent is None:
                 self._inconsistent = f"rollback of {wid} failed: {exc}"
+            return
+        self._audit_workload(
+            "workload.failed", wid, previous=entry.state.value, launched=False, reason=why
+        )
 
     async def _admit(self, req: _Request) -> tuple[Lease, EvictionPlan | None, tuple[str, ...]]:
         wid = req.workload_id
@@ -633,7 +713,7 @@ class Orchestrator:
         self, req: _Request, plan: EvictionPlan
     ) -> tuple[Lease, EvictionPlan, tuple[str, ...]]:
         wid = req.workload_id
-        self._begin_eviction(wid, plan.victims)
+        self._begin_eviction(wid, plan)
         tasks = [self.stop_workload(v, _S.STOPPED) for v in plan.victims]
         # Shielded: cancelling this request must not abandon a victim mid-stop.
         results = await asyncio.gather(*(asyncio.shield(t) for t in tasks))
@@ -668,10 +748,23 @@ class Orchestrator:
             lambda: self._store.reserve_workload(wid, lease, now_ns=now),
             lambda: self._ledger.reserve(wid),
         )
+        pools = self._ledger.pools_of(wid)
+        audit(
+            "lease.acquire",
+            lease_id=lease.lease_id,
+            workload_id=wid,
+            spec=req.spec_name,
+            owner=req.owner,
+            mode="new",
+            ttl_s=req.ttl_s,
+            idle_ttl_s=req.idle_ttl_s,
+        )
+        self._audit_workload("workload.reserved", wid, headroom=self._headroom_by_pool(pools))
         return lease
 
-    def _begin_eviction(self, wid: str, victims: tuple[str, ...]) -> None:
+    def _begin_eviction(self, wid: str, plan: EvictionPlan) -> None:
         """Formal ``BeginSwitch``: lock the pools, move victims to STOPPING."""
+        victims = plan.victims
         now = self.now_ns()
 
         def store_ops() -> None:
@@ -682,6 +775,31 @@ class Orchestrator:
                     self._store.transition_workload(victim, _S.STOPPING, now_ns=now)
 
         self._commit("begin eviction", store_ops, lambda: self._ledger.begin_eviction(wid, victims))
+        self._audit_evictions(wid, "admission", plan)
+
+    def _audit_evictions(self, requester: str, reason: str, plan: EvictionPlan) -> None:
+        """One ``eviction`` line per victim, with the plan's per-pool context."""
+        context: dict[str, AuditValue] = {
+            "requester": requester,
+            "reason": reason,
+            "required": _per_pool({p.pool_id: p.required for p in plan.pools}),
+            "headroom": _per_pool({p.pool_id: p.headroom for p in plan.pools}),
+            "recovered": _per_pool({p.pool_id: p.recovered for p in plan.pools}),
+        }
+        for victim in sorted(plan.victims):
+            record = self._store.get_workload(victim)
+            audit(
+                "eviction",
+                victim=victim,
+                victim_spec=None if record is None else record.spec_name,
+                victim_owner=None if record is None else record.owner,
+                charge=None if record is None else self._charge_by_pool(record.charges),
+                **context,
+            )
+            if record is not None and record.state is _S.STOPPING:
+                self._audit_workload(
+                    "workload.stopping", victim, previous=_S.RUNNING.value, reason="evicted"
+                )
 
     def _victim_candidates(self) -> list[VictimInfo]:
         out: list[VictimInfo] = []
@@ -807,11 +925,22 @@ class Orchestrator:
         rid, pool, nbytes = reservation.reservation_id, reservation.pool_id, reservation.bytes
         if not self._ledger.reservation_gate(rid, pool, nbytes).allowed:
             return None
-        return self._commit(
+        created = self._commit(
             "reserve memory",
             lambda: self._store.insert_reservation(reservation),
             lambda: self._ledger.reserve_memory(rid, pool, nbytes),
         )
+        audit(
+            "reservation.create",
+            reservation_id=rid,
+            owner=created.owner,
+            pool=pool,
+            bytes=nbytes,
+            ttl_s=created.ttl_s,
+            label=created.label,
+            headroom=self._headroom_by_pool((pool,)),
+        )
+        return created
 
     async def _evict_then_reserve_memory(
         self, rid: str, plan: EvictionPlan, build: Callable[[], Reservation]
@@ -831,6 +960,7 @@ class Orchestrator:
             store_ops,
             lambda: self._ledger.begin_reservation_eviction(rid, pool, nbytes, plan.victims),
         )
+        self._audit_evictions(rid, "reservation", plan)
         tasks = [self.stop_workload(v, _S.STOPPED) for v in plan.victims]
         # Shielded: cancelling this request must not abandon a victim mid-stop.
         results = await asyncio.gather(*(asyncio.shield(t) for t in tasks))
@@ -859,17 +989,30 @@ class Orchestrator:
     def renew_reservation(self, rid: str, owner: str, *, ttl_s: float | None = None) -> Reservation:
         """Owner-checked renewal: the reservation now expires ``ttl_s`` from now."""
         with self._critical():
-            return self._store.renew_reservation(
+            renewed = self._store.renew_reservation(
                 rid, owner=owner, now_ns=self.now_ns(), boot_id=self._boot_id, ttl_s=ttl_s
             )
+        audit("reservation.renew", reservation_id=rid, owner=owner, ttl_s=renewed.ttl_s)
+        return renewed
 
-    def release_reservation(self, rid: str, owner: str | None) -> Reservation:
+    def release_reservation(
+        self, rid: str, owner: str | None, *, reason: str = "owner"
+    ) -> Reservation:
         """Release a reservation (``owner=None``: daemon-privileged), freeing its bytes."""
-        return self._commit(
+        released = self._commit(
             "release reservation",
             lambda: self._store.delete_reservation(rid, owner=owner),
             lambda: self._ledger.cancel_reservation(rid),
         )
+        audit(
+            "reservation.expire" if reason == "expired" else "reservation.release",
+            reservation_id=rid,
+            owner=released.owner,
+            pool=released.pool_id,
+            bytes=released.bytes,
+            reason=reason,
+        )
+        return released
 
     def expire_reservations(self) -> tuple[Reservation, ...]:
         """Drop every reservation whose deadline passed (sweeps and the reaper call this)."""
@@ -877,16 +1020,9 @@ class Orchestrator:
             return ()
         now = self.now_ns()
         expired = [r for r in self._store.list_reservations() if reservation_expired(r, now_ns=now)]
-        dropped = tuple(self.release_reservation(r.reservation_id, None) for r in expired)
-        for r in dropped:
-            log.warning(
-                "reservation %s (owner %s, %d bytes on %s) expired",
-                r.reservation_id,
-                r.owner,
-                r.bytes,
-                r.pool_id,
-            )
-        return dropped
+        return tuple(
+            self.release_reservation(r.reservation_id, None, reason="expired") for r in expired
+        )
 
     # -- drain -------------------------------------------------------------------------------
 
@@ -906,12 +1042,24 @@ class Orchestrator:
         self._draining += 1
         self._notify()
         try:
+            audit("drain.begin", close=close)
             await self._settle_admissions()
             errors: list[DrainFailure] = []
             reservations = self._drain_reservations(errors)
             leases, stopped = await self._drain_leases(errors)
             if close and not errors:
                 self.begin_shutdown()
+            audit(
+                "drain.end",
+                ok=not errors,
+                close=close,
+                closed=self._closing,
+                released_leases=len(leases),
+                released_reservations=len(reservations),
+                stopped=",".join(stopped) or None,
+                errors=len(errors),
+                failed=",".join(f"{e.kind}:{e.id}:{e.code}" for e in errors) or None,
+            )
             return DrainReport(leases, reservations, stopped, tuple(errors))
         finally:
             self._draining -= 1
@@ -932,7 +1080,7 @@ class Orchestrator:
         for reservation in self._store.list_reservations():
             rid = reservation.reservation_id
             try:
-                released.append(self.release_reservation(rid, None))
+                released.append(self.release_reservation(rid, None, reason="drain"))
             except BallastError as exc:
                 errors.append(DrainFailure("reservation", rid, exc.code, str(exc)))
         return tuple(released)
@@ -956,7 +1104,7 @@ class Orchestrator:
                     released.append(lease)
                     continue
                 if state in (_S.STARTING, _S.RUNNING):
-                    self.mark_stopping(wid)
+                    self.mark_stopping(wid, reason="drain")
                 stopping.append((lease, self.stop_workload(wid, _S.STOPPED)))
             except BallastError as exc:
                 errors.append(DrainFailure("lease", lease.lease_id, exc.code, str(exc), wid))
@@ -979,6 +1127,9 @@ class Orchestrator:
             "cancel reservation",
             lambda: self._store.finish_workload(wid, _S.STOPPED, now_ns=now),
             lambda: self._ledger.transition(wid, _S.STOPPED),
+        )
+        self._audit_workload(
+            "workload.stopped", wid, previous=_S.RESERVED.value, launched=False, reason="drain"
         )
 
     # -- start ---------------------------------------------------------------------------
@@ -1019,12 +1170,26 @@ class Orchestrator:
             lambda: self._store.transition_workload(wid, _S.STARTING, now_ns=now),
             lambda: self._ledger.begin_start(wid),
         )
+        probe = self._spec_of(wid)
+        self._audit_workload(
+            "workload.starting",
+            wid,
+            readiness=None if probe is None or probe.readiness is None else probe.readiness.target,
+            headroom=self._headroom_by_pool(self._ledger.pools_of(wid)),
+        )
+
+    def _spec_of(self, wid: str) -> WorkloadSpec | None:
+        """The configured spec of a workload (``None`` if its profile was removed)."""
+        record = self._store.get_workload(wid)
+        return None if record is None else self._specs.get(record.spec_name)
 
     async def _launch_phase(self, wid: str, spec: WorkloadSpec, lease: Lease) -> None:
         try:
             try:
                 process = await asyncio.to_thread(self._driver.launch, wid, spec.launch)
             except Exception as exc:
+                why = f"launch failed: {exc}"
+                self._audit_workload("workload.start_failed", wid, reason=why)
                 # An arbitrary launch error says nothing about surviving workers.
                 if isinstance(exc, LaunchRejected) or await self._reclaim_scope(wid):
                     self._finalize(wid, _S.FAILED)
@@ -1032,7 +1197,7 @@ class Orchestrator:
                     self._inconsistent = (
                         f"{wid}: launch failed and its scope could not be verified empty"
                     )
-                raise StartFailed(f"{wid}: launch failed: {exc}") from exc
+                raise StartFailed(f"{wid}: {why}") from exc
             try:
                 self._commit(
                     "bind",
@@ -1042,24 +1207,70 @@ class Orchestrator:
                     lambda: None,
                 )
             except BallastError as exc:
+                why = f"could not record launched process: {exc}"
+                self._audit_workload("workload.start_failed", wid, reason=why, pid=process.pid)
                 await self._abort_unbound(wid, process)
-                raise StartFailed(f"{wid}: could not record launched process: {exc}") from exc
-            ready, why = await self.check_ready(wid, process, spec.startup_timeout_s)
-            expired = False
-            if ready:
-                current = self._store.get_lease(lease.lease_id)
-                expired = current is None or is_expired(current, now_ns=self.now_ns())
-                if not expired:
-                    self.mark_running(wid)
-                    return
-            self.mark_stopping(wid)
-            await self.stop_workload(wid, _S.STOPPED if expired else _S.FAILED)
-            if expired:
-                raise LeaseExpired(f"{wid}: lease expired before the workload became ready")
-            raise StartFailed(f"{wid}: {why}")
+                raise StartFailed(f"{wid}: {why}") from exc
+            await self._ready_phase(wid, lease.lease_id, process, spec.startup_timeout_s)
         finally:
             self._inflight.discard(wid)
             self._notify()
+
+    async def _ready_phase(
+        self, wid: str, lease_id: str, process: ProcessIdentity, timeout_s: float
+    ) -> None:
+        """Formal ``FinishStart`` once ready; otherwise stop with verified release and raise."""
+        ready, why = await self.check_ready(wid, process, timeout_s)
+        expired = False
+        if ready:
+            current = self._store.get_lease(lease_id)
+            expired = current is None or is_expired(current, now_ns=self.now_ns())
+            if not expired:
+                self.mark_running(wid)
+                return
+            why = "lease expired before the workload became ready"
+        self._audit_workload("workload.start_failed", wid, reason=why, pid=process.pid)
+        self.mark_stopping(wid, reason="start_failed")
+        await self.stop_workload(wid, _S.STOPPED if expired else _S.FAILED)
+        if expired:
+            raise LeaseExpired(f"{wid}: {why}")
+        raise StartFailed(f"{wid}: {why}")
+
+    def resume_start(self, wid: str) -> bool:
+        """Recovery: keep probing a surviving STARTING workload, in the background.
+
+        The workload stays STARTING (full charge, the pool's startup slot) and
+        busy while its readiness probe runs for the rest of its
+        ``startup_timeout_s`` (counted from when it entered STARTING, and at
+        least ``recovery_ready_timeout_s``), then becomes RUNNING or is stopped
+        with verified release, exactly like a fresh launch. Returns ``False``
+        if there is nothing to resume (no STARTING row, lease or process).
+        """
+        record = self._store.get_workload(wid)
+        lease = self._store.get_lease_by_workload(wid)
+        if record is None or record.state is not _S.STARTING or lease is None:
+            return False
+        process = lease.process
+        if process is None or wid in self._inflight:
+            return False
+        spec = self._specs.get(record.spec_name)
+        budget = spec.startup_timeout_s if spec is not None else 0.0
+        elapsed = max(0, self.now_ns() - record.updated_at_ns) / 1e9
+        timeout_s = max(budget - elapsed, self.config.recovery_ready_timeout_s)
+        self._inflight.add(wid)
+
+        async def resume() -> None:
+            try:
+                await self._ready_phase(wid, lease.lease_id, process, timeout_s)
+            finally:
+                self._inflight.discard(wid)
+                self._notify()
+
+        task = asyncio.ensure_future(resume())
+        self._launches.add(task)
+        task.add_done_callback(self._launches.discard)
+        task.add_done_callback(_retrieve)
+        return True
 
     async def _reclaim_scope(self, wid: str) -> bool:
         """Poll the driver's scope reclaim until the scope is verifiably empty."""
@@ -1096,18 +1307,60 @@ class Orchestrator:
             with suppress(BallastError):
                 await asyncio.to_thread(self._finalizer.finalize, process)
 
-    async def check_ready(  # noqa: PLR0911
+    def _readiness_attempt(
+        self, wid: str, process: ProcessIdentity, deadline: float
+    ) -> tuple[Callable[[], ProbeOutcome], float] | None:
+        """``(one blocking attempt, pause between attempts)``, or ``None`` for liveness only.
+
+        The workload's configured ``readiness`` probe wins; otherwise the
+        orchestrator-wide :data:`ReadinessCheck` (tests, embedding), if any.
+        """
+        spec = self._spec_of(wid)
+        probe = None if spec is None else spec.readiness
+        if probe is not None:
+            loop = asyncio.get_running_loop()
+
+            def attempt() -> ProbeOutcome:
+                remaining = max(0.05, deadline - loop.time())
+                outcome = run_probe(probe, min(probe.timeout_s, remaining))
+                return ProbeOutcome(
+                    outcome.ready, f"readiness probe {probe.target}: {outcome.detail}"
+                )
+
+            return attempt, probe.interval_s
+        check = self._readiness
+        if check is None:
+            return None
+
+        def legacy() -> ProbeOutcome:
+            ready = check(wid, process)
+            return ProbeOutcome(ready, "ready" if ready else "readiness check never passed")
+
+        return legacy, self.config.poll_interval_s
+
+    async def check_ready(
         self, wid: str, process: ProcessIdentity, timeout_s: float
     ) -> tuple[bool, str]:
-        """Poll liveness and the readiness check until ready, dead or timed out.
+        """Poll liveness and the readiness probe until ready, dead or timed out.
 
         Every awaited check is bounded by the remaining time and a success that
         lands after the deadline is rejected. (A check still running in its
-        worker thread cannot be interrupted; drivers bound their own I/O.)
+        worker thread cannot be interrupted; probes and drivers bound their own
+        I/O.) While probing, the last result is visible in :meth:`status`.
         """
+        try:
+            return await self._check_ready(wid, process, timeout_s)
+        finally:
+            self._probing.pop(wid, None)
+
+    async def _check_ready(  # noqa: PLR0911
+        self, wid: str, process: ProcessIdentity, timeout_s: float
+    ) -> tuple[bool, str]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
         detail = "readiness check never passed"
+        readiness = self._readiness_attempt(wid, process, deadline)
+        pause = self.config.poll_interval_s if readiness is None else readiness[1]
 
         def timed_out(why: str) -> tuple[bool, str]:
             return False, f"not ready within {timeout_s:g}s ({why})"
@@ -1127,14 +1380,14 @@ class Orchestrator:
                 await asyncio.sleep(min(self.config.poll_interval_s, deadline - loop.time()))
                 continue
             if not alive:
-                return False, "process exited before becoming ready"
-            if self._readiness is None:
+                return False, f"process exited before becoming ready ({detail})"
+            if readiness is None:
                 return (True, "alive") if loop.time() <= deadline else timed_out(detail)
             try:
-                ready = await asyncio.wait_for(
-                    asyncio.to_thread(self._readiness, wid, process),
-                    max(0.0, deadline - loop.time()),
+                outcome = await asyncio.wait_for(
+                    asyncio.to_thread(readiness[0]), max(0.0, deadline - loop.time())
                 )
+                ready, detail = outcome.ready, outcome.detail
             except TimeoutError:
                 return timed_out(f"{detail}, readiness check did not return")
             except Exception as exc:  # noqa: BLE001 - a crashing probe means "not ready"
@@ -1143,21 +1396,37 @@ class Orchestrator:
             if loop.time() > deadline:
                 return timed_out("readiness passed too late" if ready else detail)
             if ready:
-                return True, "ready"
-            await asyncio.sleep(min(self.config.poll_interval_s, deadline - loop.time()))
+                return True, detail
+            if self._probing.get(wid) != detail:
+                log.debug("readiness %s: %s", wid, detail)
+            self._probing[wid] = detail
+            await asyncio.sleep(max(0.0, min(pause, deadline - loop.time())))
 
     def mark_running(self, wid: str) -> None:
         """Formal ``FinishStart``."""
         now = self.now_ns()
+        record = self._store.get_workload(wid)
+        since = record.updated_at_ns if record is not None else now  # entered STARTING
         self._commit(
             "running",
             lambda: self._store.transition_workload(wid, _S.RUNNING, now_ns=now),
             lambda: self._ledger.transition(wid, _S.RUNNING),
         )
+        spec = None if record is None else self._specs.get(record.spec_name)
+        lease = self._store.get_lease_by_workload(wid)
+        self._audit_workload(
+            "workload.ready",
+            wid,
+            lease_id=None if lease is None else lease.lease_id,
+            pid=None if lease is None or lease.process is None else lease.process.pid,
+            elapsed_s=max(0, now - since) / 1e9,
+            readiness="alive" if spec is None or spec.readiness is None else spec.readiness.target,
+        )
 
-    def mark_stopping(self, wid: str) -> None:
+    def mark_stopping(self, wid: str, *, reason: str = "stop") -> None:
         """STARTING/RUNNING -> STOPPING; the charge stays until release is verified."""
-        if self._ledger.entry(wid).state is _S.STOPPING:
+        previous = self._ledger.entry(wid).state
+        if previous is _S.STOPPING:
             return
         now = self.now_ns()
         self._commit(
@@ -1165,6 +1434,7 @@ class Orchestrator:
             lambda: self._store.transition_workload(wid, _S.STOPPING, now_ns=now),
             lambda: self._ledger.transition(wid, _S.STOPPING),
         )
+        self._audit_workload("workload.stopping", wid, previous=previous.value, reason=reason)
 
     # -- stop / release --------------------------------------------------------------------
 
@@ -1250,10 +1520,20 @@ class Orchestrator:
     def _finalize(self, wid: str, final: WorkloadState) -> None:
         """Formal ``Verify``: credit the release and drop the lease, atomically."""
         now = self.now_ns()
+        previous = self._ledger.entry(wid).state
+        pools = self._ledger.pools_of(wid)
         self._commit(
             "release",
             lambda: self._store.finish_workload(wid, final, now_ns=now),
             lambda: self._ledger.verify_release(wid, final, now),
+        )
+        self._audit_workload(
+            "workload.stopped" if final is _S.STOPPED else "workload.failed",
+            wid,
+            previous=previous.value,
+            launched=True,
+            release="verified",
+            headroom=self._headroom_by_pool(pools),
         )
 
     async def release(self, lease_id: str, owner: str, *, wait: bool = True) -> WorkloadRecord:
@@ -1268,14 +1548,30 @@ class Orchestrator:
             raise WorkloadBusy(f"{wid} is being admitted or started; retry shortly")
         entry = self._ledger.entry(wid)
         now = self.now_ns()
+        audit(
+            "lease.release",
+            lease_id=lease_id,
+            workload_id=wid,
+            owner=owner,
+            state=entry.state.value,
+            wait=wait,
+        )
         if entry.state is _S.RESERVED:
-            return self._commit(
+            cancelled = self._commit(
                 "cancel reservation",
                 lambda: self._store.request_release(
                     lease_id, owner=owner, workload_id=wid, now_ns=now
                 ),
                 lambda: self._ledger.transition(wid, _S.STOPPED),
             )
+            self._audit_workload(
+                "workload.stopped",
+                wid,
+                previous=_S.RESERVED.value,
+                launched=False,
+                reason="lease_released",
+            )
+            return cancelled
         if entry.state is not _S.STOPPING:
             self._commit(
                 "release",
@@ -1283,6 +1579,9 @@ class Orchestrator:
                     lease_id, owner=owner, workload_id=wid, now_ns=now
                 ),
                 lambda: self._ledger.transition(wid, _S.STOPPING),
+            )
+            self._audit_workload(
+                "workload.stopping", wid, previous=entry.state.value, reason="lease_released"
             )
         task = self.stop_workload(wid, _S.STOPPED)
         if wait:
@@ -1294,11 +1593,23 @@ class Orchestrator:
     def renew(self, lease_id: str, owner: str) -> Lease:
         """Owner-checked renewal (resets the idle timer)."""
         with self._critical():
-            return self._store.renew_lease(
-                lease_id, owner=owner, now_ns=self.now_ns(), boot_id=self._boot_id
+            now = self.now_ns()
+            lease = self._store.renew_lease(
+                lease_id, owner=owner, now_ns=now, boot_id=self._boot_id
             )
+        deadline = expires_at_ns(lease)
+        audit(
+            "lease.renew",
+            lease_id=lease_id,
+            workload_id=lease.workload_id,
+            owner=owner,
+            expires_in_s=None if deadline is None else (deadline - now) / 1e9,
+        )
+        return lease
 
-    def begin_reap(self, wid: str, final: WorkloadState) -> asyncio.Task[bool] | None:
+    def begin_reap(
+        self, wid: str, final: WorkloadState, *, reason: str = "operator_stop"
+    ) -> asyncio.Task[bool] | None:
         """Reaper hook: move a RUNNING workload to STOPPING and stop it, or retry a stop."""
         if self.is_busy(wid):
             return None
@@ -1307,7 +1618,7 @@ class Orchestrator:
         except UnknownWorkload:
             return None
         if state is _S.RUNNING:
-            self.mark_stopping(wid)
+            self.mark_stopping(wid, reason=reason)
         elif state is not _S.STOPPING:
             return None
         return self.stop_workload(wid, final)

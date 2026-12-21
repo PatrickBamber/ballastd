@@ -1,0 +1,80 @@
+"""Structured decision audit log (``ballastd.audit``, INFO).
+
+Every admission, eviction, lease/reservation transition, workload lifecycle
+transition and drain emits exactly one line::
+
+    event=workload.ready workload_id=vllm-3f2a spec=vllm pool=unified elapsed_s=174.8
+
+``event`` comes first; the other fields follow in call order as ``key=value``.
+A value that is empty or contains whitespace, ``"``, ``=`` or a control
+character is JSON-quoted, so a line always parses back unambiguously and never
+spans lines (journald). The same fields are attached to the record as
+``record.audit`` (a dict) for structured consumers and tests.
+
+Only identifiers, sizes, states, durations and reasons are logged: callers
+never pass tokens, environment values or argv, and :func:`audit` takes no
+free-form message.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Literal
+
+__all__ = ["AUDIT_LOGGER", "AuditEvent", "AuditValue", "audit", "format_fields"]
+
+#: Child of the ``ballastd`` logger; ``ballast serve`` always lets its INFO lines through.
+AUDIT_LOGGER = "ballastd.audit"
+
+AuditEvent = Literal[
+    "lease.acquire",
+    "lease.renew",
+    "lease.release",
+    "lease.expire",
+    "reservation.create",
+    "reservation.renew",
+    "reservation.release",
+    "reservation.expire",
+    "eviction",
+    "workload.reserved",
+    "workload.starting",
+    "workload.ready",
+    "workload.stopping",
+    "workload.stopped",
+    "workload.failed",
+    "workload.start_failed",
+    "drain.begin",
+    "drain.end",
+]
+
+AuditValue = str | int | float | bool | None
+
+_log = logging.getLogger(AUDIT_LOGGER)
+
+
+def _render(value: AuditValue) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return f"{value:.3f}".rstrip("0").rstrip(".")
+    text = str(value)
+    if not text or any(c.isspace() or c in '"=' or ord(c) < 0x20 or c == "\x7f" for c in text):
+        return json.dumps(text)
+    return text
+
+
+def format_fields(event: AuditEvent, fields: dict[str, AuditValue]) -> str:
+    """``event=<event> k=v ...`` with unambiguous quoting (see the module docs)."""
+    parts = [f"event={event}"]
+    parts += [f"{key}={_render(value)}" for key, value in fields.items()]
+    return " ".join(parts)
+
+
+def audit(event: AuditEvent, /, **fields: AuditValue) -> None:
+    """Emit one structured INFO audit line on :data:`AUDIT_LOGGER`."""
+    if not _log.isEnabledFor(logging.INFO):
+        return
+    _log.info("%s", format_fields(event, fields), extra={"audit": {"event": event, **fields}})

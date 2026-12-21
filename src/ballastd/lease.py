@@ -20,7 +20,7 @@ Clock-ordering violations raise :class:`~ballastd.errors.LeaseTimeError`.
 from __future__ import annotations
 
 import re
-from typing import Annotated, Self
+from typing import Annotated, Final, Literal, Self
 
 from pydantic import AfterValidator, Field, model_validator
 from pydantic.types import Strict
@@ -36,18 +36,42 @@ from ballastd.errors import (
 from ballastd.strict import MAX_BYTES, Identifier, PositiveSeconds, StrictModel, TimestampNs
 
 __all__ = [
+    "NEVER",
     "BootId",
     "CgroupPath",
     "Lease",
     "ProcessIdentity",
+    "TimerChoice",
+    "TimerRequest",
     "arm",
     "bind",
     "check_release",
     "expires_at_ns",
     "is_expired",
     "renew",
+    "resolve_timer",
     "validate_cgroup_path",
 ]
+
+#: A client's explicit "this lease timer never fires" (overrides the profile default).
+NEVER: Final = "never"
+
+#: A lease timer as a client requests it: seconds, :data:`NEVER`, or ``None``
+#: (use the workload profile's default, which may itself be "no timer").
+TimerChoice = float | Literal["never"] | None
+
+#: Strict request-field form of :data:`TimerChoice` (HTTP bodies, MCP arguments).
+TimerRequest = PositiveSeconds | Literal["never"] | None
+
+
+def resolve_timer(choice: TimerChoice, default: float | None) -> float | None:
+    """The effective timer: ``default`` for ``None``, no timer for ``"never"``."""
+    if choice is None:
+        return default
+    if isinstance(choice, str):  # NEVER: the only string a TimerChoice may hold
+        return None
+    return choice
+
 
 _NS = 1_000_000_000
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")

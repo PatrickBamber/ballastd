@@ -15,6 +15,8 @@ ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
 ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [-- CMD…]
 ballast reservations|drain [--close]
+ballast lease acquire W [--owner O] [--ttl S|never] [--idle-ttl S|never]   # standing lease, waits for readiness
+ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # owner default: cli-<user>
 ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
 ballast service install|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd] [--dry-run]
@@ -45,6 +47,8 @@ All must pass with zero warnings before committing. Verification runbook:
 | `service.py` | systemd unit / launchd plist rendering, atomic install, injectable `Runner` |
 | `mcp/clientconfig.py` | `ballast mcp config` snippets (token via env var reference only) |
 | `reservation.py` | `Reservation` model (TTL, owner, boot) for memory held outside a workload; ledger `ReservationEntry` + store table `reservations` (schema v3) |
+| `readiness.py` | `[workloads.readiness]` probes (loopback HTTP GET / TCP connect, validated at load); STARTING -> RUNNING only once it passes |
+| `audit.py` | `ballastd.audit` INFO decision log: one `event=... key=value` line per admission/eviction/lease/reservation/workload transition/drain |
 | `clientconf.py` | Client endpoint/token resolution: flags → `BALLAST_*` env → role token env → `~/.config/ballastd/ballastd.{toml,env}` → default |
 
 ## Invariants (do not break)
@@ -66,6 +70,14 @@ All must pass with zero warnings before committing. Verification runbook:
   admission only after a clean drain; `/ready` is false while draining or closed.
 - Store and ledger mutate together in one synchronous critical section; recovery runs before serving.
 - Drivers launch argv only; there is no shell mode.
+- Readiness probes are data, never commands: loopback-only `http://` GET (no credentials,
+  fragment, redirects or proxies) or TCP connect; `interval_s`/`timeout_s` < `startup_timeout_s`.
+  A probed workload stays STARTING (full charge, startup slot) until it passes; recovery resumes
+  probing a surviving STARTING row in the background (`readiness_resumed`) instead of blocking.
+- Audit lines (logger `ballastd.audit`, via `ballastd.audit.audit`) take typed `AuditEvent` names and only ids,
+  sizes, states, durations and reasons: never tokens, env values or argv. `serve` always lets them
+  through at INFO (unless `--no-audit-log`), whatever `--log-level`.
+- Lease timers: omitted = profile default, `"never"` = no timer (standing lease), else seconds.
 - A `docker` workload's scope is its container cgroup (outside `cgroup_parent`); only
   containers labelled `ballastd.workload_id` are ever stopped or removed, `docker_args`
   never sets name/detach/rm/restart/cgroup-parent/`ballastd.*` labels, and a container is
@@ -108,7 +120,7 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | --- | --- | --- |
 | `get_status` | read | none |
 | `plan_workload` | read | `workload` |
-| `acquire_lease` | mutate | `workload`, `owner`, `ttl_s?`, `idle_ttl_s?` |
+| `acquire_lease` | mutate | `workload`, `owner`, `ttl_s?`, `idle_ttl_s?` (seconds or `"never"`) |
 | `release_lease` | mutate | `lease_id`, `owner` |
 | `doctor` | read | none |
 | `list_reservations` | read | none |
