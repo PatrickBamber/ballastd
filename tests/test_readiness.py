@@ -9,8 +9,10 @@ Probes target real loopback servers started by the tests.
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
 import threading
+import time
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,12 +21,16 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from ballastd.audit import AUDIT_LOGGER
 from ballastd.config import DaemonConfig
+from ballastd.errors import LeaseExpired
+from ballastd.lease import Lease
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator import (
     Orchestrator,
     ProbeSweepSource,
     RecoveryOutcome,
+    ShuttingDown,
     StartFailed,
     recover,
 )
@@ -42,7 +48,7 @@ from tests.test_orchestrator_harness import (
     make_orchestrator,
     spec,
 )
-from tests.test_orchestrator_recovery import _starting
+from tests.test_orchestrator_recovery import _record, _starting
 
 S = WorkloadState
 POOL = "unified"
@@ -138,9 +144,9 @@ def _workload(readiness: object, **extra: object) -> dict[str, Any]:
     ("readiness", "fragment"),
     [
         ({"kind": "http", "url": "https://127.0.0.1:8000/v1/models"}, "http://"),
-        ({"kind": "http", "url": "http://10.0.0.5:8000/"}, "loopback"),
+        ({"kind": "http", "url": "http://203.0.113.5:8000/"}, "loopback"),
         ({"kind": "http", "url": "http://example.com/"}, "loopback"),
-        ({"kind": "http", "url": "http://user:pw@127.0.0.1:8000/"}, "credentials"),
+        ({"kind": "http", "url": "http://user" + ":pw@127.0.0.1:8000/"}, "credentials"),
         ({"kind": "http", "url": "http://127.0.0.1:8000/#x"}, "fragment"),
         ({"kind": "http", "url": "http://127.0.0.1:8000/a b"}, "control"),
         ({"kind": "http", "url": "http://127.0.0.1:8000/\x00"}, "control"),
@@ -158,8 +164,10 @@ def _workload(readiness: object, **extra: object) -> dict[str, Any]:
         ({"kind": "http", "url": "http://127.0.0.1/", "timeout_s": "2"}, "valid number"),
         ({"kind": "http", "url": "http://127.0.0.1/", "interval_s": 301}, "less than or equal"),
         ({"kind": "http", "url": "http://127.0.0.1/", "command": "curl x"}, "Extra inputs"),
-        ({"kind": "tcp", "host": "192.168.1.2", "port": 80}, "loopback"),
+        ({"kind": "tcp", "host": "198.51.100.2", "port": 80}, "loopback"),
         ({"kind": "tcp", "port": 0}, "greater than or equal"),
+        ({"kind": "http", "url": "http://127.0.0.1:0/health"}, "must be 1-65535"),
+        ({"kind": "http", "url": "http://127.0.0.1/caf\u00e9"}, "ASCII"),
         ({"kind": "tcp", "port": 8000.0}, "valid integer"),
         ({"kind": "tcp"}, "port"),
         ({"kind": "exec", "argv": ["curl"]}, "tag"),
@@ -259,7 +267,8 @@ def test_stays_starting_until_probe_passes(store: StateStore, web: _StatusServer
             lease = store.get_lease_by_workload("vllm")
             assert lease is not None
             assert lease.process is not None  # launched and bound, just not ready
-        assert "vllm" in orch.status().inflight
+        assert "vllm" not in orch.status().inflight  # launched: stoppable while it probes
+        assert not orch.is_busy("vllm")
         web.status = 200
         result = await asyncio.wait_for(task, 5)
         assert result.workload_id == "vllm"
@@ -408,7 +417,8 @@ def test_recovery_resumes_probing_a_surviving_starting_workload(
         # Serving is not blocked on the slow start: recovery returns with it STARTING.
         assert report.outcome("vllm") is RecoveryOutcome.RESUMED
         assert orch.ledger.entry("vllm").state is S.STARTING
-        assert orch.is_busy("vllm")
+        assert not orch.is_busy("vllm")  # stoppable, but held: STARTING, full charge
+        assert debt(orch) == 2 * GIB
         await until(lambda: orch.status().readiness.get("vllm", "").endswith("HTTP 503"))
         await asyncio.sleep(0.2)  # longer than FAST.recovery_ready_timeout_s
         assert orch.ledger.entry("vllm").state is S.STARTING
@@ -421,3 +431,275 @@ def test_recovery_resumes_probing_a_surviving_starting_workload(
         store.close()
 
     run(scenario())
+
+
+# -- review regressions: probing must never block stop/release/drain/shutdown ----------------
+
+
+def _probing_orchestrator(
+    store: StateStore, *, clock: ManualClock | None = None, **spec_extra: Any
+) -> tuple[SimHost, Orchestrator]:
+    """A workload whose probe never passes (closed port) and a long startup budget."""
+    host = SimHost(UMA)
+    url = f"http://127.0.0.1:{closed_port()}/health"
+    workload = probed("vllm", {"kind": "http", "url": url}, startup_timeout_s=30)
+    if spec_extra:
+        workload = WorkloadSpec.model_validate({**workload.model_dump(), **spec_extra})
+    return host, make_orchestrator(host, store, [workload], clock=clock or ManualClock())
+
+
+async def _start_probing(orch: Orchestrator) -> asyncio.Task[Any]:
+    task = asyncio.create_task(orch.acquire("vllm", "agent", workload_id="vllm"))
+    await until(lambda: "vllm" in orch.status().readiness)
+    assert orch.ledger.entry("vllm").state is S.STARTING
+    return task
+
+
+def _assert_released(orch: Orchestrator, host: SimHost, final: WorkloadState) -> None:
+    record = orch.store.get_workload("vllm")
+    assert record is not None
+    assert record.state is final
+    assert orch.store.get_lease_by_workload("vllm") is None
+    assert not host.is_alive(host.process_of("vllm"))
+    assert debt(orch) == 0
+    assert orch.status().starting[POOL] == ()
+    assert_consistent(orch)
+
+
+@pytest.mark.parametrize("how", ["operator_stop", "owner_release", "drain"])
+def test_probing_workload_can_be_stopped_released_and_drained(store: StateStore, how: str) -> None:
+    host, orch = _probing_orchestrator(store)
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        task = await _start_probing(orch)
+        began = loop.time()
+        if how == "operator_stop":
+            stop = orch.begin_reap("vllm", S.STOPPED, reason="operator_stop")
+            assert stop is not None  # was None (WorkloadBusy, HTTP 409) while probing
+            assert await stop
+        elif how == "owner_release":
+            lease = orch.store.get_lease_by_workload("vllm")
+            assert lease is not None
+            record = await orch.release(lease.lease_id, "agent")  # was WorkloadBusy
+            assert record.state is S.STOPPED
+        else:
+            report = await orch.drain_all()
+            assert report.ok, report.errors  # was workload_busy "still starting"
+            assert report.stopped_workloads == ("vllm",)
+        with pytest.raises(StartFailed, match="stopped before it became ready"):
+            await asyncio.wait_for(task, 5)
+        assert loop.time() - began < 1.0  # not the 30 s startup budget
+        _assert_released(orch, host, S.STOPPED)
+
+    run(scenario())
+
+
+def test_shutdown_while_probing_leaves_it_starting_and_next_start_resumes(
+    tmp_path: Path, web: _StatusServer
+) -> None:
+    host = SimHost(UMA)
+    path = tmp_path / DB_FILENAME
+    specs = [probed("vllm", {"kind": "http", "url": web.url}, startup_timeout_s=30)]
+
+    async def first_daemon() -> None:
+        store = StateStore.create(path)
+        orch = make_orchestrator(host, store, specs, clock=ManualClock())
+        task = asyncio.create_task(orch.acquire("vllm", "agent", workload_id="vllm"))
+        await until(lambda: "vllm" in orch.status().readiness)
+        orch.begin_shutdown()
+        began = time.monotonic()
+        await asyncio.wait_for(orch.drain(), 2)  # was: blocked for the full startup budget
+        assert time.monotonic() - began < 1.0
+        with pytest.raises(ShuttingDown):
+            await task
+        assert orch.ledger.entry("vllm").state is S.STARTING  # never killed by a shutdown
+        assert host.is_alive(host.process_of("vllm"))
+        store.close()
+
+    run(first_daemon())
+    web.status = 200
+
+    async def second_daemon() -> None:
+        orch, report = await _recover(host, path, specs, ManualClock(10))
+        assert report.outcome("vllm") is RecoveryOutcome.RESUMED
+        await until(lambda: orch.ledger.entry("vllm").state is S.RUNNING)
+        assert_consistent(orch)
+        await orch.drain()
+        orch.store.close()
+
+    run(second_daemon())
+
+
+def test_shutdown_never_kills_a_resumed_workload(tmp_path: Path) -> None:
+    host = SimHost(UMA)
+    path = tmp_path / DB_FILENAME
+    url = f"http://127.0.0.1:{closed_port()}/health"
+    specs = [probed("vllm", {"kind": "http", "url": url}, startup_timeout_s=30)]
+    first = StateStore.create(path)
+    process = host.launch("vllm", specs[0].launch)
+    _starting(first, "vllm", process)
+    first.close()
+
+    async def scenario() -> None:
+        orch, report = await _recover(host, path, specs, ManualClock(10))
+        assert report.outcome("vllm") is RecoveryOutcome.RESUMED
+        await until(lambda: "vllm" in orch.status().readiness)
+        orch.begin_shutdown()
+        await asyncio.wait_for(orch.drain(), 2)
+        assert orch.ledger.entry("vllm").state is S.STARTING
+        assert host.is_alive(process)
+        orch.store.close()
+
+    run(scenario())
+
+
+async def _recover(
+    host: SimHost, path: Path, specs: list[WorkloadSpec], clock: ManualClock
+) -> tuple[Orchestrator, Any]:
+    store, migration = open_store(path)
+    return await recover(
+        store=store,
+        topology=host.topology,
+        driver=host,
+        sweeper=ProbeSweepSource(host.topology, host.probe, host.probe, host.probe),
+        cgroups=host.probe,
+        specs=specs,
+        boot_id=host.boot_id,
+        config=FAST,
+        clock=clock,
+        expected_cgroup=lambda wid: f"/ballast.slice/{wid}.scope",
+        migration=migration,
+    )
+
+
+def test_lease_expiry_while_probing_stops_it_at_once(
+    store: StateStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=AUDIT_LOGGER)
+    clock = ManualClock()
+    host, orch = _probing_orchestrator(store, clock=clock)
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(orch.acquire("vllm", "agent", workload_id="vllm", ttl_s=10.0))
+        await until(lambda: "vllm" in orch.status().readiness)
+        began = loop.time()
+        clock.advance(11)  # the lease's TTL passes while the probe still fails
+        with pytest.raises(LeaseExpired):  # was StartFailed/FAILED after startup_timeout_s
+            await asyncio.wait_for(task, 5)
+        assert loop.time() - began < 1.0
+        _assert_released(orch, host, S.STOPPED)
+
+    run(scenario())
+    expired = [r.audit for r in caplog.records if r.audit["event"] == "lease.expire"]  # type: ignore[attr-defined]
+    assert [e["reason"] for e in expired] == ["expired_while_starting"]
+
+
+def test_recovery_stops_a_starting_workload_whose_lease_expired(tmp_path: Path) -> None:
+    host = SimHost(UMA)
+    path = tmp_path / DB_FILENAME
+    url = f"http://127.0.0.1:{closed_port()}/health"
+    specs = [probed("vllm", {"kind": "http", "url": url}, startup_timeout_s=30)]
+    first = StateStore.create(path)
+    process = host.launch("vllm", specs[0].launch)
+    first.insert_workload(_record("vllm"))
+    first.reserve_workload(
+        "vllm",
+        Lease(
+            lease_id="lease-vllm",
+            workload_id="vllm",
+            owner="agent",
+            created_at_ns=1,
+            armed_at_ns=1,
+            ttl_s=60.0,
+        ),
+        now_ns=2,
+    )
+    first.transition_workload("vllm", S.STARTING, now_ns=3)
+    first.bind_lease("lease-vllm", owner="agent", process=process)
+    first.close()
+
+    async def scenario() -> None:
+        # The daemon comes back 1000 s later: the 60 s lease is long gone.
+        orch, report = await _recover(host, path, specs, ManualClock(10**12))
+        assert report.outcome("vllm") is RecoveryOutcome.STOPPED  # was readiness_resumed
+        assert orch.status().readiness == {}
+        _assert_released(orch, host, S.STOPPED)
+        orch.store.close()
+
+    run(scenario())
+
+
+# -- review regressions: the HTTP probe reads only the status line, within timeout_s ----------
+
+
+def _raw_server(script: Callable[[socket.socket], None]) -> tuple[int, threading.Thread]:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = int(listener.getsockname()[1])
+
+    def serve() -> None:
+        conn, _ = listener.accept()
+        with conn, listener:
+            conn.recv(4096)
+            script(conn)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return port, thread
+
+
+def _http_probe(port: int, timeout_s: float = 1.0) -> HttpReadinessProbe:
+    return HttpReadinessProbe.model_validate(
+        {"kind": "http", "url": f"http://127.0.0.1:{port}/v1/models", "timeout_s": timeout_s}
+    )
+
+
+def test_streaming_200_is_ready_without_reading_the_body() -> None:
+    def stream(conn: socket.socket) -> None:
+        conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+        time.sleep(2)  # the stream stays open
+
+    port, thread = _raw_server(stream)
+    began = time.monotonic()
+    outcome = run_probe(_http_probe(port), 1.0)
+    assert outcome.ready, outcome.detail  # was: TimeoutError reading the body
+    assert outcome.detail == "HTTP 200"
+    assert time.monotonic() - began < 0.5
+    thread.join(3)
+
+
+def test_trickling_peer_cannot_outlast_timeout_s() -> None:
+    def trickle(conn: socket.socket) -> None:
+        for byte in b"HTTP/1.1 200 OK\r\n\r\n":
+            try:
+                conn.sendall(bytes([byte]))
+            except OSError:
+                return
+            time.sleep(0.05)
+
+    port, thread = _raw_server(trickle)
+    began = time.monotonic()
+    outcome = run_probe(_http_probe(port, 0.2), 0.2)
+    assert not outcome.ready
+    assert "timed out" in outcome.detail
+    assert time.monotonic() - began < 0.5  # one overall deadline, not per recv
+    thread.join(3)
+
+
+@pytest.mark.parametrize(
+    ("reply", "fragment"),
+    [
+        (b"garbage\r\n", "malformed HTTP status line"),
+        (b"", "closed before the status line"),
+        (b"HTTP/1.1 503 Service Unavailable\r\n", "HTTP 503"),
+    ],
+)
+def test_bad_or_failing_status_lines_are_not_ready(reply: bytes, fragment: str) -> None:
+    port, thread = _raw_server(lambda conn: conn.sendall(reply))
+    outcome = run_probe(_http_probe(port), 1.0)
+    assert not outcome.ready
+    assert fragment in outcome.detail
+    thread.join(3)

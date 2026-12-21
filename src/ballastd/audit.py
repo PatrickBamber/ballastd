@@ -61,7 +61,8 @@ def _render(value: AuditValue) -> str:
     if isinstance(value, float):
         return f"{value:.3f}".rstrip("0").rstrip(".")
     text = str(value)
-    if not text or any(c.isspace() or c in '"=' or ord(c) < 0x20 or c == "\x7f" for c in text):
+    # isprintable() is False for C0/C1 controls (incl. 8-bit CSI), DEL and line separators.
+    if not text or any(c.isspace() or c in '"=' or not c.isprintable() for c in text):
         return json.dumps(text)
     return text
 

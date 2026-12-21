@@ -84,7 +84,7 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from ballastd.audit import AuditEvent, AuditValue, audit
 from ballastd.drivers.protocol import Driver, Finalizer, ScopeOwner
@@ -159,6 +159,19 @@ log = logging.getLogger("ballastd")
 
 #: ``(workload_id, process) -> ready``; synchronous, always called off the event loop.
 ReadinessCheck = Callable[[str, ProcessIdentity], bool]
+
+#: Why readiness probing of a STARTING workload stopped before it passed or timed out:
+#: the daemon is shutting down (leave it STARTING for the next start to resume),
+#: someone else moved it on (release/stop/drain: their stop task owns it), or its
+#: lease expired (stop it, STOPPED).
+ReadyInterrupt = Literal["shutdown", "stopped", "expired"]
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadyResult:
+    ready: bool
+    detail: str
+    interrupt: ReadyInterrupt | None = None
 
 
 def _positive(name: str, value: float) -> None:
@@ -339,6 +352,9 @@ class Orchestrator:
         self._finalizer = driver if isinstance(driver, Finalizer) else None
         self._last_ns = 0
         self._inflight: set[str] = set()
+        #: Bound STARTING workloads whose readiness is being probed. Not busy: an
+        #: owner release, operator stop, drain or lease expiry stops them at once.
+        self._readying: set[str] = set()
         self._reserving: set[str] = set()
         self._draining = 0
         self._stops: dict[str, asyncio.Task[bool]] = {}
@@ -396,7 +412,11 @@ class Orchestrator:
             raise UnknownSpec(f"no workload spec named {name!r}") from None
 
     def is_busy(self, workload_id: str) -> bool:
-        """Mid-admission/start, or a stop is in progress."""
+        """Mid-admission/launch, or a stop is in progress.
+
+        A launched workload whose readiness is being probed is *not* busy: it
+        can be released, stopped or drained while it starts.
+        """
         return workload_id in self._inflight or workload_id in self._stops
 
     def status(self) -> OrchestratorStatus:
@@ -1219,28 +1239,100 @@ class Orchestrator:
     async def _ready_phase(
         self, wid: str, lease_id: str, process: ProcessIdentity, timeout_s: float
     ) -> None:
-        """Formal ``FinishStart`` once ready; otherwise stop with verified release and raise."""
-        ready, why = await self.check_ready(wid, process, timeout_s)
-        expired = False
-        if ready:
-            current = self._store.get_lease(lease_id)
-            expired = current is None or is_expired(current, now_ns=self.now_ns())
-            if not expired:
+        """Formal ``FinishStart`` once ready; otherwise stop with verified release and raise.
+
+        While probing, the workload is *readying*, not busy (see
+        :meth:`is_busy`): a release, operator stop or drain moves it to
+        STOPPING and the probe gives way to their stop. A lease that expires
+        meanwhile stops it (STOPPED, :class:`LeaseExpired`). On daemon shutdown
+        it is left STARTING, process untouched, for the next start to resume.
+        """
+        self._readying.add(wid)
+        self._inflight.discard(wid)
+        self._notify()
+        try:
+            result = await self._probe_until_ready(wid, process, timeout_s, lease_id)
+        finally:
+            self._readying.discard(wid)
+            self._probing.pop(wid, None)
+        interrupt, why = result.interrupt, result.detail
+        if result.ready:
+            if not self._lease_expired(lease_id):
                 self.mark_running(wid)
                 return
+            interrupt = "expired"
+        if interrupt == "shutdown":
+            raise ShuttingDown(
+                f"{wid}: the daemon is shutting down; it stays starting and its readiness "
+                "probe resumes on the next start"
+            )
+        if interrupt == "stopped":
+            task = self._stops.get(wid)
+            if task is not None:
+                await asyncio.shield(task)
+            raise StartFailed(f"{wid}: stopped before it became ready")
+        if interrupt == "expired":
             why = "lease expired before the workload became ready"
+            self._audit_lease_expired(lease_id, wid, "expired_while_starting")
         self._audit_workload("workload.start_failed", wid, reason=why, pid=process.pid)
-        self.mark_stopping(wid, reason="start_failed")
-        await self.stop_workload(wid, _S.STOPPED if expired else _S.FAILED)
-        if expired:
+        self.mark_stopping(wid, reason="lease_expired" if interrupt else "start_failed")
+        await self.stop_workload(wid, _S.STOPPED if interrupt else _S.FAILED)
+        if interrupt:
             raise LeaseExpired(f"{wid}: {why}")
         raise StartFailed(f"{wid}: {why}")
+
+    def _lease_expired(self, lease_id: str) -> bool:
+        lease = self._store.get_lease(lease_id)
+        return lease is not None and is_expired(lease, now_ns=self.now_ns())
+
+    def _audit_lease_expired(self, lease_id: str, wid: str, reason: str) -> None:
+        lease = self._store.get_lease(lease_id)
+        audit(
+            "lease.expire",
+            lease_id=lease_id,
+            workload_id=wid,
+            owner=None if lease is None else lease.owner,
+            reason=reason,
+        )
+
+    def _ready_interrupt(self, wid: str, lease_id: str | None) -> ReadyInterrupt | None:
+        """Should probing stop now (checked on every wake-up, never waits)?"""
+        if self._closing:
+            return "shutdown"
+        try:
+            if self._ledger.entry(wid).state is not _S.STARTING:
+                return "stopped"
+        except UnknownWorkload:
+            return "stopped"
+        if lease_id is not None:
+            lease = self._store.get_lease(lease_id)
+            if lease is None:
+                return "stopped"
+            if is_expired(lease, now_ns=self.now_ns()):
+                return "expired"
+        return None
+
+    def _until_expiry_s(self, lease_id: str | None) -> float:
+        lease = None if lease_id is None else self._store.get_lease(lease_id)
+        deadline = None if lease is None else expires_at_ns(lease)
+        return math.inf if deadline is None else max(0.0, (deadline - self.now_ns()) / 1e9)
+
+    async def _pause(self, wid: str, lease_id: str | None, seconds: float) -> ReadyInterrupt | None:
+        """Wait ``seconds`` between attempts, waking early for an interrupt (any change)."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + min(seconds, self._until_expiry_s(lease_id))
+        while (interrupt := self._ready_interrupt(wid, lease_id)) is None:
+            left = end - loop.time()
+            if left <= 0:
+                return None
+            await self._wait_change(left)
+        return interrupt
 
     def resume_start(self, wid: str) -> bool:
         """Recovery: keep probing a surviving STARTING workload, in the background.
 
-        The workload stays STARTING (full charge, the pool's startup slot) and
-        busy while its readiness probe runs for the rest of its
+        The workload stays STARTING (full charge, the pool's startup slot)
+        while its readiness probe runs for the rest of its
         ``startup_timeout_s`` (counted from when it entered STARTING, and at
         least ``recovery_ready_timeout_s``), then becomes RUNNING or is stopped
         with verified release, exactly like a fresh launch. Returns ``False``
@@ -1251,19 +1343,18 @@ class Orchestrator:
         if record is None or record.state is not _S.STARTING or lease is None:
             return False
         process = lease.process
-        if process is None or wid in self._inflight:
+        if process is None or wid in self._inflight or wid in self._readying:
             return False
         spec = self._specs.get(record.spec_name)
         budget = spec.startup_timeout_s if spec is not None else 0.0
         elapsed = max(0, self.now_ns() - record.updated_at_ns) / 1e9
         timeout_s = max(budget - elapsed, self.config.recovery_ready_timeout_s)
-        self._inflight.add(wid)
+        self._readying.add(wid)
 
         async def resume() -> None:
             try:
                 await self._ready_phase(wid, lease.lease_id, process, timeout_s)
             finally:
-                self._inflight.discard(wid)
                 self._notify()
 
         task = asyncio.ensure_future(resume())
@@ -1349,58 +1440,81 @@ class Orchestrator:
         I/O.) While probing, the last result is visible in :meth:`status`.
         """
         try:
-            return await self._check_ready(wid, process, timeout_s)
+            result = await self._probe_until_ready(wid, process, timeout_s, None)
         finally:
             self._probing.pop(wid, None)
+        return result.ready, result.detail
 
-    async def _check_ready(  # noqa: PLR0911
-        self, wid: str, process: ProcessIdentity, timeout_s: float
-    ) -> tuple[bool, str]:
+    async def _probe_until_ready(
+        self, wid: str, process: ProcessIdentity, timeout_s: float, lease_id: str | None
+    ) -> _ReadyResult:
+        """Probe until ready, dead, timed out or interrupted (:data:`ReadyInterrupt`).
+
+        Pauses wake on every orchestrator change, so shutdown, a stop by
+        someone else or lease expiry end probing within one attempt.
+        """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
-        detail = "readiness check never passed"
         readiness = self._readiness_attempt(wid, process, deadline)
-        pause = self.config.poll_interval_s if readiness is None else readiness[1]
-
-        def timed_out(why: str) -> tuple[bool, str]:
-            return False, f"not ready within {timeout_s:g}s ({why})"
-
+        detail = "readiness check never passed"
         while True:
-            if loop.time() >= deadline:
-                return timed_out(detail)
-            try:
-                alive = await asyncio.wait_for(
-                    asyncio.to_thread(self._driver.is_alive, process),
-                    max(0.0, deadline - loop.time()),
-                )
-            except TimeoutError:
-                return timed_out(f"{detail}, liveness check did not return")
-            except (BallastError, OSError) as exc:
-                detail = f"liveness check failed: {exc}"
-                await asyncio.sleep(min(self.config.poll_interval_s, deadline - loop.time()))
-                continue
-            if not alive:
-                return False, f"process exited before becoming ready ({detail})"
-            if readiness is None:
-                return (True, "alive") if loop.time() <= deadline else timed_out(detail)
-            try:
-                outcome = await asyncio.wait_for(
-                    asyncio.to_thread(readiness[0]), max(0.0, deadline - loop.time())
-                )
-                ready, detail = outcome.ready, outcome.detail
-            except TimeoutError:
-                return timed_out(f"{detail}, readiness check did not return")
-            except Exception as exc:  # noqa: BLE001 - a crashing probe means "not ready"
-                ready = False
-                detail = f"readiness check raised {type(exc).__name__}: {exc}"
-            if loop.time() > deadline:
-                return timed_out("readiness passed too late" if ready else detail)
-            if ready:
-                return True, detail
+            # Interrupts are honoured between attempts (in _pause), never before the
+            # first: a workload without a probe is ready as soon as it is alive.
+            step = await self._check_once(process, readiness, deadline, detail, timeout_s)
+            if isinstance(step, _ReadyResult):
+                return step
+            detail, wait = step
             if self._probing.get(wid) != detail:
                 log.debug("readiness %s: %s", wid, detail)
             self._probing[wid] = detail
-            await asyncio.sleep(max(0.0, min(pause, deadline - loop.time())))
+            if (interrupt := await self._pause(wid, lease_id, wait)) is not None:
+                return _ReadyResult(False, detail, interrupt)
+
+    async def _check_once(  # noqa: PLR0911 - one return per outcome
+        self,
+        process: ProcessIdentity,
+        readiness: tuple[Callable[[], ProbeOutcome], float] | None,
+        deadline: float,
+        detail: str,
+        timeout_s: float,
+    ) -> _ReadyResult | tuple[str, float]:
+        """One liveness + readiness check: a final result, or ``(detail, pause)`` to retry."""
+        loop = asyncio.get_running_loop()
+
+        def timed_out(why: str) -> _ReadyResult:
+            return _ReadyResult(False, f"not ready within {timeout_s:g}s ({why})")
+
+        def left() -> float:
+            return max(0.0, deadline - loop.time())
+
+        if loop.time() >= deadline:
+            return timed_out(detail)
+        try:
+            alive = await asyncio.wait_for(
+                asyncio.to_thread(self._driver.is_alive, process), left()
+            )
+        except TimeoutError:
+            return timed_out(f"{detail}, liveness check did not return")
+        except (BallastError, OSError) as exc:
+            return f"liveness check failed: {exc}", min(self.config.poll_interval_s, left())
+        if not alive:
+            return _ReadyResult(False, f"process exited before becoming ready ({detail})")
+        if readiness is None:
+            return _ReadyResult(True, "alive") if loop.time() <= deadline else timed_out(detail)
+        attempt, pause = readiness
+        try:
+            outcome = await asyncio.wait_for(asyncio.to_thread(attempt), left())
+            ready, detail = outcome.ready, outcome.detail
+        except TimeoutError:
+            return timed_out(f"{detail}, readiness check did not return")
+        except Exception as exc:  # noqa: BLE001 - a crashing probe means "not ready"
+            ready = False
+            detail = f"readiness check raised {type(exc).__name__}: {exc}"
+        if loop.time() > deadline:
+            return timed_out("readiness passed too late" if ready else detail)
+        if ready:
+            return _ReadyResult(True, detail)
+        return detail, min(pause, left())
 
     def mark_running(self, wid: str) -> None:
         """Formal ``FinishStart``."""
@@ -1548,14 +1662,17 @@ class Orchestrator:
             raise WorkloadBusy(f"{wid} is being admitted or started; retry shortly")
         entry = self._ledger.entry(wid)
         now = self.now_ns()
-        audit(
-            "lease.release",
-            lease_id=lease_id,
-            workload_id=wid,
-            owner=owner,
-            state=entry.state.value,
-            wait=wait,
-        )
+
+        def audit_release() -> None:  # only once the release was committed
+            audit(
+                "lease.release",
+                lease_id=lease_id,
+                workload_id=wid,
+                owner=owner,
+                state=entry.state.value,
+                wait=wait,
+            )
+
         if entry.state is _S.RESERVED:
             cancelled = self._commit(
                 "cancel reservation",
@@ -1564,6 +1681,7 @@ class Orchestrator:
                 ),
                 lambda: self._ledger.transition(wid, _S.STOPPED),
             )
+            audit_release()
             self._audit_workload(
                 "workload.stopped",
                 wid,
@@ -1580,6 +1698,7 @@ class Orchestrator:
                 ),
                 lambda: self._ledger.transition(wid, _S.STOPPING),
             )
+            audit_release()
             self._audit_workload(
                 "workload.stopping", wid, previous=entry.state.value, reason="lease_released"
             )
@@ -1610,14 +1729,17 @@ class Orchestrator:
     def begin_reap(
         self, wid: str, final: WorkloadState, *, reason: str = "operator_stop"
     ) -> asyncio.Task[bool] | None:
-        """Reaper hook: move a RUNNING workload to STOPPING and stop it, or retry a stop."""
+        """Move a RUNNING (or readiness-probing STARTING) workload to STOPPING and stop it.
+
+        Also retries the stop of a STOPPING one. ``None`` if it is busy or in
+        another state (nothing changed)."""
         if self.is_busy(wid):
             return None
         try:
             state = self._ledger.entry(wid).state
         except UnknownWorkload:
             return None
-        if state is _S.RUNNING:
+        if state is _S.RUNNING or (state is _S.STARTING and wid in self._readying):
             self.mark_stopping(wid, reason=reason)
         elif state is not _S.STOPPING:
             return None

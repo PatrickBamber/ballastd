@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from ballastd.audit import audit
+from ballastd.errors import UnknownWorkload
 from ballastd.lease import Lease, is_expired
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator.engine import Orchestrator
@@ -134,22 +135,43 @@ class Reaper:
         for decision in decisions:
             if not self._still_due(decision):
                 continue
-            if decision.reason in (ReapReason.TTL_EXPIRED, ReapReason.IDLE_EXPIRED):
-                lease = self._orch.store.get_lease(decision.lease_id)
+            # Synchronous from here to begin_reap: what we read is what it acts on. Only a
+            # RUNNING, non-busy workload is moved to STOPPING by this reap; anything else
+            # (released, evicted or stopped since the scan) must not be audited as expired.
+            expiring = decision.reason in (
+                ReapReason.TTL_EXPIRED,
+                ReapReason.IDLE_EXPIRED,
+            ) and self._transitions(decision.workload_id)
+            owner = self._owner(decision.lease_id)
+            task = self._orch.begin_reap(
+                decision.workload_id, decision.final_state, reason=decision.reason.value
+            )
+            if task is None:
+                continue
+            if expiring:
                 audit(
                     "lease.expire",
                     lease_id=decision.lease_id,
                     workload_id=decision.workload_id,
-                    owner=None if lease is None else lease.owner,
+                    owner=owner,
                     reason=decision.reason.value,
                 )
-            task = self._orch.begin_reap(
-                decision.workload_id, decision.final_state, reason=decision.reason.value
-            )
-            if task is not None:
-                started.append((decision, task))
+            started.append((decision, task))
         results = await asyncio.gather(*(asyncio.shield(t) for _, t in started))
         return tuple(ReapResult(d, ok) for (d, _), ok in zip(started, results, strict=True))
+
+    def _transitions(self, wid: str) -> bool:
+        """Would :meth:`Orchestrator.begin_reap` move ``wid`` from RUNNING to STOPPING now?"""
+        if self._orch.is_busy(wid):
+            return False
+        try:
+            return self._orch.ledger.entry(wid).state is _S.RUNNING
+        except UnknownWorkload:
+            return False
+
+    def _owner(self, lease_id: str) -> str | None:
+        lease = self._orch.store.get_lease(lease_id)
+        return None if lease is None else lease.owner
 
     def _still_due(self, decision: ReapDecision) -> bool:
         """Synchronous re-check right before acting (a renewal may have landed)."""
