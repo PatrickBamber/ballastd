@@ -68,7 +68,8 @@ def systemd_words(value: str) -> list[str]:
     """Reference parser for the ExecStart subset :func:`systemd_quote` emits.
 
     systemd resolves ``%`` specifiers on the whole line, then splits words
-    (double quotes with C escapes), and expands ``$`` when executing.
+    (double quotes with C escapes), and expands ``$`` when executing, except
+    in the executable path (``argv[0]``), which it never expands.
     """
     value = value.replace("%%", "%")
     words: list[str] = []
@@ -93,12 +94,21 @@ def systemd_words(value: str) -> list[str]:
             end = len(value) if end == -1 else end
             words.append(value[i:end])
             i = end
-    return [w.replace("$$", "$") for w in words]
+    return [w if i == 0 else w.replace("$$", "$") for i, w in enumerate(words)]
 
 
 @given(st.lists(st.text(st.characters(blacklist_categories=("Cc", "Cs"))), min_size=1))
 def test_systemd_quote_round_trips(args: list[str]) -> None:
-    assert systemd_words(" ".join(systemd_quote(a) for a in args)) == args
+    assert systemd_words(svc.exec_start(args)) == args
+
+
+def test_executable_dollar_is_not_doubled() -> None:
+    """systemd never expands variables in argv[0], so ``$$`` there would stay literal."""
+    assert systemd_quote("/opt/a$b/ballast", executable=True) == '"/opt/a$b/ballast"'
+    assert systemd_quote("/opt/a$b/ballast") == '"/opt/a$$b/ballast"'
+    line = svc.exec_start(["/opt/a$b/ballast", "--config", "/c/$x"])
+    assert line == '"/opt/a$b/ballast" --config "/c/$$x"'
+    assert systemd_words(line) == ["/opt/a$b/ballast", "--config", "/c/$x"]
 
 
 @pytest.mark.parametrize(
@@ -143,7 +153,7 @@ def test_user_unit_contents() -> None:
     )
     assert text.startswith(MARKER)
     unit = parse_unit(text)
-    assert unit["Unit"]["After"] == "network-online.target"
+    assert "After" not in unit["Unit"]  # the user manager has no network-online.target
     service = unit["Service"]
     assert service["Type"] == "simple"
     assert service["Delegate"] == "yes"
@@ -162,6 +172,7 @@ def test_user_unit_contents() -> None:
 def test_system_unit_and_environment() -> None:
     unit = parse_unit(render_systemd_unit(spec(scope="system", environment={"A_B": 'x "%y'})))
     assert unit["Install"]["WantedBy"] == "multi-user.target"
+    assert unit["Unit"]["After"] == "network-online.target"
     assert "EnvironmentFile" not in unit["Service"]
     assert unit["Service"]["Delegate"] == "yes"
     assert unit["Service"]["Environment"] == '"A_B=x \\"%%y"'
@@ -206,11 +217,14 @@ def _baseline_verify_ok(tmp: Path, exe: Path) -> bool:
 @pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="needs systemd-analyze")
 def test_systemd_analyze_accepts_unit(tmp_path: Path) -> None:
     """Offline ``systemd-analyze verify`` of the rendered file (loads nothing)."""
-    exe = tmp_path / "bin dir" / "ballast"
+    exe = tmp_path / "bin $dir" / "ballast"  # verify fails if argv[0]'s $ were doubled
     exe.parent.mkdir()
     exe.write_text("#!/bin/sh\n")
     exe.chmod(0o755)
-    if not _baseline_verify_ok(tmp_path, exe):
+    plain = tmp_path / "plain"
+    plain.write_text("#!/bin/sh\n")
+    plain.chmod(0o755)
+    if not _baseline_verify_ok(tmp_path, plain):
         pytest.skip("systemd-analyze verify unusable in this environment")
     unit = tmp_path / "ballastd.service"
     unit.write_text(
@@ -249,6 +263,8 @@ def test_launchd_plist_contents(tmp_path: Path) -> None:
     ]
     assert plist["RunAtLoad"] is True
     assert plist["KeepAlive"] == {"SuccessfulExit": False}
+    assert plist["AbandonProcessGroup"] is True
+    assert svc.PLIST_MARKER in data
     assert plist["StandardOutPath"] == str(tmp_path / "logs/ballastd.out.log")
     assert plist["StandardErrorPath"] == str(tmp_path / "logs/ballastd.err.log")
     assert plist["EnvironmentVariables"]["PYTHONUNBUFFERED"] == "1"
@@ -263,8 +279,15 @@ def test_launchd_plist_is_injection_safe() -> None:
     assert plist["ProgramArguments"][3] == str(hostile)
     assert set(plist) == {
         "Label", "ProgramArguments", "RunAtLoad", "KeepAlive", "ThrottleInterval",
+        "AbandonProcessGroup",
         "ProcessType", "Umask", "StandardOutPath", "StandardErrorPath", "EnvironmentVariables",
     }  # fmt: skip
+
+
+def test_launchd_disabled_does_not_run_at_load() -> None:
+    plist = plistlib.loads(render_launchd_plist(spec("launchd", enable=False)))
+    assert plist["RunAtLoad"] is False
+    assert "KeepAlive" not in plist  # SuccessfulExit would imply RunAtLoad
 
 
 @given(st.text(st.characters(blacklist_categories=("Cc", "Cs")), min_size=1))
@@ -407,9 +430,8 @@ def test_install_systemd_user(tmp_path: Path) -> None:
 def test_install_linger_on_and_no_enable_start(tmp_path: Path) -> None:
     runner = FakeRunner({"show-user": CommandResult(0, "yes\n")})
     report = svc.install(
-        spec(),
+        spec(enable=False),
         tmp_path / "u.service",
-        enable=False,
         start=False,
         runner=runner,
         euid=1000,
@@ -728,12 +750,202 @@ def test_cli_service_failure_exit_code(home: Path, monkeypatch: pytest.MonkeyPat
 
 
 def test_cli_service_uninstall_dry_run_and_status_launchd(home: Path, runner: FakeRunner) -> None:
-    dry = CliRunner().invoke(
+    nothing = CliRunner().invoke(
         main, ["service", "uninstall", "--dry-run", "--platform", "launchd", "--json"]
     )
+    assert nothing.exit_code == 0, nothing.output
+    assert json.loads(nothing.output)["commands"] == []  # never boot out a label we don't own
+    plist = home / "Library/LaunchAgents/dev.ballastd.daemon.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_bytes(render_launchd_plist(spec("launchd")))
+    dry = CliRunner().invoke(main, ["service", "uninstall", "--dry-run", "--platform", "launchd"])
     assert dry.exit_code == 0, dry.output
-    assert json.loads(dry.output)["commands"][0][:2] == ["launchctl", "bootout"]
+    assert "would remove" in dry.output
+    assert "would write" not in dry.output
+    assert "would run: launchctl bootout" in dry.output
+    assert plist.exists()
     assert runner.calls == []
     status = CliRunner().invoke(main, ["service", "status", "--platform", "launchd"])
     assert status.exit_code == EXIT_FAILED
     assert "running: False" in status.output
+
+
+def test_cli_env_file_is_absolute_and_systemd_only(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(home)
+    unit = CliRunner().invoke(
+        main,
+        ["service", "print", "--platform", "systemd", "--executable", str(EXE),
+         "--env-file", "tokens.env"],
+    )  # fmt: skip
+    assert unit.exit_code == 0, unit.output
+    assert parse_unit(unit.output)["Service"]["EnvironmentFile"] == f"-{home}/tokens.env"
+    tilde = CliRunner().invoke(
+        main,
+        ["service", "print", "--platform", "systemd", "--executable", str(EXE),
+         "--env-file", "~/t.env"],
+    )  # fmt: skip
+    assert parse_unit(tilde.output)["Service"]["EnvironmentFile"] == f"-{home}/t.env"
+    launchd = CliRunner().invoke(
+        main,
+        ["service", "print", "--platform", "launchd", "--executable", str(EXE),
+         "--env-file", "/etc/x.env"],
+    )  # fmt: skip
+    assert launchd.exit_code == EXIT_INVALID
+    assert "systemd only" in launchd.output
+
+
+def test_cli_preflight_before_config_missing(
+    home: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wrong privileges or platform are reported before a missing config."""
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    system = CliRunner().invoke(
+        main,
+        ["service", "install", "--scope", "system", "--platform", "systemd",
+         "--executable", str(EXE), "--json"],
+    )  # fmt: skip
+    assert system.exit_code == EXIT_INVALID
+    assert "sudo" in json.loads(system.stdout)["error"]["message"]
+    other = "systemd" if sys.platform == "darwin" else "launchd"
+    foreign = CliRunner().invoke(
+        main, ["service", "install", "--platform", other, "--executable", str(EXE), "--json"]
+    )
+    assert foreign.exit_code == EXIT_INVALID
+    assert "service manager" in json.loads(foreign.stdout)["error"]["message"]
+    assert runner.calls == []
+
+
+# -- regression: interrogate review of the first service implementation ------------------
+
+
+def test_spec_requires_absolute_env_file_and_log_dir() -> None:
+    for field_name in ("env_file", "log_dir"):
+        with pytest.raises(ServiceError, match="absolute") as exc:
+            spec("systemd", "user", **{field_name: Path("relative")})
+        assert exc.value.invalid
+    with pytest.raises(ServiceError, match="systemd only"):
+        spec("launchd", env_file=Path("/etc/x.env"))
+
+
+@pytest.mark.parametrize("bad", ["", "."])
+def test_resolve_executable_rejects_empty(bad: str, tmp_path: Path) -> None:
+    with pytest.raises(ServiceError, match="--executable") as exc:
+        svc.resolve_executable(Path(bad))
+    assert exc.value.invalid
+    with pytest.raises(ServiceError):
+        svc.resolve_executable(tmp_path)
+
+
+def test_hand_written_plist_with_our_label_is_foreign(tmp_path: Path) -> None:
+    plist = tmp_path / "dev.ballastd.daemon.plist"
+    hand = plistlib.dumps({"Label": LAUNCHD_LABEL, "ProgramArguments": ["/bin/true"]})
+    plist.write_bytes(hand)
+    assert not svc.is_generated("launchd", plist)
+    with pytest.raises(ServiceError, match="--force"):
+        svc.install(spec("launchd"), plist, runner=FakeRunner(), euid=501, system="darwin")
+    with pytest.raises(ServiceError, match="not generated"):
+        svc.uninstall("launchd", "user", plist, runner=FakeRunner(), euid=501, system="darwin")
+    assert plist.read_bytes() == hand
+
+
+def test_uninstall_never_deletes_foreign_broken_symlink(tmp_path: Path) -> None:
+    link = tmp_path / "ballastd.service"
+    link.symlink_to(tmp_path / "elsewhere.service")
+    runner = FakeRunner()
+    with pytest.raises(ServiceError, match="not generated"):
+        svc.uninstall("systemd", "user", link, runner=runner, euid=1000, system="linux")
+    assert link.is_symlink()
+    assert runner.calls == []
+
+
+def test_uninstall_without_unit_stops_nothing(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    for platform in ("systemd", "launchd"):
+        report = svc.uninstall(
+            platform,
+            "user",
+            tmp_path / "absent",
+            runner=runner,
+            euid=1000,
+            system="linux" if platform == "systemd" else "darwin",
+        )
+        assert not report.removed
+        assert report.commands == []
+        assert any("not installed" in n for n in report.notes)
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize(
+    ("platform", "system", "key", "code"),
+    [("systemd", "linux", "disable", 1), ("launchd", "darwin", "bootout", 5)],
+)
+def test_uninstall_keeps_unit_when_deregistration_fails(
+    tmp_path: Path, platform: svc.Platform, system: str, key: str, code: int
+) -> None:
+    unit = tmp_path / "unit"
+    unit.write_bytes(svc.render(spec(platform)))
+    runner = FakeRunner({key: CommandResult(code, "", "Access denied")})
+    with pytest.raises(ServiceError, match="Access denied") as exc:
+        svc.uninstall(platform, "user", unit, runner=runner, euid=501, uid=501, system=system)
+    assert not exc.value.invalid
+    assert unit.exists()
+
+
+@pytest.mark.parametrize(
+    ("platform", "system", "key", "code"),
+    [("systemd", "linux", "disable", 5), ("launchd", "darwin", "bootout", 3),
+     ("launchd", "darwin", "bootout", 113)],
+)  # fmt: skip
+def test_uninstall_accepts_not_loaded(
+    tmp_path: Path, platform: svc.Platform, system: str, key: str, code: int
+) -> None:
+    unit = tmp_path / "unit"
+    unit.write_bytes(svc.render(spec(platform)))
+    runner = FakeRunner({key: CommandResult(code, "", "not loaded")})
+    report = svc.uninstall(platform, "user", unit, runner=runner, euid=501, uid=501, system=system)
+    assert report.removed
+    assert not unit.exists()
+    assert ("KillMode" in report.notes[-1]) == (platform == "systemd")
+    assert ("AbandonProcessGroup" in report.notes[-1]) == (platform == "launchd")
+
+
+def test_install_launchd_bootout_failure_and_disabled_start(tmp_path: Path) -> None:
+    plist = tmp_path / "p.plist"
+    failing = FakeRunner({"bootout": CommandResult(1, "", "Operation not permitted")})
+    with pytest.raises(ServiceError, match="not permitted"):
+        svc.install(spec("launchd"), plist, runner=failing, euid=501, uid=501, system="darwin")
+    runner = FakeRunner()
+    svc.install(
+        spec("launchd", enable=False), plist, runner=runner, euid=501, uid=501, system="darwin"
+    )
+    target = "gui/501/dev.ballastd.daemon"
+    assert runner.calls == [
+        ["launchctl", "bootout", target],
+        ["launchctl", "bootstrap", "gui/501", str(plist)],
+        ["launchctl", "kickstart", target],
+    ]
+    assert plistlib.loads(plist.read_bytes())["RunAtLoad"] is False
+
+
+def test_status_surfaces_service_manager_errors(tmp_path: Path) -> None:
+    failed = svc.status(
+        "systemd",
+        "user",
+        tmp_path / "u",
+        runner=FakeRunner({"show": CommandResult(1, "", "Failed to connect to bus")}),
+    )
+    assert failed.state["error"] == "Failed to connect to bus"
+    assert failed.state["running"] is False
+    absent = svc.status(
+        "launchd", "user", tmp_path / "p", runner=FakeRunner({"print": CommandResult(113)}), uid=1
+    )
+    assert "error" not in absent.state
+    odd = svc.status(
+        "launchd",
+        "user",
+        tmp_path / "p",
+        runner=FakeRunner({"print": CommandResult(1, "", "boom")}),
+    )
+    assert odd.state["error"] == "boom"

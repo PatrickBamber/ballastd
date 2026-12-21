@@ -28,6 +28,7 @@ from ballastd.delegation import (
     service_cgroup,
     user_delegation_available,
     user_manager_cgroup,
+    workloads_problem,
 )
 from ballastd.doctor import CheckStatus, run_doctor
 from ballastd.errors import ConfigError
@@ -71,6 +72,15 @@ def roots(tmp_path: Path) -> tuple[Path, Path]:
     put(cg / "cgroup.controllers", "cpu memory pids dmem")
     put(cg / "dmem.capacity", "drm/0000:01:00.0/vram0 1073741824\n")
     return proc, cg
+
+
+def service_tree(cg: Path, *, supervisor: bool = True) -> Path:
+    """The delegated unit cgroup as the kernel shows it, incl. an empty ``workloads``."""
+    base = cgroup_dir(cg, SERVICE)
+    if supervisor:
+        cgroup_dir(cg, f"{SERVICE}/supervisor")
+    cgroup_dir(cg, f"{SERVICE}/workloads")
+    return base
 
 
 def in_cgroup(proc: Path, group: str) -> None:
@@ -144,8 +154,7 @@ def test_user_delegation_available(tmp_path: Path) -> None:
 
 def test_resolve_auto_from_supervisor_leaf(roots: tuple[Path, Path]) -> None:
     proc, cg = roots
-    cgroup_dir(cg, SERVICE)
-    cgroup_dir(cg, f"{SERVICE}/supervisor")
+    base = service_tree(cg)
     in_cgroup(proc, f"{SERVICE}/supervisor")
     resolved = resolve_auto(cg, proc, pid=99)
     assert resolved == AutoDelegation(
@@ -157,11 +166,12 @@ def test_resolve_auto_from_supervisor_leaf(roots: tuple[Path, Path]) -> None:
     prepare_delegated_subtree(resolved, cg, pid=99)
     assert (cg / SERVICE.lstrip("/") / "cgroup.subtree_control").read_text() == "+memory"
     assert (cg / SERVICE.lstrip("/") / "supervisor/cgroup.procs").read_text() == ""
+    assert (base / "workloads/cgroup.subtree_control").read_text() == "+memory"
 
 
 def test_resolve_auto_migrates_sole_member(roots: tuple[Path, Path]) -> None:
     proc, cg = roots
-    base = cgroup_dir(cg, SERVICE)
+    base = service_tree(cg, supervisor=False)
     put(base / "cgroup.procs", "99\n")
     in_cgroup(proc, SERVICE)
     resolved = resolve_auto(cg, proc, pid=99)
@@ -181,8 +191,77 @@ def test_resolve_auto_refuses_shared_cgroup(roots: tuple[Path, Path]) -> None:
     scope = cgroup_dir(cg, "/user.slice/user-4242.slice/user@4242.service/app.slice/t.scope")
     put(scope / "cgroup.procs", "99\n100\n")
     in_cgroup(proc, "/user.slice/user-4242.slice/user@4242.service/app.slice/t.scope")
-    with pytest.raises(ConfigError, match="other member processes"):
+    with pytest.raises(ConfigError, match="exactly this daemon"):
         resolve_auto(cg, proc, pid=99)
+
+
+@pytest.mark.parametrize(
+    ("procs", "match"),
+    [
+        (None, "cannot read"),
+        ("", "exactly this daemon"),
+        ("100\n", "exactly this daemon"),
+        ("99\nabc\n", "malformed"),
+        ("0\n", "malformed"),
+        (b"\xff", "cannot read"),
+    ],
+)
+def test_migration_requires_exact_readable_membership(
+    roots: tuple[Path, Path], procs: str | bytes | None, match: str
+) -> None:
+    """Fail closed: never migrate unless cgroup.procs reads exactly {our pid}."""
+    proc, cg = roots
+    base = service_tree(cg, supervisor=False)
+    if procs is None:
+        (base / "cgroup.procs").unlink()
+    elif isinstance(procs, bytes):
+        (base / "cgroup.procs").write_bytes(procs)
+    else:
+        put(base / "cgroup.procs", procs)
+    in_cgroup(proc, SERVICE)
+    with pytest.raises(ConfigError, match=match):
+        resolve_auto(cg, proc, pid=99)
+
+
+@pytest.mark.parametrize(
+    ("setup", "match"),
+    [
+        ("procs", "has member processes"),
+        ("controllers", "memory controller is not available"),
+        ("missing", "memory controller is not available"),
+    ],
+)
+def test_prepare_verifies_workloads_child(roots: tuple[Path, Path], setup: str, match: str) -> None:
+    proc, cg = roots
+    base = service_tree(cg)
+    workloads = base / "workloads"
+    if setup == "procs":
+        put(workloads / "cgroup.procs", "1234\n")
+    elif setup == "controllers":
+        put(workloads / "cgroup.controllers", "pids")
+    else:  # created by prepare, but the kernel shows no memory controller
+        for child in workloads.iterdir():
+            child.unlink()
+        workloads.rmdir()
+    in_cgroup(proc, f"{SERVICE}/supervisor")
+    resolved = resolve_auto(cg, proc, pid=99)
+    with pytest.raises(ConfigError, match=match):
+        prepare_delegated_subtree(resolved, cg, pid=99)
+    control = workloads / "cgroup.subtree_control"
+    assert not control.exists() or "memory" not in control.read_text()
+
+
+def test_workloads_problem_before_creation(tmp_path: Path) -> None:
+    cg = tmp_path / "cg"
+    base = cgroup_dir(cg, SERVICE)
+    assert workloads_problem(cg, SERVICE) is None
+    put(base / "cgroup.procs", "5\n")
+    assert "supervisor leaf" in (workloads_problem(cg, SERVICE) or "")
+    put(base / "cgroup.subtree_control", "memory")
+    assert workloads_problem(cg, SERVICE) is None
+    put(base / "cgroup.subtree_control", "")
+    put(base / "cgroup.procs", "x")
+    assert "malformed" in (workloads_problem(cg, SERVICE) or "")
 
 
 @pytest.mark.parametrize(
@@ -232,8 +311,7 @@ def test_resolve_config_cgroups(roots: tuple[Path, Path], tmp_path: Path) -> Non
         {**cfg.model_dump(), "daemon": {"cgroup_parent": "/delegated"}}
     )
     assert resolve_config_cgroups(explicit, "process", cg, proc) is explicit
-    cgroup_dir(cg, SERVICE)
-    cgroup_dir(cg, f"{SERVICE}/supervisor")
+    service_tree(cg)
     in_cgroup(proc, f"{SERVICE}/supervisor")
     resolved = resolve_config_cgroups(cfg, "process", cg, proc, pid=99)
     assert resolved.daemon.cgroup_parent == f"{SERVICE}/workloads"
@@ -365,6 +443,76 @@ def test_doctor_auto_service_not_writable(roots: tuple[Path, Path], tmp_path: Pa
     assert "Delegate=yes" in detail
 
 
+def test_doctor_auto_root_without_system_slice_warns(
+    roots: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """uid 0 must not fall back to the cgroup root and report OK."""
+    proc, cg = roots
+    status, detail = _delegation(
+        run_doctor(
+            detector(proc, cg), config=auto_config(tmp_path), proc_root=proc, cgroup_root=cg, uid=0
+        ).checks
+    )
+    assert status is CheckStatus.WARN
+    assert "/system.slice" in detail
+    cgroup_dir(cg, "/system.slice")
+    status, detail = _delegation(
+        run_doctor(
+            detector(proc, cg), config=auto_config(tmp_path), proc_root=proc, cgroup_root=cg, uid=0
+        ).checks
+    )
+    assert status is CheckStatus.OK
+    assert "/system.slice/ballastd.service/workloads" in detail
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+def test_non_writable_user_slice_is_not_delegation(
+    roots: tuple[Path, Path], tmp_path: Path
+) -> None:
+    proc, cg = roots
+    cgroup_dir(cg, user_manager_cgroup(UID))
+    app = cgroup_dir(cg, f"{user_manager_cgroup(UID)}/app.slice")
+    app.chmod(0o555)
+    try:
+        assert not user_delegation_available(cg, UID)
+        status, detail = _delegation(
+            run_doctor(
+                detector(proc, cg),
+                config=auto_config(tmp_path),
+                proc_root=proc,
+                cgroup_root=cg,
+                uid=UID,
+            ).checks
+        )
+    finally:
+        app.chmod(0o755)
+    assert status is CheckStatus.WARN
+    assert "writable" in detail
+    assert user_delegation_available(cg, UID)
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_doctor_auto_flags_unusable_workloads_child(
+    roots: tuple[Path, Path], tmp_path: Path, inside: bool
+) -> None:
+    proc, cg = roots
+    base = service_tree(cg)
+    put(base / "workloads/cgroup.procs", "4321\n")
+    if inside:
+        in_cgroup(proc, f"{SERVICE}/supervisor")
+    status, detail = _delegation(
+        run_doctor(
+            detector(proc, cg),
+            config=auto_config(tmp_path),
+            proc_root=proc,
+            cgroup_root=cg,
+            uid=UID,
+        ).checks
+    )
+    assert status is CheckStatus.WARN
+    assert "workloads has member processes" in detail
+
+
 def test_doctor_cli_reads_config_from_env(
     roots: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -435,3 +583,29 @@ def test_serve_refuses_unresolvable_auto(
     assert result.exit_code == cli.EXIT_INVALID
     assert "ballast service install" in result.output
     assert not (tmp_path / "state").exists()
+
+
+def test_serve_validates_inputs_before_touching_cgroups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bind safety, --no-tcp and token env are checked before "auto" may move the process."""
+    config = tmp_path / "ballastd.toml"
+    config.write_text(render_config(UMA, state_dir="state", cgroup_parent="auto"))
+    calls: list[str] = []
+
+    def record(cfg: DaemonConfig, driver: DriverKind) -> DaemonConfig:
+        calls.append(driver)
+        raise ConfigError("must not be reached")
+
+    monkeypatch.setattr(cli, "resolve_config_cgroups", record)
+    monkeypatch.delenv("BALLASTD_READ_TOKEN", raising=False)
+    monkeypatch.delenv("BALLASTD_MUTATE_TOKEN", raising=False)
+    for args, env in (
+        (["--host", "0.0.0.0"], {}),
+        (["--no-tcp"], {}),
+        ([], {"BALLASTD_MUTATE_TOKEN": "short"}),
+    ):
+        result = CliRunner().invoke(cli.main, ["serve", "--config", str(config), *args], env=env)
+        assert result.exit_code == cli.EXIT_INVALID, result.output
+        assert "must not be reached" not in result.output
+    assert calls == []
