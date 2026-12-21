@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
+import subprocess
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -43,7 +45,7 @@ linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sy
 Scenario = Callable[[AsgiClient], Awaitable[None]]
 
 
-def run_spark(tmp_path: Path, spark: SparkHost, scenario: Scenario) -> None:
+def run_spark(tmp_path: Path, spark: SparkHost, scenario: Scenario, **daemon: Any) -> None:
     """The real app on the simulated Spark (only the workload driver is fake)."""
 
     def components(_config: DaemonConfig, _driver: DriverKind) -> Components:
@@ -55,7 +57,10 @@ def run_spark(tmp_path: Path, spark: SparkHost, scenario: Scenario) -> None:
             attributor=HostAttributor(spark.groups),
         )
 
-    config = make_config(tmp_path).model_copy(update={"topology": SPARK})
+    config = make_config(tmp_path)
+    config = config.model_copy(
+        update={"topology": SPARK, "daemon": config.daemon.model_copy(update=daemon)}
+    )
     settings = ServerSettings(config=config, driver="fake")
 
     async def go() -> None:
@@ -133,11 +138,8 @@ def test_target_at_creation_over_http_and_mcp(tmp_path: Path, spark: SparkHost) 
         twice = await c.request(
             "POST", "/reservations", {"bytes": GIB, "owner": "you", "cgroup": JOB}
         )
-        assert twice.status == 201
-        # The process now lies in a reserved cgroup: its memory counts there, and only there.
-        pool = await fresh_pool(c)
-        assert pool["reservation_debt_bytes"] == 3 * GIB
-        assert pool["headroom_bytes"] == spark.free() - 3 * GIB
+        assert twice.status == 422  # it holds the process reserved above
+        assert "counted twice" in twice.data["error"]["message"]
         elsewhere = await c.request(
             "POST",
             "/reservations",
@@ -332,6 +334,30 @@ def test_status_reports_sweep_age_and_error(tmp_path: Path, spark: SparkHost) ->
     run_spark(tmp_path, spark, scenario)
 
 
+def test_status_and_ready_follow_the_sweeps_of_requests(tmp_path: Path, spark: SparkHost) -> None:
+    """Age and error describe the same sweep, whether the loop or a request made it."""
+
+    async def scenario(c: AsgiClient) -> None:
+        good = (spark.proc / "meminfo").read_text()
+
+        async def after_plan() -> tuple[dict[str, Any], Any]:
+            await c.request("POST", "/plan", {"workload": "small"})  # sweeps, as admission does
+            status = (await c.request("GET", "/status")).data
+            return status, (await c.request("GET", "/ready")).data["checks"]["probe_sweep"]
+
+        (spark.proc / "meminfo").write_text("junk")
+        status, check = await after_plan()
+        assert status["last_sweep_error"].startswith("ProbeError: ")
+        assert (check["ok"], check["detail"]) == (False, status["last_sweep_error"])
+        (spark.proc / "meminfo").write_text(good)
+        status, check = await after_plan()
+        assert status["last_sweep_error"] is None
+        assert status["last_sweep_age_s"] < 5
+        assert check["ok"]
+
+    run_spark(tmp_path, spark, scenario, sweep_interval_s=3600.0)
+
+
 @pytest.mark.parametrize(
     ("fields", "expected"),
     [
@@ -469,6 +495,68 @@ def test_reserve_goes_on_when_the_daemon_refuses_the_scope(
     result = CliRunner().invoke(main, ["reserve", "1GiB", "--url", stub.url, "--", "sleep", "0.5"])
     assert result.exit_code == 0, result.output
     assert "rsv-1 is unattributed" in result.stderr
+
+
+@linux_only
+def test_scope_is_probed_before_anything_is_reserved(
+    stub: Stub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The probe may take seconds, long enough to lose a reservation made before it."""
+    _fake_systemd_run(tmp_path, monkeypatch, EXEC)
+    monkeypatch.setattr(cli_module, "wait_for_scope", lambda *_: JOB)
+    _reserve_routes(stub)
+    probe, seen = transientscope.scope_prefix, []
+
+    def watched(unit: str) -> tuple[str, ...] | None:
+        seen.append(list(stub.calls()))
+        return probe(unit)
+
+    monkeypatch.setattr(cli_module, "scope_prefix", watched)
+    result = CliRunner().invoke(main, ["reserve", "1GiB", "--url", stub.url, "--", "true"])
+    assert result.exit_code == 0, result.output
+    assert seen == [[]]
+    assert stub.calls()[0] == ("POST", "/reservations")
+
+
+@linux_only
+def test_signal_while_probing_reserves_nothing(
+    stub: Stub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_systemd_run(tmp_path, monkeypatch, EXEC)
+
+    def interrupted(_unit: str) -> None:
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(cli_module, "scope_prefix", interrupted)
+    out = tmp_path / "ran"
+    result = CliRunner().invoke(
+        main, ["reserve", "1GiB", "--url", stub.url, "--", "touch", str(out)]
+    )
+    assert result.exit_code == 128 + signal.SIGTERM
+    assert stub.calls() == []
+    assert not out.exists()
+
+
+def test_command_never_starts_after_the_reservation_is_lost(
+    stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _reserve_routes(stub)
+    error = {"code": "reservation_expired", "message": "gone", "details": None}
+    stub.routes[("POST", "/reservations/rsv-1/renew")] = (410, {"error": error})
+    environment = cli_module._ReservationSession._env
+
+    def slow(session: Any) -> dict[str, str]:  # the last step before the command starts
+        assert session.stop_holding.wait(20)
+        return environment(session)
+
+    monkeypatch.setattr(cli_module._ReservationSession, "_env", slow)
+    started: list[object] = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **_: started.append(a))
+    result = CliRunner().invoke(
+        main, ["reserve", "1GiB", "--url", stub.url, "--renew-every", "0.05", "--", "true"]
+    )
+    assert started == []  # not even for a moment
+    assert result.exit_code == cli_module.EXIT_LEASE_LOST, result.output
 
 
 def test_reserve_names_an_explicit_target(stub: Stub, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -37,7 +37,16 @@ from ballastd.orchestrator import (
     recover,
 )
 from ballastd.orchestrator.planner import VictimInfo
-from ballastd.reservation import Reservation, check_owner, is_expired, renew, ttl_ns
+from ballastd.reservation import (
+    AttributionTarget,
+    CgroupTarget,
+    PidTarget,
+    Reservation,
+    check_owner,
+    is_expired,
+    renew,
+    ttl_ns,
+)
 from ballastd.store import DB_FILENAME, SCHEMA_VERSION, StateStore
 from ballastd.store.migrations import SCHEMA_SNAPSHOTS, migrate
 from ballastd.store.schema import APPLICATION_ID
@@ -354,6 +363,26 @@ class TestStore:
             (r,) = s.list_reservations()
             assert (r.reservation_id, r.label, r.bytes) == ("rsv-1", "bench", 8 * GIB)
 
+    @pytest.mark.parametrize(
+        "target",
+        [
+            CgroupTarget(cgroup_path="/a/b", cgroup_inode=2**63 - 1),
+            PidTarget(pid=7, start_time_ticks=99),
+        ],
+    )
+    def test_target_identity_survives_reopen(
+        self, tmp_path: Path, target: AttributionTarget
+    ) -> None:
+        path = tmp_path / DB_FILENAME
+        with StateStore.create(path) as s:
+            s.insert_reservation(make_reservation())
+            named = s.attribute_reservation(
+                "rsv-1", target, owner="render", now_ns=9_000, boot_id=BOOT_ID
+            )
+        with StateStore.open(path) as s:
+            assert s.list_reservations() == (named,)
+            assert s.list_reservations()[0].target == target
+
     def test_invalid_row_fails_closed(self, tmp_path: Path) -> None:
         path = tmp_path / DB_FILENAME
         with StateStore.create(path) as s:
@@ -373,9 +402,28 @@ class TestStore:
             ("r", "p", 1, "o", None, BOOT_ID, 1.0, 5, 4, 9, 0),  # renewed >= created
             ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 4, 4, 0),  # expires > renewed
             ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, -1),  # revision >= 0
-            ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, 0, None, 5, None),  # pid needs start
-            ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, 0, None, 0, 1),  # pid > 0
-            ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, 0, "/a", 5, 1),  # one target only
+            (
+                "r",
+                "p",
+                1,
+                "o",
+                None,
+                BOOT_ID,
+                1.0,
+                0,
+                0,
+                1,
+                0,
+                None,
+                None,
+                5,
+                None,
+            ),  # pid needs start
+            ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, 0, None, None, 0, 1),  # pid > 0
+            ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, 0, "/a", 7, 5, 1),  # one target only
+            ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, 0, "/a"),  # cgroup needs inode
+            ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, 0, None, 7),  # inode needs cgroup
+            ("r", "p", 1, "o", None, BOOT_ID, 1.0, 0, 0, 1, 0, "/a", 0),  # inode > 0
         ],
     )
     def test_check_constraints(self, tmp_path: Path, row: tuple[object, ...]) -> None:
@@ -383,8 +431,8 @@ class TestStore:
         StateStore.create(path).close()
         conn = sqlite3.connect(path)
         try:
-            padded = (*row, *(None,) * (14 - len(row)))
-            insert = "INSERT INTO reservations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            padded = (*row, *(None,) * (15 - len(row)))
+            insert = "INSERT INTO reservations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint"):
                 conn.execute(insert, padded)
         finally:
