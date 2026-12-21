@@ -268,6 +268,7 @@ class BallastService:
             out.append(
                 ProfileView(
                     name=spec.name,
+                    driver=spec.driver,
                     charges=spec.charges,
                     argv=spec.launch.argv,
                     startup_timeout_s=spec.startup_timeout_s,

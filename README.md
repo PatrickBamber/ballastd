@@ -125,6 +125,29 @@ ballast serve --config ballastd.toml          # foreground, instead of the servi
 ballast run my-model -- ./my-agent --task x   # lease held for the command's lifetime
 ```
 
+Container workloads: under the `process` driver a workload may set
+`driver = "docker"`. Its `launch.argv` is then `[image, *command]` and
+`launch.docker_args` holds `docker run` options (`--gpus`, `--ipc=host`, `-p`,
+`-v`, `--entrypoint`, ...). ballastd runs it as container `ballastd-<workload id>`
+labelled `ballastd.workload_id`, reads its memory from the container's own cgroup
+(so it is neither missed nor double-counted), stops it with the image's stop
+signal, kills it after `stop_grace_s`, and removes it once release is verified.
+`docker_args` may not set `--name`, `-d`/`--detach`, `--rm`, `--restart`,
+`--cgroup-parent`, `--label-file` or `ballastd.*` labels. The daemon's user
+needs access to the docker socket; hosts without docker workloads never call
+the docker CLI. Pre-pull images: `docker run` (including any pull) is bounded
+at 15 minutes.
+
+```toml
+[[workloads]]
+name = "vllm"
+driver = "docker"
+charges = { host = "38GiB" }
+[workloads.launch]
+argv = ["vllm/vllm-openai:latest", "--model", "/models/m"]
+docker_args = ["--gpus", "all", "--ipc=host", "-p", "127.0.0.1:8000:8000", "-v", "/models:/models:ro"]
+```
+
 The daemon holds an exclusive lock in `state_dir`. Keep its `launch-context` file
 with the database. Recovery uses the recorded driver and cgroup parent to find
 workloads interrupted during launch. Drain active leases before switching drivers

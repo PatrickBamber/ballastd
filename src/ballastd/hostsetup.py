@@ -133,6 +133,16 @@ def render_config(
         "# idle_ttl_s = 900.0",
         "# [workloads.launch]",
         '# argv = ["/usr/bin/my-server", "--port", "8080"]',
+        "#",
+        "# A container (process driver, Linux): argv[0] is the image; memory is",
+        "# read from the container's own cgroup. The docker CLI is only needed then.",
+        "# [[workloads]]",
+        '# name = "my-container"',
+        '# driver = "docker"',
+        '# charges = { %s = "32GiB" }' % first,  # noqa: UP031 - literal TOML braces
+        "# [workloads.launch]",
+        '# argv = ["vllm/vllm-openai:latest", "--model", "/models/m"]',
+        '# docker_args = ["--gpus", "all", "--ipc=host", "-p", "127.0.0.1:8000:8000"]',
         "",
     ]
     text = "\n".join(lines)

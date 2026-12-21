@@ -61,12 +61,21 @@ class Runtime:
         self.runner = runner
         self.probe = probe or CgroupV2Probe()
 
-    def run(self, *argv: str) -> str:
+    def call(self, *argv: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        """Run ``argv`` (no shell) and return the completed process, whatever its exit code."""
         validate_argv(argv)
         with operation(argv[0]):
-            result = self.runner(
-                list(argv), capture_output=True, text=True, timeout=self.timeout, check=False
+            return self.runner(
+                list(argv),
+                capture_output=True,
+                text=True,
+                timeout=self.timeout if timeout is None else timeout,
+                check=False,
             )
+
+    def run(self, *argv: str, timeout: float | None = None) -> str:
+        result = self.call(*argv, timeout=timeout)
+        with operation(argv[0]):
             if result.returncode != 0:
                 raise DriverError(f"{argv[0]} exited with {result.returncode}")
             return result.stdout.strip()
