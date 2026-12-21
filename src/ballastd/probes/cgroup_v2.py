@@ -8,10 +8,16 @@ Once every process of a scope has exited (``cgroup.events`` ``populated 0``),
 workload's behalf (dentries, inodes and other slab, per-CPU charge caches)
 stay charged until they are reclaimed or the scope is removed, which
 reparents them. That residual belongs to no process and is not workload
-memory, so it must not block release. User pages can, however, outlive every
-process: page cache, files on a tmpfs, ``/dev/shm`` and memfds (``shmem``),
-their swapped or zswap copies, hugetlb pages and device memory. Those keep
-the scope :attr:`~ScopeState.PINNED` (fail closed).
+memory, so it must not block release. Clean, disk-backed page cache
+(binaries, libraries, model weights read from disk) also stays charged after
+exit: the kernel only drops it under pressure, and ``MemAvailable`` already
+counts it as available, so it does not block release either (and is never
+reported as usage, which would count it twice). User pages that cannot simply
+be dropped keep the scope :attr:`~ScopeState.PINNED` (fail closed):
+anonymous memory, tmpfs, ``/dev/shm`` and memfds (``shmem``), ramfs and
+mlocked pages (``unevictable``), dirty or under-writeback page cache, swapped
+or zswap copies (which ``memory.current`` does not include), hugetlb pages
+and device (``dmem``) memory.
 
 A scope whose directory is gone is :attr:`~ScopeState.REMOVED` only when the
 read failed with ``ENOENT`` *and* a listing of its ancestors from the mounted
@@ -29,15 +35,30 @@ from ballastd.lease import ProcessIdentity, validate_cgroup_path
 from ballastd.probes.linux_uma import LinuxUMAProbe, count, reading
 from ballastd.probes.protocol import DmemRegion, ScopeState, WorkloadUsage
 
-#: ``memory.stat`` counters of user pages; each must be present (fail closed).
-#: ``file`` covers page cache *and* tmpfs/shmem/memfd; ``shmem`` is listed on
-#: its own so a kernel that ever splits them still fails closed.
-_USER_PAGES = ("anon", "file", "shmem")
+#: ``memory.stat`` counters of user pages that dropping clean caches cannot
+#: free; each must be present (fail closed). ``file`` is deliberately absent:
+#: beyond these subsets it is clean, reclaimable disk cache.
+_USER_PAGES = ("anon", "shmem", "unevictable", "file_dirty", "file_writeback")
 #: Optional ``memory.stat`` counters of user pages held in compressed or swap
 #: cache form (present depending on kernel configuration).
 _SWAPPED_PAGES = ("zswap", "zswapped", "swapcached")
 
 _T = TypeVar("_T")
+
+
+def _rmdir_tree(path: Path) -> None:
+    """Remove an empty cgroup and its child cgroups, bottom-up.
+
+    In cgroupfs every directory is a cgroup and interface files need no
+    unlinking. A child that vanishes concurrently is skipped.
+    """
+    for entry in path.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            try:
+                _rmdir_tree(entry)
+            except FileNotFoundError:
+                continue
+    path.rmdir()
 
 
 def _not_found(exc: BaseException) -> bool:
@@ -133,26 +154,30 @@ class CgroupV2Probe:
         """Non-zero user-page counters still charged to the scope (empty: none).
 
         Kernel-only accounting (``kernel``, ``slab*``, ``percpu``, ``sock``,
-        ``kernel_stack``, ``pagetables``, ``vmalloc``) is deliberately ignored.
+        ``kernel_stack``, ``pagetables``, ``vmalloc``) and clean disk-backed
+        page cache (``file`` outside ``shmem``/``unevictable``/dirty/writeback)
+        are deliberately ignored: both are reclaimable and owned by no process.
         Raises if a required counter is missing or any source is unreadable.
         """
         with reading("scope user pages"):
             stat = self.read_memory_stat(cgroup_path)
             pinned = {key: stat[key] for key in _USER_PAGES if stat[key]}
             pinned.update({key: stat[key] for key in _SWAPPED_PAGES if stat.get(key)})
-            scope = self.path(cgroup_path)
-            swap = scope / "memory.swap.current"
-            if swap.is_file() and (used := count(swap.read_text().strip())):
-                pinned["memory.swap.current"] = used
-            for entry in sorted(scope.glob("hugetlb.*.current")):
-                if used := count(entry.read_text().strip()):
-                    pinned[entry.name] = used
-            dmem = scope / "dmem.current"
-            if dmem.is_file():
-                for row in dmem.read_text().splitlines():
-                    region, value = row.split()
-                    if used := count(value):
-                        pinned[f"dmem.current {region}"] = used
+            # An explicit listing (``Path.glob`` would swallow EACCES/EIO).
+            names = sorted(
+                entry.name for entry in self.path(cgroup_path).iterdir() if not entry.is_dir()
+            )
+            for name in names:
+                if name == "memory.swap.current" or (
+                    name.startswith("hugetlb.") and name.endswith(".current")
+                ):
+                    if used := count(self.file(cgroup_path, name).read_text().strip()):
+                        pinned[name] = used
+                elif name == "dmem.current":
+                    for row in self.file(cgroup_path, name).read_text().splitlines():
+                        region, value = row.split()
+                        if used := count(value):
+                            pinned[f"dmem.current {region}"] = used
             return pinned
 
     def scope_state(self, cgroup_path: str) -> ScopeState:
@@ -162,12 +187,19 @@ class CgroupV2Probe:
         )
 
     def _inspect(self, cgroup_path: str) -> tuple[ScopeState, int]:
-        """State and ``memory.current`` of an existing scope."""
+        """State and ``memory.current`` of an existing scope.
+
+        Membership is read first: an unpopulated scope cannot be re-entered, so
+        the counters read afterwards describe a settled scope. User pages are
+        always inspected, even at ``memory.current == 0``, because swap,
+        hugetlb and ``dmem`` charges are not part of ``memory.current``.
+        """
         with reading("scope state"):
+            populated = self.is_populated(cgroup_path)
             current = self.read_memory_current(cgroup_path)
-            if self.is_populated(cgroup_path):
+            if populated:
                 return ScopeState.POPULATED, current
-            if current and self.pinned_pages(cgroup_path):
+            if self.pinned_pages(cgroup_path):
                 return ScopeState.PINNED, current
             return ScopeState.RELEASED, current
 
@@ -235,8 +267,15 @@ class CgroupV2Probe:
             return
         if state is not ScopeState.RELEASED:
             raise ProbeError(f"{group} is {state.value}; refusing to remove it")
-        with reading("scope removal"):
-            self.path(group).rmdir()
+        # ``populated`` and ``memory.stat`` are hierarchical, so RELEASED covers
+        # every sub-cgroup the workload made; those must go first (else EBUSY).
+        try:
+            with reading("scope removal"):
+                _rmdir_tree(self.path(group))
+        except ProbeError as exc:
+            if _not_found(exc) and self._confirmed_removed(group):
+                return  # removed concurrently
+            raise
 
     @property
     def available(self) -> bool:
