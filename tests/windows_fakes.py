@@ -1,4 +1,4 @@
-"""In-memory stand-ins for kernel32, pdh, winreg and msvcrt.
+"""In-memory stand-ins for kernel32, ntdll, pdh, winreg and msvcrt.
 
 They sit below :mod:`ctypes`: the code under test builds the real structures and
 passes real pointers, and these fill them in, so layouts and calls are exercised on
@@ -11,6 +11,7 @@ import ctypes
 import errno
 import os
 import subprocess
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,7 +22,7 @@ from ballastd.probes.windows_gpu import (
     PDH_MORE_DATA,
     CounterItem,
 )
-from ballastd.win32 import CREATE_SUSPENDED, Kernel32
+from ballastd.win32 import CREATE_SUSPENDED, INVALID_HANDLE, Kernel32, SystemProcessInformation
 
 GIB = 2**30
 WIN_BOOT = "11111111-1111-4111-8111-111111111111"
@@ -54,16 +55,36 @@ class FakeProcess:
 
 
 @dataclass
+class FakePort:
+    """An I/O completion port: a queue of (message, value)."""
+
+    queue: deque[tuple[int, int]] = field(default_factory=deque)
+
+
+@dataclass
 class FakeJob:
     name: str
     limits: int = 0
     pids: list[int] = field(default_factory=list)
     handles: int = 0
-    total: int = 0
+    port: FakePort | None = None
+
+    def post(self, message: int, value: int) -> None:
+        if self.port is not None:
+            self.port.queue.append((message, value))
 
     def add(self, pid: int) -> None:
         self.pids.append(pid)
-        self.total += 1
+        self.post(6, pid)
+
+    def leave(self, pid: int, code: int) -> None:
+        self.pids.remove(pid)
+        self.post(8 if code >= 0xC0000000 else 7, pid)
+        if not self.pids:
+            self.post(4, 0)
+
+
+_Target = FakeProcess | FakeJob | FakePort | int | str
 
 
 class FakeWindows:
@@ -72,15 +93,19 @@ class FakeWindows:
     def __init__(self) -> None:
         self.processes: dict[int, FakeProcess] = {}
         self.jobs: dict[str, FakeJob] = {}
-        self.handles: dict[int, FakeProcess | FakeJob | int | str] = {}
+        self.handles: dict[int, _Target] = {}
         self.error = 0
         self.private_supported = True
+        self.list_growth = 0
         self.console = True
         self.fail: dict[str, int] = {}
         self.calls: list[str] = []
+        self.meanwhile: Callable[[str], None] = lambda _: None
+        """Called with the name of every library call right before it: what others do."""
         self.breaks: list[int] = []
         self._next_handle = 0x100
         self._next_pid = 4000
+        self._clock = 133_000_000_000_000_000
         self._cursor = 0
         self.inherits_jobs = True
         self.own = FakeProcess(1000, 132_000_000_000_000_000)
@@ -93,18 +118,24 @@ class FakeWindows:
     def _guard(self, name: str) -> Callable[..., Any]:
         def call(*args: Any) -> Any:
             self.calls.append(name)
+            self.meanwhile(name)
             if name in self.fail:
                 self.error = self.fail[name]
-                return 0
+                return self.error if name.startswith("Nt") else 0
             self.error = 0
             return getattr(self, name)(*args)
 
         return call
 
-    def spawn(self, **kwargs: Any) -> FakeProcess:
-        self._next_pid += 4
-        process = FakeProcess(self._next_pid, 133_000_000_000_000_000 + self._next_pid, **kwargs)
-        self.processes[process.pid] = process
+    def spawn(self, *, pid: int | None = None, **kwargs: Any) -> FakeProcess:
+        """A new process, younger than all others; ``pid`` reuses one that is free."""
+        if pid is None:
+            self._next_pid += 4
+            pid = self._next_pid
+        assert pid not in self.processes
+        self._clock += 1
+        process = FakeProcess(pid, self._clock, **kwargs)
+        self.processes[pid] = process
         return process
 
     def fork(self, parent: int, *, escapes: bool = False, **kwargs: Any) -> FakeProcess:
@@ -130,10 +161,11 @@ class FakeWindows:
         self._named(pid).exit_code = code
         for job in self.jobs.values():
             if pid in job.pids:
-                job.pids.remove(pid)
+                job.leave(pid, code)
 
     def vanish(self, pid: int) -> None:
-        """End a process nobody holds a handle to: its PID can no longer be opened."""
+        """End a process nobody holds a handle to: its PID can be reused from now on."""
+        assert self.processes[pid] not in self.handles.values()
         self.exit(pid)
         del self.processes[pid]
 
@@ -142,7 +174,7 @@ class FakeWindows:
         for handle in list(self.handles):
             self.CloseHandle(handle)
 
-    def _handle(self, target: FakeProcess | FakeJob | int | str) -> int:
+    def _handle(self, target: _Target) -> int:
         self._next_handle += 4
         self.handles[self._next_handle] = target
         if isinstance(target, FakeJob):
@@ -197,6 +229,14 @@ class FakeWindows:
         return self._handle(self.jobs[name]) if name in self.jobs else self._failed(2)
 
     def SetInformationJobObject(self, job: int, kind: int, ref: Any, size: int) -> int:
+        if kind == 7:
+            assert size == 16
+            port = self.handles[ref._obj.CompletionPort]
+            assert isinstance(port, FakePort)
+            self._job(job).port = port
+            for pid in self._job(job).pids:
+                self._job(job).post(6, pid)
+            return 1
         assert (kind, size) == (9, 144)
         self._job(job).limits = ref._obj.BasicLimitInformation.LimitFlags
         return 1
@@ -206,7 +246,7 @@ class FakeWindows:
     ) -> int:
         job, info = self._job(handle), ref._obj
         if kind == 1:
-            info.ActiveProcesses, info.TotalProcesses = len(job.pids), job.total
+            info.ActiveProcesses = len(job.pids)
             return 1
         assert kind == 3
         info.NumberOfAssignedProcesses = len(job.pids)
@@ -221,6 +261,22 @@ class FakeWindows:
         if target.exit_code is not None or target.unassignable:
             return self._failed(5)
         self._job(job).add(target.pid)
+        return 1
+
+    def CreateIoCompletionPort(self, file: int, existing: Any, _key: int, _threads: int) -> int:
+        assert (file, existing) == (INVALID_HANDLE, None)
+        return self._handle(FakePort())
+
+    def GetQueuedCompletionStatus(
+        self, handle: int, message: Any, _key: Any, value: Any, wait_ms: int
+    ) -> int:
+        port = self.handles[handle]
+        assert isinstance(port, FakePort)
+        assert wait_ms == 0
+        if not port.queue:
+            value._obj.value = None
+            return self._failed(0x102)
+        message._obj.value, value._obj.value = port.queue.popleft()
         return 1
 
     def GetCurrentProcess(self) -> int:
@@ -245,6 +301,36 @@ class FakeWindows:
         ticks = self._process(handle).created
         created._obj.dwHighDateTime, created._obj.dwLowDateTime = ticks >> 32, ticks & 0xFFFFFFFF
         return 1
+
+    def NtQueryInformationProcess(
+        self, handle: int, kind: int, ref: Any, size: int, _returned: Any
+    ) -> int:
+        assert (kind, size) == (0, 48)
+        process = self._process(handle)
+        ref._obj.UniqueProcessId = process.pid
+        ref._obj.InheritedFromUniqueProcessId = process.parent
+        return 0
+
+    def NtQuerySystemInformation(self, kind: int, buffer: Any, size: int, returned: Any) -> int:
+        """Entries of different lengths, as the threads of a process follow it."""
+        assert kind == 5
+        alive = [p for p in self.processes.values() if p.exit_code is None]
+        entries = [FakeProcess(0, 0), FakeProcess(4, 0), self.own, *alive]
+        lengths = [256 + 80 * (1 + n % 3) for n in range(len(entries))]
+        returned._obj.value = sum(lengths) + self.list_growth
+        if size < returned._obj.value:
+            return 0xC0000004
+        offset = 0
+        for process, length in zip(entries, lengths, strict=True):
+            info = SystemProcessInformation.from_buffer(buffer, offset)
+            info.UniqueProcessId, info.CreateTime = process.pid, process.created
+            info.InheritedFromUniqueProcessId = process.parent
+            info.NextEntryOffset = 0 if process is entries[-1] else length
+            offset += length
+        return 0
+
+    def RtlNtStatusToDosError(self, status: int) -> int:
+        return {0xC0000001: 31, 0xC0000022: 5}.get(status, 317)
 
     def WaitForSingleObject(self, handle: int, _ms: int) -> int:
         return 0x102 if self._process(handle).exit_code is None else 0
@@ -271,17 +357,6 @@ class FakeWindows:
             return None
         self._cursor += 1
         return alive[self._cursor - 1]
-
-    def Process32FirstW(self, snapshot: int, ref: Any) -> int:
-        return self.Process32NextW(snapshot, ref)
-
-    def Process32NextW(self, _snapshot: int, ref: Any) -> int:
-        assert ref._obj.dwSize == ctypes.sizeof(ref._obj) == 568
-        process = self._next_process()
-        if process is None:
-            return 0
-        ref._obj.th32ProcessID, ref._obj.th32ParentProcessID = process.pid, process.parent
-        return 1
 
     def Thread32First(self, snapshot: int, ref: Any) -> int:
         return self.Thread32Next(snapshot, ref)

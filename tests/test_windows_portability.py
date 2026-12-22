@@ -37,7 +37,7 @@ from pydantic import ValidationError
 from ballastd import cli, hostos
 from ballastd import service as svc
 from ballastd.api.server import _bind_option, _lock_socket_path
-from ballastd.client import BallastClient
+from ballastd.client import BallastClient, DaemonUnreachable
 from ballastd.config import DaemonConfig, load_config, windows_problem
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.doctor import CheckStatus, run_doctor
@@ -65,7 +65,7 @@ from ballastd.store import StateStore
 from ballastd.store.lock import StateDirLock, check_state_dir
 from ballastd.topology import PoolKind, Topology
 from ballastd.workload import LaunchSpec
-from tests.fake_mac import FakeMac
+from tests.fake_mac import MAC_BOOT, FakeMac
 from tests.windows_fakes import FakeMsvcrt
 
 _GIB = 2**30
@@ -754,6 +754,32 @@ def test_the_client_names_its_windows_host(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(windows_jobs, "read_boot_id", unknown)
     assert cli._local_boot_id() is None
+
+
+def test_the_client_names_its_macos_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    mac = FakeMac()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("ballastd.probes.MacosUnifiedMemoryProbe", mac.memory)
+    assert cli._local_boot_id() == MAC_BOOT.lower()
+    del mac.sysctl["kern.bootsessionuuid"]
+    assert cli._local_boot_id() is None
+
+
+def test_a_macos_client_sends_its_boot_id_with_a_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[dict[str, Any]] = []
+
+    def record(_self: object, _method: str, _path: str, body: dict[str, Any], **_: Any) -> Any:
+        sent.append(body)
+        raise DaemonUnreachable("stop here")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("ballastd.probes.MacosUnifiedMemoryProbe", FakeMac().memory)
+    monkeypatch.setattr(BallastClient, "call", record)
+    argv = ["reserve", "1GiB", "--url", "http://192.0.2.1:7433", "--pid", "77"]
+    CliRunner().invoke(cli.main, argv)
+    assert (sent[0]["pid"], sent[0]["boot_id"]) == (77, MAC_BOOT.lower())
 
 
 def test_doctor_on_macos_allows_every_driver_that_runs_there(tmp_path: Path) -> None:

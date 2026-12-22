@@ -980,11 +980,13 @@ ATTRIBUTE_TIMEOUT_S = 15.0
 
 def _local_boot_id() -> str | None:
     """This host's boot id, so a daemon elsewhere refuses our cgroups and PIDs."""
-    from ballastd.probes import LinuxUMAProbe  # noqa: PLC0415
+    from ballastd.probes import LinuxUMAProbe, MacosUnifiedMemoryProbe  # noqa: PLC0415
 
     try:
         if hostos.is_windows():
             return str(importlib.import_module("ballastd.probes.windows_jobs").read_boot_id())
+        if hostos.is_macos():
+            return MacosUnifiedMemoryProbe().read_boot_id()
         return LinuxUMAProbe().read_boot_id()
     except BallastError:
         return None

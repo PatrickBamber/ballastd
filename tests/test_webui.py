@@ -313,7 +313,7 @@ def run_script(tmp_path: Path, scenario: str, *args: str) -> dict[str, Any]:
     assert NODE is not None
     script = tmp_path / "app.mjs"
     script.write_text(web_text("app.js"), "utf-8")
-    done = subprocess.run(  # noqa: S603
+    done = subprocess.run(
         [NODE, str(HARNESS), str(script), scenario, *args],
         capture_output=True,
         text=True,

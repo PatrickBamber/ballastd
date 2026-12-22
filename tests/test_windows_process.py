@@ -25,6 +25,8 @@ from typing import Any
 
 import pytest
 from click.testing import CliRunner
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from ballastd import cli, hostos, win32
 from ballastd.api import runtime as runtime_module
@@ -127,11 +129,16 @@ def test_structure_sizes_match_the_64_bit_sdk() -> None:
         win32.JobAccounting: 48,
         win32.ExtendedLimitInformation: 144,
         win32.ThreadEntry32: 28,
-        win32.ProcessEntry32: 568,
+        win32.CompletionPortAssociation: 16,
+        win32.SystemProcessInformation: 96,
+        win32.ProcessBasicInformation: 48,
     }
     assert {s: ctypes.sizeof(s) for s in sizes} == sizes
     assert win32.JobAccounting.ActiveProcesses.offset == 40
-    assert win32.ProcessEntry32.th32ParentProcessID.offset == 32
+    assert win32.SystemProcessInformation.CreateTime.offset == 32
+    assert win32.SystemProcessInformation.UniqueProcessId.offset == 80
+    assert win32.SystemProcessInformation.InheritedFromUniqueProcessId.offset == 88
+    assert win32.ProcessBasicInformation.InheritedFromUniqueProcessId.offset == 40
 
 
 def test_protocols(jobs: WindowsJobProbe, driver: WindowsProcessDriver) -> None:
@@ -259,7 +266,7 @@ def test_launch_joins_the_job_before_it_runs(
     assert driver.is_alive(process)
     assert not driver.is_drained(process)
     assert driver.exit_status(process) is None
-    assert len(host.open_handles()) == 2
+    assert len(host.open_handles()) == 3
 
 
 def test_popen_gets_argv_and_a_minimal_environment(
@@ -519,63 +526,107 @@ def test_a_breached_workload_does_not_fail_the_sweep_for_others(
     driver.finalize(healthy)
 
 
-def test_an_endless_chain_of_escapes_is_not_a_release(
-    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    process = driver.launch("w1", SPEC)
-    host.exit(process.pid)
-    chain = [process.pid]
-    parents = host.api.process_parents
+def during(host: FakeWindows, call: str, action: Callable[[], object], nth: int = 1) -> None:
+    """Let something happen once, right before the ``nth`` next library call of that name."""
+    left = nth
 
-    def racing() -> dict[int, int]:
-        chain.append(host.fork(chain[-1], escapes=True).pid)
-        seen = parents()
-        host.exit(chain[-1])
-        return seen
+    def meanwhile(name: str) -> None:
+        nonlocal left
+        left -= name == call
+        if left == 0:
+            left = -1
+            action()
 
-    monkeypatch.setattr(host.api, "process_parents", racing)
-    with pytest.raises(DriverError, match="keeps starting processes"):
-        driver.is_drained(process)
+    host.meanwhile = meanwhile
 
 
-def after_the_process_list(
+def around_the_list(
     host: FakeWindows,
-    monkeypatch: pytest.MonkeyPatch,
-    before: Callable[[], object],
-    after: Callable[[], object],
+    before: Callable[[], object] = lambda: None,
+    after: Callable[[], object] = lambda: None,
 ) -> None:
     """Let something happen right before and right after the next process list is taken."""
-    parents = host.api.process_parents
 
-    def racing() -> dict[int, int]:
-        monkeypatch.setattr(host.api, "process_parents", parents)
+    def follow() -> None:
         before()
-        seen = parents()
-        after()
-        return seen
 
-    monkeypatch.setattr(host.api, "process_parents", racing)
+        def meanwhile(_name: str) -> None:
+            host.meanwhile = lambda _: None
+            after()
+
+        host.meanwhile = meanwhile
+
+    during(host, "NtQuerySystemInformation", follow)
 
 
-@pytest.mark.parametrize("assignable", [False, True])
-def test_a_stray_that_ends_before_it_is_opened_is_a_breach(
-    host: FakeWindows,
-    driver: WindowsProcessDriver,
-    monkeypatch: pytest.MonkeyPatch,
-    assignable: bool,
+def healthy(host: FakeWindows, driver: WindowsProcessDriver, process: ProcessIdentity) -> None:
+    """The scope was not breached: once ended it is released, and nothing stays open."""
+    assert driver.jobs._scopes[process.cgroup_path].breach is None
+    driver.kill(process)
+    assert driver.is_drained(process)
+    driver.finalize(process)
+    assert not host.open_handles()
+
+
+def test_a_chain_of_escapes_that_outruns_every_look_is_not_a_release(
+    host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
     process = driver.launch("w1", SPEC)
-    child = host.fork(process.pid, escapes=True)
-    grandchild = host.fork(child.pid, escapes=True, unassignable=not assignable)
+    chain = [process.pid]
+
+    def move_on(name: str) -> None:
+        if name == "NtQuerySystemInformation":
+            chain.append(host.fork(chain[-1], escapes=True).pid)
+        elif name == "AssignProcessToJobObject":
+            host.exit(chain[-1])
+
     host.exit(process.pid)
-    after_the_process_list(host, monkeypatch, lambda: None, lambda: host.vanish(child.pid))
+    host.meanwhile = move_on
+    breached(driver, process)
+
+
+def test_starting_processes_faster_than_they_are_ended_is_an_error(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    chain = [process.pid]
+
+    def move_on(name: str) -> None:
+        if name == "TerminateJobObject":
+            chain.append(host.fork(chain[-1], escapes=True).pid)
+
+    host.meanwhile = move_on
+    with pytest.raises(DriverError, match="keeps starting processes"):
+        driver.kill(process)
+    host.meanwhile = lambda _: None
+    healthy(host, driver, process)
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_a_stray_that_ends_before_it_is_opened_is_a_breach(
+    host: FakeWindows, driver: WindowsProcessDriver, reuse: bool
+) -> None:
+    """Nothing is done to its child, which can no longer be told from a stranger."""
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid, escapes=True)
+    grandchild = host.fork(child.pid, escapes=True)
+    host.exit(process.pid)
+    strangers = []
+
+    def end() -> None:
+        host.vanish(child.pid)
+        if reuse:
+            strangers.append(host.spawn(pid=child.pid))
+            strangers.append(host.fork(child.pid))
+
+    around_the_list(host, after=end)
     assert not driver.is_drained(process)
     breached(driver, process)
-    assert grandchild.exit_code == (1 if assignable else None)
+    assert [p.exit_code for p in (grandchild, *strangers)] == [None] * (1 + len(strangers))
 
 
 def test_a_vanished_stray_is_a_breach_even_if_nothing_else_is_seen(
-    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+    host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
     process = driver.launch("w1", SPEC)
     child = host.fork(process.pid, escapes=True)
@@ -583,16 +634,13 @@ def test_a_vanished_stray_is_a_breach_even_if_nothing_else_is_seen(
     unseen = host.fork(between.pid, escapes=True)
     host.vanish(between.pid)
     host.exit(process.pid)
-    after_the_process_list(host, monkeypatch, lambda: None, lambda: host.vanish(child.pid))
+    around_the_list(host, after=lambda: host.vanish(child.pid))
     breached(driver, process)
     assert unseen.exit_code is None
 
 
 def test_short_lived_children_in_the_job_are_no_breach(
-    host: FakeWindows,
-    driver: WindowsProcessDriver,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+    host: FakeWindows, driver: WindowsProcessDriver, caplog: pytest.LogCaptureFixture
 ) -> None:
     process = driver.launch("w1", SPEC)
     children: list[Any] = []
@@ -601,55 +649,421 @@ def test_short_lived_children_in_the_job_are_no_breach(
         for child in children[:2]:
             host.vanish(child.pid)
 
-    after_the_process_list(
-        host,
-        monkeypatch,
-        lambda: children.extend(host.fork(process.pid) for _ in range(3)),
-        end_two,
+    around_the_list(
+        host, lambda: children.extend(host.fork(process.pid) for _ in range(3)), end_two
     )
     assert not driver.is_drained(process)
-    driver.kill(process)
-    assert driver.is_drained(process)
-    driver.finalize(process)
-    assert not host.open_handles()
+    healthy(host, driver, process)
     assert not caplog.records
 
 
+@pytest.mark.parametrize("ends", [False, True])
+@pytest.mark.parametrize("listed", [False, True])
 def test_a_vanished_stray_is_not_mistaken_for_a_child_in_the_job(
-    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+    host: FakeWindows, driver: WindowsProcessDriver, listed: bool, ends: bool
 ) -> None:
+    """Whatever else joins the job during the look, and whether that has ended by then."""
     process = driver.launch("w1", SPEC)
     stray = host.fork(process.pid, escapes=True)
-    after_the_process_list(
-        host,
-        monkeypatch,
-        lambda: host.fork(process.pid),
-        lambda: host.vanish(stray.pid),
-    )
+
+    def start() -> None:
+        child = host.fork(process.pid)
+        if ends:
+            host.vanish(child.pid)
+
+    def after() -> None:
+        if not listed:
+            start()
+        host.vanish(stray.pid)
+
+    around_the_list(host, start if listed else lambda: None, after)
     assert not driver.is_drained(process)
     breached(driver, process)
 
 
-def test_an_escaped_child_of_a_process_that_just_left_the_job_is_found(
-    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+def test_a_child_whose_notification_is_lost_is_recognised_by_its_job(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    job = host.jobs[job_name(process.cgroup_path)]
+
+    def silently() -> None:
+        job.pids.append(host.spawn(parent=process.pid).pid)
+
+    around_the_list(host, silently)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+@pytest.mark.parametrize("step", ["OpenProcess", "AssignProcessToJobObject"])
+def test_a_stray_that_ends_before_it_is_contained_is_a_breach(
+    host: FakeWindows, driver: WindowsProcessDriver, step: str
+) -> None:
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid, escapes=True)
+    grandchild = host.fork(child.pid, escapes=True, unassignable=True)
+    during(
+        host,
+        "IsProcessInJob",
+        lambda: during(host, step, lambda: host.exit(child.pid)),
+    )
+    assert not driver.is_drained(process)
+    assert f"process {child.pid} " in str(driver.jobs._scopes[process.cgroup_path].breach)
+    host.exit(grandchild.pid)
+    breached(driver, process)
+
+
+def test_a_pid_reused_before_it_is_opened_does_not_lead_to_a_stranger(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stray = host.fork(process.pid, escapes=True)
+    strangers: list[Any] = []
+
+    def reuse() -> None:
+        host.vanish(stray.pid)
+        strangers.append(host.spawn(pid=stray.pid, parent=4))
+
+    during(host, "OpenProcess", reuse)
+    breached(driver, process)
+    assert strangers[0].exit_code is None
+    assert strangers[0].pid not in host.jobs[job_name(process.cgroup_path)].pids
+
+
+def test_a_pid_reused_inside_the_job_does_not_hide_the_stray_that_had_it(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stray = host.fork(process.pid, escapes=True)
+
+    def reuse() -> None:
+        host.vanish(stray.pid)
+        host.fork(process.pid, pid=stray.pid)
+
+    during(host, "OpenProcess", reuse)
+    breached(driver, process)
+
+
+@pytest.mark.parametrize("holder_ends", [False, True])
+def test_the_children_of_whoever_gets_a_pid_of_the_job_are_left_alone(
+    host: FakeWindows, driver: WindowsProcessDriver, holder_ends: bool
+) -> None:
+    """With the holder gone nobody can tell whose child it is: a breach, but no kill."""
+    process = driver.launch("w1", SPEC)
+    worker = host.fork(process.pid)
+    host.vanish(worker.pid)
+    holder = host.spawn(pid=worker.pid, parent=4)
+    child = host.fork(holder.pid)
+    if holder_ends:
+        host.vanish(holder.pid)
+    assert not driver.is_drained(process)
+    if holder_ends:
+        breached(driver, process)
+    else:
+        healthy(host, driver, process)
+        assert holder.exit_code is None
+    assert child.exit_code is None
+
+
+def test_a_pid_of_the_job_reused_by_a_system_process_fails_no_sweep(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    worker = host.fork(process.pid)
+    host.vanish(worker.pid)
+    host.spawn(pid=worker.pid, parent=4, denied=True)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+def test_an_older_process_whose_parent_had_the_pid_of_a_member_is_no_breach(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    launcher = host.spawn(parent=4)
+    older = host.fork(launcher.pid)
+    host.vanish(launcher.pid)
+    process = driver.launch("w1", SPEC)
+    member = host.fork(process.pid, pid=launcher.pid)
+    around_the_list(host, after=lambda: host.vanish(older.pid))
+    assert not driver.is_drained(process)
+    assert member.pid in driver.jobs._scopes[process.cgroup_path].members
+    healthy(host, driver, process)
+
+
+def test_a_process_once_known_as_a_stranger_stays_one(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    launcher = host.spawn(parent=4)
+    orphan = host.fork(launcher.pid)
+    host.vanish(launcher.pid)
+    assert not driver.is_drained(process)
+    host.fork(process.pid, pid=launcher.pid)
+    host.vanish(launcher.pid)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert orphan.exit_code is None
+
+
+@pytest.mark.parametrize("escapes", [False, True])
+@pytest.mark.parametrize(
+    ("step", "code"),
+    [
+        ("GetProcessTimes", 31),
+        ("NtQueryInformationProcess", 0xC0000001),
+        ("IsProcessInJob", 31),
+        ("OpenProcess", 1450),
+        ("GetQueuedCompletionStatus", 31),
+    ],
+)
+def test_a_failed_look_forgets_nothing(
+    host: FakeWindows, driver: WindowsProcessDriver, step: str, code: int, escapes: bool
+) -> None:
+    """A child seen by a look that failed, and gone by the next: breach only if it escaped."""
+    process = driver.launch("w1", SPEC)
+    children: list[Any] = []
+    around_the_list(
+        host,
+        lambda: children.append(host.fork(process.pid, escapes=escapes)),
+        lambda: host.fail.update({step: code}),
+    )
+    with suppress(DriverError):
+        driver.is_drained(process)
+    host.fail.clear()
+    assert driver.jobs._scopes[process.cgroup_path].breach is None
+    if children[0] not in host.handles.values():
+        host.vanish(children[0].pid)
+    host.exit(process.pid)
+    if escapes:
+        breached(driver, process)
+    else:
+        healthy(host, driver, process)
+
+
+def test_a_transient_failure_to_ask_for_the_job_is_no_breach(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    host.fork(process.pid)
+    host.fail["IsProcessInJob"] = 31
+    with pytest.raises(DriverError, match="error 31"):
+        driver.is_drained(process)
+    host.fail.clear()
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+@pytest.mark.parametrize("step", ["OpenProcess", "IsProcessInJob"])
+def test_an_escaped_child_of_a_process_that_just_left_the_job_is_not_a_release(
+    host: FakeWindows, driver: WindowsProcessDriver, step: str
 ) -> None:
     process = driver.launch("w1", SPEC)
     worker = host.fork(process.pid)
     child = host.fork(worker.pid, escapes=True)
-    listed = host.api.job_pids
-
-    def racing(job: int) -> tuple[int, ...]:
-        monkeypatch.setattr(host.api, "job_pids", listed)
-        pids = listed(job)
-        host.vanish(worker.pid)
-        return pids
-
-    monkeypatch.setattr(host.api, "job_pids", racing)
+    during(host, step, lambda: host.exit(worker.pid) if step[0] == "I" else host.vanish(worker.pid))
     assert not driver.is_drained(process)
-    assert child.pid in host.jobs[job_name(process.cgroup_path)].pids
+    breached(driver, process)
+    assert child.exit_code is None
 
 
-@pytest.mark.parametrize("step", ["GetProcessTimes", "IsProcessInJob"])
+def test_what_starts_after_the_list_was_taken_is_not_overlooked(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """The last process of the job starts another one outside it and ends during the look."""
+    process = driver.launch("w1", SPEC)
+    late: list[Any] = []
+
+    def hand_over() -> None:
+        late.append(host.fork(process.pid, escapes=True))
+        host.exit(process.pid)
+
+    around_the_list(host, after=hand_over)
+    assert not driver.is_drained(process)
+    assert not driver.is_drained(process)
+    assert late[0].pid in host.jobs[job_name(process.cgroup_path)].pids
+    healthy(host, driver, process)
+
+
+def test_a_process_that_joins_and_ends_during_a_look_is_followed_up_by_the_next(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    late: list[Any] = []
+
+    def hand_over() -> None:
+        worker = host.fork(process.pid)
+        late.append(host.fork(worker.pid, escapes=True))
+        host.vanish(worker.pid)
+
+    around_the_list(host, after=hand_over)
+    assert not driver.is_drained(process)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert late[0].exit_code is None
+
+
+def test_who_joined_is_not_asked_again_when_a_look_is_resumed(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stray = host.fork(process.pid, escapes=True)
+    host.fail["OpenProcess"] = 1450
+    with pytest.raises(DriverError, match="error 1450"):
+        driver.is_drained(process)
+    host.fail.clear()
+    host.vanish(stray.pid)
+    host.fork(process.pid, pid=stray.pid)
+    assert not driver.is_drained(process)
+    breached(driver, process)
+
+
+def test_what_a_process_put_into_the_job_by_others_started_is_ours(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    started: list[Any] = []
+
+    def start() -> None:
+        guest = host.spawn(parent=4)
+        host.jobs[job_name(process.cgroup_path)].add(guest.pid)
+        started.extend((guest, host.fork(guest.pid, escapes=True)))
+
+    def end() -> None:
+        for process in started:
+            host.vanish(process.pid)
+
+    around_the_list(host, start, end)
+    assert not driver.is_drained(process)
+    breached(driver, process)
+
+
+class Race:
+    """Random processes that come and go before any library call, and what is true of them.
+
+    ``lost`` is set by what no process list can show: an escaped process that started
+    another one and ended without ever being listed, or a PID that passed from one process
+    to another between two readings of the port.
+    """
+
+    def __init__(self, steps: list[tuple[int, str, int, bool]]) -> None:
+        self.host = FakeWindows()
+        self.jobs = WindowsJobProbe(self.host.api, boot_id=WIN_BOOT)
+        self.driver = make_driver(self.host, self.jobs)
+        self.process = self.driver.launch("w1", SPEC)
+        self.root = self.host.processes[self.process.pid]
+        self.ours = [self.root]
+        self.strangers = [self.host.spawn(parent=4)]
+        self.listed: set[int] = set()
+        self.free: list[tuple[int, int]] = []
+        self.readings = 0
+        self.previous = ""
+        self.steps = list(steps)
+        self.wait = self.steps[0][0] if self.steps else 0
+        self.lost = self.escaped = self.reused = False
+
+    def inside(self, process: Any) -> bool:
+        job = self.host.jobs[job_name(self.process.cgroup_path)]
+        return process.exit_code is None and process.pid in job.pids
+
+    def before(self, name: str) -> None:
+        self.host.fail.clear()
+        port = "GetQueuedCompletionStatus"
+        self.readings += name == port != self.previous
+        self.previous = name
+        while self.steps and self.wait == 0:
+            _, kind, index, flag = self.steps.pop(0)
+            getattr(self, kind)(name, index, flag)
+            self.wait = self.steps[0][0] if self.steps else 0
+        self.wait -= 1
+        if name == "NtQuerySystemInformation":
+            alive = (p for p in self.host.processes.values() if p.exit_code is None)
+            self.listed.update(p.created for p in alive)
+
+    def pick(self, group: list[Any], index: int) -> Any:
+        alive = [p for p in group if p.exit_code is None]
+        return alive[index % len(alive)] if alive else None
+
+    def start(self, group: list[Any], index: int, *, escapes: bool, reuse: bool) -> None:
+        parent = self.pick(group, index)
+        if parent is None:
+            return
+        pid, freed = self.free.pop(0) if reuse and self.free else (None, -1)
+        self.reused |= pid is not None
+        self.lost |= freed == self.readings
+        inside = self.inside(parent)
+        group.append(self.host.fork(parent.pid, escapes=escapes, pid=pid))
+        self.escaped |= inside and escapes
+
+    def fork(self, _name: str, index: int, reuse: bool) -> None:
+        self.start(self.ours, index, escapes=False, reuse=reuse)
+
+    def escape(self, _name: str, index: int, reuse: bool) -> None:
+        self.start(self.ours, index, escapes=True, reuse=reuse)
+
+    def stranger(self, _name: str, index: int, reuse: bool) -> None:
+        self.start(self.strangers, index, escapes=False, reuse=reuse)
+
+    def end(self, _name: str, index: int, foreign: bool) -> None:
+        process = self.pick(self.strangers if foreign else self.ours, index)
+        if process is None:
+            return
+        unseen = process.created not in self.listed and not foreign and not self.inside(process)
+        self.lost |= unseen and any(p.parent == process.pid for p in self.ours)
+        self.host.exit(process.pid)
+        if process is not self.root and process not in self.host.handles.values():
+            del self.host.processes[process.pid]
+            self.free.append((process.pid, self.readings))
+
+    def fault(self, name: str, _index: int, _flag: bool) -> None:
+        if name not in {"CloseHandle", "AssignProcessToJobObject"}:
+            self.host.fail[name] = 0xC0000001 if name.startswith("Nt") else 31
+
+    def look(self) -> ScopeState | None:
+        self.host.meanwhile = self.before
+        try:
+            return self.jobs.scope_state(self.process.cgroup_path)
+        except ProbeError:
+            return None
+        finally:
+            self.host.meanwhile = lambda _: None
+            self.host.fail.clear()
+
+
+STEP = st.tuples(
+    st.sampled_from([0, 0, 0, 1, 2, 5, 9]),
+    st.sampled_from(["fork", "fork", "escape", "end", "end", "end", "stranger", "fault"]),
+    st.integers(0, 5),
+    st.booleans(),
+)
+
+
+@settings(max_examples=400, deadline=None)
+@given(steps=st.lists(STEP, min_size=5, max_size=30), kill=st.booleans())
+def test_no_interleaving_releases_a_running_scope_or_touches_a_stranger(
+    steps: list[tuple[int, str, int, bool]], kill: bool
+) -> None:
+    race = Race(steps)
+    for _ in range(6):
+        state = race.look()
+        if state is ScopeState.RELEASED and not race.lost:
+            assert race.pick(race.ours, 0) is None
+        if kill:
+            with suppress(DriverError):
+                race.driver.kill(race.process)
+        assert not any(race.inside(p) for p in race.strangers)
+        assert all(p.exit_code in (None, 0) for p in race.strangers)
+    breach = race.jobs._scopes[race.process.cgroup_path].breach
+    if not race.escaped and not race.reused:
+        assert breach is None
+        for process in list(race.ours):
+            if process.exit_code is None:
+                race.host.exit(process.pid)
+        assert race.driver.is_drained(race.process)
+        race.driver.finalize(race.process)
+        assert not race.host.open_handles()
+
+
+@pytest.mark.parametrize("step", ["GetProcessTimes", "IsProcessInJob", "NtQueryInformationProcess"])
 @pytest.mark.parametrize("escapes", [False, True])
 def test_failed_looks_leak_no_handles(
     host: FakeWindows, driver: WindowsProcessDriver, step: str, escapes: bool
@@ -673,8 +1087,7 @@ def test_finalize_reaps_the_child_of_a_job_that_is_already_closed(
 ) -> None:
     process = driver.launch("w1", SPEC)
     held = driver.jobs._scopes.pop(process.cgroup_path)
-    for handle in (held.job, *held.members.values()):
-        host.api.close(handle)
+    held.close()
     driver.finalize(process)
     assert not driver._children
 
@@ -683,9 +1096,32 @@ def test_an_incomplete_process_list_is_an_error(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
     process = driver.launch("w1", SPEC)
-    host.fail["Process32NextW"] = 8
-    with pytest.raises(DriverError):
+    host.fail["NtQuerySystemInformation"] = 0xC0000022
+    with pytest.raises(DriverError, match=r"NtQuerySystemInformation failed \(error 5\)"):
         driver.is_drained(process)
+
+
+def test_the_process_list_grows_with_the_system(host: FakeWindows) -> None:
+    host.list_growth = 3 * win32.PROCESS_LIST_BYTES
+    child = host.spawn(parent=host.own.pid)
+    assert win32.ProcessEntry(child.pid, host.own.pid, child.created) in host.api.processes()
+    assert host.calls.count("NtQuerySystemInformation") == 2
+    host.list_growth = win32.PROCESS_LIST_LIMIT
+    with pytest.raises(Win32Error, match="error 122"):
+        host.api.processes()
+
+
+@pytest.mark.parametrize("step", ["CreateIoCompletionPort", "SetInformationJobObject"])
+def test_a_job_that_cannot_report_is_not_used(
+    host: FakeWindows, driver: WindowsProcessDriver, step: str
+) -> None:
+    driver.jobs.guard()
+    during(host, step, lambda: host.fail.update({step: 8}), nth=1 if step[0] == "C" else 2)
+    with pytest.raises(LaunchRejected, match="error 8"):
+        driver.launch("w1", SPEC)
+    assert not host.processes
+    assert not host.open_handles()
+    assert not host.workload_jobs()
 
 
 @pytest.mark.parametrize("name", ["run.bat", "C:\\x\\Run.CMD", "run.cmd. .", "run.bat "])
@@ -1074,8 +1510,8 @@ def _tree(driver: WindowsProcessDriver, tmp_path: Path) -> tuple[ProcessIdentity
 
     def found() -> object:
         text = note.read_text() if note.exists() else None
-        parents = driver.jobs.api.process_parents()
-        return {"child": text, "job": driver.jobs.api.job_pids(job), "parents": parents}
+        listed = driver.jobs.api.processes()
+        return {"child": text, "job": driver.jobs.api.job_pids(job), "processes": listed}
 
     _until(inside, found)
     return process, driver.jobs.api.job_pids(job)
@@ -1090,8 +1526,8 @@ def test_real_job_contains_measures_and_ends_the_tree(
     scope = process.cgroup_path
     assert process.pid in pids
     assert len(pids) >= 2
-    job = real.jobs._scopes[scope].job
-    assert real.jobs.api.job_total(job) >= len(pids)
+    assert not real.is_drained(process)
+    assert set(pids) <= set(real.jobs._scopes[scope].members)
     assert real.jobs._scopes[scope].breach is None
     assert {real.jobs.group_of_pid(pid) for pid in pids} == {scope}
     assert real.jobs.group_of_pid(os.getpid()) == UNMANAGED_GROUP
@@ -1104,14 +1540,34 @@ def test_real_job_contains_measures_and_ends_the_tree(
 
 
 @windows_only
+def test_real_process_list_agrees_with_the_handles() -> None:
+    api = Kernel32()
+    listed = {entry.pid: entry for entry in api.processes()}
+    entry = listed[os.getpid()]
+    assert entry.created == api.created_at(api.current_process())
+    assert entry.parent == api.parent_of(api.current_process()) == os.getppid()
+
+
+@windows_only
+@contained
+def test_real_short_lived_children_in_the_job_are_no_breach(real: WindowsProcessDriver) -> None:
+    script = (
+        "import subprocess, sys\nfor _ in range(20): subprocess.run([sys.executable, '-c', ''])"
+    )
+    process = real.launch("w1", LaunchSpec(argv=(sys.executable, "-c", script)))
+    _until(lambda: real.is_drained(process), timeout_s=60)
+    assert real.jobs._scopes[process.cgroup_path].breach is None
+    real.finalize(process)
+
+
+@windows_only
 @contained
 def test_real_tree_dies_with_the_last_job_handle(
     real: WindowsProcessDriver, tmp_path: Path
 ) -> None:
     process, pids = _tree(real, tmp_path)
     held = real.jobs._scopes.pop(process.cgroup_path)
-    for handle in (held.job, *held.members.values()):
-        real.jobs.api.close(handle)
+    held.close()
     _until(lambda: all(_gone(real.jobs.api, pid) for pid in pids), lambda: pids)
     real.finalize(process)
     assert not real._children

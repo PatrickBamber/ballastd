@@ -27,6 +27,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - The `process` driver runs every workload in a Job Object. Stop and evict end
     the whole job, and workloads end when the daemon exits, even if it crashes during
     a launch. `.bat` and `.cmd` files are refused.
+  - What a packaged program starts outside its job is found and put into it, going by the
+    job's own notifications and process creation times, so a reused PID never leads to
+    another program's process. If that fails, the workload stays charged until the daemon
+    is restarted. This part has only been tested against simulated Win32 calls so far.
   - The `process` driver is refused if ballastd runs on the Microsoft Store's Python,
     whose children Windows keeps out of Job Objects; `doctor` fails there. Use a Python
     from python.org or uv.

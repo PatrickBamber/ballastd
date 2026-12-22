@@ -286,9 +286,19 @@ def test_documented_tunnel_proxy_uses_only_the_typed_token(
 
 @pytest.mark.parametrize(
     "source",
-    ["scripts/check_release_package.py", "tests/test_plugins.py", "tests/test_release_package.py"],
+    [
+        "scripts/check_release_package.py",
+        "src/ballastd/drivers/windows_process.py",
+        "src/ballastd/probes/windows_jobs.py",
+        "src/ballastd/probes/windows_scope.py",
+        "src/ballastd/win32.py",
+        "tests/test_plugins.py",
+        "tests/test_release_package.py",
+        "tests/test_windows_process.py",
+        "tests/windows_fakes.py",
+    ],
 )
-def test_plugin_and_release_sources_have_no_comments(source: str) -> None:
+def test_sources_that_explain_themselves_in_docstrings_have_no_comments(source: str) -> None:
     with (ROOT / source).open("rb") as handle:
         comments = [t for t in tokenize.tokenize(handle.readline) if t.type == tokenize.COMMENT]
     assert [t.string for t in comments if not (t.start[0] == 1 and t.string[:2] == "#!")] == []
@@ -331,6 +341,22 @@ def test_skill_covers_every_tool_with_valid_arguments(skill: Path) -> None:
         "renew_reservation",
         "release_reservation",
     } <= {call["tool"] for call in calls}
+
+
+@pytest.mark.parametrize("skill", SKILLS, ids=["claude-code", "chatgpt"])
+def test_skill_limits_evictions_to_what_the_user_approved(skill: Path) -> None:
+    calls = [json.loads(block) for block in fenced(skill, "json")]
+    assert any(call["arguments"].get("approved_victims") for call in calls)
+    text = skill.read_text("utf-8")
+    assert "`approved_victims`" in text
+    assert "`eviction_not_approved`" in text
+
+
+def test_llms_txt_covers_every_platform_in_its_install_heading() -> None:
+    text = (ROOT / "llms.txt").read_text("utf-8")
+    (heading,) = re.findall(r"^## Install.*$", text, re.MULTILINE)
+    for name in ("Linux", "macOS", "Windows", "Python 3.11+"):
+        assert name in heading
 
 
 def test_docs_examples_are_valid() -> None:
