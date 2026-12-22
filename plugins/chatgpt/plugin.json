@@ -1,0 +1,34 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ballastd",
+  "version": "0.2.0",
+  "description": "Check memory headroom, plan admission, and hold leases or reservations for heavy local AI workloads through the ballastd daemon.",
+  "author": {
+    "name": "ballastd contributors",
+    "url": "https://github.com/PatrickBamber/ballastd"
+  },
+  "homepage": "https://github.com/PatrickBamber/ballastd",
+  "repository": "https://github.com/PatrickBamber/ballastd",
+  "license": "Apache-2.0",
+  "keywords": ["memory", "gpu", "vram", "unified-memory", "local-ai", "resource-manager", "mcp"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "ballastd",
+        "shortDescription": "Memory admission for heavy local AI workloads",
+        "longDescription": "Lets ChatGPT and Codex check the memory pools of a machine that runs the ballastd daemon, plan whether a workload fits, and hold leases or memory reservations while it runs. Requires the ballast command and a running ballastd daemon.",
+        "developerName": "ballastd contributors",
+        "category": "Developer Tools",
+        "capabilities": ["Read", "Write"],
+        "websiteURL": "https://github.com/PatrickBamber/ballastd",
+        "defaultPrompt": [
+          "Use ballastd to show how much memory is free for a new model.",
+          "Use ballastd to reserve 12GiB while I run a benchmark."
+        ],
+        "brandColor": "#2DD4BF",
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/icon.png"
+      }
+    }
+  }
+}

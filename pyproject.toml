@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.24"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -11,9 +11,26 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 authors = [{ name = "ballastd contributors" }]
+keywords = [
+    "admission-control",
+    "agents",
+    "cgroup",
+    "gpu",
+    "llm",
+    "local-ai",
+    "mcp",
+    "memory",
+    "resource-manager",
+    "unified-memory",
+    "vram",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
-    "License :: OSI Approved :: Apache Software License",
+    "Environment :: Console",
+    "Environment :: No Input/Output (Daemon)",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
     # The daemon and the `ballast` client (remote --url commands, init, doctor, mcp config)
     # run on Linux, macOS and Windows.
     "Operating System :: POSIX :: Linux",
@@ -22,6 +39,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: System :: Systems Administration",
     "Typing :: Typed",
 ]
 dependencies = [
@@ -43,6 +62,8 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/PatrickBamber/ballastd"
 Repository = "https://github.com/PatrickBamber/ballastd"
+Documentation = "https://github.com/PatrickBamber/ballastd#readme"
+Changelog = "https://github.com/PatrickBamber/ballastd/blob/main/CHANGELOG.md"
 Issues = "https://github.com/PatrickBamber/ballastd/issues"
 
 [project.scripts]
@@ -51,6 +72,25 @@ ballastd = "ballastd.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ballastd"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/ballastd",
+    "/tests",
+    "/docs",
+    "/formal",
+    "/plugins",
+    "/scripts",
+    "/AGENTS.md",
+    "/CHANGELOG.md",
+    "/CONTRIBUTING.md",
+    "/LICENSE",
+    "/NOTICE",
+    "/README.md",
+    "/SCOPE.md",
+    "/SECURITY.md",
+    "/llms.txt",
+]
 
 # --------------------------------------------------------------------------
 # Tooling
@@ -85,6 +125,8 @@ ignore = [
 "tests/test_windows_process.py" = ["S603"]
 # Click commands receive one positional parameter per CLI option.
 "src/ballastd/cli.py" = ["PLR0917"]
+"scripts/check_release_package.py" = ["S603"]
+"tests/test_plugins.py" = ["S103", "S105", "S603"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
@@ -93,7 +135,7 @@ ban-relative-imports = "all"
 python_version = "3.11"
 strict = true
 warn_unreachable = true
-files = ["src", "tests"]
+files = ["src", "tests", "scripts"]
 plugins = ["pydantic.mypy"]
 
 [tool.pydantic-mypy]

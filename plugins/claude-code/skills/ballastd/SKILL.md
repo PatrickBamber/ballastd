@@ -1,0 +1,136 @@
+---
+name: ballastd
+description: Coordinate memory-heavy local AI work through the ballastd daemon. Use before starting, switching or stopping a local model, speech service, render, fine-tune or benchmark that needs gigabytes of RAM or VRAM, when asked whether something fits in memory, or when leases or memory reservations must be renewed or released.
+---
+
+# Memory admission with ballastd
+
+ballastd tracks the memory pools of one machine and decides what may run in
+them. Ask it before you use gigabytes of memory, hold a lease or a reservation
+while you use them, and release it afterwards.
+
+## Pick the right tool
+
+| Situation | Tools |
+| --- | --- |
+| "How much memory is free?" | `get_status` |
+| Start a workload that has a ballastd profile | `plan_workload`, `acquire_lease`, `release_lease` |
+| Run something ballastd does not launch (render, benchmark, training script) | `reserve_memory`, `renew_reservation`, `release_reservation` |
+| See who holds memory outside workloads | `list_reservations` |
+| Admission fails for no clear reason, or the host looks unhealthy | `doctor` |
+| Tear everything down | `drain`, only when the user asks for it |
+
+Choose one `owner` per task, such as `claude-render-42`, and use it in every
+call. It starts with a lowercase letter or digit, may contain `a-z 0-9 . _ : -`,
+and is at most 63 characters long. Only the same owner can renew or release.
+
+## Inspect headroom
+
+Call `get_status` and read each entry of `pools`:
+
+- `admissible_bytes` is the largest new charge that fits without evicting
+  anything. A negative value means the pool is already below its safety floor.
+- `headroom_bytes` is the same figure before the safety floor is subtracted.
+- `reservation_debt_bytes` is memory held for reservations but not used yet.
+
+Do not rely on the figures when `sweep_stale` is true or `last_sweep_error` is
+set. Say so and run `doctor`. When `psi.thrashing` is true, do not start work.
+
+## Run a configured workload
+
+1. Plan. This changes nothing:
+
+   ```json
+   {"tool": "plan_workload", "arguments": {"workload": "coder-llm"}}
+   ```
+
+   If `feasible` is false, report `reasons` and stop. If `needs_eviction` is
+   true, `victims` lists the workloads that would be stopped. Get the user's
+   agreement first unless they already allowed it. Profile names come from the
+   daemon's configuration; no MCP tool lists them, so ask if you do not know one.
+2. Acquire. The call returns once the workload is ready, which can take minutes:
+
+   ```json
+   {"tool": "acquire_lease", "arguments": {"workload": "coder-llm", "owner": "claude-task-1", "ttl_s": 3600, "idle_ttl_s": "never"}}
+   ```
+
+   Keep `lease.lease_id`. `ttl_s` is a hard limit and `idle_ttl_s` a heartbeat
+   timer. Omit them for the profile's defaults, or pass `"never"` for no timer.
+3. If the call times out, do not repeat it at once: the daemon finishes a launch
+   it has begun, and a second call starts a second instance. Look for your
+   `owner` in the `leases` and `workloads` of `get_status` first.
+4. Renew. There is no MCP tool for this. When the lease has an idle timer, reset
+   it from the shell before `idle_ttl_s` runs out, with the same owner:
+
+   ```sh
+   ballast lease renew LEASE_ID --owner claude-task-1
+   ```
+
+   Renewing never extends `ttl_s`, so choose a `ttl_s` that covers the work. The
+   shell command finds a local daemon by itself. For another daemon, add
+   `--url "$BALLASTD_URL"`.
+5. Release, also after a failure. This stops the workload:
+
+   ```json
+   {"tool": "release_lease", "arguments": {"lease_id": "lease-0123abcd", "owner": "claude-task-1"}}
+   ```
+
+## Reserve memory for an external job
+
+For a command you run yourself, prefer the shell wrapper. It reserves, measures,
+renews and releases on its own. Leave out `--no-evict` only if the user accepts
+that other workloads may be stopped:
+
+```sh
+ballast reserve 12GiB --no-evict --label render -- ./render.sh
+```
+
+For a job that something else starts:
+
+1. Reserve before the job allocates. Give exactly one of `size` and `bytes`, and
+   `pool` if the host has more than one:
+
+   ```json
+   {"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "claude-task-1", "label": "render", "ttl_s": 900, "evict": false}}
+   ```
+
+   `evict` defaults to true, which may stop evictable workloads of lower
+   priority. Pass false unless the user accepts that. If the job already runs on
+   the daemon's host, pass its `pid` or `cgroup`, so that memory it already uses
+   is not held twice.
+2. Renew before `ttl_s` runs out (300 seconds if omitted):
+
+   ```json
+   {"tool": "renew_reservation", "arguments": {"reservation_id": "rsv-0123abcd", "owner": "claude-task-1", "ttl_s": 900}}
+   ```
+
+3. Release as soon as the job ends, also after a failure:
+
+   ```json
+   {"tool": "release_reservation", "arguments": {"reservation_id": "rsv-0123abcd", "owner": "claude-task-1"}}
+   ```
+
+## Drain safely
+
+`drain` releases every reservation and stops every leased workload of every
+owner, not just yours. To clean up after yourself, release your own leases and
+reservations instead.
+
+1. Call `get_status` and show the user which leases, workloads and reservations
+   would end.
+2. Continue only after they confirm.
+3. Call it. Add `"close": true` only if the daemon should refuse new work until
+   it is restarted:
+
+   ```json
+   {"tool": "drain", "arguments": {}}
+   ```
+
+4. Check `ok` and report every entry of `errors`. That memory is still charged.
+
+## When a call fails
+
+- The daemon is unreachable: tell the user, and suggest `ballast service status`.
+  Do not start the heavy job without admission.
+- The scope is refused: the token is read-only. Planning and status still work.
+- Memory is refused: report the reason. Never stop processes yourself to make room.

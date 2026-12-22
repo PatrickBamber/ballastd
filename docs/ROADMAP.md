@@ -31,7 +31,9 @@ These rules hold in every phase:
 
 ## Phase A: macOS workload management
 
-Today the macOS daemon runs only the `fake` driver.
+Implemented after v0.2.0. The `process` driver was verified on a MacBook Pro (M2 Pro)
+with macOS 27.2.1. The items below are the original plan; the README's macOS status
+describes what was built.
 
 - **Unified memory probe:** capacity from `sysctl`, availability from `vm_stat`,
   reported as one unified pool.
@@ -50,7 +52,11 @@ adopts or safely stops it; `ballast doctor` passes with the new driver.
 
 ## Phase B: Windows daemon and GPU probes
 
-Today Windows is client only.
+Implemented after v0.2.0. The daemon was verified on Windows 11 with a discrete AMD
+GPU (RX 9070 XT) and standard Python; a discrete NVIDIA GPU is still pending. The
+`process` driver is refused on the Microsoft Store's (MSIX) Python. One item was built
+differently from the plan below: jobs use `KILL_ON_JOB_CLOSE`, so workloads end with the
+daemon instead of surviving its restart.
 
 - **State and locking:** Windows file locking for the state directory, and
   equivalents for the POSIX ownership and permission checks, still failing closed.
@@ -70,8 +76,8 @@ daemon restart, and its measured VRAM matches a known allocation.
 
 ## Phase C: Linux AMD per-process VRAM
 
-Today only the pool's free VRAM is observed on AMD, and a workload's VRAM charge
-stays held in full.
+Implemented after v0.2.0 and covered by fixtures; verification on a real Linux AMD host
+is pending.
 
 - **Primary source:** DRM `fdinfo` (`drm-memory-vram`, `drm-memory-gtt`) of every
   process in the scope. Newer kernel documentation calls `drm-memory-*` a
@@ -88,6 +94,8 @@ run on a Linux AMD host, including a check that ROCm compute allocations appear 
 
 ## Phase D: Local web GUI
 
+Implemented after v0.2.0, served at `/ui`.
+
 - A loopback HUD served by `ballastd`, showing status, each pool's headroom
   breakdown, workloads, leases and reservations.
 - Zero build: static files in the package, with no Node toolchain, CDN or other
@@ -102,6 +110,8 @@ and without tokens, and the page works offline.
 
 ## Phase E: PyPI distribution
 
+The packaging checks exist (`scripts/check_release_package.py`). Nothing is published yet.
+
 - Wheel and sdist checks in CI: metadata, contents (including the GUI files) and a
   build from the sdist. CI already builds both.
 - Install checks in isolated environments with `uv tool install` and `pipx`,
@@ -113,6 +123,9 @@ Exit criteria: the README's install command works on a clean machine from the
 published package.
 
 ## Phase F: Agent plugins and skills
+
+Both plugins exist for local installation, see [PLUGINS.md](PLUGINS.md). The ChatGPT
+steps have not been run.
 
 Packaging around the existing MCP server, with no second implementation of its
 tools:
@@ -129,7 +142,7 @@ releases a lease against a local daemon.
 
 ## Verification matrix
 
-Status after v0.2.0. Update a row only when the check has been run.
+Status on the way to v0.3.0. Update a row only when the check has been run.
 
 - **Verified**: run on that real hardware.
 - **CI only**: covered by fixtures or a simulated host, not run on that hardware.
@@ -139,20 +152,20 @@ Status after v0.2.0. Update a row only when the check has been run.
 | Capability | Linux UMA (NVIDIA GB10) | macOS (Apple Silicon) | Windows 11 (AMD/NVIDIA) | Linux AMD |
 | --- | --- | --- | --- | --- |
 | Client commands | Verified | Verified | CI only | CI only |
-| Daemon, API and leases | Verified, `process` driver | Verified, `fake` driver only | Planned (B) | CI only |
+| Daemon, API and leases | Verified, `process` driver | Verified, `process` driver | Verified, `process` driver, AMD GPU | CI only |
 | Service install and lifecycle | Verified, systemd | Verified, launchd | – | CI only |
-| Real workload launch and verified release | Verified | Planned (A) | Planned (B) | CI only |
-| Host or unified memory probe | Verified | Planned (A) | Planned (B) | CI only |
-| Pool-level GPU memory | – (unified pool) | – (unified pool) | Planned (B) | CI only |
-| Per-process GPU memory | Verified, NVML | Planned (A) | Planned (B) | Planned (C), **hardware unverified** |
+| Real workload launch and verified release | Verified | Verified | Verified, AMD GPU | CI only |
+| Host or unified memory probe | Verified | Verified | Verified | CI only |
+| Pool-level GPU memory | – (unified pool) | – (unified pool) | Verified, AMD; NVIDIA CI only | CI only |
+| Per-process GPU memory | Verified, NVML | – (Metal memory outside RSS stays held) | Verified, AMD; NVIDIA CI only | CI only, **hardware unverified** |
 
 **Linux AMD hardware is unverified throughout.** Nothing in that column has been run
 on a real Linux AMD host. Linux with a discrete NVIDIA GPU has no column of its own:
 it is supported, but so far CI only.
 
-The macOS results are from 21 December 2026 on a MacBook Pro (M2 Pro, 16 GiB) with
-`driver = "fake"`: LaunchAgent install, status and uninstall; live `/health`,
+The macOS service results are from 21 December 2026 on a MacBook Pro (M2 Pro, 16 GiB)
+with `driver = "fake"`: LaunchAgent install, status and uninstall; live `/health`,
 `/status` and `/doctor`; `ballast run`; lease acquire and release over HTTP; and
 read and mutate tokens from a mode 0600 env file, with unauthenticated requests
-refused with 401. The `fake` driver launches no workloads and measures no real
-memory.
+refused with 401. The `process` driver was verified later on the same model with macOS
+27.2.1, and the Windows daemon on Windows 11 with an RX 9070 XT on standard Python.
