@@ -676,14 +676,21 @@ def _make_socket(sock: socket.socket, path: Path, lock_fd: int) -> os.stat_resul
         sock.bind(str(path))
     finally:
         os.umask(old)
+    made = path.lstat()
     try:
-        path.chmod(0o600)
-        made = path.lstat()
         _write_record(lock_fd, _identity(made))
     except BaseException:
-        path.unlink(missing_ok=True)
+        _remove_socket(path, (made.st_dev, made.st_ino))
         raise
     return made
+
+
+def _remove_socket(path: Path, identity: tuple[int, int]) -> None:
+    """Remove a socket that we made, unless something else has its place by now."""
+    with suppress(OSError):
+        st = path.lstat()
+        if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == identity:
+            path.unlink()
 
 
 def _bind_option() -> int:
@@ -720,10 +727,7 @@ class BoundSockets:
             s.close()
         if self.unix is not None:
             unix, self.unix = self.unix, None
-            with suppress(OSError):
-                st = unix.path.lstat()
-                if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == unix.identity:
-                    unix.path.unlink()
+            _remove_socket(unix.path, unix.identity)
             os.close(unix.lock_fd)
 
 

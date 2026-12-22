@@ -2797,28 +2797,78 @@ def test_what_a_launcher_with_the_pid_of_a_listed_stranger_leaves_is_not_touched
     assert not driver.is_drained(process)
 
 
-def test_nobody_new_is_held_while_the_processes_cannot_be_listed(
-    host: FakeWindows, driver: WindowsProcessDriver
+@pytest.mark.parametrize("failing", ["list", "member", "stray"])
+@pytest.mark.parametrize("gone", [False, True])
+def test_looks_that_go_on_failing_do_not_hold_ever_more_processes(
+    host: FakeWindows,
+    driver: WindowsProcessDriver,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+    gone: bool,
 ) -> None:
-    """Who has ended can only be let go after a list, and that may fail for a long time."""
+    """Whatever fails, and whether they end before (``gone``) or after they are held."""
+    monkeypatch.setattr("ballastd.probes.windows_scope._SPARE", 5)
     process = driver.launch("w1", SPEC)
     assert not driver.is_drained(process)
-    host.fail["NtQuerySystemInformation"] = 0xC0000001
+    if failing == "list":
+        host.fail["NtQuerySystemInformation"] = 0xC0000001
+    elif failing == "member":
+        barred = host.fork(process.pid)
+        barred.denied = True
+    else:
+        host.fork(process.pid, escapes=True)
+        host.fail["AssignProcessToJobObject"] = 31
     held: list[int] = []
-    for _ in range(5):
-        for running in (True, False):
-            child = host.fork(process.pid)
-            if not running:
-                host.exit(child.pid)
+    for _ in range(40):
+        child = host.fork(process.pid)
+        if gone:
+            keep = host.OpenProcess(0x1000, False, child.pid)
+            host.exit(child.pid)
         with pytest.raises(DriverError):
             driver.is_drained(process)
+        if gone:
+            host.CloseHandle(keep)
+        else:
+            host.exit(child.pid)
         held.append(len(host.handles))
-    assert held == [held[0]] * 5
+    assert max(held) <= held[0] + 12
     host.fail.clear()
+    if failing == "member":
+        barred.denied = False
     escaped = host.fork(process.pid, escapes=True)
-    assert not driver.is_drained(process)
+    for _ in range(2):
+        assert not driver.is_drained(process)
     healthy(host, driver, process)
     assert escaped.exit_code == 1
+
+
+@pytest.mark.parametrize("failing", ["NtQuerySystemInformation", "AssignProcessToJobObject"])
+def test_what_escaped_from_a_process_that_is_no_longer_held_is_found_all_the_same(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """The next list may only come after the present one was judged."""
+    monkeypatch.setattr("ballastd.probes.windows_scope._SPARE", 0)
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    host.fork(process.pid, escapes=True)
+    host.fail[failing] = 0xC0000001 if failing.startswith("Nt") else 31
+    with pytest.raises(DriverError):
+        driver.is_drained(process)
+    child = host.fork(process.pid)
+    with pytest.raises(DriverError):
+        driver.is_drained(process)
+    assert child in host.handles.values()
+    escaped = host.fork(child.pid, escapes=True)
+    host.exit(child.pid)
+    with pytest.raises(DriverError):
+        driver.is_drained(process)
+    assert child not in host.handles.values()
+    host.fail.clear()
+    for _ in range(3):
+        assert not driver.is_drained(process)
+        for pid in {*host.jobs[job_name(process.cgroup_path)].pids} - {escaped.pid}:
+            host.exit(pid)
+    assert escaped.exit_code is None
 
 
 @pytest.mark.parametrize("reused", ["after the list", "but the list fails", "before the list"])

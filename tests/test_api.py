@@ -673,6 +673,24 @@ def test_a_file_put_in_the_place_of_a_stale_socket_stays(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
+def test_a_file_put_in_the_place_of_a_socket_that_cannot_be_recorded_stays(
+    uds_settings: ServerSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = uds_settings.uds
+    assert path is not None
+
+    def replace(*_: object) -> int:
+        path.unlink()
+        path.write_text("notes")
+        raise OSError(errno.ENOSPC, "no space left on device")
+
+    monkeypatch.setattr(os, "pwrite", replace)
+    with pytest.raises(OSError, match="no space"):
+        bind_sockets(uds_settings)
+    assert path.read_text() == "notes"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
 def test_a_link_is_never_followed_to_a_socket(uds_settings: ServerSettings) -> None:
     path = uds_settings.uds
     assert path is not None
