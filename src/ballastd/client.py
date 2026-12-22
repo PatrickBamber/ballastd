@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import socket
+from copy import copy
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from typing import Any
@@ -100,6 +101,12 @@ class BallastClient:
         self._uds = uds
         self._token = token
         self.timeout = timeout
+
+    def without_token(self) -> BallastClient:
+        """The same endpoint for requests that are not to be authenticated."""
+        other = copy(self)
+        other._token = None
+        return other
 
     @property
     def target(self) -> str:

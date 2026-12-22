@@ -246,7 +246,8 @@ Python. CI tests it against simulated Win32 calls on Linux.
   could not release and then exits 1. `--close` keeps refusing new work (and
   `/ready` reports `admission` not ok) until restart, but only after a clean
   drain: a failed drain leaves the daemon serving. Over HTTP, a daemon whose
-  process ID is not the `expected_pid` in the body refuses.
+  process ID is not the `expected_pid` in the body refuses, and
+  `GET /health?pid=N` tells whether `N` is its process ID (`pid_matches`).
 - MCP server for AI agents: `ballast mcp --transport stdio` (a proxy to the
   daemon), or streamable HTTP served by the daemon at `/mcp`. Tools:
   `get_status`, `plan_workload`, `acquire_lease`, `release_lease`, `doctor`,
