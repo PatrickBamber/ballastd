@@ -417,6 +417,8 @@ class JobScope:
     _foreign: frozenset[int] = frozenset()
     """The PIDs on it of all that were not ours by then, or not for sure."""
     _listing: _Listing | None = None
+    _blind: bool = False
+    """Did the last attempt to list all processes fail?"""
     _retired: list[int] = field(default_factory=list)
     _marks: dict[int, Callable[[], None]] = field(default_factory=dict)
     """What to do once the port has been read up to each mark in it."""
@@ -556,6 +558,13 @@ class JobScope:
         raise ProbeError(f"{self.path} keeps starting processes outside its job object")
 
     def _list(self) -> _Listing:
+        """Take a list, and note first what is needed to judge it.
+
+        If the last attempt failed, it is seen first if there are lists again. Nobody new is
+        held before that, as those that end meanwhile can only be let go after a list.
+        """
+        if self._blind:
+            self.api.processes()
         self.pids()
         self._read_port()
         self._settle(self._ghosts)
@@ -566,7 +575,9 @@ class JobScope:
         )
         clock = self._read_clock(_Clock())
         held = frozenset(member.entry for member in self.members.values())
+        self._blind = True
         shown = self.api.processes()
+        self._blind = False
         dead = frozenset(self._dead.keys() | {self.members[pid].entry for pid in ended})
         return _Listing(
             tuple(entry for entry in shown if entry not in dead),

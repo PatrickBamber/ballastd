@@ -42,7 +42,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
 
@@ -66,6 +66,7 @@ from ballastd.hostsetup import detected_config, render_config
 from ballastd.transientscope import new_unit, scope_prefix, wait_for_scope
 
 if TYPE_CHECKING:
+    from ballastd.api.schemas import DrainResponse
     from ballastd.store import StateStore
 
 # Keep this module importable on every OS (incl. Windows, where there is no ``fcntl``):
@@ -2139,16 +2140,12 @@ def service_install(
 
 
 def _drain_before_uninstall(
-    client: BallastClient, pid: int | None, *, force: bool, as_json: bool
+    drain: Callable[[], DrainResponse], *, force: bool, as_json: bool
 ) -> tuple[dict[str, Any] | None, list[str]]:
-    """``POST /drain`` (closing the daemon to new work); fail closed unless ``force``.
-
-    A daemon with another process ID than ``pid``, if that is known, refuses.
-    """
+    """``POST /drain`` (closing the daemon to new work); fail closed unless ``force``."""
     keep = "the service was left installed; fix it, or pass --force to uninstall anyway"
     try:
-        expected = {} if pid is None else {"expected_pid": pid}
-        data = client.call("POST", "/drain", {"close": True, **expected})
+        report = drain()
     except DaemonUnreachable as exc:
         if not force:
             _fail(EXIT_UNREACHABLE, "drain_failed", f"{exc}; {keep}", as_json=as_json)
@@ -2157,20 +2154,24 @@ def _drain_before_uninstall(
         if not force:
             _fail(_api_exit(exc), exc.code, f"drain failed: {exc.message}; {keep}", as_json=as_json)
         return None, [f"drain failed ({exc.code}: {exc.message}); uninstalled anyway (--force)"]
-    if data.get("errors"):
+    except ConfigError as exc:
+        if not force:
+            _fail(EXIT_FAILED, "drain_failed", f"{exc}; {keep}", as_json=as_json)
+        return None, [f"drain failed ({exc}); uninstalled anyway (--force)"]
+    data = report.model_dump(mode="json")
+    if report.errors or not report.ok:
         if not force:
             if not as_json:
                 click.echo(_human_drain(data), err=True)
             _fail(
                 EXIT_FAILED,
                 "drain_failed",
-                f"{len(data['errors'])} item(s) could not be released; {keep}",
+                f"{len(report.errors)} item(s) could not be released; {keep}",
                 as_json=as_json,
                 details={"drain": data},
             )
         return data, ["drain left items unreleased (see drain.errors); uninstalled anyway"]
-    released = len(data.get("released_leases") or [])
-    reserved = len(data.get("released_reservations") or [])
+    released, reserved = len(report.released_leases), len(report.released_reservations)
     return data, [f"drained first: {released} lease(s) and {reserved} reservation(s) released"]
 
 
@@ -2245,14 +2246,15 @@ def service_uninstall(
                 notes.append(f"drain skipped ({exc}); uninstalled anyway (--force)")
             else:
                 client = _make_client(conn.url, conn.uds, conn.token, timeout, as_json=as_json)
-                drained, notes = _drain_before_uninstall(client, pid, force=force, as_json=as_json)
+                drain = partial(svc.drain_daemon, client, pid)
+                drained, notes = _drain_before_uninstall(drain, force=force, as_json=as_json)
         report = svc.uninstall(
             platform,
             scope,  # type: ignore[arg-type]
             path,
             dry_run=dry_run,
             runner=svc.run_command,
-            drained=drained is not None and not drained.get("errors"),
+            drained=drained is not None and drained["ok"],
         )
     except (svc.ServiceError, PlatformUnsupportedError, OSError) as exc:
         _service_fail(exc, as_json)

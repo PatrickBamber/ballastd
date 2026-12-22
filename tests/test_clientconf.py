@@ -708,6 +708,13 @@ def test_service_install_dry_run_notes_port_drift(
 
 PID = 4242
 CLOSE = {"close": True, "expected_pid": PID}
+ASKED = ("GET", f"/health?pid={PID}", None, None)
+HEALTHY = {"status": "ok", "version": "0", "pid_matches": True}
+
+
+def _runs_the_service(stub: Stub) -> None:
+    stub.routes[("GET", "/health")] = (200, HEALTHY)
+    stub.routes[("POST", "/drain")] = (200, DRAINED)
 
 
 class _Runner:
@@ -782,7 +789,7 @@ def test_uninstall_drains_the_daemon_that_the_installed_service_runs(
 ) -> None:
     """Whatever the terminal is set up for, and wherever another daemon is configured."""
     unit, _ = installed
-    stub.routes[("POST", "/drain")] = (200, DRAINED)
+    _runs_the_service(stub)
     config, tokens = tmp_path / "a $b" / "c%d.toml", tmp_path / 'my "own".env'
     config.parent.mkdir()
     _write(xdg / "ballastd.toml", "[api]\nport = 1\n")
@@ -796,7 +803,7 @@ def test_uninstall_drains_the_daemon_that_the_installed_service_runs(
     monkeypatch.setenv("BALLASTD_TOKEN", TOKEN_M)
     result = _uninstall()
     assert result.exit_code == 0, result.output
-    assert stub.seen == [("POST", "/drain", f"Bearer {SECRET}", CLOSE)]
+    assert stub.seen == [ASKED, ("POST", "/drain", f"Bearer {SECRET}", CLOSE)]
     assert name in result.stderr
     assert TOKEN_M not in result.output
     assert not unit.exists()
@@ -810,14 +817,14 @@ def test_uninstall_takes_a_token_from_elsewhere_if_the_service_has_no_file(
     monkeypatch: pytest.MonkeyPatch,
     given_by: str | None,
 ) -> None:
-    stub.routes[("POST", "/drain")] = (200, DRAINED)
+    _runs_the_service(stub)
     _write(xdg / "ballastd.toml", f"[api]\nport = {stub.port}\n")
     if given_by == "environment":
         monkeypatch.setenv("BALLASTD_MUTATE_TOKEN", TOKEN_M)
     result = _uninstall(*(["--token", TOKEN_M] if given_by == "flag" else []))
     assert result.exit_code == 0, result.output
     sent = None if given_by is None else f"Bearer {TOKEN_M}"
-    assert stub.seen == [("POST", "/drain", sent, CLOSE)]
+    assert stub.seen == [ASKED, ("POST", "/drain", sent, CLOSE)]
 
 
 @pytest.mark.parametrize(
@@ -836,7 +843,7 @@ def test_uninstall_does_not_guess_which_daemon_to_drain(
     installed: tuple[Path, _Runner], xdg: Path, stub: Stub, old: str, new: str
 ) -> None:
     unit, runner = installed
-    stub.routes[("POST", "/drain")] = (200, DRAINED)
+    _runs_the_service(stub)
     _write(xdg / "ballastd.toml", f"[api]\nport = {stub.port}\n")
     _write(xdg / "broken.toml", "[api\n")
     if old:
@@ -881,7 +888,7 @@ def test_uninstall_drains_nothing_for_a_service_that_is_not_running(
 def test_uninstall_sends_a_named_daemon_no_token_of_another_one(
     installed: tuple[Path, _Runner], stub: Stub, monkeypatch: pytest.MonkeyPatch, option: str
 ) -> None:
-    stub.routes[("POST", "/drain")] = (200, DRAINED)
+    _runs_the_service(stub)
     monkeypatch.setenv("BALLAST_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("BALLASTD_TOKEN", TOKEN_M)
     made: list[tuple[str | None, str | None]] = []
@@ -907,6 +914,35 @@ def test_uninstall_by_force_goes_on_if_the_daemon_is_unknown(
     assert any("drain skipped" in note for note in json.loads(result.stdout)["notes"])
     assert stub.seen == []
     assert not unit.exists()
+
+
+@pytest.mark.parametrize("health", [(200, {**HEALTHY, "pid_matches": False}), (200, {}), (404, {})])
+def test_uninstall_gives_no_token_to_another_daemon(
+    installed: tuple[Path, _Runner], xdg: Path, stub: Stub, health: tuple[int, Any]
+) -> None:
+    """The config was edited after the service had been started."""
+    unit, runner = installed
+    _runs_the_service(stub)
+    stub.routes[("GET", "/health")] = health
+    _write(xdg / "ballastd.toml", f"[api]\nport = {stub.port}\n")
+    assert _uninstall("--token", TOKEN_M).exit_code != 0
+    assert stub.seen == [ASKED]
+    assert unit.exists()
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize("answer", [{}, None, [], {**DRAINED, "ok": False}, {**DRAINED, "x": 1}])
+def test_uninstall_needs_the_answer_of_a_drain(
+    installed: tuple[Path, _Runner], stub: Stub, answer: Any
+) -> None:
+    unit, runner = installed
+    stub.routes[("POST", "/drain")] = (200, answer)
+    refused = _uninstall("--url", stub.url)
+    assert refused.exit_code == EXIT_FAILED, refused.output
+    assert json.loads(refused.stdout)["error"]["code"] == "drain_failed"
+    assert unit.exists()
+    assert runner.calls == []
+    assert _uninstall("--url", stub.url, "--force").exit_code == 0
 
 
 def test_uninstall_drain_fails_closed(installed: tuple[Path, _Runner], stub: Stub) -> None:
@@ -1272,6 +1308,7 @@ def test_uninstall_system_scope_drain_uses_system_config(
              "code": "reservation_busy", "message": "still being admitted"},
         ],
     }  # fmt: skip
+    _runs_the_service(stub)
     stub.routes[("POST", "/drain")] = (200, failure)
 
     result = CliRunner().invoke(
@@ -1280,7 +1317,7 @@ def test_uninstall_system_scope_drain_uses_system_config(
          "--json"],
     )  # fmt: skip
     assert result.exit_code == EXIT_FAILED, result.output
-    assert stub.seen == [("POST", "/drain", f"Bearer {SECRET}", CLOSE)]
+    assert stub.seen == [ASKED, ("POST", "/drain", f"Bearer {SECRET}", CLOSE)]
     error = json.loads(result.stdout)["error"]
     assert error["code"] == "drain_failed"
     assert error["details"]["drain"]["errors"][0]["id"] == "rsv-9"  # not hidden in JSON mode

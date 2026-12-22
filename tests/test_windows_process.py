@@ -2797,6 +2797,30 @@ def test_what_a_launcher_with_the_pid_of_a_listed_stranger_leaves_is_not_touched
     assert not driver.is_drained(process)
 
 
+def test_nobody_new_is_held_while_the_processes_cannot_be_listed(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """Who has ended can only be let go after a list, and that may fail for a long time."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    host.fail["NtQuerySystemInformation"] = 0xC0000001
+    held: list[int] = []
+    for _ in range(5):
+        for running in (True, False):
+            child = host.fork(process.pid)
+            if not running:
+                host.exit(child.pid)
+        with pytest.raises(DriverError):
+            driver.is_drained(process)
+        held.append(len(host.handles))
+    assert held == [held[0]] * 5
+    host.fail.clear()
+    escaped = host.fork(process.pid, escapes=True)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert escaped.exit_code == 1
+
+
 @pytest.mark.parametrize("reused", ["after the list", "but the list fails", "before the list"])
 def test_a_guest_whose_parent_got_the_pid_of_a_ghost_vouches_for_nobody(
     host: FakeWindows, driver: WindowsProcessDriver, reused: str

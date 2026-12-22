@@ -427,8 +427,9 @@ def create_app(
         return JSONResponse(error_body(exc.code, str(exc)), status_code=status_for(exc))
 
     @app.get("/health")
-    async def health() -> JSONResponse:
-        return JSONResponse({"status": "ok", "version": __version__})
+    async def health(pid: int | None = None) -> JSONResponse:
+        asked = {} if pid is None else {"pid_matches": pid == os.getpid()}
+        return JSONResponse({"status": "ok", "version": __version__, **asked})
 
     @app.get("/ready")
     async def ready(_: Read, request: Request) -> JSONResponse:
@@ -501,10 +502,9 @@ def create_app(
 
     @app.post("/drain")
     async def drain(_: Mutate, request: Request, body: DrainBody | None = None) -> JSONResponse:
-        body = body or DrainBody()
-        if body.expected_pid not in (None, os.getpid()):
+        if body is not None and body.expected_pid not in (None, os.getpid()):
             raise ApiError(409, "another_daemon", "this daemon has another process ID")
-        return _json(await _service(request).drain(close=body.close))
+        return _json(await _service(request).drain(close=body is not None and body.close))
 
     @app.get("/workloads")
     async def workloads(_: Read, request: Request, include_finished: bool = False) -> JSONResponse:
@@ -631,6 +631,8 @@ def _remove_stale_socket(path: Path, lock_fd: int) -> None:
     another name, from another directory or in another network namespace. So the lock file
     names the socket that was made for ``path``. Its maker held the lock that we hold now,
     so it has ended. Anything else stays, and the user decides.
+
+    A file is removed by its name, so what it is, is looked at directly before that.
     """
     try:
         found = path.lstat()
@@ -640,9 +642,10 @@ def _remove_stale_socket(path: Path, lock_fd: int) -> None:
         raise ConfigError(f"{path} exists and is not a socket")
     if _answers(path):
         raise ConfigError(f"{path} is in use by a running server")
+    record = _read_record(lock_fd)
     with suppress(FileNotFoundError):
         found = path.lstat()
-    if _read_record(lock_fd) != _identity(found):
+    if record != _identity(found):
         raise ConfigError(
             f"{path} is a socket that ballastd has no record of (0.2.0 left one at every stop); "
             "remove it if no program uses it"
