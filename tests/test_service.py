@@ -873,16 +873,78 @@ def test_reinstalling_keeps_whether_the_token_file_is_required(home: Path, requi
     assert named == ("/x.env" if required else "-/x.env")
 
 
-def test_a_unit_with_a_second_token_file_is_not_replaced(home: Path) -> None:
+SYSTEMD_EDITS = (
+    "EnvironmentFile=/second.env",
+    "EnvironmentFile = /second.env",
+    " EnvironmentFile=/second.env",
+    "EnvironmentFile=/second.env ",
+    "EnvironmentFile=%h/second.env",
+    "EnvironmentFile=/run/%u.env",
+    "EnvironmentFile=/a\\\nb.env",
+    "Environment=BALLASTD_MUTATE_TOKEN=0123456789abcdef",
+    'Environment="A=b" "BALLASTD_READ_TOKEN=0123456789abcdef"',
+    "PassEnvironment=MINE",
+    "ExecStart=/x/ballast serve --env-file /second.env",
+    "ExecStart=/x/ballast serve --mutate-token-env MINE",
+)
+
+
+@pytest.mark.parametrize("edit", SYSTEMD_EDITS)
+@pytest.mark.parametrize("first", [Path("/x.env"), None])
+def test_a_unit_with_other_token_settings_is_not_replaced(
+    home: Path, edit: str, first: Path | None
+) -> None:
+    """Whatever ``install`` does not write itself would be lost, and with it the tokens."""
     unit = svc.service_paths("systemd", "user").unit
-    rendered = svc.render(spec("systemd", env_file=Path("/x.env")))
-    svc.write_atomic(unit, rendered.replace(b"UMask=", b"EnvironmentFile=/second.env\nUMask="))
+    rendered = svc.render(spec("systemd", env_file=first))
+    svc.write_atomic(unit, rendered.replace(b"UMask=", f"{edit}\nUMask=".encode()))
+    if first is None and edit == SYSTEMD_EDITS[0]:
+        assert svc.installed_env_file("systemd", unit) == (Path("/second.env"), True)
+        return
     command = ["service", "print", "--platform", "systemd", "--executable", str(EXE)]
     refused = CliRunner().invoke(main, command)
     assert refused.exit_code == EXIT_INVALID
-    assert "several token files" in refused.output
+    assert "0123456789abcdef" not in refused.output
+    assert "name it with --env-file" in refused.output
     chosen = CliRunner().invoke(main, [*command, "--env-file", "/second.env"])
     assert parse_unit(chosen.output)["Service"]["EnvironmentFile"] == "/second.env"
+
+
+@pytest.mark.parametrize(
+    ("words", "environment"),
+    [
+        (["--env-file=/x.env"], {}),
+        (["--env-file"], {}),
+        (["--env-file", "/x.env", "--env-file", "/second.env"], {}),
+        (["--read-token-env", "MINE"], {}),
+        ([], {"BALLASTD_READ_TOKEN": "0123456789abcdef"}),
+    ],
+)
+def test_a_plist_with_other_token_settings_is_not_replaced(
+    home: Path, words: list[str], environment: dict[str, str]
+) -> None:
+    unit = svc.service_paths("launchd", "user").unit
+    rendered = svc.render(spec("launchd", env_file=None))
+    plist = plistlib.loads(rendered)
+    plist["ProgramArguments"] += words
+    plist["EnvironmentVariables"].update(environment)
+    edited = plistlib.dumps(plist)
+    start = b"<dict>"
+    svc.write_atomic(unit, rendered[: rendered.index(start)] + edited[edited.index(start) :])
+    assert svc.is_generated("launchd", unit)
+    command = ["service", "print", "--platform", "launchd", "--executable", str(EXE)]
+    refused = CliRunner().invoke(main, command)
+    assert refused.exit_code == EXIT_INVALID
+    assert "0123456789abcdef" not in refused.output
+    chosen = CliRunner().invoke(main, [*command, "--env-file", "/second.env"])
+    assert chosen.exit_code == 0, chosen.output
+
+
+def test_a_commented_out_token_setting_does_not_count(tmp_path: Path) -> None:
+    unit = tmp_path / "unit"
+    rendered = svc.render(spec("systemd", env_file=Path("/x.env")))
+    unit.write_bytes(rendered.replace(b"UMask=", b"# EnvironmentFile=/a\n ;--env-file\nUMask="))
+    assert svc.installed_env_file("systemd", unit) == (Path("/x.env"), False)
 
 
 @pytest.mark.parametrize("platform", ["systemd", "launchd"])
