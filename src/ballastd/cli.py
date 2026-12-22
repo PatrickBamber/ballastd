@@ -1891,6 +1891,12 @@ def _service_spec(
     *,
     enable: bool = True,
 ) -> tuple[Any, Any]:
+    """What to install, and where.
+
+    launchd cannot be given a token file that may be missing, so the default one is named
+    only if it is there. It is never left out silently, or the daemon would run without
+    tokens after the next ``service install``.
+    """
     from ballastd.service import (  # noqa: PLC0415
         ServiceError,
         ServiceSpec,
@@ -1911,7 +1917,7 @@ def _service_spec(
                 invalid=True,
             )
         env_path = Path(env_file).expanduser().absolute()
-    elif platform == "systemd":  # optional there (EnvironmentFile=-); launchd: opt-in only
+    elif platform == "systemd" or os.path.lexists(paths.env_file):
         env_path = paths.env_file
     spec = ServiceSpec(
         platform=platform,
@@ -1981,10 +1987,10 @@ def _service_options(func: _F) -> _F:
                 "--env-file",
                 type=click.Path(),  # str: "." components survive for has_dot_components
                 default=None,
-                help="Bearer-token file (KEY=VALUE, mode 0600). systemd: EnvironmentFile=- "
-                "(optional; default next to the default config). launchd: passed as "
-                "`serve --env-file` (no default; the file must exist and is checked at "
-                "install). Tokens are never written into the unit or plist.",
+                help="Bearer-token file (KEY=VALUE, mode 0600; default: ballastd.env next to "
+                "the default config, if it exists). systemd: EnvironmentFile=-. launchd: "
+                "passed as `serve --env-file` and checked at install. Tokens are never "
+                "written into the unit or plist.",
             ),
         )
     ):
