@@ -121,6 +121,8 @@ ignore = [
 "tests/**" = ["S101", "PLR2004", "S108", "S104"]
 # Click commands receive one positional parameter per CLI option.
 "src/ballastd/cli.py" = ["PLR0917"]
+"scripts/check_release_package.py" = ["S603"]
+"tests/test_plugins.py" = ["S103", "S105", "S603"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
