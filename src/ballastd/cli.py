@@ -1904,14 +1904,16 @@ def _service_spec(
 ) -> tuple[Any, Any]:
     """What to install, and where.
 
-    launchd cannot be given a token file that may be missing, so the default one is named
-    only if it is there. It is never left out silently, or the daemon would run without
-    tokens after the next ``service install``. That includes one that cannot be looked for.
+    Without ``--env-file`` an installed service keeps its token file. Otherwise it is the
+    default one, but as launchd cannot be given one that may be missing, only if it is
+    there. It is never left out silently, or the daemon would run without tokens after the
+    next ``service install``. That includes one that cannot be looked for.
     """
     from ballastd.service import (  # noqa: PLC0415
         ServiceError,
         ServiceSpec,
         has_dot_components,
+        installed_env_file,
         resolve_executable,
         service_paths,
     )
@@ -1928,6 +1930,8 @@ def _service_spec(
                 invalid=True,
             )
         env_path = Path(env_file).expanduser().absolute()
+    elif (installed := installed_env_file(platform, paths.unit)) is not None:
+        env_path = installed
     elif platform == "systemd" or not _is_missing(paths.env_file):
         env_path = paths.env_file
     spec = ServiceSpec(
@@ -1998,9 +2002,10 @@ def _service_options(func: _F) -> _F:
                 "--env-file",
                 type=click.Path(),  # str: "." components survive for has_dot_components
                 default=None,
-                help="Bearer-token file (KEY=VALUE, mode 0600; default: ballastd.env next to "
-                "the default config, if it exists). systemd: EnvironmentFile=-. launchd: "
-                "passed as `serve --env-file` and checked at install. Tokens are never "
+                help="Bearer-token file (KEY=VALUE, mode 0600; default: the one of the installed "
+                "service, else ballastd.env next to the default config, if it exists). "
+                "systemd: EnvironmentFile=-. launchd: passed as `serve --env-file` and "
+                "checked at install. Tokens are never "
                 "written into the unit or plist.",
             ),
         )

@@ -812,6 +812,41 @@ def test_launchd_uses_the_default_token_file_once_it_exists(home: Path) -> None:
     assert arguments()[-2:] == ["--env-file", str(tokens)]
 
 
+@pytest.mark.parametrize("platform", ["systemd", "launchd"])
+def test_an_installed_service_keeps_its_token_file(home: Path, platform: svc.Platform) -> None:
+    """Whether the default one exists or not. Only naming another one changes it."""
+    paths = svc.service_paths(platform, "user")
+    command = ["service", "print", "--platform", platform, "--executable", str(EXE)]
+
+    def install(*options: str) -> Path | None:
+        printed = CliRunner().invoke(main, [*command, *options])
+        assert printed.exit_code == 0, printed.output
+        svc.write_atomic(paths.unit, printed.output.encode())
+        return svc.installed_env_file(platform, paths.unit)
+
+    custom = home / "100% mine.env"
+    assert svc.installed_env_file(platform, paths.unit) is None
+    assert install("--env-file", str(custom)) == custom
+    assert install() == custom
+    paths.env_file.parent.mkdir(parents=True)
+    paths.env_file.touch()
+    assert install() == custom
+    assert install("--env-file", str(paths.env_file)) == paths.env_file
+    assert install() == paths.env_file
+
+
+@pytest.mark.parametrize("platform", ["systemd", "launchd"])
+def test_a_service_without_a_token_file_or_written_by_others_names_none(
+    tmp_path: Path, platform: svc.Platform
+) -> None:
+    unit = tmp_path / "unit"
+    unit.write_bytes(svc.render(spec(platform, env_file=None)))
+    assert svc.is_generated(platform, unit)
+    assert svc.installed_env_file(platform, unit) is None
+    unit.write_text("EnvironmentFile=-/x.env\n")
+    assert svc.installed_env_file(platform, unit) is None
+
+
 @pytest.mark.parametrize("error", [PermissionError, OSError])
 def test_launchd_is_told_of_a_token_file_that_cannot_be_looked_for(
     home: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]

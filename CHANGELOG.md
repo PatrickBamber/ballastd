@@ -12,7 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   workloads, connect an agent, and choose tokens and how other machines may connect.
   The install commands no longer name PyPI, where ballastd isn't published yet.
 - `ballast service install` on macOS uses `~/.config/ballastd/ballastd.env` by itself if it
-  exists, as on Linux. Installing again without `--env-file` turned token auth off.
+  exists, as on Linux. Installing again without `--env-file` turned token auth off. On both
+  it now keeps the token file of the installed service.
 - **Workloads on macOS**: `ballast serve` runs `driver = "process"` on macOS.
   - Each workload gets a session and process group of its own. A stop is SIGTERM,
     then SIGKILL after the grace period, and is reported only once `killpg` and

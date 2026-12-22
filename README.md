@@ -40,8 +40,9 @@ reach the daemon.
 
 ```sh
 uv tool install git+https://github.com/PatrickBamber/ballastd   # from a checkout: uv tool install .
-ballast init --detect -o ~/.config/ballastd/ballastd.toml   # read-only; in $XDG_CONFIG_HOME if set
-ballast doctor --config ~/.config/ballastd/ballastd.toml   # read-only health checks
+config="${XDG_CONFIG_HOME:-$HOME/.config}/ballastd/ballastd.toml"
+ballast init --detect -o "$config"      # read-only hardware detection
+ballast doctor --config "$config"       # read-only health checks
 ballast service install         # systemd user service; preview with --dry-run
 ballast service status
 ballast mcp config --client claude-code   # or codex, cursor, generic
@@ -73,7 +74,8 @@ Service details:
   unless you pass `--force`.
 - Bearer tokens, which non-loopback binds require, go in the optional
   `EnvironmentFile` `~/.config/ballastd/ballastd.env` (mode 0600), for
-  example `BALLASTD_MUTATE_TOKEN=...`. Pick another file with `--env-file`.
+  example `BALLASTD_MUTATE_TOKEN=...`. Pick another file with `--env-file`;
+  installing again keeps it.
   launchd has no `EnvironmentFile`, so there the file, if it exists, is
   passed to `ballast serve --env-file PATH` in the plist's
   `ProgramArguments`, and `install` checks the file, its tokens and bind
