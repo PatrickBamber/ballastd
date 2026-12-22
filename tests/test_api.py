@@ -567,12 +567,37 @@ def test_a_socket_left_over_on_macos_is_replaced_unless_it_may_be_in_use(
     monkeypatch.setattr(server, "read_unix_sockets", unknown)
     with pytest.raises(ConfigError, match="cannot tell"):
         server.bind_sockets(settings)
-    monkeypatch.setattr(server, "read_unix_sockets", lambda: frozenset({str(path)}))
-    with pytest.raises(ConfigError, match="already bound"):
-        server.bind_sockets(settings)
-    assert path.is_socket()
-    monkeypatch.setattr(server, "read_unix_sockets", lambda: frozenset({f"{path}2"}))
+    alias = tmp_path / "alias"
+    alias.symlink_to(short_path)
+    for name in (str(path), str(alias / path.name), path.name):
+        monkeypatch.setattr(server, "read_unix_sockets", lambda name=name: frozenset({name}))
+        with pytest.raises(ConfigError, match="already bound"):
+            server.bind_sockets(settings)
+        assert path.is_socket()
+    others = frozenset({f"{path}2", str(tmp_path / path.name), f"{alias}/no/{path.name}"})
+    monkeypatch.setattr(server, "read_unix_sockets", lambda: others)
     server.bind_sockets(settings).close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
+def test_a_socket_bound_through_a_link_to_its_directory_is_not_replaced(
+    tmp_path: Path, short_path: Path
+) -> None:
+    """The system's own list of sockets has the name that was used, not the real one."""
+    import socket  # noqa: PLC0415
+
+    from ballastd.api.server import bind_sockets  # noqa: PLC0415
+
+    real = short_path / "real"
+    real.mkdir()
+    (short_path / "link").symlink_to(real)
+    path = real / "s.sock"
+    settings = ServerSettings(config=make_config(tmp_path), driver="fake", uds=path, tcp=False)
+    with socket.socket(socket.AF_UNIX) as other:
+        other.bind(str(short_path / "link" / "s.sock"))
+        with pytest.raises(ConfigError, match="already bound"):
+            bind_sockets(settings)
+    bind_sockets(settings).close()
 
 
 def test_failed_sweep_cannot_recommend_acquisition(

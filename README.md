@@ -45,8 +45,10 @@ ballast init --detect -o "$config"      # read-only hardware detection
 ballast doctor --config "$config"       # read-only health checks
 ballast service install         # systemd user service; preview with --dry-run
 ballast service status
-ballast mcp config --client claude-code   # or codex, cursor, generic
+ballast mcp config --client claude-code --no-token   # or codex, cursor, generic
 ```
+
+Leave out `--no-token` once you have set tokens.
 
 `init --detect` sets `cgroup_parent = "auto"` when systemd user delegation is
 available. `ballast service install` writes a user unit to
@@ -140,8 +142,7 @@ output and real processes. Next steps are in [docs/ROADMAP.md](https://github.co
 Windows status: the daemon runs natively (`ballast init --detect`, then
 `ballast serve --config ...`) with the `process` driver. It was
 verified on real hardware: Windows 11 with an AMD Radeon RX 9070 XT, on standard
-Python. CI tests it against simulated Win32 calls on Linux; the current tracking of
-escaped child processes (below) has only been tested that way.
+Python. CI tests it against simulated Win32 calls on Linux.
 
 - Every workload runs in its own Job Object, assigned before its first
   instruction runs. Stopping it sends Ctrl+Break, then terminates the job with
@@ -151,15 +152,15 @@ escaped child processes (below) has only been tested that way.
   environment made with it) outside Job Objects and refuses to put them into one, so
   workloads could not be contained. `ballast serve` refuses the `process` driver there
   and `ballast doctor` fails; client commands and the `fake` driver work.
-- Use such a Python for workloads as well. Windows starts packaged programs outside
-  the job, so one cannot be a workload itself: its launch is refused. If a workload
-  starts one, ballastd looks for it by its parent and puts it into the job, with
-  whatever it starts. If Windows refuses that, or such a child or its parent ends before it can
-  be identified, the daemon logs an error and counts the workload as running, with its
-  memory charged, until ballastd is restarted, because it can no longer tell when
-  everything has ended. End what is left of the workload yourself before you restart: the
-  next daemon does not know about it. A child that starts a process and ends between two
-  sweeps is not noticed.
+- Use such a Python for workloads as well. Windows starts packaged programs outside the
+  job, so one cannot be a workload itself: its launch is refused. If a workload starts
+  one, ballastd looks for it by its parent and puts it into the job, with whatever it
+  starts. If Windows refuses that, as Windows 11 did for the Store's Python, or such a
+  child or its parent ends before it can be identified, the daemon logs an error and
+  counts the workload as running, with its memory charged, until ballastd is restarted,
+  because it can no longer tell when everything has ended. End what is left of the
+  workload yourself before you restart: the next daemon does not know about it. A child
+  that starts a process and ends between two sweeps is not noticed.
 - **Workloads end when the daemon exits**, also when it crashes
   (`KILL_ON_JOB_CLOSE`). On Linux they survive and are adopted again.
 - RAM comes from `GlobalMemoryStatusEx`. VRAM of AMD, NVIDIA and Intel cards comes

@@ -215,7 +215,7 @@ AMBIENT = {
     "BALLAST_TOKEN": "ambient-mutate",
     "BALLASTD_MUTATE_TOKEN": "ambient-daemon-mutate",
     "BALLAST_URL": "http://127.0.0.1:1",
-    "BALLAST_UDS": "/run/other.sock",
+    **({} if sys.platform == "win32" else {"BALLAST_UDS": "/run/other.sock"}),
 }
 
 
