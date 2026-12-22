@@ -253,21 +253,6 @@ def _check_auto_delegation(  # noqa: PLR0911 - one return per diagnosis
     )
 
 
-def _packaged_python(prefix: str) -> list[DoctorCheck]:
-    """A warning if this Python (or the one behind this environment) is a packaged app."""
-    if "windowsapps" not in prefix.lower().replace("/", "\\").split("\\"):
-        return []
-    return [
-        DoctorCheck(
-            "python",
-            CheckStatus.WARN,
-            "ballastd runs on the Python of the Microsoft Store, whose child processes are "
-            "created outside job objects: a workload being launched while the daemon crashes "
-            "can be left behind. Use a Python from python.org or uv instead",
-        )
-    ]
-
-
 def _config_error(exc: BallastError | ValidationError) -> str:
     if isinstance(exc, ValidationError):
         first = exc.errors(include_url=False)[0]
@@ -352,7 +337,6 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
                 "the 'demo' driver, Unix sockets and `ballast service` are not available",
             )
         )
-        checks.extend(_packaged_python(sys.base_prefix))
     elif not linux:
         checks.append(
             DoctorCheck(
@@ -420,6 +404,9 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
             checks.append(DoctorCheck("config", CheckStatus.FAIL, _config_error(exc)))
 
     options = cfg.daemon if cfg is not None else DaemonOptions()
+    if system == "win32" and hostos.is_packaged_windows_python():
+        status = CheckStatus.FAIL if options.driver == "process" else CheckStatus.WARN
+        checks.append(DoctorCheck("python", status, hostos.PACKAGED_PYTHON_PROBLEM))
     if not linux:
         if cfg is not None and system == "win32":
             problem = windows_problem(cfg, options.driver)

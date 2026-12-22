@@ -13,9 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - The `process` driver runs every workload in a Job Object. Stop and evict end
     the whole job, and workloads end when the daemon exits, even if it crashes during
     a launch. `.bat` and `.cmd` files are refused.
-  - Children that Windows creates outside the job (those of the Microsoft Store's
-    Python) are put into it on every sweep and before a stop. `doctor` warns if
-    ballastd runs on that Python.
+  - The `process` driver is refused if ballastd runs on the Microsoft Store's Python,
+    whose children Windows keeps out of Job Objects; `doctor` fails there. Use a Python
+    from python.org or uv.
   - Memory probes: physical memory, working sets, and total and per-process VRAM of
     AMD, NVIDIA and Intel cards. `init --detect` and `doctor` use them too.
   - The state directory and store are locked with `msvcrt.locking`.

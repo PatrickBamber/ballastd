@@ -7,6 +7,9 @@ the workload's own console process group, which most runtimes turn into an order
 exit) and ends the whole tree with ``TerminateJobObject`` after the grace period, or
 at once if there is no console to deliver the request through.
 
+A daemon on the Microsoft Store's Python cannot contain what it starts, so it is refused
+every launch, whoever calls the driver.
+
 Workloads do not survive the daemon (see :mod:`ballastd.probes.windows_jobs`).
 
 There is no shell mode, and none by accident: Windows runs ``.bat`` and ``.cmd`` files
@@ -19,16 +22,18 @@ import math
 import os
 import subprocess
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Final
 
 from ballastd.drivers.common import name, operation, validate_argv
 from ballastd.drivers.protocol import ExitStatus
-from ballastd.errors import DriverError, LaunchRejected
+from ballastd.errors import DriverError, LaunchRejected, ProbeError
+from ballastd.hostos import PACKAGED_PYTHON_PROBLEM, is_packaged_windows_python
 from ballastd.lease import ProcessIdentity
 from ballastd.probes.protocol import ScopeState
 from ballastd.probes.windows_jobs import WindowsJobProbe
-from ballastd.win32 import CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED
+from ballastd.win32 import CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, Win32Error
 from ballastd.workload import LaunchSpec
 
 __all__ = ["WindowsProcessDriver", "base_environment", "is_batch_file", "launch_environment"]
@@ -65,6 +70,19 @@ else, the daemon's tokens above all, is not passed on."""
 _MAX_RETURNCODE: Final = 255
 
 
+@contextmanager
+def _step(action: str) -> Iterator[None]:
+    """:func:`operation` that says why: probe and Win32 errors name only PIDs and scopes."""
+    try:
+        with operation(action):
+            yield
+    except DriverError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, ProbeError | Win32Error):
+            raise DriverError(f"{action} failed: {cause}") from cause
+        raise
+
+
 def is_batch_file(program: str) -> bool:
     """Would ``CreateProcess`` hand this to ``cmd.exe``? (It ignores trailing dots and spaces.)"""
     return program.rstrip(" .\"'").lower().endswith((".bat", ".cmd"))
@@ -93,6 +111,7 @@ class WindowsProcessDriver:
         popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
         environ: Mapping[str, str] = os.environ,
         timeout: float = 10,
+        packaged: Callable[[], bool] = is_packaged_windows_python,
     ) -> None:
         if not math.isfinite(timeout) or timeout <= 0:
             raise DriverError("invalid timeout")
@@ -101,6 +120,7 @@ class WindowsProcessDriver:
         self.popen = popen
         self.timeout = timeout
         self._environ = environ
+        self._packaged = packaged
         self._children: dict[str, subprocess.Popen[bytes]] = {}
         self._lock = threading.Lock()
 
@@ -113,6 +133,8 @@ class WindowsProcessDriver:
             raise LaunchRejected(f"the {spec.driver} workload driver needs a Linux host")
         if is_batch_file(spec.argv[0]):
             raise LaunchRejected("batch files run in a shell; launch the program itself")
+        if self._packaged():
+            raise LaunchRejected(PACKAGED_PYTHON_PROBLEM)
         scope = self.scope_for(workload_id)
         try:
             self.jobs.guard()
@@ -127,14 +149,14 @@ class WindowsProcessDriver:
                 creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED,
             )
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            with operation("remove job object"):
+            with _step("remove job object"):
                 self.jobs.remove(scope)
             raise LaunchRejected(f"cannot start {spec.argv[0]!r}: {exc}") from exc
         with self._lock:
             self._children[scope] = child
         started = False
         try:
-            with operation("job object launch"):
+            with _step("job object launch"):
                 process = self.jobs.adopt(scope, child.pid)
                 self.jobs.api.resume(child.pid)
             started = True
@@ -145,7 +167,7 @@ class WindowsProcessDriver:
 
     def _abort(self, scope: str, child: subprocess.Popen[bytes]) -> None:
         """End a launch that failed half-way; the child may not be in its job yet."""
-        with operation("abort launch"):
+        with _step("abort launch"):
             child.kill()
             child.wait(timeout=self.timeout)
             self.jobs.terminate(scope)
@@ -162,13 +184,13 @@ class WindowsProcessDriver:
 
     def is_alive(self, process: ProcessIdentity) -> bool:
         child = self._child(process.cgroup_path)
-        with operation("process inspection"):
+        with _step("process inspection"):
             if child is not None and child.pid == process.pid:
                 return child.poll() is None
             return self.jobs.is_alive(process)
 
     def is_drained(self, process: ProcessIdentity) -> bool:
-        with operation("release verification"):
+        with _step("release verification"):
             return not self.jobs.is_populated(process.cgroup_path)
 
     def exit_status(self, process: ProcessIdentity) -> ExitStatus | None:
@@ -184,7 +206,7 @@ class WindowsProcessDriver:
         It is only sent while we hold a live leader: a process group is named by its
         leader's PID, and one that no longer exists must never address another group.
         """
-        with operation("stop workload"):
+        with _step("stop workload"):
             scope = self._verify(process)
             child = self._child(scope)
             if child is not None and child.poll() is None:
@@ -197,7 +219,7 @@ class WindowsProcessDriver:
             self.jobs.terminate(scope)
 
     def kill(self, process: ProcessIdentity) -> None:
-        with operation("kill workload"):
+        with _step("kill workload"):
             self.jobs.terminate(self._verify(process))
 
     def finalize(self, process: ProcessIdentity) -> None:
@@ -207,7 +229,7 @@ class WindowsProcessDriver:
 
     def _discard(self, scope: str) -> None:
         child = self._child(scope)
-        with operation("finalize job object"):
+        with _step("finalize job object"):
             if child is not None:
                 child.wait(timeout=self.timeout)
             self.jobs.remove(scope)
@@ -217,7 +239,7 @@ class WindowsProcessDriver:
     def reclaim_scope(self, workload_id: str) -> bool:
         scope = self.scope_for(workload_id)
         child = self._child(scope)
-        with operation("reclaim job object"):
+        with _step("reclaim job object"):
             if child is not None and child.poll() is None:
                 child.kill()
                 self.jobs.terminate(scope)

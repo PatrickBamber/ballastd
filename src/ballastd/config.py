@@ -9,6 +9,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BeforeValidator, Field, StrictBool, field_validator, model_validator
 from pydantic.types import Strict
 
+from ballastd import hostos
 from ballastd.errors import ConfigError
 from ballastd.lease import CgroupPath
 from ballastd.strict import (
@@ -126,6 +127,8 @@ def windows_problem(config: DaemonConfig, driver: DriverKind) -> str | None:
     """Why a daemon on Windows cannot serve this config with ``driver``, if it cannot."""
     if driver == "demo":
         return "the 'demo' driver needs Linux; use 'process' or 'fake'"
+    if driver == "process" and hostos.is_packaged_windows_python():
+        return hostos.PACKAGED_PYTHON_PROBLEM
     if config.api.uds is not None:
         return "[api] uds: Unix sockets are not supported on Windows; use TCP"
     containers = sorted(w.name for w in config.workloads if w.driver == "docker")

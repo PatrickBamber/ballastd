@@ -38,7 +38,7 @@ from ballastd import cli, hostos
 from ballastd import service as svc
 from ballastd.api.server import _bind_option, _lock_socket_path
 from ballastd.client import BallastClient
-from ballastd.config import DaemonConfig, load_config
+from ballastd.config import DaemonConfig, load_config, windows_problem
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.doctor import CheckStatus, run_doctor
 from ballastd.drivers.demo import DemoDriver
@@ -657,23 +657,73 @@ def test_windows_doctor_report(tmp_path: Path) -> None:
     assert statuses["platform_config"] is CheckStatus.FAIL
 
 
+STORE_PREFIX = r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.11_3.11.9_x64"
+
+
 @pytest.mark.parametrize(
-    ("prefix", "warned"),
+    ("prefix", "packaged"),
     [
-        (r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.13_3.13.14_x64", True),
+        (STORE_PREFIX, True),
+        (r"D:\Local\Microsoft\windowsapps\PythonSoftwareFoundation", True),
+        ("C:/Program Files/WindowsApps/Python", True),
         (r"C:\Python313", False),
         (r"C:\NotWindowsApps\python", False),
+        (r"D:\Roaming\uv\python\cpython-3.12-windows-x86_64-none", False),
+        ("/usr", False),
     ],
 )
-def test_doctor_warns_about_the_store_python(
-    monkeypatch: pytest.MonkeyPatch, prefix: str, warned: bool
+def test_packaged_python_is_recognised(
+    monkeypatch: pytest.MonkeyPatch, prefix: str, packaged: bool
 ) -> None:
+    assert hostos.is_packaged_windows_python(prefix) is packaged
     monkeypatch.setattr(sys, "base_prefix", prefix)
-    report = run_doctor(_native(), system="win32")
-    assert report.ok
-    assert [c.status for c in report.checks if c.name == "python"] == (
-        [CheckStatus.WARN] if warned else []
-    )
+    assert hostos.is_packaged_windows_python() is packaged
+
+
+@pytest.fixture
+def store_python(windows_host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "base_prefix", STORE_PREFIX)
+
+
+@pytest.mark.usefixtures("store_python")
+def test_store_python_serves_only_the_fake_driver(tmp_path: Path) -> None:
+    config = load_config(_fake_config(tmp_path, "process"))
+    assert windows_problem(config, "process") == hostos.PACKAGED_PYTHON_PROBLEM
+    assert windows_problem(config, "fake") is None
+    path = _fake_config(tmp_path, "process")
+    result = CliRunner().invoke(cli.main, ["serve", "--config", str(path)])
+    assert result.exit_code == 2, result.output
+    assert result.stderr.startswith("platform_unsupported: ")
+    assert "python.org or uv" in result.stderr
+    assert not (tmp_path / "state").exists()
+    fake = CliRunner().invoke(cli.main, ["serve", "--config", str(path), "--fake", "--no-tcp"])
+    assert "--no-tcp requires --uds" in fake.stderr
+
+
+@pytest.mark.parametrize(
+    ("driver", "status", "ok"),
+    [
+        (None, CheckStatus.FAIL, False),
+        ("process", CheckStatus.FAIL, False),
+        ("fake", CheckStatus.WARN, True),
+    ],
+)
+def test_doctor_rejects_store_python_for_real_workloads(
+    store_python: None, tmp_path: Path, driver: str | None, status: CheckStatus, ok: bool
+) -> None:
+    path = None if driver is None else _fake_config(tmp_path, driver)
+    report = run_doctor(_native(), config_path=path, system="win32")
+    checks = {c.name: c for c in report.checks}
+    assert report.ok is ok
+    assert checks["python"].status is status
+    assert "error 5" in checks["python"].detail
+    if driver is not None:
+        expected = CheckStatus.OK if ok else CheckStatus.FAIL
+        assert checks["platform_config"].status is expected
+
+
+def test_doctor_does_not_mention_other_pythons() -> None:
+    assert "python" not in {c.name for c in run_doctor(_native(), system="win32").checks}
 
 
 @pytest.mark.usefixtures("win32")
