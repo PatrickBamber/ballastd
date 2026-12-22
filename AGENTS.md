@@ -177,16 +177,18 @@ All must pass with zero warnings before committing. Verification runbook:
   is held, its own handle confirms parent and creation time, and it is younger than that parent (creation
   times can be as coarse as the system clock). A child outside the job that may not be assigned (error 5),
   ended first or has an unprovable parent (also one of the same age) breaches the scope for good: it
-  stays `POPULATED` and is never removed, without failing sweeps. A failed call never breaches;
+  stays `POPULATED` and is never removed, without failing sweeps. A failed call alone never breaches;
   the process list of a failed look is judged again before a new one is taken. PIDs that joined
-  and ended are `_Ghost` records (PID, until when), never bare PIDs: each is kept until a list
+  and ended are `_Ghosts` (PID, until when), never bare PIDs: each is kept until a list
   taken after its end was judged. A join notice dates a ghost by the PID's present
-  holder only if it was read before that one was looked up, or while it is held. The port is read until it has
-  no more to tell before a listed process is looked for and before anything is concluded. A notice explains a
-  listed process only if it was read by the first attempt to judge the list, before that process was looked
-  for, and nobody saw it outside the job (`_Listing.outside`; one we may not open counts as seen): a verdict is
-  never deferred for a later notice. A look takes at most `_ROUNDS` rounds and `_NOTICES` notices, then fails and
-  keeps what it learned. Known strangers and what they start stay strangers. A handle
+  holder only if it was read before that one was looked up, or while it is held. Nothing is concluded before
+  the port has no more to tell. Every new process on a list is inspected right after the list was taken
+  (`JobScope._survey`), and each observation is recorded before the next call that can fail: running outside
+  the job or not to be opened is final, whatever is read later. One that has ended is excused only
+  if the port had reported its PID before it was inspected (or what it had reported is unknown because a call
+  failed) *and* a ghost with its PID remains to find what it started (`_Listing.excuses`). A look takes at most
+  `_ROUNDS` rounds and `_BUDGET` notices and lookups, then fails and keeps what it learned; its work must
+  stay linear in both, as it runs under the probe's lock. Known strangers and what they start stay strangers. A handle
   leaves `JobScope` only once `CloseHandle` succeeded, a scope leaves the probe only once its job is closed;
   handles without another owner go to `Kernel32.discard`, which keeps trying. A scope is empty
   only if its job was empty and every member had ended *before* the list was taken. Memory is
