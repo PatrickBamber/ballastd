@@ -2797,14 +2797,79 @@ def test_what_a_launcher_with_the_pid_of_a_listed_stranger_leaves_is_not_touched
     assert not driver.is_drained(process)
 
 
-def test_a_guest_whose_parent_is_held_but_not_listed_vouches_for_nobody(
-    host: FakeWindows, driver: WindowsProcessDriver
+@pytest.mark.parametrize("reused", ["after the list", "but the list fails", "before the list"])
+def test_a_guest_whose_parent_got_the_pid_of_a_ghost_vouches_for_nobody(
+    host: FakeWindows, driver: WindowsProcessDriver, reused: str
 ) -> None:
-    """Its parent was put into the job as well, and has the PID of a ghost."""
+    """That one was seen to run outside the job, but ended before it was on a list."""
     process = driver.launch("w1", SPEC)
     assert not driver.is_drained(process)
-    ghost = host.fork(process.pid)
-    host.vanish(ghost.pid)
+    ghost: Any = None
+    job = host.jobs[job_name(process.cgroup_path)]
+    started: list[Any] = []
+
+    def pass_by() -> None:
+        nonlocal ghost
+        ghost = host.fork(process.pid)
+        host.vanish(ghost.pid)
+
+    def reuse() -> None:
+        host.go_on(10_000)
+        started.append(host.spawn(parent=4, pid=ghost.pid))
+
+    def leave() -> None:
+        host.go_on(10_000)
+        started.append(host.fork(started[0].pid))
+        host.go_on(10_000)
+        started.append(host.fork(started[1].pid))
+        end(host, started[0])
+        job.add(started[1].pid)
+
+    if reused == "after the list":
+        around_the_list(host, before=pass_by, after=reuse)
+        assert not driver.is_drained(process)
+        leave()
+    else:
+        pass_by()
+        reuse()
+        if reused == "but the list fails":
+            fail_once(host, "NtQuerySystemInformation")
+            with pytest.raises(DriverError):
+                driver.is_drained(process)
+            host.fail.clear()
+            leave()
+        else:
+            around_the_list(host, before=leave)
+    assert not driver.is_drained(process)
+    host.meanwhile = lambda _: None
+    with suppress(DriverError):
+        driver.kill(process)
+    assert started[1].exit_code == 1
+    assert started[2].exit_code is None
+
+
+@pytest.mark.parametrize("free", [False, True])
+def test_a_guest_whose_parent_is_held_but_not_listed_vouches_for_nobody(
+    host: FakeWindows, driver: WindowsProcessDriver, free: bool
+) -> None:
+    """Its parent was put into the job as well, and has the PID of a ghost.
+
+    That PID may have been ``free`` when the ghost was found.
+    """
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    ghost: Any = None
+
+    def pass_by() -> None:
+        nonlocal ghost
+        ghost = host.fork(process.pid)
+        host.vanish(ghost.pid)
+
+    if free:
+        around_the_list(host, before=pass_by)
+        assert not driver.is_drained(process)
+    else:
+        pass_by()
     host.go_on(10_000)
     guests = [host.spawn(parent=4, pid=ghost.pid)]
     host.go_on(10_000)
