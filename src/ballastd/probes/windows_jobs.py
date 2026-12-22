@@ -17,9 +17,10 @@ Two gaps in that are closed here:
   desktop app breakaway. A daemon that is one itself launches nothing. For workloads,
   descendants missing from the job are looked up by their parent whenever a scope is
   inspected or ended, and put into it. Windows may refuse that (error 5); the scope is
-  then an error, never empty or released. The handle held on every known process keeps
-  its PID from being reused, so a parent PID names that process. A child whose parent
-  came and went between two looks stays unseen.
+  then breached and counts as populated until the daemon ends, even if that process
+  has ended. The handle held on every known process keeps its PID from being reused, so
+  a parent PID names that process. A child whose parent came and went between two looks
+  stays unseen.
 
 Usage of a scope is a lower bound of the physical memory its processes occupy::
 
@@ -34,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import logging
 import threading
 import time
 import uuid
@@ -66,6 +68,8 @@ _BOOT_KEY: Final = (
 _MACHINE_KEY: Final = r"SOFTWARE\Microsoft\Cryptography"
 _BOOT_NAMESPACE: Final = uuid.UUID("6f0b1d0a-6a5b-5d0e-9b57-0c7d6f0b2a11")
 _CAPTURE_ROUNDS: Final = 16
+
+_log = logging.getLogger("ballastd")
 
 
 def job_name(scope: str) -> str:
@@ -152,10 +156,15 @@ def _inspecting(what: str) -> Iterator[None]:
 
 @dataclass(slots=True)
 class _Scope:
-    """A job we own and an open handle to every process known to have been in it."""
+    """A job we own and an open handle to every process known to belong to it.
 
+    ``breach`` says which one could not be put into the job; it is never cleared.
+    """
+
+    path: str
     job: int
     members: dict[int, int] = field(default_factory=dict)
+    breach: str | None = None
 
 
 class WindowsJobProbe:
@@ -194,7 +203,7 @@ class WindowsJobProbe:
         with self._lock:
             if scope in self._scopes:
                 raise FileExistsError(f"job object for {scope} already exists")
-            self._scopes[scope] = _Scope(self.api.create_job(job_name(scope)))
+            self._scopes[scope] = _Scope(scope, self.api.create_job(job_name(scope)))
 
     @contextmanager
     def _job(self, scope: str) -> Iterator[int | None]:
@@ -240,35 +249,30 @@ class WindowsJobProbe:
 
         Members that have ended are forgotten only after a look at the process list
         that is later than their end: they cannot have had children since. One that
-        cannot be put into the job raises after all others have been, and its parent
-        stays known, so it is not overlooked the next time either.
+        cannot be put into the job breaches the scope for good, and it is still
+        followed like a member, to contain at least what it starts, and tried again.
         """
+        if scope.breach is not None:
+            for pid, handle in scope.members.items():
+                self._contain(scope, pid, handle)
         found = False
         for _ in range(_CAPTURE_ROUNDS):
             for pid in self.api.job_pids(scope.job):
                 if pid not in scope.members:
                     self._track(scope, pid)
             ended = [pid for pid, handle in scope.members.items() if not self.api.running(handle)]
-            parents = self.api.process_parents()
             strays = [
                 (pid, parent)
-                for pid, parent in parents.items()
+                for pid, parent in self.api.process_parents().items()
                 if parent in scope.members and pid not in scope.members
             ]
-            joined, failures = False, []
-            for pid, parent in strays:
-                try:
-                    joined = self._join(scope, pid, parent) or joined
-                except OSError as exc:
-                    failures.append(exc)
-            if failures:
-                raise failures[0]
+            joined = [pid for pid, parent in strays if self._join(scope, pid, parent)]
             for pid in ended:
                 self.api.close(scope.members.pop(pid))
             if not joined:
-                break
+                return found
             found = True
-        return found
+        raise ProbeError(f"{scope.path} keeps starting processes outside its job object")
 
     def _track(self, scope: _Scope, pid: int) -> None:
         handle = self.api.open_process(pid)
@@ -280,33 +284,54 @@ class WindowsJobProbe:
             self.api.close(handle)
 
     def _join(self, scope: _Scope, pid: int, parent: int) -> bool:
-        """Put a child of a member into the job, unless it is an earlier process's child."""
-        handle = self.api.open_process(pid, manage=True)
+        """Follow a child of a member and put it into the job; is it a new member?
+
+        It is not if it has ended or is older than the member: then its parent was an
+        earlier process with the same PID.
+        """
+        try:
+            handle = self.api.open_process(pid)
+        except Win32Error as exc:
+            self._breach(scope, pid, exc)
+            return False
         if handle is None:
             return False
-        kept = False
-        try:
-            if self.api.created_at(handle) < self.api.created_at(scope.members[parent]):
-                return False
-            if not self.api.in_job(handle, scope.job):
-                try:
-                    self.api.assign(scope.job, handle)
-                except Win32Error as exc:
-                    if self.api.running(handle):
-                        call = f"putting process {pid}, which escaped its job, back into it"
-                        raise Win32Error(call, exc.code) from exc
-            kept = True
-        finally:
-            if not kept:
-                self.api.close(handle)
+        if self.api.created_at(handle) < self.api.created_at(scope.members[parent]):
+            self.api.close(handle)
+            return False
         scope.members[pid] = handle
+        self._contain(scope, pid, handle)
         return True
+
+    def _contain(self, scope: _Scope, pid: int, handle: int) -> None:
+        try:
+            if not self.api.in_job(handle, scope.job):
+                with self.api.process(pid, manage=True) as managed:
+                    if managed is not None:
+                        self.api.assign(scope.job, managed)
+        except Win32Error as exc:
+            if self.api.running(handle):
+                self._breach(scope, pid, exc)
+
+    @staticmethod
+    def _breach(scope: _Scope, pid: int, exc: Win32Error) -> None:
+        """Remember for good that something of this scope runs outside its job.
+
+        That it has ended later proves nothing: what it started, and that in turn, can
+        have come and gone between two looks and left a process we never saw.
+        """
+        if scope.breach is None:
+            scope.breach = (
+                f"process {pid} escaped the job object of {scope.path} and cannot be put into "
+                f"it ({exc}); the workload counts as running until ballastd is restarted"
+            )
+            _log.error("%s", scope.breach)
 
     def terminate(self, scope: str) -> None:
         """End every process in the scope at once; nothing to do if it is gone.
 
-        A descendant that cannot be put into the job does not keep the others alive, but
-        it is reported, whatever else goes wrong.
+        A breach does not keep the processes in the job alive, but it is reported,
+        whatever else goes wrong.
         """
         with _inspecting(f"the job object of {scope}"), self._lock, self._job(scope) as job:
             if job is None:
@@ -315,36 +340,44 @@ class WindowsJobProbe:
             if held is None:
                 self.api.terminate_job(job)
                 return
-            escaped: OSError | None = None
             try:
-                self._capture(held)
-            except OSError as exc:
-                escaped = exc
-            try:
-                self.api.terminate_job(job)
-            except OSError:
-                if escaped is None:
+                self._end(held)
+            except (OSError, ProbeError) as exc:
+                if held.breach is None:
                     raise
-            if escaped is not None:
-                raise escaped
-            for _ in range(_CAPTURE_ROUNDS):
-                if not self._capture(held):
-                    return
-                self.api.terminate_job(job)
+                raise ProbeError(held.breach) from exc
+            if held.breach is not None:
+                raise ProbeError(held.breach)
+
+    def _end(self, scope: _Scope) -> None:
+        try:
+            self._capture(scope)
+        finally:
+            self.api.terminate_job(scope.job)
+        while self._capture(scope):
+            self.api.terminate_job(scope.job)
 
     def remove(self, scope: str) -> None:
-        """Close an empty scope's job; idempotent."""
+        """Close an empty scope's job; idempotent. A breached one is never removed."""
         with self._lock:
             state = self.scope_state(scope)
+            held = self._scopes.get(scope)
+            if held is not None and held.breach is not None:
+                raise ProbeError(held.breach)
             if not state.released:
                 raise ProbeError(f"{scope} is {state.value}; refusing to remove it")
-            held = self._scopes.pop(scope, None)
+            self._scopes.pop(scope, None)
         if held is not None:
             with _inspecting(f"the job object of {scope}"):
                 for handle in (*held.members.values(), held.job):
                     self.api.close(handle)
 
     def scope_state(self, cgroup_path: str) -> ScopeState:
+        """A breached scope stays populated: whether it is empty cannot be known.
+
+        That holds this workload's charge without failing the sweep for all others. What
+        the escaped processes use is missing from its usage, so it only owes more.
+        """
         with (
             _inspecting(f"the job object of {cgroup_path}"),
             self._lock,
@@ -355,6 +388,8 @@ class WindowsJobProbe:
             held = self._scopes.get(cgroup_path)
             if held is not None:
                 self._capture(held)
+                if held.breach is not None:
+                    return ScopeState.POPULATED
             active = self.api.job_active(job)
             return ScopeState.POPULATED if active else ScopeState.RELEASED
 

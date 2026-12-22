@@ -121,8 +121,10 @@ machine with an AMD Radeon card.
   and `ballast doctor` fails; client commands and the `fake` driver work.
 - Use such a Python for workloads as well. A workload that is a packaged program can
   start children outside its job. ballastd looks for them by their parent; if Windows
-  refuses to put one into the job, sweeps fail and nothing new is admitted until that
-  child has ended. One whose parent has already ended can be missed.
+  refuses to put one into the job, the daemon logs an error and counts the workload as
+  running, with its memory charged, until ballastd is restarted, because it can no
+  longer tell when everything has ended. End the named process yourself before you
+  restart. A child whose parent has already ended can be missed.
 - **Workloads end when the daemon exits**, also when it crashes
   (`KILL_ON_JOB_CLOSE`). On Linux they survive and are adopted again.
 - RAM comes from `GlobalMemoryStatusEx`. VRAM of AMD, NVIDIA and Intel cards comes
