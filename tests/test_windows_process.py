@@ -840,6 +840,18 @@ def test_a_failed_look_forgets_nothing(
         healthy(host, driver, process)
 
 
+def test_a_process_that_cannot_be_waited_for_has_not_ended(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    host.fail["WaitForSingleObject"] = 6
+    with pytest.raises(DriverError, match="error 6"):
+        driver.is_drained(process)
+    host.fail.clear()
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
 def test_a_transient_failure_to_ask_for_the_job_is_no_breach(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
@@ -937,12 +949,178 @@ def test_what_a_process_put_into_the_job_by_others_started_is_ours(
     breached(driver, process)
 
 
+@pytest.mark.parametrize("escapes", [False, True])
+def test_whoever_reuses_a_pid_of_the_job_before_the_list_neither_adds_nor_hides_children(
+    host: FakeWindows, driver: WindowsProcessDriver, escapes: bool
+) -> None:
+    process = driver.launch("w1", SPEC)
+    left: list[Any] = []
+
+    def hand_over() -> None:
+        worker = host.fork(process.pid)
+        if escapes:
+            left.append(host.fork(worker.pid, escapes=True))
+        host.vanish(worker.pid)
+        left.append(host.spawn(pid=worker.pid, parent=4))
+        if not escapes:
+            left.append(host.fork(worker.pid))
+
+    around_the_list(host, hand_over)
+    assert not driver.is_drained(process)
+    if escapes:
+        host.exit(process.pid)
+        breached(driver, process)
+    else:
+        healthy(host, driver, process)
+    assert {p.exit_code for p in left} == {None}
+
+
+def test_the_children_of_whoever_had_a_pid_before_the_job_are_not_ours(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    child = host.fork(stranger.pid)
+
+    def hand_over() -> None:
+        host.vanish(stranger.pid)
+        host.fork(process.pid, pid=stranger.pid)
+
+    around_the_list(host, after=hand_over)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert child.exit_code is None
+
+
+def test_a_second_ghost_with_the_same_pid_is_followed_up_as_well(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    worker = host.fork(process.pid)
+    host.vanish(worker.pid)
+    late: list[Any] = []
+
+    def again() -> None:
+        host.fork(process.pid, pid=worker.pid)
+        late.append(host.fork(worker.pid, escapes=True))
+        host.vanish(worker.pid)
+
+    around_the_list(host, after=again)
+    assert not driver.is_drained(process)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert late[0].exit_code is None
+
+
+def test_a_known_stranger_stays_one_while_a_ghost_has_the_pid_of_its_parent(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    launcher = host.spawn(parent=4)
+    orphan = host.fork(launcher.pid)
+    host.vanish(launcher.pid)
+    assert not driver.is_drained(process)
+
+    def reuse() -> None:
+        host.fork(process.pid, pid=launcher.pid)
+        host.vanish(launcher.pid)
+
+    around_the_list(host, after=reuse)
+    for _ in range(3):
+        assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert orphan.exit_code is None
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_a_pid_that_joined_twice_was_two_processes(
+    host: FakeWindows, driver: WindowsProcessDriver, listed: bool
+) -> None:
+    process = driver.launch("w1", SPEC)
+    left: list[Any] = []
+
+    def reuse() -> None:
+        worker = host.fork(process.pid)
+        left.append(host.fork(worker.pid, escapes=True))
+        host.vanish(worker.pid)
+        host.fork(process.pid, pid=worker.pid)
+
+    around_the_list(host, reuse if listed else lambda: None, lambda: None if listed else reuse())
+    assert not driver.is_drained(process)
+    breached(driver, process)
+    assert left[0].exit_code is None
+
+
+def test_a_pid_reused_within_the_job_after_the_port_was_read_is_no_breach(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    workers: list[Any] = []
+
+    def reuse() -> None:
+        host.vanish(workers[0].pid)
+        host.fork(process.pid, pid=workers[0].pid)
+
+    around_the_list(
+        host,
+        lambda: workers.append(host.fork(process.pid)),
+        lambda: during(host, "OpenProcess", reuse),
+    )
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+def test_an_escaped_child_with_the_pid_of_one_that_joined_is_put_into_the_job(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    strays: list[Any] = []
+
+    def reuse() -> None:
+        worker = host.fork(process.pid)
+        host.vanish(worker.pid)
+        strays.append(host.fork(process.pid, pid=worker.pid, escapes=True))
+
+    around_the_list(host, reuse)
+    assert not driver.is_drained(process)
+    assert strays[0].pid in host.jobs[job_name(process.cgroup_path)].pids
+    healthy(host, driver, process)
+
+
+@pytest.mark.parametrize("ends", [False, True])
+@pytest.mark.parametrize("step", ["OpenProcess", "AssignProcessToJobObject", "CloseHandle"])
+def test_a_transient_failure_to_contain_a_child_is_tried_again(
+    host: FakeWindows, driver: WindowsProcessDriver, step: str, ends: bool
+) -> None:
+    """It is a breach only if the child ended outside the job in the meantime."""
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid, escapes=True)
+    job = host.jobs[job_name(process.cgroup_path)]
+    during(host, "IsProcessInJob", lambda: host.fail.update({step: 1450}))
+    with pytest.raises(DriverError, match="error 1450"):
+        driver.is_drained(process)
+    host.fail.clear()
+    assert driver.jobs._scopes[process.cgroup_path].breach is None
+    contained = child.pid in job.pids
+    assert contained is (step == "CloseHandle")
+    if ends:
+        host.exit(child.pid)
+    assert not driver.is_drained(process)
+    if ends and not contained:
+        breached(driver, process)
+        return
+    assert ends or child.pid in job.pids
+    driver.kill(process)
+    assert driver.is_drained(process)
+    assert driver.jobs._scopes[process.cgroup_path].breach is None
+
+
 class Race:
     """Random processes that come and go before any library call, and what is true of them.
 
-    ``lost`` is set by what no process list can show: an escaped process that started
-    another one and ended without ever being listed, or a PID that passed from one process
-    to another between two readings of the port.
+    ``lost`` is set by the one thing no process list can show: an escaped process that
+    started another one and ended without ever being listed. PIDs are reused at any time,
+    by the workload and by strangers, and that excuses nothing.
     """
 
     def __init__(self, steps: list[tuple[int, str, int, bool]]) -> None:
@@ -954,9 +1132,8 @@ class Race:
         self.ours = [self.root]
         self.strangers = [self.host.spawn(parent=4)]
         self.listed: set[int] = set()
-        self.free: list[tuple[int, int]] = []
-        self.readings = 0
-        self.previous = ""
+        self.free: list[int] = []
+        self.parents: set[int] = set()
         self.steps = list(steps)
         self.wait = self.steps[0][0] if self.steps else 0
         self.lost = self.escaped = self.reused = False
@@ -967,15 +1144,12 @@ class Race:
 
     def before(self, name: str) -> None:
         self.host.fail.clear()
-        port = "GetQueuedCompletionStatus"
-        self.readings += name == port != self.previous
-        self.previous = name
         while self.steps and self.wait == 0:
             _, kind, index, flag = self.steps.pop(0)
             getattr(self, kind)(name, index, flag)
             self.wait = self.steps[0][0] if self.steps else 0
         self.wait -= 1
-        if name == "NtQuerySystemInformation":
+        if name == "NtQuerySystemInformation" and name not in self.host.fail:
             alive = (p for p in self.host.processes.values() if p.exit_code is None)
             self.listed.update(p.created for p in alive)
 
@@ -987,9 +1161,9 @@ class Race:
         parent = self.pick(group, index)
         if parent is None:
             return
-        pid, freed = self.free.pop(0) if reuse and self.free else (None, -1)
+        pid = self.free.pop(0) if reuse and self.free else None
         self.reused |= pid is not None
-        self.lost |= freed == self.readings
+        self.parents.add(parent.created)
         inside = self.inside(parent)
         group.append(self.host.fork(parent.pid, escapes=escapes, pid=pid))
         self.escaped |= inside and escapes
@@ -1008,11 +1182,11 @@ class Race:
         if process is None:
             return
         unseen = process.created not in self.listed and not foreign and not self.inside(process)
-        self.lost |= unseen and any(p.parent == process.pid for p in self.ours)
+        self.lost |= unseen and process.created in self.parents
         self.host.exit(process.pid)
         if process is not self.root and process not in self.host.handles.values():
             del self.host.processes[process.pid]
-            self.free.append((process.pid, self.readings))
+            self.free.append(process.pid)
 
     def fault(self, name: str, _index: int, _flag: bool) -> None:
         if name not in {"CloseHandle", "AssignProcessToJobObject"}:
@@ -1109,6 +1283,21 @@ def test_the_process_list_grows_with_the_system(host: FakeWindows) -> None:
     host.list_growth = win32.PROCESS_LIST_LIMIT
     with pytest.raises(Win32Error, match="error 122"):
         host.api.processes()
+
+
+@pytest.mark.parametrize(("spare", "attempts"), [(1, 2), (0, 2), (-1, 1)])
+def test_the_process_list_may_use_all_of_its_limit(
+    host: FakeWindows, monkeypatch: pytest.MonkeyPatch, spare: int, attempts: int
+) -> None:
+    monkeypatch.setattr(win32, "PROCESS_LIST_BYTES", 6000)
+    monkeypatch.setattr(win32, "PROCESS_LIST_LIMIT", 10_000)
+    monkeypatch.setattr(host, "list_growth", 10_000 - spare - 3 * 256 - 80 * (1 + 2 + 3))
+    if spare < 0:
+        with pytest.raises(Win32Error, match="error 122"):
+            host.api.processes()
+    else:
+        assert len(host.api.processes()) == 3
+    assert host.calls.count("NtQuerySystemInformation") == attempts
 
 
 @pytest.mark.parametrize("step", ["CreateIoCompletionPort", "SetInformationJobObject"])

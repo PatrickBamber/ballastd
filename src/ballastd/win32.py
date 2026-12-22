@@ -562,7 +562,7 @@ class Kernel32:
     def processes(self) -> tuple[ProcessEntry, ...]:
         """Every process of the system, from a single system call."""
         size = PROCESS_LIST_BYTES
-        while size <= PROCESS_LIST_LIMIT:
+        while True:
             buffer, needed = ctypes.create_string_buffer(size), _DWORD()
             status = self._nt.NtQuerySystemInformation(
                 SYSTEM_PROCESS_INFORMATION, buffer, size, ctypes.byref(needed)
@@ -570,8 +570,9 @@ class Kernel32:
             if status != STATUS_INFO_LENGTH_MISMATCH:
                 self._nt_check(status, "NtQuerySystemInformation")
                 return tuple(self._process_entries(buffer))
-            size = max(2 * size, int(needed.value))
-        raise Win32Error("NtQuerySystemInformation", ERROR_INSUFFICIENT_BUFFER)
+            if max(size + 1, needed.value) > PROCESS_LIST_LIMIT:
+                raise Win32Error("NtQuerySystemInformation", ERROR_INSUFFICIENT_BUFFER)
+            size = min(max(2 * size, needed.value), PROCESS_LIST_LIMIT)
 
     @staticmethod
     def _process_entries(buffer: ctypes.Array[ctypes.c_char]) -> Iterator[ProcessEntry]:
