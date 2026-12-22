@@ -29,14 +29,14 @@ workload started is left. It rests on four facts:
    It is in the job and held, or runs outside, or may not be opened, or has ended. What is
    seen is noted before anything else can fail, and stays true. If a call fails, the
    inspection is finished later with the same handle, so with the same process.
-4. Read the port until it has no more to tell; if it always has, the look fails, keeping all
-   it learned. One that ended meanwhile is a ghost until the *next* list, which is the first
-   to show all it started. What remains of the descendants of members and ghosts was started
-   outside the job, and is put into it. Only a child of a *held* parent qualifies for that,
-   and only after its own handle confirmed parent and creation time, so no reused PID leads
-   to a stranger. One that has ended is taken for a process of the job only if its PID had
-   been reported before its mark, and if there is a ghost with its PID, so that whatever it
-   started is looked for as well.
+4. Ask the job again, and read the port until it has no more to tell; if it always has,
+   the look fails, keeping all it learned. One that ended meanwhile is a ghost until the
+   *next* list, which is the first to show all it started. What remains of the descendants
+   of members and ghosts was started outside the job, and is put into it. Only a child of
+   a *held* parent qualifies for that, and only after its own handle confirmed parent and
+   creation time, so no reused PID leads to a stranger. One that has ended is taken for a
+   process of the job only if its PID had been reported before its mark, and if there is a
+   ghost with its PID, so that whatever it started is looked for as well.
 
 Whose child a process is follows without a clock if its parent was on the previous list,
 as that has had its PID ever since. Otherwise it must be younger than its parent. Creation
@@ -88,7 +88,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -173,9 +173,13 @@ class _Reported:
 
 @dataclass(slots=True)
 class _Backlog:
-    """Who joined the job and has not been dealt with yet, by PID."""
+    """Who joined the job and has not been dealt with yet, by PID.
 
-    reported: dict[int, _Reported] = field(default_factory=dict)
+    It can get long, and is dealt with from its start, so it has to forget those at once: a
+    plain ``dict`` would go past all that were ever removed each time.
+    """
+
+    reported: OrderedDict[int, _Reported] = field(default_factory=OrderedDict)
     running: set[int] = field(default_factory=set)
     """The PIDs none of whose processes is known to have ended.
 
@@ -197,6 +201,15 @@ class _Backlog:
         if pid in self.reported:
             self.reported[pid].ended = True
             self.running.discard(pid)
+
+    def only(self, named: frozenset[int]) -> None:
+        """Remember that all but these have ended."""
+        for pid in self.running - named:
+            self.reported[pid].ended = True
+        self.running = self.running & named
+
+    def first(self, count: int) -> tuple[int, ...]:
+        return tuple(islice(self.reported, count))
 
     def drop(self, pid: int) -> None:
         del self.reported[pid]
@@ -428,8 +441,7 @@ class JobScope:
         answer can prove that, nobody else may ask the job.
         """
         named = frozenset(self.api.job_pids(self.job))
-        for pid in self._joined.running - named:
-            self._joined.gone(pid)
+        self._joined.only(named)
         for pid in named - self.members.keys():
             self._joined.add(pid)
         return named
@@ -549,6 +561,7 @@ class JobScope:
             holder = self.members.get(entry.pid)
             if (holder is not None and holder.inside) or self.api.in_job(sight.handle, self.job):
                 sight.place = _INSIDE
+                self._joined.add(entry.pid)
             else:
                 sight.place = _OUTSIDE if self.api.running(sight.handle) else _ENDED
         if not self._is(sight.handle, entry):
@@ -569,8 +582,11 @@ class JobScope:
     def _judge(self, listing: _Listing) -> bool:
         """Deal with everything on the list; is the scope empty?
 
-        Until all of it succeeded nothing is concluded, and the list stays to be judged.
+        Until all of it succeeded nothing is concluded, and the list stays to be judged. The
+        job is asked again, as a process may have joined it unreported right before the list
+        was taken. If that was a stranger before, what it has started since is ours as well.
         """
+        self.pids()
         self._read_port()
         for _ in range(_ROUNDS):
             self._settle(listing.passing)
@@ -643,7 +659,7 @@ class JobScope:
         """
         refused: dict[int, Win32Error] = {}
         try:
-            for pid in tuple(islice(self._joined.reported, self._allowance)):
+            for pid in self._joined.first(self._allowance):
                 self._spend()
                 try:
                     self._take_in(pid, ghosts)
