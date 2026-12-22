@@ -572,15 +572,19 @@ def _lock_socket_path(path: Path) -> int:
     return fd
 
 
-_RECORD_RE = re.compile(rb"([0-9]+ [0-9]+\n)?")
-_RECORD_MAX = 256
+_RECORD_RE = re.compile(rb"([0-9]{1,20} [0-9]{1,20}\n)?")
+
+
+def _read_record(lock_fd: int) -> bytes:
+    """The record, or more than any record can have if the file is something else."""
+    return os.pread(lock_fd, 64, 0)
 
 
 def _is_ours(lock_fd: int) -> bool:
     """Is this a file that may be written to: one of its own, with a record or nothing in it?"""
     found = os.fstat(lock_fd)
     plain = stat.S_ISREG(found.st_mode) and found.st_nlink == 1
-    return plain and _RECORD_RE.fullmatch(os.pread(lock_fd, _RECORD_MAX, 0)) is not None
+    return plain and _RECORD_RE.fullmatch(_read_record(lock_fd)) is not None
 
 
 def _identity(found: os.stat_result) -> bytes:
@@ -614,7 +618,7 @@ def _remove_stale_socket(path: Path, lock_fd: int) -> None:
         raise ConfigError(f"{path} exists and is not a socket")
     if in_use:
         raise ConfigError(f"{path} is in use by a running server")
-    if os.pread(lock_fd, _RECORD_MAX, 0) != _identity(found):
+    if _read_record(lock_fd) != _identity(found):
         raise ConfigError(
             f"{path} is a socket that ballastd has no record of (0.2.0 left one at every stop); "
             "remove it if no program uses it"
