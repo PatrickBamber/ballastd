@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Workloads on macOS**: `ballast serve` runs `driver = "process"` on macOS.
+  - Each workload gets a session and process group of its own. A stop is SIGTERM,
+    then SIGKILL after the grace period, and is reported only once `killpg` and
+    `ps` agree that no member is left.
+  - Usage is the resident memory of the group's largest process and lowers what a
+    lease still owes. Sums are not used, because `ps` counts shared pages in every
+    process. Of several `pid` reservations only the largest is credited.
+  - A group whose id may have been reused is never signalled. Its charge stays held
+    until the group is gone.
+  - Availability comes from `vm_stat`, capacity from `hw.memsize`.
+  - A launch record in `<state_dir>/launches`, written before any workload code
+    runs, lets a restarted daemon find and stop a launch it never bound.
+  - Docker workloads, cgroup targets, VRAM pools and the PSI guard are not
+    available there.
+
+### Changed
+
+- `ballast init` writes `driver = "process"` on macOS (was `fake`), and
+  `init --detect` finds the Apple Silicon GPU. `doctor` accepts such a config and
+  warns about docker workloads.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

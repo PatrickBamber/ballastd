@@ -77,7 +77,7 @@ class PlatformUnsupportedError(BallastError):
     """This host OS lacks a facility the operation needs (e.g. POSIX locks on Windows).
 
     The client commands work everywhere; the local daemon, its state store and
-    the service manager integration need Linux (or macOS for launchd).
+    the service manager integration need Linux or macOS.
     """
 
     code: ClassVar[str] = "platform_unsupported"

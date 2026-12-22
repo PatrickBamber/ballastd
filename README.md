@@ -10,8 +10,8 @@ Status: **v0.2.0 (alpha)**. Interfaces may still change between minor versions.
 
 ## What it does
 
-- **Models memory pools explicitly.** Linux unified-memory systems (CPU and
-  accelerators sharing one pool) and discrete NVIDIA/AMD GPUs with separate
+- **Models memory pools explicitly.** Unified-memory systems (CPU and
+  accelerators sharing one pool; Linux and Apple Silicon) and discrete NVIDIA/AMD GPUs with separate
   VRAM and system RAM pools.
 - **Keeps a charge ledger.** Every admitted workload is charged its declared
   memory until its observed usage catches up, so recently started workloads are
@@ -28,7 +28,8 @@ Status: **v0.2.0 (alpha)**. Interfaces may still change between minor versions.
 
 ## Install and quickstart
 
-Requires Linux with cgroup v2 and Python 3.11+. `uv tool install` (or
+Requires Python 3.11+ on Linux with cgroup v2, or on macOS (see the macOS status
+below). `uv tool install` (or
 `pipx install`) puts two equivalent commands on your `PATH`: `ballast` and
 `ballastd`.
 
@@ -97,17 +98,37 @@ Service details:
   is kept with a note, because local `ballast` clients read the config to find
   the daemon.
 
-macOS status: `ballast` works as a client (`--url` / `BALLAST_URL`), and the
-daemon can serve locally with the `fake` driver, which admits and tracks
-leases but never launches workloads (`ballast run` still runs your command).
-`ballast init` defaults to `fake` there, so `init --detect` -> `doctor
---config` passes. The `process` and `demo` drivers need Linux (`/proc`,
-cgroup v2, PSI). `ballast service --platform launchd` renders and installs a
-LaunchAgent (`~/Library/LaunchAgents/dev.ballastd.daemon.plist`), generated
-with `plistlib` and tested on Linux CI. On 21 December 2026 its full lifecycle
-(install, status, live API, leases, token auth, uninstall) was verified on an
-Apple Silicon Mac with the `fake` driver. Running real workloads on macOS isn't
-supported yet; it is tracked in [docs/ROADMAP.md](docs/ROADMAP.md).
+macOS status: the daemon launches, measures and stops native workloads with
+`driver = "process"`, which `ballast init --detect` configures (Apple Silicon
+is one unified pool shared by CPU and GPU). It differs from Linux:
+
+- **Containment** is a process group per workload, not a cgroup. A stop sends
+  SIGTERM to the group, SIGKILL after the grace period, and is reported only
+  once no member is left. A process that starts its own session or process
+  group (`setsid`, `setpgid`) leaves the workload: it is neither measured nor
+  stopped.
+- **Usage** is the resident memory (`ps`) of the group's largest process, not
+  the sum: forked processes share pages, which `ps` counts in each of them. The
+  rest of the charge stays held, as does Metal memory missing from RSS. A
+  workload spread over many processes is therefore held close to its full charge.
+- **Availability** is free + speculative + max(inactive, purgeable) pages
+  (`vm_stat`). This is an estimate, so keep a generous `floor_bytes`.
+- **Orphans after a restart:** if a workload's main process exits while the
+  daemon is down and leaves children, macOS cannot prove that the group is still
+  the workload's. The daemon logs a warning, never signals the group, and holds
+  the charge until the group is gone. Stop such processes yourself.
+- There is no PSI, so no thrash guard. Reservations can name a `--pid`, not a
+  `--cgroup`; with several, only the one with the largest process is credited. Docker workloads, the `demo` driver and `ballast calibrate` need
+  Linux.
+
+`driver = "fake"` still admits and tracks leases without launching anything.
+`ballast service --platform launchd` installs a LaunchAgent
+(`~/Library/LaunchAgents/dev.ballastd.daemon.plist`), generated with
+`plistlib`; its full lifecycle (install, status, live API, leases, token auth,
+uninstall) was verified on an Apple Silicon Mac on 21 December 2026. The
+`process` driver was verified on real hardware: a MacBook Pro (M2 Pro) with
+macOS 27.2.1. CI covers the macOS code on Linux with canned `sysctl`/`vm_stat`
+output and real processes. Next steps are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Windows status: client only. `ballast` installs and runs there for remote
 commands (`--url` / `BALLAST_URL`), `init --detect`, `doctor` and

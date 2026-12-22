@@ -4,7 +4,8 @@ The ``ballast`` client (``--version``, ``mcp config``, ``init``, ``doctor`` and
 every command that talks to a daemon over ``--url``) must import and run on
 any OS, including Windows. The daemon itself, its state store and the
 service-manager integration rely on POSIX facilities (``fcntl`` advisory
-locks, uid ownership checks, ``O_NOFOLLOW``, sessions/signals, cgroup v2), so
+locks, uid ownership checks, ``O_NOFOLLOW``, sessions/signals), and launching
+workloads needs cgroup v2 (Linux) or process groups with ``vm_stat`` (macOS), so
 those paths call into this module and fail with a typed
 :class:`~ballastd.errors.PlatformUnsupportedError` instead of an
 ``ImportError``/``AttributeError`` when the facility is missing.
@@ -35,15 +36,17 @@ __all__ = [
     "geteuid",
     "getuid",
     "is_linux",
+    "is_macos",
     "is_windows",
     "require_linux",
     "require_posix",
+    "require_workload_host",
 ]
 
 #: What still works on a host that cannot run the daemon.
 CLIENT_HINT = (
     "on this host ballast works as a client: point it at a daemon running on Linux "
-    "with --url (or BALLAST_URL)"
+    "or macOS with --url (or BALLAST_URL)"
 )
 #: Hosts ``ballast service`` can manage.
 SERVICE_PLATFORMS = "Linux (systemd) and macOS (launchd)"
@@ -57,6 +60,10 @@ def is_linux() -> bool:
     return sys.platform.startswith("linux")
 
 
+def is_macos() -> bool:
+    return sys.platform == "darwin"
+
+
 def _posix_ok() -> bool:
     return not is_windows() and _HAVE_FLOCK and hasattr(os, "geteuid")
 
@@ -66,7 +73,7 @@ def require_posix(feature: str) -> None:
     if not _posix_ok():
         raise PlatformUnsupportedError(
             f"{feature} is not supported on {sys.platform}: it needs a POSIX host "
-            f"(Linux; the daemon's process driver needs cgroup v2); {CLIENT_HINT}"
+            f"(Linux or macOS); {CLIENT_HINT}"
         )
 
 
@@ -77,6 +84,16 @@ def require_linux(feature: str) -> None:
         raise PlatformUnsupportedError(
             f"{feature} is not supported on {sys.platform}: it needs Linux (cgroup v2, "
             f"pidfd, /proc); {CLIENT_HINT}"
+        )
+
+
+def require_workload_host(feature: str) -> None:
+    """Raise :class:`PlatformUnsupportedError` unless real workloads can be managed here."""
+    require_posix(feature)
+    if not (is_linux() or is_macos()):
+        raise PlatformUnsupportedError(
+            f"{feature} is not supported on {sys.platform}: it needs Linux (cgroup v2) or "
+            f"macOS (process groups); {CLIENT_HINT}"
         )
 
 

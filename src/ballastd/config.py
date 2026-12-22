@@ -51,11 +51,12 @@ class ApiConfig(StrictModel):
         return host
 
 
-#: ``process``: real argv processes in delegated cgroup v2 scopes (production).
-#: ``demo``: real argv child processes without cgroups and synthetic, constant
-#: pool availability (development and end-to-end verification only).
-#: ``fake``: nothing is ever spawned (in-memory driver; tests and dry demos).
 DriverKind = Literal["process", "demo", "fake"]
+"""``process``: real argv processes in delegated cgroup v2 scopes, or on macOS in
+process groups of their own (production).
+``demo``: real argv child processes without cgroups and synthetic, constant pool
+availability (development and end-to-end verification only).
+``fake``: nothing is ever spawned (in-memory driver; tests and dry demos)."""
 
 
 class DaemonOptions(StrictModel):
@@ -64,14 +65,16 @@ class DaemonOptions(StrictModel):
     """Delegated cgroup v2 subtree the ``process`` driver creates workload scopes in.
 
     ``"auto"``: ``<own delegated cgroup>/workloads``, resolved when the daemon
-    starts (see :mod:`ballastd.delegation`); requires a ``Delegate=yes`` unit."""
+    starts (see :mod:`ballastd.delegation`); requires a ``Delegate=yes`` unit.
+    Ignored on macOS, which has no cgroups."""
     sweep_interval_s: PositiveSeconds = 2.0
     """Background probe sweep period (feeds ``/ready`` and headroom)."""
     reap_interval_s: PositiveSeconds = 5.0
     """Idle/TTL/orphan reaper period."""
     admission_timeout_s: PositiveSeconds = 120.0
     psi_guard: StrictBool = True
-    """Block admissions while PSI/refault signals show thrashing (``process`` driver only)."""
+    """Block admissions while PSI/refault signals show thrashing (``process`` driver on
+    Linux only: macOS has no PSI)."""
 
 
 class WorkloadPolicyConfig(StrictModel):

@@ -14,8 +14,8 @@ authors = [{ name = "ballastd contributors" }]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "License :: OSI Approved :: Apache Software License",
-    # The daemon runs on Linux; the `ballast` client (remote --url commands, init,
-    # doctor, mcp config) also runs on macOS and Windows.
+    # The daemon runs on Linux and macOS; the `ballast` client (remote --url commands,
+    # init, doctor, mcp config) also runs on Windows.
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",

@@ -9,6 +9,7 @@ from ballastd.errors import ProbeError
 from ballastd.probes.cgroup_v2 import CgroupV2Probe
 from ballastd.probes.host_memory import native_total_memory
 from ballastd.probes.linux_uma import LinuxUMAProbe, reading
+from ballastd.probes.macos_uma import AppleGpuProbe
 from ballastd.probes.nvml import NvmlProbe
 from ballastd.probes.protocol import GpuMemory, GpuMemoryProbe
 from ballastd.probes.rocm_sysfs import RocmSysfsProbe
@@ -53,6 +54,7 @@ class HardwareDetector:
         sys_root: Path = Path("/sys"),
         *,
         nvidia: GpuMemoryProbe | None = None,
+        apple: GpuMemoryProbe | None = None,
         system: str | None = None,
         total_memory: Callable[[], int] = native_total_memory,
     ):
@@ -60,6 +62,7 @@ class HardwareDetector:
         self.groups = CgroupV2Probe(Path(sys_root) / "fs/cgroup", proc_root)
         self.sources = (nvidia or NvmlProbe(), RocmSysfsProbe(sys_root))
         self.nvidia = self.sources[0]
+        self.apple = apple or AppleGpuProbe()
         self.system = system
         self.total_memory = total_memory
 
@@ -118,12 +121,16 @@ class HardwareDetector:
     def _detect_native(self, system: str) -> HardwareReport:
         """Inventory without procfs/sysfs: RAM from the OS, NVIDIA GPUs via NVML/nvidia-smi.
 
+        macOS has no NVIDIA driver: there the only GPU is that of Apple Silicon, which
+        shares the host's memory.
+
         PSI, cgroup v2 and dmem are Linux-only and reported as absent.
         """
         ram = self.total_memory()
         warnings: list[str] = []
         try:
-            cards = list(self.nvidia.read_gpu_memory())
+            gpus = self.apple if system == "darwin" else self.nvidia
+            cards = list(gpus.read_gpu_memory())
         except ProbeError as exc:
             cards = []
             warnings.append(str(exc))

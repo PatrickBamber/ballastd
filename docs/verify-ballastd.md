@@ -149,7 +149,7 @@ token. `serve` refuses the group/world-readable file with exit `2`
 (`env_file_invalid`, "chmod 600"), as it does a symlink, a non-regular file, a
 file owned by another user, an unknown key or a variable also set in the
 environment; no message contains a token value. On macOS, `init --detect`
-writes `driver = "fake"` and `doctor --config` on it exits `0`.
+writes `driver = "process"` and `doctor --config` on it exits `0`.
 
 ## 7. Clean up
 
