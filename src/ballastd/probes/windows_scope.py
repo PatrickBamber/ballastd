@@ -55,8 +55,8 @@ that seems to be a stranger may stay uninspected, if that fails twice. One that 
 on the next list is taken for new, and breaches the scope if it seems to be ours by then. A look
 also fails, and is continued by the next, once it has read or looked up a fixed number of
 notices, as those can pile up without limit. All else is done once for each process. If one
-look after the other fails, a fixed number of ended processes stay held, and the others are
-kept as ghosts, which can breach the scope needlessly.
+look after the other fails, a fixed number of ended processes stay held. Letting go of more
+breaches the scope, as everything above rests on their being held until a list was judged.
 
 What Windows does not reveal, and this cannot tell:
 
@@ -298,8 +298,6 @@ class _Listing:
     """Those that have been ours from the start, as far as the last round could tell."""
     passing: _Ghosts = field(default_factory=dict)
     """Those that turned out since to have ended, before or after it was taken."""
-    unheld: frozenset[int] = frozenset()
-    """The PIDs of those that were let go of before it was taken, so they can be on it still."""
 
     def handles(self) -> Iterator[int]:
         return (sight.handle for sight in self.sights.values() if sight.handle is not None)
@@ -344,16 +342,15 @@ class _Listing:
         another holder in the meantime, a child is not older than its parent, nor younger
         than the next holder. Whoever is within the ``leeway`` of the clock counts.
         Whoever is listed with the PID of a ghost that had ended before is its successor.
-        For one that was passing, or that was not held until the list was taken, it can be the
-        ghost itself, an earlier or a later holder, so nothing follows from that.
+        For one that was passing it can be the ghost itself, an earlier or a later holder,
+        so nothing follows from that.
         Only PIDs that somebody on the list names are looked at, as ghosts can pile up.
         """
         children: defaultdict[int, list[ProcessEntry]] = defaultdict(list)
         oldest: dict[int, int] = {}
         for entry in self.processes:
             children[entry.parent].append(entry)
-            if entry.pid not in self.unheld:
-                oldest[entry.pid] = min(entry.created, oldest.get(entry.pid, entry.created))
+            oldest[entry.pid] = min(entry.created, oldest.get(entry.pid, entry.created))
         found: _Entries = {}
 
         def follow(spans: Iterable[tuple[int, float, float]]) -> None:
@@ -424,8 +421,6 @@ class JobScope:
     _foreign: frozenset[int] = frozenset()
     """The PIDs on it of all that were not ours by then, or not for sure."""
     _listing: _Listing | None = None
-    _unheld: set[int] = field(default_factory=set)
-    """The PIDs of those let go of since the last list, though they may still be on the next."""
     _retired: list[int] = field(default_factory=list)
     _marks: dict[int, Callable[[], None]] = field(default_factory=dict)
     """What to do once the port has been read up to each mark in it."""
@@ -535,11 +530,10 @@ class JobScope:
     def _shed(self) -> None:
         """If looks go on failing, do not hold ever more processes that have ended.
 
-        Only a completed look lets go of those. Too many of them become ghosts instead, which
-        the next list needs as well before the scope can be empty. Less is known about a ghost,
-        so that can breach the scope needlessly, but not hide anything: as they can still be on
-        the next list, whoever is on it with their PID proves nothing. Those that the list still
-        to be judged has to do with stay held.
+        All that is known rests on each being held until a list does not show it, which takes
+        a completed look. So letting go of any before that breaches the scope: whatever is
+        overlooked or mistaken from then on, it is never called empty. Those that the list
+        still to be judged has to do with stay held, as a completed look lets go of them.
         """
         if len(self.members) + len(self._dead) <= _SPARE:
             return
@@ -553,12 +547,12 @@ class JobScope:
         ]
         if len(ended) + len(dead) <= _SPARE:
             return
-        ghosts = self._ghosts if listing is None else listing.passing
-        for pid in ended:
-            self._retired.append(self.members.pop(pid).handle)
-            ghosts[pid] = math.inf
+        self._give_up(
+            f"{self.path} could not be looked at while more than {_SPARE} of its processes ended, "
+            "so others may have escaped its job object unseen"
+        )
+        self._retired.extend(self.members.pop(pid).handle for pid in ended)
         self._retired.extend(map(self._dead.pop, dead))
-        self._unheld.update(ended, (entry.pid for entry in dead))
 
     def pids(self) -> frozenset[int]:
         """Who is in the job. Whoever is named is ours, even if the port never reports it.
@@ -609,7 +603,6 @@ class JobScope:
         held = frozenset(member.entry for member in self.members.values())
         shown = self.api.processes()
         dead = frozenset(self._dead.keys() | {self.members[pid].entry for pid in ended})
-        unheld, self._unheld = frozenset(self._unheld), set()
         return _Listing(
             tuple(entry for entry in shown if entry not in dead),
             frozenset(shown),
@@ -620,7 +613,6 @@ class JobScope:
             clock,
             notices,
             held=held,
-            unheld=unheld,
         )
 
     def _read_clock(self, clock: _Clock) -> _Clock:
@@ -1093,9 +1085,12 @@ class JobScope:
                 self._contain(pid, member)
 
     def _breach(self, pid: int, why: Win32Error | str) -> None:
+        self._give_up(
+            f"process {pid} escaped the job object of {self.path} and cannot be put into it ({why})"
+        )
+
+    def _give_up(self, why: str) -> None:
+        """Never call the scope empty again."""
         if self.breach is None:
-            self.breach = (
-                f"process {pid} escaped the job object of {self.path} and cannot be put into "
-                f"it ({why}); the workload counts as running until ballastd is restarted"
-            )
+            self.breach = f"{why}; the workload counts as running until ballastd is restarted"
             _log.error("%s", self.breach)
