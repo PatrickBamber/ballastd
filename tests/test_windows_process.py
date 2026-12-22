@@ -2531,6 +2531,42 @@ def test_that_a_held_process_ends_says_nothing_about_earlier_ones_with_its_pid(
     assert child.exit_code is None
 
 
+@pytest.mark.parametrize("listed", [False, True])
+@pytest.mark.parametrize(
+    "call",
+    ["NtQueryInformationProcess", "GetProcessTimes"],
+)
+def test_that_a_process_ends_while_it_is_identified_says_nothing_about_earlier_ones(
+    host: FakeWindows, driver: WindowsProcessDriver, call: str, listed: bool
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    child = host.fork(stranger.pid)
+    host.vanish(stranger.pid)
+    host.go_on(10_000)
+    held: list[Any] = []
+
+    def follow() -> None:
+        successor = host.fork(process.pid, pid=stranger.pid)
+
+        def end(name: str) -> None:
+            if name == call and not held and successor in host.handles.values():
+                held.append(successor)
+                host.exit(successor.pid)
+
+        host.meanwhile = end
+
+    if listed:
+        during(host, "NtQuerySystemInformation", follow)
+    else:
+        follow()
+    assert not driver.is_drained(process)
+    assert held
+    healthy(host, driver, process)
+    assert child.exit_code is None
+
+
 def test_a_stranger_that_is_listed_again_after_it_has_ended_is_not_new(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:

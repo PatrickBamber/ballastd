@@ -605,15 +605,38 @@ def test_a_socket_that_another_program_bound_is_never_replaced(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
-def test_a_socket_that_could_not_be_recorded_is_not_left_behind(
-    uds_settings: ServerSettings, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("content", ["notes\n", "1 2\n3 4\n", "1 2", "7" * 300])
+def test_a_file_that_is_no_lock_file_keeps_its_content(
+    uds_settings: ServerSettings, content: str
+) -> None:
+    lock = Path(f"{uds_settings.uds}.lock")
+    lock.write_text(content)
+    for _ in range(2):
+        with pytest.raises(ConfigError, match="not a lock file"):
+            bind_sockets(uds_settings)
+    assert lock.read_text() == content
+    lock.unlink()
+    other = lock.with_name("other")
+    other.touch()
+    lock.hardlink_to(other)
+    with pytest.raises(ConfigError, match="not a lock file"):
+        bind_sockets(uds_settings)
+    assert other.read_text() == ""
+    other.unlink()
+    bind_sockets(uds_settings).close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
+@pytest.mark.parametrize("call", ["pwrite", "socket"])
+def test_a_socket_that_could_not_be_made_or_recorded_leaves_nothing_behind(
+    uds_settings: ServerSettings, monkeypatch: pytest.MonkeyPatch, call: str
 ) -> None:
     def full(*_: object) -> int:
         raise OSError(errno.ENOSPC, "no space left on device")
 
     assert uds_settings.uds is not None
     with monkeypatch.context() as patch:
-        patch.setattr(os, "pwrite", full)
+        patch.setattr(os if call == "pwrite" else socket, call, full)
         with pytest.raises(OSError, match="no space"):
             bind_sockets(uds_settings)
     assert not uds_settings.uds.exists()

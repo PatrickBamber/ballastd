@@ -27,6 +27,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import socket
 import stat
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -565,7 +566,21 @@ def _lock_socket_path(path: Path) -> int:
     except OSError as exc:
         os.close(fd)
         raise ConfigError(f"cannot lock {lock}: {exc}") from exc
+    if not _is_ours(fd):
+        os.close(fd)
+        raise ConfigError(f"{lock} exists and is not a lock file of ballastd")
     return fd
+
+
+_RECORD_RE = re.compile(rb"([0-9]+ [0-9]+\n)?")
+_RECORD_MAX = 256
+
+
+def _is_ours(lock_fd: int) -> bool:
+    """Is this a file that may be written to: one of its own, with a record or nothing in it?"""
+    found = os.fstat(lock_fd)
+    plain = stat.S_ISREG(found.st_mode) and found.st_nlink == 1
+    return plain and _RECORD_RE.fullmatch(os.pread(lock_fd, _RECORD_MAX, 0)) is not None
 
 
 def _identity(found: os.stat_result) -> bytes:
@@ -599,7 +614,7 @@ def _remove_stale_socket(path: Path, lock_fd: int) -> None:
         raise ConfigError(f"{path} exists and is not a socket")
     if in_use:
         raise ConfigError(f"{path} is in use by a running server")
-    if os.pread(lock_fd, 256, 0) != _identity(found):
+    if os.pread(lock_fd, _RECORD_MAX, 0) != _identity(found):
         raise ConfigError(
             f"{path} is a socket that ballastd has no record of (0.2.0 left one at every stop); "
             "remove it if no program uses it"
@@ -609,27 +624,36 @@ def _remove_stale_socket(path: Path, lock_fd: int) -> None:
 
 def _bind_uds(path: Path) -> tuple[socket.socket, _UnixSocket]:
     lock_fd = _lock_socket_path(path)
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         _remove_stale_socket(path, lock_fd)
-        old = os.umask(0o177)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            sock.bind(str(path))
-        finally:
-            os.umask(old)
-        try:
-            path.chmod(0o600)
-            made = path.lstat()
-            os.ftruncate(lock_fd, 0)
-            os.pwrite(lock_fd, _identity(made), 0)
+            made = _make_socket(sock, path, lock_fd)
         except BaseException:
-            path.unlink(missing_ok=True)
+            sock.close()
             raise
     except BaseException:
-        sock.close()
         os.close(lock_fd)
         raise
     return sock, _UnixSocket(path, (made.st_dev, made.st_ino), lock_fd)
+
+
+def _make_socket(sock: socket.socket, path: Path, lock_fd: int) -> os.stat_result:
+    """Bind the socket and record it, or leave no file behind."""
+    old = os.umask(0o177)
+    try:
+        sock.bind(str(path))
+    finally:
+        os.umask(old)
+    try:
+        path.chmod(0o600)
+        made = path.lstat()
+        os.ftruncate(lock_fd, 0)
+        os.pwrite(lock_fd, _identity(made), 0)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return made
 
 
 def _bind_option() -> int:

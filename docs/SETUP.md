@@ -48,14 +48,16 @@ Add each heavy program to `ballastd.toml`, with the most memory it needs:
 ```toml
 [[workloads]]
 name = "my-model"
-charges = { gpu0 = "8GiB" }
+charges = { host = "8GiB" }
 [workloads.launch]
 argv = ["/usr/bin/my-server", "--port", "8080"]
 ```
 
 `charges` names the memory domains the program uses. They are the `[[topology.domains]]` in
-your file, which `init --detect` wrote: `host` is always there, and each GPU has one such
-as `gpu0` or `gpu1`. For a program that uses no GPU write `charges = { host = "8GiB" }`.
+your file, which `init --detect` wrote. `host`, the machine's own memory, is always there. A
+GPU has one of its own, such as `gpu0` or `gpu1`: look up its `id` in your file, and for a
+program that needs 8 GiB on it and 2 GiB of the machine's write
+`charges = { gpu0 = "8GiB", host = "2GiB" }`.
 Then run `ballast config check ~/.config/ballastd/ballastd.toml`, restart the daemon
 (`ballast service install` again does that), and try `ballast plan my-model`: it says
 what would happen without doing it.
@@ -69,9 +71,18 @@ ballast mcp config --client claude-code --url http://127.0.0.1:7433 --no-token  
 This prints an entry to paste into the client. `--url` names the daemon on this machine, with
 the `port` of your file: without it the entry is for whatever `BALLAST_URL` names, such as an
 SSH tunnel to another machine. With `--no-token` it never sends a token that is meant for
-another daemon. If you set tokens (below), leave `--no-token` out: the entry then names the
-environment variable `BALLASTD_TOKEN`, but never contains the token. Plugins are described
-in [PLUGINS.md](PLUGINS.md).
+another daemon. Plugins are described in [PLUGINS.md](PLUGINS.md).
+
+If you set tokens (below), write `--token-env LOCAL_BALLASTD_TOKEN` instead of `--no-token`.
+The entry then names that variable, but never contains the token. Set it where the agent
+starts, for example in the shell you start it from:
+
+```sh
+export LOCAL_BALLASTD_TOKEN="$(sed -n 's/^BALLASTD_MUTATE_TOKEN=//p' \
+  "${XDG_CONFIG_HOME:-$HOME/.config}/ballastd/ballastd.env")"
+```
+
+An agent that should only look needs no more than the `BALLASTD_READ_TOKEN`.
 
 ## 4. Choose who can reach it
 
