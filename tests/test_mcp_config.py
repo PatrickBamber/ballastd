@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tomllib
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -133,7 +134,8 @@ def test_cli_mcp_config() -> None:
     assert as_json.exit_code == 0, as_json.output
     data = json.loads(as_json.stdout)
     assert data["client"] == "claude-code"
-    assert json.loads(data["content"])["mcpServers"]["ballastd"]["command"] == EXE
+    server = json.loads(data["content"])["mcpServers"]["ballastd"]
+    assert server["command"] == str(Path(EXE).absolute())
     no_token = CliRunner().invoke(main, ["mcp", "config", "--no-token"])
     assert "TOKEN" not in no_token.stdout
     bad = CliRunner().invoke(main, ["mcp", "config", "--name", "a b", "--json"])
@@ -144,7 +146,7 @@ def test_cli_mcp_config() -> None:
 def test_cli_mcp_config_default_executable_is_absolute() -> None:
     result = CliRunner().invoke(main, ["mcp", "config", "--client", "generic"])
     command = json.loads(result.stdout)["mcpServers"]["ballastd"]["command"]
-    assert command == "ballast" or command.startswith("/")
+    assert command == "ballast" or Path(command).is_absolute()
 
 
 def test_cli_mcp_server_options_still_parse(monkeypatch: pytest.MonkeyPatch) -> None:

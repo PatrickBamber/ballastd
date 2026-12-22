@@ -35,6 +35,7 @@ except ImportError:  # Windows: no POSIX advisory locks
 
 __all__ = [
     "CLIENT_HINT",
+    "PACKAGED_PROGRAM_PROBLEM",
     "PACKAGED_PYTHON_PROBLEM",
     "SERVICE_PLATFORMS",
     "flock_exclusive",
@@ -69,6 +70,13 @@ PACKAGED_PYTHON_PROBLEM = (
     "with a Python from python.org or uv"
 )
 """Why :func:`is_packaged_windows_python` rules out launching workloads."""
+
+PACKAGED_PROGRAM_PROBLEM = (
+    "Windows started the program outside the daemon's Job Object, as it does with packaged "
+    "programs such as the Python of the Microsoft Store, so it could not be contained if the "
+    "daemon ended; use an ordinary program, for example a Python from python.org or uv"
+)
+"""Why a program cannot be a workload although ballastd itself is not packaged."""
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
