@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Native Windows daemon** (`ballast serve`), using only the standard library. Tested
+  against simulated Win32 calls; not yet run on a real Windows machine.
+  - The `process` driver runs every workload in a Job Object. Stop and evict end
+    the whole job, and workloads end when the daemon exits. `.bat` and `.cmd`
+    files are refused.
+  - Memory probes: physical memory, working sets, and total and per-process VRAM of
+    AMD, NVIDIA and Intel cards. `init --detect` and `doctor` use them too.
+  - The state directory and store are locked with `msvcrt.locking`.
+  - Docker workloads, the `demo` driver, `calibrate`, Unix sockets, `--env-file`,
+    `ballast service` and the PSI guard remain unavailable there.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

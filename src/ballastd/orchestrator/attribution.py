@@ -25,8 +25,7 @@ from typing import Protocol, runtime_checkable
 
 from ballastd.errors import ProbeError, ReservationInvalid
 from ballastd.lease import validate_cgroup_path
-from ballastd.probes.cgroup_v2 import CgroupV2Probe
-from ballastd.probes.protocol import TargetProbe
+from ballastd.probes.protocol import ScopeMemory, TargetProbe
 from ballastd.probes.usage import in_scope
 from ballastd.reservation import AttributionTarget, CgroupTarget, PidTarget
 from ballastd.topology import PoolId
@@ -93,10 +92,14 @@ class ReservationAttributor(Protocol):
     def group_of(self, target: AttributionTarget) -> str | None: ...
 
 
+class MeasuringProbe(TargetProbe, Protocol):
+    def read_scope_memory(self, cgroup_path: str) -> ScopeMemory: ...
+
+
 class HostAttributor:
     """Resolves targets on this host; anything it cannot measure now is refused."""
 
-    def __init__(self, cgroups: CgroupV2Probe) -> None:
+    def __init__(self, cgroups: MeasuringProbe) -> None:
         self._cgroups = cgroups
 
     def resolve_cgroup(self, path: str) -> CgroupTarget:

@@ -58,7 +58,7 @@ from ballastd.client import (
     quote_segment,
 )
 from ballastd.clientconf import Role, resolve_connection
-from ballastd.config import DaemonConfig, DriverKind, load_config
+from ballastd.config import DaemonConfig, DriverKind, load_config, windows_problem
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
 from ballastd.transientscope import new_unit, scope_prefix, wait_for_scope
@@ -233,11 +233,24 @@ def _unsupported(exc: PlatformUnsupportedError, *, as_json: bool = False) -> NoR
     _fail(EXIT_INVALID, exc.code, str(exc), as_json=as_json)
 
 
-def _require_posix(feature: str, *, as_json: bool = False) -> None:
+def _require_daemon_host(feature: str, *, as_json: bool = False) -> None:
     try:
-        hostos.require_posix(feature)
+        hostos.require_daemon_host(feature)
     except PlatformUnsupportedError as exc:
         _unsupported(exc, as_json=as_json)
+
+
+def _require_servable(cfg: DaemonConfig, driver: DriverKind) -> None:
+    """Exit unless this host can run ``driver`` with ``cfg``."""
+    if hostos.is_windows():
+        problem = windows_problem(cfg, driver)
+        if problem is not None:
+            _fail(EXIT_INVALID, PlatformUnsupportedError.code, f"on {sys.platform}, {problem}")
+    elif driver in ("process", "demo"):
+        try:
+            hostos.require_linux(f"the {driver!r} driver (`ballast serve`)")
+        except PlatformUnsupportedError as exc:
+            _unsupported(exc)
 
 
 def _load_config_or_exit(path: Path, *, as_json: bool = False) -> DaemonConfig:
@@ -358,7 +371,7 @@ def serve(
     audit_log: bool,
 ) -> None:
     """Run the ballastd daemon (HTTP API + /mcp)."""
-    _require_posix("running the ballastd daemon (`ballast serve`)")
+    _require_daemon_host("running the ballastd daemon (`ballast serve`)")
     from ballastd.api.auth import AuthConfig, ensure_bind_allowed  # noqa: PLC0415 - light CLI
     from ballastd.api.runtime import ServerSettings  # noqa: PLC0415
     from ballastd.api.server import create_app  # noqa: PLC0415
@@ -368,11 +381,7 @@ def serve(
         _fail(EXIT_INVALID, "invalid_argument", "--demo and --fake are mutually exclusive")
     cfg = _load_config_or_exit(config_path)
     driver: DriverKind = "demo" if demo else "fake" if fake else cfg.daemon.driver
-    if driver in ("process", "demo"):
-        try:
-            hostos.require_linux(f"the {driver!r} driver (`ballast serve`)")
-        except PlatformUnsupportedError as exc:
-            _unsupported(exc)
+    _require_servable(cfg, driver)
     socket_path = uds or (Path(cfg.api.uds) if cfg.api.uds else None)
     if no_tcp and socket_path is None:
         _fail(EXIT_INVALID, "invalid_argument", "--no-tcp requires --uds")
@@ -522,9 +531,9 @@ def _attribution_text(r: dict[str, Any]) -> str:
 
 
 def _local_status(path: Path, as_json: bool) -> None:
-    from ballastd.store import StateStore  # noqa: PLC0415 - POSIX-only
+    from ballastd.store import StateStore  # noqa: PLC0415 - light CLI
 
-    _require_posix("reading a local state store", as_json=as_json)
+    _require_daemon_host("reading a local state store", as_json=as_json)
     try:
         with StateStore.open(path, read_only=True) as store:
             workloads = [
@@ -952,9 +961,10 @@ ATTRIBUTE_TIMEOUT_S = 15.0
 def _local_boot_id() -> str | None:
     """This host's boot id, so a daemon elsewhere refuses our cgroups and PIDs."""
     from ballastd.probes import LinuxUMAProbe  # noqa: PLC0415
+    from ballastd.probes.windows_jobs import read_boot_id  # noqa: PLC0415
 
     try:
-        return LinuxUMAProbe().read_boot_id()
+        return read_boot_id() if hostos.is_windows() else LinuxUMAProbe().read_boot_id()
     except BallastError:
         return None
 
@@ -2241,9 +2251,9 @@ def state() -> None:
 @json_option
 def state_check(path: Path, as_json: bool) -> None:
     """Fully validate a state store without modifying it (fails closed)."""
-    from ballastd.store import StateStore  # noqa: PLC0415 - POSIX-only
+    from ballastd.store import StateStore  # noqa: PLC0415 - light CLI
 
-    _require_posix("reading a local state store", as_json=as_json)
+    _require_daemon_host("reading a local state store", as_json=as_json)
     try:
         with StateStore.open(path, read_only=True) as store:
             data = {

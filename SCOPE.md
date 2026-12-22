@@ -12,6 +12,8 @@ enough to maintain and verify properly.
     memory pool.
   - Linux discrete NVIDIA GPUs (VRAM pool + system RAM pool).
   - Linux discrete AMD GPUs (VRAM/GTT pools + system RAM pool).
+  - Windows with discrete AMD, NVIDIA or Intel GPUs (VRAM pool + system RAM pool),
+    after v0.2.0: native processes in Job Objects, which end with the daemon.
   - macOS and Windows as clients of a remote daemon (plus `init`, `doctor` and
     `mcp config`). On macOS the daemon also serves locally with the `fake`
     driver, which never launches workloads.
@@ -48,7 +50,8 @@ enough to maintain and verify properly.
 - Model downloading, conversion, quantization or benchmarking.
 - Kubernetes, Compose or other multi-container orchestration.
 - Launching or managing workloads on macOS / Apple Silicon.
-- Running the daemon on Windows.
+- On Windows: Docker workloads, a Windows service, and workloads that outlive the
+  daemon.
 - User accounts, multi-tenant authentication or network-exposed APIs beyond
   the local host/LAN use the operator explicitly configures.
 - A graphical user interface.

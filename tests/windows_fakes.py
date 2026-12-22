@@ -1,0 +1,419 @@
+"""In-memory stand-ins for kernel32, pdh, winreg and msvcrt.
+
+They sit below :mod:`ctypes`: the code under test builds the real structures and
+passes real pointers, and these fill them in, so layouts and calls are exercised on
+every host.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import errno
+import os
+import subprocess
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from ballastd.probes.windows_gpu import (
+    DIRECTX_KEY,
+    DISPLAY_CLASS_KEY,
+    PDH_MORE_DATA,
+    CounterItem,
+)
+from ballastd.win32 import CREATE_SUSPENDED, Kernel32
+
+GIB = 2**30
+WIN_BOOT = "11111111-1111-4111-8111-111111111111"
+
+
+class Function:
+    """Callable like a ``ctypes`` function, including settable prototypes."""
+
+    def __init__(self, call: Callable[..., Any]) -> None:
+        self.call = call
+        self.restype: Any = None
+        self.argtypes: Any = None
+
+    def __call__(self, *args: Any) -> Any:
+        return self.call(*args)
+
+
+@dataclass
+class FakeProcess:
+    pid: int
+    created: int
+    working_set: int = 0
+    private: int = 0
+    exit_code: int | None = None
+    suspended: bool = False
+    denied: bool = False
+    survives_break: bool = False
+
+
+@dataclass
+class FakeJob:
+    name: str
+    limits: int = 0
+    pids: list[int] = field(default_factory=list)
+    handles: int = 0
+
+
+class FakeWindows:
+    """Processes, jobs and handles; ``api`` is the real wrapper on top of them."""
+
+    def __init__(self) -> None:
+        self.processes: dict[int, FakeProcess] = {}
+        self.jobs: dict[str, FakeJob] = {}
+        self.handles: dict[int, FakeProcess | FakeJob | int | str] = {}
+        self.error = 0
+        self.private_supported = True
+        self.console = True
+        self.fail: dict[str, int] = {}
+        self.calls: list[str] = []
+        self.breaks: list[int] = []
+        self._next_handle = 0x100
+        self._next_pid = 4000
+        self._thread_cursor = 0
+        self.api = Kernel32(lambda _: self.library(), lambda: self.error)
+
+    def library(self) -> Any:
+        names = [n for n in dir(self) if n[0].isupper()]
+        return type("Library", (), {n: Function(self._guard(n)) for n in names})
+
+    def _guard(self, name: str) -> Callable[..., Any]:
+        def call(*args: Any) -> Any:
+            self.calls.append(name)
+            if name in self.fail:
+                self.error = self.fail[name]
+                return 0
+            self.error = 0
+            return getattr(self, name)(*args)
+
+        return call
+
+    def spawn(self, **kwargs: Any) -> FakeProcess:
+        self._next_pid += 4
+        process = FakeProcess(self._next_pid, 133_000_000_000_000_000 + self._next_pid, **kwargs)
+        self.processes[process.pid] = process
+        return process
+
+    def exit(self, pid: int, code: int = 0) -> None:
+        self.processes[pid].exit_code = code
+        for job in self.jobs.values():
+            if pid in job.pids:
+                job.pids.remove(pid)
+
+    def close_all(self) -> None:
+        """What Windows does when the daemon dies."""
+        for handle in list(self.handles):
+            self.CloseHandle(handle)
+
+    def _handle(self, target: FakeProcess | FakeJob | int | str) -> int:
+        self._next_handle += 4
+        self.handles[self._next_handle] = target
+        if isinstance(target, FakeJob):
+            target.handles += 1
+        return self._next_handle
+
+    def _failed(self, code: int) -> int:
+        self.error = code
+        return 0
+
+    def _job(self, handle: int) -> FakeJob:
+        job = self.handles[handle]
+        assert isinstance(job, FakeJob)
+        return job
+
+    def _process(self, handle: int) -> FakeProcess:
+        process = self.handles[handle]
+        assert isinstance(process, FakeProcess)
+        return process
+
+    def CloseHandle(self, handle: int) -> int:  # noqa: N802
+        target = self.handles.pop(handle)
+        if isinstance(target, FakeJob):
+            target.handles -= 1
+            if not target.handles:
+                assert target.limits == 0x2000
+                for pid in list(target.pids):
+                    self.exit(pid, 1)
+                del self.jobs[target.name]
+        return 1
+
+    def GlobalMemoryStatusEx(self, ref: Any) -> int:  # noqa: N802
+        status = ref._obj
+        assert status.dwLength == ctypes.sizeof(status) == 64
+        status.ullTotalPhys, status.ullAvailPhys = 64 * GIB, 40 * GIB
+        status.ullTotalPageFile, status.ullAvailPageFile = 72 * GIB, 45 * GIB
+        return 1
+
+    def GetTickCount64(self) -> int:  # noqa: N802
+        return 600_000
+
+    def CreateJobObjectW(self, _security: Any, name: str) -> int:  # noqa: N802
+        if name in self.jobs:
+            handle = self._handle(self.jobs[name])
+            self.error = 183
+            return handle
+        self.jobs[name] = FakeJob(name)
+        return self._handle(self.jobs[name])
+
+    def OpenJobObjectW(self, _access: int, _inherit: bool, name: str) -> int:  # noqa: N802
+        return self._handle(self.jobs[name]) if name in self.jobs else self._failed(2)
+
+    def SetInformationJobObject(self, job: int, kind: int, ref: Any, size: int) -> int:  # noqa: N802
+        assert (kind, size) == (9, 144)
+        self._job(job).limits = ref._obj.BasicLimitInformation.LimitFlags
+        return 1
+
+    def QueryInformationJobObject(  # noqa: N802
+        self, handle: int, kind: int, ref: Any, _size: int, _returned: Any
+    ) -> int:
+        job, info = self._job(handle), ref._obj
+        if kind == 1:
+            info.ActiveProcesses = len(job.pids)
+            return 1
+        assert kind == 3
+        info.NumberOfAssignedProcesses = len(job.pids)
+        room = len(info.ProcessIdList)
+        for index, pid in enumerate(job.pids[:room]):
+            info.ProcessIdList[index] = pid
+        info.NumberOfProcessIdsInList = min(room, len(job.pids))
+        return 1 if room >= len(job.pids) else self._failed(234)
+
+    def AssignProcessToJobObject(self, job: int, process: int) -> int:  # noqa: N802
+        self._job(job).pids.append(self._process(process).pid)
+        return 1
+
+    def TerminateJobObject(self, handle: int, code: int) -> int:  # noqa: N802
+        for pid in list(self._job(handle).pids):
+            self.exit(pid, code)
+        return 1
+
+    def IsProcessInJob(self, process: int, job: int, ref: Any) -> int:  # noqa: N802
+        ref._obj.value = self._process(process).pid in self._job(job).pids
+        return 1
+
+    def OpenProcess(self, _access: int, _inherit: bool, pid: int) -> int:  # noqa: N802
+        process = self.processes.get(pid)
+        if process is None:
+            return self._failed(87)
+        return self._failed(5) if process.denied else self._handle(process)
+
+    def GetProcessTimes(self, handle: int, created: Any, *_rest: Any) -> int:  # noqa: N802
+        ticks = self._process(handle).created
+        created._obj.dwHighDateTime, created._obj.dwLowDateTime = ticks >> 32, ticks & 0xFFFFFFFF
+        return 1
+
+    def WaitForSingleObject(self, handle: int, _ms: int) -> int:  # noqa: N802
+        return 0x102 if self._process(handle).exit_code is None else 0
+
+    def K32GetProcessMemoryInfo(self, handle: int, ref: Any, size: int) -> int:  # noqa: N802
+        process, info = self._process(handle), ref._obj
+        extended = hasattr(info, "PrivateWorkingSetSize")
+        assert size == (96 if extended else 80)
+        if extended:
+            if not self.private_supported:
+                return self._failed(24)
+            info.PrivateWorkingSetSize = process.private
+        info.WorkingSetSize = process.working_set
+        return 1
+
+    def CreateToolhelp32Snapshot(self, _flags: int, _pid: int) -> int:  # noqa: N802
+        self._thread_cursor = 0
+        return self._handle("snapshot")
+
+    def Thread32First(self, _snapshot: int, ref: Any) -> int:  # noqa: N802
+        return self.Thread32Next(_snapshot, ref)
+
+    def Thread32Next(self, _snapshot: int, ref: Any) -> int:  # noqa: N802
+        pids = sorted(self.processes)
+        if self._thread_cursor >= len(pids):
+            return 0
+        ref._obj.th32OwnerProcessID = pids[self._thread_cursor]
+        ref._obj.th32ThreadID = pids[self._thread_cursor] + 1
+        self._thread_cursor += 1
+        return 1
+
+    def OpenThread(self, _access: int, _inherit: bool, thread: int) -> int:  # noqa: N802
+        return self._handle(thread)
+
+    def ResumeThread(self, handle: int) -> int:  # noqa: N802
+        thread = self.handles[handle]
+        assert isinstance(thread, int)
+        process = self.processes[thread - 1]
+        was, process.suspended = process.suspended, False
+        return int(was)
+
+    def GenerateConsoleCtrlEvent(self, event: int, group: int) -> int:  # noqa: N802
+        assert event == 1
+        if not self.console:
+            return self._failed(6)
+        self.breaks.append(group)
+        if not self.processes[group].survives_break:
+            self.exit(group, 0xC000013A)
+        return 1
+
+
+class FakePopen:
+    """``subprocess.Popen`` on a :class:`FakeWindows`."""
+
+    def __init__(self, host: FakeWindows, argv: list[str], **kwargs: Any) -> None:
+        assert not kwargs.get("shell")
+        self.host, self.argv, self.kwargs = host, argv, kwargs
+        self.process = host.spawn(suspended=bool(kwargs["creationflags"] & CREATE_SUSPENDED))
+        self.pid = self.process.pid
+
+    def poll(self) -> int | None:
+        return self.process.exit_code
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.process.exit_code is None:
+            raise subprocess.TimeoutExpired(self.argv, timeout or 0)
+        return self.process.exit_code
+
+    def kill(self) -> None:
+        if self.process.exit_code is None:
+            self.host.exit(self.pid, 1)
+
+
+class FakePdh:
+    """Counter arrays by path; an absent path is a counter this host does not have."""
+
+    def __init__(self, counters: Mapping[str, list[tuple[str, int, int]]]) -> None:
+        self.counters = counters
+        self.paths: dict[int, str] = {}
+        self.collect_status = 0
+        self.array_status = 0
+        self.open_queries = 0
+        self._names: list[Any] = []
+
+    def library(self) -> Any:
+        names = [n for n in dir(self) if n.startswith("Pdh")]
+        return type("Library", (), {n: Function(getattr(self, n)) for n in names})
+
+    def PdhOpenQueryW(self, _source: Any, _user: int, ref: Any) -> int:  # noqa: N802
+        self.open_queries += 1
+        ref._obj.value = 1
+        return 0
+
+    def PdhAddEnglishCounterW(self, _query: Any, path: str, _user: int, ref: Any) -> int:  # noqa: N802
+        if path not in self.counters:
+            return 0xC0000BB9
+        handle = 0x10 + len(self.paths)
+        self.paths[handle] = path
+        ref._obj.value = handle
+        return 0
+
+    def PdhCollectQueryData(self, _query: Any) -> int:  # noqa: N802
+        return self.collect_status
+
+    def PdhGetFormattedCounterArrayW(  # noqa: N802
+        self, counter: Any, fmt: int, size: Any, count: Any, buffer: Any
+    ) -> int:
+        assert fmt == 0x400
+        if self.array_status:
+            return self.array_status
+        rows = self.counters[self.paths[counter.value]]
+        needed = ctypes.sizeof(CounterItem) * len(rows)
+        if rows and (buffer is None or size._obj.value < needed):
+            size._obj.value = needed
+            return PDH_MORE_DATA
+        count._obj.value = len(rows)
+        if rows:
+            items = ctypes.cast(buffer, ctypes.POINTER(CounterItem))
+            for index, (name, status, value) in enumerate(rows):
+                items[index].szName = name
+                items[index].FmtValue.CStatus = status
+                items[index].FmtValue.largeValue = value
+            self._names.append(items)
+        return 0
+
+    def PdhCloseQuery(self, _query: Any) -> int:  # noqa: N802
+        self.open_queries -= 1
+        return 0
+
+
+class FakeKey:
+    def __init__(self, tree: Mapping[str, Any]) -> None:
+        self.tree = tree
+
+    def __enter__(self) -> FakeKey:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+class FakeRegistry:
+    """The ``winreg`` functions the probes use, over ``{path: {subkey: {value: data}}}``."""
+
+    HKEY_LOCAL_MACHINE = object()
+    KEY_READ = 0x20019
+    KEY_WOW64_64KEY = 0x100
+
+    def __init__(self, keys: Mapping[str, Mapping[str, Mapping[str, object] | None]]) -> None:
+        self.keys = keys
+
+    def OpenKey(self, key: Any, path: str, _reserved: int = 0, access: int = 0) -> FakeKey:  # noqa: N802
+        assert access == 0x20119
+        tree = self.keys.get(path) if key is self.HKEY_LOCAL_MACHINE else key.tree.get(path)
+        if tree is None:
+            raise PermissionError(errno.EACCES, "denied or missing", path)
+        return FakeKey(tree)
+
+    def EnumKey(self, key: FakeKey, index: int) -> str:  # noqa: N802
+        names = list(key.tree)
+        if index >= len(names):
+            raise OSError("no more data")
+        return names[index]
+
+    def EnumValue(self, key: FakeKey, index: int) -> tuple[str, object, int]:  # noqa: N802
+        values = list(key.tree.items())
+        if index >= len(values):
+            raise OSError("no more data")
+        return (*values[index], 0)
+
+
+def driver_entry(name: str, device: str, size: object = None) -> dict[str, object]:
+    entry: dict[str, object] = {"DriverDesc": name, "MatchingDeviceId": f"PCI\\{device}"}
+    if size is not None:
+        entry["HardwareInformation.qwMemorySize"] = size
+    return entry
+
+
+def registry(
+    classes: Mapping[str, Mapping[str, object] | None],
+    directx: Mapping[str, int] | None = None,
+) -> FakeRegistry:
+    """Driver entries by class subkey, and DirectX LUIDs by adapter description."""
+    keys: dict[str, Mapping[str, Mapping[str, object] | None]] = {DISPLAY_CLASS_KEY: classes}
+    if directx is not None:
+        keys[DIRECTX_KEY] = {
+            f"{{{n}}}": {"Description": name, "AdapterLuid": luid}
+            for n, (name, luid) in enumerate(directx.items())
+        }
+    return FakeRegistry(keys)
+
+
+class FakeMsvcrt:
+    """``msvcrt.locking`` for one process: a byte range locked through one descriptor."""
+
+    LK_UNLCK = 0
+    LK_NBLCK = 2
+
+    def __init__(self) -> None:
+        self.locked: dict[tuple[int, int], int] = {}
+
+    def locking(self, fd: int, mode: int, nbytes: int) -> None:
+        assert nbytes == 1
+        assert os.lseek(fd, 0, os.SEEK_CUR) == 0
+        st = os.fstat(fd)
+        file = (st.st_dev, st.st_ino)
+        if mode == self.LK_NBLCK:
+            if file in self.locked:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            self.locked[file] = fd
+        else:
+            assert self.locked.pop(file) == fd

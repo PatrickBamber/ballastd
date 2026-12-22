@@ -40,7 +40,10 @@ All must pass with zero warnings before committing. Verification runbook:
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
-| `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`, guarded `flock`, `geteuid`) → `PlatformUnsupportedError` |
+| `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`/`require_daemon_host`, file lock via `flock` or `msvcrt`, `geteuid`) → `PlatformUnsupportedError` |
+| `win32.py` | ctypes wrapper for kernel32 (jobs, processes, memory); loadable only on Windows, faked by `tests/windows_fakes.py` |
+| `probes/windows_{memory,gpu,jobs}.py` | Windows memory; registry + PDH VRAM (total, per process); job-scoped usage, reservation targets, boot id |
+| `drivers/windows_process.py` | Windows `process` driver: argv-only, suspended launch into a Job Object, Ctrl+Break then `TerminateJobObject` |
 | `envfile.py` | `serve --env-file`: fail-closed bearer-token file loading (POSIX) |
 | `drivers/docker.py`, `drivers/dispatch.py` | Per-workload `driver = "docker"` containers; `DispatchDriver` routes by `LaunchSpec.driver` at launch and by cgroup path afterwards (also after restart) |
 | `delegation.py` | `cgroup_parent = "auto"` → `<delegated unit cgroup>/workloads` (daemon in `supervisor` leaf) |
@@ -127,9 +130,16 @@ All must pass with zero warnings before committing. Verification runbook:
   launchd `service install` checks the file, token values and bind safety up front.
 - `ballastd.cli` (and every module) imports on Windows: no top-level `fcntl`/`pwd`/`grp`/
   `resource`/`termios`, no unguarded `os.getuid`/`geteuid`/`fchmod`/`signal.SIGKILL`.
-  POSIX-only paths (daemon, state store, Unix sockets, drivers, `service`) go through
-  `ballastd.hostos` and fail with `platform_unsupported` (exit 2); client commands,
-  `init`, `doctor` and `mcp config` must keep working (`tests/test_windows_portability.py`).
+  POSIX-only paths (Unix sockets, cgroup/docker/demo drivers, `--env-file`, `service`) go
+  through `ballastd.hostos` and fail with `platform_unsupported` (exit 2); `serve`, the state
+  store, client commands, `init`, `doctor` and `mcp config` must keep working
+  (`tests/test_windows_portability.py`). `ctypes.WinDLL`, `winreg` and `msvcrt` are loaded on use.
+- Windows: a scope path names one Job Object with `KILL_ON_JOB_CLOSE`, so workloads end with the
+  daemon. A process is assigned to its job while suspended and resumed only once membership is
+  confirmed; `.bat`/`.cmd` are refused (implicit `cmd.exe`). Memory is credited back only when
+  the job is empty or gone. Per-process VRAM is PDH `Local Usage`, else `Dedicated Usage`; a card
+  whose figures cannot be told apart fails the sweep instead of reading as 0 (only `init` and
+  `doctor` show it as 0, with a warning). Never use `Win32_VideoController.AdapterRAM` (4 GiB cap).
 
 ## HTTP API
 

@@ -18,7 +18,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from ballastd import hostos
-from ballastd.config import DaemonConfig, DaemonOptions, load_config
+from ballastd.config import DaemonConfig, DaemonOptions, load_config, windows_problem
 from ballastd.delegation import (
     SERVICE_UNIT,
     SUPERVISOR_LEAF,
@@ -261,17 +261,9 @@ def _config_error(exc: BallastError | ValidationError) -> str:
 
 
 def _check_state(db: Path, system: str) -> list[DoctorCheck]:
-    from ballastd.store import StateStore  # noqa: PLC0415 - POSIX-only, keep doctor light
+    from ballastd.store import StateStore  # noqa: PLC0415 - keep doctor light
 
     checks: list[DoctorCheck] = []
-    if system == "win32":
-        return [
-            DoctorCheck(
-                "state_store",
-                CheckStatus.WARN,
-                f"not inspected: the local state store needs a POSIX host ({db})",
-            )
-        ]
     if db.is_symlink():
         return [DoctorCheck("state_store", CheckStatus.FAIL, f"{db} is a symlink; refusing it")]
     if not db.exists():
@@ -287,6 +279,8 @@ def _check_state(db: Path, system: str) -> list[DoctorCheck]:
             )
     except BallastError as exc:
         checks.append(DoctorCheck("state_store", CheckStatus.FAIL, f"{exc.code}: {exc}"))
+    if system == "win32":
+        return checks
     try:
         mode = db.parent.stat().st_mode
     except OSError as exc:
@@ -332,6 +326,16 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
                 "darwin: ballast works here as a client (--url / BALLAST_URL) and can serve "
                 "locally with the 'fake' driver (admission and leases only; it never launches "
                 "workloads); the 'process' and 'demo' drivers need Linux (cgroup v2, PSI, /proc)",
+            )
+        )
+    elif system == "win32":
+        checks.append(
+            DoctorCheck(
+                "platform",
+                CheckStatus.OK,
+                "win32: the daemon runs natively with the 'process' driver (job objects; "
+                "workloads end when the daemon exits) and the 'fake' driver; docker workloads, "
+                "the 'demo' driver, Unix sockets and `ballast service` are not available",
             )
         )
     elif not linux:
@@ -402,14 +406,22 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
 
     options = cfg.daemon if cfg is not None else DaemonOptions()
     if not linux:
-        if cfg is not None and (system == "win32" or options.driver != "fake"):
+        if cfg is not None and system == "win32":
+            problem = windows_problem(cfg, options.driver)
+            checks.append(
+                DoctorCheck(
+                    "platform_config",
+                    CheckStatus.OK if problem is None else CheckStatus.FAIL,
+                    problem or f"the {options.driver!r} driver can be served on win32",
+                )
+            )
+        elif cfg is not None and options.driver != "fake":
             checks.append(
                 DoctorCheck(
                     "platform_config",
                     CheckStatus.FAIL,
                     f"this config (driver {options.driver!r}) cannot be served on {system}: "
-                    "run the daemon on Linux"
-                    + ("" if system == "win32" else " (only the 'fake' driver runs here)"),
+                    "run the daemon on Linux (only the 'fake' driver runs here)",
                 )
             )
         elif cfg is not None:

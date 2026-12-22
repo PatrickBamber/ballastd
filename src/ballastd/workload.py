@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from pathlib import PureWindowsPath
 from typing import Annotated, Literal, Self
 
 from pydantic import BeforeValidator, Field, StrictStr, field_validator, model_validator
 
+from ballastd.hostos import is_windows
 from ballastd.readiness import ReadinessProbe
 from ballastd.strict import (
     ByteCount,
@@ -154,7 +156,7 @@ class LaunchSpec(StrictModel):
     def _absolute_cwd(cls, cwd: str | None) -> str | None:
         if cwd is None:
             return None
-        if not cwd.startswith("/"):
+        if not (PureWindowsPath(cwd).is_absolute() if is_windows() else cwd.startswith("/")):
             raise ValueError("cwd must be an absolute path")
         if any(ord(c) < 0x20 or c == "\x7f" for c in cwd):
             raise ValueError("cwd must not contain NUL or control characters")
