@@ -39,7 +39,7 @@ from contextlib import contextmanager
 from typing import Any, Final
 
 from ballastd.errors import ProbeError, ScopeGone
-from ballastd.hostos import PACKAGED_PYTHON_PROBLEM
+from ballastd.hostos import PACKAGED_PROGRAM_PROBLEM
 from ballastd.lease import ProcessIdentity
 from ballastd.probes.protocol import ScopeMemory, ScopeState, WorkloadUsage
 from ballastd.probes.windows_scope import JobScope, denied
@@ -217,7 +217,7 @@ class WindowsJobProbe:
     def _check_guard(self, process: int) -> None:
         """Refuse a child that escaped the guard: so would everything it starts."""
         if self._guard is not None and not self.api.in_job(process, self._guard):
-            raise ProbeError(f"a new process is not in the daemon's job; {PACKAGED_PYTHON_PROBLEM}")
+            raise ProbeError(PACKAGED_PROGRAM_PROBLEM)
 
     def terminate(self, scope: str) -> None:
         """End every process in the scope at once; nothing to do if it is gone.

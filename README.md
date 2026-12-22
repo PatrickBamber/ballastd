@@ -151,9 +151,10 @@ escaped child processes (below) has only been tested that way.
   environment made with it) outside Job Objects and refuses to put them into one, so
   workloads could not be contained. `ballast serve` refuses the `process` driver there
   and `ballast doctor` fails; client commands and the `fake` driver work.
-- Use such a Python for workloads as well. A workload that is a packaged program can
-  start children outside its job. ballastd looks for them by their parent and puts them
-  into the job. If Windows refuses that, or such a child or its parent ends before it can
+- Use such a Python for workloads as well. Windows starts packaged programs outside
+  the job, so one cannot be a workload itself: its launch is refused. If a workload
+  starts one, ballastd looks for it by its parent and puts it into the job, with
+  whatever it starts. If Windows refuses that, or such a child or its parent ends before it can
   be identified, the daemon logs an error and counts the workload as running, with its
   memory charged, until ballastd is restarted, because it can no longer tell when
   everything has ended. End what is left of the workload yourself before you restart: the
