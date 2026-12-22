@@ -193,7 +193,7 @@ All must pass with zero warnings before committing. Verification runbook:
   taken after its end was judged. A join notice dates a ghost by the PID's present
   holder only if it was read before that one was looked up, or while it is held. Whoever the job names
   (`JobScope.pids`, the only caller of `job_pids` for a job of ours) is treated like one that joined; a report that a PID
-  ended in the job, as far as it came before a mark put into the port as soon as the present holder was seen in the job (`_Past`), or a known PID that the job no longer names, means an earlier holder, so a successor whose own notice was lost does not pass for it. Nothing is
+  ended in the job, as far as it came before a mark put into the port as soon as the present holder was seen in the job (`_Past`), or a known PID that the job no longer names (unless it is pinned by a member or a sight whose mark is still in the port, `_awaited`), means an earlier holder, so a successor whose own notice was lost does not pass for it. Nothing is
   concluded before the port has no more to tell. Every new process on a list is inspected right after the
   list was taken (`JobScope._survey`), each behind a mark in the port (`Kernel32.mark`) that tells
   which notices came before, whenever they are read. A `_Sight` keeps what was seen and the open handle until the list

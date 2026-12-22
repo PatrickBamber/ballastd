@@ -414,6 +414,11 @@ class JobScope:
     _marks: dict[int, Callable[[], None]] = field(default_factory=dict)
     """What to do once the port has been read up to each mark in it."""
     _marked: int = 0
+    _awaited: set[int] = field(default_factory=set)
+    """The PIDs of listed processes that were seen in the job, while their mark is in the port.
+
+    They are pinned by the handle of their sight. That they end says nothing about others.
+    """
     _clock: _Clock = field(default_factory=_Clock)
     """The clock from right before the previous list was taken on."""
     _allowance: int = _BUDGET
@@ -479,7 +484,8 @@ class JobScope:
         clock = self._read_clock(_Clock())
         processes = self.api.processes()
         member = self._hold(pid, past, inside=False)
-        self._conclude(processes, clock, frozenset(), frozenset({member.entry}))
+        self._conclude(processes, frozenset(), frozenset({member.entry}))
+        self._clock = clock
         return member
 
     def enter(self, pid: int) -> None:
@@ -515,7 +521,7 @@ class JobScope:
         answer can prove that, nobody else may ask the job.
         """
         named = frozenset(self.api.job_pids(self.job))
-        self._joined.only(named | self.members.keys())
+        self._joined.only(named | self.members.keys() | self._awaited)
         for pid in named - self.members.keys():
             self._joined.add(pid)
         return named
@@ -523,10 +529,10 @@ class JobScope:
     def gone(self, pid: int) -> None:
         """Whoever the job named with this PID is seen to have ended since.
 
-        If that is a member, its handle tells so. Noted here, it would seem to be about an
-        earlier process with its PID.
+        If that is a member, or about to be one, its handle tells so. Noted here, it would
+        seem to be about an earlier process with its PID.
         """
-        if pid not in self.members:
+        if pid not in self.members and pid not in self._awaited:
             self._joined.gone(pid)
 
     def end(self) -> None:
@@ -584,19 +590,23 @@ class JobScope:
     def _conclude(
         self,
         processes: tuple[ProcessEntry, ...],
-        clock: _Clock,
         kept: frozenset[ProcessEntry],
         trusted: frozenset[ProcessEntry],
         past: frozenset[ProcessEntry] = frozenset(),
+        natives: frozenset[ProcessEntry] = frozenset(),
     ) -> None:
-        """Remember of a list what the next one is compared with."""
+        """Remember of a list what the next one is compared with.
+
+        One of the ``natives`` that ended before it could be held is not trusted, as nothing
+        shows any more that it was in the job, but its PID was no stranger's.
+        """
         self._previous = frozenset(processes) - past
         self._settled = self._previous - kept
-        self._foreign = frozenset(entry.pid for entry in processes if entry not in trusted)
+        known = trusted | natives
+        self._foreign = frozenset(entry.pid for entry in processes if entry not in known)
         lasting = trusted & self._previous
         for member in self.members.values():
             member.trusted = member.entry in lasting
-        self._clock = clock
 
     def _pinned(self, pid: int) -> bool:
         """Is this member on the previous list? Then nobody else has had its PID since."""
@@ -617,31 +627,42 @@ class JobScope:
         The child of any other member can be older than its parent's time in the job, and
         whoever was on the previous list without being trusted remains in doubt. As a stranger
         can have had the PID of a new one before, its child must be younger. Nothing is known
-        about that of a ghost if a stranger had the PID on the previous list, or has it by
-        now, which can be the ghost itself.
+        about that of a ghost if a stranger had the PID on the previous list. Whoever has it by
+        now can be the ghost itself, a stranger or a new member, so the ghost's child must
+        certainly be older than that one.
+
+        A PID can have had two holders among these, one on the list and one held since, and is
+        looked at again for each. Whoever is the child of neither remains.
         """
         children: defaultdict[int, list[ProcessEntry]] = defaultdict(list)
         held = (member.entry for member in self.members.values())
         for entry in dict.fromkeys((*ours, *held)):
             if not self._holds(entry) or self._may_bear(entry.pid):
                 children[entry.parent].append(entry)
-        listed = {entry.pid for entry in listing.processes}
-        ahead: deque[tuple[int, float]] = deque()
+        since: dict[int, float] = {}
+        for entry in (*listing.processes, *(member.entry for member in self.members.values())):
+            since[entry.pid] = min(entry.created, since.get(entry.pid, math.inf))
+        ahead: deque[tuple[int, float, float]] = deque()
         for parent in children:
-            if parent in self.members:
-                bears = self.members[parent].trusted
-            else:
-                ghost = parent in listing.ghosts or parent in listing.passing
-                bears = ghost and parent not in listed and parent not in self._foreign
-            if bears:
-                ahead.append((parent, -math.inf))
+            member = self.members.get(parent)
+            ghost = parent in listing.ghosts or parent in listing.passing
+            if member is not None and member.trusted:
+                ahead.append((parent, -math.inf, math.inf))
+            elif ghost and parent not in self._foreign:
+                until = since.get(parent, math.inf) - self._clock.leeway
+                ahead.append((parent, -math.inf, until))
         born: set[ProcessEntry] = set()
         while ahead:
-            parent, start = ahead.popleft()
+            parent, start, stop = ahead.popleft()
+            others: list[ProcessEntry] = []
             for entry in children.pop(parent, ()):
-                if entry.created > start:
+                if start < entry.created < stop:
                     born.add(entry)
-                    ahead.append((entry.pid, entry.created + self._clock.shift))
+                    ahead.append((entry.pid, entry.created + self._clock.shift, math.inf))
+                else:
+                    others.append(entry)
+            if others:
+                children[parent] = others
         return frozenset(born)
 
     def _survey(self, listing: _Listing) -> None:
@@ -700,6 +721,7 @@ class JobScope:
             holder = self.members.get(entry.pid)
             if (holder is not None and holder.inside) or self.api.in_job(sight.handle, self.job):
                 sight.place = _INSIDE
+                self._awaited.add(entry.pid)
                 self._recall(entry.pid, sight.past)
                 self._joined.add(entry.pid)
             else:
@@ -728,8 +750,10 @@ class JobScope:
 
         If the port cannot be marked, later reports count as well.
         """
-        with suppress(OSError, ProbeError):
+        try:
             self._mark(partial(self._compare, pid, past, inside=inside))
+        except (OSError, ProbeError):
+            self._awaited.discard(pid)
         return past
 
     def _compare(self, pid: int, past: _Past, *, inside: bool) -> None:
@@ -737,6 +761,7 @@ class JobScope:
 
         One that has ended is taken to be another, as the notice that it joined can be lost.
         """
+        self._awaited.discard(pid)
         reported = self._joined.reported.get(pid)
         past.other = reported is not None and (reported.ended or reported.notices > int(inside))
 
@@ -781,7 +806,9 @@ class JobScope:
         ended = frozenset(e for e in listing.sights if listing.outlived(e, self._holds(e)))
         self._bury(listing)
         trusted = listing.held | (kept & listing.natives)
-        self._conclude(listing.processes, listing.clock, kept, trusted, ended | self._unsure)
+        past = ended | self._unsure
+        self._conclude(listing.processes, kept, trusted, past, listing.natives)
+        self._clock = listing.clock
         self._listing = None
         quiet = listing.idle and not (self.members or self._ghosts or self._joined)
         return quiet and self.breach is None

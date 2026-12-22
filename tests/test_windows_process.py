@@ -2641,6 +2641,179 @@ def test_that_a_member_ends_while_its_memory_is_read_says_nothing_about_earlier_
     assert child.exit_code is None
 
 
+def test_a_pid_that_two_descendants_had_does_not_hide_the_children_of_the_first(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """The second one is nearer to the workload's first process, so it is looked at first."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+
+    def start() -> None:
+        between = host.fork(process.pid)
+        first = host.fork(between.pid)
+        child = host.fork(first.pid)
+        started.extend((first, host.fork(child.pid, escapes=True)))
+
+    def pass_on() -> None:
+        host.vanish(started[0].pid)
+        host.fork(process.pid, pid=started[0].pid)
+
+    around_the_list(host, before=start, after=pass_on)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert started[1].exit_code == 1
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_a_ghosts_child_is_ours_even_if_a_job_process_has_the_pid_by_now(
+    host: FakeWindows, driver: WindowsProcessDriver, listed: bool
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    ghost = host.fork(process.pid)
+    child = host.fork(ghost.pid)
+    escaped = host.fork(child.pid, escapes=True)
+    host.vanish(ghost.pid)
+
+    def reuse() -> None:
+        host.fork(process.pid, pid=ghost.pid)
+
+    if listed:
+        reuse()
+    else:
+        around_the_list(host, after=reuse)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert escaped.exit_code == 1
+
+
+def test_a_ghosts_child_is_ours_even_if_a_descendant_of_it_has_the_pid_by_now(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    ghost = host.fork(process.pid)
+    child = host.fork(ghost.pid)
+    host.vanish(ghost.pid)
+    escaped = host.fork(child.pid, pid=ghost.pid, escapes=True)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert escaped.exit_code == 1
+
+
+@pytest.mark.parametrize("call", ["PostQueuedCompletionStatus", "OpenProcess", "IsProcessInJob"])
+def test_what_two_short_lived_launchers_leave_behind_is_put_into_the_job(
+    host: FakeWindows, driver: WindowsProcessDriver, call: str
+) -> None:
+    """The first one ended before the list was taken, the second before it was inspected."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+
+    def start() -> None:
+        first = host.fork(process.pid)
+        started.append(host.fork(first.pid))
+        host.vanish(first.pid)
+
+    def leave() -> None:
+        child = host.fork(started[0].pid)
+        end(host, started[0])
+        started.append(host.fork(child.pid, escapes=True))
+
+    around_the_list(host, before=start, after=lambda: during(host, call, leave))
+    for _ in range(2):
+        assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert started[1].exit_code == 1
+
+
+def test_a_guest_as_old_as_the_job_process_with_its_parents_pid_vouches_for_nobody(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """It may be the child of that one, which may have been a guest itself, or of the ghost."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    ghost = host.fork(process.pid)
+    host.vanish(ghost.pid)
+    host.go_on(10_000)
+    guests = [host.spawn(parent=4, pid=ghost.pid)]
+    host.same_tick = True
+    guests.append(host.fork(guests[0].pid))
+    child = host.fork(guests[1].pid)
+    for guest in guests:
+        host.jobs[job_name(process.cgroup_path)].add(guest.pid)
+    assert not driver.is_drained(process)
+    with pytest.raises(DriverError, match="escaped"):
+        driver.kill(process)
+    assert child.exit_code is None
+
+
+def test_a_guest_whose_parent_is_held_but_not_listed_vouches_for_nobody(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """Its parent was put into the job as well, and has the PID of a ghost."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    ghost = host.fork(process.pid)
+    host.vanish(ghost.pid)
+    host.go_on(10_000)
+    guests = [host.spawn(parent=4, pid=ghost.pid)]
+    host.go_on(10_000)
+    guests.append(host.fork(guests[0].pid))
+    host.go_on(10_000)
+    child = host.fork(guests[1].pid)
+    for guest in guests:
+        host.jobs[job_name(process.cgroup_path)].add(guest.pid)
+    during(host, JOB_QUERY, lambda: host.exit(guests[0].pid), nth=3)
+    assert not driver.is_drained(process)
+    with pytest.raises(DriverError, match="escaped"):
+        driver.kill(process)
+    assert child.exit_code is None
+
+
+@pytest.mark.parametrize("ends", ["at once", "then the look fails", "while memory is read"])
+def test_that_a_listed_process_ends_before_it_is_held_says_nothing_about_earlier_ones(
+    host: FakeWindows, driver: WindowsProcessDriver, ends: str
+) -> None:
+    """It was seen in the job already, but could not be identified at first."""
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    child = host.fork(stranger.pid)
+    host.vanish(stranger.pid)
+    host.go_on(10_000)
+    started: list[Any] = []
+
+    def reuse() -> None:
+        started.append(host.fork(process.pid, pid=stranger.pid))
+        host.meanwhile = identify
+
+    def identify(name: str) -> None:
+        if name == "NtQueryInformationProcess" and started[0] in host.handles.values():
+            fail_now(host, name, leave)
+
+    def leave() -> None:
+        if ends != "while memory is read":
+            host.exit(started[0].pid)
+        if ends != "at once":
+            fail_once(host, JOB_QUERY)
+
+    during(host, "NtQuerySystemInformation", reuse)
+    if ends != "at once":
+        with pytest.raises(DriverError, match="error 31"):
+            driver.is_drained(process)
+        host.fail.clear()
+        host.meanwhile = lambda _: None
+        if ends == "while memory is read":
+            during(host, "IsProcessInJob", lambda: host.exit(started[0].pid))
+        driver.jobs.read_scope_memory(process.cgroup_path)
+    assert not driver.is_drained(process)
+    assert started[0].exit_code == 0
+    healthy(host, driver, process)
+    assert child.exit_code is None
+
+
 def test_a_process_like_one_that_has_ended_is_not_the_parent_of_a_strangers_child(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
@@ -3049,16 +3222,25 @@ def test_the_notice_of_a_process_is_not_taken_for_that_of_the_next_with_its_pid(
     assert child.exit_code is None
 
 
+@pytest.mark.parametrize("before", [False, True])
 @pytest.mark.parametrize("named", [False, True])
 def test_a_process_the_job_no_longer_names_has_ended_whoever_joins_with_its_pid(
-    host: FakeWindows, driver: WindowsProcessDriver, named: bool
+    host: FakeWindows, driver: WindowsProcessDriver, named: bool, before: bool
 ) -> None:
     """The port never reports that it did, and says of only one of the two that it joined."""
     process = driver.launch("w1", SPEC)
     assert not driver.is_drained(process)
     port = host.jobs[job_name(process.cgroup_path)].port
     assert port is not None
-    worker = host.fork(process.pid)
+    started: list[Any] = []
+    if before:
+        around_the_list(host, before=lambda: started.append(host.fork(process.pid)))
+        assert not driver.is_drained(process)
+        host.exit(started[0].pid)
+        for _ in range(3):
+            assert not driver.is_drained(process)
+        host.vanish(started[0].pid)
+    worker = host.fork(process.pid, pid=started[0].pid if started else None)
     child = host.fork(worker.pid, escapes=True)
     if named:
         port.queue.clear()
@@ -4121,6 +4303,69 @@ def test_no_interleaving_releases_a_running_scope_or_touches_a_stranger(
         assert race.driver.is_drained(race.process)
         race.driver.finalize(race.process)
         assert not race.host.open_handles()
+
+
+class FairRace(Race):
+    """The same, but whatever escapes, and its parent, runs until it is found.
+
+    PIDs are reused at any time, but none passes between the workload and the strangers, and the
+    clock is read without delay.
+    """
+
+    def __init__(self, steps: list[tuple[int, str, int, bool]]) -> None:
+        super().__init__(steps)
+        self.frees: dict[bool, list[int]] = {False: [], True: []}
+
+    def before(self, name: str) -> None:
+        if name not in CLOCKS:
+            super().before(name)
+
+    def start(self, group: list[Any], index: int, *, escapes: bool, reuse: bool) -> None:
+        self.free = self.frees[group is self.strangers]
+        super().start(group, index, escapes=escapes, reuse=reuse)
+
+    def end(self, _name: str, index: int, foreign: bool) -> None:
+        outside = [p for p in self.ours if p.exit_code is None and not self.inside(p)]
+        needed = [self.root, *outside, *(self.starters[p] for p in outside)]
+        group = self.strangers if foreign else [p for p in self.ours if p not in needed]
+        process = self.pick(group, index)
+        self.free = self.frees[foreign]
+        if process is not None:
+            self.stop(process, foreign=foreign)
+
+
+@settings(max_examples=300, deadline=None)
+@given(
+    steps=st.lists(
+        st.tuples(
+            st.sampled_from([0, 0, 0, 0, 1, 1, 2, 3, 5, 9]),
+            st.sampled_from(["fork", "fork", "escape", "end", "end", "stranger", "fault"]),
+            st.integers(0, 5),
+            st.booleans(),
+        ),
+        min_size=5,
+        max_size=40,
+    )
+)
+def test_no_interleaving_breaches_a_scope_whose_processes_can_all_be_followed(
+    steps: list[tuple[int, str, int, bool]],
+) -> None:
+    race = FairRace(steps)
+    for _ in range(6):
+        if race.look() is None:
+            race.host.meanwhile = race.before
+            with suppress(ProbeError):
+                race.jobs.read_scope_memory(race.process.cgroup_path)
+            race.host.fail.clear()
+    race.steps.clear()
+    for _ in range(2):
+        assert race.look() is ScopeState.POPULATED
+    assert race.jobs._scopes[race.process.cgroup_path].breach is None
+    assert all(race.inside(p) for p in race.ours if p.exit_code is None)
+    assert not any(race.inside(p) for p in race.strangers)
+    race.driver.kill(race.process)
+    assert race.driver.is_drained(race.process)
+    assert all(p.exit_code in (None, 0) for p in race.strangers)
 
 
 @pytest.mark.parametrize("step", ["GetProcessTimes", "IsProcessInJob", "NtQueryInformationProcess"])
