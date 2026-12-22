@@ -93,6 +93,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import islice
 from typing import Final
 
 from ballastd.errors import ProbeError
@@ -170,6 +171,38 @@ class _Reported:
     """Whether one of them has ended, by the port, the job, or who has the PID now."""
 
 
+@dataclass(slots=True)
+class _Backlog:
+    """Who joined the job and has not been dealt with yet, by PID."""
+
+    reported: dict[int, _Reported] = field(default_factory=dict)
+    running: set[int] = field(default_factory=set)
+    """The PIDs none of whose processes is known to have ended.
+
+    Only these are compared with who is in the job, so each is written off once, however
+    often the job is asked while the backlog grows.
+    """
+
+    def __bool__(self) -> bool:
+        return bool(self.reported)
+
+    def add(self, pid: int) -> _Reported:
+        if pid not in self.reported:
+            self.reported[pid] = _Reported()
+            self.running.add(pid)
+        return self.reported[pid]
+
+    def gone(self, pid: int) -> None:
+        """Remember that whoever is known to have joined with this PID so far has ended."""
+        if pid in self.reported:
+            self.reported[pid].ended = True
+            self.running.discard(pid)
+
+    def drop(self, pid: int) -> None:
+        del self.reported[pid]
+        self.running.discard(pid)
+
+
 @dataclass(slots=True, eq=False)
 class _Sight:
     """What was seen of a listed process, from right after the list was taken.
@@ -234,6 +267,7 @@ class _Listing:
         Whoever is listed with the PID of a ghost that had ended before is its successor.
         For one that was passing it can be the ghost itself, an earlier or a later holder,
         so nothing follows from that.
+        Only PIDs that somebody on the list names are looked at, as ghosts can pile up.
         """
         children: defaultdict[int, list[ProcessEntry]] = defaultdict(list)
         oldest: dict[int, int] = {}
@@ -254,15 +288,18 @@ class _Listing:
                         found[entry] = None
                         ahead.append((entry.pid, entry.created, math.inf))
 
+        parents = tuple(children)
         follow(
-            (pid, -math.inf if pinned(pid) else member.created, math.inf)
-            for pid, member in members.items()
+            (pid, -math.inf if pinned(pid) else members[pid].created, math.inf)
+            for pid in parents
+            if pid in members
         )
         follow(
-            (pid, -math.inf, min(until, oldest.get(pid, math.inf)))
-            for pid, until in self.ghosts.items()
+            (pid, -math.inf, min(self.ghosts[pid], oldest.get(pid, math.inf)))
+            for pid in parents
+            if pid in self.ghosts
         )
-        follow((pid, -math.inf, until) for pid, until in self.passing.items())
+        follow((pid, -math.inf, self.passing[pid]) for pid in parents if pid in self.passing)
         return found
 
 
@@ -285,7 +322,7 @@ class JobScope:
     contained: bool = False
     empty: bool = False
     closing: bool = False
-    _joined: dict[int, _Reported] = field(default_factory=dict)
+    _joined: _Backlog = field(default_factory=_Backlog)
     _ghosts: _Ghosts = field(default_factory=dict)
     _settled: frozenset[ProcessEntry] = frozenset()
     """Those on the previous list that need no more attention, nor does what they start.
@@ -391,16 +428,15 @@ class JobScope:
         answer can prove that, nobody else may ask the job.
         """
         named = frozenset(self.api.job_pids(self.job))
-        for pid in self._joined.keys() - named:
-            self.gone(pid)
+        for pid in self._joined.running - named:
+            self._joined.gone(pid)
         for pid in named - self.members.keys():
-            self._joined.setdefault(pid, _Reported())
+            self._joined.add(pid)
         return named
 
     def gone(self, pid: int) -> None:
-        """Remember that whoever is known to have joined with this PID so far has ended."""
-        if pid in self._joined:
-            self._joined[pid].ended = True
+        """Whoever the job named with this PID is seen to have ended since."""
+        self._joined.gone(pid)
 
     def end(self) -> None:
         """Terminate the job, and again as long as something had to be put into it."""
@@ -421,7 +457,9 @@ class JobScope:
         self._settle(self._ghosts)
         idle = self.api.job_active(self.job) == 0
         ended = tuple(pid for pid, m in self.members.items() if not self.api.running(m.handle))
-        notices = Counter({pid: reported.notices for pid, reported in self._joined.items()})
+        notices = Counter(
+            {pid: reported.notices for pid, reported in self._joined.reported.items()}
+        )
         clock = self._read_clock(_Clock())
         return _Listing(self.api.processes(), idle, ended, self._ghosts, clock, notices)
 
@@ -582,9 +620,9 @@ class JobScope:
             self._spend()
 
     def _note(self, notice: Notice) -> None:
-        reported = self._joined.setdefault(notice.pid, _Reported())
+        reported = self._joined.add(notice.pid)
         if notice.ended:
-            reported.ended = True
+            self._joined.gone(notice.pid)
             return
         reported.notices += 1
         if self._listing is not None:
@@ -605,14 +643,14 @@ class JobScope:
         """
         refused: dict[int, Win32Error] = {}
         try:
-            for pid in tuple(self._joined):
+            for pid in tuple(islice(self._joined.reported, self._allowance)):
                 self._spend()
                 try:
                     self._take_in(pid, ghosts)
                 except Win32Error as exc:
                     if not denied(exc):
                         raise
-                    self.gone(pid)
+                    self._joined.gone(pid)
                     refused[pid] = exc
         finally:
             if refused:
@@ -628,7 +666,7 @@ class JobScope:
         inside = self.pids()
         for pid in refused.keys() - inside:
             ghosts[pid] = math.inf
-            del self._joined[pid]
+            self._joined.drop(pid)
         for pid in refused.keys() & inside:
             raise refused[pid]
 
@@ -640,7 +678,7 @@ class JobScope:
         port is read again once it is held, or its own notice might still be missing. That
         may be lost, too, so any report that one has ended is taken to be about an earlier one.
         """
-        reported = self._joined[pid]
+        reported = self._joined.reported[pid]
         until = None if pid in self.members else self._hold_if_inside(pid)
         if until is None:
             self._read_port()
@@ -652,7 +690,7 @@ class JobScope:
                 until = member.created
         if until is not None:
             ghosts[pid] = max(until, ghosts.get(pid, until))
-        del self._joined[pid]
+        self._joined.drop(pid)
 
     def _hold_if_inside(self, pid: int) -> float | None:
         """Hold a process that joined the job, or return until when it can have had its PID.
@@ -670,7 +708,7 @@ class JobScope:
         if self.api.in_job(handle, self.job):
             self._hold(pid, inside=True)
             return None
-        self.gone(pid)
+        self._joined.gone(pid)
         return self.api.created_at(handle) if self.api.running(handle) else math.inf
 
     def _hold(self, pid: int, *, inside: bool) -> _Member:
