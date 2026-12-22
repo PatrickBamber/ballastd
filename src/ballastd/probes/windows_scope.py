@@ -54,7 +54,9 @@ next one first finishes judging the same list, so nothing seen is ever forgotten
 that seems to be a stranger may stay uninspected, if that fails twice. One that looks like it
 on the next list is taken for new, and breaches the scope if it seems to be ours by then. A look
 also fails, and is continued by the next, once it has read or looked up a fixed number of
-notices, as those can pile up without limit. All else is done once for each process.
+notices, as those can pile up without limit. All else is done once for each process. If one
+look after the other fails, a fixed number of ended processes stay held, and the others are
+kept as ghosts, which can breach the scope needlessly.
 
 What Windows does not reveal, and this cannot tell:
 
@@ -121,6 +123,8 @@ __all__ = ["JobScope", "denied"]
 
 _ROUNDS: Final = 16
 _BUDGET: Final = 100_000
+_SPARE: Final = 1_000
+"""How many processes that have ended may stay held if one look after the other fails."""
 _RESOLUTION: Final = 350_000
 """How much, in 100 ns, the uptime and creation times can be off, each by a tick of 16 ms."""
 
@@ -417,8 +421,6 @@ class JobScope:
     _foreign: frozenset[int] = frozenset()
     """The PIDs on it of all that were not ours by then, or not for sure."""
     _listing: _Listing | None = None
-    _blind: bool = False
-    """Did the last attempt to list all processes fail?"""
     _retired: list[int] = field(default_factory=list)
     _marks: dict[int, Callable[[], None]] = field(default_factory=dict)
     """What to do once the port has been read up to each mark in it."""
@@ -517,9 +519,39 @@ class JobScope:
             self._listing = self._list()
             self._survey(self._listing)
             empty = self._judge(self._listing)
+        except BaseException:
+            with suppress(OSError, ProbeError):
+                self._shed()
+            raise
         finally:
             self._let_go()
         self.empty = empty
+
+    def _shed(self) -> None:
+        """If looks go on failing, do not hold ever more processes that have ended.
+
+        Only a completed look lets go of those. Too many of them become ghosts instead, which
+        the next list needs as well before the scope can be empty. Less is known about a ghost,
+        so that can breach the scope needlessly, but not hide anything. Those that the list
+        still to be judged has to do with stay held.
+        """
+        if len(self.members) + len(self._dead) <= _SPARE:
+            return
+        listing = self._listing
+        kept = frozenset() if listing is None else listing.dead.union(listing.processes)
+        dead = [entry for entry in self._dead if entry not in kept]
+        ended = [
+            pid
+            for pid, member in self.members.items()
+            if member.inside and member.entry not in kept and not self.api.running(member.handle)
+        ]
+        if len(ended) + len(dead) <= _SPARE:
+            return
+        ghosts = self._ghosts if listing is None else listing.passing
+        for pid in ended:
+            self._retired.append(self.members.pop(pid).handle)
+            ghosts[pid] = math.inf
+        self._retired.extend(map(self._dead.pop, dead))
 
     def pids(self) -> frozenset[int]:
         """Who is in the job. Whoever is named is ours, even if the port never reports it.
@@ -558,13 +590,6 @@ class JobScope:
         raise ProbeError(f"{self.path} keeps starting processes outside its job object")
 
     def _list(self) -> _Listing:
-        """Take a list, and note first what is needed to judge it.
-
-        If the last attempt failed, it is seen first if there are lists again. Nobody new is
-        held before that, as those that end meanwhile can only be let go after a list.
-        """
-        if self._blind:
-            self.api.processes()
         self.pids()
         self._read_port()
         self._settle(self._ghosts)
@@ -575,9 +600,7 @@ class JobScope:
         )
         clock = self._read_clock(_Clock())
         held = frozenset(member.entry for member in self.members.values())
-        self._blind = True
         shown = self.api.processes()
-        self._blind = False
         dead = frozenset(self._dead.keys() | {self.members[pid].entry for pid in ended})
         return _Listing(
             tuple(entry for entry in shown if entry not in dead),
