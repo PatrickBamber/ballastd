@@ -579,6 +579,24 @@ def _bound_unix_sockets() -> frozenset[str]:
     return frozenset(row.split(maxsplit=7)[7] for row in rows if len(row.split()) > 7)
 
 
+def _is_bound(path: Path, found: os.stat_result) -> bool:
+    """Is a socket bound to this very file, under whatever name its directory has?
+
+    A name relative to an unknown directory may lead there. One in a directory that is
+    closed to us does not count, or the daemons of two users would block each other.
+    """
+    for name in _bound_unix_sockets():
+        other = Path(name)
+        if name.startswith("@") or other.name.casefold() != path.name.casefold():
+            continue
+        if not other.is_absolute():
+            return True
+        with suppress(OSError):
+            if os.path.samestat(found, other.stat()):
+                return True
+    return False
+
+
 def _bind_uds(path: Path) -> tuple[socket.socket, _UnixSocket]:
     lock_fd = _lock_socket_path(path)
     try:
@@ -595,7 +613,7 @@ def _bind_uds(path: Path) -> tuple[socket.socket, _UnixSocket]:
                 if path.exists() and not os.path.samestat(original, path.lstat()):
                     raise ConfigError(f"{path} changed during socket inspection") from None
                 # A bound, not-yet-listening Unix socket also refuses connections.
-                if str(path) in _bound_unix_sockets():
+                if _is_bound(path, original):
                     raise ConfigError(f"{path} is already bound") from None
                 path.unlink(missing_ok=True)
             else:

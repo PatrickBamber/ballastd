@@ -18,6 +18,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `--env-file` is now required, as on macOS: without it the service doesn't start, instead
   of running without tokens.
 - On macOS `ballast serve --uds PATH` starts again after a crash that left the socket behind.
+  On both systems a socket that another program bound through a link to its directory is
+  no longer replaced.
 - `ballast mcp --token-env NAME` with an explicit endpoint no longer sends the token of
   another variable such as `BALLASTD_TOKEN` if `NAME` is a variable of your own and is empty.
   `ballast mcp --no-token` sends none at all; `ballast mcp config --no-token` now writes it.
@@ -43,7 +45,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - What a packaged program starts outside its job is found and put into it, going by the
     job's own notifications and process creation times, so a reused PID never leads to
     another program's process. If that fails, the workload stays charged until the daemon
-    is restarted. This part has only been tested against simulated Win32 calls so far.
+    is restarted. On Windows 11 the children of the Microsoft Store's Python were found, but
+    Windows refused to put them into the job. A packaged program cannot be a workload itself.
   - The `process` driver is refused if ballastd runs on the Microsoft Store's Python,
     whose children Windows keeps out of Job Objects; `doctor` fails there. Use a Python
     from python.org or uv.
