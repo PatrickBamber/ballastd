@@ -40,7 +40,7 @@ reach the daemon.
 
 ```sh
 uv tool install git+https://github.com/PatrickBamber/ballastd   # from a checkout: uv tool install .
-ballast init --detect -o ~/.config/ballastd/ballastd.toml   # read-only hardware detection
+ballast init --detect -o ~/.config/ballastd/ballastd.toml   # read-only; in $XDG_CONFIG_HOME if set
 ballast doctor --config ~/.config/ballastd/ballastd.toml   # read-only health checks
 ballast service install         # systemd user service; preview with --dry-run
 ballast service status
