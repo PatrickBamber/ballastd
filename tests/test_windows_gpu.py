@@ -274,6 +274,82 @@ def test_identical_cards_get_one_luid_each() -> None:
     assert [a.luid for a in matched] == [7, 8]
 
 
+BIG, SMALL = "AMD Radeon A", "AMD Radeon B"
+
+
+def two_radeons(directx: Mapping[str, int]) -> WindowsGpuProbe:
+    reg = registry(
+        {
+            "0000": driver_entry(BIG, "VEN_1002", 24 * GIB),
+            "0001": driver_entry(SMALL, "VEN_1002", 8 * GIB),
+        },
+        directx,
+    )
+    counters = {
+        ADAPTER_DEDICATED: [(luid_text(1), 0, 2 * GIB), (luid_text(2), 0, 7 * GIB)],
+        PROCESS_LOCAL: process_rows((10, 1, GIB), (20, 2, 6 * GIB)),
+    }
+    return probe(reg, counters)
+
+
+@pytest.mark.parametrize(
+    "directx", [{BIG: 1, SMALL: 1}, {SMALL: 2}, {BIG: 1}, {BIG: 9, SMALL: 2}, {}]
+)
+def test_a_luid_with_two_claims_or_none_fails_closed(directx: Mapping[str, int]) -> None:
+    gpus = two_radeons(directx)
+    with pytest.raises(ProbeError, match="cannot tell which"):
+        gpus.read_gpu_memory()
+    with pytest.raises(ProbeError, match="cannot tell which"):
+        gpus.read_gpu_process_memory()
+
+
+def test_two_cards_keep_their_own_usage_and_processes() -> None:
+    gpus = two_radeons({BIG: 1, SMALL: 2})
+    assert [(c.selector, c.vram_available) for c in gpus.read_gpu_memory()] == [
+        ("amd:0", 22 * GIB),
+        ("amd:1", GIB),
+    ]
+    assert [(r.index, r.pid) for r in gpus.read_gpu_process_memory()] == [(0, 10), (1, 20)]
+
+
+def test_a_card_keeps_its_number_when_another_one_is_inactive() -> None:
+    reg = registry(
+        {
+            "0000": driver_entry(BIG, "VEN_1002", 24 * GIB),
+            "0001": driver_entry("AMD Radeon(TM) Graphics", "VEN_1002", GIB // 2),
+            "0002": driver_entry(SMALL, "VEN_1002", 8 * GIB),
+        },
+        {SMALL: 2},
+    )
+    gpus = probe(reg, {ADAPTER_DEDICATED: [(luid_text(2), 0, GIB)]})
+    assert [c.selector for c in gpus.read_gpu_memory()] == ["amd:1"]
+    assert [c.selector for c in gpus.inventory()[0]] == ["amd:1"]
+
+
+def test_a_leftover_entry_does_not_take_the_luid_of_the_complete_one() -> None:
+    reg = registry(
+        {
+            "0000": driver_entry(RADEON, "VEN_1002"),
+            "0001": driver_entry(RADEON, "VEN_1002", RADEON_VRAM),
+        },
+        {RADEON: DGPU},
+    )
+    (card,) = probe(reg, {ADAPTER_DEDICATED: adapter_rows(dgpu=GIB)}).read_gpu_memory()
+    assert (card.selector, card.vram_total) == ("amd:0", RADEON_VRAM)
+
+
+def test_cards_of_one_name_but_different_sizes_are_ambiguous() -> None:
+    reg = registry(
+        {
+            "0000": driver_entry(RADEON, "VEN_1002", 8 * GIB),
+            "0001": driver_entry(RADEON, "VEN_1002", 16 * GIB),
+        },
+        {RADEON: DGPU},
+    )
+    with pytest.raises(ProbeError, match="cannot tell which"):
+        probe(reg, {ADAPTER_DEDICATED: adapter_rows(dgpu=GIB)}).read_gpu_memory()
+
+
 def test_usage_is_capped_at_the_size_of_the_card() -> None:
     gpus = probe(one_radeon(), {ADAPTER_DEDICATED: adapter_rows(dgpu=64 * GIB)})
     assert gpus.read_gpu_memory()[0].vram_available == 0

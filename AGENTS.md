@@ -135,9 +135,14 @@ All must pass with zero warnings before committing. Verification runbook:
   store, client commands, `init`, `doctor` and `mcp config` must keep working
   (`tests/test_windows_portability.py`). `ctypes.WinDLL`, `winreg` and `msvcrt` are loaded on use.
 - Windows: a scope path names one Job Object with `KILL_ON_JOB_CLOSE`, so workloads end with the
-  daemon. A process is assigned to its job while suspended and resumed only once membership is
-  confirmed; `.bat`/`.cmd` are refused (implicit `cmd.exe`). Memory is credited back only when
-  the job is empty or gone. Per-process VRAM is PDH `Local Usage`, else `Dedicated Usage`; a card
+  daemon. The daemon joins a guard job (`WindowsJobProbe.guard`, never closed) before its first
+  launch, so a child is contained before it is assigned to its own job, suspended, and resumed only
+  once membership is confirmed; `.bat`/`.cmd` are refused (implicit `cmd.exe`). Children of packaged
+  programs (Microsoft Store Python) are created outside every job: `scope_state` and `terminate`
+  first capture descendants by parent PID (an open handle to each member keeps PIDs from being
+  reused). Memory is credited back only when the job is empty or gone. Boot ids include the hashed
+  `MachineGuid`; without one there is no boot id. A LUID belongs to one card only, and GPU indices
+  count inactive cards too, so no card takes another one's number. Per-process VRAM is PDH `Local Usage`, else `Dedicated Usage`; a card
   whose figures cannot be told apart fails the sweep instead of reading as 0 (only `init` and
   `doctor` show it as 0, with a warning). Never use `Win32_VideoController.AdapterRAM` (4 GiB cap).
 

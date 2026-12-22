@@ -1,7 +1,8 @@
 """Native Windows workloads: argv-only processes, each in a Job Object of its own.
 
-The main process is created suspended, put into the job and only then started, so
-nothing it spawns can be outside the job. Stopping asks politely first (Ctrl+Break to
+The main process is created suspended, put into the job and only then started. Before
+that it is already in the daemon's guard job, so it dies with the daemon even if that
+ends between the two steps. Stopping asks politely first (Ctrl+Break to
 the workload's own console process group, which most runtimes turn into an orderly
 exit) and ends the whole tree with ``TerminateJobObject`` after the grace period, or
 at once if there is no console to deliver the request through.
@@ -74,12 +75,13 @@ def base_environment(environ: Mapping[str, str]) -> dict[str, str]:
 
 
 def launch_environment(environ: Mapping[str, str], extra: Mapping[str, str]) -> dict[str, str]:
-    """The base environment with the workload's variables; names ignore case on Windows."""
-    merged = base_environment(environ)
-    for key, value in extra.items():
-        merged.pop(key.upper(), None)
-        merged[key] = value
-    return merged
+    """The base environment with the workload's variables.
+
+    Names ignore case on Windows, so of several spellings only the last one is kept.
+    """
+    merged = {key: (key, value) for key, value in base_environment(environ).items()}
+    merged.update((key.upper(), (key, value)) for key, value in extra.items())
+    return dict(merged.values())
 
 
 class WindowsProcessDriver:
@@ -113,6 +115,7 @@ class WindowsProcessDriver:
             raise LaunchRejected("batch files run in a shell; launch the program itself")
         scope = self.scope_for(workload_id)
         try:
+            self.jobs.guard()
             self.jobs.create(scope)
         except OSError as exc:
             raise LaunchRejected(f"cannot create a job object for {scope}: {exc}") from exc
@@ -144,8 +147,8 @@ class WindowsProcessDriver:
         """End a launch that failed half-way; the child may not be in its job yet."""
         with operation("abort launch"):
             child.kill()
-            self.jobs.terminate(scope)
             child.wait(timeout=self.timeout)
+            self.jobs.terminate(scope)
 
     def _child(self, scope: str) -> subprocess.Popen[bytes] | None:
         with self._lock:

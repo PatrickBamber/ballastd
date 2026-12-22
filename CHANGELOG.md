@@ -8,11 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **Native Windows daemon** (`ballast serve`), using only the standard library. Tested
-  against simulated Win32 calls; not yet run on a real Windows machine.
+- **Native Windows daemon** (`ballast serve`), using only the standard library. CI tests
+  it against simulated Win32 calls; it was tried by hand on one Windows 11 machine.
   - The `process` driver runs every workload in a Job Object. Stop and evict end
-    the whole job, and workloads end when the daemon exits. `.bat` and `.cmd`
-    files are refused.
+    the whole job, and workloads end when the daemon exits, even if it crashes during
+    a launch. `.bat` and `.cmd` files are refused.
+  - Children that Windows creates outside the job (those of the Microsoft Store's
+    Python) are put into it on every sweep and before a stop. `doctor` warns if
+    ballastd runs on that Python.
   - Memory probes: physical memory, working sets, and total and per-process VRAM of
     AMD, NVIDIA and Intel cards. `init --detect` and `doctor` use them too.
   - The state directory and store are locked with `msvcrt.locking`.
