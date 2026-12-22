@@ -207,7 +207,8 @@ All must pass with zero warnings before committing. Verification runbook:
   PIDs, then fails and keeps what it learned; all other work is done once per listed process, and none may grow
   faster than linearly, as it runs under the probe's lock. Known strangers and what they start stay strangers. One whose inspection failed twice (`JobScope._unsure`)
   is not known: it counts as new on the next list, and is never put into the job on that. A process that has ended stays held
-  (`JobScope._dead`) until a list does not show it: no other one then has its PID, so it is struck off the list for sure. A handle
+  (`JobScope._dead`) until a list does not show it: no other one then has its PID, so it is struck off the list for sure. If looks go on failing, more than
+  `_SPARE` of those that have ended become ghosts (`JobScope._shed`), never forgotten. A handle
   leaves `JobScope` only once `CloseHandle` succeeded, a scope leaves the probe only once its job is closed;
   handles without another owner go to `Kernel32.discard`, which keeps trying. A scope is empty
   only if its job was empty and every member had ended *before* the list was taken. Memory is
