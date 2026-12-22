@@ -823,7 +823,12 @@ class JobScope:
         return held is not None and held.entry == entry
 
     def _resolve(self, listing: _Listing, entry: ProcessEntry) -> None:
-        """See that a descendant is in the job, or breach the scope for what was found."""
+        """See that a descendant is in the job, or breach the scope for what was found.
+
+        One that had ended by the previous list can still be on this one. As it can also be
+        another that looks the same, and has ended since, a ghost remains to find what that
+        has started.
+        """
         if self._holds(entry) and not listing.outlived(entry):
             member = self.members[entry.pid]
             if not member.inside:
@@ -838,7 +843,10 @@ class JobScope:
                 member = self._keep(entry, sight, sight.handle, inside=inside)
                 if not inside:
                     self._contain(entry.pid, member)
-        elif why == _ENDED and (entry in self._past or listing.excuses(entry)):
+        elif why == _ENDED and listing.excuses(entry):
+            return
+        elif why == _ENDED and entry in self._past:
+            listing.passing[entry.pid] = math.inf
             return
         if why is not None:
             self._breach(entry.pid, why)

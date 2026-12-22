@@ -90,6 +90,7 @@ from tests.windows_fakes import (
     FakeMsvcrt,
     FakePdh,
     FakePopen,
+    FakeProcess,
     FakeWindows,
     driver_entry,
     registry,
@@ -2412,6 +2413,25 @@ def test_an_escaped_process_does_not_pass_for_one_that_has_ended_however_similar
     assert twin.exit_code == 1
 
 
+def test_what_a_process_started_is_found_although_it_was_like_one_that_has_ended(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    child = passing_by(host, driver, process, process.pid)
+    twin = host.twin(child, escapes=True)
+    started: list[Any] = []
+
+    def leave() -> None:
+        started.append(host.fork(twin.pid, escapes=True))
+        host.vanish(twin.pid)
+        host.exit(process.pid)
+
+    around_the_list(host, after=leave)
+    assert not driver.is_drained(process)
+    breached(driver, process)
+    assert started[0].exit_code is None
+
+
 def test_an_unreported_escape_is_not_forgotten_for_a_similar_process_in_the_job(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
@@ -3307,7 +3327,8 @@ class Race:
     and ended without ever being listed or reported by the job. PIDs are reused at
     any time, by the workload and by strangers, processes can be as old as their parents, or
     seem younger after the clock was set back, those outside the job can be closed to us,
-    notices get lost, and any call can fail; that excuses nothing.
+    notices get lost, any call can fail, and processes can look just like earlier ones; that
+    excuses nothing.
     """
 
     def __init__(self, steps: list[tuple[int, str, int, bool]]) -> None:
@@ -3319,16 +3340,17 @@ class Race:
         self.ours = [self.root]
         self.strangers = [self.host.spawn(parent=4)]
         self.bystanders: list[tuple[Any, set[int]]] = []
-        self.starters: dict[win32.ProcessEntry, win32.ProcessEntry] = {}
-        self.listed: set[win32.ProcessEntry] = set()
+        self.starters: dict[FakeProcess, FakeProcess] = {}
+        self.listed: set[FakeProcess] = set()
         self.free: list[int] = []
-        self.parents: set[win32.ProcessEntry] = set()
+        self.dead: list[FakeProcess] = []
+        self.parents: set[FakeProcess] = set()
         self.steps = list(steps)
         self.wait = self.steps[0][0] if self.steps else 0
         self.lost = self.escaped = self.reused = self.veiled = self.muted = self.nudged = False
         self.hushed = False
         self.unreported = False
-        self.joined_unreported: set[win32.ProcessEntry] = set()
+        self.joined_unreported: set[FakeProcess] = set()
         self.ended_unreported: set[int] = set()
 
     def inside(self, process: Any) -> bool:
@@ -3344,7 +3366,7 @@ class Race:
         self.wait -= 1
         if name == "NtQuerySystemInformation" and name not in self.host.fail:
             alive = (p for p in self.host.processes.values() if p.exit_code is None)
-            self.listed.update(identity(p) for p in alive)
+            self.listed.update(alive)
 
     def untouchable(self) -> list[Any]:
         """The strangers, and what one had started that was put into the job afterwards.
@@ -3354,9 +3376,9 @@ class Race:
         pids = {p.pid for p in self.ours}
         return self.strangers + [p for p, unlisted in self.bystanders if not unlisted & pids]
 
-    def ancestors(self, process: Any) -> list[win32.ProcessEntry]:
-        found: list[win32.ProcessEntry] = []
-        ancestor = self.starters.get(identity(process))
+    def ancestors(self, process: Any) -> list[FakeProcess]:
+        found: list[FakeProcess] = []
+        ancestor = self.starters.get(process)
         while ancestor is not None:
             found.append(ancestor)
             ancestor = self.starters.get(ancestor)
@@ -3372,24 +3394,54 @@ class Race:
             pid = self.free.pop(0) if reuse and self.free else None
             self.start_from(parent, group, escapes=escapes, pid=pid)
 
-    def start_from(self, parent: Any, group: list[Any], *, escapes: bool, pid: int | None) -> Any:
-        self.reused |= pid is not None
-        self.parents.add(identity(parent))
+    def start_from(
+        self,
+        parent: Any,
+        group: list[Any],
+        *,
+        escapes: bool,
+        pid: int | None,
+        like: FakeProcess | None = None,
+    ) -> Any:
+        self.reused |= pid is not None or like is not None
+        self.parents.add(parent)
         inside = self.inside(parent)
         outside = escapes or not inside
-        child = self.host.fork(parent.pid, escapes=escapes, pid=pid, denied=self.veiled and outside)
+        denied = self.veiled and outside
+        if like is None:
+            child = self.host.fork(parent.pid, escapes=escapes, pid=pid, denied=denied)
+        else:
+            child = self.host.twin(like, escapes=escapes, denied=denied)
         self.veiled = False
-        self.starters[identity(child)] = identity(parent)
+        self.starters[child] = parent
         port = self.host.jobs[job_name(self.process.cgroup_path)].port
         if self.muted and self.inside(child) and port is not None:
             port.queue.remove((6, child.pid))
             self.unreported = True
-            self.joined_unreported.add(identity(child))
+            self.joined_unreported.add(child)
             self.lost |= child.pid in self.ended_unreported
         self.muted = False
         group.append(child)
         self.escaped |= inside and escapes
         return child
+
+    def twin(self, _name: str, index: int, escapes: bool) -> None:
+        """Start a process that looks just like one that has ended.
+
+        If that one was a stranger and has been listed, nobody can tell that this one is not.
+        """
+        parents = {p.pid: p for p in self.ours + self.strangers if p.exit_code is None}
+        fit = [p for p in self.dead if p.pid in self.free and p.parent in parents]
+        if not fit:
+            return
+        like = fit[index % len(fit)]
+        parent = parents[like.parent]
+        group = self.ours if parent in self.ours else self.strangers
+        now = self.host._clock
+        self.start_from(parent, group, escapes=escapes, pid=None, like=like)
+        self.free.remove(like.pid)
+        self.nudged |= now - like.created <= 500_000
+        self.lost |= group is self.ours and like not in self.ours and like in self.listed
 
     def swap(self, _name: str, index: int, muted: bool) -> None:
         """A process of the job that started another one is replaced by a new one of the job."""
@@ -3417,22 +3469,22 @@ class Race:
         if process is None or self.root.exit_code is not None or job.port is None:
             return
         unlisted = {a.pid for a in self.ancestors(process) if a not in self.listed}
-        family = [p for p in self.strangers if identity(process) in self.ancestors(p)]
+        family = [p for p in self.strangers if process in self.ancestors(p)]
         self.bystanders = [
-            (p, known | unlisted if identity(process) in self.ancestors(p) else known)
+            (p, known | unlisted if process in self.ancestors(p) else known)
             for p, known in self.bystanders
             if p is not process
         ]
         self.bystanders += [(p, unlisted) for p in family]
         self.strangers = [p for p in self.strangers if p is not process and p not in family]
         self.ours.append(process)
-        self.parents.discard(identity(process))
+        self.parents.discard(process)
         self.escaped = True
         job.add(process.pid)
         if muted:
             job.port.queue.remove((6, process.pid))
             self.unreported = True
-            self.joined_unreported.add(identity(process))
+            self.joined_unreported.add(process)
             self.lost |= process.pid in self.ended_unreported
         self.start_from(process, self.ours, escapes=True, pid=None)
 
@@ -3451,7 +3503,7 @@ class Race:
             self.stop(process, foreign=foreign)
 
     def stop(self, process: Any, *, foreign: bool) -> None:
-        key = identity(process)
+        key = process
         inside = self.inside(process)
         unseen = key not in self.listed and not foreign and not inside
         self.host.exit(process.pid)
@@ -3468,6 +3520,7 @@ class Race:
         if process is not self.root and process not in self.host.handles.values():
             del self.host.processes[process.pid]
             self.free.append(process.pid)
+            self.dead.append(process)
 
     def fault(self, name: str, _index: int, _flag: bool) -> None:
         self.host.fail[name] = 0xC0000001 if name.startswith("Nt") else 31
@@ -3522,6 +3575,8 @@ STEP = st.tuples(
             "intrude",
             "enlist",
             "setback",
+            "twin",
+            "twin",
         ]
     ),
     st.integers(0, 5),
