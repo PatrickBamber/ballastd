@@ -86,6 +86,10 @@ All must pass with zero warnings before committing. Verification runbook:
 - The GUI is static and has no privileges: only the exact `UI_PATHS` skip `AuthGate`, and
   its script uses the public API. Keep it free of inline script/style, external URLs and
   markup built from data (`textContent` only). Tokens live in `sessionStorage` only.
+  Every action uses the `api` of the session that started it (`openSession`), never a
+  later token, and sends the `approved_victims` the user saw.
+- `approved_victims` is checked against the plan in the same synchronous step that begins
+  the eviction; another victim means `eviction_not_approved` (409) and nothing is stopped.
 - The client reads tokens only from flags, env and the invoking user's own
   `ballastd.env` via `envfile.read_env_file` (fail-closed checks); warnings never contain
   token values or unknown key names. The env file's tokens go only to the daemon its
@@ -150,7 +154,7 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | --- | --- | --- |
 | `get_status` | read | none |
 | `plan_workload` | read | `workload` |
-| `acquire_lease` | mutate | `workload`, `owner`, `ttl_s?`, `idle_ttl_s?` (seconds or `"never"`) |
+| `acquire_lease` | mutate | `workload`, `owner`, `ttl_s?`, `idle_ttl_s?` (seconds or `"never"`), `approved_victims?` (ids; omitted = policy decides) |
 | `release_lease` | mutate | `lease_id`, `owner` |
 | `doctor` | read | none |
 | `list_reservations` | read | none |

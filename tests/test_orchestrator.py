@@ -14,6 +14,7 @@ from ballastd.errors import DriverError, LeaseExpired, LeaseOwnerMismatch, Probe
 from ballastd.lease import ProcessIdentity
 from ballastd.lifecycle import CHARGED_STATES, WorkloadState
 from ballastd.orchestrator import (
+    EvictionNotApproved,
     InsufficientMemory,
     Orchestrator,
     StartFailed,
@@ -199,6 +200,31 @@ def test_orphan_children_delay_credit_until_drained(store: StateStore) -> None:
         # SIGTERM left a child behind; only SIGKILL drained the cgroup.
         assert proc in host.fake.stop_requests
         assert host.is_drained(proc)
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+def test_unapproved_victims_are_refused_before_anything_stops(store: StateStore) -> None:
+    orch = _uma_with_residents(store, {"high": WorkloadPolicy(priority=10)})
+    host = orch.driver
+    assert isinstance(host, SimHost)
+
+    async def scenario() -> None:
+        await orch.acquire("low", "a", workload_id="low")
+        await orch.acquire("high", "a", workload_id="high")
+        for approved in ((), ("high",)):
+            with pytest.raises(EvictionNotApproved) as refusal:
+                await orch.acquire("big", "b", approved_victims=approved)
+            assert refusal.value.unapproved == ("low",)
+        assert host.fake.stop_requests == []
+        assert orch.ledger.entry("low").state is S.RUNNING
+        assert orch.ledger.entry("high").state is S.RUNNING
+        assert orch.ledger.locked_pools() == {}
+        assert [lease.owner for lease in store.list_leases()] == ["a", "a"]
+        assert_consistent(orch)
+        result = await orch.acquire("big", "b", approved_victims=("low", "gone"))
+        assert result.evicted == ("low",)
         assert_consistent(orch)
 
     run(scenario())

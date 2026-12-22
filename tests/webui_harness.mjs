@@ -1,0 +1,359 @@
+import { pathToFileURL } from "node:url";
+
+const GIB = 2 ** 30;
+const TOKEN_A = "a".repeat(24);
+const TOKEN_B = "b".repeat(24);
+const [, , script, scenario] = process.argv;
+
+class FakeNode {
+  constructor(nodeType, nodeName) {
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.parent = null;
+    this.childNodes = [];
+  }
+
+  get firstChild() {
+    return this.childNodes[0] ?? null;
+  }
+
+  get nextSibling() {
+    const siblings = this.parent.childNodes;
+    return siblings[siblings.indexOf(this) + 1] ?? null;
+  }
+
+  remove() {
+    if (this.parent) this.parent.childNodes = this.parent.childNodes.filter((n) => n !== this);
+    this.parent = null;
+  }
+}
+
+class FakeText extends FakeNode {
+  constructor(value) {
+    super(3, "#text");
+    this.nodeValue = value;
+  }
+
+  get textContent() {
+    return this.nodeValue;
+  }
+}
+
+const datasetName = (name) => `data-${name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+
+class FakeElement extends FakeNode {
+  constructor(tag) {
+    super(1, tag.toUpperCase());
+    this.values = new Map();
+    this.listeners = [];
+    this.style = {};
+    this.value = "";
+    this.checked = false;
+    this.open = false;
+    this.returnValue = "";
+    this.classList = { toggle() {} };
+    this.dataset = new Proxy(this, {
+      get: (element, name) => element.values.get(datasetName(name)),
+      set: (element, name, value) => element.values.set(datasetName(name), String(value)) && true,
+    });
+  }
+
+  get attributes() {
+    return [...this.values].map(([name, value]) => ({ name, value }));
+  }
+
+  get children() {
+    return this.childNodes.filter((node) => node.nodeType === 1);
+  }
+
+  get textContent() {
+    return this.childNodes.map((node) => node.textContent).join("");
+  }
+
+  set textContent(value) {
+    this.replaceChildren(String(value));
+  }
+
+  hasAttribute(name) {
+    return this.values.has(name);
+  }
+
+  getAttribute(name) {
+    return this.values.get(name) ?? null;
+  }
+
+  setAttribute(name, value) {
+    this.values.set(name, String(value));
+  }
+
+  removeAttribute(name) {
+    this.values.delete(name);
+  }
+
+  append(...nodes) {
+    for (const node of nodes) this.insertBefore(node, null);
+  }
+
+  insertBefore(node, before) {
+    const added = typeof node === "string" ? new FakeText(node) : node;
+    added.remove();
+    const index = before ? this.childNodes.indexOf(before) : this.childNodes.length;
+    this.childNodes.splice(index, 0, added);
+    added.parent = this;
+  }
+
+  replaceChildren(...nodes) {
+    for (const node of [...this.childNodes]) node.remove();
+    this.append(...nodes);
+  }
+
+  descendants() {
+    return this.children.flatMap((child) => [child, ...child.descendants()]);
+  }
+
+  querySelectorAll(selector) {
+    const name = selector.slice(1, -1);
+    return this.descendants().filter((element) => element.hasAttribute(name));
+  }
+
+  closest() {
+    return this.hasAttribute("data-action") ? this : null;
+  }
+
+  focus() {}
+
+  addEventListener(type, listener, { once = false } = {}) {
+    this.listeners.push({ type, listener, once });
+  }
+
+  emit(type, target = this) {
+    const matching = this.listeners.filter((entry) => entry.type === type);
+    this.listeners = this.listeners.filter((entry) => !(entry.type === type && entry.once));
+    for (const { listener } of matching) listener({ target, preventDefault() {} });
+  }
+
+  showModal() {
+    this.open = true;
+  }
+
+  close(value) {
+    this.open = false;
+    if (value !== undefined) this.returnValue = value;
+    queueMicrotask(() => this.emit("close"));
+  }
+}
+
+const elements = new Map();
+const $ = (id) => {
+  if (!elements.has(id)) elements.set(id, new FakeElement("div"));
+  return elements.get(id);
+};
+$("auto-refresh").checked = true;
+
+const stored = new Map();
+globalThis.Node = { TEXT_NODE: 3 };
+globalThis.document = {
+  hidden: false,
+  getElementById: $,
+  createElement: (tag) => new FakeElement(tag),
+  addEventListener() {},
+};
+globalThis.sessionStorage = {
+  getItem: (key) => stored.get(key) ?? null,
+  setItem: (key, value) => stored.set(key, value),
+  removeItem: (key) => stored.delete(key),
+};
+globalThis.setInterval = () => 0;
+globalThis.setTimeout = () => 0;
+
+const world = {
+  calls: [],
+  dialogs: [],
+  plans: [],
+  leases: [],
+  pool: {
+    pool: "unified",
+    kind: "unified",
+    capacity_bytes: 64 * GIB,
+    floor_bytes: 4 * GIB,
+    observed_available_bytes: 64 * GIB,
+    release_credit_bytes: 0,
+    debt_bytes: 0,
+    observed_headroom_bytes: 64 * GIB,
+    headroom_bytes: 64 * GIB,
+    admissible_bytes: 60 * GIB,
+    reserved_bytes: 0,
+    reservation_debt_bytes: 0,
+  },
+};
+
+const views = {
+  status: () => ({
+    version: "0",
+    driver: "fake",
+    host_os: "Test",
+    pools: [world.pool],
+    workloads: [],
+    leases: [],
+    reservations: [],
+    unverified: {},
+    inconsistent: null,
+    psi: { thrashing: null },
+    last_sweep_age_s: 0,
+    last_sweep_error: null,
+    sweep_stale: false,
+  }),
+  profiles: () => [
+    { name: "big", driver: "process", charges: { host: 45 * GIB }, evictable: true, active: [] },
+  ],
+  ready: () => ({ ready: true, checks: {} }),
+};
+
+const reply = (status, body) => ({
+  ok: status < 300,
+  status,
+  json: async () => JSON.parse(JSON.stringify(body)),
+});
+
+globalThis.fetch = async (path, { method, headers, body }) => {
+  if (method === "GET") return reply(200, views[path]());
+  const call = { path, token: headers.Authorization ?? null, body: JSON.parse(body) };
+  world.calls.push(call);
+  const queue = { plan: world.plans, leases: world.leases }[path];
+  return queue.shift()(call);
+};
+
+const settle = async () => {
+  for (let turn = 0; turn < 20; turn += 1) await new Promise((done) => setImmediate(done));
+};
+const login = async (token) => {
+  $("token").value = token;
+  $("login-form").emit("submit");
+  await settle();
+};
+const clearToken = async () => {
+  $("clear-token").emit("click");
+  await settle();
+};
+const press = async (key) => {
+  const target = $("main").pressable(key);
+  $("main").emit("click", target);
+  await settle();
+};
+const dialog = () => ({
+  open: $("confirm").open,
+  text: $("confirm-text").textContent,
+  items: $("confirm-items").children.map((item) => item.textContent),
+});
+const answer = async (id) => {
+  $(id).emit("click");
+  await settle();
+};
+$("main").pressable = (key) =>
+  $("workloads")
+    .descendants()
+    .find((element) => element.dataset.key === key);
+
+const plan = (...victims) => reply(200, { feasible: true, victims, summary: "" });
+const started = reply(201, { workload_id: "big-1", evicted: [] });
+const refused = reply(409, {
+  error: { code: "eviction_not_approved", message: "not approved", details: [] },
+});
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((done) => (resolve = done));
+  return { promise, resolve };
+};
+
+const scenarios = {
+  async token_switch_during_plan(late) {
+    const slow = deferred();
+    world.plans.push(() => slow.promise);
+    world.leases.push(() => started);
+    await login(TOKEN_A);
+    await press("start:big");
+    await clearToken();
+    await login(TOKEN_B);
+    const button = $("main").pressable("start:big").textContent;
+    slow.resolve(late ?? plan());
+    await settle();
+    return { button, dialog: dialog(), pending: $("main").pressable("start:big").textContent };
+  },
+
+  async token_switch_during_plan_with_victims() {
+    return scenarios.token_switch_during_plan(plan("small-1"));
+  },
+
+  async token_switch_during_dialog() {
+    world.plans.push(() => plan("small-1"));
+    world.leases.push(() => started);
+    await login(TOKEN_A);
+    await press("start:big");
+    const before = dialog();
+    await clearToken();
+    await login(TOKEN_B);
+    await answer("confirm-ok");
+    return { before, dialog: dialog() };
+  },
+
+  async uninterrupted_start() {
+    world.plans.push(() => plan());
+    world.leases.push(() => started);
+    await login(TOKEN_A);
+    await press("start:big");
+    return { notices: $("notices").textContent };
+  },
+
+  async victims_appear_after_plan(choice = "confirm-ok") {
+    world.plans.push(
+      () => plan(),
+      () => plan("small-1"),
+      () => plan("small-2"),
+    );
+    world.leases.push(
+      () => refused,
+      () => refused,
+      () => started,
+    );
+    await login(TOKEN_A);
+    await press("start:big");
+    const first = dialog();
+    await answer("confirm-ok");
+    const second = dialog();
+    await answer(choice);
+    return { first, second, notices: $("notices").textContent };
+  },
+
+  async changed_victims_are_declined() {
+    return scenarios.victims_appear_after_plan("confirm-cancel");
+  },
+
+  async figures() {
+    const seen = {};
+    for (const bytes of process.argv.slice(4).map(Number)) {
+      world.pool.admissible_bytes = bytes;
+      world.pool.observed_headroom_bytes = bytes;
+      world.pool.observed_available_bytes = Math.max(0, bytes) + 4 * GIB;
+      $("refresh").emit("click");
+      await settle();
+      const figures = $("pools")
+        .descendants()
+        .filter((element) => element.nodeName === "DL")[0].children;
+      const legend = $("pools")
+        .descendants()
+        .filter((element) => element.nodeName === "LI");
+      seen[bytes] = {
+        headroom: figures[1].children[1].textContent,
+        bound: figures[3].children[1].textContent,
+        free: legend.at(-1).children[2].textContent,
+      };
+    }
+    return seen;
+  },
+};
+
+await import(pathToFileURL(script));
+await settle();
+const result = await scenarios[scenario]();
+console.log(JSON.stringify({ calls: world.calls, ...result }));
+process.exit(0);

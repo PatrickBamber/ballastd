@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import inspect
+import io
+import json
 import re
+import shutil
+import subprocess
+import tokenize
 from collections.abc import Iterator
 from contextlib import contextmanager
 from html.parser import HTMLParser
 from importlib.resources import files
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from ballastd import __version__
+from ballastd.api import webui
 from ballastd.api.auth import AuthConfig
 from ballastd.api.runtime import ServerSettings
-from ballastd.api.server import create_app
+from ballastd.api.server import create_app, install_gates
 from ballastd.api.webui import CONTENT_SECURITY_POLICY, UI_PATHS
 from tests.test_api import MUTATE, READ, make_config
 
@@ -25,6 +33,8 @@ ASSETS = {
     "icon.svg": "image/svg+xml",
 }
 PAGES = ("/ui", *(f"/ui/assets/{name}" for name in ASSETS))
+HARNESS = Path(__file__).with_name("webui_harness.mjs")
+NODE = shutil.which("node")
 TOKENS = AuthConfig.from_tokens(read=[READ], mutate=[MUTATE])
 
 
@@ -243,6 +253,132 @@ def test_requests_the_gui_sends_are_accepted(tmp_path: Path) -> None:
         assert drained["ok"]
         assert len(drained["released_reservations"]) == 1
         assert len(drained["stopped_workloads"]) == 1
+
+
+def test_start_never_evicts_what_was_not_approved(tmp_path: Path) -> None:
+    with daemon(tmp_path) as client:
+        plan = client.post("/plan", json={"workload": "big"}).json()
+        assert plan["victims"] == []
+        other = client.post("/leases", json={"workload": "small", "owner": "agent"}).json()
+        body = {"workload": "big", "owner": "web-ui", "approved_victims": plan["victims"]}
+
+        refused = client.post("/leases", json=body)
+        assert refused.status_code == 409
+        assert refused.json()["error"]["code"] == "eviction_not_approved"
+        assert other["workload_id"] in refused.json()["error"]["message"]
+        status = client.get("/status").json()
+        assert [(w["workload_id"], w["state"]) for w in status["workloads"]] == [
+            (other["workload_id"], "running")
+        ]
+        assert [lease["owner"] for lease in status["leases"]] == ["agent"]
+
+        approved = client.post("/leases", json={**body, "approved_victims": [other["workload_id"]]})
+        assert approved.status_code == 201
+        assert approved.json()["evicted"] == [other["workload_id"]]
+
+
+def test_mcp_acquire_honours_approved_victims(tmp_path: Path) -> None:
+    def acquire(client: TestClient, workload: str, **extra: object) -> Any:
+        arguments = {"workload": workload, "owner": "agent", **extra}
+        call = {"name": "acquire_lease", "arguments": arguments}
+        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call}
+        return client.post("/mcp", json=message).json()["result"]
+
+    with daemon(tmp_path) as client:
+        assert acquire(client, "small")["isError"] is False
+        refused = acquire(client, "big", approved_victims=[])
+        assert refused["isError"] is True
+        assert refused["structuredContent"]["error"]["code"] == "eviction_not_approved"
+        assert acquire(client, "big")["isError"] is False
+
+
+def test_authentication_runs_before_the_browser_check(tmp_path: Path) -> None:
+    foreign = {"Origin": "https://evil.example"}
+    with daemon(tmp_path, TOKENS) as client:
+        assert client.post("/drain", headers=foreign).status_code == 401
+        assert client.post("/drain", headers={**foreign, **bearer(MUTATE)}).status_code == 403
+
+
+def test_gui_sources_have_no_inline_comments() -> None:
+    for source in (inspect.getsource(webui), inspect.getsource(install_gates)):
+        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+        assert [t.string for t in tokens if t.type == tokenize.COMMENT] == []
+    assert re.search(r"/\*|(^|\s)//", web_text("app.js"), re.MULTILINE) is None
+    assert "/*" not in web_text("style.css")
+    assert "<!--" not in web_text("index.html")
+
+
+def run_script(tmp_path: Path, scenario: str, *args: str) -> dict[str, Any]:
+    """Run the shipped ``app.js`` in Node against a stub page and a scripted daemon."""
+    assert NODE is not None
+    script = tmp_path / "app.mjs"
+    script.write_text(web_text("app.js"), "utf-8")
+    done = subprocess.run(  # noqa: S603
+        [NODE, str(HARNESS), str(script), scenario, *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    result = json.loads(done.stdout)
+    assert isinstance(result, dict)
+    return result
+
+
+@pytest.mark.skipif(NODE is None, reason="needs Node.js to run the GUI script")
+class TestScript:
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            "token_switch_during_plan",
+            "token_switch_during_plan_with_victims",
+            "token_switch_during_dialog",
+        ],
+    )
+    def test_pending_start_ends_with_its_session(self, tmp_path: Path, scenario: str) -> None:
+        result = run_script(tmp_path, scenario)
+        assert [(c["path"], c["token"]) for c in result["calls"]] == [
+            ("plan", "Bearer " + "a" * 24)
+        ]
+        assert result["dialog"]["open"] is False
+
+    def test_pending_actions_of_an_ended_session_do_not_block_the_next(
+        self, tmp_path: Path
+    ) -> None:
+        result = run_script(tmp_path, "token_switch_during_plan")
+        assert (result["button"], result["pending"]) == ("Start", "Start")
+
+    def test_uninterrupted_start_approves_no_eviction(self, tmp_path: Path) -> None:
+        result = run_script(tmp_path, "uninterrupted_start")
+        plan, lease = result["calls"]
+        assert (plan["path"], lease["path"]) == ("plan", "leases")
+        assert plan["token"] == lease["token"]
+        assert lease["body"]["approved_victims"] == []
+        assert "Started big-1" in result["notices"]
+
+    def test_changed_victims_are_confirmed_again(self, tmp_path: Path) -> None:
+        result = run_script(tmp_path, "victims_appear_after_plan")
+        assert result["first"]["open"]
+        assert result["first"]["items"] == ["small-1"]
+        assert result["second"]["open"]
+        assert result["second"]["items"] == ["small-2"]
+        approvals = [
+            c["body"]["approved_victims"] for c in result["calls"] if c["path"] == "leases"
+        ]
+        assert approvals == [[], ["small-1"], ["small-2"]]
+
+    def test_declining_changed_victims_sends_nothing_more(self, tmp_path: Path) -> None:
+        result = run_script(tmp_path, "changed_victims_are_declined")
+        assert [c["path"] for c in result["calls"]] == ["plan", "leases"] * 2 + ["plan"]
+
+    def test_available_memory_is_never_rounded_up(self, tmp_path: Path) -> None:
+        gib = 2**30
+        amounts = {gib - 1: "0.99 GiB", gib: "1.00 GiB", 60 * gib: "60.00 GiB"}
+        shown = run_script(tmp_path, "figures", *map(str, amounts), "-1")
+        for amount, text in amounts.items():
+            assert shown[str(amount)] == {"headroom": text, "bound": text, "free": text}
+        assert shown["-1"]["bound"] == "\N{MINUS SIGN}0.01 GiB"
 
 
 def test_gui_routes_stay_out_of_the_api_schema(tmp_path: Path) -> None:

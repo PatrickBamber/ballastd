@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, ClassVar
 
 from ballastd.errors import BallastError
@@ -14,6 +15,7 @@ __all__ = [
     "AdmissionTimeout",
     "Draining",
     "EvictionFailed",
+    "EvictionNotApproved",
     "InsufficientMemory",
     "OrchestratorError",
     "OrchestratorInconsistent",
@@ -59,6 +61,20 @@ class EvictionFailed(OrchestratorError):
     """A victim's release could not be verified; the request was rolled back."""
 
     code: ClassVar[str] = "eviction_failed"
+
+
+class EvictionNotApproved(OrchestratorError):
+    """Making room needs victims the caller did not approve; nothing was stopped."""
+
+    code: ClassVar[str] = "eviction_not_approved"
+
+    def __init__(self, workload_id: str, unapproved: Iterable[str]) -> None:
+        self.workload_id = workload_id
+        self.unapproved = tuple(sorted(unapproved))
+        super().__init__(
+            f"{workload_id}: this would stop {', '.join(self.unapproved)}, "
+            "which the request did not approve; plan again"
+        )
 
 
 class AdmissionTimeout(OrchestratorError):

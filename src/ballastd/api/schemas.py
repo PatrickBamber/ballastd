@@ -106,6 +106,12 @@ class AcquireRequest(StrictModel):
     owner: Identifier
     ttl_s: TimerRequest = None
     idle_ttl_s: TimerRequest = None
+    approved_victims: (
+        Annotated[tuple[Identifier, ...], BeforeValidator(require_sequence)] | None
+    ) = None
+    """The only workload ids this request may evict, usually a plan's ``victims``. If
+    others are needed by then, it is refused (``eviction_not_approved``) and nothing is
+    stopped. Omitted: any the eviction policy allows."""
 
 
 class RenewRequest(StrictModel):

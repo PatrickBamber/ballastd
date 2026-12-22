@@ -101,6 +101,7 @@ from ballastd.orchestrator import (
     AdmissionTimeout,
     Draining,
     EvictionFailed,
+    EvictionNotApproved,
     InsufficientMemory,
     OrchestratorInconsistent,
     RecoveryBlocked,
@@ -139,6 +140,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (ReservationConflict, 409),
     (InsufficientMemory, 409),
     (EvictionFailed, 409),
+    (EvictionNotApproved, 409),
     (WorkloadBusy, 409),
     (GateClosed, 409),
     (ThrashDetected, 503),
@@ -291,9 +293,12 @@ class BrowserGate:
 def install_gates(
     app: FastAPI, auth: AuthConfig, *, open_paths: frozenset[str] = OPEN_PATHS
 ) -> None:
-    """Authentication first (401), then the browser check (403), then the routes."""
+    """Authentication first (401), then the browser check (403), then the routes.
+
+    Starlette runs the middleware added last first.
+    """
     app.add_middleware(BrowserGate, auth=auth)
-    app.add_middleware(AuthGate, auth=auth, open_paths=open_paths)  # the last one added runs first
+    app.add_middleware(AuthGate, auth=auth, open_paths=open_paths)
 
 
 _HTTP_CODES = {404: "not_found", 405: "method_not_allowed"}
@@ -446,7 +451,11 @@ def create_app(
     @app.post("/leases")
     async def acquire(body: AcquireRequest, _: Mutate, request: Request) -> JSONResponse:
         result = await _service(request).acquire(
-            body.workload, body.owner, ttl_s=body.ttl_s, idle_ttl_s=body.idle_ttl_s
+            body.workload,
+            body.owner,
+            ttl_s=body.ttl_s,
+            idle_ttl_s=body.idle_ttl_s,
+            approved_victims=body.approved_victims,
         )
         return _json(result, 201)
 

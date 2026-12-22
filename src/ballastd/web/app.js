@@ -24,13 +24,15 @@ class RequestFailed extends Error {
     const details = (error.details ?? []).map((d) => `${d.loc.join(".")}: ${d.msg}`);
     super([error.message ?? `HTTP ${status}`, ...details].join("\n"));
     this.status = status;
+    this.code = error.code ?? null;
     this.lacksScope = status === 403 && /scope/.test(error.message ?? "");
   }
 }
 
-async function api(method, path, body, { alsoAccept = null } = {}) {
+class SessionEnded extends Error {}
+
+async function send(token, method, path, body, { alsoAccept = null } = {}) {
   const headers = { Accept: "application/json" };
-  const token = sessionStorage.getItem(TOKEN_KEY);
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch(path, {
@@ -46,6 +48,20 @@ async function api(method, path, body, { alsoAccept = null } = {}) {
   const reply = await response.json().catch(() => null);
   if (response.ok || (response.status === alsoAccept && !reply?.error)) return reply;
   throw new RequestFailed(response.status, reply);
+}
+
+function openSession() {
+  const { session } = state;
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  const check = () => {
+    if (session !== state.session) throw new SessionEnded();
+  };
+  return async (...request) => {
+    check();
+    const reply = await send(token, ...request);
+    check();
+    return reply;
+  };
 }
 
 const segment = (value) => encodeURIComponent(value);
@@ -108,11 +124,14 @@ function patch(parent, children) {
   }
 }
 
-function gib(bytes) {
+function gib(bytes, round = Math.round) {
   if (bytes == null) return "unknown";
-  const text = `${(Math.abs(bytes) / GIB).toFixed(2)} GiB`;
-  return bytes < 0 ? `\u2212${text}` : text;
+  const hundredths = round((bytes * 100) / GIB);
+  const text = `${(Math.abs(hundredths) / 100).toFixed(2)} GiB`;
+  return hundredths < 0 ? `\u2212${text}` : text;
 }
+
+const gibAvailable = (bytes) => gib(bytes, Math.floor);
 
 function duration(seconds) {
   const s = Math.max(0, Math.round(seconds));
@@ -178,15 +197,20 @@ function poolParts(pool) {
     ["held", "Held by reservations", take(pool.reservation_debt_bytes ?? pool.reserved_bytes)],
     ["floor", "Safety floor", take(pool.floor_bytes)],
     ["free", "Free to admit", left],
-  ];
+  ].map(([name, label, bytes]) => ({
+    name,
+    label,
+    bytes,
+    text: name === "free" ? gibAvailable(bytes) : gib(bytes),
+  }));
 }
 
-function figure(label, bytes, hint) {
+function figure(label, bytes, hint, format = gib) {
   return h(
     "div",
     null,
     h("dt", null, label),
-    h("dd", { class: bytes < 0 ? "negative" : null }, gib(bytes)),
+    h("dd", { class: bytes < 0 ? "negative" : null }, format(bytes)),
     h("dd", { class: "hint" }, hint),
   );
 }
@@ -196,7 +220,7 @@ function poolCard(pool, status) {
   const age = status.last_sweep_age_s;
   const old = status.sweep_stale || status.last_sweep_error != null;
   const parts = measured ? poolParts(pool) : [];
-  const summary = parts.map(([, label, bytes]) => `${label} ${gib(bytes)}`).join(", ");
+  const summary = parts.map(({ label, text }) => `${label} ${text}`).join(", ");
   return h(
     "article",
     { class: "pool", "data-key": pool.pool },
@@ -216,22 +240,32 @@ function poolCard(pool, status) {
       "dl",
       { class: "figures" },
       figure("Total", pool.capacity_bytes, "Physical size"),
-      figure("Observed headroom", pool.observed_headroom_bytes, "Before reservations"),
+      figure(
+        "Observed headroom",
+        pool.observed_headroom_bytes,
+        "Before reservations",
+        gibAvailable,
+      ),
       figure("Reservation debt (held)", pool.reservation_debt_bytes, "Reserved, not used yet"),
-      figure("Admission bound", pool.admissible_bytes, "Largest start that fits now"),
+      figure(
+        "Admission bound",
+        pool.admissible_bytes,
+        "Largest start that fits now",
+        gibAvailable,
+      ),
     ),
     measured &&
       h(
         "div",
         { class: "bar", role: "img", "aria-label": summary },
         parts
-          .filter(([, , bytes]) => bytes > 0)
-          .map(([name, label, bytes]) =>
+          .filter(({ bytes }) => bytes > 0)
+          .map(({ name, label, bytes, text }) =>
             h("div", {
               class: `segment part-${name}`,
               "data-key": name,
               "data-share": (100 * bytes) / pool.capacity_bytes,
-              title: `${label}: ${gib(bytes)}`,
+              title: `${label}: ${text}`,
             }),
           ),
       ),
@@ -239,13 +273,13 @@ function poolCard(pool, status) {
       h(
         "ul",
         { class: "legend" },
-        parts.map(([name, label, bytes]) =>
+        parts.map(({ name, label, text }) =>
           h(
             "li",
             { "data-key": name },
             h("span", { class: `swatch part-${name}` }),
             h("span", { class: "soft" }, label),
-            h("span", null, gib(bytes)),
+            h("span", null, text),
           ),
         ),
       ),
@@ -503,6 +537,7 @@ function notify(level, text) {
 
 function endSession({ locked, message = "" }) {
   state.session += 1;
+  state.pending = new Set();
   state.locked = locked;
   state.readOnly = false;
   state.offline = null;
@@ -524,6 +559,7 @@ function rejectToken() {
 async function refresh() {
   const { session } = state;
   const issued = ++state.issued;
+  const api = openSession();
   let data = null;
   let failure = null;
   try {
@@ -573,13 +609,13 @@ function confirmAction({ title, text, items = [], action }) {
 }
 
 async function perform(key, work) {
-  const { session } = state;
-  if (state.pending.has(key)) return false;
-  state.pending.add(key);
+  const { session, pending } = state;
+  if (pending.has(key)) return false;
+  pending.add(key);
   render();
   let done = false;
   try {
-    const message = await work();
+    const message = await work(openSession());
     done = message != null;
     if (done && session === state.session) notify("ok", message);
   } catch (error) {
@@ -591,7 +627,7 @@ async function perform(key, work) {
       }
     }
   }
-  state.pending.delete(key);
+  pending.delete(key);
   render();
   if (session === state.session) refresh();
   return done;
@@ -607,28 +643,53 @@ const describe = (id) => {
   return workload ? `${id}, held by ${workload.owner}` : id;
 };
 
-const actions = {
-  async start(name) {
+async function approveStart(name, plan, changed) {
+  const running = state.data?.status.workloads.some((w) => w.spec_name === name);
+  if (!plan.victims.length && !running && !changed) return true;
+  const reasons = [];
+  if (changed) reasons.push("Memory use changed before it could start, so nothing was stopped.");
+  if (running) reasons.push(`A copy of ${name} is already running, and this starts another one.`);
+  reasons.push(
+    plan.victims.length
+      ? "There is not enough free memory. Starting it will first stop:"
+      : "Nothing has to stop to make room.",
+  );
+  return confirmAction({
+    title: `Start ${running ? "another " : ""}${name}?`,
+    text: reasons.join(" "),
+    items: plan.victims.map(describe),
+    action: plan.victims.length ? "Stop these and start" : "Start",
+  });
+}
+
+async function startApproved(api, name) {
+  let changed = false;
+  for (;;) {
     const plan = await api("POST", "plan", { workload: name });
     if (!plan.feasible) throw new Error(`Cannot start ${name}: ${plan.summary}`);
-    const running = state.data?.status.workloads.some((w) => w.spec_name === name);
-    if (plan.victims.length || running) {
-      const approved = await confirmAction({
-        title: `Start ${running ? "another " : ""}${name}?`,
-        text: plan.victims.length
-          ? "There is not enough free memory. Starting it will first stop:"
-          : `A copy of ${name} is already running. This starts a second one alongside it.`,
-        items: plan.victims.map(describe),
-        action: plan.victims.length ? "Stop these and start" : "Start another",
+    if (!(await approveStart(name, plan, changed))) return null;
+    try {
+      return await api("POST", "leases", {
+        workload: name,
+        owner: OWNER,
+        approved_victims: plan.victims,
       });
-      if (!approved) return null;
+    } catch (error) {
+      if (error.code !== "eviction_not_approved") throw error;
+      changed = true;
     }
-    const result = await api("POST", "leases", { workload: name, owner: OWNER });
+  }
+}
+
+const actions = {
+  async start(api, name) {
+    const result = await startApproved(api, name);
+    if (!result) return null;
     const stopped = result.evicted.length ? ` Stopped to make room: ${result.evicted.join(", ")}.` : "";
     return `Started ${result.workload_id}. The lease is held by ${OWNER}.${stopped}`;
   },
 
-  async stop(id) {
+  async stop(api, id) {
     const workload = findWorkload(id);
     if (!workload?.lease_id) return null;
     const approved = await confirmAction({
@@ -643,7 +704,7 @@ const actions = {
     return `${id} is ${result.state}.`;
   },
 
-  async evict(id) {
+  async evict(api, id) {
     const workload = findWorkload(id);
     if (!workload) return null;
     const profile = state.data.profiles.find((p) => p.name === workload.spec_name);
@@ -660,14 +721,14 @@ const actions = {
     return `${id} is ${result.state}.`;
   },
 
-  async renew(id) {
+  async renew(api, id) {
     const lease = findLease(id);
     if (!lease) return null;
     await api("POST", `leases/${segment(id)}/renew`, { owner: lease.owner });
     return `Renewed ${id}.`;
   },
 
-  async release(id) {
+  async release(api, id) {
     const lease = findLease(id);
     if (!lease) return null;
     const approved = await confirmAction({
@@ -680,7 +741,7 @@ const actions = {
     return `Released ${id}. ${result.workload_id} is ${result.state}.`;
   },
 
-  async "release-reservation"(id) {
+  async "release-reservation"(api, id) {
     const reservation = findReservation(id);
     if (!reservation) return null;
     const approved = await confirmAction({
@@ -695,7 +756,7 @@ const actions = {
     return `Released ${id}.`;
   },
 
-  async drain() {
+  async drain(api) {
     const { leases, reservations } = state.data.status;
     const approved = await confirmAction({
       title: "Drain everything?",
@@ -715,7 +776,7 @@ const actions = {
     );
   },
 
-  async reserve(body) {
+  async reserve(api, body) {
     if (body.evict) {
       const approved = await confirmAction({
         title: "Reserve and stop workloads if needed?",
@@ -736,7 +797,7 @@ $("main").addEventListener("click", (event) => {
   const target = event.target.closest("button[data-action]");
   if (!target) return;
   const { action, id, key } = target.dataset;
-  perform(key, () => actions[action](id));
+  perform(key, (api) => actions[action](api, id));
 });
 
 $("drain").addEventListener("click", () => perform("drain", actions.drain));
@@ -752,7 +813,7 @@ $("reserve-form").addEventListener("submit", async (event) => {
   };
   const label = $("reserve-label").value.trim();
   if (label) body.label = label;
-  if (await perform("reserve", () => actions.reserve(body))) {
+  if (await perform("reserve", (api) => actions.reserve(api, body))) {
     $("reserve-size").value = "";
     $("reserve-label").value = "";
     $("reserve-evict").checked = false;

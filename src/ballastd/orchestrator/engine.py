@@ -132,6 +132,7 @@ from ballastd.orchestrator.errors import (
     AdmissionTimeout,
     Draining,
     EvictionFailed,
+    EvictionNotApproved,
     InsufficientMemory,
     OrchestratorInconsistent,
     ShuttingDown,
@@ -287,6 +288,7 @@ class _Request:
     lease_id: str
     ttl_s: float | None
     idle_ttl_s: float | None
+    approved_victims: frozenset[str] | None = None
 
 
 def _retrieve(future: asyncio.Future[None]) -> None:
@@ -694,11 +696,16 @@ class Orchestrator:
         lease_id: str | None = None,
         ttl_s: TimerChoice = None,
         idle_ttl_s: TimerChoice = None,
+        approved_victims: Iterable[str] | None = None,
     ) -> StartResult:
         """Admit (evicting if needed), start and verify readiness of a workload.
 
         ``ttl_s``/``idle_ttl_s``: ``None`` takes the profile's default,
         ``"never"`` disables that timer (a standing lease), seconds set it.
+
+        ``approved_victims``: the only workloads this request may evict. If making
+        room needs any other, :class:`EvictionNotApproved` is raised before anything
+        is stopped. ``None`` leaves the choice to the eviction policy.
 
         Before launch, any failure or cancellation rolls the request back: its
         reservation and charge are released, its lease is dropped and the
@@ -739,6 +746,7 @@ class Orchestrator:
                     lid,
                     resolve_timer(ttl_s, spec.ttl_s),
                     resolve_timer(idle_ttl_s, spec.idle_ttl_s),
+                    None if approved_victims is None else frozenset(approved_victims),
                 )
             )
             await self._await_startup_gate(wid, lid)
@@ -820,6 +828,10 @@ class Orchestrator:
                 workload_id=wid,
             )
             if plan.feasible and plan.needs_eviction:
+                if req.approved_victims is not None:
+                    unapproved = set(plan.victims) - req.approved_victims
+                    if unapproved:
+                        raise EvictionNotApproved(wid, unapproved)
                 return await self._evict_then_reserve(req, plan)
             if not plan.reasons and not plan.feasible and not self._relief_pending(wid, plan):
                 raise InsufficientMemory(wid, plan)
