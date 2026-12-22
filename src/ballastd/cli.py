@@ -44,7 +44,7 @@ import time
 from collections.abc import Callable, Mapping
 from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
 
 import click
 from pydantic import ValidationError
@@ -58,7 +58,7 @@ from ballastd.client import (
     profile_acquire_timeout,
     quote_segment,
 )
-from ballastd.clientconf import Role, resolve_connection, resolve_installed
+from ballastd.clientconf import Role, resolve_connection, without_other_daemon
 from ballastd.config import DaemonConfig, DriverKind, load_config, windows_problem
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
@@ -2138,42 +2138,17 @@ def service_install(
     _emit(as_json, report.to_json(), lambda: _human_service(report.to_json()))
 
 
-def _installed_client(
-    platform: Any, unit: Path, token: str | None, timeout: float, force: bool, *, as_json: bool
-) -> BallastClient | None:
-    """A client for the daemon that the installed service runs, and for no other.
-
-    If that cannot be told, this fails, or is ``None`` with ``force``.
-    """
-    from ballastd import service as svc  # noqa: PLC0415
-
-    try:
-        daemon = svc.installed_daemon(platform, unit)
-        tokens = None if token else svc.installed_env_file(platform, unit)
-        conn = resolve_installed(
-            daemon.config,
-            host=daemon.host,
-            port=daemon.port,
-            env_file=tokens.path if tokens else None,
-            token=token,
-            warn=_warn,
-        )
-    except (svc.ServiceError, ConfigError) as exc:
-        if force:
-            _warn(str(exc))
-            return None
-        advice = "name it with --url or --uds, and its token with --token, or pass --force"
-        _fail(EXIT_FAILED, "drain_failed", f"{exc}; {advice}", as_json=as_json)
-    return _make_client(conn.url, conn.uds, conn.token, timeout, as_json=as_json)
-
-
 def _drain_before_uninstall(
-    client: BallastClient, *, force: bool, as_json: bool
+    client: BallastClient, pid: int | None, *, force: bool, as_json: bool
 ) -> tuple[dict[str, Any] | None, list[str]]:
-    """``POST /drain`` (closing the daemon to new work); fail closed unless ``force``."""
+    """``POST /drain`` (closing the daemon to new work); fail closed unless ``force``.
+
+    A daemon with another process ID than ``pid``, if that is known, refuses.
+    """
     keep = "the service was left installed; fix it, or pass --force to uninstall anyway"
     try:
-        data = client.call("POST", "/drain", {"close": True})
+        expected = {} if pid is None else {"expected_pid": pid}
+        data = client.call("POST", "/drain", {"close": True, **expected})
     except DaemonUnreachable as exc:
         if not force:
             _fail(EXIT_UNREACHABLE, "drain_failed", f"{exc}; {keep}", as_json=as_json)
@@ -2247,15 +2222,30 @@ def service_uninstall(
             notes.append("not installed: nothing to drain")
         elif drain_first:
             svc.uninstall_preflight(platform, scope, path)  # type: ignore[arg-type]
-            client: BallastClient | None
-            if url is not None or uds is not None:
-                client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+            pid: int | None = None
+            try:
+                if url is None and uds is None:
+                    conn, pid = svc.installed_connection(
+                        platform,
+                        cast("svc.Scope", scope),
+                        path,
+                        token=token,
+                        runner=svc.run_command,
+                        warn=_warn,
+                    )
+                else:
+                    environ = without_other_daemon(os.environ, _warn)
+                    conn = resolve_connection(
+                        "mutate", url=url, uds=uds, token=token, environ=environ, warn=_warn
+                    )
+            except (svc.ServiceError, ConfigError) as exc:
+                if not force:
+                    advice = "start it, name the daemon with --url or --uds, or pass --force"
+                    _fail(EXIT_FAILED, "drain_failed", f"{exc}; {advice}", as_json=as_json)
+                notes.append(f"drain skipped ({exc}); uninstalled anyway (--force)")
             else:
-                client = _installed_client(platform, path, token, timeout, force, as_json=as_json)
-            if client is None:
-                notes.append("drain skipped, daemon unknown; uninstalled anyway (--force)")
-            else:
-                drained, notes = _drain_before_uninstall(client, force=force, as_json=as_json)
+                client = _make_client(conn.url, conn.uds, conn.token, timeout, as_json=as_json)
+                drained, notes = _drain_before_uninstall(client, pid, force=force, as_json=as_json)
         report = svc.uninstall(
             platform,
             scope,  # type: ignore[arg-type]

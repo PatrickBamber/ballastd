@@ -59,7 +59,7 @@ from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings, buil
 from ballastd.api.schemas import (
     AcquireRequest,
     ActivateRequest,
-    DrainRequest,
+    DrainBody,
     OwnerRequest,
     PlanRequest,
     ReleaseBody,
@@ -500,9 +500,11 @@ def create_app(
         return _json(_service(request).release_reservation(reservation_id, body.owner))
 
     @app.post("/drain")
-    async def drain(_: Mutate, request: Request, body: DrainRequest | None = None) -> JSONResponse:
-        close = False if body is None else body.close
-        return _json(await _service(request).drain(close=close))
+    async def drain(_: Mutate, request: Request, body: DrainBody | None = None) -> JSONResponse:
+        body = body or DrainBody()
+        if body.expected_pid not in (None, os.getpid()):
+            raise ApiError(409, "another_daemon", "this daemon has another process ID")
+        return _json(await _service(request).drain(close=body.close))
 
     @app.get("/workloads")
     async def workloads(_: Read, request: Request, include_finished: bool = False) -> JSONResponse:
@@ -638,12 +640,14 @@ def _remove_stale_socket(path: Path, lock_fd: int) -> None:
         raise ConfigError(f"{path} exists and is not a socket")
     if _answers(path):
         raise ConfigError(f"{path} is in use by a running server")
+    with suppress(FileNotFoundError):
+        found = path.lstat()
     if _read_record(lock_fd) != _identity(found):
         raise ConfigError(
             f"{path} is a socket that ballastd has no record of (0.2.0 left one at every stop); "
             "remove it if no program uses it"
         )
-    path.unlink()
+    path.unlink(missing_ok=True)
 
 
 def _bind_uds(path: Path) -> tuple[socket.socket, _UnixSocket]:

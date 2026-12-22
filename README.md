@@ -104,8 +104,9 @@ Service details:
   running after a plain uninstall. `uninstall --drain` first calls the
   running daemon's `POST /drain`: it releases every reservation and stops every
   leased workload with verified release. If the drain fails, nothing is
-  uninstalled unless you pass `--force`. It asks the daemon at the address
-  the service was installed with, whatever `BALLAST_URL` says.
+  uninstalled unless you pass `--force`. It asks only the daemon that
+  this service runs, whatever `BALLAST_URL` says. That one must have been
+  started since the last upgrade (`ballast service install` restarts it).
 - `install` keeps the unit's `--host`/`--port` consistent with the config's
   `[api]`: a flag equal to the config's value is dropped, and one that differs
   is kept with a note, because local `ballast` clients read the config to find
@@ -244,8 +245,8 @@ Python. CI tests it against simulated Win32 calls on Linux.
   stops all leased workloads with verified release. It reports anything it
   could not release and then exits 1. `--close` keeps refusing new work (and
   `/ready` reports `admission` not ok) until restart, but only after a clean
-  drain: a failed drain leaves the daemon serving. `service uninstall
-  --scope system --drain` uses `/etc/ballastd/ballastd.{toml,env}`.
+  drain: a failed drain leaves the daemon serving. Over HTTP, a daemon whose
+  process ID is not the `expected_pid` in the body refuses.
 - MCP server for AI agents: `ballast mcp --transport stdio` (a proxy to the
   daemon), or streamable HTTP served by the daemon at `/mcp`. Tools:
   `get_status`, `plan_workload`, `acquire_lease`, `release_lease`, `doctor`,

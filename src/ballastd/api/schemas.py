@@ -53,6 +53,7 @@ __all__ = [
     "AcquireResponse",
     "ActivateRequest",
     "CheckView",
+    "DrainBody",
     "DrainErrorView",
     "DrainRequest",
     "DrainResponse",
@@ -263,6 +264,13 @@ class DrainRequest(StrictModel):
 
     close: StrictBool = False
     """Keep refusing new leases and reservations afterwards, until the daemon restarts."""
+
+
+class DrainBody(DrainRequest):
+    """The body over HTTP, where another daemon can have the address by now."""
+
+    expected_pid: Annotated[StrictInt, Field(ge=1)] | None = None
+    """Do nothing unless this is the process ID of the daemon."""
 
 
 # -- responses -------------------------------------------------------------------

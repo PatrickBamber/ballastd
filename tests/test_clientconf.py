@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
+from ballastd import cli
 from ballastd import service as svc
 from ballastd.cli import (
     EXIT_FAILED,
@@ -705,11 +706,20 @@ def test_service_install_dry_run_notes_port_drift(
     assert calls == []
 
 
+PID = 4242
+CLOSE = {"close": True, "expected_pid": PID}
+
+
 class _Runner:
+    """A service manager that runs the daemon with :data:`PID`. ``calls`` are its changes."""
+
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
+        self.shown = f"ActiveState=active\nMainPID={PID}\n"
 
     def __call__(self, argv: Any) -> CommandResult:
+        if "show" in argv:
+            return CommandResult(0, self.shown, "")
         self.calls.append(list(argv))
         return CommandResult(0, "", "")
 
@@ -786,7 +796,7 @@ def test_uninstall_drains_the_daemon_that_the_installed_service_runs(
     monkeypatch.setenv("BALLASTD_TOKEN", TOKEN_M)
     result = _uninstall()
     assert result.exit_code == 0, result.output
-    assert stub.seen == [("POST", "/drain", f"Bearer {SECRET}", {"close": True})]
+    assert stub.seen == [("POST", "/drain", f"Bearer {SECRET}", CLOSE)]
     assert name in result.stderr
     assert TOKEN_M not in result.output
     assert not unit.exists()
@@ -807,7 +817,7 @@ def test_uninstall_takes_a_token_from_elsewhere_if_the_service_has_no_file(
     result = _uninstall(*(["--token", TOKEN_M] if given_by == "flag" else []))
     assert result.exit_code == 0, result.output
     sent = None if given_by is None else f"Bearer {TOKEN_M}"
-    assert stub.seen == [("POST", "/drain", sent, {"close": True})]
+    assert stub.seen == [("POST", "/drain", sent, CLOSE)]
 
 
 @pytest.mark.parametrize(
@@ -850,13 +860,51 @@ def test_uninstall_does_not_guess_which_daemon_to_drain(
     assert len(stub.seen) == 1
 
 
+@pytest.mark.parametrize(
+    "shown", ["ActiveState=active\nMainPID=0", "ActiveState=failed\nMainPID=7"]
+)
+def test_uninstall_drains_nothing_for_a_service_that_is_not_running(
+    installed: tuple[Path, _Runner], xdg: Path, stub: Stub, shown: str
+) -> None:
+    """Whoever has its address then is another daemon."""
+    unit, runner = installed
+    runner.shown = shown
+    _write(xdg / "ballastd.toml", f"[api]\nport = {stub.port}\n")
+    refused = _uninstall()
+    assert refused.exit_code == EXIT_FAILED, refused.output
+    assert "not running" in json.loads(refused.stdout)["error"]["message"]
+    assert stub.seen == []
+    assert unit.exists()
+
+
+@pytest.mark.parametrize("option", ["--url", "--uds"])
+def test_uninstall_sends_a_named_daemon_no_token_of_another_one(
+    installed: tuple[Path, _Runner], stub: Stub, monkeypatch: pytest.MonkeyPatch, option: str
+) -> None:
+    stub.routes[("POST", "/drain")] = (200, DRAINED)
+    monkeypatch.setenv("BALLAST_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("BALLASTD_TOKEN", TOKEN_M)
+    made: list[tuple[str | None, str | None]] = []
+    make = cli._make_client
+
+    def note(url: str, uds: str | None, token: str | None, *args: Any, **kw: Any) -> Any:
+        made.append((uds, token))
+        return make(stub.url, None, token, *args, **kw)
+
+    monkeypatch.setattr(cli, "_make_client", note)
+    result = _uninstall(option, stub.url)
+    assert result.exit_code == 0, result.output
+    assert made == [(None if option == "--url" else stub.url, None)]
+    assert stub.seen == [("POST", "/drain", None, {"close": True})]
+
+
 def test_uninstall_by_force_goes_on_if_the_daemon_is_unknown(
     installed: tuple[Path, _Runner], stub: Stub
 ) -> None:
     unit, _ = installed
     result = _uninstall("--force")
     assert result.exit_code == 0, result.output
-    assert any("daemon unknown" in note for note in json.loads(result.stdout)["notes"])
+    assert any("drain skipped" in note for note in json.loads(result.stdout)["notes"])
     assert stub.seen == []
     assert not unit.exists()
 
@@ -1232,7 +1280,7 @@ def test_uninstall_system_scope_drain_uses_system_config(
          "--json"],
     )  # fmt: skip
     assert result.exit_code == EXIT_FAILED, result.output
-    assert stub.seen == [("POST", "/drain", f"Bearer {SECRET}", {"close": True})]
+    assert stub.seen == [("POST", "/drain", f"Bearer {SECRET}", CLOSE)]
     error = json.loads(result.stdout)["error"]
     assert error["code"] == "drain_failed"
     assert error["details"]["drain"]["errors"][0]["id"] == "rsv-9"  # not hidden in JSON mode

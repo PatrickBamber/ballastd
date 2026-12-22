@@ -69,6 +69,7 @@ __all__ = [
     "resolve_installed",
     "role_token_vars",
     "user_config_dir",
+    "without_other_daemon",
 ]
 
 Role = Literal["read", "mutate"]
@@ -209,6 +210,20 @@ def resolve_connection(
     )
 
 
+def without_other_daemon(
+    environ: Mapping[str, str], warn: Callable[[str], None]
+) -> Mapping[str, str]:
+    """``environ`` for a command that is about one certain daemon, whatever a terminal is for.
+
+    An endpoint named there can be any host, and the tokens next to it are for that one.
+    """
+    if not any(environ.get(name) for name in _ENDPOINT_ENV):
+        return environ
+    names = {*_ENDPOINT_ENV, *CLIENT_TOKEN_ENV, *role_token_vars("read")}
+    warn(f"not used, as they can be for another daemon: {', '.join(sorted(names & {*environ}))}")
+    return {name: value for name, value in environ.items() if name not in names}
+
+
 def resolve_installed(
     config: Path,
     *,
@@ -232,9 +247,7 @@ def resolve_installed(
         host, port = api.host if host is None else host, api.port if port is None else port
         source = f"{source} and {config}"
     names = (*CLIENT_TOKEN_ENV, *role_token_vars("mutate"))
-    if others := [name for name in _ENDPOINT_ENV if environ.get(name)]:
-        warn(f"{', '.join(others)} and tokens in the environment are not used for {source}")
-        environ = {}
+    environ = without_other_daemon(environ, warn)
     places = [("", {"--token": token} if token else {})]
     if env_file is not None and not token:
         places.append((f"{env_file}:", _env_file_tokens(env_file, warn)))
