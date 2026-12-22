@@ -2381,6 +2381,101 @@ def test_a_clock_that_is_set_back_before_a_pid_passes_on_does_not_hide_what_its_
     assert workers[1].exit_code is None
 
 
+def passing_by(
+    host: FakeWindows, driver: WindowsProcessDriver, process: ProcessIdentity, parent: int
+) -> Any:
+    """A process of the job that was listed, but had ended before it was looked at."""
+    started: list[Any] = []
+
+    def start() -> None:
+        host.same_tick = True
+        started.append(host.fork(parent))
+
+    around_the_list(host, before=start, after=lambda: host.vanish(started[0].pid))
+    assert not driver.is_drained(process)
+    assert driver.jobs._scopes[process.cgroup_path].breach is None
+    return started[0]
+
+
+def test_an_escaped_process_does_not_pass_for_one_that_has_ended_however_similar(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    worker = host.fork(process.pid)
+    child = passing_by(host, driver, process, worker.pid)
+    twin = host.twin(child, escapes=True)
+    assert identity(twin) == identity(child)
+    host.exit(worker.pid)
+    host.exit(process.pid)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert twin.exit_code == 1
+
+
+def test_an_unreported_escape_is_not_forgotten_for_a_similar_process_in_the_job(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    escaped = host.fork(process.pid, escapes=True)
+
+    def pass_on() -> None:
+        host.vanish(escaped.pid)
+        during(host, "QueryInformationJobObject", lambda: host.twin(escaped))
+
+    around_the_list(host, after=pass_on)
+    assert not driver.is_drained(process)
+    assert identity(host.processes[escaped.pid]) == identity(escaped)
+    breached(driver, process)
+
+
+def test_a_process_like_one_that_has_ended_is_not_the_parent_of_a_strangers_child(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    ended = passing_by(host, driver, process, process.pid)
+    stranger = host.spawn(parent=4, pid=ended.pid)
+    child = host.fork(stranger.pid)
+    host.vanish(stranger.pid)
+    twin = host.twin(ended)
+    assert identity(twin) == identity(ended)
+    with suppress(DriverError):
+        driver.kill(process)
+    assert twin.exit_code == 1
+    assert child.exit_code is None
+
+
+@pytest.mark.parametrize("seconds", [0, 10])
+def test_that_a_held_process_ends_says_nothing_about_earlier_ones_with_its_pid(
+    host: FakeWindows, driver: WindowsProcessDriver, seconds: int
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    child = host.fork(stranger.pid)
+    host.vanish(stranger.pid)
+    host.go_on(seconds * 1000)
+    successor = host.fork(process.pid, pid=stranger.pid)
+    around_the_list(host, after=lambda: host.exit(successor.pid))
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert child.exit_code is None
+
+
+def test_a_process_that_is_listed_again_after_it_has_ended_is_no_escape(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    ended = passing_by(host, driver, process, process.pid)
+    host.lingering.append(ended)
+    host.processes[ended.pid] = ended
+    for _ in range(3):
+        assert not driver.is_drained(process)
+    host.lingering.clear()
+    del host.processes[ended.pid]
+    healthy(host, driver, process)
+
+
 def test_a_clock_set_back_within_a_tick_of_the_uptime_makes_no_stranger_ours(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
