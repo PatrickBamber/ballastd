@@ -48,7 +48,8 @@ All must pass with zero warnings before committing. Verification runbook:
 | `mcp/clientconfig.py` | `ballast mcp config` snippets (token via env var reference only) |
 | `reservation.py` | `Reservation` model (TTL, owner, boot) for memory held outside a workload; optional attribution target (cgroup or PID); ledger `ReservationEntry` + store table `reservations` (schema v4) |
 | `orchestrator/attribution.py` | Resolves reservation targets on the host and keeps them disjoint from workload scopes and each other |
-| `probes/usage.py` | `SharedGpuUsage`: NVML per-process memory of unified-memory GPUs, used by sweeps, reservations and `calibrate` |
+| `probes/usage.py` | `SharedGpuUsage`: NVML per-process memory of unified-memory GPUs, used by sweeps, reservations and `calibrate`; `AmdGpuUsage`: VRAM/GTT per process on AMD GPUs, used by sweeps and reservations |
+| `probes/drm_fdinfo.py`, `probes/amd_smi.py` | amdgpu clients from `/proc/<pid>/fdinfo`; `amd-smi process\|list --json` fallback (fixture-verified only, no real AMD hardware yet) |
 | `transientscope.py` | `systemd-run --user --scope` for `ballast reserve -- CMD` |
 | `readiness.py` | `[workloads.readiness]` probes (loopback HTTP GET / TCP connect, validated at load); STARTING -> RUNNING only once it passes |
 | `audit.py` | `ballastd.audit` INFO decision log: one `event=... key=value` line per admission/eviction/lease/reservation/workload transition/drain |
@@ -68,7 +69,13 @@ All must pass with zero warnings before committing. Verification runbook:
   discrete GPU never counts in a unified/RAM pool. NVML is read before and after host
   memory (`SharedGpuUsage.around`) and each process gets the lower figure; availability is
   read first and last. A process target uses `Pss_Anon`, never `RssAnon` (forks share pages). Unknown is never zero: on unified
-  memory it stays out of the usage (the charge stays held), in a VRAM pool the sweep fails.
+  memory it stays out of the usage (the charge stays held), in a VRAM pool the sweep fails
+  (NVIDIA) or it stays out of the usage (AMD).
+- AMD: a DRM client `(drm-pdev, drm-client-id)` counts once across all descriptors and
+  processes, without `drm-shared-*`. `amd-smi` figures may contain duplicates: cap them at
+  the card's remaining used VRAM, credit only the largest per owner, never add them up.
+  Totals above the card's used VRAM are dropped, never a failed sweep. GTT overlaps the
+  cgroup's charge (pinned host memory): host usage is the larger of the two, never the sum.
 - Gates use only `headroom = observed_headroom - reservation_debt`. An attributed and
   measured reservation owes `max(0, bytes - usage)`, any other its full size.
   `observed_headroom` ignores reservations and is telemetry only.

@@ -47,7 +47,17 @@ from ballastd.orchestrator import (
 )
 from ballastd.orchestrator.attribution import HostAttributor, ReservationAttributor
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
-from ballastd.probes import AllGpus, CgroupV2Probe, LinuxUMAProbe, NvmlProbe, SharedGpuUsage
+from ballastd.probes import (
+    AllGpus,
+    AmdGpuUsage,
+    AmdSmi,
+    CgroupV2Probe,
+    DrmFdinfoProbe,
+    LinuxUMAProbe,
+    NvmlProbe,
+    RocmSysfsProbe,
+    SharedGpuUsage,
+)
 from ballastd.probes.protocol import CgroupProbe
 from ballastd.store import DB_FILENAME, StateStore
 from ballastd.store.lock import StateDirLock
@@ -109,8 +119,6 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
     proc = LinuxUMAProbe()
     boot_id = read_boot_id()
     needs_gpu = any(p.kind is PoolKind.VRAM for p in topology.pools)
-    # Per-process device memory (NVIDIA) is attributed to workload scopes; AMD
-    # has no per-process telemetry here, so its VRAM charges stay fully reserved.
     # A unified-memory GPU has no VRAM pool: what processes allocate through it is
     # system RAM no cgroup is charged for, so it is always looked for.
     nvidia = NvmlProbe()
@@ -122,6 +130,13 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
         gpu_processes=nvidia if needs_gpu else None,
         cgroup_of=cgroups.group_of_pid,
         shared_gpus=SharedGpuUsage(nvidia, nvidia, cgroups.group_of_pid),
+        amd_gpus=AmdGpuUsage(
+            RocmSysfsProbe(),
+            DrmFdinfoProbe(),
+            AmdSmi(),
+            cgroup_of=cgroups.group_of_pid,
+            scope_pids=cgroups.scope_pids,
+        ),
         targets=cgroups,
     )
     guard = ThrashGuard(proc, proc) if config.daemon.psi_guard else None

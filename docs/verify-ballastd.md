@@ -159,3 +159,19 @@ kill %1 %2 2>/dev/null; pkill -f ballast-verify; rm -rf "$WORK"
 
 Only processes carrying your own marker argument (`ballast-verify`) should be
 signalled.
+
+## 8. AMD GPUs (pending hardware verification)
+
+Per-process VRAM and GTT on Linux AMD GPUs is covered by `tests/test_amd_usage.py`
+with synthetic `/proc`, sysfs and `amd-smi` output only. **Nobody has run it on a real
+AMD GPU yet.** To verify it on one (Linux 5.19 or later, `driver = "process"`, a
+`vram` pool with `device = "amd:<N>"`, N from `/sys/class/drm/card<N>`):
+
+| Check | How | Expected |
+| --- | --- | --- |
+| Raw source | `grep -h ^drm- /proc/<pid>/fdinfo/*` of a process using the GPU | `drm-driver: amdgpu`, `drm-pdev`, `drm-client-id` and `drm-memory-vram`; the same client id on several descriptors |
+| Compute memory is included | allocate 4 GiB with HIP, then repeat | `drm-memory-vram` of one client rises by about 4 GiB, and `drm-shared-vram` (if printed) doesn't |
+| Attribution | `ballast reserve 6GiB --pool <vram pool> -- CMD` where CMD holds 4 GiB of VRAM, then `ballast status` | `reservation_debt=` about 2 GiB; `headroom=` the same before and after CMD allocates |
+| GTT | the same with pinned host memory (`hipHostMalloc`) in the RAM pool | usage about the pinned size, not twice that |
+| Fallback | run CMD as another user | a warning that AMD usage is incomplete, unless `amd-smi` can see the process; the charge stays held and sweeps keep succeeding |
+| `amd-smi` format | `amd-smi process --json; amd-smi list --json` | `process_list[].process_info.memory_usage.{vram_mem,gtt_mem}` as `{"value", "unit"}`; `gpu` and `bdf` |
