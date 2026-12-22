@@ -7,13 +7,23 @@ names one group instance::
 
     /ballast-pgrp/<pgid>-<start time of its leader, in epoch seconds>
 
-A PID is not reused while a process group has that id, so a group whose leader
-has exited still belongs to the workload. A *leader* with another start time
-proves the opposite: the id was free in between, and the workload is gone.
+A group id can be reused once its group is empty, so a group is the workload's
+only if one of these proves it (see :meth:`ProcessGroupProbe.survivors`):
 
-Usage is the resident memory (RSS) of all members. Limits, compared to a cgroup:
+* the driver holds the leader unreaped (*anchored*): its PID cannot be reused;
+* the leader is there, with the recorded start time;
+* a member seen while the group was proven is still in it.
 
-* pages that several members map are counted once in each of them;
+A leader with another start time, or a member of another session, proves the
+opposite: the id was reused and the workload is gone. Anything else raises
+:class:`GroupUnproven`. Such a group is never signalled and never counts as gone.
+
+Usage is the resident memory (RSS) of the *largest* member, not the sum. Forked
+processes share pages, and ``ps`` counts those once in each of them. The largest
+RSS never exceeds what the group really holds; the rest stays charged. Limits,
+compared to a cgroup:
+
+* a workload spread over several processes gets credit for one of them only;
 * memory that a Metal client allocates through the GPU driver may be missing
   from RSS. It then stays charged, which is the safe side;
 * a process that starts a session or process group of its own leaves the scope,
@@ -23,9 +33,11 @@ Usage is the resident memory (RSS) of all members. Limits, compared to a cgroup:
 from __future__ import annotations
 
 import calendar
+import logging
 import os
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
 
 from ballastd.errors import ProbeError, ScopeGone
@@ -37,12 +49,15 @@ from ballastd.probes.protocol import ScopeMemory, ScopeState, WorkloadUsage
 __all__ = [
     "SCOPE_ROOT",
     "GroupMember",
+    "GroupUnproven",
     "ProcessGroupProbe",
     "group_scope",
     "parse_group_scope",
     "parse_lstart",
     "parse_ps",
 ]
+
+log = logging.getLogger("ballastd")
 
 SCOPE_ROOT = "/ballast-pgrp"
 
@@ -54,6 +69,10 @@ _LSTART_RE = re.compile(
     r"[A-Z][a-z]{2} ([A-Z][a-z]{2}) +([0-9]{1,2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) ([0-9]{4})"
 )
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+class GroupUnproven(ProbeError):
+    """A process group exists, but nothing shows whether it is still the workload's."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +140,20 @@ class ProcessGroupProbe:
     ) -> None:
         self.host = host or MacosUnifiedMemoryProbe(runner)
         self._runner = runner
+        self._lock = threading.Lock()
+        self._anchored: set[str] = set()
+        self._seen: dict[str, frozenset[tuple[int, int | None]]] = {}
+        self._reported: set[str] = set()
+
+    def anchor(self, scope: str) -> None:
+        """The caller holds the group's leader unreaped, so its id cannot be reused."""
+        with self._lock:
+            self._anchored.add(scope)
+
+    def release_anchor(self, scope: str) -> None:
+        """Call before the leader is reaped."""
+        with self._lock:
+            self._anchored.discard(scope)
 
     def _ps(self, *selection: str) -> tuple[GroupMember, ...]:
         """Selected processes. ``ps`` exits 1 without a message when nothing matches."""
@@ -152,20 +185,64 @@ class ProcessGroupProbe:
         """Live members of this group instance; empty only when verified gone.
 
         ``ps`` and ``killpg`` must agree: a group that exists but lists no member
-        raises :class:`ProbeError` instead of counting as empty.
+        raises :class:`ProbeError` instead of counting as empty. So does a group
+        that cannot be told from a later one with the same id
+        (:class:`GroupUnproven`).
         """
         pgid, started = parse_group_scope(scope)
         if not self.group_exists(pgid):
-            return ()
+            return self._gone(scope)
         rows = self.members(pgid)
         if not rows:
             if self.group_exists(pgid):
                 raise ProbeError(f"ps lists no member of existing process group {pgid}")
-            return ()
+            return self._gone(scope)
+        live = tuple(row for row in rows if not row.zombie)
+        if not live or not self._is_same_group(scope, pgid, started, rows, live):
+            return self._gone(scope)
+        with self._lock:
+            self._seen[scope] = frozenset((row.pid, row.started) for row in live)
+        return live
+
+    def _gone(self, scope: str) -> tuple[GroupMember, ...]:
+        with self._lock:
+            self._seen.pop(scope, None)
+            self._reported.discard(scope)
+        return ()
+
+    def _is_same_group(
+        self,
+        scope: str,
+        pgid: int,
+        started: int,
+        rows: tuple[GroupMember, ...],
+        live: tuple[GroupMember, ...],
+    ) -> bool:
+        """Is this the group that was launched, or a later one that reuses its id?"""
+        with self._lock:
+            anchored = scope in self._anchored
+            seen = self._seen.get(scope, frozenset())
+        if anchored:
+            return True
         leader = next((row for row in rows if row.pid == pgid), None)
-        if leader is not None and leader.started not in (None, started):
-            return ()
-        return tuple(row for row in rows if not row.zombie)
+        if leader is not None and leader.started is not None:
+            return leader.started == started
+        if any((row.pid, row.started) in seen for row in live):
+            return True
+        if any(self._session(row.pid) not in (None, pgid) for row in live):
+            return False
+        raise GroupUnproven(
+            f"the leader of process group {pgid} has exited, and nothing shows whether its "
+            "members belong to the workload"
+        )
+
+    @staticmethod
+    def _session(pid: int) -> int | None:
+        """A workload leads its own session, so every member of its group is in it."""
+        try:
+            return os.getsid(pid)
+        except OSError:
+            return None
 
     def is_populated(self, cgroup_path: str) -> bool:
         return bool(self.survivors(cgroup_path))
@@ -178,22 +255,40 @@ class ProcessGroupProbe:
         return ScopeState.POPULATED if self.survivors(cgroup_path) else ScopeState.REMOVED
 
     def read_scope_memory(self, cgroup_path: str) -> ScopeMemory:
+        """RSS of the largest member: a lower bound, whatever pages members share."""
         rows = self.survivors(cgroup_path)
         if not rows:
             raise ScopeGone(f"process group {cgroup_path} no longer exists")
         with reading("process group memory"):
-            return ScopeMemory(current_bytes=sum(row.rss_bytes for row in rows))
+            return ScopeMemory(current_bytes=max(row.rss_bytes for row in rows))
 
     def read_workload_usage(self, workload_id: str, cgroup_path: str) -> WorkloadUsage:
-        memory = self.read_scope_memory(cgroup_path)
+        """Usage of the group. An unproven group reports none, so its charge stays held."""
+        try:
+            usage = {"host": self.read_scope_memory(cgroup_path).working_set}
+        except GroupUnproven as exc:
+            self._report(workload_id, cgroup_path, exc)
+            usage = {}
         with reading("workload usage"):
             return WorkloadUsage.model_validate(
                 {
                     "workload_id": workload_id,
                     "cgroup_path": cgroup_path,
-                    "usage": {"host": memory.working_set},
+                    "usage": usage,
                     "populated": True,
                 }
+            )
+
+    def _report(self, workload_id: str, scope: str, problem: GroupUnproven) -> None:
+        """Say once that only an operator can decide about this group."""
+        with self._lock:
+            known = scope in self._reported
+            self._reported.add(scope)
+        if not known:
+            log.warning(
+                "%s: %s; it is not signalled and the charge stays held until the group is gone",
+                workload_id,
+                problem,
             )
 
     def process(self, pid: int) -> GroupMember | None:

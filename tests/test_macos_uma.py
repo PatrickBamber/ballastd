@@ -20,8 +20,45 @@ from ballastd.probes.protocol import GpuVendor
 from tests.fake_mac import AVAILABLE_PAGES, GIB, MAC_BOOT, PAGE, VM_STAT, FakeMac
 
 
-def test_parse_vm_stat_sums_only_obtainable_pages() -> None:
+def test_parse_vm_stat_counts_only_obtainable_pages() -> None:
     assert parse_vm_stat(VM_STAT) == VmStat(page_size=PAGE, available_pages=AVAILABLE_PAGES)
+
+
+def vm_stat(*, free: int, inactive: int, speculative: int, purgeable: int) -> str:
+    return (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        f"Pages free: {free}.\nPages inactive: {inactive}.\n"
+        f"Pages speculative: {speculative}.\nPages purgeable: {purgeable}.\n"
+    )
+
+
+def test_purgeable_pages_on_the_inactive_list_are_counted_once() -> None:
+    """2 GiB free, 6 GiB inactive of which 4 GiB are purgeable: 8 GiB, not 12."""
+    gib = GIB // PAGE
+    text = vm_stat(free=2 * gib, inactive=6 * gib, speculative=0, purgeable=4 * gib)
+    got = available_bytes(parse_vm_stat(text), page_size=PAGE, total=32 * GIB)
+    assert got == 8 * GIB
+
+
+@given(
+    free=st.integers(0, 10**7),
+    speculative=st.integers(0, 10**7),
+    inactive=st.integers(0, 10**7),
+    purgeable_inactive=st.integers(0, 10**7),
+    purgeable_active=st.integers(0, 10**7),
+)
+def test_available_never_exceeds_the_distinct_pages(
+    free: int, speculative: int, inactive: int, purgeable_inactive: int, purgeable_active: int
+) -> None:
+    overlap = min(inactive, purgeable_inactive)
+    text = vm_stat(
+        free=free,
+        inactive=inactive,
+        speculative=speculative,
+        purgeable=overlap + purgeable_active,
+    )
+    distinct = free + speculative + inactive + purgeable_active
+    assert free + speculative + inactive <= parse_vm_stat(text).available_pages <= distinct
 
 
 def test_parse_vm_stat_without_page_size_in_header() -> None:

@@ -138,6 +138,9 @@ class ProbeSweepSource:
       reservation's cgroup, or anonymous plus GPU memory for a single process. One
       whose path or PID leads to another instance by the end of the sweep is not
       measured.
+    * With ``targets_share_pages`` (macOS), a process target's figure includes pages
+      it may share with another target it was forked from. Adding up such figures
+      could credit one page twice, so only the largest target is measured.
     """
 
     def __init__(
@@ -151,6 +154,7 @@ class ProbeSweepSource:
         cgroup_of: CgroupOf | None = None,
         shared_gpus: SharedGpuUsage | None = None,
         targets: TargetProbe | None = None,
+        targets_share_pages: bool = False,
     ) -> None:
         self._topology = topology
         self._meminfo = meminfo
@@ -160,6 +164,7 @@ class ProbeSweepSource:
         self._cgroup_of = cgroup_of
         self._shared_gpus = shared_gpus
         self._targets = targets
+        self._targets_share_pages = targets_share_pages
         # Device usage is reported in one domain of its pool; the engine maps it
         # onto whichever domain of that physical pool the workload is charged in.
         self._device_domain: dict[PoolId, DomainId] = {}
@@ -303,6 +308,9 @@ class ProbeSweepSource:
                     held[rid] = targets.read_process_usage(target.pid, target.start_time_ticks)
             except ProbeError:  # it ended, or cannot be read
                 continue
+        if self._targets_share_pages and held:
+            largest = max(held, key=lambda rid: (held[rid], rid))
+            return {largest: held[largest]}
         return held
 
     @staticmethod

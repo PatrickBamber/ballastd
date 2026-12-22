@@ -51,12 +51,12 @@ class ApiConfig(StrictModel):
         return host
 
 
-#: ``process``: real argv processes in delegated cgroup v2 scopes, or on macOS in
-#: process groups of their own (production).
-#: ``demo``: real argv child processes without cgroups and synthetic, constant
-#: pool availability (development and end-to-end verification only).
-#: ``fake``: nothing is ever spawned (in-memory driver; tests and dry demos).
 DriverKind = Literal["process", "demo", "fake"]
+"""``process``: real argv processes in delegated cgroup v2 scopes, or on macOS in
+process groups of their own (production).
+``demo``: real argv child processes without cgroups and synthetic, constant pool
+availability (development and end-to-end verification only).
+``fake``: nothing is ever spawned (in-memory driver; tests and dry demos)."""
 
 
 class DaemonOptions(StrictModel):

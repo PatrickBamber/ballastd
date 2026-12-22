@@ -107,13 +107,18 @@ is one unified pool shared by CPU and GPU). It differs from Linux:
   once no member is left. A process that starts its own session or process
   group (`setsid`, `setpgid`) leaves the workload: it is neither measured nor
   stopped.
-- **Usage** is the resident memory of the group (`ps`). Pages that members
-  share are counted in each of them, and Metal memory missing from RSS stays
-  charged.
-- **Availability** is free + inactive + speculative + purgeable pages
+- **Usage** is the resident memory (`ps`) of the group's largest process, not
+  the sum: forked processes share pages, which `ps` counts in each of them. The
+  rest of the charge stays held, as does Metal memory missing from RSS. A
+  workload spread over many processes is therefore held close to its full charge.
+- **Availability** is free + speculative + max(inactive, purgeable) pages
   (`vm_stat`). This is an estimate, so keep a generous `floor_bytes`.
+- **Orphans after a restart:** if a workload's main process exits while the
+  daemon is down and leaves children, macOS cannot prove that the group is still
+  the workload's. The daemon logs a warning, never signals the group, and holds
+  the charge until the group is gone. Stop such processes yourself.
 - There is no PSI, so no thrash guard. Reservations can name a `--pid`, not a
-  `--cgroup`. Docker workloads, the `demo` driver and `ballast calibrate` need
+  `--cgroup`; with several, only the one with the largest process is credited. Docker workloads, the `demo` driver and `ballast calibrate` need
   Linux.
 
 `driver = "fake"` still admits and tracks leases without launching anything.
