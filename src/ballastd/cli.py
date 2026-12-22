@@ -1880,6 +1880,17 @@ def _human_service(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _is_missing(path: Path) -> bool:
+    """Is there certainly no such file? Any failure to find out means that there may be."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _service_spec(
     platform_name: str,
     scope: str,
@@ -1895,7 +1906,7 @@ def _service_spec(
 
     launchd cannot be given a token file that may be missing, so the default one is named
     only if it is there. It is never left out silently, or the daemon would run without
-    tokens after the next ``service install``.
+    tokens after the next ``service install``. That includes one that cannot be looked for.
     """
     from ballastd.service import (  # noqa: PLC0415
         ServiceError,
@@ -1917,7 +1928,7 @@ def _service_spec(
                 invalid=True,
             )
         env_path = Path(env_file).expanduser().absolute()
-    elif platform == "systemd" or os.path.lexists(paths.env_file):
+    elif platform == "systemd" or not _is_missing(paths.env_file):
         env_path = paths.env_file
     spec = ServiceSpec(
         platform=platform,
