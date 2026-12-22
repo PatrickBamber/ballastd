@@ -59,6 +59,11 @@ class FakeJob:
     limits: int = 0
     pids: list[int] = field(default_factory=list)
     handles: int = 0
+    total: int = 0
+
+    def add(self, pid: int) -> None:
+        self.pids.append(pid)
+        self.total += 1
 
 
 class FakeWindows:
@@ -107,7 +112,7 @@ class FakeWindows:
         process = self.spawn(parent=parent, **kwargs)
         for job in self.jobs.values():
             if parent in job.pids and not escapes:
-                job.pids.append(process.pid)
+                job.add(process.pid)
         return process
 
     def workload_jobs(self) -> list[str]:
@@ -126,6 +131,11 @@ class FakeWindows:
         for job in self.jobs.values():
             if pid in job.pids:
                 job.pids.remove(pid)
+
+    def vanish(self, pid: int) -> None:
+        """End a process nobody holds a handle to: its PID can no longer be opened."""
+        self.exit(pid)
+        del self.processes[pid]
 
     def close_all(self) -> None:
         """What Windows does when the daemon dies."""
@@ -196,7 +206,7 @@ class FakeWindows:
     ) -> int:
         job, info = self._job(handle), ref._obj
         if kind == 1:
-            info.ActiveProcesses = len(job.pids)
+            info.ActiveProcesses, info.TotalProcesses = len(job.pids), job.total
             return 1
         assert kind == 3
         info.NumberOfAssignedProcesses = len(job.pids)
@@ -210,7 +220,7 @@ class FakeWindows:
         target = self._process(process)
         if target.exit_code is not None or target.unassignable:
             return self._failed(5)
-        self._job(job).pids.append(target.pid)
+        self._job(job).add(target.pid)
         return 1
 
     def GetCurrentProcess(self) -> int:
