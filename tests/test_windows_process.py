@@ -2484,7 +2484,7 @@ def test_a_process_the_job_no_longer_names_has_ended_whoever_joins_with_its_pid(
     assert child.exit_code is None
 
 
-@pytest.mark.parametrize("sees", ["memory", "group", "gone", "reused"])
+@pytest.mark.parametrize("sees", ["memory", "group", "gone", "reused", "denied"])
 def test_whoever_asks_the_job_notes_who_has_ended(
     host: FakeWindows, driver: WindowsProcessDriver, sees: str
 ) -> None:
@@ -2505,8 +2505,8 @@ def test_whoever_asks_the_job_notes_who_has_ended(
     def leave() -> None:
         host.vanish(worker.pid)
         port.queue.clear()
-        if sees == "reused":
-            host.spawn(parent=4, pid=worker.pid)
+        if sees in ("reused", "denied"):
+            host.spawn(parent=4, pid=worker.pid, denied=sees == "denied")
 
     if sees in ("memory", "group"):
         leave()
@@ -2516,7 +2516,7 @@ def test_whoever_asks_the_job_notes_who_has_ended(
         assert driver.jobs.group_of_pid(worker.pid) is None
     else:
         driver.jobs.read_scope_memory(process.cgroup_path)
-    if sees == "reused":
+    if sees in ("reused", "denied"):
         host.vanish(worker.pid)
     host.fork(process.pid, pid=worker.pid)
     assert not driver.is_drained(process)
@@ -2711,6 +2711,136 @@ def test_a_stranger_that_joins_unreported_right_before_the_list_is_a_parent(
     host.exit(process.pid)
     breached(driver, process)
     assert children[0].exit_code is None
+
+
+def test_a_stray_is_not_taken_for_a_job_process_as_old_with_its_pid(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    other = host.fork(process.pid)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+
+    def reuse() -> None:
+        stray = started[0]
+        started.append(leave_behind(host, stray.pid))
+        host.vanish(stray.pid)
+        host._clock = stray.created
+        host.same_tick = True
+        started.append(host.fork(other.pid, pid=stray.pid))
+        assert started[2].created == stray.created
+
+    def start() -> None:
+        started.append(host.fork(process.pid, escapes=True))
+        during(host, "OpenProcess", reuse)
+
+    during(host, "NtQuerySystemInformation", start)
+    assert not driver.is_drained(process)
+    for ended in (started[2], other, process):
+        host.exit(ended.pid)
+    breached(driver, process)
+    assert started[1].exit_code is None
+
+
+def test_a_job_process_as_old_as_a_known_stranger_with_its_pid_is_not_its_childrens_parent(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    child = host.fork(stranger.pid)
+    host.vanish(stranger.pid)
+    host._clock = stranger.created
+    host.same_tick = True
+    assert host.fork(process.pid, pid=stranger.pid).created == stranger.created
+    driver.is_drained(process)
+    with suppress(DriverError):
+        driver.kill(process)
+    assert child.exit_code is None
+
+
+@pytest.mark.parametrize("earlier", [0, 1])
+def test_a_child_is_no_stray_if_the_next_with_its_pid_does_not_seem_younger(
+    host: FakeWindows, driver: WindowsProcessDriver, earlier: int
+) -> None:
+    """The clock is coarse, or was set back."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+
+    def reuse() -> None:
+        child = started[0]
+        host.vanish(child.pid)
+        host._clock = child.created - earlier * 10_000_000
+        host.same_tick = True
+        host.spawn(parent=4, pid=child.pid)
+
+    around_the_list(host, lambda: started.append(host.fork(process.pid)), reuse)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+def test_a_stray_that_was_seen_running_is_not_excused_once_it_has_ended(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """The process that had its PID before was reported only after the list."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    started: list[Any] = []
+
+    def start() -> None:
+        worker = host.fork(process.pid)
+        host.vanish(worker.pid)
+        started.append(host.fork(process.pid, escapes=True, pid=worker.pid))
+        fail_once(host, "OpenProcess", lambda: during(host, "OpenProcess", leave, nth=2))
+
+    def leave() -> None:
+        host.go_on(60_000)
+        started.append(leave_behind(host, started[0].pid))
+        end(host, started[0])
+
+    during(host, "NtQuerySystemInformation", start)
+    assert not driver.is_drained(process)
+    assert len(started) == 2
+    host.exit(process.pid)
+    breached(driver, process)
+    assert started[1].exit_code is None
+
+
+@pytest.mark.parametrize("call", ["read_scope_memory", "scope_state"])
+def test_a_scope_is_not_touched_while_another_thread_uses_it(
+    host: FakeWindows, driver: WindowsProcessDriver, call: str
+) -> None:
+    """Not even if it is created only after its name was looked up in vain."""
+    jobs = driver.jobs
+    created = threading.Event()
+
+    def create() -> None:
+        jobs.create("/ballast/w1")
+        created.set()
+
+    other = threading.Thread(target=create)
+
+    def meanwhile() -> None:
+        other.start()
+        assert not created.wait(0.2)
+
+    during(host, "OpenJobObjectW", meanwhile)
+    with suppress(ScopeGone):
+        getattr(jobs, call)("/ballast/w1")
+    other.join(5)
+    assert created.is_set()
+
+
+def test_the_memory_of_a_job_process_that_may_not_be_opened_is_an_error(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    host.fork(process.pid, denied=True)
+    with pytest.raises(ProbeError, match="error 5"):
+        driver.jobs.read_scope_memory(process.cgroup_path)
 
 
 def test_a_backlog_makes_no_look_slower_than_the_one_before(
@@ -2938,6 +3068,10 @@ def test_a_workload_that_never_lets_a_look_finish_is_an_error(
     breached(driver, process)
 
 
+def identity(process: Any) -> win32.ProcessEntry:
+    return win32.ProcessEntry(process.pid, process.parent, process.created)
+
+
 class Race:
     """Random processes that come and go before any library call, and what is true of them.
 
@@ -2956,15 +3090,15 @@ class Race:
         self.root = self.host.processes[self.process.pid]
         self.ours = [self.root]
         self.strangers = [self.host.spawn(parent=4)]
-        self.listed: set[tuple[int, int]] = set()
+        self.listed: set[win32.ProcessEntry] = set()
         self.free: list[int] = []
-        self.parents: set[tuple[int, int]] = set()
+        self.parents: set[win32.ProcessEntry] = set()
         self.steps = list(steps)
         self.wait = self.steps[0][0] if self.steps else 0
         self.lost = self.escaped = self.reused = self.veiled = self.muted = self.nudged = False
         self.hushed = False
         self.unreported = False
-        self.joined_unreported: set[tuple[int, int]] = set()
+        self.joined_unreported: set[win32.ProcessEntry] = set()
         self.ended_unreported: set[int] = set()
 
     def inside(self, process: Any) -> bool:
@@ -2980,7 +3114,7 @@ class Race:
         self.wait -= 1
         if name == "NtQuerySystemInformation" and name not in self.host.fail:
             alive = (p for p in self.host.processes.values() if p.exit_code is None)
-            self.listed.update((p.pid, p.created) for p in alive)
+            self.listed.update(identity(p) for p in alive)
 
     def pick(self, group: list[Any], index: int) -> Any:
         alive = [p for p in group if p.exit_code is None]
@@ -2994,7 +3128,7 @@ class Race:
 
     def start_from(self, parent: Any, group: list[Any], *, escapes: bool, pid: int | None) -> Any:
         self.reused |= pid is not None
-        self.parents.add((parent.pid, parent.created))
+        self.parents.add(identity(parent))
         inside = self.inside(parent)
         outside = escapes or not inside
         child = self.host.fork(parent.pid, escapes=escapes, pid=pid, denied=self.veiled and outside)
@@ -3003,7 +3137,7 @@ class Race:
         if self.muted and self.inside(child) and port is not None:
             port.queue.remove((6, child.pid))
             self.unreported = True
-            self.joined_unreported.add((child.pid, child.created))
+            self.joined_unreported.add(identity(child))
             self.lost |= child.pid in self.ended_unreported
         self.muted = False
         group.append(child)
@@ -3041,13 +3175,13 @@ class Race:
                 family.add(other.pid)
         self.strangers = [p for p in self.strangers if p.pid not in family]
         self.ours.append(process)
-        self.parents.discard((process.pid, process.created))
+        self.parents.discard(identity(process))
         self.escaped = True
         job.add(process.pid)
         if muted:
             job.port.queue.remove((6, process.pid))
             self.unreported = True
-            self.joined_unreported.add((process.pid, process.created))
+            self.joined_unreported.add(identity(process))
             self.lost |= process.pid in self.ended_unreported
         self.start_from(process, self.ours, escapes=True, pid=None)
 
@@ -3066,7 +3200,7 @@ class Race:
             self.stop(process, foreign=foreign)
 
     def stop(self, process: Any, *, foreign: bool) -> None:
-        key = (process.pid, process.created)
+        key = identity(process)
         inside = self.inside(process)
         unseen = key not in self.listed and not foreign and not inside
         self.host.exit(process.pid)

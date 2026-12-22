@@ -12,7 +12,7 @@ workload started is left. It rests on four facts:
   the PID, also of a process that was gone long before we look. It is a queue, so a mark
   put into it tells earlier notices from later ones, whenever they are read.
 * **One system call lists every process with its parent and creation time**, so a
-  process is known by PID and creation time even if it ends before it can be opened.
+  process is known by all three even if it ends before it can be opened.
 * **Parents never change.** A process that was not ours once never will be. All that is on
   the list taken before the workload's first process runs is not.
 
@@ -71,15 +71,14 @@ What Windows does not reveal, and this cannot tell:
   PID passed from a stranger to a process of the job within that time, a child of the
   stranger can seem to be younger than that process, and is taken for its child. A clock set
   back and forth again between two readings goes unnoticed.
-* A PID can pass from one process to another between two looks, or before a listed process is
-  inspected. If a listed process was in the job, but the PID's present holder may not be
-  opened, or seems older as the clock was set back, it breaches the scope needlessly. If it
-  had escaped, but the port had reported another process with that PID by then (or both
-  marking and reading the port failed), it is taken for that one, unless that one is seen in
-  the job; what it started itself is found on the next list all the same. If a stranger had the PID
-  of a process of the job right before or after it, a child of the stranger that is new,
-  too, can be taken for one of ours if one of the two has ended. It is left alone, but
-  breaches the scope.
+* A PID can pass from one process to another between two looks, or before a listed process
+  is inspected. If a listed process was in the job, but the PID's present holder may not
+  be opened, it breaches the scope needlessly. If it had escaped, but the port had
+  reported another process with that PID by then (or both marking and reading the port
+  failed), it is taken for that one, unless that one is seen in the job; what it started
+  itself is found on the next list all the same. If a stranger had the PID of a process of
+  the job right before or after it, a child of the stranger that is new, too, can be taken
+  for one of ours if one of the two has ended. It is left alone, but breaches the scope.
 * A breach is not stored. Closing the job ends only what is in it, so after a restart of
   the daemon an escaped process is nobody's.
 """
@@ -130,7 +129,7 @@ class _Member:
     """A process of the scope, whose open handle keeps its PID from being reused."""
 
     handle: int
-    created: int
+    entry: ProcessEntry
     inside: bool
     reported: bool = False
     """Whether the port has announced it, so that a further notice means another process."""
@@ -230,6 +229,8 @@ class _Sight:
     """Whoever had its PID then, and so has it still."""
     place: str | None = None
     """Where that process was."""
+    escaped: bool = False
+    """Whether the listed one itself was running outside the job when its PID was looked up."""
     verdict: Win32Error | str | None = None
     """What is wrong with the listed one. If nothing is, it is a member instead."""
 
@@ -257,11 +258,12 @@ class _Listing:
     def excuses(self, entry: ProcessEntry) -> bool:
         """May a process that has ended have been in the job, going by the port?
 
-        Only if the next list will show what it started, thanks to a ghost with its PID.
+        Only if the next list will show what it started, thanks to a ghost with its PID. That
+        one lasts until the PID was found with a later process, or with this very one, which
+        then ran outside the job.
         """
         notices = self.sights[entry].notices
-        until = self.passing.get(entry.pid, -math.inf)
-        return entry.created < until and (notices is None or notices > 0)
+        return entry.pid in self.passing and (notices is None or notices > 0)
 
     def descendants(
         self,
@@ -303,7 +305,7 @@ class _Listing:
 
         parents = tuple(children)
         follow(
-            (pid, -math.inf if pinned(pid) else members[pid].created, math.inf)
+            (pid, -math.inf if pinned(pid) else members[pid].entry.created, math.inf)
             for pid in parents
             if pid in members
         )
@@ -342,8 +344,8 @@ class JobScope:
 
     They are strangers, or cannot be told from them, or have ended.
     """
-    _previous: frozenset[tuple[int, int]] = frozenset()
-    """PID and creation time of everyone on the previous list."""
+    _previous: frozenset[ProcessEntry] = frozenset()
+    """Everyone on the previous list."""
     _listing: _Listing | None = None
     _retired: list[int] = field(default_factory=list)
     _marks: dict[int, Callable[[], None]] = field(default_factory=dict)
@@ -494,13 +496,13 @@ class JobScope:
     ) -> None:
         """Remember of a list what the next one is compared with."""
         self._settled = frozenset(processes) - kept
-        self._previous = frozenset((entry.pid, entry.created) for entry in processes)
+        self._previous = frozenset(processes)
         self._clock = clock
 
     def _pinned(self, pid: int) -> bool:
         """Is this a member that is on the previous list? Then nobody else had its PID since."""
         member = self.members.get(pid)
-        return member is not None and (pid, member.created) in self._previous
+        return member is not None and member.entry in self._previous
 
     def _still_ours(self, entry: ProcessEntry) -> bool:
         """Is a descendant held, or certainly ours even if nothing could be done about it?"""
@@ -564,7 +566,7 @@ class JobScope:
                 self._joined.add(entry.pid)
             else:
                 sight.place = _OUTSIDE if self.api.running(sight.handle) else _ENDED
-        if not self._is(sight.handle, entry):
+        if self._identify(entry.pid, sight.handle) != entry:
             if sight.place == _INSIDE:
                 self._mark(partial(self._count, listing, entry, sight, others=1))
             sight.verdict = _ENDED
@@ -575,7 +577,7 @@ class JobScope:
 
     def _keep(self, entry: ProcessEntry, sight: _Sight, handle: int, *, inside: bool) -> _Member:
         """Make a listed process a member, with the handle it was seen with."""
-        member = self.members[entry.pid] = _Member(handle, entry.created, inside)
+        member = self.members[entry.pid] = _Member(handle, entry, inside)
         sight.handle = None
         return member
 
@@ -703,7 +705,7 @@ class JobScope:
                 member.reported = True
                 reported.notices -= 1
             if reported.notices or reported.ended:
-                until = member.created
+                until = member.entry.created
         if until is not None:
             ghosts[pid] = max(until, ghosts.get(pid, until))
         self._joined.drop(pid)
@@ -725,18 +727,23 @@ class JobScope:
             self._hold(pid, inside=True)
             return None
         self._joined.gone(pid)
-        return self.api.created_at(handle) if self.api.running(handle) else math.inf
+        if not self.api.running(handle):
+            return math.inf
+        holder = self._identify(pid, handle)
+        if self._listing is not None and holder in self._listing.sights:
+            self._listing.sights[holder].escaped = True
+        return holder.created
 
     def _hold(self, pid: int, *, inside: bool) -> _Member:
         """Make the process opened last a member."""
-        member = _Member(self._retired[-1], self.api.created_at(self._retired[-1]), inside)
+        member = _Member(self._retired[-1], self._identify(pid, self._retired[-1]), inside)
         self.members[pid] = member
         self._retired.pop()
         return member
 
     def _holds(self, entry: ProcessEntry) -> bool:
         held = self.members.get(entry.pid)
-        return held is not None and held.created == entry.created
+        return held is not None and held.entry == entry
 
     def _resolve(self, listing: _Listing, entry: ProcessEntry) -> None:
         """See that a descendant is in the job, or breach the scope for what was found."""
@@ -754,15 +761,17 @@ class JobScope:
                 member = self._keep(entry, sight, sight.handle, inside=inside)
                 if not inside:
                     self._contain(entry.pid, member)
-        elif why == _ENDED and listing.excuses(entry):
+        elif why == _ENDED and not sight.escaped and listing.excuses(entry):
             return
         if why is not None:
             self._breach(entry.pid, why)
 
-    def _is(self, handle: int, entry: ProcessEntry) -> bool:
-        """Is this the listed process, or one that got its PID later?"""
-        created = self.api.created_at(handle)
-        return created == entry.created and self.api.parent_of(handle) == entry.parent
+    def _identify(self, pid: int, handle: int) -> ProcessEntry:
+        """A held process as a list shows it.
+
+        The parent matters, as a PID can be reused within the same tick of the clock.
+        """
+        return ProcessEntry(pid, self.api.parent_of(handle), self.api.created_at(handle))
 
     def _doubt(self, entry: ProcessEntry) -> str | None:
         """Why a process outside the job may be a stranger, if it may."""
@@ -771,9 +780,9 @@ class JobScope:
         parent = self.members.get(entry.parent)
         if parent is None:
             return "its parent has ended, so it cannot be told from a stranger"
-        if entry.created < parent.created - self._clock.leeway:
+        if entry.created < parent.entry.created - self._clock.leeway:
             return "its parent has ended, so it cannot be told from a stranger"
-        if entry.created <= parent.created + self._clock.shift:
+        if entry.created <= parent.entry.created + self._clock.shift:
             return "it seems as old as its parent, so it may be a stranger"
         return None
 
