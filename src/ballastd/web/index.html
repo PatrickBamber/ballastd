@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>ballastd</title>
+    <link rel="icon" type="image/svg+xml" href="ui/assets/icon.svg">
+    <link rel="stylesheet" href="ui/assets/style.css">
+    <script type="module" src="ui/assets/app.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>ballastd</h1>
+      <dl id="facts" class="facts"></dl>
+      <div class="controls">
+        <p id="connection" class="connection" data-state="connecting" role="status">Connecting</p>
+        <label class="toggle"><input type="checkbox" id="auto-refresh" checked> Auto-refresh</label>
+        <button type="button" id="refresh">Refresh</button>
+        <button type="button" id="clear-token" hidden>Clear Token</button>
+      </div>
+    </header>
+
+    <div id="notices" class="notices" role="log" aria-live="polite" aria-label="Messages"></div>
+
+    <noscript><p class="empty">This page needs JavaScript to talk to the daemon.</p></noscript>
+
+    <section id="login" class="panel login" aria-labelledby="login-title" hidden>
+      <h2 id="login-title">Bearer token required</h2>
+      <p>
+        This daemon only answers requests that carry a token. A <strong>read</strong> token shows
+        everything on this page. A <strong>mutate</strong> token can also start, stop, reserve
+        and drain.
+      </p>
+      <form id="login-form" autocomplete="off">
+        <label for="token">Token</label>
+        <div class="field-row">
+          <input type="password" id="token" autocomplete="off" spellcheck="false" required>
+          <button type="submit" class="primary">Connect</button>
+        </div>
+        <p id="login-error" class="field-error" role="alert"></p>
+        <p class="hint">
+          Kept in this browser tab only, and forgotten when you close it or press Clear Token.
+        </p>
+      </form>
+    </section>
+
+    <main id="main" hidden>
+      <div id="alerts" class="alerts"></div>
+
+      <section class="panel" aria-labelledby="pools-title">
+        <header class="panel-head"><h2 id="pools-title">Memory pools</h2></header>
+        <div id="pools" class="pools"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="workloads-title">
+        <header class="panel-head"><h2 id="workloads-title">Workloads</h2></header>
+        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="workloads-title">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Workload</th>
+                <th scope="col">State</th>
+                <th scope="col">Driver</th>
+                <th scope="col" class="num">Declared memory</th>
+                <th scope="col" class="num">Observed memory</th>
+                <th scope="col" class="actions-head">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="workloads"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="leases-title">
+        <header class="panel-head"><h2 id="leases-title">Active leases</h2></header>
+        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="leases-title">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Lease</th>
+                <th scope="col">Workload</th>
+                <th scope="col">Held by</th>
+                <th scope="col">Expires</th>
+                <th scope="col" class="actions-head">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="leases"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="reservations-title">
+        <header class="panel-head">
+          <h2 id="reservations-title">Reservations</h2>
+          <button type="button" id="drain" class="danger">Drain</button>
+        </header>
+        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="reservations-title">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Reservation</th>
+                <th scope="col">Pool</th>
+                <th scope="col">Held by</th>
+                <th scope="col" class="num">Requested</th>
+                <th scope="col" class="num">Still held</th>
+                <th scope="col">Expires</th>
+                <th scope="col" class="actions-head">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="reservations"></tbody>
+          </table>
+        </div>
+        <form id="reserve-form" class="reserve" autocomplete="off" aria-labelledby="reserve-title">
+          <h3 id="reserve-title">New reservation</h3>
+          <div class="fields">
+            <label>Pool <select id="reserve-pool" required></select></label>
+            <label>
+              Size (GiB)
+              <input type="number" id="reserve-size" min="0.01" step="any" required>
+            </label>
+            <label>
+              Lasts (minutes)
+              <input type="number" id="reserve-minutes" min="1" max="1440" step="any" value="60"
+                required>
+            </label>
+            <label>
+              Held by
+              <input type="text" id="reserve-owner" value="web-ui" maxlength="63"
+                pattern="[a-z0-9][a-z0-9._:\-]*"
+                title="Lowercase letters, digits, dot, underscore, colon and dash" required>
+            </label>
+            <label>
+              What it is for (optional)
+              <input type="text" id="reserve-label" maxlength="200">
+            </label>
+            <button type="submit" id="reserve-submit" class="primary">Reserve</button>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="reserve-evict">
+            Stop lower-priority workloads if there is not enough room
+          </label>
+        </form>
+      </section>
+    </main>
+
+    <dialog id="confirm" aria-labelledby="confirm-title">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-text"></p>
+      <ul id="confirm-items"></ul>
+      <div class="dialog-actions">
+        <button type="button" id="confirm-cancel">Cancel</button>
+        <button type="button" id="confirm-ok" class="danger"></button>
+      </div>
+    </dialog>
+  </body>
+</html>

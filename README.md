@@ -179,6 +179,7 @@ Python. CI tests it against simulated Win32 calls on Linux.
   with 403 when its `Origin` isn't a loopback host. Without tokens a non-loopback
   `Host` over TCP is refused too, so web pages can't drain or evict through your
   browser.
+- Web GUI at `http://127.0.0.1:7433/ui`, served by the daemon. See [Web GUI](#web-gui).
 - Client connection (first match wins). Endpoint: `--uds`/`--url`, then
   `BALLAST_UDS`/`BALLAST_URL`, then `[api]` `host`/`port` of
   `~/.config/ballastd/ballastd.toml` (`$XDG_CONFIG_HOME` respected; a wildcard
@@ -320,6 +321,31 @@ host. The CLI `ballast doctor` checks the local host.
 Agents: start with [AGENTS.md](AGENTS.md) or [llms.txt](llms.txt).
 Verification: [docs/verify-ballastd.md](docs/verify-ballastd.md).
 
+## Web GUI
+
+Open `http://127.0.0.1:7433/ui` (or your daemon's address plus `/ui`) to see memory
+pools, workloads, leases and reservations, and to start, stop, renew, reserve and
+drain. The page is static and part of the package: it loads nothing from other
+hosts, and it refreshes every 3 seconds while its tab is visible.
+
+- **Tokens.** Without bearer tokens the page works at once. With them it asks for
+  one and keeps it in `sessionStorage`, so it is forgotten when you close the tab or
+  press **Clear Token**. A `read` token shows everything; an action then fails with a
+  message that it needs the `mutate` scope.
+- **Start** plans first. If other workloads would have to stop, it lists them and
+  asks. Only the listed ones can be stopped (`approved_victims`): if others are needed
+  by then, the daemon refuses and the page asks again. The lease is held by `web-ui`
+  with the profile's own timers.
+- An action belongs to the token it was started with. After **Clear Token** or a new
+  login its remaining steps are dropped, but a request already sent still completes.
+- **Stop** releases the workload's lease on behalf of its holder
+  (`DELETE /leases/{id}`). **Evict** stops it as the operator, whoever holds it
+  (`POST /workloads/{id}/stop`), even if its profile is `evictable = false`. Both ask
+  first and wait for verified release, as do **Release** and **Drain**.
+- **Admission bound** is `admissible_bytes` and **Reservation debt (held)** is
+  `reservation_debt_bytes`; see [Headroom telemetry](#headroom-telemetry). Available
+  memory is rounded down, so a figure never promises more than there is.
+
 ## Memory accounting
 
 ### How usage is measured
@@ -455,6 +481,7 @@ Source layout (`src/ballastd/`):
 | `store/` | Fail-closed SQLite (WAL) state store and migrations |
 | `orchestrator/` | Admission/eviction engine, planner, PSI guard, reaper, crash recovery |
 | `api/` | FastAPI server, scoped bearer auth, runtime wiring, strict schemas |
+| `web/` | Static files of the web GUI |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio and streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and HTTP/Unix-socket client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config generation, `calibrate` |
