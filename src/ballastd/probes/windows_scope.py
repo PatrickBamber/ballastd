@@ -22,22 +22,25 @@ workload started is left. It rests on four facts:
    process. Later ones can be about yet another process and are looked into separately.
 2. Note whether the job is empty and which members have ended, then list all processes.
    Whatever an ended process started is on that list, or has ended as well.
-3. Ask the port again who joined: those are in the job. One that ended meanwhile is a
-   ghost until the *next* list, which is the first to show all it started. What remains of
-   the descendants of members and ghosts was started outside the job. Nobody is looked for,
-   and nothing concluded, before the port has no more to tell. If it always has, the look
-   fails, keeping all it learned.
-4. Hold those that turn out to be in the job after all, and put the others into it. Only a
-   child of a *held* parent qualifies for that, and only after its own handle confirmed
-   parent and creation time, so no reused PID leads to a stranger. What this look finds is
-   final: no later notice explains a process that was seen outside the job, or was gone.
-   It must be younger than that parent. Creation times can be as coarse as the system
-   clock, so one of the same age may be the child of whoever had the parent's PID before.
+3. Inspect every new process on the list once, at once. What is seen then is final and
+   recorded before anything else can fail: it is in the job and held, or runs outside, or
+   may not be opened, or has ended. One that has ended is taken for a process of the job
+   only if the port had reported its PID by then; no later notice explains it.
+4. Ask the port again who joined, until it has no more to tell; if it always has, the look
+   fails, keeping all it learned. One that ended meanwhile is a ghost until the *next* list,
+   which is the first to show all it started. What remains of the descendants of members and
+   ghosts was started outside the job, and is put into it. Only a child of a *held* parent
+   qualifies for that, and only after its own handle confirmed parent and creation time, so
+   no reused PID leads to a stranger. It must be younger than that parent. Creation times
+   can be as coarse as the system clock, so one of the same age may be the child of whoever
+   had the parent's PID before. One that has ended is excused only if there is a ghost with
+   its PID, so that whatever it started is looked for as well.
 
 A descendant that cannot be contained, or not be identified for sure, *breaches* the scope:
 it counts as populated until the daemon ends. That it ended proves nothing, because what
 it started may be running. A failed call is no such evidence. It fails the look, and the
-next one first finishes judging the same list, so nothing seen is ever forgotten.
+next one first finishes judging the same list, so nothing seen is ever forgotten. A look
+also fails, and is continued by the next, once it has done a fixed amount of work.
 
 What Windows does not reveal, and this cannot tell:
 
@@ -46,18 +49,16 @@ What Windows does not reveal, and this cannot tell:
 * A process that another program starts on the workload's behalf (a service, the task
   scheduler) is that program's child, not the workload's.
 * Windows does not guarantee to deliver job notifications (it can run out of kernel
-  memory). A lost one, or one that arrives only after its process was looked for on the
-  list or a failed look, can breach a scope needlessly: it could as well be about a later
-  process with that PID. A lost one, or one that arrives after the list was judged, can hide
-  an escaped process only if the parent joined and ended between two looks as well.
+  memory). A lost one, or one that arrives only after its process was inspected, can breach a
+  scope needlessly: it could as well be about a later process with that PID. It can hide an
+  escaped process only if the parent joined and ended between two looks as well.
 * A child that escapes within the same tick of the clock as its parent was created breaches
   the scope, although it is one of ours.
-* A PID can pass from one process to another between the last reading of the port before a
-  list and the moment a process on it is looked for. If none of them lives long enough to
-  be inspected, a listed process with that PID is taken for the one that joined. What any of
-  them started may breach the scope, and is missed only if its own parent was on no list.
-  If the PID's present holder may not be opened, the listed process may be that one, so it
-  breaches the scope if it is a descendant, even if it was the one that joined.
+* A PID can pass from one process to another before a listed process is inspected. If the
+  listed one was in the job, but the PID's present holder is outside and cannot be told from
+  it, because it may not be opened or a call failed, the scope is breached needlessly. If the
+  listed one had escaped, but the port had reported an earlier process with that PID, it is
+  taken for that one; what it started is found on the next list all the same.
 * A breach is not stored. Closing the job ends only what is in it, so after a restart of
   the daemon an escaped process is nobody's.
 """
@@ -67,6 +68,7 @@ from __future__ import annotations
 import logging
 import math
 from collections import Counter, defaultdict, deque
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -76,11 +78,20 @@ from ballastd.win32 import ERROR_ACCESS_DENIED, Kernel32, ProcessEntry, Win32Err
 __all__ = ["JobScope", "denied"]
 
 _ROUNDS: Final = 16
-_NOTICES: Final = 100_000
+_BUDGET: Final = 100_000
 
 _log = logging.getLogger("ballastd")
 
+_ENDED: Final = "it ended before it could be inspected"
+_OUTSIDE: Final = "it runs outside the job"
+
 _Entries = dict[ProcessEntry, None]
+_Ghosts = dict[int, float]
+"""Processes that joined the job and ended before they could be held: PID, until when.
+
+The PID was theirs until then at the latest, when a process outside the job, or one held by
+now, was created with it. Of several with the same PID, the last one counts.
+"""
 
 
 def denied(exc: BaseException | None) -> bool:
@@ -98,18 +109,6 @@ class _Member:
     """Whether the port has announced it, so that a further notice means another process."""
 
 
-@dataclass(frozen=True, slots=True, eq=False)
-class _Ghost:
-    """A process that joined the job and ended before it could be held.
-
-    Its PID was its own until ``until`` at the latest, when a process outside the job, or
-    one held by now, was created with it. Two ghosts can share a PID.
-    """
-
-    pid: int
-    until: float
-
-
 @dataclass(slots=True)
 class _Listing:
     """All processes at one moment, and what was known right before it was taken."""
@@ -117,37 +116,29 @@ class _Listing:
     processes: tuple[ProcessEntry, ...]
     idle: bool
     ended: tuple[int, ...]
-    ghosts: tuple[_Ghost, ...]
+    ghosts: _Ghosts
     """Those that ended before it was taken."""
-    joined: set[int] = field(default_factory=set)
-    """Who joined the job around that moment and was not looked into yet.
+    findings: dict[ProcessEntry, Win32Error | str | None] = field(default_factory=dict)
+    """What is wrong with a listed process, as seen right after the list was taken.
 
-    Whatever the port tells during the first attempt to judge the list counts. A notice
-    read by a later attempt may be about a process that got its PID in between.
+    ``None`` if it had ended and may have been in the job, going by what the port had
+    reported by then. Those found in the job are members instead.
     """
-    fresh: bool = True
-    """Whether nobody has tried to judge it yet, apart from failing to read the port."""
-    passing: list[_Ghost] = field(default_factory=list)
+    heard: dict[ProcessEntry, int] = field(default_factory=dict)
+    """How often the port had reported the PID of a process before it was first looked for.
+
+    Missing if that is not known, because a call failed.
+    """
+    passing: _Ghosts = field(default_factory=dict)
     """Those that turned out since to have ended, before or after it was taken."""
-    excuses: list[_Ghost] = field(default_factory=list)
-    """Those of ``passing`` that were in ``joined``."""
-    outside: dict[int, float] = field(default_factory=dict)
-    """PIDs seen since to belong to a process outside the job, and when it was created.
 
-    That is 0 if it may not be opened: then it can be any process listed with that PID.
-    """
+    def missed(self, entry: ProcessEntry) -> None:
+        """It has ended; the port may have told that a process with its PID was in the job."""
+        self.findings[entry] = _ENDED if self.heard.get(entry, 1) <= 0 else None
 
-    def saw_outside(self, pid: int, created: float) -> None:
-        self.outside[pid] = min(created, self.outside.get(pid, math.inf))
-
-    def explains(self, entry: ProcessEntry) -> bool:
-        """Is this taken for one of the processes that joined and ended around that moment?
-
-        Never if it was seen outside the job, whatever the port reports later.
-        """
-        return entry.created < self.outside.get(entry.pid, math.inf) and any(
-            g.pid == entry.pid and entry.created < g.until for g in self.excuses
-        )
+    def excuses(self, entry: ProcessEntry) -> bool:
+        """Will the next list show what a process that has ended started, thanks to a ghost?"""
+        return entry.created < self.passing.get(entry.pid, -math.inf)
 
     def descendants(
         self, members: dict[int, _Member], since: int, strangers: frozenset[ProcessEntry]
@@ -168,8 +159,11 @@ class _Listing:
         spans: deque[tuple[int, int, float]] = deque(
             (pid, member.created, math.inf) for pid, member in members.items()
         )
-        spans.extend((g.pid, since, min(g.until, oldest.get(g.pid, math.inf))) for g in self.ghosts)
-        spans.extend((g.pid, since, g.until) for g in self.passing)
+        spans.extend(
+            (pid, since, min(until, oldest.get(pid, math.inf)))
+            for pid, until in self.ghosts.items()
+        )
+        spans.extend((pid, since, until) for pid, until in self.passing.items())
         found: _Entries = {}
         while spans:
             parent, start, stop = spans.popleft()
@@ -203,12 +197,12 @@ class JobScope:
     closing: bool = False
     _since: int = 0
     _joined: Counter[int] = field(default_factory=Counter)
-    _ghosts: list[_Ghost] = field(default_factory=list)
+    _ghosts: _Ghosts = field(default_factory=dict)
     _strangers: frozenset[ProcessEntry] = frozenset()
     _listing: _Listing | None = None
     _retired: list[int] = field(default_factory=list)
-    _allowance: int = _NOTICES
-    """How many more notices this look may read."""
+    _allowance: int = _BUDGET
+    """How many more notices this look may read and PIDs from them look up."""
 
     @classmethod
     def create(cls, api: Kernel32, path: str, name: str) -> JobScope:
@@ -268,11 +262,12 @@ class JobScope:
         if self.closing:
             return
         self.contained = self.empty = False
-        self._allowance = _NOTICES
+        self._allowance = _BUDGET
         try:
             if self._listing is not None:
                 self._judge(self._listing)
             self._listing = self._list()
+            self._survey(self._listing)
             empty = self._judge(self._listing)
         finally:
             self._let_go()
@@ -292,17 +287,63 @@ class JobScope:
         raise ProbeError(f"{self.path} keeps starting processes outside its job object")
 
     def _list(self) -> _Listing:
-        present = self.api.job_pids(self.job)
+        for pid in self.api.job_pids(self.job):
+            if pid not in self.members:
+                self._joined[pid] += 0
         self._read_port()
-        for pid in present:
-            if pid not in self.members and pid not in self._joined:
-                self._joined[pid] = 0
         for pid in tuple(self._joined):
-            self._take_in(pid)
+            self._take_in(pid, self._ghosts)
         idle = self.api.job_active(self.job) == 0
         ended = tuple(pid for pid, m in self.members.items() if not self.api.running(m.handle))
-        ghosts = tuple(self._ghosts)
-        return _Listing(self.api.processes(), idle, ended, ghosts)
+        return _Listing(self.api.processes(), idle, ended, self._ghosts)
+
+    def _survey(self, listing: _Listing) -> None:
+        """Look at every process that is new on the list, before more of them end.
+
+        What is seen is final and recorded at once, so nothing that happens or fails later
+        can change it. Whatever fails here is tried again if it turns out to matter.
+        """
+        for entry in listing.processes:
+            if entry.created < self._since or entry in self._strangers or self._holds(entry):
+                continue
+            with suppress(OSError, ProbeError):
+                self._read_port()
+                listing.heard[entry] = self._joined[entry.pid]
+            with suppress(OSError):
+                self._inspect(listing, entry)
+
+    def _inspect(self, listing: _Listing, entry: ProcessEntry) -> None:
+        """Hold a listed process if it is in the job, or record what is wrong with it.
+
+        If its PID belongs to another process of the job by now, one notice is about that
+        one. A process that is not in the job was outside only if it is running after that.
+        """
+        try:
+            handle = self.api.open_process(entry.pid)
+        except Win32Error as exc:
+            if not denied(exc):
+                raise
+            listing.findings[entry] = exc
+            return
+        if handle is None:
+            listing.missed(entry)
+            return
+        self._retired.append(handle)
+        if self.api.in_job(handle, self.job):
+            heard = listing.heard.pop(entry, None)
+            if self._is(handle, entry):
+                self._hold(entry.pid, inside=True)
+                return
+            self._read_port()
+            if heard is not None:
+                listing.heard[entry] = min(heard, self._joined[entry.pid] - 1)
+            listing.missed(entry)
+        elif not self.api.running(handle):
+            listing.missed(entry)
+        else:
+            listing.findings[entry] = _OUTSIDE
+            if not self._is(handle, entry):
+                listing.missed(entry)
 
     def _judge(self, listing: _Listing) -> bool:
         """Deal with everything on the list; is the scope empty?
@@ -310,15 +351,15 @@ class JobScope:
         Until all of it succeeded nothing is concluded, and the list stays to be judged.
         """
         self._read_port()
-        fresh, listing.fresh = listing.fresh, False
         for _ in range(_ROUNDS):
-            self._follow_up(listing, fresh=fresh)
+            for pid in tuple(self._joined):
+                self._take_in(pid, listing.passing)
+            self._read_port()
             if self._joined:
                 continue
             ours = listing.descendants(self.members, self._since, self._strangers)
             for entry in ours:
-                if not listing.explains(entry):
-                    self._resolve(entry)
+                self._resolve(listing, entry)
             if self.breach is not None:
                 self._retry()
             self._read_port()
@@ -327,73 +368,59 @@ class JobScope:
         else:
             raise self._restless()
         self._strangers = frozenset(
-            entry
-            for entry in listing.processes
-            if entry in self._strangers or (entry not in ours and not listing.explains(entry))
+            entry for entry in listing.processes if entry in self._strangers or entry not in ours
         )
-        self._ghosts = [ghost for ghost in self._ghosts if ghost not in listing.ghosts]
+        self._ghosts = listing.passing
         self._retired.extend(self.members.pop(pid).handle for pid in listing.ended)
         self._listing = None
         quiet = listing.idle and not (self.members or self._ghosts or self._joined)
         return quiet and self.breach is None
 
-    def _follow_up(self, listing: _Listing, *, fresh: bool) -> None:
-        """Look into everyone known to have joined, and ask the port who did meanwhile."""
-        wave = tuple(self._joined)
-        if fresh:
-            listing.joined.update(wave)
-        for pid in wave:
-            ghost = self._take_in(pid)
-            if ghost is not None:
-                listing.passing.append(ghost)
-                if pid in listing.joined:
-                    listing.excuses.append(ghost)
-            listing.joined.discard(pid)
-        self._read_port()
-
     def _read_port(self) -> None:
         """Collect who joined; each PID is kept until it is held or known to have ended.
 
-        A look reads a limited number of notices. What it has read by then is kept, and the
-        rest stays in the port, for the next one.
+        What it has read is kept when the look runs out of its allowance, and the rest
+        stays in the port, for the next one.
         """
         for pid in self.api.notices(self.port):
             if pid is not None:
                 self._joined[pid] += 1
-            self._allowance -= 1
-            if self._allowance <= 0:
-                raise self._restless()
+            self._spend()
+
+    def _spend(self) -> None:
+        self._allowance -= 1
+        if self._allowance <= 0:
+            raise self._restless()
 
     def _restless(self) -> ProbeError:
         return ProbeError(f"{self.path} keeps starting processes while it is inspected")
 
-    def _take_in(self, pid: int) -> _Ghost | None:
-        """Hold who joined with this PID; the ghost of those before it that have ended.
+    def _take_in(self, pid: int, ghosts: _Ghosts) -> None:
+        """Hold who joined with this PID, or add the ghost of those before it that have ended.
 
         A PID can have joined more than once. Only the last process with it can still be
         there, and as it keeps the PID, each further notice was about an earlier one. The
         port is read again once it is held, or its own notice might still be missing.
         """
-        ghost = None if pid in self.members else self._hold_if_inside(pid)
-        if ghost is None:
+        self._spend()
+        until = None if pid in self.members else self._hold_if_inside(pid)
+        if until is None:
             self._read_port()
             member = self.members[pid]
             if self._joined[pid] and member.inside and not member.reported:
                 member.reported = True
                 self._joined[pid] -= 1
-            if not self._joined[pid]:
-                del self._joined[pid]
-                return None
-            ghost = _Ghost(pid, member.created)
+            if self._joined[pid]:
+                until = member.created
+        if until is not None:
+            ghosts[pid] = max(until, ghosts.get(pid, until))
         del self._joined[pid]
-        self._ghosts.append(ghost)
-        return ghost
 
-    def _hold_if_inside(self, pid: int) -> _Ghost | None:
-        """Hold a process that joined the job, or return its ghost.
+    def _hold_if_inside(self, pid: int) -> float | None:
+        """Hold a process that joined the job, or return until when it can have had its PID.
 
         Whoever runs with its PID without being in the job got it later, as did one that may
-        not even be opened. One that has ended may be the process itself. The ghost is
+        not even be opened. One that has ended may be the process itself. The answer is
         about the notices collected before the process was opened. Later ones can be about
         whoever had the PID after it, so the port is not read again here.
         """
@@ -402,21 +429,14 @@ class JobScope:
         except Win32Error as exc:
             if not denied(exc) or pid in self.api.job_pids(self.job):
                 raise
-            if self._listing is not None:
-                self._listing.saw_outside(pid, 0)
-            return _Ghost(pid, math.inf)
+            return math.inf
         if handle is None:
-            return _Ghost(pid, math.inf)
+            return math.inf
         self._retired.append(handle)
-        created = self.api.created_at(handle)
         if self.api.in_job(handle, self.job):
             self._hold(pid, inside=True)
             return None
-        if not self.api.running(handle):
-            return _Ghost(pid, math.inf)
-        if self._listing is not None:
-            self._listing.saw_outside(pid, created)
-        return _Ghost(pid, created)
+        return self.api.created_at(handle) if self.api.running(handle) else math.inf
 
     def _hold(self, pid: int, *, inside: bool) -> _Member:
         """Make the process opened last a member."""
@@ -425,28 +445,30 @@ class JobScope:
         self._retired.pop()
         return member
 
-    def _resolve(self, entry: ProcessEntry) -> None:
-        """Hold a descendant that did not report itself, and see that it is in the job.
-
-        It is a breach if that cannot be done, and no later notice can change that: it could
-        be about whoever got the PID next. So the port is asked right before. If it reports
-        that PID, this is followed up first, and the process looked for again.
-        """
+    def _holds(self, entry: ProcessEntry) -> bool:
         held = self.members.get(entry.pid)
-        if held is not None and held.created == entry.created:
-            if not held.inside:
-                self._contain(entry.pid, held)
-            return
-        self._read_port()
-        if entry.pid not in self._joined and (why := self._identify(entry)) is not None:
-            self._breach(entry.pid, why)
+        return held is not None and held.created == entry.created
 
-    def _identify(self, entry: ProcessEntry) -> Win32Error | str | None:
-        """Hold a listed process and see that it is in the job, or say why it may not be ours.
+    def _resolve(self, listing: _Listing, entry: ProcessEntry) -> None:
+        """See that a descendant is in the job, or breach the scope for what was found."""
+        if not self._holds(entry) and entry not in listing.findings:
+            self._inspect(listing, entry)
+        if not self._holds(entry):
+            why = listing.findings[entry]
+            if why == _OUTSIDE:
+                why = self._adopt_stray(entry)
+            elif why is None and not listing.excuses(entry):
+                why = _ENDED
+            if why is not None:
+                self._breach(entry.pid, why)
+        elif not (member := self.members[entry.pid]).inside:
+            self._contain(entry.pid, member)
 
-        One that is in the job already is ours, whatever became of its parent.
+    def _adopt_stray(self, entry: ProcessEntry) -> Win32Error | str | None:
+        """Hold a process seen outside the job and put it into it, or say why not.
+
+        It may have been on its way into the job when it was seen.
         """
-        ended = "it ended before it could be inspected"
         try:
             handle = None if entry.pid in self.members else self.api.open_process(entry.pid)
         except Win32Error as exc:
@@ -454,12 +476,12 @@ class JobScope:
                 raise
             return exc
         if handle is None:
-            return ended
+            return _ENDED
         self._retired.append(handle)
+        if not self._is(handle, entry):
+            return _ENDED
         inside = self.api.in_job(handle, self.job)
-        why = None if self._is(handle, entry) else ended
-        if why is None and not inside:
-            why = self._doubt(entry) if self.api.running(handle) else ended
+        why = None if inside else self._doubt(entry)
         if why is None:
             member = self._hold(entry.pid, inside=inside)
             if not inside:

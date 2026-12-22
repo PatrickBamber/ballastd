@@ -540,6 +540,11 @@ def during(host: FakeWindows, call: str, action: Callable[[], object], nth: int 
     host.meanwhile = meanwhile
 
 
+def end(host: FakeWindows, process: Any) -> None:
+    """End a process; its PID can be reused unless somebody holds it."""
+    (host.exit if process in host.handles.values() else host.vanish)(process.pid)
+
+
 def around_the_list(
     host: FakeWindows,
     before: Callable[[], object] = lambda: None,
@@ -1440,7 +1445,7 @@ def test_a_late_notice_explains_a_listed_child_that_was_not_looked_for_yet(
 
     def arrive() -> None:
         port.queue.append((6, children[1].pid))
-        host.vanish(children[1].pid)
+        end(host, children[1])
 
     def deliver() -> None:
         port.queue.append((6, children[0].pid))
@@ -1596,8 +1601,7 @@ class LateStray:
         between = self.host.fork(self.stray.pid)
         self.left = self.host.fork(between.pid)
         self.host.vanish(between.pid)
-        held = self.stray in self.host.handles.values()
-        (self.host.exit if held else self.host.vanish)(self.stray.pid)
+        end(self.host, self.stray)
 
     def meanwhile(self, name: str) -> None:
         if self.stray is None:
@@ -1672,6 +1676,103 @@ def test_a_pid_reused_in_the_job_after_it_was_found_free_excuses_nobody(
     assert left[0].exit_code is None
 
 
+def test_a_stray_that_could_not_be_opened_stays_one_if_the_look_fails_next(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """Its PID goes to a job process before the job can be asked who is in it."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    left: list[Any] = []
+    workers: list[Any] = []
+
+    def start() -> None:
+        worker = host.fork(process.pid)
+        host.vanish(worker.pid)
+        host.fork(process.pid, pid=worker.pid, escapes=True, denied=True)
+        workers.append(worker)
+
+    def reuse() -> None:
+        pid = workers[0].pid
+        between = host.fork(pid)
+        left.append(host.fork(between.pid))
+        host.vanish(between.pid)
+        host.vanish(pid)
+        host.fork(process.pid, pid=pid)
+
+    around_the_list(host, start, lambda: during(host, "QueryInformationJobObject", reuse))
+    with suppress(DriverError):
+        assert not driver.is_drained(process)
+    assert left
+    end(host, host.processes[workers[0].pid])
+    host.exit(process.pid)
+    breached(driver, process)
+    assert left[0].exit_code is None
+
+
+def test_who_was_in_the_job_is_not_forgotten_if_the_port_cannot_be_read(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """A process whose notice was lost ends right after it was seen in the job."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    worker = host.fork(process.pid)
+    child = host.fork(worker.pid, escapes=True)
+    port.queue.clear()
+    host.fail["GetQueuedCompletionStatus"] = 31
+    with pytest.raises(DriverError, match="error 31"):
+        driver.is_drained(process)
+    host.fail.clear()
+    host.vanish(worker.pid)
+    host.exit(process.pid)
+    port.queue.clear()
+    breached(driver, process)
+    assert child.exit_code is None
+
+
+def inspected_with_a_failure(end_at: int, fail_at: int) -> tuple[int, str | None]:
+    """An ordinary child ends, and a call fails, that many calls after it was listed.
+
+    How many calls there were, and why the scope was breached, if it was.
+    """
+    host = FakeWindows()
+    driver = make_driver(host, WindowsJobProbe(host.api, boot_id=WIN_BOOT))
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    children: list[Any] = []
+    calls = 0
+
+    def meanwhile(name: str) -> None:
+        nonlocal calls
+        host.fail.clear()
+        if children:
+            calls += 1
+            if calls == end_at:
+                end(host, children[0])
+            if calls == fail_at:
+                host.fail[name] = 0xC0000001 if name.startswith("Nt") else 31
+        elif name == "NtQuerySystemInformation":
+            children.append(host.fork(process.pid))
+
+    host.meanwhile = meanwhile
+    with suppress(DriverError):
+        assert not driver.is_drained(process)
+    host.meanwhile = lambda _: None
+    host.fail.clear()
+    assert not driver.is_drained(process)
+    breach = driver.jobs._scopes[process.cgroup_path].breach
+    if breach is None:
+        healthy(host, driver, process)
+    return calls, breach
+
+
+def test_a_failed_call_while_an_ordinary_child_is_inspected_is_no_breach() -> None:
+    results = [inspected_with_a_failure(e, f) for e in range(1, 20) for f in range(1, 20)]
+    assert {breach for _, breach in results} == {None}
+    assert max(calls for calls, _ in results) < 20
+
+
 @pytest.mark.parametrize("spawns", [1, 2])
 @pytest.mark.parametrize("call", ["OpenProcess", "GetQueuedCompletionStatus"])
 def test_a_storm_of_processes_fails_the_look_and_hides_nothing(
@@ -1681,8 +1782,8 @@ def test_a_storm_of_processes_fails_the_look_and_hides_nothing(
     call: str,
     spawns: int,
 ) -> None:
-    """However long it lasts, each look ends, keeps no handle, and forgets nobody."""
-    monkeypatch.setattr("ballastd.probes.windows_scope._NOTICES", 2000)
+    """However long it lasts, each look does limited work, keeps no handle, forgets nobody."""
+    monkeypatch.setattr("ballastd.probes.windows_scope._BUDGET", 2000)
     process = driver.launch("w1", SPEC)
     assert not driver.is_drained(process)
     handles = len(host.open_handles())
@@ -1697,16 +1798,19 @@ def test_a_storm_of_processes_fails_the_look_and_hides_nothing(
                 host.vanish(host.fork(process.pid).pid)
 
     host.meanwhile = storm
-    for _ in range(3):
+    for _ in range(40):
         host.calls.clear()
         with pytest.raises(DriverError, match="keeps starting processes while"):
             driver.is_drained(process)
         assert len(host.open_handles()) == handles
+        assert host.calls.count("OpenProcess") <= 2000
     host.meanwhile = lambda _: None
-    for _ in range(100):
+    for _ in range(200):
+        host.calls.clear()
         with suppress(DriverError):
             assert not driver.is_drained(process)
             break
+        assert host.calls.count("OpenProcess") <= 2000
     host.exit(process.pid)
     breached(driver, process)
     assert child.exit_code is None
@@ -1724,7 +1828,7 @@ def test_notices_of_any_kind_count_towards_the_limit(
         port.queue.append((7, 0))
 
     with monkeypatch.context() as patched:
-        patched.setattr("ballastd.probes.windows_scope._NOTICES", 500)
+        patched.setattr("ballastd.probes.windows_scope._BUDGET", 500)
         host.meanwhile = report
         with pytest.raises(DriverError, match="keeps starting processes while"):
             driver.is_drained(process)
