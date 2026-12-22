@@ -540,6 +540,32 @@ def during(host: FakeWindows, call: str, action: Callable[[], object], nth: int 
     host.meanwhile = meanwhile
 
 
+def fail_once(
+    host: FakeWindows, call: str, then: Callable[[], object] = lambda: None, nth: int = 1
+) -> None:
+    """Let the ``nth`` next library call of that name fail, and something happen after it."""
+
+    def fail() -> None:
+        host.fail[call] = 31
+
+        def recover(_name: str) -> None:
+            host.fail.clear()
+            host.meanwhile = lambda _: None
+            then()
+
+        host.meanwhile = recover
+
+    during(host, call, fail, nth)
+
+
+def leave_behind(host: FakeWindows, pid: int) -> Any:
+    """A running grandchild of a process, whose own parent was never on any list."""
+    between = host.fork(pid)
+    left = host.fork(between.pid)
+    host.vanish(between.pid)
+    return left
+
+
 def end(host: FakeWindows, process: Any) -> None:
     """End a process; its PID can be reused unless somebody holds it."""
     (host.exit if process in host.handles.values() else host.vanish)(process.pid)
@@ -1768,9 +1794,179 @@ def inspected_with_a_failure(end_at: int, fail_at: int) -> tuple[int, str | None
 
 
 def test_a_failed_call_while_an_ordinary_child_is_inspected_is_no_breach() -> None:
-    results = [inspected_with_a_failure(e, f) for e in range(1, 20) for f in range(1, 20)]
+    results = [inspected_with_a_failure(e, f) for e in range(1, 30) for f in range(1, 30)]
     assert {breach for _, breach in results} == {None}
-    assert max(calls for calls, _ in results) < 20
+    assert max(calls for calls, _ in results) < 30
+
+
+def replaced_by_a_stray(host: FakeWindows, parent: int) -> Any:
+    """An escaped process with the PID of one that was in the job right before it."""
+    worker = host.fork(parent)
+    host.vanish(worker.pid)
+    return host.fork(parent, pid=worker.pid, escapes=True)
+
+
+def test_a_stray_is_taken_for_a_job_process_only_if_its_children_can_be_found(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """The one notice is about an earlier process, but looks like that of the next one."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    started: list[Any] = []
+
+    def leave() -> None:
+        stray = started[0]
+        started.append(host.fork(stray.pid))
+        host.vanish(stray.pid)
+        during(host, "OpenProcess", reuse)
+
+    def reuse() -> None:
+        started.append(host.fork(process.pid, pid=started[0].pid))
+        port.queue.clear()
+
+    around_the_list(
+        host,
+        lambda: started.append(replaced_by_a_stray(host, process.pid)),
+        lambda: during(host, "OpenProcess", leave),
+    )
+    assert not driver.is_drained(process)
+    host.exit(started[2].pid)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert started[1].exit_code is None
+
+
+def test_a_stray_seen_running_outside_stays_one_if_the_next_call_fails(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+
+    def leave() -> None:
+        started.append(leave_behind(host, started[0].pid))
+        end(host, started[0])
+
+    around_the_list(
+        host,
+        lambda: started.append(replaced_by_a_stray(host, process.pid)),
+        lambda: fail_once(host, "GetProcessTimes", leave),
+    )
+    assert not driver.is_drained(process)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert started[1].exit_code is None
+
+
+def test_the_notice_of_the_job_process_that_has_its_pid_now_excuses_no_stray(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+
+    def start() -> None:
+        started.append(host.fork(process.pid, escapes=True))
+        during(host, "GetQueuedCompletionStatus", reuse)
+
+    def reuse() -> None:
+        stray = started[0]
+        started.append(leave_behind(host, stray.pid))
+        host.vanish(stray.pid)
+        worker = host.fork(process.pid, pid=stray.pid)
+        during(host, "OpenProcess", lambda: end(host, worker), nth=2)
+
+    during(host, "NtQuerySystemInformation", start)
+    assert not driver.is_drained(process)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert started[1].exit_code is None
+
+
+def test_a_child_seen_in_the_job_is_no_stray_if_the_next_call_fails(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """It ends before that call can be tried again, and is reported only then."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    started: list[Any] = []
+
+    def start() -> None:
+        started.append(host.fork(process.pid))
+        port.queue.clear()
+
+    def report() -> None:
+        end(host, started[0])
+        port.queue.append((6, started[0].pid))
+
+    around_the_list(host, start, lambda: fail_once(host, "GetProcessTimes", report))
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+def test_a_child_is_no_stray_if_the_port_could_not_tell_and_does_so_later(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """Its notice arrives while another process that joined is being looked up."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    started: list[Any] = []
+
+    def start() -> None:
+        started.append(host.fork(process.pid))
+        port.queue.clear()
+        fail_once(host, "GetQueuedCompletionStatus", leave)
+
+    def leave() -> None:
+        host.vanish(started[0].pid)
+        during(host, "GetQueuedCompletionStatus", join)
+
+    def join() -> None:
+        host.vanish(host.fork(process.pid).pid)
+        during(host, "OpenProcess", lambda: port.queue.append((6, started[0].pid)))
+
+    during(host, "NtQuerySystemInformation", start)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+def test_of_two_job_processes_with_one_pid_the_last_one_counts(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """A stranger had the PID in between, and the look that saw it was cut short."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    pids: list[int] = []
+
+    def start() -> None:
+        worker = host.fork(process.pid)
+        host.vanish(worker.pid)
+        pids.append(host.spawn(parent=4, pid=worker.pid).pid)
+
+    def interrupt() -> None:
+        during(
+            host,
+            "GetProcessTimes",
+            lambda: fail_once(host, "GetQueuedCompletionStatus"),
+            nth=2,
+        )
+
+    around_the_list(host, start, interrupt)
+    with pytest.raises(DriverError, match="error 31"):
+        driver.is_drained(process)
+    host.vanish(pids[0])
+    host.fork(process.pid, pid=pids[0])
+    left = host.fork(pids[0], escapes=True)
+    host.vanish(pids[0])
+    host.exit(process.pid)
+    breached(driver, process)
+    assert left.exit_code is None
 
 
 @pytest.mark.parametrize("spawns", [1, 2])
