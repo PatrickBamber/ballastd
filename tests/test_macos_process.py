@@ -57,6 +57,18 @@ spawn = subprocess.Popen
 SLEEP = "import time; time.sleep(120)"
 STUBBORN = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"
 READY = "print('ready', flush=True); "
+FORK_SHARING_PAGES = (
+    "import os, sys, time\n"
+    f"b = bytearray({128 * MIB})\n"
+    "b[::4096] = b'x' * (len(b) // 4096)\n"
+    "kid = os.fork()\n"
+    "if not kid: b.count(120)\n"
+)
+"""Fork with 128 MiB resident in both processes.
+
+The parent writes to every page without a temporary copy, which could stay in its RSS.
+The child reads every page: macOS maps shared pages into a fork only when it uses them.
+"""
 
 
 def python(code: str, *args: str) -> tuple[str, ...]:
@@ -163,16 +175,13 @@ def test_usage_follows_the_memory_of_every_member(
 def test_pages_shared_by_a_fork_are_counted_once(
     driver: MacosProcessDriver, probe: ProcessGroupProbe, tmp_path: Path
 ) -> None:
-    code = (
-        "import os, pathlib, sys, time\n"
-        f"b = bytearray(b'x' * {128 * MIB})\n"
-        "if os.fork(): pathlib.Path(sys.argv[1]).touch()\n"
-        "time.sleep(120)\n"
-    )
+    code = FORK_SHARING_PAGES + "if not kid: open(sys.argv[1], 'w').close()\ntime.sleep(120)\n"
     up = tmp_path / "up"
     process = driver.launch("job", LaunchSpec(argv=python(code, str(up))))
     wait_for(up.exists)
     rss = [m.rss_bytes for m in probe.survivors(process.cgroup_path)]
+    assert len(rss) == 2
+    assert min(rss) >= 128 * MIB, "both processes have the shared pages resident"
     assert sum(rss) >= 256 * MIB, "ps counts the shared pages twice"
     used = probe.read_workload_usage("job", process.cgroup_path).usage["host"]
     assert 128 * MIB <= used < 192 * MIB
@@ -618,17 +627,16 @@ def test_restarted_daemon_holds_the_charge_of_an_unproven_group(
 
 
 def test_reservations_for_forks_are_not_credited_twice(mac: Mac) -> None:
-    code = (
-        f"import os, sys; b = bytearray(b'x' * {128 * MIB}); kid = os.fork()\n"
-        "if kid: print(kid, flush=True)\n"
-        "sys.stdin.read()\n"
-        "if kid: os.waitpid(kid, 0)\n"
+    code = FORK_SHARING_PAGES + (
+        "if not kid: print(os.getpid(), flush=True)\nsys.stdin.read()\nif kid: os.waitpid(kid, 0)\n"
     )
     with spawn(
         python(code), stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True
     ) as job:
         assert job.stdout is not None
         kid = int(job.stdout.readline())
+        found = [FakeMac().groups().process(pid) for pid in (job.pid, kid)]
+        assert all(row is not None and row.rss_bytes >= 128 * MIB for row in found)
 
         async def scenario(c: AsgiClient) -> None:
             for pid in (job.pid, kid):
