@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -524,6 +525,7 @@ def test_exclusive_runtime_and_background_health(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
 def test_socket_replacement_survives_cleanup(tmp_path: Path) -> None:
     import socket  # noqa: PLC0415
 

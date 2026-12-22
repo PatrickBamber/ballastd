@@ -12,6 +12,7 @@ from ballastd.probes.linux_uma import LinuxUMAProbe, reading
 from ballastd.probes.nvml import NvmlProbe
 from ballastd.probes.protocol import GpuMemory, GpuMemoryProbe
 from ballastd.probes.rocm_sysfs import RocmSysfsProbe
+from ballastd.probes.windows_gpu import WindowsGpuProbe
 from ballastd.topology import Topology
 
 
@@ -53,6 +54,7 @@ class HardwareDetector:
         sys_root: Path = Path("/sys"),
         *,
         nvidia: GpuMemoryProbe | None = None,
+        windows: WindowsGpuProbe | None = None,
         system: str | None = None,
         total_memory: Callable[[], int] = native_total_memory,
     ):
@@ -60,6 +62,7 @@ class HardwareDetector:
         self.groups = CgroupV2Probe(Path(sys_root) / "fs/cgroup", proc_root)
         self.sources = (nvidia or NvmlProbe(), RocmSysfsProbe(sys_root))
         self.nvidia = self.sources[0]
+        self.windows = windows
         self.system = system
         self.total_memory = total_memory
 
@@ -115,18 +118,22 @@ class HardwareDetector:
             system,
         )
 
+    def _native_gpus(self, system: str) -> tuple[tuple[GpuMemory, ...], tuple[str, ...]]:
+        if system == "win32":
+            return (self.windows or WindowsGpuProbe(nvidia=self.nvidia)).inventory()
+        try:
+            return self.nvidia.read_gpu_memory(), ()
+        except ProbeError as exc:
+            return (), (str(exc),)
+
     def _detect_native(self, system: str) -> HardwareReport:
-        """Inventory without procfs/sysfs: RAM from the OS, NVIDIA GPUs via NVML/nvidia-smi.
+        """Inventory without procfs/sysfs: RAM from the OS, GPUs via NVML/nvidia-smi and,
+        on Windows, from the registry (any vendor).
 
         PSI, cgroup v2 and dmem are Linux-only and reported as absent.
         """
         ram = self.total_memory()
-        warnings: list[str] = []
-        try:
-            cards = list(self.nvidia.read_gpu_memory())
-        except ProbeError as exc:
-            cards = []
-            warnings.append(str(exc))
+        cards, warnings = self._native_gpus(system)
         vram = {
             f"gpu{i}": (card.selector, card.vram_total - card.vram_reserved, 0)
             for i, card in enumerate(cards)
@@ -140,6 +147,4 @@ class HardwareDetector:
                 topology = Topology.unified(capacity_bytes=ram, floor_bytes=0, gpu_domains=shared)
             else:
                 topology = Topology.unified(capacity_bytes=ram, floor_bytes=0)
-        return HardwareReport(
-            None, False, False, False, tuple(cards), topology, tuple(warnings), system
-        )
+        return HardwareReport(None, False, False, False, cards, topology, warnings, system)

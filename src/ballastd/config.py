@@ -31,6 +31,7 @@ __all__ = [
     "WorkloadPolicyConfig",
     "concrete_cgroup_parent",
     "load_config",
+    "windows_problem",
 ]
 
 DEFAULT_PORT = 7433
@@ -119,6 +120,18 @@ def concrete_cgroup_parent(options: DaemonOptions) -> str:
     if options.cgroup_parent == "auto":
         raise ConfigError("cgroup_parent 'auto' must be resolved before the runtime starts")
     return options.cgroup_parent
+
+
+def windows_problem(config: DaemonConfig, driver: DriverKind) -> str | None:
+    """Why a daemon on Windows cannot serve this config with ``driver``, if it cannot."""
+    if driver == "demo":
+        return "the 'demo' driver needs Linux; use 'process' or 'fake'"
+    if config.api.uds is not None:
+        return "[api] uds: Unix sockets are not supported on Windows; use TCP"
+    containers = sorted(w.name for w in config.workloads if w.driver == "docker")
+    if driver == "process" and containers:
+        return f"workload(s) {', '.join(containers)}: driver = 'docker' needs a Linux host"
+    return None
 
 
 def load_config(path: Path) -> DaemonConfig:

@@ -593,10 +593,21 @@ def _bind_uds(path: Path) -> tuple[socket.socket, _UnixSocket]:
     return sock, _UnixSocket(path, (st.st_dev, st.st_ino), lock_fd)
 
 
+def _bind_option() -> int:
+    """Rebind a port in ``TIME_WAIT``, but never one that is in use.
+
+    ``SO_REUSEADDR`` means just that on POSIX hosts. On Windows it would let a second
+    process share the port of a running daemon; the exclusive option does not.
+    """
+    if hostos.is_windows():
+        return int(getattr(socket, "SO_EXCLUSIVEADDRUSE", ~socket.SO_REUSEADDR))
+    return socket.SO_REUSEADDR
+
+
 def _bind_tcp(host: str, port: int) -> socket.socket:
     family = socket.AF_INET6 if ":" in host.strip("[]") else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, _bind_option(), 1)
     try:
         sock.bind((host.strip("[]"), port))
     except OSError:

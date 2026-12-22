@@ -180,6 +180,12 @@ def detected_config(report: HardwareReport, **kwargs: Any) -> str:
             "admits and tracks leases but never launches workloads (`ballast run` still runs",
             'your command). For real launches use driver = "process" on a Linux host.',
         ]
+    elif report.system == "win32":
+        header.insert(
+            2,
+            "Host: win32. Workloads run in job objects and end when the daemon exits; "
+            "cgroup_parent is only a name here, and docker workloads need a Linux host.",
+        )
     elif not report.system.startswith("linux"):
         header.insert(
             2,

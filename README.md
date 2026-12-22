@@ -106,10 +106,28 @@ cgroup v2, PSI). `ballast service --platform launchd` renders and installs a
 LaunchAgent (`~/Library/LaunchAgents/dev.ballastd.daemon.plist`), generated
 with `plistlib` and tested on Linux CI; it has not yet been run on a real Mac.
 
-Windows status: client only. `ballast` installs and runs there for remote
-commands (`--url` / `BALLAST_URL`), `init --detect`, `doctor` and
-`mcp config`. The daemon, local state-store commands and `ballast service`
-exit 2 with `platform_unsupported` instead of running.
+Windows status: the daemon runs natively (`ballast init --detect`, then
+`ballast serve --config ...`) with the `process` driver. It is new and tested
+against simulated Win32 calls on Linux; it has not yet been run on a real Windows
+machine.
+
+- Every workload runs in its own Job Object, assigned before its first
+  instruction runs. Stopping it sends Ctrl+Break, then terminates the job with
+  all its descendants after the grace period.
+- **Workloads end when the daemon exits**, also when it crashes
+  (`KILL_ON_JOB_CLOSE`). On Linux they survive and are adopted again.
+- RAM comes from `GlobalMemoryStatusEx`. VRAM of AMD, NVIDIA and Intel cards comes
+  from the registry and the GPU performance counters, in total and per process.
+  Integrated GPUs get no VRAM pool.
+- Commands are argv only, so `.bat` and `.cmd` files are refused: Windows would run
+  them through `cmd.exe`. Name the real executable instead.
+- Workloads get a small set of Windows variables plus the profile's own `env`,
+  never the daemon's tokens.
+- Not available: Docker workloads, the `demo` driver, `calibrate`, Unix sockets,
+  `serve --env-file`, `ballast service` and the PSI pressure guard. They are
+  refused with a message, except the PSI guard, which stays off.
+- The daemon does not check the access rights of `state_dir`. Keep it inside
+  your user profile.
 
 ## Interfaces
 

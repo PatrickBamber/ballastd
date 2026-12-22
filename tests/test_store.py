@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,10 @@ from ballastd.lease import Lease, ProcessIdentity, arm
 from ballastd.lifecycle import WorkloadState
 from ballastd.store import DB_FILENAME, SCHEMA_VERSION, StateStore, WorkloadRecord
 from tests.helpers import BOOT_ID
+
+needs_file_modes = pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs enforced POSIX file modes"
+)
 
 GIB = 2**30
 S = WorkloadState
@@ -443,7 +448,7 @@ class TestFailClosed:
         with pytest.raises(StateStoreCorrupt):
             StateStore.open(path)
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    @needs_file_modes
     def test_unreadable_file_is_unavailable_not_corrupt(self, tmp_path: Path) -> None:
         path = _populated(tmp_path)
         path.chmod(0)
@@ -453,7 +458,7 @@ class TestFailClosed:
         finally:
             path.chmod(0o600)
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    @needs_file_modes
     def test_read_only_open_works_on_read_only_file_and_changes_nothing(
         self, tmp_path: Path
     ) -> None:
@@ -480,6 +485,7 @@ def test_no_raw_sqlite_errors_escape(tmp_path: Path) -> None:
             s.reserve_workload("w0", _lease("w0", lid="lrun"), now_ns=1)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks and modes")
 def test_store_and_migration_reject_redirected_paths(tmp_path: Path) -> None:
     from ballastd.store.migrations import migrate  # noqa: PLC0415
 
