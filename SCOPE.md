@@ -12,9 +12,11 @@ enough to maintain and verify properly.
     memory pool.
   - Linux discrete NVIDIA GPUs (VRAM pool + system RAM pool).
   - Linux discrete AMD GPUs (VRAM/GTT pools + system RAM pool).
-  - macOS and Windows as clients of a remote daemon (plus `init`, `doctor` and
-    `mcp config`). On macOS the daemon also serves locally with the `fake`
-    driver, which never launches workloads.
+  - macOS on Apple Silicon unified memory (added after v0.2.0): native workloads
+    in process groups, measured with `ps` and `vm_stat`. No containers, cgroups
+    or PSI.
+  - Windows as a client of a remote daemon (plus `init`, `doctor` and
+    `mcp config`).
 - **Memory pool model** that represents both unified and split pools from the
   start.
 - **Charge ledger, leases, admission, eviction and per-domain startup gate.**
@@ -47,7 +49,7 @@ enough to maintain and verify properly.
   beyond starting, stopping and observing them as processes.
 - Model downloading, conversion, quantization or benchmarking.
 - Kubernetes, Compose or other multi-container orchestration.
-- Launching or managing workloads on macOS / Apple Silicon.
+- Running containers as workloads on macOS.
 - Running the daemon on Windows.
 - User accounts, multi-tenant authentication or network-exposed APIs beyond
   the local host/LAN use the operator explicitly configures.

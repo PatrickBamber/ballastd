@@ -35,12 +35,19 @@ from ballastd.drivers.demo import DemoDriver
 from ballastd.drivers.process import ProcessDriver
 from ballastd.errors import PlatformUnsupportedError, ProbeError
 from ballastd.hostsetup import detected_config, render_config
-from ballastd.probes import GpuMemory, GpuVendor, HardwareDetector, host_memory
+from ballastd.probes import (
+    AppleGpuProbe,
+    GpuMemory,
+    GpuVendor,
+    HardwareDetector,
+    host_memory,
+)
 from ballastd.probes.host_memory import native_total_memory
 from ballastd.service import ServiceError, resolve_platform, write_atomic
 from ballastd.store import StateStore
 from ballastd.store.lock import StateDirLock, check_state_dir
 from ballastd.topology import PoolKind, Topology
+from tests.fake_mac import FakeMac
 
 _GIB = 2**30
 
@@ -493,9 +500,9 @@ def test_windows_doctor_report(tmp_path: Path) -> None:
     assert statuses["state_store"] is CheckStatus.WARN  # needs a POSIX host; not inspected
 
 
-def test_doctor_on_macos_allows_fake_driver_only(tmp_path: Path) -> None:
+def test_doctor_on_macos_allows_every_driver_that_runs_there(tmp_path: Path) -> None:
     config = tmp_path / "ballastd.toml"
-    for driver, ok in (("fake", True), ("process", False)):
+    for driver, ok in (("fake", True), ("process", True), ("demo", False)):
         config.write_text(
             render_config(
                 Topology.unified(capacity_bytes=16 * _GIB, floor_bytes=0),
@@ -651,7 +658,7 @@ def _fake_config(tmp_path: Path, driver: str) -> Path:
 
 @pytest.mark.parametrize(
     ("driver", "flags"),
-    [("process", []), ("demo", []), ("fake", ["--demo"])],
+    [("demo", []), ("fake", ["--demo"]), ("process", ["--demo"])],
 )
 def test_serve_on_macos_refuses_linux_only_drivers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, driver: str, flags: list[str]
@@ -665,13 +672,14 @@ def test_serve_on_macos_refuses_linux_only_drivers(
     assert not (tmp_path / "state").exists()
 
 
-def test_serve_on_macos_lets_fake_driver_through(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("driver", ["fake", "process"])
+def test_serve_on_macos_lets_supported_drivers_through(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, driver: str
 ) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
-    config = _fake_config(tmp_path, "fake")
+    config = _fake_config(tmp_path, driver)
     # --no-tcp without --uds is the next check after the platform gate: reaching it
-    # shows the fake driver passed (without binding or starting anything).
+    # shows the driver passed (without binding or starting anything).
     result = CliRunner().invoke(cli.main, ["serve", "--config", str(config), "--no-tcp"])
     assert result.exit_code == 2, result.output
     assert "--no-tcp requires --uds" in result.stderr
@@ -693,6 +701,7 @@ def mac_host(monkeypatch: pytest.MonkeyPatch) -> None:
             Path("/nonexistent-proc"),
             Path("/nonexistent-sys"),
             nvidia=_Cards(),
+            apple=AppleGpuProbe(FakeMac()),
             total_memory=lambda: 32 * _GIB,
         )
 
@@ -707,36 +716,50 @@ def test_macos_init_detect_emits_a_config_doctor_accepts(mac_host: None, tmp_pat
     )
     assert init.exit_code == 0, init.output
     text = out.read_text(encoding="utf-8")
-    assert load_config(out).daemon.driver == "fake"
+    config = load_config(out)
+    assert config.daemon.driver == "process"
+    assert config.topology.is_unified
+    assert config.topology.domain_ids == ("host", "gpu0")
     assert "Host: darwin" in text
-    assert "never launches workloads" in text
+    assert "own process group" in text
     assert "cgroup_parent" not in load_config(out).daemon.model_fields_set
     doctor = CliRunner().invoke(cli.main, ["doctor", "--config", str(out), "--json"])
     assert doctor.exit_code == 0, doctor.output
     checks = {c["name"]: c for c in json.loads(doctor.stdout)["checks"]}
     assert checks["platform_config"]["status"] == "ok"
-    assert checks["platform"]["status"] == "warn"
+    assert checks["platform"]["status"] == "ok"
     assert all(c["status"] != "fail" for c in checks.values())
 
 
-def test_macos_init_detect_explicit_process_driver_is_a_linux_template(
-    mac_host: None, tmp_path: Path
-) -> None:
-    out = tmp_path / "linux.toml"
-    init = CliRunner().invoke(cli.main, ["init", "--detect", "--driver", "process", "-o", str(out)])
+def test_macos_init_detect_explicit_fake_driver(mac_host: None, tmp_path: Path) -> None:
+    out = tmp_path / "fake.toml"
+    init = CliRunner().invoke(cli.main, ["init", "--detect", "--driver", "fake", "-o", str(out)])
     assert init.exit_code == 0, init.output
-    assert load_config(out).daemon.driver == "process"
-    assert "template for a Linux host" in out.read_text(encoding="utf-8")
+    assert load_config(out).daemon.driver == "fake"
+    assert "never launches" in out.read_text(encoding="utf-8")
     doctor = CliRunner().invoke(cli.main, ["doctor", "--config", str(out), "--json"])
-    assert doctor.exit_code == cli.EXIT_FAILED
+    assert doctor.exit_code == 0, doctor.output
+
+
+def test_macos_doctor_warns_about_docker_workloads(mac_host: None, tmp_path: Path) -> None:
+    config = _fake_config(tmp_path, "process")
+    config.write_text(
+        config.read_text(encoding="utf-8")
+        + '[[workloads]]\nname = "box"\ndriver = "docker"\ncharges = { host = "1GiB" }\n'
+        + '[workloads.launch]\nargv = ["image"]\n',
+        encoding="utf-8",
+    )
+    doctor = CliRunner().invoke(cli.main, ["doctor", "--config", str(config), "--json"])
+    assert doctor.exit_code == 0, doctor.output
     checks = {c["name"]: c for c in json.loads(doctor.stdout)["checks"]}
-    assert checks["platform_config"]["status"] == "fail"
+    assert checks["docker_workloads"]["status"] == "warn"
+    assert "box" in checks["docker_workloads"]["detail"]
 
 
-def test_macos_init_example_defaults_to_fake(mac_host: None) -> None:
+def test_macos_init_example_defaults_to_process(mac_host: None) -> None:
     result = CliRunner().invoke(cli.main, ["init"])
     assert result.exit_code == 0, result.output
-    assert 'driver = "fake"' in result.output
+    assert 'driver = "process"' in result.output
 
 
 def test_linux_init_still_defaults_to_process(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -745,14 +768,29 @@ def test_linux_init_still_defaults_to_process(monkeypatch: pytest.MonkeyPatch) -
     assert 'driver = "process"' in result.output
 
 
-def test_doctor_macos_platform_warning_describes_what_works() -> None:
+def test_doctor_macos_platform_check_describes_what_works() -> None:
     report = run_doctor(_native(), system="darwin")
     (platform,) = (c for c in report.checks if c.name == "platform")
-    assert platform.status is CheckStatus.WARN
-    assert "client" in platform.detail
-    assert "'fake' driver" in platform.detail
-    assert "'process' and 'demo' drivers need Linux" in platform.detail
+    assert platform.status is CheckStatus.OK
+    assert "process groups" in platform.detail
+    assert "'fake' driver never launches" in platform.detail
+    assert "'demo' driver and docker workloads need Linux" in platform.detail
     windows = run_doctor(_native(), system="win32")
     (win,) = (c for c in windows.checks if c.name == "platform")
     assert "'fake' driver" not in win.detail
     assert hostos.CLIENT_HINT in win.detail
+
+
+@pytest.mark.usefixtures("win32")
+def test_require_workload_host_refuses_windows() -> None:
+    with pytest.raises(PlatformUnsupportedError):
+        hostos.require_workload_host("the thing")
+
+
+def test_require_workload_host_by_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    for system in ("linux", "darwin"):
+        monkeypatch.setattr(sys, "platform", system)
+        hostos.require_workload_host("the thing")
+    monkeypatch.setattr(sys, "platform", "freebsd14")
+    with pytest.raises(PlatformUnsupportedError, match="needs Linux"):
+        hostos.require_workload_host("the thing")
