@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, settings
@@ -33,8 +35,14 @@ collect_ignore = list(LINUX_MODULES) if sys.platform == "win32" else []
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Skip those modules also if one is named on the command line, which overrides
+    """Skip what needs another system.
+
+    That includes the modules above if one is named on the command line, which overrides
     ``collect_ignore``."""
+    if not hostos.is_linux():
+        for item in items:
+            if item.get_closest_marker("linux") is not None:
+                item.add_marker(pytest.mark.skip(reason="needs Linux (cgroup v2, pidfd, /proc)"))
     if not hostos.is_windows():
         return
     for item in items:
@@ -60,6 +68,19 @@ _CLIENT_ENV = (
     "BALLASTD_READ_TOKEN",
     "BALLASTD_MUTATE_TOKEN",
 )
+
+
+@pytest.fixture
+def short_path() -> Iterator[Path]:
+    """A directory for a Unix socket, whose path may only have 103 characters on macOS."""
+    with tempfile.TemporaryDirectory() as directory:
+        yield Path(directory)
+
+
+@pytest.fixture
+def simulated_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For what only reads files that the test provides, on whatever system it runs."""
+    monkeypatch.setattr(sys, "platform", "linux")
 
 
 @pytest.fixture(autouse=True, scope="session")

@@ -17,6 +17,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   whose tokens somebody set up in it in another way. On Linux a file named with
   `--env-file` is now required, as on macOS: without it the service doesn't start, instead
   of running without tokens.
+- On macOS `ballast serve --uds PATH` starts again after a crash that left the socket behind.
+- `ballast mcp --token-env NAME` with an explicit endpoint no longer sends the token of
+  another variable such as `BALLASTD_TOKEN` if `NAME` is a variable of your own and is empty.
 - **Workloads on macOS**: `ballast serve` runs `driver = "process"` on macOS.
   - Each workload gets a session and process group of its own. A stop is SIGTERM,
     then SIGKILL after the grace period, and is reported only once `killpg` and

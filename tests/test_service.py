@@ -702,6 +702,7 @@ def test_cli_service_install_writes_and_registers(home: Path, runner: FakeRunner
     assert not unit.exists()
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_cli_service_install_errors(
     home: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -981,6 +982,7 @@ def test_launchd_is_told_of_a_token_file_that_cannot_be_looked_for(
     assert words[-2:] == ["--env-file", str(tokens)]
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_cli_preflight_before_config_missing(
     home: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:

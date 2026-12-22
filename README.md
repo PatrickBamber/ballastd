@@ -201,7 +201,8 @@ escaped child processes (below) has only been tested that way.
   endpoint is that local daemon (from its `ballastd.toml` or the default URL):
   an explicit `--url`/`--uds`/`BALLAST_URL`/`BALLAST_UDS` never receives the
   file's tokens. `ballast mcp` resolves the same way (mutate role;
-  `--token-env` wins when set). The env file is read
+  `--token-env` wins when set; if you name a variable of your own and it is
+  empty, an explicit endpoint gets no other variable's token either). The env file is read
   with the same checks as `serve --env-file` (no symlink, owned by you, mode
   0600, at most 64 KiB). An insecure file is ignored with a warning, and no
   token value is ever printed. So after `ballast service install` on the same

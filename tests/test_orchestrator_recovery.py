@@ -347,6 +347,7 @@ def test_unknown_liveness_does_not_terminate(
         orch.store.close()
 
 
+@pytest.mark.linux
 @pytest.mark.skipif(sys.platform == "win32", reason="cgroup v2")
 def test_runtime_reclaims_unbound_process_scope(tmp_path: Path) -> None:
     from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings  # noqa: PLC0415

@@ -103,6 +103,7 @@ def test_paths(tmp_path: Path, group: str) -> None:
         CgroupV2Probe(tmp_path).path(group)
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_detect(proc: Path, tmp_path: Path) -> None:
     missing = NvmlProbe(Mock(side_effect=FileNotFoundError), use_nvml=False)
     detector = HardwareDetector(proc, tmp_path, nvidia=missing)

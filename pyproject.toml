@@ -100,6 +100,7 @@ include = [
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
 xfail_strict = true
+markers = ["linux: needs a real Linux kernel (cgroup v2, pidfd, /proc)"]
 filterwarnings = ["error"]
 
 [tool.ruff]

@@ -175,7 +175,11 @@ def test_posix_modules_are_skipped_on_windows_even_if_named(
         monkeypatch.setattr(sys, "platform", platform)
         added: list[list[str]] = [[], []]
         items: Any = [
-            SimpleNamespace(path=Path(name), add_marker=lambda mark, to=to: to.append(mark.name))
+            SimpleNamespace(
+                path=Path(name),
+                add_marker=lambda mark, to=to: to.append(mark.name),
+                get_closest_marker=lambda _: None,
+            )
             for name, to in zip(
                 ("test_windows_portability.py", "test_ledger.py"), added, strict=True
             )
