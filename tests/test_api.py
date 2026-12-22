@@ -629,6 +629,35 @@ def test_a_file_that_is_no_lock_file_keeps_its_content(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
+def test_a_lock_file_that_cannot_be_read_is_given_up(
+    uds_settings: ServerSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_: object) -> bytes:
+        raise OSError(errno.EIO, "Input/output error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "pread", fail)
+        with pytest.raises(ConfigError, match="cannot read"):
+            bind_sockets(uds_settings)
+    bind_sockets(uds_settings).close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
+def test_a_record_that_was_cut_short_is_not_left_behind(
+    uds_settings: ServerSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write = os.pwrite
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "pwrite", lambda fd, data, at: write(fd, data[:1], at))
+        with pytest.raises(OSError, match="cut short"):
+            bind_sockets(uds_settings)
+    assert uds_settings.uds is not None
+    assert not uds_settings.uds.exists()
+    crash(bind_sockets(uds_settings))
+    bind_sockets(uds_settings).close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
 @pytest.mark.parametrize("call", ["pwrite", "socket"])
 def test_a_socket_that_could_not_be_made_or_recorded_leaves_nothing_behind(
     uds_settings: ServerSettings, monkeypatch: pytest.MonkeyPatch, call: str

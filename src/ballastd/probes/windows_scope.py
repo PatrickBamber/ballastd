@@ -85,6 +85,9 @@ What Windows does not reveal, and this cannot tell:
   itself is found on the next list all the same. If a stranger had the PID of a process of
   the job right before or after it, a child of the stranger that is new, too, can be taken
   for one of ours if one of the two has ended. It is left alone, but breaches the scope.
+  So does what escapes from a child of that process of the job, if that process had ended
+  before it could be held and the stranger was on the previous list. Its child looks like
+  one of the stranger's that was put into the job, whose own children are not ours.
 * Two processes with the same PID and the same parent PID look alike if they were created
   within one tick of the clock, or it was set back. The second is taken for the first
   unless we held that one, or saw that it had ended.

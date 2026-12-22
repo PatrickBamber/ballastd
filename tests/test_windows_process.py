@@ -2749,6 +2749,28 @@ def test_a_guest_as_old_as_the_job_process_with_its_parents_pid_vouches_for_nobo
     assert child.exit_code is None
 
 
+def test_what_a_launcher_with_the_pid_of_a_listed_stranger_leaves_is_not_touched(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """Its child could as well be one of the stranger's that was put into the job."""
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    host.vanish(stranger.pid)
+    host.go_on(10_000)
+    launcher = host.fork(process.pid, pid=stranger.pid)
+    child = host.fork(launcher.pid)
+    host.vanish(launcher.pid)
+    escaped = host.fork(child.pid, escapes=True)
+    assert not driver.is_drained(process)
+    with pytest.raises(DriverError, match="escaped"):
+        driver.kill(process)
+    assert child.exit_code == 1
+    assert escaped.exit_code is None
+    host.exit(escaped.pid)
+    assert not driver.is_drained(process)
+
+
 def test_a_guest_whose_parent_is_held_but_not_listed_vouches_for_nobody(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:

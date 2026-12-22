@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -566,7 +567,12 @@ def _lock_socket_path(path: Path) -> int:
     except OSError as exc:
         os.close(fd)
         raise ConfigError(f"cannot lock {lock}: {exc}") from exc
-    if not _is_ours(fd):
+    try:
+        ours = _is_ours(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise ConfigError(f"cannot read {lock}: {exc}") from exc
+    if not ours:
         os.close(fd)
         raise ConfigError(f"{lock} exists and is not a lock file of ballastd")
     return fd
@@ -578,6 +584,17 @@ _RECORD_RE = re.compile(rb"([0-9]{1,20} [0-9]{1,20}\n)?")
 def _read_record(lock_fd: int) -> bytes:
     """The record, or more than any record can have if the file is something else."""
     return os.pread(lock_fd, 64, 0)
+
+
+def _write_record(lock_fd: int, record: bytes) -> None:
+    """Replace the record, or leave none: half of one would not be taken for ours."""
+    os.ftruncate(lock_fd, 0)
+    try:
+        if os.pwrite(lock_fd, record, 0) != len(record):
+            raise OSError(errno.ENOSPC, "the record of the socket was cut short")
+    except BaseException:
+        os.ftruncate(lock_fd, 0)
+        raise
 
 
 def _is_ours(lock_fd: int) -> bool:
@@ -652,8 +669,7 @@ def _make_socket(sock: socket.socket, path: Path, lock_fd: int) -> os.stat_resul
     try:
         path.chmod(0o600)
         made = path.lstat()
-        os.ftruncate(lock_fd, 0)
-        os.pwrite(lock_fd, _identity(made), 0)
+        _write_record(lock_fd, _identity(made))
     except BaseException:
         path.unlink(missing_ok=True)
         raise

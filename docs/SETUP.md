@@ -104,15 +104,18 @@ and drain. On Linux and macOS:
     see=$(openssl rand -hex 32) && change=$(openssl rand -hex 32) &&
     new=$(mktemp ./ballastd.env.XXXXXX) &&
     printf 'BALLASTD_READ_TOKEN=%s\nBALLASTD_MUTATE_TOKEN=%s\n' "$see" "$change" > "$new" &&
-    [ ! -d ballastd.env ] && mv -f "$new" ballastd.env
-) && ballast service install
+    [ ! -d ballastd.env ] && mv -f "$new" ballastd.env &&
+    ballast service install --env-file "$PWD/ballastd.env"
+)
 ```
 
-Then check that `curl -i http://127.0.0.1:7433/status` answers `401`. The service and
-`ballast` on the same machine find the file by themselves. On Windows, set the two
-variables in the environment of `ballast serve` instead. To replace a token, change
-the file and run the install command again. Several tokens, separated by commas, are
-accepted for each scope, so you can give each client its own and withdraw it.
+Then check that `curl -i http://127.0.0.1:7433/status` answers `401`, and that `ballast
+status` works. It takes the tokens from that file by itself, so the daemon uses them, too.
+On Windows, set the two variables in the environment of `ballast serve` instead.
+
+To replace a token, change the file and run `ballast service install` again, which keeps
+using the file that was named last. Several tokens, separated by commas, are accepted for
+each scope, so you can give each client its own and withdraw it.
 
 ### From another machine, through a tunnel
 
