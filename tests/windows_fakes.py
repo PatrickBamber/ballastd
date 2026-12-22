@@ -293,6 +293,19 @@ class FakeWindows:
         message._obj.value, value._obj.value = port.queue.popleft()
         return 1
 
+    def PostQueuedCompletionStatus(self, handle: int, message: int, key: int, value: int) -> int:
+        port = self.handles[handle]
+        assert isinstance(port, FakePort)
+        assert (message, key) == (0, 0)
+        port.queue.append((message, value))
+        return 1
+
+    def GetSystemTimePreciseAsFileTime(self, time: Any) -> None:
+        time._obj.dwHighDateTime, time._obj.dwLowDateTime = (
+            self._clock >> 32,
+            self._clock & 0xFFFFFFFF,
+        )
+
     def GetCurrentProcess(self) -> int:
         return -1
 

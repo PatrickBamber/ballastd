@@ -540,22 +540,23 @@ def during(host: FakeWindows, call: str, action: Callable[[], object], nth: int 
     host.meanwhile = meanwhile
 
 
+def fail_now(host: FakeWindows, call: str, then: Callable[[], object] = lambda: None) -> None:
+    """Let the library call about to be made fail, and something happen after it."""
+    host.fail[call] = 0xC0000001 if call.startswith("Nt") else 31
+
+    def recover(_name: str) -> None:
+        host.fail.clear()
+        host.meanwhile = lambda _: None
+        then()
+
+    host.meanwhile = recover
+
+
 def fail_once(
     host: FakeWindows, call: str, then: Callable[[], object] = lambda: None, nth: int = 1
 ) -> None:
     """Let the ``nth`` next library call of that name fail, and something happen after it."""
-
-    def fail() -> None:
-        host.fail[call] = 31
-
-        def recover(_name: str) -> None:
-            host.fail.clear()
-            host.meanwhile = lambda _: None
-            then()
-
-        host.meanwhile = recover
-
-    during(host, call, fail, nth)
+    during(host, call, lambda: fail_now(host, call, then), nth)
 
 
 def leave_behind(host: FakeWindows, pid: int) -> Any:
@@ -862,8 +863,7 @@ def test_a_failed_look_forgets_nothing(
         driver.is_drained(process)
     host.fail.clear()
     assert driver.jobs._scopes[process.cgroup_path].breach is None
-    if children[0] not in host.handles.values():
-        host.vanish(children[0].pid)
+    end(host, children[0])
     host.exit(process.pid)
     if escapes:
         breached(driver, process)
@@ -1205,9 +1205,10 @@ def test_who_joins_between_two_attempts_to_judge_a_list_explains_nothing_on_it(
     between = host.fork(stray.pid)
     left = host.fork(between.pid)
     host.vanish(between.pid)
-    host.vanish(stray.pid)
-    host.fork(process.pid, pid=stray.pid)
-    host.vanish(stray.pid)
+    end(host, stray)
+    if stray.pid not in host.processes:
+        host.fork(process.pid, pid=stray.pid)
+        host.vanish(stray.pid)
     assert not driver.is_drained(process)
     host.exit(process.pid)
     breached(driver, process)
@@ -1869,7 +1870,7 @@ def test_the_notice_of_the_job_process_that_has_its_pid_now_excuses_no_stray(
 
     def start() -> None:
         started.append(host.fork(process.pid, escapes=True))
-        during(host, "GetQueuedCompletionStatus", reuse)
+        during(host, "PostQueuedCompletionStatus", reuse)
 
     def reuse() -> None:
         stray = started[0]
@@ -1921,7 +1922,11 @@ def test_a_child_is_no_stray_if_the_port_could_not_tell_and_does_so_later(
     def start() -> None:
         started.append(host.fork(process.pid))
         port.queue.clear()
-        fail_once(host, "GetQueuedCompletionStatus", leave)
+        fail_once(
+            host,
+            "PostQueuedCompletionStatus",
+            lambda: fail_now(host, "GetQueuedCompletionStatus", leave),
+        )
 
     def leave() -> None:
         host.vanish(started[0].pid)
@@ -1939,34 +1944,230 @@ def test_a_child_is_no_stray_if_the_port_could_not_tell_and_does_so_later(
 def test_of_two_job_processes_with_one_pid_the_last_one_counts(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
-    """A stranger had the PID in between, and the look that saw it was cut short."""
+    """A stranger had the PID in between, and the look that met it got no list."""
     process = driver.launch("w1", SPEC)
     assert not driver.is_drained(process)
-    pids: list[int] = []
-
-    def start() -> None:
-        worker = host.fork(process.pid)
-        host.vanish(worker.pid)
-        pids.append(host.spawn(parent=4, pid=worker.pid).pid)
-
-    def interrupt() -> None:
-        during(
-            host,
-            "GetProcessTimes",
-            lambda: fail_once(host, "GetQueuedCompletionStatus"),
-            nth=2,
-        )
-
-    around_the_list(host, start, interrupt)
-    with pytest.raises(DriverError, match="error 31"):
+    worker = host.fork(process.pid)
+    host.vanish(worker.pid)
+    host.spawn(parent=4, pid=worker.pid)
+    host.fail["NtQuerySystemInformation"] = 0xC0000001
+    with pytest.raises(DriverError):
         driver.is_drained(process)
-    host.vanish(pids[0])
-    host.fork(process.pid, pid=pids[0])
-    left = host.fork(pids[0], escapes=True)
-    host.vanish(pids[0])
+    host.fail.clear()
+    host.vanish(worker.pid)
+    host.fork(process.pid, pid=worker.pid)
+    left = host.fork(worker.pid, escapes=True)
+    host.vanish(worker.pid)
     host.exit(process.pid)
     breached(driver, process)
     assert left.exit_code is None
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_who_was_seen_in_the_job_is_not_mistaken_for_the_next_with_its_pid(
+    host: FakeWindows, driver: WindowsProcessDriver, fails: bool
+) -> None:
+    """Its own notice was lost; that of its successor is not about it."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    worker = host.fork(process.pid)
+    child = host.fork(worker.pid, escapes=True)
+    port.queue.clear()
+
+    def reuse() -> None:
+        host.vanish(worker.pid)
+        host.fork(process.pid, pid=worker.pid)
+
+    if fails:
+        fail_once(host, "GetQueuedCompletionStatus")
+        with pytest.raises(DriverError, match="error 31"):
+            driver.is_drained(process)
+        reuse()
+    else:
+        during(host, "GetQueuedCompletionStatus", reuse)
+    assert not driver.is_drained(process)
+    end(host, host.processes[worker.pid])
+    host.exit(process.pid)
+    breached(driver, process)
+    assert child.exit_code is None
+
+
+def test_a_look_that_runs_out_of_its_allowance_inspects_every_listed_process(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stray is known to have ended unreported, whoever has its PID before the next look."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+
+    def start() -> None:
+        for _ in range(100):
+            host.vanish(host.fork(process.pid).pid)
+        started.append(host.fork(process.pid, escapes=True))
+
+    def leave() -> None:
+        started.append(leave_behind(host, started[0].pid))
+        host.vanish(started[0].pid)
+
+    around_the_list(host, start, leave)
+    with monkeypatch.context() as patched:
+        patched.setattr("ballastd.probes.windows_scope._BUDGET", 50)
+        with pytest.raises(DriverError, match="keeps starting processes while"):
+            driver.is_drained(process)
+    host.fork(process.pid, pid=started[0].pid)
+    host.vanish(started[0].pid)
+    assert not driver.is_drained(process)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert started[1].exit_code is None
+
+
+@pytest.mark.parametrize("call", ["GetQueuedCompletionStatus", "PostQueuedCompletionStatus"])
+def test_a_job_process_that_took_the_pid_of_a_stray_never_excuses_it(
+    host: FakeWindows, driver: WindowsProcessDriver, call: str
+) -> None:
+    """Not even if a call fails between finding out whose PID it is and noting it."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+
+    def start() -> None:
+        started.append(host.fork(process.pid, escapes=True))
+        during(host, "PostQueuedCompletionStatus", reuse)
+
+    def reuse() -> None:
+        stray = started[0]
+        started.append(leave_behind(host, stray.pid))
+        host.vanish(stray.pid)
+        started.append(host.fork(process.pid, pid=stray.pid))
+        fail_once(host, call, lambda: end(host, started[2]))
+
+    during(host, "NtQuerySystemInformation", start)
+    with suppress(DriverError):
+        assert not driver.is_drained(process)
+    assert not driver.is_drained(process)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert started[1].exit_code is None
+
+
+def test_a_job_process_replaced_by_another_before_a_second_attempt_is_no_stray(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+
+    def reuse() -> None:
+        host.vanish(started[0].pid)
+        host.fork(process.pid, pid=started[0].pid)
+
+    def start() -> None:
+        started.append(host.fork(process.pid))
+        fail_once(host, "OpenProcess", reuse)
+
+    during(host, "NtQuerySystemInformation", start)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+def test_a_stray_is_not_excused_by_the_first_of_two_processes_that_got_its_pid(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+
+    def reuse() -> None:
+        pid = started[0].pid
+        started.append(leave_behind(host, pid))
+        host.vanish(pid)
+        host.fork(process.pid, pid=pid)
+        host.vanish(pid)
+        started.append(host.fork(process.pid, pid=pid))
+
+    def start() -> None:
+        started.append(host.fork(process.pid, escapes=True))
+        during(host, "OpenProcess", reuse)
+
+    during(host, "NtQuerySystemInformation", start)
+    assert not driver.is_drained(process)
+    end(host, started[2])
+    host.exit(process.pid)
+    breached(driver, process)
+    assert started[1].exit_code is None
+
+
+def test_the_rest_of_the_list_is_inspected_if_the_port_neither_takes_a_mark_nor_ends(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    strays: list[Any] = []
+
+    def start() -> None:
+        strays.extend(host.fork(process.pid, escapes=True) for _ in range(2))
+        during(host, "OpenProcess", reuse)
+
+    def reuse() -> None:
+        host.vanish(strays[0].pid)
+        host.fork(process.pid, pid=strays[0].pid)
+        for _ in range(100):
+            host.vanish(host.fork(process.pid).pid)
+
+    during(host, "NtQuerySystemInformation", start)
+    host.fail["PostQueuedCompletionStatus"] = 1450
+    with monkeypatch.context() as patched:
+        patched.setattr("ballastd.probes.windows_scope._BUDGET", 50)
+        with pytest.raises(DriverError, match="keeps starting processes while"):
+            driver.is_drained(process)
+    assert strays[1] in host.handles.values()
+    host.fail.clear()
+    assert not driver.is_drained(process)
+    breached(driver, process)
+
+
+def test_a_process_of_the_job_that_may_not_be_opened_is_an_error(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    worker = host.fork(process.pid, denied=True)
+    for _ in range(2):
+        with pytest.raises(DriverError, match="error 5"):
+            driver.is_drained(process)
+    host.vanish(worker.pid)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+def test_a_scope_given_up_in_the_middle_of_a_look_keeps_no_handle(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    host.fork(process.pid, escapes=True)
+    host.fail["IsProcessInJob"] = 31
+    with pytest.raises(DriverError, match="error 31"):
+        driver.is_drained(process)
+    host.fail.clear()
+    driver.jobs._scopes[process.cgroup_path].close()
+    assert not host.open_handles()
+
+
+def test_pids_taken_over_by_processes_closed_to_us_are_settled_with_one_question(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    for _ in range(50):
+        worker = host.fork(process.pid)
+        host.vanish(worker.pid)
+        host.spawn(parent=4, pid=worker.pid, denied=True)
+    host.calls.clear()
+    assert not driver.is_drained(process)
+    assert host.calls.count("QueryInformationJobObject") <= 8
+    healthy(host, driver, process)
 
 
 @pytest.mark.parametrize("spawns", [1, 2])
@@ -1978,11 +2179,11 @@ def test_a_storm_of_processes_fails_the_look_and_hides_nothing(
     call: str,
     spawns: int,
 ) -> None:
-    """However long it lasts, each look does limited work, keeps no handle, forgets nobody."""
+    """However long it lasts, each look does limited work, piles up no handles, forgets nobody."""
     monkeypatch.setattr("ballastd.probes.windows_scope._BUDGET", 2000)
     process = driver.launch("w1", SPEC)
     assert not driver.is_drained(process)
-    handles = len(host.open_handles())
+    handles: set[int] = set()
     worker = host.fork(process.pid)
     child = host.fork(worker.pid, escapes=True)
     host.vanish(worker.pid)
@@ -1998,9 +2199,10 @@ def test_a_storm_of_processes_fails_the_look_and_hides_nothing(
         host.calls.clear()
         with pytest.raises(DriverError, match="keeps starting processes while"):
             driver.is_drained(process)
-        assert len(host.open_handles()) == handles
+        handles.add(len(host.open_handles()))
         assert host.calls.count("OpenProcess") <= 2000
     host.meanwhile = lambda _: None
+    assert len(handles) == 1
     for _ in range(200):
         host.calls.clear()
         with suppress(DriverError):

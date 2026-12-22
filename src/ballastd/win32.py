@@ -57,6 +57,8 @@ JOB_BASIC_ACCOUNTING: Final = 1
 JOB_BASIC_PROCESS_ID_LIST: Final = 3
 JOB_ASSOCIATE_COMPLETION_PORT: Final = 7
 JOB_EXTENDED_LIMIT: Final = 9
+MARK: Final = 0
+"""Job objects never use this as the number of a message."""
 JOB_MSG_NEW_PROCESS: Final = 6
 
 SYSTEM_PROCESS_INFORMATION: Final = 5
@@ -235,6 +237,13 @@ class ProcessEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class Mark:
+    """What :meth:`Kernel32.mark` put between the notices of a port."""
+
+    number: int
+
+
+@dataclass(frozen=True, slots=True)
 class PhysicalMemory:
     total: int
     available: int
@@ -273,6 +282,7 @@ _Prototypes = tuple[tuple[str, Any, tuple[Any, ...]], ...]
 _KERNEL32: Final[_Prototypes] = (
     ("GlobalMemoryStatusEx", _BOOL, (_PVOID,)),
     ("GetTickCount64", ctypes.c_uint64, ()),
+    ("GetSystemTimePreciseAsFileTime", None, (_PVOID,)),
     ("CloseHandle", _BOOL, (_HANDLE,)),
     ("CreateJobObjectW", _HANDLE, (_PVOID, ctypes.c_wchar_p)),
     ("OpenJobObjectW", _HANDLE, (_DWORD, _BOOL, ctypes.c_wchar_p)),
@@ -294,6 +304,7 @@ _KERNEL32: Final[_Prototypes] = (
     ("GenerateConsoleCtrlEvent", _BOOL, (_DWORD, _DWORD)),
     ("CreateIoCompletionPort", _HANDLE, (_HANDLE, _HANDLE, ctypes.c_size_t, _DWORD)),
     ("GetQueuedCompletionStatus", _BOOL, (_HANDLE, _PVOID, _PVOID, _PVOID, _DWORD)),
+    ("PostQueuedCompletionStatus", _BOOL, (_HANDLE, _DWORD, ctypes.c_size_t, _PVOID)),
 )
 _NTDLL: Final[_Prototypes] = (
     ("NtQuerySystemInformation", ctypes.c_uint32, (ctypes.c_int, _PVOID, _DWORD, _PVOID)),
@@ -444,18 +455,28 @@ class Kernel32:
             "SetInformationJobObject",
         )
 
-    def notices(self, port: int) -> Iterator[int | None]:
+    def mark(self, port: int, number: int) -> None:
+        """Queue a mark behind every notice posted so far, and before all later ones."""
+        self._check(
+            self._dll.PostQueuedCompletionStatus(port, MARK, 0, number),
+            "PostQueuedCompletionStatus",
+        )
+
+    def notices(self, port: int) -> Iterator[int | Mark | None]:
         """What happened in the job since the port was last read, in order.
 
-        The PID of a process that joined, which may have ended, and its PID be reused;
-        ``None`` for anything else. Each notice is taken off the queue as it is returned,
+        The PID of a process that joined, which may have ended, and its PID be reused; a
+        mark; ``None`` for anything else. Each is taken off the queue as it is returned,
         so none is lost if the caller stops. It has to: there may be ever more of them.
         """
         message, key, value = _DWORD(), ctypes.c_size_t(), _PVOID()
         while self._dll.GetQueuedCompletionStatus(
             port, ctypes.byref(message), ctypes.byref(key), ctypes.byref(value), 0
         ):
-            yield value.value if message.value == JOB_MSG_NEW_PROCESS else None
+            if message.value == MARK:
+                yield Mark(value.value or 0)
+            else:
+                yield value.value if message.value == JOB_MSG_NEW_PROCESS else None
         if (code := self._error()) != WAIT_TIMEOUT:
             raise Win32Error("GetQueuedCompletionStatus", code)
 
@@ -534,6 +555,12 @@ class Kernel32:
         finally:
             if handle is not None:
                 self.discard(handle)
+
+    def now(self) -> int:
+        """The time as :meth:`created_at` counts it, but always precise."""
+        time = FileTime()
+        self._dll.GetSystemTimePreciseAsFileTime(ctypes.byref(time))
+        return int(time.dwHighDateTime) << 32 | int(time.dwLowDateTime)
 
     def created_at(self, process: int) -> int:
         """Creation time in 100 ns units since 1601: with the PID, one process instance."""
