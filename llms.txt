@@ -6,7 +6,7 @@ Interfaces: `ballast` CLI (also installed as `ballastd`), loopback HTTP API (def
 
 ## Install (Linux with cgroup v2, macOS or Windows; Python 3.11+)
 
-1. `uv tool install ballastd` (or `pipx install ballastd`; from a checkout: `uv tool install .`)
+1. `uv tool install git+https://github.com/PatrickBamber/ballastd` (or `pipx install` with the same URL; from a checkout: `uv tool install .`; not on PyPI yet)
 2. `ballast init --detect -o ~/.config/ballastd/ballastd.toml` - read-only detection; sets `cgroup_parent = "auto"` when systemd user cgroup delegation is available
 3. `ballast doctor --config ~/.config/ballastd/ballastd.toml` - read-only; on Linux `cgroup_delegation` must be `ok`
 4. `ballast service install` - systemd user unit (`Delegate=yes`) on Linux, LaunchAgent on macOS; on Windows run `ballast serve --config <file>` instead; `--dry-run` / `ballast service print` preview it; `ballast service status` exits 0 only when running
@@ -29,6 +29,7 @@ The CLI finds a local daemon without flags: `[api]` of `~/.config/ballastd/balla
 ## Docs
 
 - [AGENTS.md](AGENTS.md): layout, invariants, commands, API, MCP tools, exit codes
+- [docs/SETUP.md](docs/SETUP.md): step-by-step setup, tokens and access from other machines
 - [docs/PLUGINS.md](docs/PLUGINS.md): Claude Code, Codex and ChatGPT plugins (local installation)
 - [docs/verify-ballastd.md](docs/verify-ballastd.md): behavior-first E2E verification runbook
 - [SCOPE.md](SCOPE.md): v0.2.0 scope and non-goals
