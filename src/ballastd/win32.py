@@ -60,6 +60,8 @@ JOB_EXTENDED_LIMIT: Final = 9
 MARK: Final = 0
 """Job objects never use this as the number of a message."""
 JOB_MSG_NEW_PROCESS: Final = 6
+JOB_MSG_EXIT_PROCESS: Final = 7
+JOB_MSG_ABNORMAL_EXIT_PROCESS: Final = 8
 
 SYSTEM_PROCESS_INFORMATION: Final = 5
 PROCESS_BASIC_INFORMATION: Final = 0
@@ -241,6 +243,14 @@ class Mark:
     """What :meth:`Kernel32.mark` put between the notices of a port."""
 
     number: int
+
+
+@dataclass(frozen=True, slots=True)
+class Notice:
+    """A process joined the job, or ended in it. Its PID may be in use again by now."""
+
+    pid: int
+    ended: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,21 +472,25 @@ class Kernel32:
             "PostQueuedCompletionStatus",
         )
 
-    def notices(self, port: int) -> Iterator[int | Mark | None]:
+    def notices(self, port: int) -> Iterator[Notice | Mark | None]:
         """What happened in the job since the port was last read, in order.
 
-        The PID of a process that joined, which may have ended, and its PID be reused; a
-        mark; ``None`` for anything else. Each is taken off the queue as it is returned,
-        so none is lost if the caller stops. It has to: there may be ever more of them.
+        ``None`` stands for anything else. Each is taken off the queue as it is returned, so
+        none is lost if the caller stops. It has to: there may be ever more of them.
         """
         message, key, value = _DWORD(), ctypes.c_size_t(), _PVOID()
         while self._dll.GetQueuedCompletionStatus(
             port, ctypes.byref(message), ctypes.byref(key), ctypes.byref(value), 0
         ):
+            number = value.value or 0
             if message.value == MARK:
-                yield Mark(value.value or 0)
+                yield Mark(number)
+            elif message.value == JOB_MSG_NEW_PROCESS:
+                yield Notice(number, ended=False)
+            elif message.value in (JOB_MSG_EXIT_PROCESS, JOB_MSG_ABNORMAL_EXIT_PROCESS):
+                yield Notice(number, ended=True)
             else:
-                yield value.value if message.value == JOB_MSG_NEW_PROCESS else None
+                yield None
         if (code := self._error()) != WAIT_TIMEOUT:
             raise Win32Error("GetQueuedCompletionStatus", code)
 

@@ -121,7 +121,7 @@ class FakeWindows:
         self.uptime_ms = 600_000
         self.pace_ms = 100
         """How long after the last process the next one is created."""
-        self._last_created: dict[int, int] = {}
+        self._identities: set[tuple[int, int]] = set()
         self._cursor = 0
         self.inherits_jobs = True
         self.own = FakeProcess(1000, 132_000_000_000_000_000)
@@ -149,10 +149,12 @@ class FakeWindows:
             pid = self.next_pid
             self.next_pid += 4
         assert pid not in self.processes
-        if not self.same_tick or self._last_created.get(pid) == self._clock:
+        if not self.same_tick or (pid, self._clock) in self._identities:
             self.go_on(self.pace_ms)
+        while (pid, self._clock) in self._identities:
+            self._clock += 1
         self.same_tick = False
-        self._last_created[pid] = self._clock
+        self._identities.add((pid, self._clock))
         process = FakeProcess(pid, self._clock, **kwargs)
         self.processes[pid] = process
         return process
@@ -241,7 +243,8 @@ class FakeWindows:
         return 1
 
     def GetTickCount64(self) -> int:
-        return self.uptime_ms
+        """It ticks about every 16 ms."""
+        return self.uptime_ms // 16 * 16
 
     def CreateJobObjectW(self, _security: Any, name: str | None) -> int:
         name = name or f"unnamed-{len(self.jobs)}"

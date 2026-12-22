@@ -8,8 +8,8 @@ workload started is left. It rests on four facts:
 * **An open handle pins a PID.** A process we hold cannot give its PID to another one.
   Held processes are the scope's *members*; everything is derived from them. A handle is
   ours until Windows has closed it: a failure to do so is reported and tried again.
-* **The kernel reports who enters a job.** A completion port receives the PID of every
-  process that joins, also of one that ended long before we look. It is a queue, so a mark
+* **The kernel reports who enters a job, and who ends in it.** A completion port receives
+  the PID, also of a process that was gone long before we look. It is a queue, so a mark
   put into it tells earlier notices from later ones, whenever they are read.
 * **One system call lists every process with its parent and creation time**, so a
   process is known by PID and creation time even if it ends before it can be opened.
@@ -18,12 +18,11 @@ workload started is left. It rests on four facts:
 
 :meth:`JobScope.look` applies them in this order:
 
-1. Ask the job who is in it, and the port who joined since the last look, and hold them all.
-   One that has ended already leaves a *ghost*: a PID that was ours until, at the latest,
-   its next holder was created. That holds for the notices read before we looked who has
-   the PID, or while we hold that process. Later ones can be about yet another process and
-   are looked into separately. A mark put into the port before the job is asked tells if the
-   holder had joined by then, or if the job can have meant somebody before it.
+1. Ask the job who is in it, and the port who joined or ended since the last look, and hold
+   all who are left. One that has ended already leaves a *ghost*: a PID that was ours until,
+   at the latest, its next holder was created. That holds for the notices read before we
+   looked who has the PID, or while we hold that process. Later ones can be about yet
+   another process and are looked into separately.
 2. Note whether the job is empty and which members have ended, then list all processes.
    Whatever an ended process started is on that list, or has ended as well.
 3. Inspect every new process on the list at once, putting a mark into the port before each.
@@ -61,12 +60,13 @@ What Windows does not reveal, and this cannot tell:
   scheduler) is that program's child, not the workload's.
 * Windows does not guarantee to deliver job notifications (it can run out of kernel
   memory). A lost one, or one that arrives only after its process was inspected, can breach a
-  scope needlessly: it could as well be about a later process with that PID. It can hide an
-  escaped process only if the parent joined and ended between two looks as well, without
-  being on a list or in the job when either asked who is.
+  scope needlessly: it could as well be about a later process with that PID. An escaped
+  process can be hidden only if its parent joined and ended between two looks, the notice
+  that it ended was lost, and so was that it joined, or that the next process of the job
+  with its PID did.
 * A child that escapes within the same tick of the clock as its parent was created, or while
   the clock is set back, breaches the scope, although it is one of ours, unless its parent
-  is on an earlier list. A setback of 25 ms or less cannot be told from a coarse clock. If a
+  is on an earlier list. A setback of 50 ms or less cannot be told from a coarse clock. If a
   PID passed from a stranger to a process of the job within that time, a child of the
   stranger can seem to be younger than that process, and is taken for its child. A clock set
   back and forth again between two readings goes unnoticed.
@@ -75,10 +75,10 @@ What Windows does not reveal, and this cannot tell:
   opened, or seems older as the clock was set back, it breaches the scope needlessly. If it
   had escaped, but the port had reported another process with that PID by then (or both
   marking and reading the port failed), it is taken for that one, unless that one is seen in
-  the job; what it started is found on the next list all the same. If a stranger had the PID
+  the job; what it started itself is found on the next list all the same. If a stranger had the PID
   of a process of the job right before or after it, a child of the stranger that is new,
-  too, can be taken for one of ours if one of the two has ended, or if the other joined just
-  when the job was asked. It is left alone, but breaches the scope.
+  too, can be taken for one of ours if one of the two has ended. It is left alone, but
+  breaches the scope.
 * A breach is not stored. Closing the job ends only what is in it, so after a restart of
   the daemon an escaped process is nobody's.
 """
@@ -88,21 +88,21 @@ from __future__ import annotations
 import logging
 import math
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Final
 
 from ballastd.errors import ProbeError
-from ballastd.win32 import ERROR_ACCESS_DENIED, Kernel32, Mark, ProcessEntry, Win32Error
+from ballastd.win32 import ERROR_ACCESS_DENIED, Kernel32, Mark, Notice, ProcessEntry, Win32Error
 
 __all__ = ["JobScope", "denied"]
 
 _ROUNDS: Final = 16
 _BUDGET: Final = 100_000
-_RESOLUTION: Final = 250_000
-"""How much, in 100 ns, the uptime and creation times can be off, as they tick coarsely."""
+_RESOLUTION: Final = 350_000
+"""How much, in 100 ns, the uptime and creation times can be off, each by a tick of 16 ms."""
 
 _log = logging.getLogger("ballastd")
 
@@ -157,7 +157,7 @@ class _Clock:
     @property
     def shift(self) -> float:
         """The same, but 0 for what may be no setback at all."""
-        return self.setback if self.setback > _RESOLUTION else 0
+        return self.leeway if self.setback > _RESOLUTION else 0
 
 
 @dataclass(slots=True)
@@ -165,10 +165,8 @@ class _Reported:
     """Processes that had one PID in the job and have not been dealt with yet."""
 
     notices: int = 0
-    latest: int = 0
-    """How often the job had been asked who is in it before the last notice was posted."""
-    named: int | None = None
-    """Which time it was when the job first named one of them, noticed or not."""
+    ended: bool = False
+    """Whether one of them was reported to have ended."""
 
 
 @dataclass(slots=True, eq=False)
@@ -221,43 +219,49 @@ class _Listing:
     def descendants(
         self,
         members: dict[int, _Member],
-        pinned: frozenset[int],
+        pinned: Callable[[int], bool],
         settled: frozenset[ProcessEntry],
         leeway: float,
     ) -> _Entries:
-        """What the members and ghosts started, parents first, as far as anyone can tell.
+        """What the members, and then the ghosts, started, as far as anyone can tell.
 
         Neither those ``settled`` by the previous list, which include all that ran before
-        the workload, nor what they started count. All others are new or were ours. Whoever names a
-        *pinned* member as its parent is its child. Where the PID can have had another holder
-        in the meantime, a child is not older than its parent, nor younger than the next
-        holder. Whoever is within the ``leeway`` of the clock counts. Whoever is listed with
-        the PID of a ghost that had ended before is its successor. For one that was passing it
-        can be the ghost itself, an earlier or a later holder, so nothing follows from that.
+        the workload, nor what they started count. All others are new or were ours. Whoever
+        names a *pinned* member as its parent is its child. Where the PID can have had
+        another holder in the meantime, a child is not older than its parent, nor younger
+        than the next holder. Whoever is within the ``leeway`` of the clock counts.
+        Whoever is listed with the PID of a ghost that had ended before is its successor.
+        For one that was passing it can be the ghost itself, an earlier or a later holder,
+        so nothing follows from that.
         """
         children: defaultdict[int, list[ProcessEntry]] = defaultdict(list)
         oldest: dict[int, int] = {}
         for entry in self.processes:
             children[entry.parent].append(entry)
             oldest[entry.pid] = min(entry.created, oldest.get(entry.pid, entry.created))
-        spans: deque[tuple[int, float, float]] = deque(
-            (pid, -math.inf if pid in pinned else member.created, math.inf)
+        found: _Entries = {}
+
+        def follow(spans: Iterable[tuple[int, float, float]]) -> None:
+            """Add the children of each PID within a span of time, parents first."""
+            ahead = deque(spans)
+            while ahead:
+                parent, start, stop = ahead.popleft()
+                for entry in children[parent]:
+                    if entry in found or entry in settled:
+                        continue
+                    if start - leeway <= entry.created <= stop + leeway:
+                        found[entry] = None
+                        ahead.append((entry.pid, entry.created, math.inf))
+
+        follow(
+            (pid, -math.inf if pinned(pid) else member.created, math.inf)
             for pid, member in members.items()
         )
-        spans.extend(
+        follow(
             (pid, -math.inf, min(until, oldest.get(pid, math.inf)))
             for pid, until in self.ghosts.items()
         )
-        spans.extend((pid, -math.inf, until) for pid, until in self.passing.items())
-        found: _Entries = {}
-        while spans:
-            parent, start, stop = spans.popleft()
-            for entry in children[parent]:
-                if entry in found or entry in settled:
-                    continue
-                if start - leeway <= entry.created <= stop + leeway:
-                    found[entry] = None
-                    spans.append((entry.pid, entry.created, math.inf))
+        follow((pid, -math.inf, until) for pid, until in self.passing.items())
         return found
 
 
@@ -287,17 +291,13 @@ class JobScope:
 
     They are strangers, or cannot be told from them, or have ended.
     """
-    _pinned: frozenset[int] = frozenset()
-    """The PIDs of members on the previous list: nobody else can have had them since."""
+    _previous: frozenset[tuple[int, int]] = frozenset()
+    """PID and creation time of everyone on the previous list."""
     _listing: _Listing | None = None
     _retired: list[int] = field(default_factory=list)
     _marks: dict[int, Callable[[], None]] = field(default_factory=dict)
     """What to do once the port has been read up to each mark in it."""
     _marked: int = 0
-    _asked: int = 0
-    """How often the job has been asked who is in it."""
-    _answered: int = 0
-    """Up to which of these times the port has been read."""
     _clock: _Clock = field(default_factory=_Clock)
     """The clock from right before the previous list was taken on."""
     _allowance: int = _BUDGET
@@ -404,30 +404,24 @@ class JobScope:
         return _Listing(self.api.processes(), idle, ended, self._ghosts, clock, notices)
 
     def _read_clock(self, clock: _Clock) -> _Clock:
-        """Find out how far the clock was set back since the previous list, and since a new one."""
-        times = self.api.now(), self.api.uptime_ms() * 10_000, self.api.now()
+        """Find out how far the clock was set back since the previous list, and since a new one.
+
+        Of three readings the one that took least time counts, or being held up during a
+        single one would look like a setback.
+        """
+        readings = [
+            (self.api.now(), self.api.uptime_ms() * 10_000, self.api.now()) for _ in range(3)
+        ]
+        times = min(readings, key=lambda reading: abs(reading[2] - reading[0]))
         self._clock.read(*times)
         clock.read(*times)
         return clock
 
     def _ask(self) -> frozenset[int]:
-        """Who is in the job. Whoever is named is ours, even if the port never reports it.
-
-        One whose notice is older than the question was in the job already, so it is the
-        very process named. Any other may be a later one that got the PID.
-        """
-        self._asked += 1
-        asked = self._asked
-
-        def answered() -> None:
-            self._answered = asked
-
-        self._mark(answered)
+        """Who is in the job. Whoever is named is ours, even if the port never reports it."""
         named = frozenset(self.api.job_pids(self.job))
         for pid in named - self.members.keys():
-            reported = self._joined.setdefault(pid, _Reported())
-            if reported.named is None:
-                reported.named = asked
+            self._joined.setdefault(pid, _Reported())
         return named
 
     def _conclude(
@@ -435,8 +429,13 @@ class JobScope:
     ) -> None:
         """Remember of a list what the next one is compared with."""
         self._settled = frozenset(processes) - kept
-        self._pinned = frozenset(entry.pid for entry in processes if self._holds(entry))
+        self._previous = frozenset((entry.pid, entry.created) for entry in processes)
         self._clock = clock
+
+    def _pinned(self, pid: int) -> bool:
+        """Is this a member that is on the previous list? Then nobody else had its PID since."""
+        member = self.members.get(pid)
+        return member is not None and (pid, member.created) in self._previous
 
     def _still_ours(self, entry: ProcessEntry) -> bool:
         """Is a descendant held, or certainly ours even if nothing could be done about it?"""
@@ -479,7 +478,8 @@ class JobScope:
 
         A process that is not in the job was outside only if it is running after that. If the
         PID belongs to another process of the job by now, one notice is about that one. If
-        that one has ended, too, and may have been in the job or not, nothing follows.
+        that one has ended, too, and may have been in the job or not, nothing follows. If it is
+        a member, that is known: two processes held at once never have the same PID.
         """
         if sight.handle is None:
             try:
@@ -493,7 +493,8 @@ class JobScope:
                 sight.verdict = _ENDED
                 return
         if sight.place is None:
-            if self.api.in_job(sight.handle, self.job):
+            holder = self.members.get(entry.pid)
+            if (holder is not None and holder.inside) or self.api.in_job(sight.handle, self.job):
                 sight.place = _INSIDE
             else:
                 sight.place = _OUTSIDE if self.api.running(sight.handle) else _ENDED
@@ -540,7 +541,7 @@ class JobScope:
                 break
         else:
             raise self._restless()
-        kept = frozenset(e for e in ours if self._still_ours(e))
+        kept = frozenset(entry for entry in ours if self._still_ours(entry))
         self._ghosts = listing.passing
         self._retired.extend(self.members.pop(pid).handle for pid in listing.ended)
         self._retired.extend(listing.handles())
@@ -560,12 +561,17 @@ class JobScope:
                 self._marks.pop(notice.number)()
                 continue
             if notice is not None:
-                reported = self._joined.setdefault(notice, _Reported())
-                reported.notices += 1
-                reported.latest = self._answered
-                if self._listing is not None:
-                    self._listing.notices[notice] += 1
+                self._note(notice)
             self._spend()
+
+    def _note(self, notice: Notice) -> None:
+        reported = self._joined.setdefault(notice.pid, _Reported())
+        if notice.ended:
+            reported.ended = True
+            return
+        reported.notices += 1
+        if self._listing is not None:
+            self._listing.notices[notice.pid] += 1
 
     def _spend(self) -> None:
         self._allowance -= 1
@@ -605,20 +611,18 @@ class JobScope:
 
         A PID can have joined more than once. Only the last process with it can still be
         there, and as it keeps the PID, each further notice was about an earlier one. The
-        port is read again once it is held, or its own notice might still be missing. If the
-        job had named the PID before it joined, or it cannot be told, that meant an earlier one.
+        port is read again once it is held, or its own notice might still be missing. That
+        may be lost, too, so any report that one has ended is taken to be about an earlier one.
         """
         reported = self._joined[pid]
         until = None if pid in self.members else self._hold_if_inside(pid)
         if until is None:
             self._read_port()
             member = self.members[pid]
-            announced = reported.notices > 0 and member.inside and not member.reported
-            if announced:
+            if reported.notices and member.inside and not member.reported:
                 member.reported = True
                 reported.notices -= 1
-            meant = reported.named is None or (announced and reported.latest < reported.named)
-            if reported.notices or not meant:
+            if reported.notices or reported.ended:
                 until = member.created
         if until is not None:
             ghosts[pid] = max(until, ghosts.get(pid, until))
@@ -680,7 +684,7 @@ class JobScope:
 
     def _doubt(self, entry: ProcessEntry) -> str | None:
         """Why a process outside the job may be a stranger, if it may."""
-        if entry.parent in self._pinned:
+        if self._pinned(entry.parent):
             return None
         parent = self.members.get(entry.parent)
         if parent is None:
