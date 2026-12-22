@@ -121,7 +121,7 @@ class FakeWindows:
         self.uptime_ms = 600_000
         self.pace_ms = 100
         """How long after the last process the next one is created."""
-        self._identities: set[tuple[int, int]] = set()
+        self._identities: set[tuple[int, int, int]] = set()
         self._cursor = 0
         self.inherits_jobs = True
         self.own = FakeProcess(1000, 132_000_000_000_000_000)
@@ -148,13 +148,14 @@ class FakeWindows:
         if pid is None:
             pid = self.next_pid
             self.next_pid += 4
+        parent = kwargs.get("parent", 0)
         assert pid not in self.processes
-        if not self.same_tick or (pid, self._clock) in self._identities:
+        if not self.same_tick or (pid, parent, self._clock) in self._identities:
             self.go_on(self.pace_ms)
-        while (pid, self._clock) in self._identities:
+        while (pid, parent, self._clock) in self._identities:
             self._clock += 1
         self.same_tick = False
-        self._identities.add((pid, self._clock))
+        self._identities.add((pid, parent, self._clock))
         process = FakeProcess(pid, self._clock, **kwargs)
         self.processes[pid] = process
         return process
