@@ -48,8 +48,10 @@ ballast service status
 ballast mcp config --client claude-code --url http://127.0.0.1:7433 --no-token   # or codex, cursor, generic
 ```
 
-Leave out `--no-token` once you have set tokens. Without `--url` the entry is for the daemon
-that `BALLAST_URL` names, if that is set.
+Without `--url` the entry is for the daemon that `BALLAST_URL` names, if that is set. Once
+you have set tokens, replace `--no-token` as
+[the guide](https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md#3-connect-an-agent)
+says.
 
 `init --detect` sets `cgroup_parent = "auto"` when systemd user delegation is
 available. `ballast service install` writes a user unit to

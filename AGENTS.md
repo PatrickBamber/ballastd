@@ -67,7 +67,7 @@ All must pass with zero warnings before committing. Verification runbook:
 - Every request/config/tool-argument model forbids unknown fields (HTTP 422 / MCP `isError`).
 - Never bind a non-loopback address without bearer tokens (`ensure_bind_allowed`, exit 2).
 - Tokens: ≥16 chars, compared with `hmac.compare_digest` against all tokens; `mutate` ⊇ `read`.
-- `serve --uds PATH` holds `PATH.lock`, which records the socket it made (inode, mtime). After a
+- `serve --uds PATH` holds `PATH.lock`, which records the socket it made (inode, mtime); a file with anything else in it is never written to. After a
   crash only that socket is replaced; a stop removes it in `_Server.shutdown` (uvicorn then raises
   SIGTERM again, so nothing after `serve` runs). Never decide from a list of the system that a socket is unused.
 - Memory is credited back only after *verified* release (driver + cgroup drained + fresh sweep).
@@ -193,7 +193,7 @@ All must pass with zero warnings before committing. Verification runbook:
   taken after its end was judged. A join notice dates a ghost by the PID's present
   holder only if it was read before that one was looked up, or while it is held. Whoever the job names
   (`JobScope.pids`, the only caller of `job_pids` for a job of ours) is treated like one that joined; a report that a PID
-  ended in the job, as far as it came before a mark put into the port when the present holder was held (`_Member.succeeds`), or a known PID that the job no longer names, means an earlier holder, so a successor whose own notice was lost does not pass for it. Nothing is
+  ended in the job, as far as it came before a mark put into the port as soon as the present holder was seen in the job (`_Past`), or a known PID that the job no longer names, means an earlier holder, so a successor whose own notice was lost does not pass for it. Nothing is
   concluded before the port has no more to tell. Every new process on a list is inspected right after the
   list was taken (`JobScope._survey`), each behind a mark in the port (`Kernel32.mark`) that tells
   which notices came before, whenever they are read. A `_Sight` keeps what was seen and the open handle until the list
