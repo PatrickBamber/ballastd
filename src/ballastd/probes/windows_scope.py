@@ -606,13 +606,13 @@ class JobScope:
             if not self._holds(entry) or self._may_bear(entry.pid):
                 children[entry.parent].append(entry)
         listed = {entry.pid for entry in listing.processes}
-        ghosts = listing.ghosts.keys() | listing.passing.keys()
         ahead: deque[tuple[int, float]] = deque()
         for parent in children:
             if parent in self.members:
                 bears = self.members[parent].trusted
             else:
-                bears = parent in ghosts and parent not in listed and parent not in self._foreign
+                ghost = parent in listing.ghosts or parent in listing.passing
+                bears = ghost and parent not in listed and parent not in self._foreign
             if bears:
                 ahead.append((parent, -math.inf))
         born: set[ProcessEntry] = set()
