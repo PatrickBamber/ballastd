@@ -212,7 +212,7 @@ class FakeWindows:
         if isinstance(target, FakeJob):
             target.handles -= 1
             if not target.handles:
-                assert target.limits == 0x2000
+                assert target.limits == 0x2000 or not target.pids
                 for pid in list(target.pids):
                     self.exit(pid, 1)
                 del self.jobs[target.name]

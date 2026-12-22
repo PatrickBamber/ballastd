@@ -169,13 +169,16 @@ class WindowsJobProbe:
             try:
                 self.api.assign(job, self.api.current_process())
             except OSError:
-                self.api.close(job)
+                self.api.discard(job)
                 raise
             self._guard = job
 
     def create(self, scope: str) -> None:
         """Create the scope's job. :class:`OSError` if it cannot be, or already exists."""
         with self._lock:
+            held = self._scopes.get(scope)
+            if held is not None and held.closing:
+                self._drop(scope, held)
             if scope in self._scopes:
                 raise FileExistsError(f"job object for {scope} already exists")
             self._scopes[scope] = JobScope.create(self.api, scope, job_name(scope))
@@ -193,7 +196,7 @@ class WindowsJobProbe:
             yield opened
         finally:
             if opened is not None:
-                self.api.close(opened)
+                self.api.discard(opened)
 
     def adopt(self, scope: str, pid: int) -> ProcessIdentity:
         """Put a process that has not run yet into the scope's job and identify it."""
@@ -252,8 +255,12 @@ class WindowsJobProbe:
                 raise ProbeError(f"{scope} is {state.value}; refusing to remove it")
             if held is not None:
                 with _inspecting(f"the job object of {scope}"):
-                    held.close()
-                del self._scopes[scope]
+                    self._drop(scope, held)
+
+    def _drop(self, scope: str, held: JobScope) -> None:
+        """Close a scope found empty; only then is it forgotten."""
+        held.close()
+        del self._scopes[scope]
 
     def scope_state(self, cgroup_path: str) -> ScopeState:
         """A breached scope stays populated: whether it is empty cannot be known.

@@ -12,7 +12,7 @@ from __future__ import annotations
 import ctypes
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -309,7 +309,7 @@ _NTDLL: Final[_Prototypes] = (
 class Kernel32:
     """Typed calls into ``kernel32.dll``, and ``ntdll.dll`` for what only that can tell.
 
-    Handles are plain integers owned by the caller.
+    Handles are plain integers owned by the caller, until it closes or discards them.
     """
 
     def __init__(
@@ -321,6 +321,8 @@ class Kernel32:
         self._error = error
         self._libraries: dict[str, Any] = {}
         self._lock = threading.Lock()
+        self._discarded: list[int] = []
+        self._discarding = threading.Lock()
 
     def _bind(self, dll: str, prototypes: _Prototypes) -> Any:
         with self._lock:
@@ -354,7 +356,24 @@ class Kernel32:
         return result
 
     def close(self, handle: int) -> None:
+        """Close a handle. If that fails, the caller still owns it."""
         self._check(self._dll.CloseHandle(handle), "CloseHandle")
+
+    def discard(self, handle: int) -> None:
+        """Close a handle that has no other owner, now or as soon as Windows lets us.
+
+        One that cannot be closed is kept here and tried again whenever another one is
+        discarded or a job is created or opened, so the name of a job is not taken forever.
+        """
+        self._sweep(handle)
+
+    def _sweep(self, *handles: int) -> None:
+        with self._discarding:
+            self._discarded += handles
+            for handle in tuple(self._discarded):
+                with suppress(Win32Error):
+                    self.close(handle)
+                    self._discarded.remove(handle)
 
     def physical_memory(self) -> PhysicalMemory:
         status = MemoryStatusEx()
@@ -375,11 +394,12 @@ class Kernel32:
 
         Raises :class:`FileExistsError` if a job of that name already exists.
         """
+        self._sweep()
         dll = self._dll
         clear_last_error()
         handle = int(self._check(dll.CreateJobObjectW(None, name), "CreateJobObjectW"))
         if self._error() == ERROR_ALREADY_EXISTS:
-            self.close(handle)
+            self.discard(handle)
             raise FileExistsError(f"job object {name} already exists")
         limits = ExtendedLimitInformation()
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -391,12 +411,13 @@ class Kernel32:
                 "SetInformationJobObject",
             )
         except OSError:
-            self.close(handle)
+            self.discard(handle)
             raise
         return handle
 
     def open_job(self, name: str) -> int | None:
         """An existing job by name; ``None`` only if there verifiably is none."""
+        self._sweep()
         handle = self._dll.OpenJobObjectW(JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE, False, name)
         if handle:
             return int(handle)
@@ -512,7 +533,7 @@ class Kernel32:
             yield handle
         finally:
             if handle is not None:
-                self.close(handle)
+                self.discard(handle)
 
     def created_at(self, process: int) -> int:
         """Creation time in 100 ns units since 1601: with the PID, one process instance."""
@@ -602,7 +623,7 @@ class Kernel32:
             if (code := self._error()) != ERROR_NO_MORE_FILES:
                 raise Win32Error("Thread32Next", code)
         finally:
-            self.close(int(snapshot))
+            self.discard(int(snapshot))
 
     def resume(self, pid: int) -> None:
         """Start a process created with :data:`CREATE_SUSPENDED`."""
@@ -621,7 +642,7 @@ class Kernel32:
                 raise Win32Error("ResumeThread", self._error())
             return previous > 0
         finally:
-            self.close(thread)
+            self.discard(int(thread))
 
     def ctrl_break(self, group: int) -> None:
         """Send Ctrl+Break to a console process group (its leader must still be alive)."""
