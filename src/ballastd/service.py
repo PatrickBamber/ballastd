@@ -25,6 +25,7 @@ daemon then moves itself into the ``supervisor`` leaf (see
 
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import re
@@ -39,6 +40,8 @@ from typing import Any, Literal, NamedTuple
 
 from ballastd import __version__, hostos
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed
+from ballastd.api.schemas import DrainResponse
+from ballastd.client import BallastClient
 from ballastd.clientconf import Connection, resolve_installed, user_config_dir
 from ballastd.delegation import SERVICE_UNIT, SUPERVISOR_LEAF
 from ballastd.envfile import TOKEN_ENV_DEFAULTS, read_env_file
@@ -56,6 +59,7 @@ __all__ = [
     "ServicePaths",
     "ServiceReport",
     "ServiceSpec",
+    "drain_daemon",
     "exec_start",
     "has_dot_components",
     "install",
@@ -892,6 +896,29 @@ def installed_connection(
         warn=warn,
     )
     return connection, int(pid)
+
+
+def drain_daemon(client: BallastClient, pid: int | None = None) -> DrainResponse:
+    """Drain and close the daemon, but if ``pid`` is known, only the one with that process ID.
+
+    It is asked for that before it gets a token, and with the drain again, as another one can
+    have the address by then. :class:`ConfigError` unless it is that one and says how the
+    drain went.
+    """
+    body: dict[str, Any] = {"close": True}
+    if pid is not None:
+        health = client.without_token().call("GET", f"/health?pid={pid}")
+        if not isinstance(health, dict) or health.get("pid_matches") is not True:
+            raise ConfigError(
+                "what listens where the service's config says is not the daemon that the service "
+                "runs, or is older than this command (`ballast service install` restarts it)"
+            )
+        body["expected_pid"] = pid
+    answer = client.call("POST", "/drain", body)
+    try:
+        return DrainResponse.model_validate_json(json.dumps(answer))
+    except ValueError:
+        raise ConfigError("the daemon did not answer like one that drains") from None
 
 
 def uninstall_preflight(

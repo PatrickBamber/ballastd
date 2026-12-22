@@ -650,19 +650,23 @@ def test_a_server_too_busy_to_answer_does_not_hold_up_the_start(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
+@pytest.mark.parametrize("call", ["_answers", "_read_record"])
 def test_a_file_put_in_the_place_of_a_stale_socket_stays(
-    uds_settings: ServerSettings, monkeypatch: pytest.MonkeyPatch
+    uds_settings: ServerSettings, monkeypatch: pytest.MonkeyPatch, call: str
 ) -> None:
     path = uds_settings.uds
     assert path is not None
     crash(bind_sockets(uds_settings))
 
-    def replace(_: Path) -> bool:
-        path.unlink()
-        path.write_text("notes")
-        return False
+    really = getattr(server, call)
 
-    monkeypatch.setattr(server, "_answers", replace)
+    def replace(about: Any) -> Any:
+        if path.is_socket():
+            path.unlink()
+            path.write_text("notes")
+        return really(about)
+
+    monkeypatch.setattr(server, call, replace)
     with pytest.raises(ConfigError):
         bind_sockets(uds_settings)
     assert path.read_text() == "notes"
@@ -731,6 +735,9 @@ def test_a_socket_that_could_not_be_made_or_recorded_leaves_nothing_behind(
 
 def test_a_drain_meant_for_another_process_does_nothing(tmp_path: Path) -> None:
     async def scenario(c: AsgiClient) -> None:
+        for pid, matches in ((os.getpid(), True), (os.getpid() + 1, False)):
+            health = await c.request("GET", f"/health?pid={pid}")
+            assert health.data["pid_matches"] is matches
         body = {"close": True, "expected_pid": os.getpid() + 1}
         refused = await c.request("POST", "/drain", body)
         assert refused.status == 409
