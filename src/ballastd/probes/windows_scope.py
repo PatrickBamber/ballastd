@@ -661,7 +661,8 @@ class JobScope:
 
         A process that is not in the job was outside only if it is running after that. If the
         PID belongs to another process of the job by now, one notice is about that one. If
-        that one has ended, too, and may have been in the job or not, nothing follows. If it is
+        that one has ended, too, and may have been in the job or not, nothing follows, but that
+        the listed one has ended is certain then, whichever of them was found. If it is
         a member, that is known: two processes held at once never have the same PID.
         """
         if sight.handle is None:
@@ -682,7 +683,9 @@ class JobScope:
                 self._joined.add(entry.pid)
             else:
                 sight.place = _OUTSIDE if self.api.running(sight.handle) else _ENDED
-        if self._identify(entry.pid, sight.handle) != entry:
+        if sight.place == _ENDED:
+            sight.verdict = _ENDED
+        elif self._identify(entry.pid, sight.handle) != entry:
             if sight.place == _INSIDE:
                 self._mark(partial(self._count, listing, entry, sight, others=1))
             sight.verdict = _ENDED

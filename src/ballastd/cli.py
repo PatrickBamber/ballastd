@@ -201,6 +201,7 @@ def _resolve_client(
     as_json: bool = False,
     config_dir: Path | None = None,
     token_env: str | None = None,
+    no_token: bool = False,
 ) -> BallastClient:
     conn = resolve_connection(
         role,
@@ -211,7 +212,8 @@ def _resolve_client(
         warn=_warn,
         config_dir=config_dir,
     )
-    return _make_client(conn.url, conn.uds, conn.token, timeout, as_json=as_json)
+    chosen = None if no_token else conn.token
+    return _make_client(conn.url, conn.uds, chosen, timeout, as_json=as_json)
 
 
 def client_options(role: Role) -> Callable[[_F], _F]:
@@ -1692,6 +1694,7 @@ def calibrate(
     "if it is unset or empty, the usual mutate-role resolution applies, except that a name "
     "of your own never gives the tokens of other variables to another daemon).",
 )
+@click.option("--no-token", is_flag=True, help="Send no token, whatever the environment has.")
 @click.option(
     "--host", default="127.0.0.1", show_default=True, help="streamable-http bind address."
 )
@@ -1704,6 +1707,7 @@ def mcp(
     uds: str | None,
     token: str | None,
     token_env: str | None,
+    no_token: bool,
     timeout: float,
     host: str,
     port: int,
@@ -1721,7 +1725,11 @@ def mcp(
         return  # e.g. `mcp config`: needs no daemon client
     if token_env is not None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", token_env) is None:
         _fail(EXIT_INVALID, "invalid_argument", f"invalid --token-env {token_env!r}")
-    client = _resolve_client("mutate", url, uds, token, timeout, token_env=token_env)
+    if no_token and (token is not None or token_env is not None):
+        _fail(EXIT_INVALID, "invalid_argument", "--no-token excludes --token and --token-env")
+    client = _resolve_client(
+        "mutate", url, uds, token, timeout, token_env=token_env, no_token=no_token
+    )
     from ballastd.mcp.backends import RemoteBackend  # noqa: PLC0415
     from ballastd.mcp.server import McpServer  # noqa: PLC0415
     from ballastd.mcp.transports import create_mcp_app, run_stdio  # noqa: PLC0415

@@ -68,7 +68,7 @@ ballast mcp config --client claude-code     # or codex, cursor, generic
 
 This prints an entry to paste into the client. It names the environment variable
 `BALLASTD_TOKEN` for a token but never contains one. If your daemon has no tokens,
-you can add `--no-token`. Plugins are described in [PLUGINS.md](PLUGINS.md).
+add `--no-token`, so that none meant for another daemon is sent. Plugins are described in [PLUGINS.md](PLUGINS.md).
 
 ## 4. Choose who can reach it
 
