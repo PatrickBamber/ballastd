@@ -35,7 +35,7 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from ballastd import __version__, hostos
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed
@@ -237,6 +237,17 @@ def service_paths(
 _HOST_RE = re.compile(r"[A-Za-z0-9.:\[\]_-]+")
 
 
+class TokenFile(NamedTuple):
+    """Where a service gets its bearer tokens from.
+
+    Without a required one it does not start. An optional one may be missing: the daemon
+    then runs without tokens. launchd services cannot have an optional one.
+    """
+
+    path: Path
+    required: bool
+
+
 @dataclass(frozen=True, slots=True)
 class ServiceSpec:
     platform: Platform
@@ -244,8 +255,10 @@ class ServiceSpec:
     executable: Path
     config: Path
     env_file: Path | None = None
-    """Bearer-token file, never rendered inline: systemd ``EnvironmentFile=-`` (optional);
+    """Bearer-token file, never rendered inline: systemd ``EnvironmentFile=``;
     launchd ``serve --env-file`` in ``ProgramArguments`` (required to exist at start)."""
+    env_file_required: bool = False
+    """systemd: without the file the service does not start (no ``-`` before the path)."""
     log_dir: Path | None = None
     host: str | None = None
     port: int | None = None
@@ -372,9 +385,10 @@ def render_systemd_unit(spec: ServiceSpec) -> str:
         "KillMode=process",
     ]
     if spec.env_file is not None:
+        need, dash = ("Required", "") if spec.env_file_required else ("Optional", "-")
         lines += [
-            "# Optional; e.g. BALLASTD_MUTATE_TOKEN=... (keep it mode 0600).",
-            f"{_ENV_FILE_DIRECTIVE}-{_systemd_path(spec.env_file)}",
+            f"# {need}; e.g. BALLASTD_MUTATE_TOKEN=... (keep it mode 0600).",
+            f"{_ENV_FILE_DIRECTIVE}{dash}{_systemd_path(spec.env_file)}",
         ]
     lines += [f"Environment={_systemd_env(k, v)}" for k, v in sorted(spec.environment.items())]
     lines += [
@@ -476,10 +490,11 @@ def _is_ours(platform: Platform, data: bytes) -> bool:
     return isinstance(loaded, dict) and loaded.get("Label") == LAUNCHD_LABEL
 
 
-def installed_env_file(platform: Platform, path: Path) -> Path | None:
+def installed_env_file(platform: Platform, path: Path) -> TokenFile | None:
     """The token file named by the unit or plist ``ballast service install`` wrote before.
 
-    :class:`ServiceError` if that cannot be read: nobody may conclude that there is none.
+    :class:`ServiceError` if that cannot be read, or if somebody added a second one: nobody
+    may conclude that there is none, or leave one out.
     """
     try:
         data = path.read_bytes()
@@ -493,13 +508,24 @@ def installed_env_file(platform: Platform, path: Path) -> Path | None:
     if not _is_ours(platform, data):
         return None
     if platform == "systemd":
-        for line in data.split(b"\n"):
-            if line.startswith(_ENV_FILE_DIRECTIVE.encode()):
-                named = line.removeprefix(_ENV_FILE_DIRECTIVE.encode()).removeprefix(b"-")
-                return Path(os.fsdecode(named).replace("%%", "%"))
-        return None
+        directive = _ENV_FILE_DIRECTIVE.encode()
+        named = [
+            os.fsdecode(line.removeprefix(directive)).replace("%%", "%")
+            for line in data.split(b"\n")
+            if line.startswith(directive)
+        ]
+        if len(named) > 1:
+            raise ServiceError(
+                f"{path} names several token files; name the one to use with --env-file",
+                invalid=True,
+            )
+        return next(
+            (TokenFile(Path(n.removeprefix("-")), not n.startswith("-")) for n in named), None
+        )
     argv = plistlib.loads(data).get("ProgramArguments", [])
-    return Path(argv[argv.index("--env-file") + 1]) if "--env-file" in argv[:-1] else None
+    if "--env-file" not in argv[:-1]:
+        return None
+    return TokenFile(Path(argv[argv.index("--env-file") + 1]), required=True)
 
 
 # -- operations ------------------------------------------------------------------------
@@ -644,8 +670,9 @@ def install(
     else:
         _register_launchd(spec, path, run, uid, enable=enable, start=start)
     if spec.env_file is not None and spec.platform == "systemd":
+        need = "required, or it does not start" if spec.env_file_required else "optional"
         report.notes.append(
-            f"bearer tokens (optional): put BALLASTD_READ_TOKEN / BALLASTD_MUTATE_TOKEN in "
+            f"bearer tokens ({need}): put BALLASTD_READ_TOKEN / BALLASTD_MUTATE_TOKEN in "
             f"{spec.env_file} (mode 0600)"
         )
     elif spec.env_file is not None:
