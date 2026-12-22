@@ -2653,6 +2653,36 @@ def test_the_rest_of_the_list_is_inspected_if_the_port_neither_takes_a_mark_nor_
     breached(driver, process)
 
 
+def test_a_backlog_makes_no_look_slower_than_the_one_before(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Everyone in it is written off once, not each time the job is asked."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    for _ in range(400):
+        host.vanish(host.fork(process.pid).pid)
+    monkeypatch.setattr("ballastd.probes.windows_scope._BUDGET", 40)
+    calls: list[int] = []
+
+    def count(_frame: Any, event: str, _arg: Any) -> None:
+        calls[-1] += event == "call"
+
+    for _ in range(40):
+        calls.append(0)
+        sys.setprofile(count)
+        try:
+            driver.is_drained(process)
+        except DriverError:
+            continue
+        else:
+            break
+        finally:
+            sys.setprofile(None)
+    assert len(calls) > 20
+    assert max(calls[2:-1]) <= 1.5 * min(calls[2:-1])
+    healthy(host, driver, process)
+
+
 def test_marks_that_fail_do_not_read_more_notices_than_allowed(
     host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
