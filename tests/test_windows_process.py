@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -537,6 +538,136 @@ def test_an_endless_chain_of_escapes_is_not_a_release(
         driver.is_drained(process)
 
 
+def after_the_process_list(
+    host: FakeWindows,
+    monkeypatch: pytest.MonkeyPatch,
+    before: Callable[[], object],
+    after: Callable[[], object],
+) -> None:
+    """Let something happen right before and right after the next process list is taken."""
+    parents = host.api.process_parents
+
+    def racing() -> dict[int, int]:
+        monkeypatch.setattr(host.api, "process_parents", parents)
+        before()
+        seen = parents()
+        after()
+        return seen
+
+    monkeypatch.setattr(host.api, "process_parents", racing)
+
+
+@pytest.mark.parametrize("assignable", [False, True])
+def test_a_stray_that_ends_before_it_is_opened_is_a_breach(
+    host: FakeWindows,
+    driver: WindowsProcessDriver,
+    monkeypatch: pytest.MonkeyPatch,
+    assignable: bool,
+) -> None:
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid, escapes=True)
+    grandchild = host.fork(child.pid, escapes=True, unassignable=not assignable)
+    host.exit(process.pid)
+    after_the_process_list(host, monkeypatch, lambda: None, lambda: host.vanish(child.pid))
+    assert not driver.is_drained(process)
+    breached(driver, process)
+    assert grandchild.exit_code == (1 if assignable else None)
+
+
+def test_a_vanished_stray_is_a_breach_even_if_nothing_else_is_seen(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid, escapes=True)
+    between = host.fork(child.pid, escapes=True)
+    unseen = host.fork(between.pid, escapes=True)
+    host.vanish(between.pid)
+    host.exit(process.pid)
+    after_the_process_list(host, monkeypatch, lambda: None, lambda: host.vanish(child.pid))
+    breached(driver, process)
+    assert unseen.exit_code is None
+
+
+def test_short_lived_children_in_the_job_are_no_breach(
+    host: FakeWindows,
+    driver: WindowsProcessDriver,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    process = driver.launch("w1", SPEC)
+    children: list[Any] = []
+
+    def end_two() -> None:
+        for child in children[:2]:
+            host.vanish(child.pid)
+
+    after_the_process_list(
+        host,
+        monkeypatch,
+        lambda: children.extend(host.fork(process.pid) for _ in range(3)),
+        end_two,
+    )
+    assert not driver.is_drained(process)
+    driver.kill(process)
+    assert driver.is_drained(process)
+    driver.finalize(process)
+    assert not host.open_handles()
+    assert not caplog.records
+
+
+def test_a_vanished_stray_is_not_mistaken_for_a_child_in_the_job(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stray = host.fork(process.pid, escapes=True)
+    after_the_process_list(
+        host,
+        monkeypatch,
+        lambda: host.fork(process.pid),
+        lambda: host.vanish(stray.pid),
+    )
+    assert not driver.is_drained(process)
+    breached(driver, process)
+
+
+def test_an_escaped_child_of_a_process_that_just_left_the_job_is_found(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = driver.launch("w1", SPEC)
+    worker = host.fork(process.pid)
+    child = host.fork(worker.pid, escapes=True)
+    listed = host.api.job_pids
+
+    def racing(job: int) -> tuple[int, ...]:
+        monkeypatch.setattr(host.api, "job_pids", listed)
+        pids = listed(job)
+        host.vanish(worker.pid)
+        return pids
+
+    monkeypatch.setattr(host.api, "job_pids", racing)
+    assert not driver.is_drained(process)
+    assert child.pid in host.jobs[job_name(process.cgroup_path)].pids
+
+
+@pytest.mark.parametrize("step", ["GetProcessTimes", "IsProcessInJob"])
+@pytest.mark.parametrize("escapes", [False, True])
+def test_failed_looks_leak_no_handles(
+    host: FakeWindows, driver: WindowsProcessDriver, step: str, escapes: bool
+) -> None:
+    process = driver.launch("w1", SPEC)
+    host.fork(process.pid, escapes=escapes)
+    host.fail[step] = 31
+    counts = []
+    for _ in range(4):
+        with suppress(DriverError):
+            assert not driver.is_drained(process)
+        counts.append(len(host.open_handles()))
+    assert len(set(counts)) == 1
+    host.fail.clear()
+    host.exit(process.pid)
+    assert not driver.is_drained(process)
+
+
 def test_finalize_reaps_the_child_of_a_job_that_is_already_closed(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
@@ -959,6 +1090,9 @@ def test_real_job_contains_measures_and_ends_the_tree(
     scope = process.cgroup_path
     assert process.pid in pids
     assert len(pids) >= 2
+    job = real.jobs._scopes[scope].job
+    assert real.jobs.api.job_total(job) >= len(pids)
+    assert real.jobs._scopes[scope].breach is None
     assert {real.jobs.group_of_pid(pid) for pid in pids} == {scope}
     assert real.jobs.group_of_pid(os.getpid()) == UNMANAGED_GROUP
     _until(lambda: real.jobs.read_workload_usage("w1", scope).usage["host"] >= 64 * 2**20)
