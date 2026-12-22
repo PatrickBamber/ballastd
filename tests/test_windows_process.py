@@ -2451,6 +2451,39 @@ def test_the_notice_of_a_process_is_not_taken_for_that_of_the_next_with_its_pid(
     assert child.exit_code is None
 
 
+@pytest.mark.parametrize("named", [False, True])
+def test_a_process_the_job_no_longer_names_has_ended_whoever_joins_with_its_pid(
+    host: FakeWindows, driver: WindowsProcessDriver, named: bool
+) -> None:
+    """The port never reports that it did, and says of only one of the two that it joined."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    worker = host.fork(process.pid)
+    child = host.fork(worker.pid, escapes=True)
+    if named:
+        port.queue.clear()
+    fail_once(host, "GetQueuedCompletionStatus" if named else "OpenProcess")
+    with pytest.raises(DriverError, match="error 31"):
+        driver.is_drained(process)
+    host.fail.clear()
+    host.vanish(worker.pid)
+    port.queue.clear()
+
+    def reuse() -> None:
+        host.fork(process.pid, pid=worker.pid)
+        if not named:
+            port.queue.clear()
+
+    during(host, "GetQueuedCompletionStatus", reuse)
+    assert not driver.is_drained(process)
+    host.exit(worker.pid)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert child.exit_code is None
+
+
 def test_a_process_that_was_only_reported_to_have_ended_was_in_the_job(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
@@ -2583,6 +2616,44 @@ def test_pids_taken_over_by_processes_closed_to_us_are_settled_with_one_question
     host.calls.clear()
     assert not driver.is_drained(process)
     assert host.calls.count("QueryInformationJobObject") <= 8
+    healthy(host, driver, process)
+
+
+def test_a_look_that_runs_out_of_its_allowance_gets_past_pids_it_may_not_open(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    for _ in range(50):
+        worker = host.fork(process.pid)
+        host.vanish(worker.pid)
+        host.spawn(parent=4, pid=worker.pid, denied=True)
+    monkeypatch.setattr("ballastd.probes.windows_scope._BUDGET", 20)
+    for _ in range(12):
+        with suppress(DriverError):
+            driver.is_drained(process)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+@pytest.mark.parametrize("seconds", [0, 60])
+def test_a_launch_that_fails_before_the_first_list_touches_no_stranger(
+    host: FakeWindows, driver: WindowsProcessDriver, seconds: int
+) -> None:
+    """A stranger's child, whose parent's PID the workload got, seems to be its child."""
+    other = host.spawn(parent=4)
+    stranger = host.fork(other.pid)
+    host.vanish(other.pid)
+    host.next_pid = other.pid
+    host.set_back(seconds)
+    host.pace_ms = 1
+    fail_once(host, "NtQuerySystemInformation")
+    with pytest.raises(DriverError):
+        driver.launch("w1", SPEC)
+    host.next_pid = stranger.pid + 4
+    assert stranger.exit_code is None
+    assert driver.reclaim_scope("w1")
+    process = driver.launch("w1", SPEC)
     healthy(host, driver, process)
 
 

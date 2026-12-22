@@ -61,9 +61,10 @@ What Windows does not reveal, and this cannot tell:
 * Windows does not guarantee to deliver job notifications (it can run out of kernel
   memory). A lost one, or one that arrives only after its process was inspected, can breach a
   scope needlessly: it could as well be about a later process with that PID. An escaped
-  process can be hidden only if its parent joined and ended between two looks, the notice
-  that it ended was lost, and so was that it joined, or that the next process of the job
-  with its PID did.
+  process can be hidden only if its parent joined and ended before it could be held, the
+  notice that it ended was lost, and so was that it joined, or that the next process of the
+  job with its PID did. Even that is noticed if the job was asked after the first became
+  known to us, and before the next one joined.
 * A child that escapes within the same tick of the clock as its parent was created, or while
   the clock is set back, breaches the scope, although it is one of ours, unless its parent
   is on an earlier list. A setback of 50 ms or less cannot be told from a coarse clock. If a
@@ -166,7 +167,7 @@ class _Reported:
 
     notices: int = 0
     ended: bool = False
-    """Whether one of them was reported to have ended."""
+    """Whether one of them has certainly ended, by the port or the job."""
 
 
 @dataclass(slots=True, eq=False)
@@ -345,15 +346,17 @@ class JobScope:
     def adopt(self, pid: int) -> _Member:
         """Hold the workload's first process, which has not run yet, before it is assigned.
 
-        So all others there are now, and what they start, are strangers.
+        So all others there are now, and what they start, are strangers. It is no member until
+        that is known, or a failure here would let them pass for its children.
         """
         handle = self.api.open_process(pid, manage=True)
         if handle is None:
             raise ProbeError(f"process {pid} is gone")
         self._retired.append(handle)
-        member = self._hold(pid, inside=False)
         clock = self._read_clock(_Clock())
-        self._conclude(self.api.processes(), clock, frozenset())
+        processes = self.api.processes()
+        member = self._hold(pid, inside=False)
+        self._conclude(processes, clock, frozenset())
         return member
 
     def enter(self, pid: int) -> None:
@@ -418,8 +421,14 @@ class JobScope:
         return clock
 
     def _ask(self) -> frozenset[int]:
-        """Who is in the job. Whoever is named is ours, even if the port never reports it."""
+        """Who is in the job. Whoever is named is ours, even if the port never reports it.
+
+        Whoever was named or reported before and is not named now has ended, even if the port
+        never reports that either, so whoever has the PID later is another process.
+        """
         named = frozenset(self.api.job_pids(self.job))
+        for pid in self._joined.keys() - named:
+            self._joined[pid].ended = True
         for pid in named - self.members.keys():
             self._joined.setdefault(pid, _Reported())
         return named
@@ -584,21 +593,29 @@ class JobScope:
     def _settle(self, ghosts: _Ghosts) -> None:
         """Hold everyone who joined, or add their ghosts.
 
-        A process that may not be opened is none of the job, or else this fails. The job is
-        asked for all of them at once: whoever had such a PID in the job has ended if it is
-        not named.
+        A process that may not be opened is none of the job, or else this fails.
         """
         refused: dict[int, Win32Error] = {}
-        for pid in tuple(self._joined):
-            self._spend()
-            try:
-                self._take_in(pid, ghosts)
-            except Win32Error as exc:
-                if not denied(exc):
-                    raise
-                refused[pid] = exc
-        if not refused:
-            return
+        try:
+            for pid in tuple(self._joined):
+                self._spend()
+                try:
+                    self._take_in(pid, ghosts)
+                except Win32Error as exc:
+                    if not denied(exc):
+                        raise
+                    refused[pid] = exc
+        finally:
+            if refused:
+                self._write_off(refused, ghosts)
+
+    def _write_off(self, refused: dict[int, Win32Error], ghosts: _Ghosts) -> None:
+        """Add the ghosts of those whose PID belongs to a process that may not be opened.
+
+        The job is asked for all of them at once: whoever had such a PID in the job has ended
+        if it is not named. This is done even if the look fails, or it might never get
+        beyond them.
+        """
         inside = self._ask()
         for pid in refused.keys() - inside:
             ghosts[pid] = math.inf
