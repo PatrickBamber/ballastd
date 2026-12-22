@@ -143,7 +143,8 @@ All must pass with zero warnings before committing. Verification runbook:
   and `WindowsProcessDriver.launch` refuse the `process` driver on it, and a child that did not
   inherit the guard job fails its launch. For packaged workloads `scope_state` and `terminate`
   first capture descendants by parent PID (an open handle to each member keeps PIDs from being
-  reused); one that cannot be captured is an error, never a release. Memory is credited back only when the job is empty or gone. Boot ids include the hashed
+  reused); one that cannot be captured breaches the scope for good (`_Scope.breach`): it stays
+  `POPULATED` and is never removed, even after that process has ended, without failing sweeps. Memory is credited back only when the job is empty or gone. Boot ids include the hashed
   `MachineGuid`; without one there is no boot id. A LUID belongs to one card only, and GPU indices
   count inactive cards too, so no card takes another one's number. Per-process VRAM is PDH `Local Usage`, else `Dedicated Usage`; a card
   whose figures cannot be told apart fails the sweep instead of reading as 0 (only `init` and

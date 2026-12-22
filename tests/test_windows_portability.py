@@ -118,6 +118,7 @@ sys.modules["msvcrt"] = types.SimpleNamespace(
 del signal.SIGKILL
 del socket.AF_UNIX
 sys.platform = "win32"
+sys.base_prefix = "C:\\Python312"
 _which = shutil.which
 
 
@@ -224,6 +225,12 @@ results["module_imports"] = imports
 results["leaked_posix_modules"] = sorted(BLOCKED & set(sys.modules))
 print("@@RESULTS@@" + json.dumps(results))
 """
+
+
+@pytest.fixture(autouse=True)
+def ordinary_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The simulated host has a Python from python.org, whichever one runs the tests."""
+    monkeypatch.setattr(sys, "base_prefix", "C:\\Python312")
 
 
 @pytest.fixture(scope="module")
@@ -681,7 +688,9 @@ def test_packaged_python_is_recognised(
 
 
 @pytest.fixture
-def store_python(windows_host: None, monkeypatch: pytest.MonkeyPatch) -> None:
+def store_python(
+    windows_host: None, ordinary_python: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(sys, "base_prefix", STORE_PREFIX)
 
 
@@ -723,6 +732,7 @@ def test_doctor_rejects_store_python_for_real_workloads(
 
 
 def test_doctor_does_not_mention_other_pythons() -> None:
+    assert not hostos.is_packaged_windows_python()
     assert "python" not in {c.name for c in run_doctor(_native(), system="win32").checks}
 
 
