@@ -187,7 +187,7 @@ All must pass with zero warnings before committing. Verification runbook:
   taken after its end was judged. A join notice dates a ghost by the PID's present
   holder only if it was read before that one was looked up, or while it is held. Whoever the job names
   (`JobScope.pids`, the only caller of `job_pids` for a job of ours) is treated like one that joined; a report that a PID
-  ended in the job, before all about earlier holders was read (`_Member.alone`), or a known PID that the job no longer names, means an earlier holder, so a successor whose own notice was lost does not pass for it. Nothing is
+  ended in the job, as far as it came before a mark put into the port when the present holder was held (`_Member.succeeds`), or a known PID that the job no longer names, means an earlier holder, so a successor whose own notice was lost does not pass for it. Nothing is
   concluded before the port has no more to tell. Every new process on a list is inspected right after the
   list was taken (`JobScope._survey`), each behind a mark in the port (`Kernel32.mark`) that tells
   which notices came before, whenever they are read. A `_Sight` keeps what was seen and the open handle until the list
@@ -195,7 +195,8 @@ All must pass with zero warnings before committing. Verification runbook:
   ended is excused only if its PID was reported before its mark *and* a ghost with its PID remains to find what it
   started (`_Listing.excuses`). A look takes at most `_ROUNDS` rounds and `_BUDGET` notices and lookups of reported
   PIDs, then fails and keeps what it learned; all other work is done once per listed process, and none may grow
-  faster than linearly, as it runs under the probe's lock. Known strangers and what they start stay strangers. A handle
+  faster than linearly, as it runs under the probe's lock. Known strangers and what they start stay strangers. A process that has ended stays held
+  (`JobScope._dead`) until a list does not show it: no other one then has its PID, so it is struck off the list for sure. A handle
   leaves `JobScope` only once `CloseHandle` succeeded, a scope leaves the probe only once its job is closed;
   handles without another owner go to `Kernel32.discard`, which keeps trying. A scope is empty
   only if its job was empty and every member had ended *before* the list was taken. Memory is
