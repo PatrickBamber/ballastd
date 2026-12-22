@@ -824,7 +824,7 @@ def test_an_installed_service_keeps_its_token_file(home: Path, platform: svc.Pla
         svc.write_atomic(paths.unit, printed.output.encode())
         return svc.installed_env_file(platform, paths.unit)
 
-    custom = home / "100% mine.env"
+    custom = home / "100% mine\u2028.env"
     assert svc.installed_env_file(platform, paths.unit) is None
     assert install("--env-file", str(custom)) == custom
     assert install() == custom
@@ -833,6 +833,34 @@ def test_an_installed_service_keeps_its_token_file(home: Path, platform: svc.Pla
     assert install() == custom
     assert install("--env-file", str(paths.env_file)) == paths.env_file
     assert install() == paths.env_file
+
+
+@pytest.mark.parametrize("platform", ["systemd", "launchd"])
+def test_an_installed_service_that_cannot_be_read_is_not_replaced(
+    home: Path, monkeypatch: pytest.MonkeyPatch, platform: svc.Platform
+) -> None:
+    unit = svc.service_paths(platform, "user").unit
+    read = Path.read_bytes
+
+    def refuse(path: Path) -> bytes:
+        if path == unit:
+            raise OSError(5, "Input/output error")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+    command = ["service", "print", "--platform", platform, "--executable", str(EXE)]
+    refused = CliRunner().invoke(main, command)
+    assert refused.exit_code != 0
+    assert "Input/output error" in refused.output
+    named = CliRunner().invoke(main, [*command, "--env-file", str(home / "x.env")])
+    assert named.exit_code == 0, named.output
+
+
+def test_a_required_token_file_in_an_edited_unit_is_kept(tmp_path: Path) -> None:
+    unit = tmp_path / "unit"
+    rendered = svc.render(spec("systemd", env_file=Path("/x.env")))
+    unit.write_bytes(rendered.replace(b"EnvironmentFile=-", b"EnvironmentFile="))
+    assert svc.installed_env_file("systemd", unit) == Path("/x.env")
 
 
 @pytest.mark.parametrize("platform", ["systemd", "launchd"])
