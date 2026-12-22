@@ -240,6 +240,17 @@ def _require_posix(feature: str, *, as_json: bool = False) -> None:
         _unsupported(exc, as_json=as_json)
 
 
+def _require_driver_host(driver: DriverKind) -> None:
+    require = hostos.require_linux if driver == "demo" else hostos.require_workload_host
+    require(f"the {driver!r} driver (`ballast serve`)")
+
+
+def _containment(cfg: DaemonConfig) -> str:
+    if hostos.is_macos():
+        return ", process groups"
+    return f", cgroup_parent={cfg.daemon.cgroup_parent}"
+
+
 def _load_config_or_exit(path: Path, *, as_json: bool = False) -> DaemonConfig:
     try:
         return load_config(path)
@@ -370,7 +381,7 @@ def serve(
     driver: DriverKind = "demo" if demo else "fake" if fake else cfg.daemon.driver
     if driver in ("process", "demo"):
         try:
-            hostos.require_linux(f"the {driver!r} driver (`ballast serve`)")
+            _require_driver_host(driver)
         except PlatformUnsupportedError as exc:
             _unsupported(exc)
     socket_path = uds or (Path(cfg.api.uds) if cfg.api.uds else None)
@@ -407,7 +418,7 @@ def serve(
         if settings.uds is not None:
             where.append(f"unix:{settings.uds}")
         auth_state = "bearer auth" if auth.enabled else "no auth (loopback only)"
-        scopes = f", cgroup_parent={cfg.daemon.cgroup_parent}" if driver == "process" else ""
+        scopes = _containment(cfg) if driver == "process" else ""
         click.echo(
             f"ballastd {__version__} listening on {', '.join(where)} "
             f"(driver={driver}{scopes}, {auth_state})",
@@ -1466,8 +1477,9 @@ def drain(client: BallastClient, close: bool, as_json: bool) -> None:
 @click.option(
     "--driver",
     type=click.Choice(["process", "demo", "fake"]),
-    default=None,
-    help="Workload driver (default: 'process'; 'fake' on macOS, the only driver it can serve).",
+    default="process",
+    show_default=True,
+    help="Workload driver ('demo' needs Linux).",
 )
 @click.option("--state-dir", default="state", show_default=True)
 @click.option("--proc-root", type=click.Path(path_type=Path), default=Path("/proc"), hidden=True)
@@ -1476,14 +1488,14 @@ def init(
     detect: bool,
     output: Path | None,
     force: bool,
-    driver: str | None,
+    driver: str,
     state_dir: str,
     proc_root: Path,
     sys_root: Path,
 ) -> None:
     """Generate a starter ballastd.toml (validated before it is written)."""
     from ballastd.delegation import user_delegation_available  # noqa: PLC0415
-    from ballastd.hostsetup import default_driver, detected_config, render_config  # noqa: PLC0415
+    from ballastd.hostsetup import detected_config, render_config  # noqa: PLC0415
     from ballastd.probes import HardwareDetector  # noqa: PLC0415
     from ballastd.topology import Topology  # noqa: PLC0415
 
@@ -1492,7 +1504,6 @@ def init(
     try:
         if detect:
             report = HardwareDetector(proc_root, sys_root).detect()
-            driver = driver or default_driver(report.system)
             delegated = report.cgroup_v2 and user_delegation_available(
                 sys_root / "fs/cgroup", hostos.getuid("init --detect")
             )
@@ -1506,7 +1517,7 @@ def init(
             text = render_config(
                 Topology.unified(capacity_bytes=64 * _GIB, floor_bytes=0),
                 state_dir=state_dir,
-                driver=driver or default_driver(sys.platform),
+                driver=driver,
                 header=[
                     "EXAMPLE ballastd configuration (64 GiB unified memory host).",
                     "Run `ballast init --detect` to generate one for this host.",

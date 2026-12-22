@@ -5,7 +5,9 @@ from __future__ import annotations
 from ballastd.probes.cgroup_v2 import CgroupV2Probe
 from ballastd.probes.hardware import AllGpus, HardwareDetector, HardwareReport
 from ballastd.probes.linux_uma import LinuxUMAProbe
+from ballastd.probes.macos_uma import AppleGpuProbe, MacosUnifiedMemoryProbe
 from ballastd.probes.nvml import NvmlProbe
+from ballastd.probes.process_group import ProcessGroupProbe
 from ballastd.probes.protocol import (
     CgroupProbe,
     DmemProbe,
@@ -32,6 +34,7 @@ from ballastd.probes.usage import SharedGpuUsage
 
 __all__ = [
     "AllGpus",
+    "AppleGpuProbe",
     "CgroupProbe",
     "CgroupV2Probe",
     "DmemProbe",
@@ -44,12 +47,14 @@ __all__ = [
     "HardwareDetector",
     "HardwareReport",
     "LinuxUMAProbe",
+    "MacosUnifiedMemoryProbe",
     "MemInfo",
     "MemInfoProbe",
     "MemoryPressure",
     "NvmlProbe",
     "PressureProbe",
     "PressureStall",
+    "ProcessGroupProbe",
     "RefaultCounters",
     "RefaultProbe",
     "RocmSysfsProbe",
