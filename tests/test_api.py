@@ -605,7 +605,9 @@ def test_a_socket_that_another_program_bound_is_never_replaced(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
-@pytest.mark.parametrize("content", ["notes\n", "1 2\n3 4\n", "1 2", "7" * 300])
+@pytest.mark.parametrize(
+    "content", ["notes\n", "1 2\n3 4\n", "1 2", "7" * 300, f"1 {'2' * 253}\ndata"]
+)
 def test_a_file_that_is_no_lock_file_keeps_its_content(
     uds_settings: ServerSettings, content: str
 ) -> None:
