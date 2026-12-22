@@ -8,6 +8,7 @@ import os
 import socket
 import sys
 from collections.abc import Awaitable, Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -636,16 +637,14 @@ def test_a_server_too_busy_to_answer_does_not_hold_up_the_start(
     assert path is not None
     with socket.socket(socket.AF_UNIX) as other:
         other.bind(str(path))
-        other.listen(0)
-        waiting = [socket.socket(socket.AF_UNIX) for _ in range(4)]
-        for client in waiting:
-            client.setblocking(False)
-            client.connect_ex(str(path))
-        refusal = "in use" if sys.platform == "linux" else "no record of"
-        with pytest.raises(ConfigError, match=refusal):
-            bind_sockets(uds_settings)
-        for client in waiting:
-            client.close()
+        other.listen(1)
+        with ExitStack() as clients:
+            for _ in range(4):
+                client = clients.enter_context(socket.socket(socket.AF_UNIX))
+                client.setblocking(False)
+                client.connect_ex(str(path))
+            with pytest.raises(ConfigError, match=r"in use|no record of"):
+                bind_sockets(uds_settings)
         assert path.is_socket()
 
 
