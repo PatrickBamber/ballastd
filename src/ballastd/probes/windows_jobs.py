@@ -12,12 +12,14 @@ Two gaps in that are closed here:
 
 * A process is created before it can be put into its job. The daemon therefore first
   joins a *guard* job of its own, which new processes inherit from their creation on.
-* The children of a packaged program (the Python of the Microsoft Store, also behind a
-  virtual environment) are created outside every job; Windows calls this the desktop
-  app breakaway. Whenever a scope is inspected or ended, descendants that are missing
-  from its job are looked up by their parent and put into it. The handle held on every
-  known process keeps its PID from being reused, so a parent PID names that process. A
-  child whose parent came and went between two looks is the one that stays unseen.
+* The children of a packaged program (such as the Python of the Microsoft Store, also
+  behind a virtual environment) are created outside every job; Windows calls this the
+  desktop app breakaway. A daemon that is one itself launches nothing. For workloads,
+  descendants missing from the job are looked up by their parent whenever a scope is
+  inspected or ended, and put into it. Windows may refuse that (error 5); the scope is
+  then an error, never empty or released. The handle held on every known process keeps
+  its PID from being reused, so a parent PID names that process. A child whose parent
+  came and went between two looks stays unseen.
 
 Usage of a scope is a lower bound of the physical memory its processes occupy::
 
@@ -32,7 +34,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib
-import logging
 import threading
 import time
 import uuid
@@ -42,6 +43,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final
 
 from ballastd.errors import ProbeError, ScopeGone
+from ballastd.hostos import PACKAGED_PYTHON_PROBLEM
 from ballastd.lease import ProcessIdentity
 from ballastd.probes.protocol import ScopeMemory, ScopeState, WorkloadUsage
 from ballastd.win32 import ERROR_ACCESS_DENIED, Kernel32, ProcessMemory, Win32Error
@@ -64,8 +66,6 @@ _BOOT_KEY: Final = (
 _MACHINE_KEY: Final = r"SOFTWARE\Microsoft\Cryptography"
 _BOOT_NAMESPACE: Final = uuid.UUID("6f0b1d0a-6a5b-5d0e-9b57-0c7d6f0b2a11")
 _CAPTURE_ROUNDS: Final = 16
-
-_log = logging.getLogger(__name__)
 
 
 def job_name(scope: str) -> str:
@@ -170,7 +170,6 @@ class WindowsJobProbe:
         self.boot_id = read_boot_id(self.api) if boot_id is None else boot_id
         self._scopes: dict[str, _Scope] = {}
         self._guard: int | None = None
-        self._warned = False
         self._lock = threading.RLock()
 
     def guard(self) -> None:
@@ -232,20 +231,17 @@ class WindowsJobProbe:
             )
 
     def _check_guard(self, process: int) -> None:
-        if self._guard is None or self._warned or self.api.in_job(process, self._guard):
-            return
-        self._warned = True
-        _log.warning(
-            "new processes do not inherit the daemon's job object, so one that is being "
-            "launched while the daemon crashes can be left behind (suspended). The Python of "
-            "the Microsoft Store behaves like this; run ballastd with another one"
-        )
+        """Refuse a child that escaped the guard: so would everything it starts."""
+        if self._guard is not None and not self.api.in_job(process, self._guard):
+            raise ProbeError(f"a new process is not in the daemon's job; {PACKAGED_PYTHON_PROBLEM}")
 
     def _capture(self, scope: _Scope) -> bool:
         """Put descendants that were created outside the job into it; were there any?
 
         Members that have ended are forgotten only after a look at the process list
-        that is later than their end: they cannot have had children since.
+        that is later than their end: they cannot have had children since. One that
+        cannot be put into the job raises after all others have been, and its parent
+        stays known, so it is not overlooked the next time either.
         """
         found = False
         for _ in range(_CAPTURE_ROUNDS):
@@ -259,7 +255,14 @@ class WindowsJobProbe:
                 for pid, parent in parents.items()
                 if parent in scope.members and pid not in scope.members
             ]
-            joined = [pid for pid, parent in strays if self._join(scope, pid, parent)]
+            joined, failures = False, []
+            for pid, parent in strays:
+                try:
+                    joined = self._join(scope, pid, parent) or joined
+                except OSError as exc:
+                    failures.append(exc)
+            if failures:
+                raise failures[0]
             for pid in ended:
                 self.api.close(scope.members.pop(pid))
             if not joined:
@@ -288,9 +291,10 @@ class WindowsJobProbe:
             if not self.api.in_job(handle, scope.job):
                 try:
                     self.api.assign(scope.job, handle)
-                except OSError:
+                except Win32Error as exc:
                     if self.api.running(handle):
-                        raise
+                        call = f"putting process {pid}, which escaped its job, back into it"
+                        raise Win32Error(call, exc.code) from exc
             kept = True
         finally:
             if not kept:
@@ -299,7 +303,11 @@ class WindowsJobProbe:
         return True
 
     def terminate(self, scope: str) -> None:
-        """End every process in the scope at once; nothing to do if it is gone."""
+        """End every process in the scope at once; nothing to do if it is gone.
+
+        A descendant that cannot be put into the job does not keep the others alive, but
+        it is reported, whatever else goes wrong.
+        """
         with _inspecting(f"the job object of {scope}"), self._lock, self._job(scope) as job:
             if job is None:
                 return
@@ -307,10 +315,18 @@ class WindowsJobProbe:
             if held is None:
                 self.api.terminate_job(job)
                 return
+            escaped: OSError | None = None
             try:
                 self._capture(held)
-            finally:
+            except OSError as exc:
+                escaped = exc
+            try:
                 self.api.terminate_job(job)
+            except OSError:
+                if escaped is None:
+                    raise
+            if escaped is not None:
+                raise escaped
             for _ in range(_CAPTURE_ROUNDS):
                 if not self._capture(held):
                     return

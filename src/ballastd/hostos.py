@@ -34,12 +34,14 @@ except ImportError:  # Windows: no POSIX advisory locks
 
 __all__ = [
     "CLIENT_HINT",
+    "PACKAGED_PYTHON_PROBLEM",
     "SERVICE_PLATFORMS",
     "flock_exclusive",
     "flock_release",
     "geteuid",
     "getuid",
     "is_linux",
+    "is_packaged_windows_python",
     "is_redirect",
     "is_windows",
     "open_private",
@@ -57,6 +59,14 @@ CLIENT_HINT = (
 #: Hosts ``ballast service`` can manage.
 SERVICE_PLATFORMS = "Linux (systemd) and macOS (launchd)"
 
+PACKAGED_PYTHON_PROBLEM = (
+    "the 'process' driver cannot run on the Python of the Microsoft Store: Windows creates the "
+    "child processes of a packaged app outside Job Objects and refuses to put them into one "
+    "(AssignProcessToJobObject error 5), so workloads could not be contained; install ballastd "
+    "with a Python from python.org or uv"
+)
+"""Why :func:`is_packaged_windows_python` rules out launching workloads."""
+
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 
@@ -67,6 +77,16 @@ def is_windows() -> bool:
 
 def is_linux() -> bool:
     return sys.platform.startswith("linux")
+
+
+def is_packaged_windows_python(prefix: str | None = None) -> bool:
+    """Is this the Microsoft Store's Python, or a virtual environment made with it?
+
+    ``prefix`` defaults to :data:`sys.base_prefix`, which names the installation behind a
+    virtual environment. Packaged apps live in a directory called ``WindowsApps``.
+    """
+    path = sys.base_prefix if prefix is None else prefix
+    return "windowsapps" in path.lower().replace("/", "\\").split("\\")
 
 
 def _posix_ok() -> bool:
