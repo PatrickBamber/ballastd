@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from ballastd.probes.amd_smi import AmdSmi
 from ballastd.probes.cgroup_v2 import CgroupV2Probe
+from ballastd.probes.drm_fdinfo import DrmFdinfoProbe
 from ballastd.probes.hardware import AllGpus, HardwareDetector, HardwareReport
 from ballastd.probes.linux_uma import LinuxUMAProbe
 from ballastd.probes.macos_uma import AppleGpuProbe, MacosUnifiedMemoryProbe
@@ -30,18 +32,21 @@ from ballastd.probes.protocol import (
     WorkloadUsageProbe,
 )
 from ballastd.probes.rocm_sysfs import RocmSysfsProbe
-from ballastd.probes.usage import SharedGpuUsage
+from ballastd.probes.usage import AmdGpuUsage, SharedGpuUsage
 from ballastd.probes.windows_gpu import WindowsGpuProbe
 from ballastd.probes.windows_jobs import WindowsJobProbe
 from ballastd.probes.windows_memory import WindowsMemoryProbe
 
 __all__ = [
     "AllGpus",
+    "AmdGpuUsage",
+    "AmdSmi",
     "AppleGpuProbe",
     "CgroupProbe",
     "CgroupV2Probe",
     "DmemProbe",
     "DmemRegion",
+    "DrmFdinfoProbe",
     "GpuMemory",
     "GpuMemoryProbe",
     "GpuProcessMemory",

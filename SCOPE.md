@@ -27,7 +27,9 @@ enough to maintain and verify properly.
 - **Readiness probes** (loopback HTTP GET or TCP connect): a workload is
   `running` only once its probe passes.
 - **Unified-memory usage** as cgroup working set plus NVML per-process GPU memory,
-  for native and Docker workloads (NVIDIA; AMD reports no per-process figures).
+  for native and Docker workloads (NVIDIA).
+- **AMD per-process usage** (Linux) from DRM fdinfo with an `amd-smi` fallback, after
+  v0.2.0. Verified with unit tests and fixtures only; real AMD hardware is pending.
 - **Attributed reservations**: a reservation that names a cgroup or process holds
   only what that job doesn't use yet; any other is held in full.
 - **Headroom telemetry** that separates observed headroom, what reservations still

@@ -35,6 +35,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - The state directory and store are locked with `msvcrt.locking`.
   - Docker workloads, the `demo` driver, `calibrate`, Unix sockets, `--env-file`,
     `ballast service` and the PSI guard remain unavailable there.
+- **AMD per-process VRAM and GTT (Linux)**: workloads and attributed reservations on
+  AMD GPUs are credited what they really use, as on NVIDIA, instead of being held in
+  full on top of it. Figures come from DRM fdinfo (`/proc/<pid>/fdinfo`, Linux 5.19 or
+  later, no external tools), each DRM client counted once, with `amd-smi process
+  --json` as a fallback for unreadable processes. What can't be measured stays
+  charged in full and never fails a sweep. Verified with unit tests and fixtures
+  only; verification on real Linux AMD hardware is pending.
 
 ### Changed
 
