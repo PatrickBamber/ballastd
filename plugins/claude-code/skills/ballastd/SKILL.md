@@ -54,6 +54,15 @@ set. Say so and run `doctor`. When `psi.thrashing` is true, do not start work.
    {"tool": "acquire_lease", "arguments": {"workload": "coder-llm", "owner": "claude-task-1", "ttl_s": 3600, "idle_ttl_s": "never"}}
    ```
 
+   When the plan needs evictions the user agreed to, add its `victims` as
+   `approved_victims`. If others would have to stop by then, the daemon refuses with
+   `eviction_not_approved` and stops nothing: plan and ask again. An empty list allows
+   no eviction. Without the field the daemon's policy decides what to stop:
+
+   ```json
+   {"tool": "acquire_lease", "arguments": {"workload": "coder-llm", "owner": "claude-task-1", "ttl_s": 3600, "idle_ttl_s": "never", "approved_victims": ["speech-0123abcd"]}}
+   ```
+
    Keep `lease.lease_id`. `ttl_s` is a hard limit and `idle_ttl_s` a heartbeat
    timer. Omit them for the profile's defaults, or pass `"never"` for no timer.
 3. If the call times out, do not repeat it at once: the daemon finishes a launch
