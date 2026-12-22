@@ -45,10 +45,11 @@ ballast init --detect -o "$config"      # read-only hardware detection
 ballast doctor --config "$config"       # read-only health checks
 ballast service install         # systemd user service; preview with --dry-run
 ballast service status
-ballast mcp config --client claude-code --no-token   # or codex, cursor, generic
+ballast mcp config --client claude-code --url http://127.0.0.1:7433 --no-token   # or codex, cursor, generic
 ```
 
-Leave out `--no-token` once you have set tokens.
+Leave out `--no-token` once you have set tokens. Without `--url` the entry is for the daemon
+that `BALLAST_URL` names, if that is set.
 
 `init --detect` sets `cgroup_parent = "auto"` when systemd user delegation is
 available. `ballast service install` writes a user unit to

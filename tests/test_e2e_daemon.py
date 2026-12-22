@@ -218,6 +218,8 @@ class Daemon:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(5)
+            else:
+                assert not self.uds.exists(), "a stopped daemon left its socket behind"
 
 
 @pytest.fixture

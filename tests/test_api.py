@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
+import socket
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -18,7 +21,7 @@ from ballastd.api.auth import (
     is_loopback_host,
 )
 from ballastd.api.runtime import ServerSettings, build_components
-from ballastd.api.server import create_app, status_for
+from ballastd.api.server import BoundSockets, bind_sockets, create_app, status_for
 from ballastd.config import DaemonConfig
 from ballastd.errors import BallastError, ConfigError, UnknownLease
 from ballastd.orchestrator import InsufficientMemory
@@ -528,10 +531,6 @@ def test_exclusive_runtime_and_background_health(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
 def test_socket_replacement_survives_cleanup(tmp_path: Path, short_path: Path) -> None:
-    import socket  # noqa: PLC0415
-
-    from ballastd.api.server import bind_sockets  # noqa: PLC0415
-
     path = short_path / "service.sock"
     settings = ServerSettings(config=make_config(tmp_path), driver="fake", uds=path, tcp=False)
     bound = bind_sockets(settings)
@@ -545,59 +544,80 @@ def test_socket_replacement_survives_cleanup(tmp_path: Path, short_path: Path) -
         assert path.is_socket()
 
 
+@pytest.fixture
+def uds_settings(tmp_path: Path, short_path: Path) -> ServerSettings:
+    path = short_path / "s.sock"
+    return ServerSettings(config=make_config(tmp_path), driver="fake", uds=path, tcp=False)
+
+
+def crash(bound: BoundSockets) -> None:
+    """End a server as SIGKILL does: the kernel closes everything, nobody tidies up."""
+    assert bound.unix is not None
+    for sock in bound.sockets:
+        sock.close()
+    os.close(bound.unix.lock_fd)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
-def test_a_socket_left_over_on_macos_is_replaced_unless_it_may_be_in_use(
-    tmp_path: Path, short_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """There is no ``/proc/net/unix`` there. A daemon that crashed leaves its socket."""
-    import socket  # noqa: PLC0415
-
-    from ballastd.api import server  # noqa: PLC0415
-    from ballastd.errors import ProbeError  # noqa: PLC0415
-
-    monkeypatch.setattr(sys, "platform", "darwin")
-    path = short_path / "service.sock"
-    settings = ServerSettings(config=make_config(tmp_path), driver="fake", uds=path, tcp=False)
-    with socket.socket(socket.AF_UNIX) as crashed:
-        crashed.bind(str(path))
-
-    def unknown() -> frozenset[str]:
-        raise ProbeError("netstat failed")
-
-    monkeypatch.setattr(server, "read_unix_sockets", unknown)
-    with pytest.raises(ConfigError, match="cannot tell"):
-        server.bind_sockets(settings)
-    alias = tmp_path / "alias"
-    alias.symlink_to(short_path)
-    for name in (str(path), str(alias / path.name), path.name):
-        monkeypatch.setattr(server, "read_unix_sockets", lambda name=name: frozenset({name}))
-        with pytest.raises(ConfigError, match="already bound"):
-            server.bind_sockets(settings)
+def test_a_server_replaces_the_socket_that_a_crashed_one_left(uds_settings: ServerSettings) -> None:
+    path = uds_settings.uds
+    assert path is not None
+    for _ in range(2):
+        crash(bind_sockets(uds_settings))
         assert path.is_socket()
-    others = frozenset({f"{path}2", str(tmp_path / path.name), f"{alias}/no/{path.name}"})
-    monkeypatch.setattr(server, "read_unix_sockets", lambda: others)
-    server.bind_sockets(settings).close()
+    bind_sockets(uds_settings).close()
+    assert not path.exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
-def test_a_socket_bound_through_a_link_to_its_directory_is_not_replaced(
-    tmp_path: Path, short_path: Path
+@pytest.mark.parametrize("after_a_crash", [False, True])
+@pytest.mark.parametrize("bound_as", ["s.sock", "link/s.sock", "@s.sock", "a\u2028b", "relative"])
+def test_a_socket_that_another_program_bound_is_never_replaced(
+    uds_settings: ServerSettings,
+    monkeypatch: pytest.MonkeyPatch,
+    bound_as: str,
+    after_a_crash: bool,
 ) -> None:
-    """The system's own list of sockets has the name that was used, not the real one."""
-    import socket  # noqa: PLC0415
-
-    from ballastd.api.server import bind_sockets  # noqa: PLC0415
-
-    real = short_path / "real"
-    real.mkdir()
-    (short_path / "link").symlink_to(real)
-    path = real / "s.sock"
-    settings = ServerSettings(config=make_config(tmp_path), driver="fake", uds=path, tcp=False)
+    """Whatever name it was bound under, and also if ballastd had a socket there before."""
+    path = uds_settings.uds
+    assert path is not None
+    if after_a_crash:
+        crash(bind_sockets(uds_settings))
+        path.unlink()
+    (path.parent / "link").symlink_to(path.parent)
+    monkeypatch.chdir(path.parent)
+    name = Path(bound_as if bound_as.startswith(("@", "rel")) else path.parent / bound_as)
     with socket.socket(socket.AF_UNIX) as other:
-        other.bind(str(short_path / "link" / "s.sock"))
-        with pytest.raises(ConfigError, match="already bound"):
-            bind_sockets(settings)
-    bind_sockets(settings).close()
+        other.bind(str(name))
+        if not path.exists():
+            path.hardlink_to(name)
+        with pytest.raises(ConfigError, match="no record of"):
+            bind_sockets(uds_settings)
+        other.listen()
+        with pytest.raises(ConfigError, match="in use"):
+            bind_sockets(uds_settings)
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(path))
+    with pytest.raises(ConfigError, match="no record of"):
+        bind_sockets(uds_settings)
+    path.unlink()
+    bind_sockets(uds_settings).close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
+def test_a_socket_that_could_not_be_recorded_is_not_left_behind(
+    uds_settings: ServerSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(*_: object) -> int:
+        raise OSError(errno.ENOSPC, "no space left on device")
+
+    assert uds_settings.uds is not None
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "pwrite", full)
+        with pytest.raises(OSError, match="no space"):
+            bind_sockets(uds_settings)
+    assert not uds_settings.uds.exists()
+    bind_sockets(uds_settings).close()
 
 
 def test_failed_sweep_cannot_recommend_acquisition(

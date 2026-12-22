@@ -14,8 +14,9 @@
   rejected with HTTP 422. Every error, including unknown routes (404), wrong
   methods (405) and unexpected failures (500), uses the ``{"error": {...}}``
   envelope.
-* A Unix socket is owned through a lock file next to it and is only ever
-  removed by the server that bound it (checked by device and inode).
+* A Unix socket is owned through a lock file next to it, which also says which
+  socket that is. Only that one is ever removed: by the server that bound it, or by
+  the next one if that server crashed.
 * Lifespan runs WAL crash recovery before serving, then the background probe
   sweep and idle/orphan reaper (see :mod:`ballastd.api.runtime`).
 """
@@ -111,7 +112,6 @@ from ballastd.orchestrator import (
     UnknownSpec,
     WorkloadBusy,
 )
-from ballastd.probes.macos_uma import read_unix_sockets
 
 __all__ = [
     "ApiError",
@@ -568,73 +568,68 @@ def _lock_socket_path(path: Path) -> int:
     return fd
 
 
-def _bound_unix_sockets() -> frozenset[str]:
-    """The paths of all bound Unix sockets, also of those that nobody listens on."""
-    try:
-        if hostos.is_macos():
-            return read_unix_sockets()
-        rows = Path("/proc/net/unix").read_text().splitlines()
-    except (OSError, ProbeError) as exc:
-        raise ConfigError(f"cannot tell which Unix sockets are in use: {exc}") from exc
-    return frozenset(row.split(maxsplit=7)[7] for row in rows if len(row.split()) > 7)
+def _identity(found: os.stat_result) -> bytes:
+    """What tells one socket file from any other, also after a restart of the machine."""
+    return b"%d %d\n" % (found.st_ino, found.st_mtime_ns)
 
 
-def _is_bound(path: Path, found: os.stat_result) -> bool:
-    """Is a socket bound to this very file, under whatever name its directory has?
+def _answers(path: Path) -> bool:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        try:
+            probe.connect(str(path))
+        except OSError:
+            return False
+    return True
 
-    A name relative to an unknown directory may lead there. One in a directory that is
-    closed to us does not count, or the daemons of two users would block each other.
+
+def _remove_stale_socket(path: Path, lock_fd: int) -> None:
+    """Make room for a new socket, but only by removing one that ballastd left behind.
+
+    No list of the system tells for sure that nobody uses a socket: it may be bound under
+    another name, from another directory or in another network namespace. So the lock file
+    names the socket that was made for ``path``. Its maker held the lock that we hold now,
+    so it has ended. Anything else stays, and the user decides.
     """
-    for name in _bound_unix_sockets():
-        other = Path(name)
-        if name.startswith("@") or other.name.casefold() != path.name.casefold():
-            continue
-        if not other.is_absolute():
-            return True
-        with suppress(OSError):
-            if os.path.samestat(found, other.stat()):
-                return True
-    return False
+    in_use = _answers(path)
+    try:
+        found = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(found.st_mode):
+        raise ConfigError(f"{path} exists and is not a socket")
+    if in_use:
+        raise ConfigError(f"{path} is in use by a running server")
+    if os.pread(lock_fd, 256, 0) != _identity(found):
+        raise ConfigError(
+            f"{path} is a socket that ballastd has no record of (0.2.0 left one at every stop); "
+            "remove it if no program uses it"
+        )
+    path.unlink()
 
 
 def _bind_uds(path: Path) -> tuple[socket.socket, _UnixSocket]:
     lock_fd = _lock_socket_path(path)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        if path.exists() or path.is_symlink():
-            original = path.lstat()
-            if not stat.S_ISSOCK(original.st_mode):
-                raise ConfigError(f"{path} exists and is not a socket")
-            # We hold the lock, so no ballastd owns it; still never steal a socket
-            # some other program is actively serving on.
-            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                probe.connect(str(path))
-            except (ConnectionRefusedError, FileNotFoundError):
-                if path.exists() and not os.path.samestat(original, path.lstat()):
-                    raise ConfigError(f"{path} changed during socket inspection") from None
-                # A bound, not-yet-listening Unix socket also refuses connections.
-                if _is_bound(path, original):
-                    raise ConfigError(f"{path} is already bound") from None
-                path.unlink(missing_ok=True)
-            else:
-                raise ConfigError(f"{path} is in use by a running server")
-            finally:
-                probe.close()
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        _remove_stale_socket(path, lock_fd)
         old = os.umask(0o177)
         try:
             sock.bind(str(path))
-        except BaseException:
-            sock.close()
-            raise
         finally:
             os.umask(old)
-        st = path.lstat()
-        path.chmod(0o600)
+        try:
+            path.chmod(0o600)
+            made = path.lstat()
+            os.ftruncate(lock_fd, 0)
+            os.pwrite(lock_fd, _identity(made), 0)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
     except BaseException:
+        sock.close()
         os.close(lock_fd)
         raise
-    return sock, _UnixSocket(path, (st.st_dev, st.st_ino), lock_fd)
+    return sock, _UnixSocket(path, (made.st_dev, made.st_ino), lock_fd)
 
 
 def _bind_option() -> int:
@@ -693,18 +688,24 @@ def bind_sockets(settings: ServerSettings) -> BoundSockets:
 
 
 class _Server(uvicorn.Server):
-    """uvicorn server that tells the runtime about SIGINT/SIGTERM at once.
+    """uvicorn server that tells the runtime about SIGINT/SIGTERM at once and closes its sockets.
 
     uvicorn waits for in-flight requests before the lifespan shutdown runs,
     and a ``POST /leases`` can be waiting on a readiness probe for up to
     ``startup_timeout_s``. Refusing admissions as soon as the signal arrives
     ends that probing (the workload stays STARTING for the next start to
     resume), the request answers 503 and shutdown proceeds promptly.
+
+    Once it has shut down uvicorn raises the signal again, and SIGTERM then ends the
+    process: what has to be tidied up belongs in :meth:`shutdown`, not after ``serve``.
     """
 
-    def __init__(self, config: uvicorn.Config, runtime: DaemonRuntime | None) -> None:
+    def __init__(
+        self, config: uvicorn.Config, runtime: DaemonRuntime | None, bound: BoundSockets
+    ) -> None:
         super().__init__(config)
         self.runtime = runtime
+        self.bound = bound
         self.loop: asyncio.AbstractEventLoop | None = None
 
     def handle_exit(self, sig: int, frame: Any) -> None:
@@ -712,6 +713,12 @@ class _Server(uvicorn.Server):
         if self.runtime is not None and self.loop is not None:
             # Signal handlers may interrupt the loop mid-step: schedule, never call.
             self.loop.call_soon_threadsafe(self.runtime.begin_shutdown)
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        try:
+            await super().shutdown(sockets)
+        finally:
+            self.bound.close()
 
 
 def serve(
@@ -731,7 +738,7 @@ def serve(
         app, log_level=log_level, access_log=False, lifespan="on", server_header=False
     )
     runtime = getattr(getattr(app, "state", None), "runtime", None)
-    server = _Server(config, runtime if isinstance(runtime, DaemonRuntime) else None)
+    server = _Server(config, runtime if isinstance(runtime, DaemonRuntime) else None, bound)
 
     async def main() -> None:
         server.loop = asyncio.get_running_loop()

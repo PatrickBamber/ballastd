@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -21,7 +20,6 @@ from ballastd.probes.macos_uma import (
     VmStat,
     available_bytes,
     parse_vm_stat,
-    read_unix_sockets,
 )
 from ballastd.probes.protocol import GpuVendor
 from tests.fake_mac import AVAILABLE_PAGES, GIB, MAC_BOOT, PAGE, VM_STAT, FakeMac
@@ -205,34 +203,3 @@ def test_probe_on_a_real_mac() -> None:
     info = probe.read_meminfo()
     assert 0 < info.mem_available <= info.mem_total
     assert probe.read_boot_id() == MacosUnifiedMemoryProbe().read_boot_id()
-
-
-NETSTAT = """Active LOCAL (UNIX) domain sockets
-Address          Type   Recv-Q Send-Q            Inode             Conn             Refs \
-         Nextref Addr
-2bc014bb142772f3 stream      0      0                0 7c353e01dfeecc9c                0 \
-               0
-de224f4710385800 stream      0      0 7641dd857fbb14da                0                0 \
-               0 /tmp/a b.sock
-"""
-
-
-def test_unix_sockets_are_listed_with_their_whole_path() -> None:
-    def run(code: int, text: str) -> frozenset[str]:
-        done = subprocess.CompletedProcess([], code, text, "")
-        return read_unix_sockets(lambda *_, **__: done)
-
-    assert "/tmp/a b.sock" in run(0, NETSTAT)
-    assert not any("7c353e01dfeecc9c" in path for path in run(0, NETSTAT))
-    for code, text in ((1, NETSTAT), (0, "")):
-        with pytest.raises(ProbeError):
-            run(code, text)
-
-
-@pytest.mark.skipif(sys.platform != "darwin", reason="reads the real macOS tools")
-def test_a_bound_unix_socket_is_listed_until_it_is_closed(short_path: Path) -> None:
-    path = str(short_path / "a b.sock")
-    with socket.socket(socket.AF_UNIX) as bound:
-        bound.bind(path)
-        assert path in read_unix_sockets()
-    assert path not in read_unix_sockets()
