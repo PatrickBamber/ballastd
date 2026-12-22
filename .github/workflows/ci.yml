@@ -48,6 +48,13 @@ jobs:
       - name: Build sdist and wheel
         run: uv build
 
+      - name: Check that the web GUI is packaged
+        run: |
+          for name in index.html app.js style.css icon.svg; do
+            python3 -m zipfile -l dist/*.whl | grep -F "ballastd/web/$name"
+            tar -tzf dist/*.tar.gz | grep -F "src/ballastd/web/$name"
+          done
+
       - name: OSS hygiene check
         run: uv run python scripts/check_hygiene.py
 

@@ -441,6 +441,20 @@ def test_mcp_proxy_acquire_waits_for_the_profile_budget(
     assert client.timeout == client_timeout
 
 
+@pytest.mark.parametrize("victims", [[], ["small-1"]])
+def test_mcp_proxy_forwards_approved_victims(victims: list[str]) -> None:
+    import asyncio  # noqa: PLC0415
+
+    client = _RecordingClient([], 600.0)
+    backend = RemoteBackend(client)  # type: ignore[arg-type]
+    request = AcquireRequest.model_validate(
+        {"workload": "vllm", "owner": "agent", "approved_victims": victims}
+    )
+    asyncio.run(backend.acquire_lease(request))
+    ((body, _),) = client.posts
+    assert json.loads(json.dumps(body))["approved_victims"] == victims
+
+
 def test_profile_view_accepts_budgets_beyond_the_input_cap() -> None:
     view = ProfileView.model_validate(
         {

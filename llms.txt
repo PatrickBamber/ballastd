@@ -2,7 +2,7 @@
 
 > Agent-first local AI resource manager for one Linux host. Admits, leases, evicts and verifies release of memory-heavy workloads (models, speech services) across unified-memory and discrete-GPU pools, so agents can start and switch workloads without OOM kills or thrashing.
 
-Interfaces: `ballast` CLI (also installed as `ballastd`), loopback HTTP API (default http://127.0.0.1:7433, optional Unix socket), and an MCP server (stdio via `ballast mcp`, streamable HTTP at `/mcp`). Requests with unknown fields are rejected (HTTP 422). Non-loopback binds require bearer tokens (`read` / `mutate` scopes).
+Interfaces: `ballast` CLI (also installed as `ballastd`), loopback HTTP API (default http://127.0.0.1:7433, optional Unix socket), a web GUI for people at `/ui`, and an MCP server (stdio via `ballast mcp`, streamable HTTP at `/mcp`). Requests with unknown fields are rejected (HTTP 422). Non-loopback binds require bearer tokens (`read` / `mutate` scopes).
 
 ## Install (Linux, cgroup v2, Python 3.11+)
 
@@ -17,7 +17,7 @@ Exit codes: 0 ok, 1 check failed / service manager error / service not running, 
 ## Agent workflow
 
 1. `plan_workload {workload}` - dry run: feasible? who would be evicted?
-2. `acquire_lease {workload, owner}` - starts the configured profile; returns `lease.lease_id`.
+2. `acquire_lease {workload, owner}` - starts the configured profile; returns `lease.lease_id`. Pass the plan's `victims` as `approved_victims` to be refused (`eviction_not_approved`) instead of evicting anything else.
 3. Use the workload; renew via `POST /leases/{id}/renew {owner}` if it has an idle TTL, or wrap a command with `ballast run <workload> -- <argv>`. A standing lease from a shell: `ballast lease acquire <workload> --ttl never` (blocks until its readiness probe passes), later `ballast lease release <lease_id>`.
 4. `release_lease {lease_id, owner}` - always, when done.
 5. `get_status` for pools, headroom, safety floors, leases, reservations, PSI (`admissible_bytes` = largest charge that fits without eviction; `headroom_bytes` subtracts what reservations still hold, `reservation_debt_bytes`; check `last_sweep_error`/`sweep_stale` before trusting old figures); `doctor` for host health.
