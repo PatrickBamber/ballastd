@@ -150,7 +150,8 @@ All must pass with zero warnings before committing. Verification runbook:
   renders plists only via `plistlib`, quotes `ExecStart=` via `systemd_quote`, writes
   atomically, and never overwrites a unit it did not generate without `--force`.
 - Generated units and MCP snippets reference token env vars; they never contain secrets.
-  launchd plists pass `serve --env-file PATH` instead (launchd has no `EnvironmentFile`).
+  launchd plists pass `serve --env-file PATH` instead (launchd has no `EnvironmentFile`), by default
+  the file next to the default config if it exists: reinstalling must never drop token auth silently.
 - `serve --env-file` (`envfile.py`) opens with `O_NOFOLLOW|O_NONBLOCK`, checks the fd
   (regular, owned by euid, mode `& 0o077 == 0`, ≤ 64 KiB), allows only the token env
   names, refuses a key also set in the environment, never echoes values (nor unknown
