@@ -55,7 +55,7 @@ from typing import Literal
 from pydantic import ValidationError
 
 from ballastd.config import DEFAULT_PORT, ApiConfig
-from ballastd.errors import BallastError
+from ballastd.errors import BallastError, ConfigError
 
 __all__ = [
     "CLIENT_TOKEN_ENV",
@@ -66,9 +66,9 @@ __all__ = [
     "Role",
     "client_host",
     "resolve_connection",
+    "resolve_installed",
     "role_token_vars",
     "user_config_dir",
-    "without_other_daemon",
 ]
 
 Role = Literal["read", "mutate"]
@@ -140,16 +140,23 @@ def _first_token(value: str | None) -> str | None:
     return None
 
 
+def _api_config(path: Path) -> ApiConfig:
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+        return ApiConfig.model_validate(data.get("api", {}))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValidationError) as exc:
+        reason = type(exc).__name__ if isinstance(exc, ValidationError) else str(exc)
+        raise ConfigError(f"{path}: cannot read its [api] section ({reason})") from None
+
+
 def _config_endpoint(path: Path, warn: Callable[[str], None]) -> str | None:
     if not path.is_file():
         return None
     try:
-        with path.open("rb") as fh:
-            data = tomllib.load(fh)
-        api = ApiConfig.model_validate(data.get("api", {}))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValidationError) as exc:
-        reason = type(exc).__name__ if isinstance(exc, ValidationError) else str(exc)
-        warn(f"ignoring {path}: cannot read its [api] section ({reason})")
+        api = _api_config(path)
+    except ConfigError as exc:
+        warn(f"ignoring {exc}")
         return None
     return f"http://{client_host(api.host)}:{api.port}"
 
@@ -202,19 +209,44 @@ def resolve_connection(
     )
 
 
-def without_other_daemon(
-    environ: Mapping[str, str], warn: Callable[[str], None]
-) -> Mapping[str, str]:
-    """``environ`` for a command about the daemon of this machine and no other.
+def resolve_installed(
+    config: Path,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    env_file: Path | None = None,
+    token: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    warn: Callable[[str], None] = lambda _: None,
+) -> Connection:
+    """How to reach the daemon of an installed service, to change something there.
 
-    If it names an endpoint, that can be any host, and the tokens in it are for that one.
+    ``config``, ``host``, ``port`` and ``env_file`` are what the service passes to it. No
+    endpoint in the environment counts, as that can be any host, nor do the tokens next to
+    it. :class:`ConfigError` if ``config`` is needed, but does not tell the address.
     """
-    if not any(environ.get(name) for name in _ENDPOINT_ENV):
-        return environ
-    names = {*_ENDPOINT_ENV, *CLIENT_TOKEN_ENV, *role_token_vars("read")}
-    ignored = ", ".join(sorted(names & environ.keys()))
-    warn(f"ignored, as this is about the installed service: {ignored}")
-    return {name: value for name, value in environ.items() if name not in names}
+    environ = os.environ if environ is None else environ
+    source = "the installed service"
+    if host is None or port is None:
+        api = _api_config(config)
+        host, port = api.host if host is None else host, api.port if port is None else port
+        source = f"{source} and {config}"
+    names = (*CLIENT_TOKEN_ENV, *role_token_vars("mutate"))
+    if others := [name for name in _ENDPOINT_ENV if environ.get(name)]:
+        warn(f"{', '.join(others)} and tokens in the environment are not used for {source}")
+        environ = {}
+    places = [("", {"--token": token} if token else {})]
+    if env_file is not None and not token:
+        places.append((f"{env_file}:", _env_file_tokens(env_file, warn)))
+    places.append(("", {name: environ[name] for name in names if name in environ}))
+    found = (
+        (chosen, f"{place}{name}")
+        for place, values in places
+        for name in ("--token", *names)
+        if (chosen := _first_token(values.get(name)))
+    )
+    chosen, token_source = next(found, (None, None))
+    return Connection(f"http://{client_host(host)}:{port}", None, chosen, source, token_source)
 
 
 def _resolve_endpoint(

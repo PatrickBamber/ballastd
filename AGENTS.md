@@ -111,7 +111,8 @@ All must pass with zero warnings before committing. Verification runbook:
   token values or unknown key names. The env file's tokens go only to the daemon its
   directory configures (endpoint from that `ballastd.toml` or the default), never to an
   explicit `--url`/`--uds`/`BALLAST_URL`/`BALLAST_UDS`. `service uninstall --drain` is about the
-  installed daemon: it ignores an endpoint in the environment, with the tokens next to it.
+  daemon that the installed unit's own command starts (`installed_daemon`, `resolve_installed`),
+  never one named by the environment, and fails if that command was edited.
 - Runtime shutdown (`Orchestrator.drain`) waits for launches, stops, reservation
   admissions and `drain_all` before the store closes. `drain_all(close=True)` closes
   admission only after a clean drain; `/ready` is false while draining or closed.

@@ -753,26 +753,111 @@ def test_uninstall_drain_then_remove(installed: tuple[Path, _Runner], stub: Stub
     assert ["systemctl", "--user", "disable", "--now", "ballastd.service"] in runner.calls
 
 
+def _uninstall(*options: str) -> Any:
+    args = ["service", "uninstall", "--platform", "systemd", "--drain", "--json"]
+    return CliRunner().invoke(main, [*args, *options])
+
+
 @pytest.mark.parametrize("name", ["BALLAST_URL", "BALLAST_UDS"])
-def test_uninstall_drains_the_installed_daemon_whatever_the_terminal_is_set_up_for(
+@pytest.mark.parametrize("overrides", [{}, {"port": 0}, {"host": "127.0.0.1", "port": 0}])
+def test_uninstall_drains_the_daemon_that_the_installed_service_runs(
+    installed: tuple[Path, _Runner],
+    tmp_path: Path,
+    xdg: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    name: str,
+    overrides: dict[str, Any],
+) -> None:
+    """Whatever the terminal is set up for, and wherever another daemon is configured."""
+    unit, _ = installed
+    stub.routes[("POST", "/drain")] = (200, DRAINED)
+    config, tokens = tmp_path / "a $b" / "c%d.toml", tmp_path / 'my "own".env'
+    config.parent.mkdir()
+    _write(xdg / "ballastd.toml", "[api]\nport = 1\n")
+    _write(xdg / "ballastd.env", "BALLASTD_MUTATE_TOKEN=" + "u" * 24 + "\n")
+    _write(config, f"[api]\nport = {1 if overrides else stub.port}\n")
+    _write(tokens, f"BALLASTD_MUTATE_TOKEN={SECRET}\n")
+    if overrides:
+        overrides = {**overrides, "port": stub.port}
+    unit.write_text(render_systemd_unit(_spec(config=config, env_file=tokens, **overrides)))
+    monkeypatch.setenv(name, "http://127.0.0.1:1")
+    monkeypatch.setenv("BALLASTD_TOKEN", TOKEN_M)
+    result = _uninstall()
+    assert result.exit_code == 0, result.output
+    assert stub.seen == [("POST", "/drain", f"Bearer {SECRET}", {"close": True})]
+    assert name in result.stderr
+    assert TOKEN_M not in result.output
+    assert not unit.exists()
+
+
+@pytest.mark.parametrize("given_by", ["flag", "environment", None])
+def test_uninstall_takes_a_token_from_elsewhere_if_the_service_has_no_file(
     installed: tuple[Path, _Runner],
     xdg: Path,
     stub: Stub,
     monkeypatch: pytest.MonkeyPatch,
-    name: str,
+    given_by: str | None,
 ) -> None:
-    unit, _ = installed
     stub.routes[("POST", "/drain")] = (200, DRAINED)
     _write(xdg / "ballastd.toml", f"[api]\nport = {stub.port}\n")
-    _write(xdg / "ballastd.env", f"BALLASTD_MUTATE_TOKEN={SECRET}\n")
-    monkeypatch.setenv(name, "http://127.0.0.1:1")
-    monkeypatch.setenv("BALLASTD_TOKEN", TOKEN_M)
-    args = ["service", "uninstall", "--platform", "systemd", "--drain", "--json"]
-    result = CliRunner().invoke(main, args)
+    if given_by == "environment":
+        monkeypatch.setenv("BALLASTD_MUTATE_TOKEN", TOKEN_M)
+    result = _uninstall(*(["--token", TOKEN_M] if given_by == "flag" else []))
     assert result.exit_code == 0, result.output
-    assert stub.seen == [("POST", "/drain", f"Bearer {SECRET}", {"close": True})]
-    assert f"BALLASTD_TOKEN, {name}" in result.stderr
-    assert TOKEN_M not in result.output
+    sent = None if given_by is None else f"Bearer {TOKEN_M}"
+    assert stub.seen == [("POST", "/drain", sent, {"close": True})]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("ExecStart=", "ExecStart=\nExecStart="),
+        ("--config", "--port 9 --config"),
+        ("--config", "--no-tcp --config"),
+        (" serve", "  serve"),
+        ("ballastd.toml", "missing.toml"),
+        ("ballastd.toml", "broken.toml"),
+        ("", ""),
+    ],
+)
+def test_uninstall_does_not_guess_which_daemon_to_drain(
+    installed: tuple[Path, _Runner], xdg: Path, stub: Stub, old: str, new: str
+) -> None:
+    unit, runner = installed
+    stub.routes[("POST", "/drain")] = (200, DRAINED)
+    _write(xdg / "ballastd.toml", f"[api]\nport = {stub.port}\n")
+    _write(xdg / "broken.toml", "[api\n")
+    if old:
+        lines = unit.read_text().splitlines()
+        edited = [line.replace(old, new) if "ExecStart=" in line else line for line in lines]
+        unit.write_text("\n".join(edited))
+    else:
+        added = unit.with_name(f"{unit.name}.d")
+        added.mkdir()
+        (added / "override.conf").write_text("[Service]\nExecStart=\nExecStart=/x serve\n")
+    refused = _uninstall()
+    assert refused.exit_code == EXIT_FAILED, refused.output
+    error = json.loads(refused.stdout)["error"]
+    assert error["code"] == "drain_failed"
+    assert "--url" in error["message"]
+    assert unit.exists()
+    assert runner.calls == []
+    assert stub.seen == []
+    named = _uninstall("--url", stub.url)
+    assert named.exit_code == 0, named.output
+    assert len(stub.seen) == 1
+
+
+def test_uninstall_by_force_goes_on_if_the_daemon_is_unknown(
+    installed: tuple[Path, _Runner], stub: Stub
+) -> None:
+    unit, _ = installed
+    result = _uninstall("--force")
+    assert result.exit_code == 0, result.output
+    assert any("daemon unknown" in note for note in json.loads(result.stdout)["notes"])
+    assert stub.seen == []
     assert not unit.exists()
 
 
@@ -1111,7 +1196,8 @@ def test_uninstall_system_scope_drain_uses_system_config(
     etc = tmp_path / "etc" / "ballastd"
     unit = tmp_path / "system" / "ballastd.service"
     unit.parent.mkdir(parents=True)
-    unit.write_text(render_systemd_unit(_spec(scope="system", config=etc / "ballastd.toml")))
+    files = {"config": etc / "ballastd.toml", "env_file": etc / "ballastd.env"}
+    unit.write_text(render_systemd_unit(_spec(scope="system", **files)))
     real_paths = svc.service_paths
 
     def paths(platform: Any, scope: Any, **kw: Any) -> svc.ServicePaths:
