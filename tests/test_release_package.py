@@ -20,6 +20,13 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 PROJECT: dict[str, Any] = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]
 PACKAGE_FILES = ["ballastd/__init__.py", "ballastd/py.typed"]
+TRACKED = [
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "pyproject.toml",
+    *(f"src/{name}" for name in PACKAGE_FILES),
+]
 INFO = f"ballastd-{__version__}.dist-info"
 
 
@@ -89,7 +96,7 @@ def test_project_metadata_is_ready_for_an_index() -> None:
 
 def test_complete_artifacts_pass() -> None:
     assert release.check_wheel(wheel_files(), PROJECT, PACKAGE_FILES) == []
-    assert release.check_sdist(sdist_files(), PROJECT, PACKAGE_FILES) == []
+    assert release.check_sdist(sdist_files(), PROJECT, TRACKED) == []
 
 
 @pytest.mark.parametrize(
@@ -115,7 +122,14 @@ def test_wheel_reports_a_missing_file(missing: str) -> None:
 def test_sdist_reports_a_missing_file(missing: str) -> None:
     files = sdist_files()
     del files[missing]
-    assert f"sdist: {missing} is missing" in release.check_sdist(files, PROJECT, PACKAGE_FILES)
+    assert f"sdist: {missing} is missing" in release.check_sdist(files, PROJECT, TRACKED)
+
+
+def test_sdist_rejects_an_untracked_file_whatever_it_holds() -> None:
+    files = {**sdist_files(), "docs/local.toml": b'BALLASTD_MUTATE_TOKEN="placeholder"\n'}
+    problems = release.check_sdist(files, PROJECT, TRACKED)
+    assert problems == ["sdist: docs/local.toml is not tracked by git"]
+    assert release.check_sdist(files, PROJECT, [*TRACKED, "docs/local.toml"]) == []
 
 
 @pytest.mark.parametrize(

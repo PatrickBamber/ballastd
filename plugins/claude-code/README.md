@@ -4,7 +4,7 @@ Connects Claude Code to a running [ballastd](https://github.com/PatrickBamber/ba
 daemon, which decides which memory-heavy local AI workloads may run at the same
 time on one machine. The plugin contains:
 
-- an MCP server entry that runs `ballast mcp --transport stdio`;
+- an MCP server entry that runs `ballast mcp`;
 - a `ballastd` skill that teaches Claude to check headroom, plan before it
   starts anything, hold leases and reservations, and release them when done.
 
@@ -22,10 +22,10 @@ start Claude Code:
 | Variable | Meaning |
 | --- | --- |
 | `BALLASTD_URL` | Daemon base URL. The plugin passes it to `ballast` as `BALLAST_URL`. |
-| `BALLASTD_TOKEN` | Bearer token. A read token allows only the read-only tools. |
+| `BALLASTD_TOKEN` | Bearer token. It takes precedence over a `BALLAST_TOKEN` in your shell. A read token allows only the read-only tools. |
 
-The plugin sets `BALLAST_URL` itself, so a `BALLAST_URL` in your shell has no
-effect here. No token is stored in the plugin.
+The plugin sets `BALLAST_URL` and `BALLAST_UDS` itself, so those two have no
+effect here when you set them in your shell. No token is stored in the plugin.
 
 Installation: [docs/PLUGINS.md](https://github.com/PatrickBamber/ballastd/blob/main/docs/PLUGINS.md).
 License: Apache-2.0.

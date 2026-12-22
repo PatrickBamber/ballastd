@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
+import tokenize
+from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -16,7 +21,7 @@ from click.testing import CliRunner
 
 from ballastd import __version__
 from ballastd.cli import main
-from ballastd.clientconf import DEFAULT_URL, resolve_connection
+from ballastd.clientconf import DEFAULT_URL, Connection, resolve_connection
 from ballastd.mcp.server import TOOLS
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,7 +30,7 @@ CLAUDE = PLUGINS / "claude-code"
 CHATGPT = PLUGINS / "chatgpt"
 DOCS = ROOT / "docs" / "PLUGINS.md"
 SKILLS = (CLAUDE / "skills/ballastd/SKILL.md", CHATGPT / "skills/ballastd/SKILL.md")
-STDIO_ARGS = ["mcp", "--transport", "stdio"]
+STDIO_ARGS = ["mcp", "--transport", "stdio", "--token-env", "BALLASTD_TOKEN"]
 
 _FENCE = re.compile(r"^( *)```(\w+)\n(.*?)^\1```$", re.MULTILINE | re.DOTALL)
 _ENV_REFERENCE = re.compile(r"\$\{([A-Z_]+):-\}")
@@ -126,9 +131,17 @@ def test_portable_manifest_follows_the_agent_plugins_schema() -> None:
     data = load(CHATGPT / "plugin.json")
     assert data["$schema"] == "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
     assert set(data) <= {
-        "$schema", "name", "version", "description", "author", "homepage", "repository",
-        "license", "keywords", "extensions",
-    }  # fmt: skip
+        "$schema",
+        "name",
+        "version",
+        "description",
+        "author",
+        "homepage",
+        "repository",
+        "license",
+        "keywords",
+        "extensions",
+    }
     assert set(data["author"]) <= {"name", "email", "url"}
     interface = data["extensions"]["com.openai"]["interface"]
     assert interface["displayName"] == "ballastd"
@@ -167,6 +180,7 @@ def test_mcp_configs_run_the_stdio_server() -> None:
             "args": STDIO_ARGS,
             "env": {
                 "BALLAST_URL": "${BALLASTD_URL:-}",
+                "BALLAST_UDS": "",
                 "BALLASTD_TOKEN": "${BALLASTD_TOKEN:-}",
             },
         }
@@ -174,27 +188,110 @@ def test_mcp_configs_run_the_stdio_server() -> None:
     assert CliRunner().invoke(main, [*STDIO_ARGS, "--help"]).exit_code == 0
 
 
-@pytest.mark.parametrize(
-    ("user_env", "url", "token"),
-    [
-        ({}, DEFAULT_URL, None),
-        (
-            {"BALLASTD_URL": "https://ballast.example.com", "BALLASTD_TOKEN": "from-the-shell"},
-            "https://ballast.example.com",
-            "from-the-shell",
-        ),
-    ],
-)
-def test_claude_environment_reaches_the_client(
-    tmp_path: Path, user_env: dict[str, str], url: str, token: str | None
+def connection_of(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], env: Mapping[str, str]
+) -> Connection:
+    """The daemon and token that ``ballast ARGS`` would use with exactly ``env``."""
+    resolved: list[Connection] = []
+
+    def record(*call: Any, **options: Any) -> Connection:
+        resolved.append(resolve_connection(*call, **options))
+        return resolved[-1]
+
+    async def no_stdio(_: object) -> None:
+        return None
+
+    monkeypatch.setattr("ballastd.cli.resolve_connection", record)
+    monkeypatch.setattr("ballastd.mcp.transports.run_stdio", no_stdio)
+    monkeypatch.setattr("uvicorn.run", lambda *_, **__: None)
+    cleared = dict.fromkeys(name for name in os.environ if name.startswith("BALLAST"))
+    result = CliRunner().invoke(main, args, env={**cleared, **env})
+    assert result.exit_code == 0, result.output
+    (connection,) = resolved
+    return connection
+
+
+AMBIENT = {
+    "BALLAST_TOKEN": "ambient-mutate",
+    "BALLASTD_MUTATE_TOKEN": "ambient-daemon-mutate",
+    "BALLAST_URL": "http://127.0.0.1:1",
+    "BALLAST_UDS": "/run/other.sock",
+}
+
+
+@pytest.mark.parametrize("ambient", [{}, AMBIENT], ids=["clean", "ambient"])
+def test_claude_plugin_uses_the_documented_url_and_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ambient: dict[str, str]
 ) -> None:
-    template = load(CLAUDE / ".mcp.json")["mcpServers"]["ballastd"]["env"]
-    env = {
-        name: _ENV_REFERENCE.sub(lambda m: user_env.get(m[1], ""), value)
-        for name, value in template.items()
+    server = load(CLAUDE / ".mcp.json")["mcpServers"]["ballastd"]
+    shell = {
+        **ambient,
+        "HOME": str(tmp_path),
+        "XDG_CONFIG_HOME": str(tmp_path),
+        "BALLASTD_URL": "https://ballast.example.com",
+        "BALLASTD_TOKEN": "chosen-read",
     }
-    connection = resolve_connection("mutate", environ=env, config_dir=tmp_path)
-    assert (connection.url, connection.token) == (url, token)
+    configured = {
+        name: _ENV_REFERENCE.sub(lambda m: shell.get(m[1], ""), value)
+        for name, value in server["env"].items()
+    }
+    connection = connection_of(monkeypatch, server["args"], {**shell, **configured})
+    assert (connection.url, connection.uds) == ("https://ballast.example.com", None)
+    assert connection.token == "chosen-read"
+
+
+def test_claude_plugin_defaults_to_the_local_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = load(CLAUDE / ".mcp.json")["mcpServers"]["ballastd"]
+    configured = {n: _ENV_REFERENCE.sub("", value) for n, value in server["env"].items()}
+    home = {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path)}
+    connection = connection_of(monkeypatch, server["args"], {**home, **configured})
+    assert (connection.url, connection.uds, connection.token) == (DEFAULT_URL, None, None)
+
+
+@pytest.mark.parametrize("config", ["mcp.json", ".mcp.json"])
+def test_chatgpt_configs_prefer_the_plugin_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: str
+) -> None:
+    server = load(CHATGPT / config)["mcpServers"]["ballastd"]
+    env = {**AMBIENT, "XDG_CONFIG_HOME": str(tmp_path), "BALLASTD_TOKEN": "chosen-read"}
+    assert connection_of(monkeypatch, server["args"], env).token == "chosen-read"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("typed", ["chosen-read", ""], ids=["token", "empty"])
+def test_documented_tunnel_proxy_uses_only_the_typed_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, typed: str
+) -> None:
+    """Runs the documented shell block with a stub ``ballast``, then resolves what it got."""
+    (block,) = (b for b in fenced(DOCS, "sh") if "--port 7434" in b)
+    captured = tmp_path / "captured"
+    stub = tmp_path / "ballast"
+    stub.write_text('#!/bin/sh\nprintf "%s\\n" "$BALLASTD_TOKEN" "$@" > "$CAPTURED"\n', "utf-8")
+    stub.chmod(0o755)
+    env = {**AMBIENT, "PATH": f"{tmp_path}{os.pathsep}{os.defpath}", "CAPTURED": str(captured)}
+    bash = shutil.which("bash")
+    assert bash is not None
+    subprocess.run([bash, "-c", block], input=f"{typed}\n", env=env, text=True, check=False)
+    if not typed:
+        assert not captured.exists()
+        return
+    token, *args = captured.read_text("utf-8").splitlines()
+    shell = {**AMBIENT, "XDG_CONFIG_HOME": str(tmp_path), "BALLASTD_TOKEN": token}
+    connection = connection_of(monkeypatch, args, shell)
+    assert (connection.url, connection.uds) == ("http://127.0.0.1:7433", None)
+    assert connection.token == "chosen-read"
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["scripts/check_release_package.py", "tests/test_plugins.py", "tests/test_release_package.py"],
+)
+def test_plugin_and_release_sources_have_no_comments(source: str) -> None:
+    with (ROOT / source).open("rb") as handle:
+        comments = [t for t in tokenize.tokenize(handle.readline) if t.type == tokenize.COMMENT]
+    assert [t.string for t in comments if not (t.start[0] == 1 and t.string[:2] == "#!")] == []
 
 
 def test_example_marketplace_lists_the_plugin() -> None:
@@ -227,9 +324,13 @@ def test_skill_covers_every_tool_with_valid_arguments(skill: Path) -> None:
         assert set(call) == {"tool", "arguments"}
         tools[call["tool"]].arguments.model_validate(call["arguments"])
     assert {
-        "plan_workload", "acquire_lease", "release_lease",
-        "reserve_memory", "renew_reservation", "release_reservation",
-    } <= {call["tool"] for call in calls}  # fmt: skip
+        "plan_workload",
+        "acquire_lease",
+        "release_lease",
+        "reserve_memory",
+        "renew_reservation",
+        "release_reservation",
+    } <= {call["tool"] for call in calls}
 
 
 def test_docs_examples_are_valid() -> None:
