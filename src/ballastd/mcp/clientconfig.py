@@ -115,7 +115,8 @@ def render_snippet(
 
     ``stdio`` runs ``ballast mcp`` as a local proxy to the daemon at ``url``;
     ``streamable-http`` connects to the daemon's own ``<url>/mcp`` endpoint.
-    ``token_env=None`` omits authentication (loopback daemon without tokens).
+    ``token_env=None`` omits authentication (loopback daemon without tokens). The proxy
+    then ignores any token in the client's environment, which is for another daemon.
     """
     if _NAME_RE.fullmatch(name) is None:
         raise ValueError(f"invalid server name {name!r} (letters, digits, '-', '_')")
@@ -123,8 +124,7 @@ def render_snippet(
         raise ValueError(f"invalid environment variable name {token_env!r}")
     base = _check_url(url)
     args = ["mcp", "--transport", "stdio", "--url", base]
-    if token_env is not None:
-        args += ["--token-env", token_env]
+    args += ["--no-token"] if token_env is None else ["--token-env", token_env]
     if client == "codex":
         content = _codex(
             transport,

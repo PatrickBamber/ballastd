@@ -882,8 +882,13 @@ SYSTEMD_EDITS = (
     "EnvironmentFile=%h/second.env",
     "EnvironmentFile=/run/%u.env",
     "EnvironmentFile=/a\\\nb.env",
-    "Environment=BALLASTD_MUTATE_TOKEN=0123456789abcdef",
-    'Environment="A=b" "BALLASTD_READ_TOKEN=0123456789abcdef"',
+    "Environment=BALLASTD_MUTATE_TOKEN=placeholder",
+    'Environment="A=b" "BALLASTD_READ_TOKEN=placeholder"',
+    r'Environment="BALLASTD_MUTATE_\x54OKEN=placeholder"',
+    r"Environment=BALLASTD_MUTATE_\124OKEN=placeholder",
+    r"Environment=BALLASTD_READ_\u0054OKEN=placeholder",
+    "Environment=BALLASTD_'READ'_TOKEN=placeholder",
+    r"ExecStart=/x/ballast serve --env\x2dfile /second.env",
     "PassEnvironment=MINE",
     "ExecStart=/x/ballast serve --env-file /second.env",
     "ExecStart=/x/ballast serve --mutate-token-env MINE",
@@ -905,7 +910,7 @@ def test_a_unit_with_other_token_settings_is_not_replaced(
     command = ["service", "print", "--platform", "systemd", "--executable", str(EXE)]
     refused = CliRunner().invoke(main, command)
     assert refused.exit_code == EXIT_INVALID
-    assert "0123456789abcdef" not in refused.output
+    assert "placeholder" not in refused.output
     assert "name it with --env-file" in refused.output
     chosen = CliRunner().invoke(main, [*command, "--env-file", "/second.env"])
     assert parse_unit(chosen.output)["Service"]["EnvironmentFile"] == "/second.env"
@@ -918,7 +923,7 @@ def test_a_unit_with_other_token_settings_is_not_replaced(
         (["--env-file"], {}),
         (["--env-file", "/x.env", "--env-file", "/second.env"], {}),
         (["--read-token-env", "MINE"], {}),
-        ([], {"BALLASTD_READ_TOKEN": "0123456789abcdef"}),
+        ([], {"BALLASTD_READ_TOKEN": "placeholder"}),
     ],
 )
 def test_a_plist_with_other_token_settings_is_not_replaced(
@@ -936,7 +941,7 @@ def test_a_plist_with_other_token_settings_is_not_replaced(
     command = ["service", "print", "--platform", "launchd", "--executable", str(EXE)]
     refused = CliRunner().invoke(main, command)
     assert refused.exit_code == EXIT_INVALID
-    assert "0123456789abcdef" not in refused.output
+    assert "placeholder" not in refused.output
     chosen = CliRunner().invoke(main, [*command, "--env-file", "/second.env"])
     assert chosen.exit_code == 0, chosen.output
 

@@ -508,7 +508,7 @@ def installed_env_file(platform: Platform, path: Path) -> TokenFile | None:
     if not _is_ours(platform, data):
         return None
     named, rest = (_systemd_tokens if platform == "systemd" else _launchd_tokens)(data)
-    if len(named) > 1 or any(_TOKEN_SETUP_RE.search(text) for text in rest):
+    if len(named) > 1 or _TOKEN_SETUP_RE.search(rest):
         raise ServiceError(
             f"the tokens of the installed service are set up in {path} in a way that "
             "installing again would not keep; put them in one file and name it with --env-file",
@@ -525,8 +525,15 @@ _TOKEN_SETUP_RE = re.compile(
 _ENV_FILE_LINE_RE = re.compile(re.escape(_ENV_FILE_DIRECTIVE) + r"(-?)(/(?:[^%\\]|%%)*)(?<!\s)")
 
 
-def _systemd_tokens(data: bytes) -> tuple[list[TokenFile], list[str]]:
-    """The token files of a unit, and all other lines that are not comments."""
+_ESCAPED_RE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([0-7]{3}))")
+"""How systemd lets one write any character of a value (``man systemd.syntax``)."""
+
+
+def _systemd_tokens(data: bytes) -> tuple[list[TokenFile], str]:
+    """The token files of a unit, and all other lines as systemd understands them.
+
+    That is without comments, quotes, which can stand within a word, and escapes.
+    """
     named: list[TokenFile] = []
     rest: list[str] = []
     for line in os.fsdecode(data).split("\n"):
@@ -534,10 +541,17 @@ def _systemd_tokens(data: bytes) -> tuple[list[TokenFile], list[str]]:
             named.append(TokenFile(Path(found[2].replace("%%", "%")), required=not found[1]))
         elif not line.lstrip().startswith(("#", ";")):
             rest.append(line)
-    return named, rest
+    text = re.sub(r"[\"']", "", "\n".join(rest))
+    return named, _ESCAPED_RE.sub(_unescaped, text)
 
 
-def _launchd_tokens(data: bytes) -> tuple[list[TokenFile], list[str]]:
+def _unescaped(found: re.Match[str]) -> str:
+    digits, base = (found[4], 8) if found[4] else (found[1] or found[2] or found[3], 16)
+    code = int(digits, base)
+    return chr(code) if code <= sys.maxunicode else ""
+
+
+def _launchd_tokens(data: bytes) -> tuple[list[TokenFile], str]:
     """The token files of a plist, and all else that is passed to the daemon."""
     plist = plistlib.loads(data)
     named: list[TokenFile] = []
@@ -549,7 +563,7 @@ def _launchd_tokens(data: bytes) -> tuple[list[TokenFile], list[str]]:
             rest.append(str(word))
         else:
             named.append(TokenFile(Path(path), required=True))
-    return named, rest
+    return named, "\n".join(rest)
 
 
 # -- operations ------------------------------------------------------------------------
