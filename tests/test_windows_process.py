@@ -21,7 +21,7 @@ from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Final
 
 import pytest
 from click.testing import CliRunner
@@ -551,6 +551,19 @@ def during(host: FakeWindows, call: str, action: Callable[[], object], nth: int 
     host.meanwhile = meanwhile
 
 
+def after_this(host: FakeWindows, action: Callable[[], object]) -> None:
+    """Let something happen right before the library call after the one about to be made."""
+
+    def meanwhile(_name: str) -> None:
+        host.meanwhile = lambda _: None
+        action()
+
+    host.meanwhile = meanwhile
+
+
+JOB_QUERY: Final = "QueryInformationJobObject"
+
+
 def fail_now(host: FakeWindows, call: str, then: Callable[[], object] = lambda: None) -> None:
     """Let the library call about to be made fail, and something happen after it."""
     host.fail[call] = 0xC0000001 if call.startswith("Nt") else 31
@@ -593,11 +606,7 @@ def around_the_list(
     def follow() -> None:
         before()
 
-        def meanwhile(_name: str) -> None:
-            host.meanwhile = lambda _: None
-            after()
-
-        host.meanwhile = meanwhile
+        after_this(host, after)
 
     during(host, "NtQuerySystemInformation", follow)
 
@@ -2482,18 +2491,147 @@ def test_that_a_held_process_ends_says_nothing_about_earlier_ones_with_its_pid(
     assert child.exit_code is None
 
 
+def test_a_process_that_joins_and_ends_while_a_list_is_judged_may_be_on_the_next(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+
+    def pass_by() -> None:
+        host.lingering.append(host.fork(process.pid))
+        host.exit(host.lingering[0].pid)
+
+    around_the_list(host, after=pass_by)
+    for _ in range(2):
+        assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+@pytest.mark.parametrize("held", [False, True])
 def test_a_process_that_is_listed_again_after_it_has_ended_is_no_escape(
+    host: FakeWindows, driver: WindowsProcessDriver, held: bool
+) -> None:
+    process = driver.launch("w1", SPEC)
+    ended: list[Any] = []
+
+    def start() -> None:
+        ended.append(host.fork(process.pid))
+        host.lingering.append(ended[0])
+
+    if held:
+        start()
+        assert not driver.is_drained(process)
+        host.exit(ended[0].pid)
+    else:
+        around_the_list(host, before=start, after=lambda: host.exit(ended[0].pid))
+    for _ in range(3):
+        assert not driver.is_drained(process)
+    host.lingering.clear()
+    assert not driver.is_drained(process)
+    assert ended[0] not in host.handles.values()
+    del host.processes[ended[0].pid]
+    healthy(host, driver, process)
+
+
+def test_a_process_like_one_that_was_listed_after_it_had_ended_is_ours_from_its_start(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    worker = host.fork(process.pid)
+    assert not driver.is_drained(process)
+    host.lingering.append(worker)
+    host.exit(worker.pid)
+    assert not driver.is_drained(process)
+    host.lingering.clear()
+    assert not driver.is_drained(process)
+    del host.processes[worker.pid]
+    twin = host.twin(worker)
+    host.go_on(5000)
+    child = host.fork(twin.pid, escapes=True)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert child.exit_code == 1
+
+
+def test_an_escape_like_one_that_has_ended_is_not_excused_for_that(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
     process = driver.launch("w1", SPEC)
     ended = passing_by(host, driver, process, process.pid)
-    host.lingering.append(ended)
-    host.processes[ended.pid] = ended
-    for _ in range(3):
-        assert not driver.is_drained(process)
-    host.lingering.clear()
-    del host.processes[ended.pid]
+    twin = host.twin(ended, escapes=True)
+    between = host.fork(twin.pid)
+    unseen = host.fork(between.pid)
+    host.vanish(between.pid)
+    around_the_list(host, after=lambda: host.vanish(twin.pid))
+    assert not driver.is_drained(process)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert unseen.exit_code is None
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_what_a_listed_stranger_started_is_not_that_of_a_ghost_with_its_pid(
+    host: FakeWindows, driver: WindowsProcessDriver, reused: bool
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    pid = None
+    if reused:
+        worker = host.fork(process.pid)
+        host.vanish(worker.pid)
+        pid = worker.pid
+    guest = host.spawn(parent=4, pid=pid)
+    host.go_on(5)
+    host.same_tick = True
+    child = host.fork(guest.pid)
+    grandchild = host.fork(child.pid)
+    job = host.jobs[job_name(process.cgroup_path)]
+
+    def join() -> None:
+        job.add(child.pid)
+        if not reused:
+            job.add(guest.pid)
+            host.vanish(guest.pid)
+
+    around_the_list(host, after=join)
+    assert not driver.is_drained(process)
+    with suppress(DriverError):
+        driver.kill(process)
+    assert child.exit_code == 1
+    assert grandchild.exit_code is None
+
+
+@pytest.mark.parametrize("held", ["by the port", "by the list", "by the scope"])
+def test_that_a_process_ends_right_after_it_is_held_says_nothing_about_earlier_ones(
+    host: FakeWindows, driver: WindowsProcessDriver, held: str
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    child = host.fork(stranger.pid)
+    host.vanish(stranger.pid)
+    host.go_on(10_000)
+    started: list[Any] = []
+
+    def start() -> None:
+        escapes = held == "by the scope"
+        started.append(host.fork(process.pid, pid=stranger.pid, escapes=escapes))
+
+    def end() -> None:
+        assert started[0] in host.handles.values()
+        host.exit(started[0].pid)
+
+    if held == "by the port":
+        start()
+        during(host, "PostQueuedCompletionStatus", lambda: after_this(host, end))
+    elif held == "by the list":
+        around_the_list(host, before=start, after=lambda: during(host, JOB_QUERY, end))
+    else:
+        start()
+        during(host, "AssignProcessToJobObject", lambda: after_this(host, end))
+    assert not driver.is_drained(process)
+    assert started[0].exit_code == 0
     healthy(host, driver, process)
+    assert child.exit_code is None
 
 
 def test_a_clock_set_back_within_a_tick_of_the_uptime_makes_no_stranger_ours(
@@ -3348,7 +3486,7 @@ class Race:
         self.steps = list(steps)
         self.wait = self.steps[0][0] if self.steps else 0
         self.lost = self.escaped = self.reused = self.veiled = self.muted = self.nudged = False
-        self.hushed = False
+        self.hushed = self.lingers = False
         self.unreported = False
         self.joined_unreported: set[FakeProcess] = set()
         self.ended_unreported: set[int] = set()
@@ -3429,15 +3567,17 @@ class Race:
         """Start a process that looks just like one that has ended.
 
         If that one was a stranger and has been listed, nobody can tell that this one is not.
+        The clock may be set back for it, but not ahead, which could hide an earlier setback.
         """
+        now = self.host._clock
         parents = {p.pid: p for p in self.ours + self.strangers if p.exit_code is None}
-        fit = [p for p in self.dead if p.pid in self.free and p.parent in parents]
+        dead = (p for p in self.dead if p.pid in self.free and p.created <= now)
+        fit = [p for p in dead if p.parent in parents]
         if not fit:
             return
         like = fit[index % len(fit)]
         parent = parents[like.parent]
         group = self.ours if parent in self.ours else self.strangers
-        now = self.host._clock
         self.start_from(parent, group, escapes=escapes, pid=None, like=like)
         self.free.remove(like.pid)
         self.nudged |= now - like.created <= 500_000
@@ -3454,7 +3594,7 @@ class Race:
     def replace(self, group: list[Any], index: int, *, muted: bool) -> None:
         held = [self.root, *self.host.handles.values()]
         victim = self.pick([p for p in group if p not in held], index)
-        if victim is None or self.root.exit_code is not None:
+        if victim is None or self.root.exit_code is not None or self.lingers:
             return
         self.start_from(victim, group, escapes=True, pid=None)
         self.stop(victim, foreign=group is self.strangers)
@@ -3517,10 +3657,23 @@ class Race:
             if key in self.parents:
                 self.ended_unreported.add(process.pid)
         self.lost |= unseen and key in self.parents
-        if process is not self.root and process not in self.host.handles.values():
+        if self.lingers and not process.denied:
+            self.host.lingering.append(process)
+        elif process is not self.root and process not in self.host.handles.values():
             del self.host.processes[process.pid]
             self.free.append(process.pid)
             self.dead.append(process)
+
+    def linger(self, _name: str, _index: int, on: bool) -> None:
+        """Those that end from now on stay on the list for a while, or not any more."""
+        self.lingers = on
+        for process in () if on else self.host.lingering:
+            if process is not self.root and process not in self.host.handles.values():
+                del self.host.processes[process.pid]
+                self.free.append(process.pid)
+                self.dead.append(process)
+        if not on:
+            self.host.lingering.clear()
 
     def fault(self, name: str, _index: int, _flag: bool) -> None:
         self.host.fail[name] = 0xC0000001 if name.startswith("Nt") else 31
@@ -3577,6 +3730,7 @@ STEP = st.tuples(
             "setback",
             "twin",
             "twin",
+            "linger",
         ]
     ),
     st.integers(0, 5),
