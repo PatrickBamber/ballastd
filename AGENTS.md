@@ -174,12 +174,15 @@ All must pass with zero warnings before committing. Verification runbook:
   the limits). It decides only from: held handles (an open handle keeps a PID from being
   reused), the job's completion port (who joined), and one `NtQuerySystemInformation` list with
   creation times; never from the job's `TotalProcesses`. A process is assigned to a job only if its parent
-  is held and its own handle confirms parent and creation time. A child outside the job that
-  may not be assigned (error 5), ended first or has an unprovable parent breaches the scope for good: it
+  is held, its own handle confirms parent and creation time, and it is younger than that parent (creation
+  times can be as coarse as the system clock). A child outside the job that may not be assigned (error 5),
+  ended first or has an unprovable parent (also one of the same age) breaches the scope for good: it
   stays `POPULATED` and is never removed, without failing sweeps. A failed call never breaches;
   the process list of a failed look is judged again before a new one is taken. PIDs that joined
   and ended are `_Ghost` records (PID, until when), never bare PIDs: each is kept until a list
-  taken after its end was judged, and known strangers stay strangers. A scope is empty
+  taken after its end was judged. A join notice dates a ghost by the PID's present
+  holder only if it was read before that one was looked up, or while it is held. Known strangers and what they start stay strangers. A handle
+  leaves `JobScope` only once `CloseHandle` succeeded, a scope leaves the probe only once its job is closed. A scope is empty
   only if its job was empty and every member had ended *before* the list was taken. Memory is
   credited back only when the scope is empty or gone. Boot ids include the hashed
   `MachineGuid`; without one there is no boot id. A LUID belongs to one card only, and GPU indices

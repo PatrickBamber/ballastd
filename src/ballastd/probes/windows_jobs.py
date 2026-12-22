@@ -239,7 +239,10 @@ class WindowsJobProbe:
                 raise ProbeError(held.breach)
 
     def remove(self, scope: str) -> None:
-        """Close an empty scope's job; idempotent. A breached one is never removed."""
+        """Close an empty scope's job; idempotent. A breached one is never removed.
+
+        A scope that cannot be closed completely stays ours, so that this can be repeated.
+        """
         with self._lock:
             state = self.scope_state(scope)
             held = self._scopes.get(scope)
@@ -247,10 +250,10 @@ class WindowsJobProbe:
                 raise ProbeError(held.breach)
             if not state.released:
                 raise ProbeError(f"{scope} is {state.value}; refusing to remove it")
-            self._scopes.pop(scope, None)
-        if held is not None:
-            with _inspecting(f"the job object of {scope}"):
-                held.close()
+            if held is not None:
+                with _inspecting(f"the job object of {scope}"):
+                    held.close()
+                del self._scopes[scope]
 
     def scope_state(self, cgroup_path: str) -> ScopeState:
         """A breached scope stays populated: whether it is empty cannot be known.
