@@ -175,9 +175,11 @@ All must pass with zero warnings before committing. Verification runbook:
   reused), the job's completion port (who joined), and one `NtQuerySystemInformation` list with
   creation times; never from the job's `TotalProcesses`. A process is assigned to a job only if its parent
   is held and its own handle confirms parent and creation time. A child outside the job that
-  cannot be assigned, ended first or has an unprovable parent breaches the scope for good: it
+  may not be assigned (error 5), ended first or has an unprovable parent breaches the scope for good: it
   stays `POPULATED` and is never removed, without failing sweeps. A failed call never breaches;
-  the process list of a failed look is judged again before a new one is taken. A scope is empty
+  the process list of a failed look is judged again before a new one is taken. PIDs that joined
+  and ended are `_Ghost` records (PID, until when), never bare PIDs: each is kept until a list
+  taken after its end was judged, and known strangers stay strangers. A scope is empty
   only if its job was empty and every member had ended *before* the list was taken. Memory is
   credited back only when the scope is empty or gone. Boot ids include the hashed
   `MachineGuid`; without one there is no boot id. A LUID belongs to one card only, and GPU indices
