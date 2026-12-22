@@ -42,6 +42,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   --json` as a fallback for unreadable processes. What can't be measured stays
   charged in full and never fails a sweep. Verified with unit tests and fixtures
   only; verification on real Linux AMD hardware is pending.
+- **Web GUI** at `GET /ui`, served by the daemon from files in the package, with a
+  strict Content-Security-Policy and nothing loaded from other hosts. It shows pools,
+  workloads, leases and reservations, and can start, stop, evict, renew, release,
+  reserve and drain with the caller's own token, which stays in `sessionStorage`.
+  The files load without a token; every API route is gated as before.
+- `POST /leases` and MCP `acquire_lease` accept `approved_victims`, the only workloads
+  the request may evict. If making room needs others, it is refused with
+  `eviction_not_approved` (409) before anything is stopped. Without it nothing changes.
+- `GET /status` and MCP `get_status` report `host_os` (operating system, kernel
+  release and architecture).
 
 ### Changed
 

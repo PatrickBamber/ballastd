@@ -4,7 +4,8 @@
   is served alongside. Binding any non-loopback address without bearer-token
   auth is refused when the settings are built (fail closed).
 * Optional scoped bearer auth: ``read`` for observation, ``mutate`` for
-  lease/workload mutations. ``GET /health`` is always open (liveness only).
+  lease/workload mutations. ``GET /health`` is always open (liveness only), and
+  so are the static files of the web GUI (:mod:`ballastd.api.webui`).
   Authentication runs before any body is read, so an unauthenticated request
   is always 401, never 422.
 * State-changing requests a foreign web page could cause are refused with 403,
@@ -66,6 +67,7 @@ from ballastd.api.schemas import (
     StopRequest,
 )
 from ballastd.api.service import BallastService
+from ballastd.api.webui import UI_PATHS, install_ui
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.errors import (
     BallastError,
@@ -99,6 +101,7 @@ from ballastd.orchestrator import (
     AdmissionTimeout,
     Draining,
     EvictionFailed,
+    EvictionNotApproved,
     InsufficientMemory,
     OrchestratorInconsistent,
     RecoveryBlocked,
@@ -137,6 +140,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (ReservationConflict, 409),
     (InsufficientMemory, 409),
     (EvictionFailed, 409),
+    (EvictionNotApproved, 409),
     (WorkloadBusy, 409),
     (GateClosed, 409),
     (ThrashDetected, 503),
@@ -234,12 +238,15 @@ class AuthGate:
     scope checks (403) stay with the route dependencies.
     """
 
-    def __init__(self, app: ASGIApp, auth: AuthConfig) -> None:
+    def __init__(
+        self, app: ASGIApp, auth: AuthConfig, open_paths: frozenset[str] = OPEN_PATHS
+    ) -> None:
         self.app = app
         self.auth = auth
+        self.open_paths = open_paths
 
     async def __call__(self, scope: AsgiScope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and self.auth.enabled and scope["path"] not in OPEN_PATHS:
+        if scope["type"] == "http" and self.auth.enabled and scope["path"] not in self.open_paths:
             try:
                 resolve_scopes(self.auth, Headers(scope=scope).get("authorization"))
             except ApiError as exc:
@@ -283,10 +290,15 @@ class BrowserGate:
         await self.app(scope, receive, send)
 
 
-def install_gates(app: FastAPI, auth: AuthConfig) -> None:
-    """Authentication first (401), then the browser check (403), then the routes."""
+def install_gates(
+    app: FastAPI, auth: AuthConfig, *, open_paths: frozenset[str] = OPEN_PATHS
+) -> None:
+    """Authentication first (401), then the browser check (403), then the routes.
+
+    Starlette runs the middleware added last first.
+    """
     app.add_middleware(BrowserGate, auth=auth)
-    app.add_middleware(AuthGate, auth=auth)  # the last one added runs first
+    app.add_middleware(AuthGate, auth=auth, open_paths=open_paths)
 
 
 _HTTP_CODES = {404: "not_found", 405: "method_not_allowed"}
@@ -388,8 +400,9 @@ def create_app(
     app.state.auth = settings.auth
     app.state.runtime = runtime
     app.state.service = service
-    install_gates(app, settings.auth)
+    install_gates(app, settings.auth, open_paths=OPEN_PATHS | UI_PATHS)
     install_error_handlers(app)
+    install_ui(app)
     mcp = McpServer(_local_backend(service))
 
     @app.exception_handler(RequestValidationError)
@@ -438,7 +451,11 @@ def create_app(
     @app.post("/leases")
     async def acquire(body: AcquireRequest, _: Mutate, request: Request) -> JSONResponse:
         result = await _service(request).acquire(
-            body.workload, body.owner, ttl_s=body.ttl_s, idle_ttl_s=body.idle_ttl_s
+            body.workload,
+            body.owner,
+            ttl_s=body.ttl_s,
+            idle_ttl_s=body.idle_ttl_s,
+            approved_victims=body.approved_victims,
         )
         return _json(result, 201)
 
