@@ -17,9 +17,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   whose tokens somebody set up in it in another way. On Linux a file named with
   `--env-file` is now required, as on macOS: without it the service doesn't start, instead
   of running without tokens.
-- On macOS `ballast serve --uds PATH` starts again after a crash that left the socket behind.
-  On both systems a socket that another program bound through a link to its directory is
-  no longer replaced.
+- `ballast serve --uds PATH` records in `PATH.lock` which socket it made, and after a crash
+  replaces only that one, now also on macOS. SIGTERM removes the socket, as it always should
+  have. `serve` refuses to start over any other socket: 0.2.0 left its own behind at every
+  stop, so **after updating from 0.2.0 delete that file once**, with the daemon stopped.
 - `ballast mcp --token-env NAME` with an explicit endpoint no longer sends the token of
   another variable such as `BALLASTD_TOKEN` if `NAME` is a variable of your own and is empty.
   `ballast mcp --no-token` sends none at all; `ballast mcp config --no-token` now writes it.

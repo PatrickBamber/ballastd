@@ -559,6 +559,8 @@ def test_cli_reserve_invalid_arguments(stub: Stub, args: list[str], fragment: st
 
 
 def test_cli_reserve_runs_command_and_releases(stub: Stub, tmp_path: Path) -> None:
+    """The release is sent once; a renewal that was already on its way may arrive after it."""
+    renew, release = ("POST", "/reservations/rsv-1/renew"), ("DELETE", "/reservations/rsv-1")
     stub.routes[("POST", "/reservations")] = (201, {"reservation": _reservation(), "evicted": []})
     stub.routes[("POST", "/reservations/rsv-1/renew")] = (200, _reservation())
     stub.routes[("DELETE", "/reservations/rsv-1")] = (200, _reservation())
@@ -587,9 +589,11 @@ def test_cli_reserve_runs_command_and_releases(stub: Stub, tmp_path: Path) -> No
         "evict": False,
         "label": "render",
     }
-    assert ("POST", "/reservations/rsv-1/renew") in stub.calls()
-    assert stub.calls()[-1] == ("DELETE", "/reservations/rsv-1")
-    assert stub.seen[-1][3] == {"owner": "me"}
+    assert stub.calls("DELETE") == [release]
+    released = stub.calls().index(release)
+    assert renew in stub.calls()[:released]
+    assert stub.calls()[released + 1 :] in ([], [renew])
+    assert stub.seen[released][3] == {"owner": "me"}
 
 
 def test_cli_reserve_refused_and_not_executable(stub: Stub) -> None:
