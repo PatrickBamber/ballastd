@@ -72,9 +72,16 @@ from ballastd.probes.windows_jobs import (
     scope_bytes,
 )
 from ballastd.probes.windows_memory import WindowsMemoryProbe, parse_physical_memory
+from ballastd.probes.windows_scope import _Clock
 from ballastd.store import StateStore
 from ballastd.store.lock import StateDirLock
-from ballastd.win32 import Kernel32, PhysicalMemory, ProcessMemory, Win32Error
+from ballastd.win32 import (
+    JOB_BASIC_PROCESS_ID_LIST,
+    Kernel32,
+    PhysicalMemory,
+    ProcessMemory,
+    Win32Error,
+)
 from ballastd.workload import LaunchSpec
 from tests import conftest
 from tests.windows_fakes import (
@@ -413,12 +420,15 @@ def test_stopping_ends_escaped_children_and_those_they_start_meanwhile(
     assert driver.is_drained(process)
 
 
+@pytest.mark.parametrize("ahead", [0, 100])
 def test_a_child_older_than_the_member_with_its_parents_pid_is_not_ours(
-    host: FakeWindows, driver: WindowsProcessDriver
+    host: FakeWindows, driver: WindowsProcessDriver, ahead: int
 ) -> None:
+    """However late the clock says it was created: it ran before the workload."""
+    foreign = host.spawn(parent=host.next_pid + 4)
+    foreign.created += ahead
     process = driver.launch("w1", SPEC)
-    foreign = host.spawn(parent=process.pid)
-    foreign.created = host.processes[process.pid].created - 1
+    assert foreign.parent == process.pid
     driver.kill(process)
     assert foreign.exit_code is None
     assert driver.is_drained(process)
@@ -1964,8 +1974,9 @@ def test_of_two_job_processes_with_one_pid_the_last_one_counts(
 
 
 @pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("same_tick", [False, True])
 def test_who_was_seen_in_the_job_is_not_mistaken_for_the_next_with_its_pid(
-    host: FakeWindows, driver: WindowsProcessDriver, fails: bool
+    host: FakeWindows, driver: WindowsProcessDriver, fails: bool, same_tick: bool
 ) -> None:
     """Its own notice was lost; that of its successor is not about it."""
     process = driver.launch("w1", SPEC)
@@ -1978,6 +1989,7 @@ def test_who_was_seen_in_the_job_is_not_mistaken_for_the_next_with_its_pid(
 
     def reuse() -> None:
         host.vanish(worker.pid)
+        host.same_tick = same_tick
         host.fork(process.pid, pid=worker.pid)
 
     if fails:
@@ -2071,6 +2083,225 @@ def test_a_job_process_replaced_by_another_before_a_second_attempt_is_no_stray(
     during(host, "NtQuerySystemInformation", start)
     assert not driver.is_drained(process)
     healthy(host, driver, process)
+
+
+def test_who_is_named_when_the_job_is_asked_about_others_is_not_forgotten(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """A worker whose notice was lost starts a process outside the job and ends at once."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    replaced = host.fork(process.pid)
+    host.vanish(replaced.pid)
+    host.spawn(parent=4, pid=replaced.pid, denied=True)
+    started: list[Any] = []
+
+    def join() -> None:
+        started.append(host.fork(process.pid))
+        port.queue.remove((6, started[0].pid))
+        during(host, "QueryInformationJobObject", leave, nth=3)
+
+    def leave() -> None:
+        started.append(host.fork(started[0].pid, escapes=True))
+        host.vanish(started[0].pid)
+
+    during(host, "OpenProcess", join)
+    assert not driver.is_drained(process)
+    assert started[1].exit_code is None
+    host.exit(process.pid)
+    breached(driver, process)
+    assert started[1].exit_code is None
+
+
+def test_a_stranger_that_got_a_pid_and_ended_as_well_makes_nobody_a_stray(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    children: list[Any] = []
+
+    def reuse() -> None:
+        host.vanish(children[0].pid)
+        stranger = host.spawn(parent=4, pid=children[0].pid)
+        during(host, "IsProcessInJob", lambda: host.exit(stranger.pid))
+
+    def start() -> None:
+        children.append(host.fork(process.pid))
+        during(host, "OpenProcess", reuse)
+
+    during(host, "NtQuerySystemInformation", start)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+def test_what_ran_before_the_workload_is_not_ours_if_its_parent_is_put_into_the_job(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    guest = host.spawn(parent=4)
+    older = host.fork(guest.pid)
+    process = driver.launch("w1", SPEC)
+    host.jobs[job_name(process.cgroup_path)].add(guest.pid)
+    assert not driver.is_drained(process)
+    younger = host.fork(guest.pid, escapes=True)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert (older.exit_code, younger.exit_code) == (None, 1)
+
+
+@pytest.mark.parametrize("orphaned", [False, True])
+def test_a_clock_that_is_set_back_hides_no_escaped_process(
+    host: FakeWindows, driver: WindowsProcessDriver, orphaned: bool
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    worker = host.fork(process.pid) if orphaned else host.processes[process.pid]
+    host.set_back(1)
+    child = host.fork(worker.pid, escapes=True)
+    assert child.created < worker.created
+    if orphaned:
+        host.vanish(worker.pid)
+        breached(driver, process)
+        assert child.exit_code is None
+    else:
+        assert not driver.is_drained(process)
+        healthy(host, driver, process)
+        assert child.exit_code == 1
+
+
+@pytest.mark.parametrize("during_the_look", [False, True])
+def test_a_clock_that_is_set_back_makes_no_stranger_ours(
+    host: FakeWindows, driver: WindowsProcessDriver, during_the_look: bool
+) -> None:
+    """Its parent's PID went to a job process, which now seems to be the older one."""
+    process = driver.launch("w1", SPEC)
+    launcher = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    foreign = host.fork(launcher.pid)
+
+    def reuse() -> None:
+        host.vanish(launcher.pid)
+        host.set_back(1)
+        worker = host.fork(process.pid, pid=launcher.pid)
+        assert foreign.created > worker.created
+
+    if during_the_look:
+        around_the_list(host, after=reuse)
+    else:
+        reuse()
+    for _ in range(3):
+        assert not driver.is_drained(process)
+        with suppress(DriverError):
+            driver.kill(process)
+    assert foreign.exit_code is None
+
+
+def test_a_clock_that_is_set_back_a_little_hides_no_escaped_process(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """Too little to be told from a coarse clock."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    host.pace_ms = 1
+    worker = host.fork(process.pid)
+    host.set_back(0.01)
+    child = host.fork(worker.pid, escapes=True)
+    assert child.created < worker.created
+    breached(driver, process)
+    assert child.exit_code is None
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_a_clock_that_is_set_back_right_after_a_list_hides_nothing_from_the_next(
+    host: FakeWindows, driver: WindowsProcessDriver, interrupted: bool
+) -> None:
+    """Nor if time passes between reading the clock and the uptime."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    children: list[Any] = []
+
+    def start() -> None:
+        worker = host.fork(process.pid)
+        host.set_back(1)
+        children.append(host.fork(worker.pid, escapes=True))
+
+    if interrupted:
+
+        def wait() -> None:
+            host.go_on(500)
+            around_the_list(host, after=start)
+
+        during(host, "GetTickCount64", wait)
+    else:
+        around_the_list(host, after=start)
+    assert not driver.is_drained(process)
+    breached(driver, process)
+    assert children[0].exit_code is None
+
+
+def test_a_strangers_child_is_not_ours_if_its_parents_pid_went_to_a_job_process(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    launcher = host.spawn(parent=4)
+    orphan = host.fork(launcher.pid)
+    host.vanish(launcher.pid)
+    host.fork(process.pid, pid=launcher.pid)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert orphan.exit_code is None
+
+
+def test_a_child_that_joined_while_another_was_taken_in_is_no_stray_if_it_ends_at_once(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    host.fork(process.pid)
+    children: list[Any] = []
+    during(host, "OpenProcess", lambda: children.append(host.fork(process.pid)))
+    listed = host.meanwhile
+
+    def meanwhile(name: str) -> None:
+        if children and name == "NtQuerySystemInformation":
+            during(host, "PostQueuedCompletionStatus", lambda: host.vanish(children[0].pid))
+        else:
+            listed(name)
+
+    host.meanwhile = meanwhile
+    assert not driver.is_drained(process)
+    assert children[0].pid not in host.processes
+    healthy(host, driver, process)
+
+
+def test_a_setback_is_taken_to_be_as_large_as_it_can_have_been() -> None:
+    """Time can pass before and after the uptime is read, and the clock can go ahead again."""
+    clock = _Clock()
+    for before, uptime, after in ((100, 0, 100), (150, 50, 150)):
+        clock.read(before, uptime, after)
+        assert clock.setback == 0
+    clock.read(150, 100, 900)
+    assert clock.setback == 750
+    clock.read(2000, 200, 2000)
+    assert clock.setback == 750
+    clock.read(1000, 300, 1000)
+    assert clock.setback == 1100
+
+
+def test_a_clock_that_is_slowed_down_still_dates_processes(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    host.go_on(10_000)
+    host.set_back(0.05)
+    tool = host.fork(process.pid, escapes=True)
+    child = host.fork(tool.pid)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert child.exit_code == 1
 
 
 def test_a_stray_is_not_excused_by_the_first_of_two_processes_that_got_its_pid(
@@ -2265,10 +2496,11 @@ def test_a_workload_that_never_lets_a_look_finish_is_an_error(
 class Race:
     """Random processes that come and go before any library call, and what is true of them.
 
-    ``lost`` is set by the one thing no process list can show: an escaped process that
-    started another one and ended without ever being listed. PIDs are reused at any time,
-    by the workload and by strangers, processes can be as old as their parents, those
-    outside the job can be closed to us, and any call can fail; that excuses nothing.
+    ``lost`` is set by the one thing nobody can tell us: that a process started another one
+    and ended without ever being listed, or named or reported by the job. PIDs are reused at
+    any time, by the workload and by strangers, processes can be as old as their parents, or
+    seem younger after the clock was set back, those outside the job can be closed to us,
+    notices get lost, and any call can fail; that excuses nothing.
     """
 
     def __init__(self, steps: list[tuple[int, str, int, bool]]) -> None:
@@ -2284,7 +2516,16 @@ class Race:
         self.parents: set[tuple[int, int]] = set()
         self.steps = list(steps)
         self.wait = self.steps[0][0] if self.steps else 0
-        self.lost = self.escaped = self.reused = self.veiled = False
+        self.lost = self.escaped = self.reused = self.veiled = self.muted = self.nudged = False
+        self.unreported: set[tuple[int, int]] = set()
+        self.query = self.host.QueryInformationJobObject
+        self.host.__dict__["QueryInformationJobObject"] = self.name_those_in_the_job
+
+    def name_those_in_the_job(self, handle: int, kind: int, *rest: Any) -> int:
+        done = self.query(handle, kind, *rest)
+        if done and kind == JOB_BASIC_PROCESS_ID_LIST:
+            self.listed.update((p.pid, p.created) for p in self.ours if self.inside(p))
+        return done
 
     def inside(self, process: Any) -> bool:
         job = self.host.jobs[job_name(self.process.cgroup_path)]
@@ -2316,6 +2557,11 @@ class Race:
         outside = escapes or not inside
         child = self.host.fork(parent.pid, escapes=escapes, pid=pid, denied=self.veiled and outside)
         self.veiled = False
+        port = self.host.jobs[job_name(self.process.cgroup_path)].port
+        if self.muted and self.inside(child) and port is not None:
+            port.queue.remove((6, child.pid))
+            self.unreported.add((child.pid, child.created))
+        self.muted = False
         group.append(child)
         self.escaped |= inside and escapes
 
@@ -2333,7 +2579,8 @@ class Race:
         if process is None:
             return
         key = (process.pid, process.created)
-        unseen = key not in self.listed and not foreign and not self.inside(process)
+        silent = not self.inside(process) or key in self.unreported
+        unseen = key not in self.listed and not foreign and silent
         self.lost |= unseen and key in self.parents
         self.host.exit(process.pid)
         if process is not self.root and process not in self.host.handles.values():
@@ -2345,6 +2592,15 @@ class Race:
 
     def tie(self, _name: str, _index: int, _flag: bool) -> None:
         self.host.same_tick = True
+
+    def setback(self, _name: str, _index: int, small: bool) -> None:
+        self.host.set_back(0.01 if small else 1)
+        self.nudged |= small
+        if small:
+            self.host.pace_ms = 1
+
+    def mute(self, _name: str, _index: int, _flag: bool) -> None:
+        self.muted = True
 
     def veil(self, _name: str, _index: int, _flag: bool) -> None:
         self.veiled = True
@@ -2363,7 +2619,20 @@ class Race:
 STEP = st.tuples(
     st.sampled_from([0, 0, 0, 1, 2, 5, 9]),
     st.sampled_from(
-        ["fork", "fork", "escape", "end", "end", "end", "stranger", "fault", "tie", "veil"]
+        [
+            "fork",
+            "fork",
+            "escape",
+            "end",
+            "end",
+            "end",
+            "stranger",
+            "fault",
+            "tie",
+            "veil",
+            "mute",
+            "setback",
+        ]
     ),
     st.integers(0, 5),
     st.booleans(),
@@ -2383,10 +2652,11 @@ def test_no_interleaving_releases_a_running_scope_or_touches_a_stranger(
         if kill:
             with suppress(DriverError):
                 race.driver.kill(race.process)
-        assert not any(race.inside(p) for p in race.strangers)
-        assert all(p.exit_code in (None, 0) for p in race.strangers)
+        if not (race.nudged and race.reused):
+            assert not any(race.inside(p) for p in race.strangers)
+            assert all(p.exit_code in (None, 0) for p in race.strangers)
     breach = race.jobs._scopes[race.process.cgroup_path].breach
-    if not race.escaped and not race.reused:
+    if not race.escaped and not race.reused and not race.unreported:
         assert breach is None
         for process in list(race.ours):
             if process.exit_code is None:

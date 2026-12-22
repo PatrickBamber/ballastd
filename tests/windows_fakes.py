@@ -32,6 +32,8 @@ FAILED = {
     "CreateToolhelp32Snapshot": INVALID_HANDLE,
 }
 """What a failed call returns, unless that is 0 or an ``NTSTATUS``."""
+CLOCKS = {"GetTickCount64", "GetSystemTimePreciseAsFileTime"}
+"""Calls that Windows does not let fail."""
 
 
 class Function:
@@ -112,10 +114,13 @@ class FakeWindows:
         self.looked_up: list[int] = []
         """The PIDs passed to ``OpenProcess``."""
         self._next_handle = 0x100
-        self._next_pid = 4000
+        self.next_pid = 4004
         self._clock = 133_000_000_000_000_000
         self.same_tick = False
         """Let the next process be as old as the last one, unless that one had its PID."""
+        self.uptime_ms = 600_000
+        self.pace_ms = 100
+        """How long after the last process the next one is created."""
         self._last_created: dict[int, int] = {}
         self._cursor = 0
         self.inherits_jobs = True
@@ -130,7 +135,7 @@ class FakeWindows:
         def call(*args: Any) -> Any:
             self.calls.append(name)
             self.meanwhile(name)
-            if name in self.fail:
+            if name in self.fail and name not in CLOCKS:
                 self.error = self.fail[name]
                 return self.error if name.startswith("Nt") else FAILED.get(name, 0)
             self.error = 0
@@ -141,16 +146,24 @@ class FakeWindows:
     def spawn(self, *, pid: int | None = None, **kwargs: Any) -> FakeProcess:
         """A new process, not older than any other; ``pid`` reuses one that is free."""
         if pid is None:
-            self._next_pid += 4
-            pid = self._next_pid
+            pid = self.next_pid
+            self.next_pid += 4
         assert pid not in self.processes
         if not self.same_tick or self._last_created.get(pid) == self._clock:
-            self._clock += 1
+            self.go_on(self.pace_ms)
         self.same_tick = False
         self._last_created[pid] = self._clock
         process = FakeProcess(pid, self._clock, **kwargs)
         self.processes[pid] = process
         return process
+
+    def go_on(self, ms: int) -> None:
+        self._clock += ms * 10_000
+        self.uptime_ms += ms
+
+    def set_back(self, seconds: float) -> None:
+        """Set the clock that dates processes, while the uptime goes on."""
+        self._clock -= int(seconds * 10_000_000)
 
     def fork(self, parent: int, *, escapes: bool = False, **kwargs: Any) -> FakeProcess:
         """A child in its parent's jobs, or in none like those of packaged programs."""
@@ -228,7 +241,7 @@ class FakeWindows:
         return 1
 
     def GetTickCount64(self) -> int:
-        return 600_000
+        return self.uptime_ms
 
     def CreateJobObjectW(self, _security: Any, name: str | None) -> int:
         name = name or f"unnamed-{len(self.jobs)}"
