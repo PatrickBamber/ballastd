@@ -344,9 +344,16 @@ class Kernel32:
 
     def job_active(self, job: int) -> int:
         """How many processes (of nested jobs, too) are alive in the job."""
+        return int(self._accounting(job).ActiveProcesses)
+
+    def job_total(self, job: int) -> int:
+        """How many processes have ever been in the job; it only grows."""
+        return int(self._accounting(job).TotalProcesses)
+
+    def _accounting(self, job: int) -> JobAccounting:
         info = JobAccounting()
         self._query_job(job, JOB_BASIC_ACCOUNTING, info)
-        return int(info.ActiveProcesses)
+        return info
 
     def _query_job(self, job: int, kind: int, info: ctypes.Structure) -> None:
         self._check(
