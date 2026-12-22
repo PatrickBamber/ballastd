@@ -109,6 +109,8 @@ class FakeWindows:
         self.meanwhile: Callable[[str], None] = lambda _: None
         """Called with the name of every library call right before it: what others do."""
         self.breaks: list[int] = []
+        self.looked_up: list[int] = []
+        """The PIDs passed to ``OpenProcess``."""
         self._next_handle = 0x100
         self._next_pid = 4000
         self._clock = 133_000_000_000_000_000
@@ -304,6 +306,7 @@ class FakeWindows:
         return 1
 
     def OpenProcess(self, _access: int, _inherit: bool, pid: int) -> int:
+        self.looked_up.append(pid)
         process = self.processes.get(pid)
         if process is None:
             return self._failed(87)

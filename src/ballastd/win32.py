@@ -444,18 +444,18 @@ class Kernel32:
             "SetInformationJobObject",
         )
 
-    def joined(self, port: int) -> Iterator[int]:
-        """The PIDs that joined the job since the port was last read, in order.
+    def notices(self, port: int) -> Iterator[int | None]:
+        """What happened in the job since the port was last read, in order.
 
-        Each is taken off the queue as it is returned, so none is lost if a later read
-        fails. It may have ended, and its PID be reused.
+        The PID of a process that joined, which may have ended, and its PID be reused;
+        ``None`` for anything else. Each notice is taken off the queue as it is returned,
+        so none is lost if the caller stops. It has to: there may be ever more of them.
         """
         message, key, value = _DWORD(), ctypes.c_size_t(), _PVOID()
         while self._dll.GetQueuedCompletionStatus(
             port, ctypes.byref(message), ctypes.byref(key), ctypes.byref(value), 0
         ):
-            if message.value == JOB_MSG_NEW_PROCESS and value.value is not None:
-                yield value.value
+            yield value.value if message.value == JOB_MSG_NEW_PROCESS else None
         if (code := self._error()) != WAIT_TIMEOUT:
             raise Win32Error("GetQueuedCompletionStatus", code)
 
