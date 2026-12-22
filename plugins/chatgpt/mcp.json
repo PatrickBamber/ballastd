@@ -4,7 +4,7 @@
     "ballastd": {
       "type": "stdio",
       "command": "ballast",
-      "args": ["mcp", "--transport", "stdio"]
+      "args": ["mcp", "--transport", "stdio", "--token-env", "BALLASTD_TOKEN"]
     }
   }
 }

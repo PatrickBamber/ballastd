@@ -7,7 +7,8 @@ artifacts go to a temporary directory unless ``--out-dir`` keeps them.
 1. ``uv build`` makes the sdist, then the wheel from that sdist.
 2. The metadata of both is compared with ``pyproject.toml``.
 3. Their contents must include every tracked package file, ``LICENSE``, ``NOTICE``, ``README.md``
-   and ``py.typed``, no development or secret files, and pass the hygiene scan.
+   and ``py.typed``, no file that git does not track (an untracked local file may hold
+   credentials), no development or secret files, and pass the hygiene scan.
 4. The wheel is installed into a new virtual environment outside the checkout, where
    ``ballast --version`` and ``ballast mcp config`` must work.
 
@@ -37,6 +38,7 @@ from typing import Any
 from check_hygiene import scan_text
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+PACKAGE_ROOT = "src/ballastd/"
 MCP_CLIENTS = ("claude-code", "codex", "cursor", "generic")
 SDIST_REQUIRED = (
     "LICENSE",
@@ -49,10 +51,22 @@ SDIST_REQUIRED = (
 
 _FORBIDDEN_DIRS = frozenset(
     {
-        ".claude", ".codex", ".git", ".hypothesis", ".mypy_cache", ".pytest_cache", ".ruff_cache",
-        ".venv", "__pycache__", "build", "dist", "htmlcov", "node_modules", "venv",
+        ".claude",
+        ".codex",
+        ".git",
+        ".hypothesis",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".venv",
+        "__pycache__",
+        "build",
+        "dist",
+        "htmlcov",
+        "node_modules",
+        "venv",
     }
-)  # fmt: skip
+)
 _FORBIDDEN_NAMES = re.compile(
     r"\.env(\..+)?|.+\.env|\.DS_Store|\.coverage(\..+)?|\.netrc|\.npmrc|\.pypirc|uv\.lock"
     r"|id_(rsa|dsa|ecdsa|ed25519)(\..+)?|auth\.json|credentials(\..+)?|settings\.local\.json"
@@ -70,7 +84,7 @@ def run(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = None)
     executable = shutil.which(argv[0])
     if executable is None:
         raise ToolError(f"{argv[0]} not found on PATH")
-    proc = subprocess.run(  # noqa: S603
+    proc = subprocess.run(
         [executable, *argv[1:]], cwd=cwd, env=env, capture_output=True, text=True, check=False
     )
     if proc.returncode != 0:
@@ -180,11 +194,13 @@ def check_wheel(
 
 
 def check_sdist(
-    files: Mapping[str, bytes], project: Mapping[str, Any], package_files: Sequence[str]
+    files: Mapping[str, bytes], project: Mapping[str, Any], tracked_files: Sequence[str]
 ) -> list[str]:
-    """Check the sdist's metadata and that it can rebuild the whole package."""
+    """Check the sdist's metadata, that it holds the whole package and only tracked files."""
     problems = check_files(files, "sdist")
-    required = {*SDIST_REQUIRED, *(f"src/{name}" for name in package_files)}
+    untracked = set(files) - set(tracked_files) - {"PKG-INFO"}
+    problems += [f"sdist: {name} is not tracked by git" for name in sorted(untracked)]
+    required = {*SDIST_REQUIRED, *(n for n in tracked_files if n.startswith(PACKAGE_ROOT))}
     problems += [f"sdist: {name} is missing" for name in sorted(required - set(files))]
     if "PKG-INFO" in files:
         problems += check_metadata(files["PKG-INFO"], project, "sdist")
@@ -224,10 +240,9 @@ def check_install(wheel: Path, version: str, work: Path) -> list[str]:
     return problems
 
 
-def tracked_package_files() -> list[str]:
-    """Tracked files of the package, relative to ``src/``."""
-    listing = run(["git", "ls-files", "-z", "--", "src/ballastd"], cwd=REPO_ROOT)
-    return [name.removeprefix("src/") for name in listing.split("\0") if name]
+def git_tracked_names() -> list[str]:
+    """Every tracked file, relative to the repository root."""
+    return [name for name in run(["git", "ls-files", "-z"], cwd=REPO_ROOT).split("\0") if name]
 
 
 def single_artifact(directory: Path, pattern: str) -> Path:
@@ -240,7 +255,8 @@ def single_artifact(directory: Path, pattern: str) -> Path:
 def check_release(out_dir: Path, work: Path) -> list[str]:
     """Build into ``out_dir`` and run every check; returns the problems found."""
     project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text("utf-8"))["project"]
-    package_files = tracked_package_files()
+    tracked = git_tracked_names()
+    package_files = [n.removeprefix("src/") for n in tracked if n.startswith(PACKAGE_ROOT)]
     run(["uv", "build", "--out-dir", str(out_dir)], cwd=REPO_ROOT)
     prefix = f"{project['name']}-{project['version']}"
     wheel = single_artifact(out_dir, f"{prefix}-*.whl")
@@ -249,7 +265,7 @@ def check_release(out_dir: Path, work: Path) -> list[str]:
     print(f"built {wheel.name} ({len(wheel_files)} files, {wheel.stat().st_size} bytes)")
     print(f"built {sdist.name} ({len(sdist_files)} files, {sdist.stat().st_size} bytes)")
     problems = check_wheel(wheel_files, project, package_files)
-    problems += check_sdist(sdist_files, project, package_files)
+    problems += check_sdist(sdist_files, project, tracked)
     print("clean environment, wheel only:")
     return problems + check_install(wheel, project["version"], work)
 

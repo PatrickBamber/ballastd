@@ -82,8 +82,9 @@ read -rs BALLASTD_TOKEN && export BALLASTD_TOKEN
 ```
 
 The plugin passes `BALLASTD_URL` to `ballast` as `BALLAST_URL`, the name the CLI
-reads. It always sets `BALLAST_URL`, so exporting that name yourself has no
-effect inside the plugin. When `BALLASTD_URL` is set, `ballast` ignores
+reads. It always sets `BALLAST_URL` and clears `BALLAST_UDS`, so exporting those
+names yourself has no effect inside the plugin. `BALLASTD_TOKEN` takes precedence
+over a `BALLAST_TOKEN` in your shell. When `BALLASTD_URL` is set, `ballast` ignores
 `~/.config/ballastd/ballastd.env`, so set the token too.
 
 ### Validate changes
@@ -162,13 +163,15 @@ the Platform tunnel settings, `tunnel-client`, and its runtime API key in
 1. Start a loopback MCP proxy with the token that ChatGPT may use:
 
    ```sh
-   export BALLAST_URL=http://127.0.0.1:7433
-   read -rs BALLASTD_TOKEN && export BALLASTD_TOKEN
-   ballast mcp --transport streamable-http --port 7434
+   read -rs BALLASTD_TOKEN && [ -n "$BALLASTD_TOKEN" ] && export BALLASTD_TOKEN &&
+     ballast mcp --transport streamable-http --port 7434 \
+       --url http://127.0.0.1:7433 --token-env BALLASTD_TOKEN
    ```
 
-   The proxy fixes which token is used. With a read token, the daemon refuses
-   every tool that changes something. Every process on this machine can reach
+   Keep `--token-env`. Without it, a `BALLAST_TOKEN` in your shell wins over the
+   token you typed. With an empty `BALLASTD_TOKEN`, `ballast` looks for another
+   token, so the command stops if you enter nothing. With a read token, the
+   daemon refuses every tool that changes something. Every process on this machine can reach
    the proxy and act with that token.
 2. In another terminal, point `tunnel-client` at the proxy:
 
@@ -185,8 +188,9 @@ the Platform tunnel settings, `tunnel-client`, and its runtime API key in
 
 `tunnel-client` can also run the stdio server itself, with
 `--mcp-command "ballast mcp --transport stdio"` instead of `--mcp-server-url`.
-That server uses the tokens in `~/.config/ballastd/ballastd.env` when it gets
-none from its environment, and that file usually holds a mutate token.
+Use that only if ChatGPT may change things: the server then picks its token in
+the CLI's usual order, which includes `BALLAST_TOKEN` and
+`~/.config/ballastd/ballastd.env`, and that file usually holds a mutate token.
 
 A tunnel request may take at most 120 seconds. A workload that starts more slowly
 makes `acquire_lease` time out in ChatGPT although the daemon finishes the
