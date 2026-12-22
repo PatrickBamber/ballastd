@@ -112,6 +112,9 @@ class FakeWindows:
         self._next_handle = 0x100
         self._next_pid = 4000
         self._clock = 133_000_000_000_000_000
+        self.same_tick = False
+        """Let the next process be as old as the last one, unless that one had its PID."""
+        self._last_created: dict[int, int] = {}
         self._cursor = 0
         self.inherits_jobs = True
         self.own = FakeProcess(1000, 132_000_000_000_000_000)
@@ -134,12 +137,15 @@ class FakeWindows:
         return call
 
     def spawn(self, *, pid: int | None = None, **kwargs: Any) -> FakeProcess:
-        """A new process, younger than all others; ``pid`` reuses one that is free."""
+        """A new process, not older than any other; ``pid`` reuses one that is free."""
         if pid is None:
             self._next_pid += 4
             pid = self._next_pid
         assert pid not in self.processes
-        self._clock += 1
+        if not self.same_tick or self._last_created.get(pid) == self._clock:
+            self._clock += 1
+        self.same_tick = False
+        self._last_created[pid] = self._clock
         process = FakeProcess(pid, self._clock, **kwargs)
         self.processes[pid] = process
         return process
