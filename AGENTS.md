@@ -184,7 +184,7 @@ All must pass with zero warnings before committing. Verification runbook:
   and ended are `_Ghosts` (PID, until when), never bare PIDs: each is kept until a list
   taken after its end was judged. A join notice dates a ghost by the PID's present
   holder only if it was read before that one was looked up, or while it is held. Whoever the job names
-  (`JobScope._ask`, the only caller of `job_pids` here) is treated like one that joined; a report that a PID
+  (`JobScope.pids`, the only caller of `job_pids` for a job of ours) is treated like one that joined; a report that a PID
   ended in the job, or a known PID that the job no longer names, means an earlier holder, so a successor whose own notice was lost does not pass for it. Nothing is
   concluded before the port has no more to tell. Every new process on a list is inspected right after the
   list was taken (`JobScope._survey`), each behind a mark in the port (`Kernel32.mark`) that tells

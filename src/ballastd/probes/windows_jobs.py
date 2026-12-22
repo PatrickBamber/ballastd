@@ -288,14 +288,16 @@ class WindowsJobProbe:
         with _inspecting(f"the job object of {cgroup_path}"), self._job(cgroup_path) as job:
             if job is None:
                 raise ScopeGone(f"job object of {cgroup_path} no longer exists")
-            used = scope_bytes(self._processes(job))
+            used = scope_bytes(self._processes(job, self._scopes.get(cgroup_path)))
         return ScopeMemory(current_bytes=used)
 
-    def _processes(self, job: int) -> Iterator[ProcessMemory]:
-        for pid in self.api.job_pids(job):
+    def _processes(self, job: int, held: JobScope | None) -> Iterator[ProcessMemory]:
+        for pid in self.api.job_pids(job) if held is None else held.pids():
             with self.api.process(pid) as process:
                 if process is not None and self.api.in_job(process, job):
                     yield self.api.process_memory(process)
+                elif held is not None:
+                    held.gone(pid)
 
     def read_workload_usage(self, workload_id: str, cgroup_path: str) -> WorkloadUsage:
         populated = self.is_populated(cgroup_path)
@@ -318,7 +320,7 @@ class WindowsJobProbe:
         with _inspecting(f"process {pid}"):
             with self._lock:
                 for scope, held in self._scopes.items():
-                    if pid in self.api.job_pids(held.job):
+                    if pid in held.pids():
                         return scope
             try:
                 with self.api.process(pid) as process:
