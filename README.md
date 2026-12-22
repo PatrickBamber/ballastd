@@ -128,7 +128,7 @@ is one unified pool shared by CPU and GPU). It differs from Linux:
 uninstall) was verified on an Apple Silicon Mac on 21 December 2026. The
 `process` driver was verified on real hardware: a MacBook Pro (M2 Pro) with
 macOS 27.2.1. CI covers the macOS code on Linux with canned `sysctl`/`vm_stat`
-output and real processes. Next steps are in [docs/ROADMAP.md](docs/ROADMAP.md).
+output and real processes. Next steps are in [docs/ROADMAP.md](https://github.com/PatrickBamber/ballastd/blob/main/docs/ROADMAP.md).
 
 Windows status: the daemon runs natively (`ballast init --detect`, then
 `ballast serve --config ...`) with the `process` driver. It was
@@ -318,8 +318,9 @@ startup stops for manual scope inspection.
 The authenticated `GET /doctor` endpoint and MCP `doctor` tool inspect the daemon
 host. The CLI `ballast doctor` checks the local host.
 
-Agents: start with [AGENTS.md](AGENTS.md) or [llms.txt](llms.txt).
-Verification: [docs/verify-ballastd.md](docs/verify-ballastd.md).
+Agents: start with [AGENTS.md](https://github.com/PatrickBamber/ballastd/blob/main/AGENTS.md) or [llms.txt](https://github.com/PatrickBamber/ballastd/blob/main/llms.txt).
+Verification: [docs/verify-ballastd.md](https://github.com/PatrickBamber/ballastd/blob/main/docs/verify-ballastd.md).
+Claude Code, Codex and ChatGPT plugins: [docs/PLUGINS.md](https://github.com/PatrickBamber/ballastd/blob/main/docs/PLUGINS.md).
 
 ## Web GUI
 
@@ -369,7 +370,7 @@ held. On a discrete NVIDIA GPU the sweep fails instead.
 > fdinfo and the `amd-smi` fallback) is tested only with unit tests and synthetic
 > fixtures modelled on the upstream kernel and `amd-smi` sources. It still awaits
 > verification on a real Linux AMD host
-> ([checklist](docs/verify-ballastd.md#8-amd-gpus-pending-hardware-verification)).
+> ([checklist](https://github.com/PatrickBamber/ballastd/blob/main/docs/verify-ballastd.md#8-amd-gpus-pending-hardware-verification)).
 
 AMD memory that can't be measured never fails a sweep. The daemon logs a warning
 and that part of the charge stays held, as if there were no per-process figures:
@@ -446,8 +447,8 @@ gets the same path or PID isn't credited.
 
 ## Scope
 
-See [SCOPE.md](SCOPE.md) for v0.2.0 boundaries and non-goals.
-See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next and what has been
+See [SCOPE.md](https://github.com/PatrickBamber/ballastd/blob/main/SCOPE.md) for v0.2.0 boundaries and non-goals.
+See [docs/ROADMAP.md](https://github.com/PatrickBamber/ballastd/blob/main/docs/ROADMAP.md) for what comes next and what has been
 verified on which hardware.
 
 ## Development
@@ -462,6 +463,7 @@ python3 -m venv .venv
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
 .venv/bin/mypy                   # strict
+python3 scripts/check_release_package.py   # build, inspect and test-install wheel + sdist (needs uv)
 ```
 
 Set `HYPOTHESIS_PROFILE=ci` for a longer property-test run.
@@ -492,4 +494,4 @@ Source layout (`src/ballastd/`):
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](https://github.com/PatrickBamber/ballastd/blob/main/LICENSE).

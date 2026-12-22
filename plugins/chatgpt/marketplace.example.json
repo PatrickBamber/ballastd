@@ -1,0 +1,20 @@
+{
+  "name": "ballastd-local",
+  "interface": {
+    "displayName": "ballastd (local)"
+  },
+  "plugins": [
+    {
+      "name": "ballastd",
+      "source": {
+        "source": "local",
+        "path": "./plugins/ballastd"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

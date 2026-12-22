@@ -52,12 +52,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `eviction_not_approved` (409) before anything is stopped. Without it nothing changes.
 - `GET /status` and MCP `get_status` report `host_os` (operating system, kernel
   release and architecture).
+- **Plugins** for Claude Code (`plugins/claude-code`) and for ChatGPT and Codex
+  (`plugins/chatgpt`, portable Agent Plugins format). Each packages the existing
+  `ballast mcp` server with a `ballastd` skill. Local installation only, see
+  `docs/PLUGINS.md`; nothing is submitted to a public directory.
+- `scripts/check_release_package.py` builds the wheel and sdist, checks their
+  metadata and contents, and runs `ballast` from the wheel in a clean virtual
+  environment. It never uploads. CI runs it in place of the plain build.
 
 ### Changed
 
 - `ballast init` writes `driver = "process"` on macOS (was `fake`), and
   `init --detect` finds the Apple Silicon GPU. `doctor` accepts such a config and
   warns about docker workloads.
+- Package metadata: keywords, more classifiers and project URLs, an explicit sdist
+  file list, and `hatchling>=1.27`. The licence classifier is gone because the
+  SPDX `license` field replaces it. README links are absolute, so they also work
+  on a package index.
 
 ## [0.2.0] - 2026-12-21
 

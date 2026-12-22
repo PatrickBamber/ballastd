@@ -1,0 +1,77 @@
+---
+name: ballastd
+description: Coordinate memory-heavy local AI work through the ballastd daemon. Use before starting or stopping a local model, render, fine-tune or benchmark that needs gigabytes of RAM or VRAM, when asked whether something fits in memory, or to renew or release leases and memory reservations.
+---
+
+# Memory admission with ballastd
+
+Ask ballastd before using gigabytes of memory on its machine, hold a lease or a
+reservation meanwhile, and release it afterwards. Use one `owner` per task (for
+example `codex-task-1`: lowercase letters, digits and `. _ : -`) in every call.
+
+## Check headroom
+
+Call `get_status`. For each pool, `admissible_bytes` is the largest new charge
+that fits without eviction. If `sweep_stale` is true or `last_sweep_error` is
+set, the figures are old: say so and call `doctor`. If `psi.thrashing` is true,
+do not start work.
+
+## Run a configured workload
+
+1. `plan_workload` changes nothing. Stop if `feasible` is false. If `victims` is
+   not empty, get the user's agreement before stopping those workloads.
+
+   ```json
+   {"tool": "plan_workload", "arguments": {"workload": "coder-llm"}}
+   ```
+
+2. `acquire_lease` starts it and waits until it is ready. Set a `ttl_s` that
+   covers the work, and keep `lease.lease_id`.
+
+   ```json
+   {"tool": "acquire_lease", "arguments": {"workload": "coder-llm", "owner": "codex-task-1", "ttl_s": 3600, "idle_ttl_s": "never"}}
+   ```
+
+   After a timeout, look for your `owner` in `get_status` before you try again.
+   The daemon finishes a launch it has begun, and a second call starts a second
+   instance.
+3. Leases have no MCP renew tool. With shell access, reset an idle timer with
+   `ballast lease renew LEASE_ID --owner codex-task-1`. Without a shell, use
+   `"idle_ttl_s": "never"` as above. Nothing extends `ttl_s`.
+4. `release_lease` stops the workload. Call it when done, also after a failure.
+
+   ```json
+   {"tool": "release_lease", "arguments": {"lease_id": "lease-0123abcd", "owner": "codex-task-1"}}
+   ```
+
+## Reserve memory for an external job
+
+1. Call `reserve_memory` before the job allocates. `evict` defaults to true, which may stop
+   other workloads, so pass false unless the user accepts that. If the job
+   already runs on the daemon's host, add its `pid` or `cgroup`.
+
+   ```json
+   {"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "codex-task-1", "ttl_s": 900, "evict": false}}
+   ```
+
+2. Call `renew_reservation` before `ttl_s` runs out. `list_reservations` shows the time left.
+
+   ```json
+   {"tool": "renew_reservation", "arguments": {"reservation_id": "rsv-0123abcd", "owner": "codex-task-1"}}
+   ```
+
+3. Call `release_reservation` as soon as the job ends.
+
+   ```json
+   {"tool": "release_reservation", "arguments": {"reservation_id": "rsv-0123abcd", "owner": "codex-task-1"}}
+   ```
+
+## Drain safely
+
+`drain` ends the leases and reservations of every owner. Call it only when the
+user asks for a full teardown, after showing them what `get_status` lists and
+getting confirmation. Report every entry of `errors`: that memory is still
+charged. To clean up after yourself, release your own lease or reservation.
+
+If the daemon is unreachable or refuses, tell the user. Do not start the job
+anyway, and do not stop processes yourself to make room.

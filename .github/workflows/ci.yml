@@ -40,13 +40,13 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Type check (mypy)
-        run: uv run mypy src tests
+        run: uv run mypy
 
       - name: Test suite (pytest)
         run: uv run pytest -q
 
-      - name: Build sdist and wheel
-        run: uv build
+      - name: Build and check sdist and wheel
+        run: uv run python scripts/check_release_package.py --out-dir dist
 
       - name: Check that the web GUI is packaged
         run: |
