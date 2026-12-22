@@ -13,7 +13,9 @@ Startup order (fail closed at every step):
 Shutdown refuses new admissions, stops the loops, waits for
 in-progress launches and stops, closes the store and releases the state lock.
 Running workloads are deliberately **not** stopped: the next start adopts them
-through recovery (a launch still unbound at exit is reclaimed there too).
+through recovery (a launch still unbound at exit is reclaimed there too). Windows
+is the exception: it ends them when the daemon exits, because only a job object the
+daemon holds can guarantee that no process of a workload is ever orphaned.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ from ballastd.drivers.docker import DockerDriver, container_id_of
 from ballastd.drivers.macos_process import MacosProcessDriver
 from ballastd.drivers.process import ProcessDriver
 from ballastd.drivers.protocol import Driver
+from ballastd.drivers.windows_process import WindowsProcessDriver
 from ballastd.errors import BallastError, ConfigError
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator import (
@@ -58,8 +61,11 @@ from ballastd.probes import (
     NvmlProbe,
     ProcessGroupProbe,
     SharedGpuUsage,
+    WindowsGpuProbe,
+    WindowsJobProbe,
+    WindowsMemoryProbe,
 )
-from ballastd.probes.protocol import CgroupProbe
+from ballastd.probes.protocol import CgroupProbe, GpuVendor
 from ballastd.store import DB_FILENAME, StateStore
 from ballastd.store.lock import StateDirLock
 from ballastd.store.migrations import MigrationReport, open_store
@@ -136,6 +142,8 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
         return Components(demo, host, host, boot_id)
     if hostos.is_macos():
         return macos_components(config)
+    if hostos.is_windows():
+        return _windows_components(config)
     cgroups = CgroupV2Probe()
     proc = LinuxUMAProbe()
     boot_id = read_boot_id()
@@ -169,6 +177,26 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
         ProcfsLiveness(boot_id=boot_id),
         HostAttributor(cgroups),
     )
+
+
+def _windows_components(config: DaemonConfig) -> Components:
+    """Job Objects for containment, PDH for GPU memory; Windows has no PSI to guard on."""
+    topology = config.topology
+    jobs = WindowsJobProbe()
+    needs_gpu = any(p.kind is PoolKind.VRAM for p in topology.pools)
+    gpus = WindowsGpuProbe() if needs_gpu else None
+    sweeper = ProbeSweepSource(
+        topology,
+        WindowsMemoryProbe(),
+        jobs,
+        gpus,
+        gpu_processes=gpus,
+        process_vendors=frozenset(GpuVendor),
+        cgroup_of=jobs.group_of_pid,
+        targets=jobs,
+    )
+    driver = WindowsProcessDriver(jobs, parent=concrete_cgroup_parent(config.daemon))
+    return Components(driver, sweeper, jobs, jobs.boot_id, attributor=HostAttributor(jobs))
 
 
 @dataclass(frozen=True, slots=True)

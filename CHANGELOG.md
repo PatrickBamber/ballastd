@@ -22,6 +22,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     runs, lets a restarted daemon find and stop a launch it never bound.
   - Docker workloads, cgroup targets, VRAM pools and the PSI guard are not
     available there.
+- **Native Windows daemon** (`ballast serve`), using only the standard library. CI tests
+  it against simulated Win32 calls; it was verified on Windows 11 with an RX 9070 XT.
+  - The `process` driver runs every workload in a Job Object. Stop and evict end
+    the whole job, and workloads end when the daemon exits, even if it crashes during
+    a launch. `.bat` and `.cmd` files are refused.
+  - The `process` driver is refused if ballastd runs on the Microsoft Store's Python,
+    whose children Windows keeps out of Job Objects; `doctor` fails there. Use a Python
+    from python.org or uv.
+  - Memory probes: physical memory, working sets, and total and per-process VRAM of
+    AMD, NVIDIA and Intel cards. `init --detect` and `doctor` use them too.
+  - The state directory and store are locked with `msvcrt.locking`.
+  - Docker workloads, the `demo` driver, `calibrate`, Unix sockets, `--env-file`,
+    `ballast service` and the PSI guard remain unavailable there.
 
 ### Changed
 

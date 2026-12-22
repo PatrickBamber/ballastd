@@ -74,10 +74,10 @@ class ConfigError(BallastError):
 
 
 class PlatformUnsupportedError(BallastError):
-    """This host OS lacks a facility the operation needs (e.g. POSIX locks on Windows).
+    """This host OS lacks a facility the operation needs (e.g. Unix sockets on Windows).
 
-    The client commands work everywhere; the local daemon, its state store and
-    the service manager integration need Linux or macOS.
+    The client commands work everywhere; the local daemon needs Linux, macOS or
+    Windows, and the service manager integration Linux or macOS.
     """
 
     code: ClassVar[str] = "platform_unsupported"

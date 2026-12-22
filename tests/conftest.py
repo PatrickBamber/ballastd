@@ -1,10 +1,46 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterator
 
 import pytest
 from hypothesis import HealthCheck, settings
+
+from ballastd import hostos
+
+LINUX_MODULES = (
+    "test_attribution_api.py",
+    "test_clientconf.py",
+    "test_delegation.py",
+    "test_docker_workloads.py",
+    "test_drivers_linux.py",
+    "test_e2e_daemon.py",
+    "test_envfile.py",
+    "test_host_tools.py",
+    "test_lease_cli.py",
+    "test_probes_linux.py",
+    "test_release_semantics.py",
+    "test_service.py",
+    "test_unified_usage.py",
+    "test_windows_portability.py",
+)
+"""Modules about cgroups, procfs, systemd or POSIX file modes, and the one that
+simulates Windows on a POSIX host. On Windows ``test_windows_process`` and
+``test_windows_gpu`` run against the real system instead."""
+
+collect_ignore = list(LINUX_MODULES) if sys.platform == "win32" else []
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Skip those modules also if one is named on the command line, which overrides
+    ``collect_ignore``."""
+    if not hostos.is_windows():
+        return
+    for item in items:
+        if item.path.name in LINUX_MODULES:
+            item.add_marker(pytest.mark.skip(reason="needs or simulates on a POSIX host"))
+
 
 settings.register_profile(
     "default",

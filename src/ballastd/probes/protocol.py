@@ -19,6 +19,9 @@ Protocol                Source                                          Impl.
                         ``memory.stat`` user pages, scope removal
 ======================  ==============================================  =========
 
+On Windows ``GlobalMemoryStatusEx``, Job Objects and PDH counters stand in for
+them (``windows_memory``, ``windows_jobs``, ``windows_gpu``).
+
 A daemon sweep reads pool availability (meminfo/GPU) and every launched
 workload's usage at one instant and hands the result to the ledger as one
 :class:`ballastd.ledger.ProbeSweep`.
@@ -112,6 +115,7 @@ class GpuVendor(StrEnum):
     AMD = "amd"
     APPLE = "apple"
     """The integrated GPU of Apple Silicon (always unified memory)."""
+    INTEL = "intel"
 
 
 class GpuMemory(StrictModel):

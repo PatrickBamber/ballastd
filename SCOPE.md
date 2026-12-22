@@ -15,7 +15,9 @@ enough to maintain and verify properly.
   - macOS on Apple Silicon unified memory (added after v0.2.0): native workloads
     in process groups, measured with `ps` and `vm_stat`. No containers, cgroups
     or PSI.
-  - Windows as a client of a remote daemon (plus `init`, `doctor` and
+  - Windows with discrete AMD, NVIDIA or Intel GPUs (VRAM pool + system RAM pool),
+    after v0.2.0: native processes in Job Objects, which end with the daemon.
+  - Any of the three as a client of a remote daemon (plus `init`, `doctor` and
     `mcp config`).
 - **Memory pool model** that represents both unified and split pools from the
   start.
@@ -50,7 +52,8 @@ enough to maintain and verify properly.
 - Model downloading, conversion, quantization or benchmarking.
 - Kubernetes, Compose or other multi-container orchestration.
 - Running containers as workloads on macOS.
-- Running the daemon on Windows.
+- On Windows: Docker workloads, a Windows service, and workloads that outlive the
+  daemon.
 - User accounts, multi-tenant authentication or network-exposed APIs beyond
   the local host/LAN use the operator explicitly configures.
 - A graphical user interface.

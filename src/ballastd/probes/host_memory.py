@@ -1,7 +1,8 @@
 """Total physical memory on hosts without Linux procfs (Windows, macOS).
 
 Used only for read-only inventory (``init --detect``, ``doctor``). The daemon's
-admission path keeps reading ``/proc`` on Linux.
+admission path reads ``/proc`` on Linux and
+:class:`~ballastd.probes.windows_memory.WindowsMemoryProbe` on Windows.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ballastd.errors import ProbeError
+from ballastd.probes.windows_memory import WindowsMemoryProbe
 
 __all__ = ["native_total_memory"]
 
@@ -23,34 +25,7 @@ _SYSCTL = "/usr/sbin/sysctl"
 
 
 def _windows_total_memory() -> int:
-    if sys.platform == "win32":
-
-        class MemoryStatusEx(ctypes.Structure):
-            _fields_ = [  # MEMORYSTATUSEX
-                ("dwLength", ctypes.c_ulong),
-                ("dwMemoryLoad", ctypes.c_ulong),
-                ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong),
-                ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong),
-                ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong),
-                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-            ]
-
-        try:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            query = kernel32.GlobalMemoryStatusEx
-        except (OSError, AttributeError) as exc:
-            raise ProbeError("cannot load GlobalMemoryStatusEx") from exc
-        query.argtypes = [ctypes.POINTER(MemoryStatusEx)]
-        query.restype = ctypes.c_int  # BOOL
-        status = MemoryStatusEx()
-        status.dwLength = ctypes.sizeof(MemoryStatusEx)
-        if not query(ctypes.byref(status)):
-            raise ProbeError(f"GlobalMemoryStatusEx failed (error {ctypes.get_last_error()})")
-        return int(status.ullTotalPhys)
-    raise ProbeError("GlobalMemoryStatusEx is only available on Windows")
+    return WindowsMemoryProbe().read_meminfo().mem_total
 
 
 def _load_libc() -> Any:

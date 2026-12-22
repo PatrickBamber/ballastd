@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -346,6 +347,7 @@ def test_unknown_liveness_does_not_terminate(
         orch.store.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="cgroup v2")
 def test_runtime_reclaims_unbound_process_scope(tmp_path: Path) -> None:
     from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings  # noqa: PLC0415
     from ballastd.drivers.process import ProcessDriver  # noqa: PLC0415

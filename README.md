@@ -28,8 +28,8 @@ Status: **v0.2.0 (alpha)**. Interfaces may still change between minor versions.
 
 ## Install and quickstart
 
-Requires Python 3.11+ on Linux with cgroup v2, or on macOS (see the macOS status
-below). `uv tool install` (or
+Requires Python 3.11+ on Linux with cgroup v2, macOS or Windows (see the macOS and
+Windows status below). `uv tool install` (or
 `pipx install`) puts two equivalent commands on your `PATH`: `ballast` and
 `ballastd`.
 
@@ -118,8 +118,8 @@ is one unified pool shared by CPU and GPU). It differs from Linux:
   the workload's. The daemon logs a warning, never signals the group, and holds
   the charge until the group is gone. Stop such processes yourself.
 - There is no PSI, so no thrash guard. Reservations can name a `--pid`, not a
-  `--cgroup`; with several, only the one with the largest process is credited. Docker workloads, the `demo` driver and `ballast calibrate` need
-  Linux.
+  `--cgroup`; with several, only the one with the largest process is credited. Docker
+  workloads, the `demo` driver and `ballast calibrate` need Linux.
 
 `driver = "fake"` still admits and tracks leases without launching anything.
 `ballast service --platform launchd` installs a LaunchAgent
@@ -130,10 +130,40 @@ uninstall) was verified on an Apple Silicon Mac on 21 December 2026. The
 macOS 27.2.1. CI covers the macOS code on Linux with canned `sysctl`/`vm_stat`
 output and real processes. Next steps are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
-Windows status: client only. `ballast` installs and runs there for remote
-commands (`--url` / `BALLAST_URL`), `init --detect`, `doctor` and
-`mcp config`. The daemon, local state-store commands and `ballast service`
-exit 2 with `platform_unsupported` instead of running.
+Windows status: the daemon runs natively (`ballast init --detect`, then
+`ballast serve --config ...`) with the `process` driver. It was
+verified on real hardware: Windows 11 with an AMD Radeon RX 9070 XT, on standard
+Python. CI tests it against simulated Win32 calls on Linux.
+
+- Every workload runs in its own Job Object, assigned before its first
+  instruction runs. Stopping it sends Ctrl+Break, then terminates the job with
+  all its descendants after the grace period.
+- **Install ballastd with a Python from python.org or uv, not the Microsoft
+  Store's.** Windows creates the children of the Store's Python (also in a virtual
+  environment made with it) outside Job Objects and refuses to put them into one, so
+  workloads could not be contained. `ballast serve` refuses the `process` driver there
+  and `ballast doctor` fails; client commands and the `fake` driver work.
+- Use such a Python for workloads as well. A workload that is a packaged program can
+  start children outside its job. ballastd looks for them by their parent; if Windows
+  refuses to put one into the job, the daemon logs an error and counts the workload as
+  running, with its memory charged, until ballastd is restarted, because it can no
+  longer tell when everything has ended. End the named process yourself before you
+  restart. A child whose parent has already ended can be missed.
+- **Workloads end when the daemon exits**, also when it crashes
+  (`KILL_ON_JOB_CLOSE`). On Linux they survive and are adopted again.
+- RAM comes from `GlobalMemoryStatusEx`. VRAM of AMD, NVIDIA and Intel cards comes
+  from the registry and the GPU performance counters, in total and per process.
+  Integrated GPUs get no VRAM pool. If the usage of two cards cannot be told apart,
+  the daemon admits nothing instead of guessing.
+- Commands are argv only, so `.bat` and `.cmd` files are refused: Windows would run
+  them through `cmd.exe`. Name the real executable instead.
+- Workloads get a small set of Windows variables plus the profile's own `env`,
+  never the daemon's tokens.
+- Not available: Docker workloads, the `demo` driver, `calibrate`, Unix sockets,
+  `serve --env-file`, `ballast service` and the PSI pressure guard. They are
+  refused with a message, except the PSI guard, which stays off.
+- The daemon does not check the access rights of `state_dir`. Keep it inside
+  your user profile.
 
 ## Interfaces
 
