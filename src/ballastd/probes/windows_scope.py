@@ -591,7 +591,7 @@ class JobScope:
         return self.members[pid].trusted or not self._pinned(pid)
 
     def _natives(self, listing: _Listing, ours: _Entries) -> frozenset[ProcessEntry]:
-        """Which of the descendants have been ours from the start.
+        """Which of the descendants and members have been ours from the start.
 
         That is who was started by a trusted member, by a ghost, or by another one of these.
         The child of any other member can be older than its parent's time in the job, and
@@ -601,16 +601,18 @@ class JobScope:
         now, which can be the ghost itself.
         """
         children: defaultdict[int, list[ProcessEntry]] = defaultdict(list)
-        for entry in ours:
+        held = (member.entry for member in self.members.values())
+        for entry in dict.fromkeys((*ours, *held)):
             if not self._holds(entry) or self._may_bear(entry.pid):
                 children[entry.parent].append(entry)
         listed = {entry.pid for entry in listing.processes}
+        ghosts = listing.ghosts.keys() | listing.passing.keys()
         ahead: deque[tuple[int, float]] = deque()
         for parent in children:
             if parent in self.members:
                 bears = self.members[parent].trusted
             else:
-                bears = parent not in listed and parent not in self._foreign
+                bears = parent in ghosts and parent not in listed and parent not in self._foreign
             if bears:
                 ahead.append((parent, -math.inf))
         born: set[ProcessEntry] = set()
