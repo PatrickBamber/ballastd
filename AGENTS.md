@@ -172,7 +172,7 @@ All must pass with zero warnings before committing. Verification runbook:
   inherit the guard job fails its launch. Children a packaged workload starts outside its job are found
   and contained by `JobScope.look` (`probes/windows_scope.py`; its docstring has the proof and
   the limits). It decides only from: held handles (an open handle keeps a PID from being
-  reused), the job's completion port (who joined) and its list of PIDs, and one `NtQuerySystemInformation` list with
+  reused), the job's completion port (who joined or ended) and its list of PIDs, and one `NtQuerySystemInformation` list with
   creation times; never from the job's `TotalProcesses`. A process is assigned to a job only if its parent
   is held, its own handle confirms parent and creation time, and it is provably that parent's child: the
   parent was on the previous list (`JobScope._pinned`), or it is younger by more than the clock was set back since
@@ -183,9 +183,9 @@ All must pass with zero warnings before committing. Verification runbook:
   the process list of a failed look is judged again before a new one is taken. PIDs that joined
   and ended are `_Ghosts` (PID, until when), never bare PIDs: each is kept until a list
   taken after its end was judged. A join notice dates a ghost by the PID's present
-  holder only if it was read before that one was looked up, or while it is held. What the job names
-  (`JobScope._ask`, the only caller of `job_pids` here) is remembered like a notice; a mark tells whether the PID's holder
-  can be a later process. Nothing is
+  holder only if it was read before that one was looked up, or while it is held. Whoever the job names
+  (`JobScope._ask`, the only caller of `job_pids` here) is treated like one that joined, and a report that a PID
+  ended in the job means an earlier holder, so a successor whose own notice was lost does not pass for it. Nothing is
   concluded before the port has no more to tell. Every new process on a list is inspected right after the
   list was taken (`JobScope._survey`), each behind a mark in the port (`Kernel32.mark`) that tells
   which notices came before, whenever they are read. A `_Sight` keeps what was seen and the open handle until the list
