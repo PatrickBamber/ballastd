@@ -14,13 +14,9 @@ Two gaps in that are closed here:
   joins a *guard* job of its own, which new processes inherit from their creation on.
 * The children of a packaged program (such as the Python of the Microsoft Store, also
   behind a virtual environment) are created outside every job; Windows calls this the
-  desktop app breakaway. A daemon that is one itself launches nothing. For workloads,
-  descendants missing from the job are looked up by their parent whenever a scope is
-  inspected or ended, and put into it. Windows may refuse that (error 5); the scope is
-  then breached and counts as populated until the daemon ends, even if that process
-  has ended. The handle held on every known process keeps its PID from being reused, so
-  a parent PID names that process. A child whose parent came and went between two looks
-  stays unseen.
+  desktop app breakaway. A daemon that is one itself launches nothing. What a packaged
+  workload starts is looked for and put into the job by
+  :mod:`ballastd.probes.windows_scope` whenever a scope is inspected or ended.
 
 Usage of a scope is a lower bound of the physical memory its processes occupy::
 
@@ -35,21 +31,19 @@ from __future__ import annotations
 
 import hashlib
 import importlib
-import logging
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from enum import Enum, auto
 from typing import Any, Final
 
 from ballastd.errors import ProbeError, ScopeGone
 from ballastd.hostos import PACKAGED_PYTHON_PROBLEM
 from ballastd.lease import ProcessIdentity
 from ballastd.probes.protocol import ScopeMemory, ScopeState, WorkloadUsage
-from ballastd.win32 import ERROR_ACCESS_DENIED, Kernel32, ProcessMemory, Win32Error
+from ballastd.probes.windows_scope import JobScope, denied
+from ballastd.win32 import Kernel32, ProcessMemory, Win32Error
 
 __all__ = [
     "UNMANAGED_GROUP",
@@ -68,9 +62,6 @@ _BOOT_KEY: Final = (
 )
 _MACHINE_KEY: Final = r"SOFTWARE\Microsoft\Cryptography"
 _BOOT_NAMESPACE: Final = uuid.UUID("6f0b1d0a-6a5b-5d0e-9b57-0c7d6f0b2a11")
-_CAPTURE_ROUNDS: Final = 16
-
-_log = logging.getLogger("ballastd")
 
 
 def job_name(scope: str) -> str:
@@ -143,44 +134,12 @@ def read_boot_id(
     return derive_boot_id(host, f"minute:{round((now() - uptime_s) / 60)}")
 
 
-def _denied(exc: BaseException | None) -> bool:
-    return isinstance(exc, Win32Error) and exc.code == ERROR_ACCESS_DENIED
-
-
 @contextmanager
 def _inspecting(what: str) -> Iterator[None]:
     try:
         yield
     except OSError as exc:
         raise ProbeError(f"cannot inspect {what}: {exc}") from exc
-
-
-class _Stray(Enum):
-    """What became of a child of a known process that was not known itself."""
-
-    FOREIGN = auto()
-    """Not ours, or it may not even be opened."""
-    INSIDE = auto()
-    """It was in the job already."""
-    OUTSIDE = auto()
-    """It was not, and has been put into it or breached the scope."""
-    GONE = auto()
-    """It ended before that could be told."""
-
-
-@dataclass(slots=True)
-class _Scope:
-    """A job we own and an open handle to every process known to belong to it.
-
-    ``since`` is when the first one was created: nothing older belongs to the scope.
-    ``breach`` says which one could not be put into the job; it is never cleared.
-    """
-
-    path: str
-    job: int
-    members: dict[int, int] = field(default_factory=dict)
-    since: int = 0
-    breach: str | None = None
 
 
 class WindowsJobProbe:
@@ -193,7 +152,7 @@ class WindowsJobProbe:
     def __init__(self, api: Kernel32 | None = None, *, boot_id: str | None = None) -> None:
         self.api = api or Kernel32()
         self.boot_id = read_boot_id(self.api) if boot_id is None else boot_id
-        self._scopes: dict[str, _Scope] = {}
+        self._scopes: dict[str, JobScope] = {}
         self._guard: int | None = None
         self._lock = threading.RLock()
 
@@ -219,7 +178,7 @@ class WindowsJobProbe:
         with self._lock:
             if scope in self._scopes:
                 raise FileExistsError(f"job object for {scope} already exists")
-            self._scopes[scope] = _Scope(scope, self.api.create_job(job_name(scope)))
+            self._scopes[scope] = JobScope.create(self.api, scope, job_name(scope))
 
     @contextmanager
     def _job(self, scope: str) -> Iterator[int | None]:
@@ -240,19 +199,15 @@ class WindowsJobProbe:
         """Put a process that has not run yet into the scope's job and identify it."""
         with self._lock:
             held = self._scopes.get(scope)
-            process = None if held is None else self.api.open_process(pid, manage=True)
-            if held is None or process is None:
-                raise ProbeError(f"process {pid} or its job object is gone")
-            held.members[pid] = process
-            self._check_guard(process)
-            self.api.assign(held.job, process)
-            if not self.api.in_job(process, held.job):
-                raise ProbeError(f"process {pid} did not enter its job object")
-            held.since = self.api.created_at(process)
+            if held is None:
+                raise ProbeError(f"the job object of process {pid} is gone")
+            process = held.adopt(pid)
+            self._check_guard(process.handle)
+            held.enter(pid)
             return ProcessIdentity(
                 boot_id=self.boot_id,
                 pid=pid,
-                start_time_ticks=held.since,
+                start_time_ticks=process.created,
                 cgroup_path=scope,
             )
 
@@ -260,112 +215,6 @@ class WindowsJobProbe:
         """Refuse a child that escaped the guard: so would everything it starts."""
         if self._guard is not None and not self.api.in_job(process, self._guard):
             raise ProbeError(f"a new process is not in the daemon's job; {PACKAGED_PYTHON_PROBLEM}")
-
-    def _capture(self, scope: _Scope) -> bool:
-        """Put descendants that were created outside the job into it; were there any?
-
-        Members that have ended are forgotten only after a look at the process list
-        that is later than their end: they cannot have had children since. One that
-        cannot be put into the job breaches the scope for good, and it is still
-        followed like a member, to contain at least what it starts, and tried again.
-
-        A child can also end before it is opened. Its own children are then looked up by
-        its PID in the next round. Whether it had escaped is told by the job's count of
-        all processes ever: those that joined since the listing are the only ones in the
-        process list that could be in the job without being known. Any more than that
-        were outside it, which is a breach.
-        """
-        if scope.breach is not None:
-            for pid, handle in scope.members.items():
-                self._contain(scope, pid, handle)
-        found = False
-        gone: list[int] = []
-        for _ in range(_CAPTURE_ROUNDS):
-            total = self.api.job_total(scope.job)
-            unknown = [pid for pid in self.api.job_pids(scope.job) if pid not in scope.members]
-            ghosts = {*gone, *(pid for pid in unknown if not self._track(scope, pid))}
-            ended = [pid for pid, handle in scope.members.items() if not self.api.running(handle)]
-            parents = self.api.process_parents()
-            started = self.api.job_total(scope.job) - total
-            strays = [
-                (pid, self._follow(scope, pid, parent))
-                for pid, parent in list(parents.items())
-                if pid not in scope.members and (parent in scope.members or parent in ghosts)
-            ]
-            gone = [pid for pid, stray in strays if stray is _Stray.GONE]
-            started -= sum(stray is _Stray.INSIDE for _, stray in strays)
-            if len(gone) > started:
-                self._breach(scope, gone[0], "it ended first")
-            for pid in ended:
-                self.api.close(scope.members.pop(pid))
-            joined = any(stray in (_Stray.INSIDE, _Stray.OUTSIDE) for _, stray in strays)
-            if not joined and not gone:
-                return found
-            found = found or joined
-        raise ProbeError(f"{scope.path} keeps starting processes outside its job object")
-
-    def _track(self, scope: _Scope, pid: int) -> bool:
-        """Follow a process listed in the job; ``False`` if it has ended meanwhile."""
-        handle = self.api.open_process(pid)
-        if handle is None:
-            return False
-        with self._closing_unless_member(scope, pid, handle):
-            if self.api.in_job(handle, scope.job):
-                scope.members[pid] = handle
-        return True
-
-    @contextmanager
-    def _closing_unless_member(self, scope: _Scope, pid: int, handle: int) -> Iterator[None]:
-        try:
-            yield
-        finally:
-            if scope.members.get(pid) != handle:
-                self.api.close(handle)
-
-    def _follow(self, scope: _Scope, pid: int, parent: int) -> _Stray:
-        """Follow a child of a known process and put it into the job if it is not there."""
-        try:
-            handle = self.api.open_process(pid)
-        except Win32Error as exc:
-            self._breach(scope, pid, exc)
-            return _Stray.FOREIGN
-        if handle is None:
-            return _Stray.GONE
-        with self._closing_unless_member(scope, pid, handle):
-            known = scope.members.get(parent)
-            since = scope.since if known is None else self.api.created_at(known)
-            if self.api.created_at(handle) < since:
-                return _Stray.FOREIGN
-            scope.members[pid] = handle
-        return self._contain(scope, pid, handle)
-
-    def _contain(self, scope: _Scope, pid: int, handle: int) -> _Stray:
-        try:
-            if self.api.in_job(handle, scope.job):
-                return _Stray.INSIDE
-            with self.api.process(pid, manage=True) as managed:
-                if managed is None:
-                    return _Stray.GONE
-                self.api.assign(scope.job, managed)
-        except Win32Error as exc:
-            if not self.api.running(handle):
-                return _Stray.GONE
-            self._breach(scope, pid, exc)
-        return _Stray.OUTSIDE
-
-    @staticmethod
-    def _breach(scope: _Scope, pid: int, why: Win32Error | str) -> None:
-        """Remember for good that something of this scope runs outside its job.
-
-        That it has ended later proves nothing: what it started, and that in turn, can
-        have come and gone between two looks and left a process we never saw.
-        """
-        if scope.breach is None:
-            scope.breach = (
-                f"process {pid} escaped the job object of {scope.path} and cannot be put into "
-                f"it ({why}); the workload counts as running until ballastd is restarted"
-            )
-            _log.error("%s", scope.breach)
 
     def terminate(self, scope: str) -> None:
         """End every process in the scope at once; nothing to do if it is gone.
@@ -381,21 +230,13 @@ class WindowsJobProbe:
                 self.api.terminate_job(job)
                 return
             try:
-                self._end(held)
+                held.end()
             except (OSError, ProbeError) as exc:
                 if held.breach is None:
                     raise
                 raise ProbeError(held.breach) from exc
             if held.breach is not None:
                 raise ProbeError(held.breach)
-
-    def _end(self, scope: _Scope) -> None:
-        try:
-            self._capture(scope)
-        finally:
-            self.api.terminate_job(scope.job)
-        while self._capture(scope):
-            self.api.terminate_job(scope.job)
 
     def remove(self, scope: str) -> None:
         """Close an empty scope's job; idempotent. A breached one is never removed."""
@@ -409,8 +250,7 @@ class WindowsJobProbe:
             self._scopes.pop(scope, None)
         if held is not None:
             with _inspecting(f"the job object of {scope}"):
-                for handle in (*held.members.values(), held.job):
-                    self.api.close(handle)
+                held.close()
 
     def scope_state(self, cgroup_path: str) -> ScopeState:
         """A breached scope stays populated: whether it is empty cannot be known.
@@ -427,11 +267,9 @@ class WindowsJobProbe:
                 return ScopeState.REMOVED
             held = self._scopes.get(cgroup_path)
             if held is not None:
-                self._capture(held)
-                if held.breach is not None:
-                    return ScopeState.POPULATED
-            active = self.api.job_active(job)
-            return ScopeState.POPULATED if active else ScopeState.RELEASED
+                held.look()
+            empty = self.api.job_active(job) == 0 if held is None else held.empty
+            return ScopeState.RELEASED if empty else ScopeState.POPULATED
 
     def is_populated(self, cgroup_path: str) -> bool:
         return self.scope_state(cgroup_path) is ScopeState.POPULATED
@@ -476,7 +314,7 @@ class WindowsJobProbe:
                 with self.api.process(pid) as process:
                     alive = process is not None and self.api.running(process)
             except Win32Error as exc:
-                if not _denied(exc):
+                if not denied(exc):
                     raise
                 alive = True
         return UNMANAGED_GROUP if alive else None
@@ -494,7 +332,7 @@ class WindowsJobProbe:
         except ScopeGone:
             return False
         except ProbeError as exc:
-            if _denied(exc.__cause__):
+            if denied(exc.__cause__):
                 return False
             raise
 

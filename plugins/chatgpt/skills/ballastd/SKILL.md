@@ -32,6 +32,15 @@ do not start work.
    {"tool": "acquire_lease", "arguments": {"workload": "coder-llm", "owner": "codex-task-1", "ttl_s": 3600, "idle_ttl_s": "never"}}
    ```
 
+   If the user agreed to stop the plan's `victims`, pass exactly those as
+   `approved_victims`. If others are needed by then, the call fails with
+   `eviction_not_approved` and nothing is stopped: plan and ask again. An empty list
+   allows no eviction. Without the field the daemon's policy decides.
+
+   ```json
+   {"tool": "acquire_lease", "arguments": {"workload": "coder-llm", "owner": "codex-task-1", "ttl_s": 3600, "idle_ttl_s": "never", "approved_victims": ["speech-0123abcd"]}}
+   ```
+
    After a timeout, look for your `owner` in `get_status` before you try again.
    The daemon finishes a launch it has begun, and a second call starts a second
    instance.

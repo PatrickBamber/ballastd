@@ -126,6 +126,7 @@ ignore = [
 "src/ballastd/cli.py" = ["PLR0917"]
 "scripts/check_release_package.py" = ["S603"]
 "tests/test_plugins.py" = ["S103", "S105", "S603"]
+"tests/test_webui.py" = ["S603"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"

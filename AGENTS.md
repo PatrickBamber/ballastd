@@ -44,8 +44,9 @@ All must pass with zero warnings before committing. Verification runbook:
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
 | `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`/`require_workload_host`/`require_daemon_host`, file lock via `flock` or `msvcrt`, `geteuid`) → `PlatformUnsupportedError` |
-| `win32.py` | ctypes wrapper for kernel32 (jobs, processes, memory); loadable only on Windows, faked by `tests/windows_fakes.py` |
+| `win32.py` | ctypes wrapper for kernel32 and ntdll (jobs, completion ports, processes, memory); loadable only on Windows, faked by `tests/windows_fakes.py` |
 | `probes/windows_{memory,gpu,jobs}.py` | Windows memory; registry + PDH VRAM (total, per process); job-scoped usage, reservation targets, boot id |
+| `probes/windows_scope.py` | Which processes belong to a Job Object and whether all have ended: held handles, completion port, process list; containment and breach |
 | `drivers/windows_process.py` | Windows `process` driver: argv-only, suspended launch into a Job Object, Ctrl+Break then `TerminateJobObject` |
 | `envfile.py` | `serve --env-file`: fail-closed bearer-token file loading (POSIX) |
 | `drivers/docker.py`, `drivers/dispatch.py` | Per-workload `driver = "docker"` containers; `DispatchDriver` routes by `LaunchSpec.driver` at launch and by cgroup path afterwards (also after restart) |
@@ -168,12 +169,17 @@ All must pass with zero warnings before committing. Verification runbook:
   programs (Microsoft Store Python) are created outside every job and may not be assigned to one
   (error 5): `hostos.is_packaged_windows_python` is the only check for that; `windows_problem`, `doctor`
   and `WindowsProcessDriver.launch` refuse the `process` driver on it, and a child that did not
-  inherit the guard job fails its launch. For packaged workloads `scope_state` and `terminate`
-  first capture descendants by parent PID (an open handle to each member keeps PIDs from being
-  reused); one that cannot be captured, or that ended before it could be opened and was not in the
-  job (more such than the job's `TotalProcesses` grew), breaches the scope for good
-  (`_Scope.breach`): it stays `POPULATED` and is never removed, even after that process has ended,
-  without failing sweeps. Memory is credited back only when the job is empty or gone. Boot ids include the hashed
+  inherit the guard job fails its launch. Children a packaged workload starts outside its job are found
+  and contained by `JobScope.look` (`probes/windows_scope.py`; its docstring has the proof and
+  the limits). It decides only from: held handles (an open handle keeps a PID from being
+  reused), the job's completion port (who joined), and one `NtQuerySystemInformation` list with
+  creation times; never from the job's `TotalProcesses`. A process is assigned to a job only if its parent
+  is held and its own handle confirms parent and creation time. A child outside the job that
+  cannot be assigned, ended first or has an unprovable parent breaches the scope for good: it
+  stays `POPULATED` and is never removed, without failing sweeps. A failed call never breaches;
+  the process list of a failed look is judged again before a new one is taken. A scope is empty
+  only if its job was empty and every member had ended *before* the list was taken. Memory is
+  credited back only when the scope is empty or gone. Boot ids include the hashed
   `MachineGuid`; without one there is no boot id. A LUID belongs to one card only, and GPU indices
   count inactive cards too, so no card takes another one's number. Per-process VRAM is PDH `Local Usage`, else `Dedicated Usage`; a card
   whose figures cannot be told apart fails the sweep instead of reading as 0 (only `init` and

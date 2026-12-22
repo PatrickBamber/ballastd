@@ -9,6 +9,7 @@ journald under systemd) are all checked against real processes.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import signal
 import subprocess
@@ -430,8 +431,6 @@ class _RecordingClient:
 def test_mcp_proxy_acquire_waits_for_the_profile_budget(
     profiles: object, client_timeout: float, expected: float | None
 ) -> None:
-    import asyncio  # noqa: PLC0415
-
     client = _RecordingClient(profiles, client_timeout)
     backend = RemoteBackend(client)  # type: ignore[arg-type]
     request = AcquireRequest(workload="vllm", owner="agent", ttl_s="never")
@@ -443,8 +442,6 @@ def test_mcp_proxy_acquire_waits_for_the_profile_budget(
 
 @pytest.mark.parametrize("victims", [[], ["small-1"]])
 def test_mcp_proxy_forwards_approved_victims(victims: list[str]) -> None:
-    import asyncio  # noqa: PLC0415
-
     client = _RecordingClient([], 600.0)
     backend = RemoteBackend(client)  # type: ignore[arg-type]
     request = AcquireRequest.model_validate(

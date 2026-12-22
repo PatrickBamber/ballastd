@@ -1,4 +1,4 @@
-"""Win32 bindings (kernel32) the Windows probes and process driver are built on.
+"""Win32 bindings (kernel32, ntdll) the Windows probes and process driver are built on.
 
 Everything goes through :mod:`ctypes`, so there is no dependency to install. The
 module imports on any host: libraries are loaded on first use, and structures are
@@ -21,14 +21,17 @@ __all__ = [
     "CREATE_SUSPENDED",
     "ERROR_ACCESS_DENIED",
     "ERROR_ALREADY_EXISTS",
+    "CompletionPortAssociation",
     "ExtendedLimitInformation",
     "JobAccounting",
     "Kernel32",
     "MemoryStatusEx",
     "PhysicalMemory",
-    "ProcessEntry32",
+    "ProcessBasicInformation",
+    "ProcessEntry",
     "ProcessMemory",
     "ProcessMemoryCountersEx2",
+    "SystemProcessInformation",
     "ThreadEntry32",
     "Win32Error",
     "clear_last_error",
@@ -43,6 +46,7 @@ ERROR_FILE_NOT_FOUND: Final = 2
 ERROR_ACCESS_DENIED: Final = 5
 ERROR_NO_MORE_FILES: Final = 18
 ERROR_INVALID_PARAMETER: Final = 87
+ERROR_INSUFFICIENT_BUFFER: Final = 122
 ERROR_ALREADY_EXISTS: Final = 183
 ERROR_MORE_DATA: Final = 234
 
@@ -51,14 +55,21 @@ JOB_OBJECT_QUERY: Final = 0x0004
 JOB_OBJECT_TERMINATE: Final = 0x0008
 JOB_BASIC_ACCOUNTING: Final = 1
 JOB_BASIC_PROCESS_ID_LIST: Final = 3
+JOB_ASSOCIATE_COMPLETION_PORT: Final = 7
 JOB_EXTENDED_LIMIT: Final = 9
+JOB_MSG_NEW_PROCESS: Final = 6
+
+SYSTEM_PROCESS_INFORMATION: Final = 5
+PROCESS_BASIC_INFORMATION: Final = 0
+STATUS_INFO_LENGTH_MISMATCH: Final = 0xC000_0004
+PROCESS_LIST_BYTES: Final = 2**19
+PROCESS_LIST_LIMIT: Final = 2**28
 
 PROCESS_TERMINATE: Final = 0x0001
 PROCESS_SET_QUOTA: Final = 0x0100
 PROCESS_QUERY_LIMITED_INFORMATION: Final = 0x1000
 SYNCHRONIZE: Final = 0x0010_0000
 THREAD_SUSPEND_RESUME: Final = 0x0002
-TH32CS_SNAPPROCESS: Final = 0x0002
 TH32CS_SNAPTHREAD: Final = 0x0004
 
 WAIT_OBJECT_0: Final = 0
@@ -174,21 +185,53 @@ class ThreadEntry32(ctypes.Structure):
     ]
 
 
-class ProcessEntry32(ctypes.Structure):
-    """``PROCESSENTRY32W``; the name is declared as UTF-16 units, as Windows lays it out."""
+class CompletionPortAssociation(ctypes.Structure):
+    _fields_ = [("CompletionKey", _PVOID), ("CompletionPort", _HANDLE)]
+
+
+class UnicodeString(ctypes.Structure):
+    _fields_ = [("Length", ctypes.c_uint16), ("MaximumLength", ctypes.c_uint16), ("Buffer", _PVOID)]
+
+
+class SystemProcessInformation(ctypes.Structure):
+    """The start of ``SYSTEM_PROCESS_INFORMATION``; ``NextEntryOffset`` skips the rest."""
 
     _fields_ = [
-        ("dwSize", _DWORD),
-        ("cntUsage", _DWORD),
-        ("th32ProcessID", _DWORD),
-        ("th32DefaultHeapID", ctypes.c_size_t),
-        ("th32ModuleID", _DWORD),
-        ("cntThreads", _DWORD),
-        ("th32ParentProcessID", _DWORD),
-        ("pcPriClassBase", ctypes.c_int32),
-        ("dwFlags", _DWORD),
-        ("szExeFile", ctypes.c_uint16 * 260),
+        ("NextEntryOffset", _DWORD),
+        ("NumberOfThreads", _DWORD),
+        ("WorkingSetPrivateSize", ctypes.c_int64),
+        ("HardFaultCount", _DWORD),
+        ("NumberOfThreadsHighWatermark", _DWORD),
+        ("CycleTime", ctypes.c_uint64),
+        ("CreateTime", ctypes.c_int64),
+        ("UserTime", ctypes.c_int64),
+        ("KernelTime", ctypes.c_int64),
+        ("ImageName", UnicodeString),
+        ("BasePriority", ctypes.c_int32),
+        ("UniqueProcessId", ctypes.c_size_t),
+        ("InheritedFromUniqueProcessId", ctypes.c_size_t),
     ]
+
+
+class ProcessBasicInformation(ctypes.Structure):
+    _fields_ = [
+        ("ExitStatus", ctypes.c_int32),
+        ("PebBaseAddress", _PVOID),
+        ("AffinityMask", ctypes.c_size_t),
+        ("BasePriority", ctypes.c_int32),
+        ("UniqueProcessId", ctypes.c_size_t),
+        ("InheritedFromUniqueProcessId", ctypes.c_size_t),
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessEntry:
+    """One process of the system. Its parent may have ended and that PID be reused."""
+
+    pid: int
+    parent: int
+    created: int
+    """As :meth:`Kernel32.created_at` reports it: with the PID, one process instance."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +268,9 @@ def last_error() -> int:
     return 0 if read is None else int(read())
 
 
-_PROTOTYPES: tuple[tuple[str, Any, tuple[Any, ...]], ...] = (
+_Prototypes = tuple[tuple[str, Any, tuple[Any, ...]], ...]
+
+_KERNEL32: Final[_Prototypes] = (
     ("GlobalMemoryStatusEx", _BOOL, (_PVOID,)),
     ("GetTickCount64", ctypes.c_uint64, ()),
     ("CloseHandle", _BOOL, (_HANDLE,)),
@@ -242,18 +287,30 @@ _PROTOTYPES: tuple[tuple[str, Any, tuple[Any, ...]], ...] = (
     ("WaitForSingleObject", _DWORD, (_HANDLE, _DWORD)),
     ("K32GetProcessMemoryInfo", _BOOL, (_HANDLE, _PVOID, _DWORD)),
     ("CreateToolhelp32Snapshot", _HANDLE, (_DWORD, _DWORD)),
-    ("Process32FirstW", _BOOL, (_HANDLE, _PVOID)),
-    ("Process32NextW", _BOOL, (_HANDLE, _PVOID)),
     ("Thread32First", _BOOL, (_HANDLE, _PVOID)),
     ("Thread32Next", _BOOL, (_HANDLE, _PVOID)),
     ("OpenThread", _HANDLE, (_DWORD, _BOOL, _DWORD)),
     ("ResumeThread", _DWORD, (_HANDLE,)),
     ("GenerateConsoleCtrlEvent", _BOOL, (_DWORD, _DWORD)),
+    ("CreateIoCompletionPort", _HANDLE, (_HANDLE, _HANDLE, ctypes.c_size_t, _DWORD)),
+    ("GetQueuedCompletionStatus", _BOOL, (_HANDLE, _PVOID, _PVOID, _PVOID, _DWORD)),
+)
+_NTDLL: Final[_Prototypes] = (
+    ("NtQuerySystemInformation", ctypes.c_uint32, (ctypes.c_int, _PVOID, _DWORD, _PVOID)),
+    (
+        "NtQueryInformationProcess",
+        ctypes.c_uint32,
+        (_HANDLE, ctypes.c_int, _PVOID, _DWORD, _PVOID),
+    ),
+    ("RtlNtStatusToDosError", _DWORD, (ctypes.c_uint32,)),
 )
 
 
 class Kernel32:
-    """Typed calls into ``kernel32.dll``. Handles are plain integers owned by the caller."""
+    """Typed calls into ``kernel32.dll``, and ``ntdll.dll`` for what only that can tell.
+
+    Handles are plain integers owned by the caller.
+    """
 
     def __init__(
         self,
@@ -262,22 +319,34 @@ class Kernel32:
     ) -> None:
         self._load = load
         self._error = error
-        self._library: Any = None
+        self._libraries: dict[str, Any] = {}
         self._lock = threading.Lock()
+
+    def _bind(self, dll: str, prototypes: _Prototypes) -> Any:
+        with self._lock:
+            if dll not in self._libraries:
+                library = self._load(dll)
+                for name, restype, argtypes in prototypes:
+                    function = getattr(library, name, None)
+                    if function is None:
+                        raise OSError(f"{dll}.dll does not export {name}")
+                    function.restype = restype
+                    function.argtypes = argtypes
+                self._libraries[dll] = library
+            return self._libraries[dll]
 
     @property
     def _dll(self) -> Any:
-        with self._lock:
-            if self._library is None:
-                library = self._load("kernel32")
-                for name, restype, argtypes in _PROTOTYPES:
-                    function = getattr(library, name, None)
-                    if function is None:
-                        raise OSError(f"kernel32.dll does not export {name}")
-                    function.restype = restype
-                    function.argtypes = argtypes
-                self._library = library
-            return self._library
+        return self._bind("kernel32", _KERNEL32)
+
+    @property
+    def _nt(self) -> Any:
+        return self._bind("ntdll", _NTDLL)
+
+    def _nt_check(self, status: int, call: str) -> None:
+        """Raise the Win32 equivalent of a failed ``NTSTATUS``."""
+        if status:
+            raise Win32Error(call, int(self._nt.RtlNtStatusToDosError(status)))
 
     def _check(self, result: Any, call: str) -> Any:
         if not result:
@@ -339,16 +408,42 @@ class Kernel32:
     def assign(self, job: int, process: int) -> None:
         self._check(self._dll.AssignProcessToJobObject(job, process), "AssignProcessToJobObject")
 
+    def create_port(self) -> int:
+        """An I/O completion port of its own, for the notifications of one job."""
+        port = self._dll.CreateIoCompletionPort(INVALID_HANDLE, None, 0, 1)
+        return int(self._check(port, "CreateIoCompletionPort"))
+
+    def notify(self, job: int, port: int) -> None:
+        """Have the kernel report what happens in the job to a completion port."""
+        target = CompletionPortAssociation(None, port)
+        self._check(
+            self._dll.SetInformationJobObject(
+                job, JOB_ASSOCIATE_COMPLETION_PORT, ctypes.byref(target), ctypes.sizeof(target)
+            ),
+            "SetInformationJobObject",
+        )
+
+    def joined(self, port: int) -> Iterator[int]:
+        """The PIDs that joined the job since the port was last read, in order.
+
+        Each is taken off the queue as it is returned, so none is lost if a later read
+        fails. It may have ended, and its PID be reused.
+        """
+        message, key, value = _DWORD(), ctypes.c_size_t(), _PVOID()
+        while self._dll.GetQueuedCompletionStatus(
+            port, ctypes.byref(message), ctypes.byref(key), ctypes.byref(value), 0
+        ):
+            if message.value == JOB_MSG_NEW_PROCESS and value.value is not None:
+                yield value.value
+        if (code := self._error()) != WAIT_TIMEOUT:
+            raise Win32Error("GetQueuedCompletionStatus", code)
+
     def terminate_job(self, job: int, exit_code: int = 1) -> None:
         self._check(self._dll.TerminateJobObject(job, exit_code), "TerminateJobObject")
 
     def job_active(self, job: int) -> int:
         """How many processes (of nested jobs, too) are alive in the job."""
         return int(self._accounting(job).ActiveProcesses)
-
-    def job_total(self, job: int) -> int:
-        """How many processes have ever been in the job; it only grows."""
-        return int(self._accounting(job).TotalProcesses)
 
     def _accounting(self, job: int) -> JobAccounting:
         info = JobAccounting()
@@ -434,6 +529,17 @@ class Kernel32:
         )
         return int(created.dwHighDateTime) << 32 | int(created.dwLowDateTime)
 
+    def parent_of(self, process: int) -> int:
+        """The PID of the process that started this one, whoever has it now."""
+        info = ProcessBasicInformation()
+        self._nt_check(
+            self._nt.NtQueryInformationProcess(
+                process, PROCESS_BASIC_INFORMATION, ctypes.byref(info), ctypes.sizeof(info), None
+            ),
+            "NtQueryInformationProcess",
+        )
+        return int(info.InheritedFromUniqueProcessId)
+
     def running(self, process: int) -> bool:
         state = int(self._dll.WaitForSingleObject(process, 0))
         if state not in (WAIT_OBJECT_0, WAIT_TIMEOUT):
@@ -453,42 +559,53 @@ class Kernel32:
         )
         return ProcessMemory(int(basic.WorkingSetSize), None)
 
-    def _snapshot(
-        self, kind: int, entry: ctypes.Structure, first: str, following: str
-    ) -> Iterator[None]:
-        """Fill ``entry`` with every process or thread of the system in turn."""
-        snapshot = self._dll.CreateToolhelp32Snapshot(kind, 0)
+    def processes(self) -> tuple[ProcessEntry, ...]:
+        """Every process of the system, from a single system call."""
+        size = PROCESS_LIST_BYTES
+        while size <= PROCESS_LIST_LIMIT:
+            buffer, needed = ctypes.create_string_buffer(size), _DWORD()
+            status = self._nt.NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION, buffer, size, ctypes.byref(needed)
+            )
+            if status != STATUS_INFO_LENGTH_MISMATCH:
+                self._nt_check(status, "NtQuerySystemInformation")
+                return tuple(self._process_entries(buffer))
+            size = max(2 * size, int(needed.value))
+        raise Win32Error("NtQuerySystemInformation", ERROR_INSUFFICIENT_BUFFER)
+
+    @staticmethod
+    def _process_entries(buffer: ctypes.Array[ctypes.c_char]) -> Iterator[ProcessEntry]:
+        offset, following = 0, 1
+        while following:
+            info = SystemProcessInformation.from_buffer(buffer, offset)
+            yield ProcessEntry(
+                pid=int(info.UniqueProcessId),
+                parent=int(info.InheritedFromUniqueProcessId),
+                created=int(info.CreateTime),
+            )
+            following = int(info.NextEntryOffset)
+            offset += following
+
+    def _threads(self, pid: int) -> Iterator[int]:
+        snapshot = self._dll.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
         if not snapshot or snapshot == INVALID_HANDLE:
             raise Win32Error("CreateToolhelp32Snapshot", self._error())
+        entry = ThreadEntry32()
+        entry.dwSize = ctypes.sizeof(entry)
         try:
-            more = getattr(self._dll, first)(snapshot, ctypes.byref(entry))
+            more = self._dll.Thread32First(snapshot, ctypes.byref(entry))
             while more:
-                yield
-                more = getattr(self._dll, following)(snapshot, ctypes.byref(entry))
+                if entry.th32OwnerProcessID == pid:
+                    yield int(entry.th32ThreadID)
+                more = self._dll.Thread32Next(snapshot, ctypes.byref(entry))
             if (code := self._error()) != ERROR_NO_MORE_FILES:
-                raise Win32Error(following, code)
+                raise Win32Error("Thread32Next", code)
         finally:
             self.close(int(snapshot))
 
-    def process_parents(self) -> dict[int, int]:
-        """The parent PID of every process. A parent may have ended and its PID be reused."""
-        entry = ProcessEntry32()
-        entry.dwSize = ctypes.sizeof(entry)
-        return {
-            int(entry.th32ProcessID): int(entry.th32ParentProcessID)
-            for _ in self._snapshot(TH32CS_SNAPPROCESS, entry, "Process32FirstW", "Process32NextW")
-        }
-
     def resume(self, pid: int) -> None:
         """Start a process created with :data:`CREATE_SUSPENDED`."""
-        entry = ThreadEntry32()
-        entry.dwSize = ctypes.sizeof(entry)
-        threads = [
-            int(entry.th32ThreadID)
-            for _ in self._snapshot(TH32CS_SNAPTHREAD, entry, "Thread32First", "Thread32Next")
-            if entry.th32OwnerProcessID == pid
-        ]
-        resumed = [self._resume_thread(thread) for thread in threads]
+        resumed = [self._resume_thread(thread) for thread in tuple(self._threads(pid))]
         if not any(resumed):
             raise Win32Error("ResumeThread", self._error())
 
