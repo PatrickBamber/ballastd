@@ -167,7 +167,7 @@ class _Reported:
 
     notices: int = 0
     ended: bool = False
-    """Whether one of them has certainly ended, by the port or the job."""
+    """Whether one of them has ended, by the port, the job, or who has the PID now."""
 
 
 @dataclass(slots=True, eq=False)
@@ -383,6 +383,25 @@ class JobScope:
             self._let_go()
         self.empty = empty
 
+    def pids(self) -> frozenset[int]:
+        """Who is in the job. Whoever is named is ours, even if the port never reports it.
+
+        Whoever was named or reported before and is not named now has ended, even if the port
+        never reports that either, so whoever has the PID later is another process. As every
+        answer can prove that, nobody else may ask the job.
+        """
+        named = frozenset(self.api.job_pids(self.job))
+        for pid in self._joined.keys() - named:
+            self.gone(pid)
+        for pid in named - self.members.keys():
+            self._joined.setdefault(pid, _Reported())
+        return named
+
+    def gone(self, pid: int) -> None:
+        """Remember that whoever is known to have joined with this PID so far has ended."""
+        if pid in self._joined:
+            self._joined[pid].ended = True
+
     def end(self) -> None:
         """Terminate the job, and again as long as something had to be put into it."""
         try:
@@ -397,7 +416,7 @@ class JobScope:
         raise ProbeError(f"{self.path} keeps starting processes outside its job object")
 
     def _list(self) -> _Listing:
-        self._ask()
+        self.pids()
         self._read_port()
         self._settle(self._ghosts)
         idle = self.api.job_active(self.job) == 0
@@ -419,19 +438,6 @@ class JobScope:
         self._clock.read(*times)
         clock.read(*times)
         return clock
-
-    def _ask(self) -> frozenset[int]:
-        """Who is in the job. Whoever is named is ours, even if the port never reports it.
-
-        Whoever was named or reported before and is not named now has ended, even if the port
-        never reports that either, so whoever has the PID later is another process.
-        """
-        named = frozenset(self.api.job_pids(self.job))
-        for pid in self._joined.keys() - named:
-            self._joined[pid].ended = True
-        for pid in named - self.members.keys():
-            self._joined.setdefault(pid, _Reported())
-        return named
 
     def _conclude(
         self, processes: tuple[ProcessEntry, ...], clock: _Clock, kept: frozenset[ProcessEntry]
@@ -565,6 +571,8 @@ class JobScope:
         What it has read is kept when the look runs out of its allowance, and the rest
         stays in the port, for the next one.
         """
+        if self._allowance <= 0:
+            raise self._restless()
         for notice in self.api.notices(self.port):
             if isinstance(notice, Mark):
                 self._marks.pop(notice.number)()
@@ -604,6 +612,7 @@ class JobScope:
                 except Win32Error as exc:
                     if not denied(exc):
                         raise
+                    self.gone(pid)
                     refused[pid] = exc
         finally:
             if refused:
@@ -616,7 +625,7 @@ class JobScope:
         if it is not named. This is done even if the look fails, or it might never get
         beyond them.
         """
-        inside = self._ask()
+        inside = self.pids()
         for pid in refused.keys() - inside:
             ghosts[pid] = math.inf
             del self._joined[pid]
@@ -651,7 +660,8 @@ class JobScope:
         Whoever runs with its PID without being in the job got it later. One that has ended
         may be the process itself. The answer is about the notices collected before the
         process was opened. Later ones can be about whoever had the PID after it, so the port
-        is not read again here.
+        is not read again here. That the PID has passed on is noted at once, as another
+        process of the job may have it by the time a failed call is repeated.
         """
         handle = self.api.open_process(pid)
         if handle is None:
@@ -660,6 +670,7 @@ class JobScope:
         if self.api.in_job(handle, self.job):
             self._hold(pid, inside=True)
             return None
+        self.gone(pid)
         return self.api.created_at(handle) if self.api.running(handle) else math.inf
 
     def _hold(self, pid: int, *, inside: bool) -> _Member:
