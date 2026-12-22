@@ -105,8 +105,11 @@ your side use a port of its own, so that the server is not mistaken for a daemon
 machine you sit at:
 
 ```sh
-ssh -N -L 17433:127.0.0.1:7433 you@your-server
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:17433:127.0.0.1:7433 you@your-server
 ```
+
+If that ends at once because the port is taken, pick another one. Do not go on without it,
+or whatever has the port gets your token.
 
 Then, in another terminal:
 
