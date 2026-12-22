@@ -305,7 +305,7 @@ def _check_text(value: str) -> str:
 
 # -- rendering -------------------------------------------------------------------------
 
-_ENV_FILE_DIRECTIVE = "EnvironmentFile=-"
+_ENV_FILE_DIRECTIVE = "EnvironmentFile="
 _SYSTEMD_SAFE = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
 
 
@@ -374,7 +374,7 @@ def render_systemd_unit(spec: ServiceSpec) -> str:
     if spec.env_file is not None:
         lines += [
             "# Optional; e.g. BALLASTD_MUTATE_TOKEN=... (keep it mode 0600).",
-            f"{_ENV_FILE_DIRECTIVE}{_systemd_path(spec.env_file)}",
+            f"{_ENV_FILE_DIRECTIVE}-{_systemd_path(spec.env_file)}",
         ]
     lines += [f"Environment={_systemd_env(k, v)}" for k, v in sorted(spec.environment.items())]
     lines += [
@@ -459,9 +459,12 @@ def write_atomic(path: Path, data: bytes, *, mode: int = 0o644) -> None:
 def is_generated(platform: Platform, path: Path) -> bool:
     """Was ``path`` written by ``ballast service install``?"""
     try:
-        data = path.read_bytes()
+        return _is_ours(platform, path.read_bytes())
     except OSError:
         return False
+
+
+def _is_ours(platform: Platform, data: bytes) -> bool:
     if platform == "systemd":
         return data.startswith(MARKER.encode())
     if PLIST_MARKER not in data:
@@ -474,14 +477,26 @@ def is_generated(platform: Platform, path: Path) -> bool:
 
 
 def installed_env_file(platform: Platform, path: Path) -> Path | None:
-    """The token file named by the unit or plist ``ballast service install`` wrote before."""
-    if not is_generated(platform, path):
+    """The token file named by the unit or plist ``ballast service install`` wrote before.
+
+    :class:`ServiceError` if that cannot be read: nobody may conclude that there is none.
+    """
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
         return None
-    data = path.read_bytes()
+    except OSError as exc:
+        raise ServiceError(
+            f"cannot read {path} to see which token file the service uses: {exc.strerror}; "
+            "name it with --env-file"
+        ) from None
+    if not _is_ours(platform, data):
+        return None
     if platform == "systemd":
-        for line in data.decode("utf-8").splitlines():
-            if line.startswith(_ENV_FILE_DIRECTIVE):
-                return Path(line.removeprefix(_ENV_FILE_DIRECTIVE).replace("%%", "%"))
+        for line in data.split(b"\n"):
+            if line.startswith(_ENV_FILE_DIRECTIVE.encode()):
+                named = line.removeprefix(_ENV_FILE_DIRECTIVE.encode()).removeprefix(b"-")
+                return Path(os.fsdecode(named).replace("%%", "%"))
         return None
     argv = plistlib.loads(data).get("ProgramArguments", [])
     return Path(argv[argv.index("--env-file") + 1]) if "--env-file" in argv[:-1] else None
