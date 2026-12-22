@@ -1904,14 +1904,16 @@ def _service_spec(
 ) -> tuple[Any, Any]:
     """What to install, and where.
 
-    Without ``--env-file`` an installed service keeps its token file. Otherwise it is the
-    default one, but as launchd cannot be given one that may be missing, only if it is
-    there. It is never left out silently, or the daemon would run without tokens after the
-    next ``service install``. That includes one that cannot be looked for.
+    A token file named with ``--env-file`` is required. Without that option an installed
+    service keeps its own, required or not. Otherwise it is the default one, which is
+    optional, but as launchd cannot be given one that may be missing, only if it is there.
+    It is never left out silently, or the daemon would run without tokens after the next
+    ``service install``. That includes one that cannot be looked for.
     """
     from ballastd.service import (  # noqa: PLC0415
         ServiceError,
         ServiceSpec,
+        TokenFile,
         has_dot_components,
         installed_env_file,
         resolve_executable,
@@ -1922,24 +1924,25 @@ def _service_spec(
     platform = pick(platform_name)
     paths = service_paths(platform, scope)  # type: ignore[arg-type]  # click.Choice
     config = (config_path or paths.config).expanduser().absolute()
-    env_path: Path | None = None
+    tokens: TokenFile | None = None
     if env_file is not None:
         if has_dot_components(env_file):  # lexical: never .resolve() (follows symlinks)
             raise ServiceError(
                 f"--env-file must name a file without '.' or '..' components: {env_file}",
                 invalid=True,
             )
-        env_path = Path(env_file).expanduser().absolute()
+        tokens = TokenFile(Path(env_file).expanduser().absolute(), required=True)
     elif (installed := installed_env_file(platform, paths.unit)) is not None:
-        env_path = installed
+        tokens = installed
     elif platform == "systemd" or not _is_missing(paths.env_file):
-        env_path = paths.env_file
+        tokens = TokenFile(paths.env_file, required=False)
     spec = ServiceSpec(
         platform=platform,
         scope=scope,  # type: ignore[arg-type]
         executable=resolve_executable(executable),
         config=config,
-        env_file=env_path,
+        env_file=tokens.path if tokens else None,
+        env_file_required=tokens is not None and tokens.required,
         log_dir=paths.log_dir,
         host=host,
         port=port,

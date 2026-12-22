@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import suppress
@@ -3358,6 +3359,35 @@ def test_a_backlog_makes_no_look_slower_than_the_one_before(
     assert len(calls) > 20
     assert max(calls[2:-1]) <= 1.5 * min(calls[2:-1])
     healthy(host, driver, process)
+
+
+def test_a_backlog_is_not_copied_each_time_a_look_is_repeated(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """The memory taken for that is a measure of the time spent under the lock."""
+
+    def repeated(ended: int) -> int:
+        process = driver.launch("w1", SPEC)
+        assert not driver.is_drained(process)
+        for _ in range(ended):
+            host.vanish(host.fork(process.pid).pid)
+        for _ in range(5):
+            host.fork(process.pid, escapes=True)
+        host.fail["AssignProcessToJobObject"] = 1450
+        for _ in range(3):
+            with pytest.raises(DriverError):
+                driver.is_drained(process)
+        tracemalloc.start()
+        try:
+            with pytest.raises(DriverError):
+                driver.is_drained(process)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+            host.fail.clear()
+            healthy(host, driver, process)
+
+    assert repeated(10_000) < 2 * repeated(0) + 20_000
 
 
 def test_marks_that_fail_do_not_read_more_notices_than_allowed(

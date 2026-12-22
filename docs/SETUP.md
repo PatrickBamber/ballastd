@@ -53,7 +53,9 @@ charges = { gpu0 = "8GiB" }
 argv = ["/usr/bin/my-server", "--port", "8080"]
 ```
 
-`gpu0` and `host` are the domains `init --detect` found; they are listed in the file.
+`charges` names the memory domains the program uses. They are the `[[topology.domains]]` in
+your file, which `init --detect` wrote: `host` is always there, and each GPU has one such
+as `gpu0` or `gpu1`. For a program that uses no GPU write `charges = { host = "8GiB" }`.
 Then run `ballast config check ~/.config/ballastd/ballastd.toml`, restart the daemon
 (`ballast service install` again does that), and try `ballast plan my-model`: it says
 what would happen without doing it.

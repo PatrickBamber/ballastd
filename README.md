@@ -74,8 +74,8 @@ Service details:
   unless you pass `--force`.
 - Bearer tokens, which non-loopback binds require, go in the optional
   `EnvironmentFile` `~/.config/ballastd/ballastd.env` (mode 0600), for
-  example `BALLASTD_MUTATE_TOKEN=...`. Pick another file with `--env-file`;
-  installing again keeps it.
+  example `BALLASTD_MUTATE_TOKEN=...`. Pick another file with `--env-file`:
+  the service then doesn't start without it, and installing again keeps it.
   launchd has no `EnvironmentFile`, so there the file, if it exists, is
   passed to `ballast serve --env-file PATH` in the plist's
   `ProgramArguments`, and `install` checks the file, its tokens and bind

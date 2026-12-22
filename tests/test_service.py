@@ -778,13 +778,13 @@ def test_cli_env_file_is_absolute(home: Path, monkeypatch: pytest.MonkeyPatch) -
          "--env-file", "tokens.env"],
     )  # fmt: skip
     assert unit.exit_code == 0, unit.output
-    assert parse_unit(unit.output)["Service"]["EnvironmentFile"] == f"-{home}/tokens.env"
+    assert parse_unit(unit.output)["Service"]["EnvironmentFile"] == f"{home}/tokens.env"
     tilde = CliRunner().invoke(
         main,
         ["service", "print", "--platform", "systemd", "--executable", str(EXE),
          "--env-file", "~/t.env"],
     )  # fmt: skip
-    assert parse_unit(tilde.output)["Service"]["EnvironmentFile"] == f"-{home}/t.env"
+    assert parse_unit(tilde.output)["Service"]["EnvironmentFile"] == f"{home}/t.env"
     launchd = CliRunner().invoke(
         main,
         ["service", "print", "--platform", "launchd", "--executable", str(EXE),
@@ -818,7 +818,7 @@ def test_an_installed_service_keeps_its_token_file(home: Path, platform: svc.Pla
     paths = svc.service_paths(platform, "user")
     command = ["service", "print", "--platform", platform, "--executable", str(EXE)]
 
-    def install(*options: str) -> Path | None:
+    def install(*options: str) -> svc.TokenFile | None:
         printed = CliRunner().invoke(main, [*command, *options])
         assert printed.exit_code == 0, printed.output
         svc.write_atomic(paths.unit, printed.output.encode())
@@ -826,13 +826,13 @@ def test_an_installed_service_keeps_its_token_file(home: Path, platform: svc.Pla
 
     custom = home / "100% mine\u2028.env"
     assert svc.installed_env_file(platform, paths.unit) is None
-    assert install("--env-file", str(custom)) == custom
-    assert install() == custom
+    assert install("--env-file", str(custom)) == (custom, True)
+    assert install() == (custom, True)
     paths.env_file.parent.mkdir(parents=True)
     paths.env_file.touch()
-    assert install() == custom
-    assert install("--env-file", str(paths.env_file)) == paths.env_file
-    assert install() == paths.env_file
+    assert install() == (custom, True)
+    assert install("--env-file", str(paths.env_file)) == (paths.env_file, True)
+    assert install() == (paths.env_file, True)
 
 
 @pytest.mark.parametrize("platform", ["systemd", "launchd"])
@@ -856,11 +856,33 @@ def test_an_installed_service_that_cannot_be_read_is_not_replaced(
     assert named.exit_code == 0, named.output
 
 
-def test_a_required_token_file_in_an_edited_unit_is_kept(tmp_path: Path) -> None:
-    unit = tmp_path / "unit"
+@pytest.mark.parametrize("required", [True, False])
+def test_reinstalling_keeps_whether_the_token_file_is_required(home: Path, required: bool) -> None:
+    """Also if somebody edited that. Without a required one the daemon may not start."""
+    unit = svc.service_paths("systemd", "user").unit
     rendered = svc.render(spec("systemd", env_file=Path("/x.env")))
-    unit.write_bytes(rendered.replace(b"EnvironmentFile=-", b"EnvironmentFile="))
-    assert svc.installed_env_file("systemd", unit) == Path("/x.env")
+    assert rendered.count(b"EnvironmentFile=-/x.env\n") == 1
+    edited = rendered.replace(b"EnvironmentFile=-", b"EnvironmentFile=") if required else rendered
+    svc.write_atomic(unit, edited)
+    assert svc.installed_env_file("systemd", unit) == (Path("/x.env"), required)
+    printed = CliRunner().invoke(
+        main, ["service", "print", "--platform", "systemd", "--executable", str(EXE)]
+    )
+    assert printed.exit_code == 0, printed.output
+    named = parse_unit(printed.output)["Service"]["EnvironmentFile"]
+    assert named == ("/x.env" if required else "-/x.env")
+
+
+def test_a_unit_with_a_second_token_file_is_not_replaced(home: Path) -> None:
+    unit = svc.service_paths("systemd", "user").unit
+    rendered = svc.render(spec("systemd", env_file=Path("/x.env")))
+    svc.write_atomic(unit, rendered.replace(b"UMask=", b"EnvironmentFile=/second.env\nUMask="))
+    command = ["service", "print", "--platform", "systemd", "--executable", str(EXE)]
+    refused = CliRunner().invoke(main, command)
+    assert refused.exit_code == EXIT_INVALID
+    assert "several token files" in refused.output
+    chosen = CliRunner().invoke(main, [*command, "--env-file", "/second.env"])
+    assert parse_unit(chosen.output)["Service"]["EnvironmentFile"] == "/second.env"
 
 
 @pytest.mark.parametrize("platform", ["systemd", "launchd"])
