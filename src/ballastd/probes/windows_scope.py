@@ -50,7 +50,9 @@ before is not touched.
 A descendant that cannot be contained, or not be identified for sure, *breaches* the scope:
 it counts as populated until the daemon ends. That it ended proves nothing, because what
 it started may be running. A failed call is no such evidence. It fails the look, and the
-next one first finishes judging the same list, so nothing seen is ever forgotten. A look
+next one first finishes judging the same list, so nothing seen is ever forgotten. Only one
+that seems to be a stranger may stay uninspected, if that fails twice. One that looks like it
+on the next list is taken for new, and breaches the scope if it seems to be ours by then. A look
 also fails, and is continued by the next, once it has read or looked up a fixed number of
 notices, as those can pile up without limit. All else is done once for each process.
 
@@ -395,7 +397,7 @@ class JobScope:
     They are strangers, or cannot be told from them.
     """
     _previous: frozenset[ProcessEntry] = frozenset()
-    """Everyone on it but those seen to have ended. One that looks like them is another."""
+    """Everyone on it but those that have ended, or may have. One that looks like them is new."""
     _dead: dict[ProcessEntry, int] = field(default_factory=dict)
     """The handles of processes that have ended, but may still be on the next list.
 
@@ -403,6 +405,8 @@ class JobScope:
     whoever had the PID next, pins the PID, no other one can be taken for it. It is closed
     once a list does not show the process.
     """
+    _unsure: frozenset[ProcessEntry] = frozenset()
+    """Those on it that could not be inspected. One that looks like them may be another."""
     _foreign: frozenset[int] = frozenset()
     """The PIDs on it of all that were not ours by then, or not for sure."""
     _listing: _Listing | None = None
@@ -517,8 +521,13 @@ class JobScope:
         return named
 
     def gone(self, pid: int) -> None:
-        """Whoever the job named with this PID is seen to have ended since."""
-        self._joined.gone(pid)
+        """Whoever the job named with this PID is seen to have ended since.
+
+        If that is a member, its handle tells so. Noted here, it would seem to be about an
+        earlier process with its PID.
+        """
+        if pid not in self.members:
+            self._joined.gone(pid)
 
     def end(self) -> None:
         """Terminate the job, and again as long as something had to be put into it."""
@@ -638,7 +647,7 @@ class JobScope:
     def _survey(self, listing: _Listing) -> None:
         """Look at every process that is new on the list, before more of them end.
 
-        Whatever fails here is taken up again if it turns out to matter.
+        Whatever fails here is taken up again when the list is judged.
         """
         for entry in listing.processes:
             if entry in self._settled or self._holds(entry):
@@ -740,6 +749,9 @@ class JobScope:
         """
         self.pids()
         self._read_port()
+        for entry in self._unseen(listing):
+            with suppress(OSError, ProbeError):
+                self._inspect(listing, entry, listing.sights[entry])
         for _ in range(_ROUNDS):
             self._settle(listing.passing)
             self._read_clock(listing.clock)
@@ -765,13 +777,23 @@ class JobScope:
             raise self._restless()
         kept = frozenset(entry for entry in ours if self._still_ours(listing, entry))
         self._ghosts = listing.passing
-        past = frozenset(e for e in listing.sights if listing.outlived(e, self._holds(e)))
+        self._unsure = frozenset(self._unseen(listing))
+        ended = frozenset(e for e in listing.sights if listing.outlived(e, self._holds(e)))
         self._bury(listing)
         trusted = listing.held | (kept & listing.natives)
-        self._conclude(listing.processes, listing.clock, kept, trusted, past)
+        self._conclude(listing.processes, listing.clock, kept, trusted, ended | self._unsure)
         self._listing = None
         quiet = listing.idle and not (self.members or self._ghosts or self._joined)
         return quiet and self.breach is None
+
+    def _unseen(self, listing: _Listing) -> tuple[ProcessEntry, ...]:
+        """Who may have ended before the list was taken, or not, as inspecting it failed.
+
+        It does not fail the look if they are none of ours, or a process that can never be
+        inspected would do so forever. But nothing is known about them then.
+        """
+        sights = listing.sights.items()
+        return tuple(e for e, s in sights if s.verdict is None and not self._holds(e))
 
     def _keep_dead(self, entry: ProcessEntry, handle: int) -> None:
         """Hold a process that has ended until a list does not show it. One handle will do."""
@@ -950,6 +972,8 @@ class JobScope:
         this one. A parent that is new as well was ours from its start if we know whose child
         it is. Any other can have started this one before it was put into the job.
         """
+        if entry in self._unsure:
+            return "it looks like a stranger that could not be inspected"
         parent = self.members.get(entry.parent)
         if parent is None:
             return "its parent has ended, so it cannot be told from a stranger"
@@ -957,9 +981,13 @@ class JobScope:
             return None
         if parent.entry not in listing.natives:
             return "its parent was put into the job, maybe after it had started it"
-        if entry.created < parent.entry.created - self._clock.leeway:
+        return self._too_old(entry, parent.entry)
+
+    def _too_old(self, entry: ProcessEntry, parent: ProcessEntry) -> str | None:
+        """Why whoever had the PID of a new parent before may have started a process instead."""
+        if entry.created < parent.created - self._clock.leeway:
             return "its parent has ended, so it cannot be told from a stranger"
-        if entry.created <= parent.entry.created + self._clock.shift:
+        if entry.created <= parent.created + self._clock.shift:
             return "it seems as old as its parent, so it may be a stranger"
         return None
 

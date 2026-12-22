@@ -588,6 +588,14 @@ def fail_once(
     during(host, call, lambda: fail_now(host, call, then), nth)
 
 
+def fail_repeatedly(
+    host: FakeWindows, call: str, times: int, then: Callable[[], object] = lambda: None
+) -> None:
+    """Let the next library calls of that name fail, and something happen after the last one."""
+    more = then if times == 1 else lambda: fail_repeatedly(host, call, times - 1, then)
+    fail_once(host, call, more)
+
+
 def leave_behind(host: FakeWindows, pid: int) -> Any:
     """A running grandchild of a process, whose own parent was never on any list."""
     between = host.fork(pid)
@@ -2463,9 +2471,10 @@ def test_an_unreported_escape_is_not_forgotten_for_a_similar_process_in_the_job(
     breached(driver, process)
 
 
+@pytest.mark.parametrize("failures", [1, 2])
 @pytest.mark.parametrize("call", ["NtQueryInformationProcess", "GetProcessTimes"])
 def test_a_process_seen_to_have_ended_is_not_forgotten_if_the_next_call_fails(
-    host: FakeWindows, driver: WindowsProcessDriver, call: str
+    host: FakeWindows, driver: WindowsProcessDriver, call: str, failures: int
 ) -> None:
     """Or an escaped process that looks like it would be taken for the stranger it was."""
     process = driver.launch("w1", SPEC)
@@ -2479,7 +2488,7 @@ def test_a_process_seen_to_have_ended_is_not_forgotten_if_the_next_call_fails(
 
     def end() -> None:
         host.exit(started[0].pid)
-        fail_once(host, call)
+        fail_repeatedly(host, call, failures)
 
     around_the_list(host, before=start, after=lambda: during(host, "WaitForSingleObject", end))
     assert not driver.is_drained(process)
@@ -2496,6 +2505,140 @@ def test_a_process_seen_to_have_ended_is_not_forgotten_if_the_next_call_fails(
     for _ in range(3):
         assert not driver.is_drained(process) or twin.exit_code is not None
     assert held
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+@pytest.mark.parametrize(
+    "call",
+    [
+        "OpenProcess",
+        "IsProcessInJob",
+        "WaitForSingleObject",
+        "NtQueryInformationProcess",
+        "GetProcessTimes",
+    ],
+)
+def test_a_stranger_that_could_not_be_inspected_does_not_hide_a_similar_escape(
+    host: FakeWindows, driver: WindowsProcessDriver, call: str, failures: int
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+    failed = 0
+
+    def meanwhile(name: str) -> None:
+        nonlocal failed
+        host.fail.clear()
+        if name == "NtQuerySystemInformation" and not started:
+            host.same_tick = True
+            started.append(host.fork(stranger.pid))
+        elif name == "OpenProcess" and len(started) == 1:
+            host.vanish(started[0].pid)
+            started.append(host.spawn(parent=4, pid=started[0].pid))
+        if name == call and len(started) == 2 and failed < failures:
+            failed += 1
+            host.fail[name] = 0xC0000001 if name.startswith("Nt") else 31
+
+    host.meanwhile = meanwhile
+    assert not driver.is_drained(process)
+    assert failed == failures
+    host.meanwhile = lambda _: None
+    host.fail.clear()
+    if started[1] in host.handles.values():
+        assert not driver.is_drained(process)
+    host.vanish(started[1].pid)
+    host.jobs[job_name(process.cgroup_path)].add(stranger.pid)
+    twin = host.twin(started[0], escapes=True)
+    assert identity(twin) == identity(started[0])
+    host.exit(stranger.pid)
+    host.exit(process.pid)
+    for _ in range(3):
+        assert not driver.is_drained(process)
+    assert twin.exit_code is None
+
+
+def test_a_stranger_that_could_be_inspected_only_the_second_time_stays_one(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    child = host.fork(stranger.pid)
+    fail_once(host, "OpenProcess")
+    assert not driver.is_drained(process)
+    host.jobs[job_name(process.cgroup_path)].add(stranger.pid)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert child.exit_code is None
+
+
+def test_a_stranger_that_could_not_be_inspected_is_never_put_into_the_job(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """Not even if the clock makes it look younger than a job process with its parent's PID."""
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    host.go_on(60_000)
+    child = host.fork(stranger.pid)
+    host.vanish(stranger.pid)
+    host.set_back(30)
+    fail_repeatedly(host, "OpenProcess", 2)
+    assert not driver.is_drained(process)
+    host.fork(process.pid, pid=stranger.pid)
+    with suppress(DriverError):
+        driver.kill(process)
+    assert child.exit_code is None
+
+
+def test_a_stranger_that_can_never_be_inspected_fails_no_look(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    stranger = host.spawn(parent=4)
+    child = host.fork(stranger.pid)
+    really = host.OpenProcess
+
+    def refuse(access: int, inherit: bool, pid: int) -> int:
+        known = pid not in (stranger.pid, child.pid)
+        return really(access, inherit, pid) if known else host._failed(31)
+
+    monkeypatch.setattr(host, "OpenProcess", refuse)
+    for _ in range(3):
+        assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert (stranger.exit_code, child.exit_code) == (None, None)
+
+
+def test_that_a_member_ends_while_its_memory_is_read_says_nothing_about_earlier_ones(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    child = host.fork(stranger.pid)
+    host.vanish(stranger.pid)
+    host.go_on(10_000)
+    successor = host.fork(process.pid, pid=stranger.pid)
+    members = driver.jobs._scopes[process.cgroup_path].members
+
+    def fail_when_held(name: str) -> None:
+        if name == "GetQueuedCompletionStatus" and successor.pid in members:
+            fail_now(host, name)
+
+    host.meanwhile = fail_when_held
+    with pytest.raises(DriverError):
+        driver.is_drained(process)
+    host.fail.clear()
+    assert members[successor.pid].past.other is None
+    during(host, "IsProcessInJob", lambda: host.exit(successor.pid))
+    driver.jobs.read_scope_memory(process.cgroup_path)
+    assert successor.exit_code is not None
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert child.exit_code is None
 
 
 def test_a_process_like_one_that_has_ended_is_not_the_parent_of_a_strangers_child(
@@ -3130,9 +3273,9 @@ def test_a_backlog_costs_nothing_for_those_already_written_off(dropped: bool) ->
 
 
 @pytest.mark.parametrize("known", [False, True])
-@pytest.mark.parametrize("ends", [False, True])
+@pytest.mark.parametrize("failures", [0, 1, 3])
 def test_a_stranger_that_joins_unreported_right_before_the_list_is_a_parent(
-    host: FakeWindows, driver: WindowsProcessDriver, known: bool, ends: bool
+    host: FakeWindows, driver: WindowsProcessDriver, known: bool, failures: int
 ) -> None:
     """What it starts then is ours, whether it was on the list before or is new, too."""
     process = driver.launch("w1", SPEC)
@@ -3142,6 +3285,7 @@ def test_a_stranger_that_joins_unreported_right_before_the_list_is_a_parent(
     port = job.port
     assert port is not None
     children: list[Any] = []
+    call = JOB_QUERY if known else "GetProcessTimes"
 
     def join() -> None:
         if not known:
@@ -3149,19 +3293,22 @@ def test_a_stranger_that_joins_unreported_right_before_the_list_is_a_parent(
         job.add(strangers[0].pid)
         port.queue.clear()
         children.append(host.fork(strangers[0].pid, escapes=True, unassignable=True))
-        if ends:
-            fail_once(host, "GetProcessTimes" if not known else "QueryInformationJobObject", leave)
+        if failures:
+            fail_once(host, call, leave)
 
     def leave() -> None:
         end(host, strangers[0])
         if not known:
             port.queue.clear()
+        if failures > 1:
+            fail_repeatedly(host, call, failures - 1)
 
     during(host, "NtQuerySystemInformation", join)
-    with suppress(DriverError):
-        assert not driver.is_drained(process)
+    for _ in range(failures):
+        with suppress(DriverError):
+            assert not driver.is_drained(process)
     assert not driver.is_drained(process)
-    if not ends:
+    if strangers[0].exit_code is None:
         host.exit(strangers[0].pid)
     host.exit(process.pid)
     breached(driver, process)
@@ -3235,10 +3382,14 @@ def test_a_child_is_no_stray_if_the_next_with_its_pid_does_not_seem_younger(
     healthy(host, driver, process)
 
 
+@pytest.mark.parametrize("failures", [1, 2])
 def test_a_stray_that_was_seen_running_is_not_excused_once_it_has_ended(
-    host: FakeWindows, driver: WindowsProcessDriver
+    host: FakeWindows, driver: WindowsProcessDriver, failures: int
 ) -> None:
-    """The process that had its PID before was reported only after the list."""
+    """The process that had its PID before was reported only after the list.
+
+    The stray ends between being looked up for that notice and being inspected at last.
+    """
     process = driver.launch("w1", SPEC)
     assert not driver.is_drained(process)
     port = host.jobs[job_name(process.cgroup_path)].port
@@ -3249,7 +3400,8 @@ def test_a_stray_that_was_seen_running_is_not_excused_once_it_has_ended(
         worker = host.fork(process.pid)
         host.vanish(worker.pid)
         started.append(host.fork(process.pid, escapes=True, pid=worker.pid))
-        fail_once(host, "OpenProcess", lambda: during(host, "OpenProcess", leave, nth=2))
+        ends = partial(during, host, "OpenProcess", leave, nth=3 - failures)
+        fail_repeatedly(host, "OpenProcess", failures, ends)
 
     def leave() -> None:
         host.go_on(60_000)
