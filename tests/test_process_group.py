@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import inspect
+import io
 import os
 import subprocess
+import tokenize
+from typing import Any
 
 import pytest
 
+from ballastd.api.runtime import macos_components
+from ballastd.drivers import macos_process
 from ballastd.errors import ProbeError, ReservationInvalid, ScopeGone
-from ballastd.orchestrator.attribution import HostAttributor
+from ballastd.lease import ProcessIdentity
+from ballastd.ledger import LedgerEntry
+from ballastd.lifecycle import WorkloadState
+from ballastd.orchestrator import ProbeSweepSource
+from ballastd.orchestrator.attribution import AttributedHold, HostAttributor
+from ballastd.probes import macos_uma, process_group
 from ballastd.probes.process_group import (
     GroupMember,
+    GroupUnproven,
     ProcessGroupProbe,
     group_scope,
     parse_group_scope,
@@ -18,7 +30,9 @@ from ballastd.probes.process_group import (
     parse_ps,
 )
 from ballastd.probes.protocol import CgroupProbe, ScopeState, TargetProbe, WorkloadUsageProbe
-from tests.fake_mac import FakeMac, done
+from ballastd.reservation import PidTarget
+from ballastd.topology import Topology
+from tests.fake_mac import GIB, MAC_BOOT, FakeMac, done
 
 T0 = "Tue Dec 22 09:05:01 2026"
 T0_EPOCH = 1797930301
@@ -109,13 +123,13 @@ def test_parse_group_scope_never_yields_a_reserved_group(path: str) -> None:
     assert parse_group_scope(SCOPE) == (PGID, T0_EPOCH)
 
 
-def test_usage_sums_rss_of_the_group_only(mac: FakeMac, exists: list[bool]) -> None:
+def test_usage_is_the_largest_member_of_the_group_only(mac: FakeMac, exists: list[bool]) -> None:
     probe = mac.groups()
     assert isinstance(probe, CgroupProbe)
     assert isinstance(probe, WorkloadUsageProbe)
     assert isinstance(probe, TargetProbe)
     usage = probe.read_workload_usage("job", SCOPE)
-    assert usage.usage == {"host": (10240 + 2048) * 1024}
+    assert usage.usage == {"host": 10240 * 1024}
     assert usage.populated
     assert mac.calls[-1][-2:] == ["-g", str(PGID)]
     assert probe.scope_state(SCOPE) is ScopeState.POPULATED
@@ -146,9 +160,130 @@ def test_reused_group_id_is_not_the_workload(mac: FakeMac, exists: list[bool]) -
     assert mac.groups().is_drained(SCOPE)
 
 
-def test_group_without_its_leader_is_still_the_workload(mac: FakeMac, exists: list[bool]) -> None:
-    mac.ps = done(f"4243 4242 S 500 {LATER}\n")
-    assert mac.groups().is_populated(SCOPE)
+def test_processes_sharing_pages_do_not_pay_off_the_charge_twice(
+    mac: FakeMac, exists: list[bool]
+) -> None:
+    """Two processes sharing 4 GiB: ps says 8 GiB, but 4 GiB of an 8 GiB charge is owed."""
+    kib = 4 * GIB // 1024
+    mac.ps = done(f"4242 4242 S {kib} {T0}\n4243 4242 S {kib} {T0}\n")
+    topology = Topology.unified(capacity_bytes=32 * GIB, floor_bytes=0)
+    source = ProbeSweepSource(topology, mac.memory(), mac.groups())
+    process = ProcessIdentity(
+        boot_id=MAC_BOOT.lower(), pid=PGID, start_time_ticks=T0_EPOCH, cgroup_path=SCOPE
+    )
+    reading = source.read({"job": process})
+    entry = LedgerEntry("job", WorkloadState.RUNNING, {"host": 8 * GIB}, reading.usage["job"])
+    assert entry.debt("host") == 4 * GIB
+
+
+def orphan(pid: int = 4243, started: str = LATER) -> subprocess.CompletedProcess[str]:
+    return done(f"{pid} 4242 S 500 {started}\n")
+
+
+@pytest.fixture
+def sessions(monkeypatch: pytest.MonkeyPatch) -> dict[int, int]:
+    found: dict[int, int] = {}
+
+    def getsid(pid: int) -> int:
+        if pid not in found:
+            raise PermissionError
+        return found[pid]
+
+    monkeypatch.setattr(os, "getsid", getsid)
+    return found
+
+
+@pytest.mark.parametrize("session", [PGID, None])
+def test_leaderless_group_without_proof_is_unknown(
+    mac: FakeMac,
+    exists: list[bool],
+    sessions: dict[int, int],
+    caplog: pytest.LogCaptureFixture,
+    session: int | None,
+) -> None:
+    """The id may have been reused by a group whose own leader has exited, too."""
+    if session is not None:
+        sessions[4243] = session
+    mac.ps = orphan()
+    probe = mac.groups()
+    for ask in (probe.is_populated, probe.is_drained, probe.scope_state):
+        with pytest.raises(GroupUnproven):
+            ask(SCOPE)
+    for _ in range(2):
+        usage = probe.read_workload_usage("job", SCOPE)
+        assert (dict(usage.usage), usage.populated) == ({}, True)
+    assert caplog.text.count("the charge stays held") == 1
+
+
+def test_leaderless_group_of_another_session_is_a_reused_id(
+    mac: FakeMac, exists: list[bool], sessions: dict[int, int]
+) -> None:
+    sessions[4243] = 77
+    mac.ps = orphan()
+    assert mac.groups().is_drained(SCOPE)
+
+
+def test_known_member_proves_a_group_after_its_leader_exited(
+    mac: FakeMac, exists: list[bool], sessions: dict[int, int]
+) -> None:
+    probe = mac.groups()
+    assert [m.pid for m in probe.survivors(SCOPE)] == [4242, 4243]
+    mac.ps = done(f"4243 4242 S 500 {LATER}\n4250 4242 S 500 {LATER}\n")
+    assert probe.is_populated(SCOPE)
+    mac.ps = orphan(4250)
+    assert probe.is_populated(SCOPE), "seen while 4243 proved the group"
+    mac.ps = orphan(4250, T0)
+    with pytest.raises(GroupUnproven):
+        probe.is_populated(SCOPE)
+
+
+def test_evidence_ends_with_the_group(
+    mac: FakeMac, exists: list[bool], sessions: dict[int, int]
+) -> None:
+    probe = mac.groups()
+    probe.survivors(SCOPE)
+    exists[:] = [False]
+    assert probe.is_drained(SCOPE)
+    exists[:] = [True]
+    mac.ps = orphan()
+    with pytest.raises(GroupUnproven):
+        probe.is_populated(SCOPE)
+
+
+def test_unreaped_leader_anchors_the_group(
+    mac: FakeMac, exists: list[bool], sessions: dict[int, int]
+) -> None:
+    mac.ps = done(f"4242 4242 Z 0 -\n4243 4242 S 500 {LATER}\n")
+    probe = mac.groups()
+    with pytest.raises(GroupUnproven):
+        probe.is_populated(SCOPE)
+    probe.anchor(SCOPE)
+    assert [m.pid for m in probe.survivors(SCOPE)] == [4243]
+    probe.release_anchor(SCOPE)
+    assert probe.is_populated(SCOPE), "4243 was seen while the group was anchored"
+
+
+def test_only_the_largest_process_target_is_credited(mac: FakeMac) -> None:
+    """Targets may be forks of one another; ps counts the pages they share in each."""
+    sizes = {100: 3, 200: 5, 300: 5}
+
+    def ps(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        pid = int(argv[-1])
+        return done(f"{pid} {pid} S {sizes[pid]} {T0}\n")
+
+    mac.ps = None
+    mac.run = ps
+    topology = Topology.unified(capacity_bytes=32 * GIB, floor_bytes=0)
+    holds = {
+        f"r{pid}": AttributedHold("unified", PidTarget(pid=pid, start_time_ticks=T0_EPOCH))
+        for pid in sizes
+    }
+    probe = mac.groups()
+    source = ProbeSweepSource(
+        topology, mac.memory(), probe, targets=probe, targets_share_pages=True
+    )
+    assert source.read({}, holds).held == {"r300": 5 * 1024}
+    assert source.read({}, {"r100": holds["r100"]}).held == {"r100": 3 * 1024}
 
 
 @pytest.mark.parametrize("rc", [0, 1])
@@ -210,3 +345,18 @@ def test_process_probe_disagreeing_with_kill_is_unknown(mac: FakeMac) -> None:
         mac.groups().process(os.getpid())
     with pytest.raises(ProbeError):
         mac.groups().process(0)
+
+
+BRANCH_SOURCES = (
+    macos_uma,
+    process_group,
+    macos_process,
+    macos_components,
+)
+
+
+@pytest.mark.parametrize("source", BRANCH_SOURCES)
+def test_macos_sources_have_no_inline_comments(source: Any) -> None:
+    lines = io.StringIO(inspect.getsource(source))
+    tokens = tokenize.generate_tokens(lines.readline)
+    assert [t.string for t in tokens if t.type == tokenize.COMMENT] == []

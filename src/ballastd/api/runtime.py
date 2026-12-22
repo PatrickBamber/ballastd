@@ -29,7 +29,10 @@ from pathlib import Path
 from ballastd import hostos
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed
 from ballastd.config import DEFAULT_PORT, DaemonConfig, DriverKind, concrete_cgroup_parent
-from ballastd.drivers.docker import container_id_of
+from ballastd.drivers.dispatch import DispatchDriver
+from ballastd.drivers.docker import DockerDriver, container_id_of
+from ballastd.drivers.macos_process import MacosProcessDriver
+from ballastd.drivers.process import ProcessDriver
 from ballastd.drivers.protocol import Driver
 from ballastd.errors import BallastError, ConfigError
 from ballastd.lifecycle import WorkloadState
@@ -96,16 +99,15 @@ def macos_components(config: DaemonConfig, probe: ProcessGroupProbe | None = Non
     There is no PSI, so no thrash guard. Reservations can be attributed to a
     process, not to a cgroup. A VRAM pool cannot be observed and is refused.
     """
-    from ballastd.drivers.dispatch import DispatchDriver  # noqa: PLC0415
-    from ballastd.drivers.macos_process import MacosProcessDriver  # noqa: PLC0415
-
     if any(p.kind is PoolKind.VRAM for p in config.topology.pools):
         raise ConfigError("macOS has no VRAM pools; run `ballast init --detect` on this host")
     groups = probe or ProcessGroupProbe()
     native = MacosProcessDriver(Path(config.state_dir) / "launches", probe=groups)
     return Components(
         DispatchDriver(native, None),
-        ProbeSweepSource(config.topology, groups.host, groups, targets=groups),
+        ProbeSweepSource(
+            config.topology, groups.host, groups, targets=groups, targets_share_pages=True
+        ),
         groups,
         groups.host.read_boot_id(),
         attributor=HostAttributor(groups),
@@ -134,10 +136,6 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
         return Components(demo, host, host, boot_id)
     if hostos.is_macos():
         return macos_components(config)
-    from ballastd.drivers.dispatch import DispatchDriver  # noqa: PLC0415
-    from ballastd.drivers.docker import DockerDriver  # noqa: PLC0415
-    from ballastd.drivers.process import ProcessDriver  # noqa: PLC0415
-
     cgroups = CgroupV2Probe()
     proc = LinuxUMAProbe()
     boot_id = read_boot_id()

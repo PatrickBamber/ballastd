@@ -12,8 +12,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Each workload gets a session and process group of its own. A stop is SIGTERM,
     then SIGKILL after the grace period, and is reported only once `killpg` and
     `ps` agree that no member is left.
-  - Usage is the group's resident memory and lowers what a lease still owes; a
-    reservation with a `pid` target is measured the same way.
+  - Usage is the resident memory of the group's largest process and lowers what a
+    lease still owes. Sums are not used, because `ps` counts shared pages in every
+    process. Of several `pid` reservations only the largest is credited.
+  - A group whose id may have been reused is never signalled. Its charge stays held
+    until the group is gone.
   - Availability comes from `vm_stat`, capacity from `hw.memsize`.
   - A launch record in `<state_dir>/launches`, written before any workload code
     runs, lets a restarted daemon find and stop a launch it never bound.

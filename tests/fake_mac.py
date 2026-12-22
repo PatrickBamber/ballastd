@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,7 +27,8 @@ Pages copy-on-write:                   12345678.
 Pages occupied by compressor:             90000.
 Swapins:                                      0.
 """
-AVAILABLE_PAGES = 525000
+AVAILABLE_PAGES = 520000
+"""Free + speculative + inactive; the purgeable pages may be on the inactive list."""
 
 
 def done(stdout: str = "", rc: int = 0, stderr: str = "") -> subprocess.CompletedProcess[str]:
@@ -48,6 +50,7 @@ class FakeMac:
     ps: subprocess.CompletedProcess[str] | None = None
     """Canned ``ps`` result; ``None`` runs the real ``ps``."""
     calls: list[list[str]] = field(default_factory=list)
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run
 
     def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         assert isinstance(argv, list)
@@ -63,7 +66,7 @@ class FakeMac:
         assert argv[0] == "/bin/ps"
         if self.ps is not None:
             return self.ps
-        return subprocess.run(argv, **kwargs)  # noqa: S603, PLW1510
+        return self.run(argv, **kwargs)
 
     def memory(self) -> MacosUnifiedMemoryProbe:
         return MacosUnifiedMemoryProbe(self)

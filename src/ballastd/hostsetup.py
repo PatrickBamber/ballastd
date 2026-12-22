@@ -176,8 +176,9 @@ def detected_config(report: HardwareReport, **kwargs: Any) -> str:
         ]
     elif report.system == "darwin" and kwargs.get("driver") == "process":
         header[2:2] = [
-            "Host: darwin. Each workload runs in its own process group: usage is the group's",
-            "resident memory (ps), availability comes from vm_stat, and there is no PSI guard.",
+            "Host: darwin. Each workload runs in its own process group: usage is the resident",
+            "memory of its largest process (ps), availability comes from vm_stat, and there is",
+            "no PSI guard.",
         ]
     elif not report.system.startswith("linux"):
         header.insert(

@@ -4,12 +4,14 @@ On Apple Silicon the CPU and the GPU allocate from one physical pool, so a host
 is one ``unified`` pool of ``hw.memsize`` bytes. What a new allocation could
 still obtain is::
 
-    (free + inactive + speculative + purgeable pages) * page size
+    (free + speculative + max(inactive, purgeable) pages) * page size
 
-clamped to ``[0, hw.memsize]``. The kernel has no ``MemAvailable``: this is an
-estimate. Inactive pages may have to be compressed or written back first, and
-purgeable pages can also be on the inactive list. The pool's safety floor covers
-that.
+clamped to ``[0, hw.memsize]``. Purgeable pages sit on the active or the inactive
+list, and ``vm_stat`` does not say on which. Counting only the larger of the two
+never counts a page twice. ``free`` does not include the speculative pages.
+
+The kernel has no ``MemAvailable``: this is an estimate. Inactive pages may have
+to be compressed or written back first. The pool's safety floor covers that.
 
 The parsers are pure functions, tested on every OS. A missing, repeated or
 malformed counter raises :class:`~ballastd.errors.ProbeError`; it is never read
@@ -53,7 +55,7 @@ TOOL_ENV = {"LC_ALL": "C", "TZ": "UTC0"}
 """Fixed locale and time zone, so tool output never depends on the daemon's environment."""
 
 AVAILABLE_COUNTERS = ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable")
-"""``vm_stat`` rows whose pages a new allocation could still obtain."""
+"""``vm_stat`` rows that describe pages a new allocation could still obtain."""
 
 _PAGE_SIZE_RE = re.compile(r"\(page size of ([0-9]+) bytes\)")
 
@@ -63,7 +65,7 @@ class VmStat:
     page_size: int | None
     """Page size named in the header (``None``: the header names none)."""
     available_pages: int
-    """Sum of :data:`AVAILABLE_COUNTERS`."""
+    """Obtainable pages, each counted once."""
 
 
 def parse_vm_stat(text: str) -> VmStat:
@@ -81,7 +83,9 @@ def parse_vm_stat(text: str) -> VmStat:
             pages[name] = count(value.strip().removesuffix("."))
         return VmStat(
             page_size=None if header is None else count(header[1]),
-            available_pages=sum(pages[name] for name in AVAILABLE_COUNTERS),
+            available_pages=pages["Pages free"]
+            + pages["Pages speculative"]
+            + max(pages["Pages inactive"], pages["Pages purgeable"]),
         )
 
 

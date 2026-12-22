@@ -18,8 +18,11 @@ If the daemon dies before step 3, the helper reads end-of-file and exits. So
 without a record nothing was ever started, and with one
 :meth:`MacosProcessDriver.reclaim_scope` finds the group after a crash.
 
-macOS has no pidfd. A group is checked right before it is signalled, and its id
-cannot be reused while it has a member or an unreaped leader.
+macOS has no pidfd, and the id of an empty group can be reused. The driver
+therefore reaps its child only after the whole group is gone: until then the id
+cannot be reused, even if the leader exited long ago. A group adopted after a
+restart has no such anchor. It is signalled only while the probe can prove that
+it is the workload's, checked right before the signal.
 """
 
 from __future__ import annotations
@@ -32,7 +35,9 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from io import FileIO
 from pathlib import Path
 
 from ballastd import hostos
@@ -66,6 +71,14 @@ except BaseException:
 """
 
 
+@contextmanager
+def _pipe() -> Iterator[tuple[FileIO, FileIO]]:
+    """Both ends of a pipe, closed on exit whatever happens (closing twice is fine)."""
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", 0) as reader, os.fdopen(write_fd, "wb", 0) as writer:
+        yield reader, writer
+
+
 class MacosProcessDriver:
     """Launches argv in its own process group. Runs on any POSIX host (for tests)."""
 
@@ -88,6 +101,7 @@ class MacosProcessDriver:
         self._popen = popen
         self._children: dict[ProcessIdentity, subprocess.Popen[bytes]] = {}
         self._lock = threading.Lock()
+        self._reaping = threading.Lock()
 
     def scope_for(self, workload_id: str) -> str:
         """Names the launch record; the bound identity carries the group's own scope."""
@@ -127,28 +141,25 @@ class MacosProcessDriver:
                 raise LaunchRejected(f"{workload_id} already has a launch record")
         except OSError as exc:
             raise LaunchRejected(f"cannot create launch records: {exc}") from exc
-        with operation("direct launch"):
-            gate_read, gate_write = os.pipe()
-            status_read, status_write = os.pipe()
+        with (
+            operation("direct launch"),
+            _pipe() as (gate_read, gate_write),
+            _pipe() as (status_read, status_write),
+        ):
+            child = self._spawn(spec, gate_read.fileno(), status_write.fileno())
+            gate_read.close()
+            status_write.close()
             try:
-                try:
-                    child = self._spawn(spec, gate_read, status_write)
-                finally:
-                    os.close(gate_read)
-                    os.close(status_write)
-                try:
-                    process = self.probe.identity(child.pid)
-                    self._write_record(record, process)
-                    os.write(gate_write, b"1")
-                    ready = select.select([status_read], [], [], self.timeout)[0]
-                    if not ready or os.read(status_read, 1):
-                        raise DriverError(f"cannot execute {spec.argv[0]!r}")
-                except BaseException:
-                    self._abandon(child)
-                    raise
-            finally:
-                os.close(gate_write)
-                os.close(status_read)
+                process = self.probe.identity(child.pid)
+                self._write_record(record, process)
+                gate_write.write(b"1")
+                ready = select.select([status_read], [], [], self.timeout)[0]
+                if not ready or status_read.read(1):
+                    raise DriverError(f"cannot execute {spec.argv[0]!r}")
+            except BaseException:
+                self._abandon(child)
+                raise
+        self.probe.anchor(process.cgroup_path)
         with self._lock:
             self._children[process] = child
         return process
@@ -180,23 +191,35 @@ class MacosProcessDriver:
             return self._children.get(process)
 
     def _survives(self, process: ProcessIdentity) -> bool:
-        """Does any member of this workload's group still run? Reaps its leader first."""
+        """Does any member of this workload's group still run?
+
+        Reaps the leader, but only once the group is empty: see the module docstring.
+        """
         if process.cgroup_path != group_scope(process.pid, process.start_time_ticks):
             raise DriverError(f"foreign scope {process.cgroup_path}")
         if process.boot_id != self.probe.host.read_boot_id():
             return False
         child = self._child(process)
+        if child is not None and child.returncode is not None:
+            return False
+        if self.probe.is_populated(process.cgroup_path):
+            return True
         if child is not None:
-            child.poll()
-        return self.probe.is_populated(process.cgroup_path)
+            with self._reaping:
+                self.probe.release_anchor(process.cgroup_path)
+                child.poll()
+        return False
 
     def _signal(self, process: ProcessIdentity, signum: signal.Signals) -> None:
         if process.pid == os.getpgrp():
             raise DriverError("refusing to signal the daemon's own process group")
         if not self._survives(process):
             return
+        child = self._child(process)
         try:
-            os.killpg(process.pid, signum)
+            with self._reaping:
+                if child is None or child.returncode is None:
+                    os.killpg(process.pid, signum)
         except ProcessLookupError:
             return
         except PermissionError:
@@ -214,9 +237,6 @@ class MacosProcessDriver:
 
     def is_alive(self, process: ProcessIdentity) -> bool:
         with operation("process inspection"):
-            child = self._child(process)
-            if child is not None:
-                child.poll()
             return self.probe.is_alive(process)
 
     def is_drained(self, process: ProcessIdentity) -> bool:
@@ -252,6 +272,9 @@ class MacosProcessDriver:
         with operation("finalize process group"):
             if self._survives(process):
                 raise ProbeError(f"process group {process.pid} is still populated")
+            child = self._child(process)
+            if child is not None:
+                child.wait(timeout=self.timeout)
             self._drop_records(process)
         with self._lock:
             self._children.pop(process, None)
@@ -269,7 +292,8 @@ class MacosProcessDriver:
         return True
 
     def exit_status(self, process: ProcessIdentity) -> ExitStatus | None:
+        """Known once the whole group is gone; the leader is not reaped before that."""
         child = self._child(process)
-        if child is None or (code := child.poll()) is None:
+        if child is None or self._survives(process) or (code := child.returncode) is None:
             return None
         return ExitStatus(signal=-code) if code < 0 else ExitStatus(returncode=code)

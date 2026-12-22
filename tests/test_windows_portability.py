@@ -676,10 +676,10 @@ def test_serve_on_macos_refuses_linux_only_drivers(
 def test_serve_on_macos_lets_supported_drivers_through(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, driver: str
 ) -> None:
+    """``--no-tcp`` without ``--uds`` is the next check after the platform gate: reaching
+    it shows the driver passed, without binding or starting anything."""
     monkeypatch.setattr(sys, "platform", "darwin")
     config = _fake_config(tmp_path, driver)
-    # --no-tcp without --uds is the next check after the platform gate: reaching it
-    # shows the driver passed (without binding or starting anything).
     result = CliRunner().invoke(cli.main, ["serve", "--config", str(config), "--no-tcp"])
     assert result.exit_code == 2, result.output
     assert "--no-tcp requires --uds" in result.stderr

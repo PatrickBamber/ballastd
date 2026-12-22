@@ -61,6 +61,7 @@ from ballastd.clientconf import Role, resolve_connection
 from ballastd.config import DaemonConfig, DriverKind, load_config
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
+from ballastd.hostsetup import detected_config, render_config
 from ballastd.transientscope import new_unit, scope_prefix, wait_for_scope
 
 # Keep this module importable on every OS (incl. Windows, where there is no ``fcntl``):
@@ -1495,7 +1496,6 @@ def init(
 ) -> None:
     """Generate a starter ballastd.toml (validated before it is written)."""
     from ballastd.delegation import user_delegation_available  # noqa: PLC0415
-    from ballastd.hostsetup import detected_config, render_config  # noqa: PLC0415
     from ballastd.probes import HardwareDetector  # noqa: PLC0415
     from ballastd.topology import Topology  # noqa: PLC0415
 

@@ -7,6 +7,7 @@ are the host's own. Only processes these tests started are ever signalled.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -15,6 +16,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -41,15 +43,17 @@ from ballastd.errors import (
     ProbeError,
 )
 from ballastd.lease import ProcessIdentity
+from ballastd.orchestrator import OrchestratorConfig
 from ballastd.probes import ProcessGroupProbe
 from ballastd.probes.protocol import ScopeState
 from ballastd.workload import LaunchSpec
 from tests.asgi import AsgiClient, running
-from tests.fake_mac import GIB, FakeMac
+from tests.fake_mac import AVAILABLE_PAGES, GIB, PAGE, FakeMac
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX process groups")
 
 MIB = 2**20
+spawn = subprocess.Popen
 SLEEP = "import time; time.sleep(120)"
 STUBBORN = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"
 READY = "print('ready', flush=True); "
@@ -142,16 +146,36 @@ def test_launch_runs_argv_in_a_group_of_its_own(
 def test_usage_follows_the_memory_of_every_member(
     driver: MacosProcessDriver, probe: ProcessGroupProbe, tmp_path: Path
 ) -> None:
-    hog = f"import time; b = bytearray(b'x' * {64 * MIB}); print(flush=True); time.sleep(120)"
-    code = f"b = bytearray(b'x' * {32 * MIB}); import time; time.sleep(120)"
+    hog = f"import time; b = b'x' * {64 * MIB}; time.sleep(120)"
+    code = f"b = b'x' * {32 * MIB}; import time; time.sleep(120)"
     process = driver.launch("job", LaunchSpec(argv=family(tmp_path, child=hog, parent=code)))
 
     def used() -> int:
         return probe.read_workload_usage("job", process.cgroup_path).usage["host"]
 
     wait_for((tmp_path / "up").exists)
-    wait_for(lambda: used() >= 96 * MIB)
-    assert used() < GIB
+    wait_for(lambda: sum(m.rss_bytes for m in probe.survivors(process.cgroup_path)) >= 96 * MIB)
+    wait_for(lambda: used() >= 64 * MIB)
+    assert used() < 96 * MIB, "one member, not the sum"
+    driver.stop(process)
+
+
+def test_pages_shared_by_a_fork_are_counted_once(
+    driver: MacosProcessDriver, probe: ProcessGroupProbe, tmp_path: Path
+) -> None:
+    code = (
+        "import os, pathlib, sys, time\n"
+        f"b = bytearray(b'x' * {128 * MIB})\n"
+        "if os.fork(): pathlib.Path(sys.argv[1]).touch()\n"
+        "time.sleep(120)\n"
+    )
+    up = tmp_path / "up"
+    process = driver.launch("job", LaunchSpec(argv=python(code, str(up))))
+    wait_for(up.exists)
+    rss = [m.rss_bytes for m in probe.survivors(process.cgroup_path)]
+    assert sum(rss) >= 256 * MIB, "ps counts the shared pages twice"
+    used = probe.read_workload_usage("job", process.cgroup_path).usage["host"]
+    assert 128 * MIB <= used < 192 * MIB
     driver.stop(process)
 
 
@@ -166,7 +190,8 @@ def test_stop_kills_members_that_ignore_sigterm(
     wait_for(lambda: not driver.is_alive(process))
     assert not driver.is_drained(process), "the orphaned child still holds memory"
     assert [m.pid for m in probe.survivors(process.cgroup_path)] == [kid]
-    assert driver.exit_status(process) == ExitStatus(signal=signal.SIGTERM)
+    assert driver.exit_status(process) is None, "reaping the leader would free its id"
+    assert driver._children[process].returncode is None
     with pytest.raises(DriverError):
         driver.finalize(process)
     assert records(tmp_path) == ["job.json"]
@@ -185,6 +210,109 @@ def test_stop_reports_a_group_that_survives(
         with pytest.raises(DriverError, match="survived SIGKILL"):
             driver.stop(process, grace=0)
     assert driver.is_alive(process)
+
+
+def test_leader_is_reaped_with_the_last_member(driver: MacosProcessDriver, tmp_path: Path) -> None:
+    argv = family(tmp_path, child=SLEEP, parent="raise SystemExit(4)")
+    process = driver.launch("job", LaunchSpec(argv=argv))
+    wait_for((tmp_path / "up").exists)
+    wait_for(lambda: not driver.is_alive(process))
+    assert not driver.is_drained(process)
+    os.kill(int((tmp_path / "up").read_text()), signal.SIGKILL)
+    wait_for(lambda: driver.is_drained(process))
+    assert driver.exit_status(process) == ExitStatus(returncode=4)
+    driver.finalize(process)
+
+
+def leaderless_group(directory: Path, *, new_session: bool) -> tuple[int, int]:
+    """``(pgid, pid)`` of a real, unrelated group whose leader exited but left a child."""
+    code = (
+        "import os, pathlib, subprocess, sys\n"
+        f"kid = subprocess.Popen([sys.executable, '-c', {SLEEP!r}])\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(kid.pid))\n"
+    )
+    up = directory / "unrelated"
+    with spawn(
+        python(code, str(up)),
+        start_new_session=new_session,
+        process_group=None if new_session else 0,
+    ) as leader:
+        assert leader.wait(timeout=10) == 0
+    return leader.pid, int(up.read_text())
+
+
+@pytest.mark.parametrize("new_session", [True, False])
+def test_unrelated_group_that_reuses_the_id_is_never_signalled(
+    driver: MacosProcessDriver, probe: ProcessGroupProbe, tmp_path: Path, new_session: bool
+) -> None:
+    """The recorded group is gone, its id was reused, and the new leader has exited.
+
+    A group in another session is known not to be ours. Linux ``ps -g`` lists sessions,
+    so there it is an error instead; either way nothing is signalled.
+    """
+    pgid, bystander = leaderless_group(tmp_path, new_session=new_session)
+    try:
+        recorded = ProcessIdentity(
+            boot_id=probe.host.read_boot_id(),
+            pid=pgid,
+            start_time_ticks=1,
+            cgroup_path=f"/ballast-pgrp/{pgid}-1",
+        )
+        (tmp_path / "launches").mkdir()
+        (tmp_path / "launches/job.json").write_text(recorded.model_dump_json())
+        for act in (
+            partial(driver.request_stop, recorded),
+            partial(driver.kill, recorded),
+            partial(driver.stop, recorded, grace=0),
+            partial(driver.reclaim_scope, "job"),
+        ):
+            if new_session:
+                with pytest.raises(DriverError):
+                    act()
+            else:
+                with suppress(DriverError):
+                    act()
+        time.sleep(0.1)
+        assert probe.process(bystander) is not None
+    finally:
+        os.kill(bystander, signal.SIGKILL)
+
+
+def test_failed_pipe_allocation_leaks_no_descriptor(
+    driver: MacosProcessDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[int] = []
+    pipe = os.pipe
+
+    def limited() -> tuple[int, int]:
+        if opened:
+            raise OSError(errno.EMFILE, "Too many open files")
+        opened.extend(pipe())
+        return opened[0], opened[1]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "pipe", limited)
+        with pytest.raises(DriverError):
+            driver.launch("job", LaunchSpec(argv=python(SLEEP)))
+    assert len(opened) == 2
+    for fd in opened:
+        with pytest.raises(OSError, match="Bad file descriptor"):
+            os.fstat(fd)
+    assert driver.reclaim_scope("job")
+    assert records(tmp_path) == []
+
+
+@pytest.mark.parametrize("argv", [python("pass"), ("/nonexistent/server",)])
+def test_launch_closes_its_pipes(driver: MacosProcessDriver, argv: tuple[str, ...]) -> None:
+    def next_fd() -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        os.close(fd)
+        return fd
+
+    before = next_fd()
+    with suppress(DriverError):
+        driver.launch("job", LaunchSpec(argv=argv))
+    assert next_fd() == before
 
 
 def test_exit_status_of_a_short_command(driver: MacosProcessDriver) -> None:
@@ -230,9 +358,7 @@ def test_helper_runs_argv_only_when_released(tmp_path: Path, released: bool) -> 
     gate_read, gate_write = os.pipe()
     status_read, status_write = os.pipe()
     helper = [sys.executable, "-I", "-S", "-c", module._HELPER, str(gate_read), str(status_write)]
-    with subprocess.Popen(  # noqa: S603
-        [*helper, "/usr/bin/touch", str(ran)], pass_fds=(gate_read, status_write)
-    ) as child:
+    with spawn([*helper, "/usr/bin/touch", str(ran)], pass_fds=(gate_read, status_write)) as child:
         os.close(gate_read)
         os.close(status_write)
         if released:
@@ -395,7 +521,7 @@ def test_daemon_launches_measures_adopts_and_releases(mac: Mac, tmp_path: Path) 
 
     async def first(c: AsgiClient) -> None:
         idle = await pool(c)
-        assert idle["observed_available_bytes"] == 525000 * 16384
+        assert idle["observed_available_bytes"] == AVAILABLE_PAGES * PAGE
         got = await c.request("POST", "/leases", {"workload": "hog", "owner": "me"})
         assert got.status in (200, 201), got.data
         lease.update(got.data["lease"])
@@ -423,7 +549,7 @@ def test_daemon_launches_measures_adopts_and_releases(mac: Mac, tmp_path: Path) 
 
 def test_reservation_for_a_process_owes_only_what_it_does_not_use(mac: Mac) -> None:
     code = f"b = bytearray(b'x' * {128 * MIB}); print(flush=True); input()"
-    with subprocess.Popen(  # noqa: S603
+    with spawn(
         python(code), stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True
     ) as job:
         assert job.stdout is not None
@@ -446,6 +572,76 @@ def test_reservation_for_a_process_owes_only_what_it_does_not_use(mac: Mac) -> N
 
         asyncio.run(mac.serve(scenario))
         job.communicate(b"\n", timeout=10)
+
+
+def test_restarted_daemon_holds_the_charge_of_an_unproven_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its leader exited while no daemon ran, so nothing proves whose group it is now."""
+    monkeypatch.setattr(
+        "ballastd.api.runtime.OrchestratorConfig",
+        partial(OrchestratorConfig, kill_timeout_s=0.3, poll_interval_s=0.05),
+    )
+    config = make_config(tmp_path, reap_interval_s=0.2)
+    argv = family(tmp_path, child=SLEEP, parent=SLEEP)
+    family_spec = config.workloads[0].model_copy(
+        update={"launch": LaunchSpec(argv=argv), "stop_grace_s": 0.1}
+    )
+    mac = Mac(config.model_copy(update={"workloads": (family_spec,)}))
+
+    async def first(c: AsgiClient) -> None:
+        got = await c.request("POST", "/leases", {"workload": "hog", "owner": "me"})
+        assert got.status in (200, 201), got.data
+
+    async def second(c: AsgiClient) -> None:
+        (row,) = (await c.request("GET", "/workloads")).data
+        assert row["state"] == "stopping"
+        assert (await pool(c))["debt_bytes"] == GIB
+        assert FakeMac().groups().process(kid) is not None, "never signalled"
+        os.kill(kid, signal.SIGKILL)
+
+        async def released() -> bool:
+            return bool((await pool(c))["debt_bytes"] == 0)
+
+        await until(released)
+
+    try:
+        asyncio.run(mac.serve(first))
+        wait_for((tmp_path / "up").exists)
+        kid = int((tmp_path / "up").read_text())
+        (leader,) = mac.natives[0]._children.values()
+        leader.kill()
+        leader.wait(timeout=10)
+        asyncio.run(mac.serve(second))
+    finally:
+        mac.close()
+
+
+def test_reservations_for_forks_are_not_credited_twice(mac: Mac) -> None:
+    code = (
+        f"import os, sys; b = bytearray(b'x' * {128 * MIB}); kid = os.fork()\n"
+        "if kid: print(kid, flush=True)\n"
+        "sys.stdin.read()\n"
+        "if kid: os.waitpid(kid, 0)\n"
+    )
+    with spawn(
+        python(code), stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True
+    ) as job:
+        assert job.stdout is not None
+        kid = int(job.stdout.readline())
+
+        async def scenario(c: AsgiClient) -> None:
+            for pid in (job.pid, kid):
+                body = {"bytes": GIB, "owner": "me", "pid": pid}
+                assert (await c.request("POST", "/reservations", body)).status in (200, 201)
+
+            planned = await c.request("POST", "/plan", {"workload": "hog"})
+            assert planned.status == 200, "planning sweeps, now that both exist"
+            credit = 2 * GIB - (await pool(c))["reservation_debt_bytes"]
+            assert 128 * MIB <= credit < 192 * MIB
+
+        asyncio.run(mac.serve(scenario))
+        job.communicate(timeout=10)
 
 
 def test_docker_workload_is_refused_on_macos(mac: Mac) -> None:
