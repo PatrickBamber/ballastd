@@ -2663,6 +2663,44 @@ def test_an_older_process_is_not_the_child_of_a_new_one_with_its_parents_pid(
     assert grandchild.exit_code is None
 
 
+@pytest.mark.parametrize("call", ["WaitForSingleObject", "NtQuerySystemInformation"])
+@pytest.mark.parametrize("between", [False, True])
+def test_what_escaped_from_a_child_that_ended_before_the_list_was_taken_is_ours(
+    host: FakeWindows, driver: WindowsProcessDriver, call: str, between: bool
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    child = host.fork(process.pid)
+    parent = host.fork(child.pid) if between else child
+    escaped = host.fork(parent.pid, escapes=True)
+
+    def end() -> None:
+        assert child in host.handles.values()
+        host.exit(child.pid)
+
+    during(host, call, end)
+    assert not driver.is_drained(process)
+    assert child.exit_code == 0
+    healthy(host, driver, process)
+    assert escaped.exit_code == 1
+
+
+def test_a_process_put_into_the_job_is_not_that_of_a_ghost_for_an_unknown_parent(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    stranger = host.spawn(parent=4)
+    guest = host.fork(stranger.pid)
+    child = host.fork(guest.pid)
+    host.vanish(stranger.pid)
+    host.jobs[job_name(process.cgroup_path)].add(guest.pid)
+    with suppress(DriverError):
+        driver.kill(process)
+    assert guest.exit_code == 1
+    assert child.exit_code is None
+
+
 @pytest.mark.parametrize("held", ["by the port", "by the list", "by the scope"])
 def test_that_a_process_ends_right_after_it_is_held_says_nothing_about_earlier_ones(
     host: FakeWindows, driver: WindowsProcessDriver, held: str
