@@ -308,6 +308,10 @@ class _Listing:
             return False
         return sight.verdict == _ENDED or (held and isinstance(sight.verdict, Win32Error))
 
+    def passed_on(self, pid: int) -> float:
+        """By when the last ghost with this PID had ended, or minus infinity if there is none."""
+        return max(ghosts.get(pid, -math.inf) for ghosts in (self.ghosts, self.passing))
+
     def excuses(self, entry: ProcessEntry) -> bool:
         """May a process that has ended have been in the job, going by the port?
 
@@ -630,9 +634,9 @@ class JobScope:
         The child of any other member can be older than its parent's time in the job, and
         whoever was on the previous list without being trusted remains in doubt. As a stranger
         can have had the PID of a new one before, its child must be younger. Nothing is known
-        about that of a ghost if a stranger had the PID on the previous list. Whoever has it by
-        now can be the ghost itself, a stranger or a new member, so the ghost's child must
-        certainly be older than that one.
+        about that of a ghost if a stranger had the PID on the previous list. Whoever had it next
+        can be a stranger or a new member, and whoever is listed with it the ghost itself, so
+        the ghost's child must certainly be older than all of those that we know of.
 
         A PID can have had two holders among these, one on the list and one held since, and is
         looked at again for each. Whoever is the child of neither remains. So does one that was
@@ -649,12 +653,11 @@ class JobScope:
         ahead: deque[tuple[int, float, float]] = deque()
         for parent in children:
             member = self.members.get(parent)
-            ghost = parent in listing.ghosts or parent in listing.passing
             if member is not None and member.trusted:
                 ahead.append((parent, -math.inf, math.inf))
-            elif ghost and parent not in self._foreign:
-                until = since.get(parent, math.inf) - self._clock.leeway
-                ahead.append((parent, -math.inf, until))
+            elif parent not in self._foreign:
+                until = min(since.get(parent, math.inf), listing.passed_on(parent))
+                ahead.append((parent, -math.inf, until - self._clock.leeway))
         born: set[ProcessEntry] = set()
         while ahead:
             parent, start, stop = ahead.popleft()
