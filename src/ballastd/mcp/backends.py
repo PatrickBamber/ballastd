@@ -42,7 +42,11 @@ class LocalBackend:
 
     async def acquire_lease(self, request: AcquireRequest) -> JsonObject:
         result = await self._service().acquire(
-            request.workload, request.owner, ttl_s=request.ttl_s, idle_ttl_s=request.idle_ttl_s
+            request.workload,
+            request.owner,
+            ttl_s=request.ttl_s,
+            idle_ttl_s=request.idle_ttl_s,
+            approved_victims=request.approved_victims,
         )
         return result.model_dump(mode="json")
 

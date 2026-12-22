@@ -279,13 +279,18 @@ hosts, and it refreshes every 3 seconds while its tab is visible.
   press **Clear Token**. A `read` token shows everything; an action then fails with a
   message that it needs the `mutate` scope.
 - **Start** plans first. If other workloads would have to stop, it lists them and
-  asks. The lease is held by `web-ui` with the profile's own timers.
+  asks. Only the listed ones can be stopped (`approved_victims`): if others are needed
+  by then, the daemon refuses and the page asks again. The lease is held by `web-ui`
+  with the profile's own timers.
+- An action belongs to the token it was started with. After **Clear Token** or a new
+  login its remaining steps are dropped, but a request already sent still completes.
 - **Stop** releases the workload's lease on behalf of its holder
   (`DELETE /leases/{id}`). **Evict** stops it as the operator, whoever holds it
   (`POST /workloads/{id}/stop`), even if its profile is `evictable = false`. Both ask
   first and wait for verified release, as do **Release** and **Drain**.
 - **Admission bound** is `admissible_bytes` and **Reservation debt (held)** is
-  `reservation_debt_bytes`; see [Headroom telemetry](#headroom-telemetry).
+  `reservation_debt_bytes`; see [Headroom telemetry](#headroom-telemetry). Available
+  memory is rounded down, so a figure never promises more than there is.
 
 ## Memory accounting
 
