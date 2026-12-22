@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import platform
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -357,9 +358,14 @@ class BallastService:
         *,
         ttl_s: TimerChoice = None,
         idle_ttl_s: TimerChoice = None,
+        approved_victims: Iterable[str] | None = None,
     ) -> AcquireResponse:
         result = await self.runtime.orchestrator.acquire(
-            workload, owner, ttl_s=ttl_s, idle_ttl_s=idle_ttl_s
+            workload,
+            owner,
+            ttl_s=ttl_s,
+            idle_ttl_s=idle_ttl_s,
+            approved_victims=approved_victims,
         )
         return AcquireResponse(
             workload_id=result.workload_id,
