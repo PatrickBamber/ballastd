@@ -104,7 +104,10 @@ leases but never launches workloads (`ballast run` still runs your command).
 --config` passes. The `process` and `demo` drivers need Linux (`/proc`,
 cgroup v2, PSI). `ballast service --platform launchd` renders and installs a
 LaunchAgent (`~/Library/LaunchAgents/dev.ballastd.daemon.plist`), generated
-with `plistlib` and tested on Linux CI; it has not yet been run on a real Mac.
+with `plistlib` and tested on Linux CI. On 21 December 2026 its full lifecycle
+(install, status, live API, leases, token auth, uninstall) was verified on an
+Apple Silicon Mac with the `fake` driver. Running real workloads on macOS isn't
+supported yet; it is tracked in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Windows status: client only. `ballast` installs and runs there for remote
 commands (`--url` / `BALLAST_URL`), `init --detect`, `doctor` and
@@ -341,6 +344,8 @@ gets the same path or PID isn't credited.
 ## Scope
 
 See [SCOPE.md](SCOPE.md) for v0.2.0 boundaries and non-goals.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next and what has been
+verified on which hardware.
 
 ## Development
 
