@@ -123,11 +123,14 @@ machine**, whose address and token `ballast` reads from `~/.config/ballastd/`.
 
 For a daemon elsewhere, let Codex read the variables through its own
 configuration. This prints an entry for `~/.codex/config.toml` that names the
-token variable and never contains its value:
+token variable and never contains its value. A variable of its own keeps the token of
+another daemon from being sent there:
 
 ```sh
-ballast mcp config --client codex --url https://ballast.example.com
-ballast mcp config --client codex --transport streamable-http --url https://ballast.example.com
+ballast mcp config --client codex --url https://ballast.example.com \
+  --token-env SERVER_BALLASTD_TOKEN
+ballast mcp config --client codex --transport streamable-http \
+  --url https://ballast.example.com --token-env SERVER_BALLASTD_TOKEN
 ```
 
 The first entry runs `ballast mcp` locally, the second connects straight to the

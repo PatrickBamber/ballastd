@@ -493,8 +493,8 @@ def _is_ours(platform: Platform, data: bytes) -> bool:
 def installed_env_file(platform: Platform, path: Path) -> TokenFile | None:
     """The token file named by the unit or plist ``ballast service install`` wrote before.
 
-    :class:`ServiceError` if that cannot be read, or if somebody added a second one: nobody
-    may conclude that there is none, or leave one out.
+    :class:`ServiceError` if that cannot be read, or if somebody has set up tokens in it in
+    a way that ``install`` does not write: nobody may conclude that there are none.
     """
     try:
         data = path.read_bytes()
@@ -507,25 +507,49 @@ def installed_env_file(platform: Platform, path: Path) -> TokenFile | None:
         ) from None
     if not _is_ours(platform, data):
         return None
-    if platform == "systemd":
-        directive = _ENV_FILE_DIRECTIVE.encode()
-        named = [
-            os.fsdecode(line.removeprefix(directive)).replace("%%", "%")
-            for line in data.split(b"\n")
-            if line.startswith(directive)
-        ]
-        if len(named) > 1:
-            raise ServiceError(
-                f"{path} names several token files; name the one to use with --env-file",
-                invalid=True,
-            )
-        return next(
-            (TokenFile(Path(n.removeprefix("-")), not n.startswith("-")) for n in named), None
+    named, rest = (_systemd_tokens if platform == "systemd" else _launchd_tokens)(data)
+    if len(named) > 1 or any(_TOKEN_SETUP_RE.search(text) for text in rest):
+        raise ServiceError(
+            f"the tokens of the installed service are set up in {path} in a way that "
+            "installing again would not keep; put them in one file and name it with --env-file",
+            invalid=True,
         )
-    argv = plistlib.loads(data).get("ProgramArguments", [])
-    if "--env-file" not in argv[:-1]:
-        return None
-    return TokenFile(Path(argv[argv.index("--env-file") + 1]), required=True)
+    return named[0] if named else None
+
+
+_TOKEN_SETUP_RE = re.compile(
+    r"EnvironmentFile|PassEnvironment|--env-file|-token-env|BALLASTD_\w*TOKEN"
+)
+"""What gives a daemon its tokens, however it is written."""
+
+_ENV_FILE_LINE_RE = re.compile(re.escape(_ENV_FILE_DIRECTIVE) + r"(-?)(/(?:[^%\\]|%%)*)(?<!\s)")
+
+
+def _systemd_tokens(data: bytes) -> tuple[list[TokenFile], list[str]]:
+    """The token files of a unit, and all other lines that are not comments."""
+    named: list[TokenFile] = []
+    rest: list[str] = []
+    for line in os.fsdecode(data).split("\n"):
+        if (found := _ENV_FILE_LINE_RE.fullmatch(line)) is not None:
+            named.append(TokenFile(Path(found[2].replace("%%", "%")), required=not found[1]))
+        elif not line.lstrip().startswith(("#", ";")):
+            rest.append(line)
+    return named, rest
+
+
+def _launchd_tokens(data: bytes) -> tuple[list[TokenFile], list[str]]:
+    """The token files of a plist, and all else that is passed to the daemon."""
+    plist = plistlib.loads(data)
+    named: list[TokenFile] = []
+    rest = [str(name) for name in plist.get("EnvironmentVariables", {})]
+    words = iter(plist.get("ProgramArguments", []))
+    for word in words:
+        path = next(words, None) if word == "--env-file" else None
+        if path is None:
+            rest.append(str(word))
+        else:
+            named.append(TokenFile(Path(path), required=True))
+    return named, rest
 
 
 # -- operations ------------------------------------------------------------------------

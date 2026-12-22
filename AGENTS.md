@@ -153,7 +153,8 @@ All must pass with zero warnings before committing. Verification runbook:
   launchd plists pass `serve --env-file PATH` instead (launchd has no `EnvironmentFile`), by default
   the file next to the default config if it exists: reinstalling must never drop token auth silently,
   so an installed unit's or plist's token file is kept (`installed_env_file`, with whether it is required) unless `--env-file` names
-  another, which is then required. Only the default file of a systemd unit is optional.
+  another, which is then required. Only the default file of a systemd unit is optional. Token
+  settings that `install` does not write itself are an error, never "no token file".
 - `serve --env-file` (`envfile.py`) opens with `O_NOFOLLOW|O_NONBLOCK`, checks the fd
   (regular, owned by euid, mode `& 0o077 == 0`, ≤ 64 KiB), allows only the token env
   names, refuses a key also set in the environment, never echoes values (nor unknown

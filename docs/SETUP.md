@@ -150,14 +150,24 @@ from web pages that were not opened on a loopback address.
    export BALLAST_URL=http://<address or name>:7433
    export BALLASTD_TOKEN=<one of the tokens>
    ballast status
-   ballast mcp config --client claude-code --url "$BALLAST_URL"
    ```
+
+For an agent on the other machine, give the server's token a name of its own:
+
+```sh
+ballast mcp config --client claude-code --transport streamable-http \
+  --url http://<address or name>:7433 --token-env SERVER_BALLASTD_TOKEN
+```
+
+Set `SERVER_BALLASTD_TOKEN` in the environment the agent starts in. This entry connects
+straight to the server and sends that variable only, never a `BALLASTD_TOKEN` which the
+agent may have for a daemon on its own machine. Through a tunnel the address is
+`http://127.0.0.1:17433`.
 
 ballastd speaks plain HTTP, so a token can be read by whoever can read the traffic.
 Use a network that encrypts (a VPN such as WireGuard), or put a reverse proxy with TLS
 in front of the loopback address, with tokens set, and give clients its `https://` URL.
-Do not expose
-the port to the internet.
+Do not expose the port to the internet.
 
 ## 5. Change or remove it
 

@@ -13,7 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The install commands no longer name PyPI, where ballastd isn't published yet.
 - `ballast service install` on macOS uses `~/.config/ballastd/ballastd.env` by itself if it
   exists, as on Linux. Installing again without `--env-file` turned token auth off. On both
-  it now keeps the token file of the installed service. On Linux a file named with
+  it now keeps the token file of the installed service, and refuses to replace a service
+  whose tokens somebody set up in it in another way. On Linux a file named with
   `--env-file` is now required, as on macOS: without it the service doesn't start, instead
   of running without tokens.
 - **Workloads on macOS**: `ballast serve` runs `driver = "process"` on macOS.
