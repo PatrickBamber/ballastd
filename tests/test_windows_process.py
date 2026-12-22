@@ -2484,6 +2484,81 @@ def test_a_process_the_job_no_longer_names_has_ended_whoever_joins_with_its_pid(
     assert child.exit_code is None
 
 
+@pytest.mark.parametrize("sees", ["memory", "group", "gone", "reused"])
+def test_whoever_asks_the_job_notes_who_has_ended(
+    host: FakeWindows, driver: WindowsProcessDriver, sees: str
+) -> None:
+    """Between two looks, of which the first fails; the port says only that the next one joined."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    worker = host.fork(process.pid)
+    child = host.fork(worker.pid, escapes=True)
+    port.queue.clear()
+    fail_once(host, "OpenProcess")
+    with pytest.raises(DriverError, match="error 31"):
+        driver.is_drained(process)
+    host.fail.clear()
+    host.meanwhile = lambda _: None
+
+    def leave() -> None:
+        host.vanish(worker.pid)
+        port.queue.clear()
+        if sees == "reused":
+            host.spawn(parent=4, pid=worker.pid)
+
+    if sees in ("memory", "group"):
+        leave()
+    else:
+        during(host, "OpenProcess", leave)
+    if sees == "group":
+        assert driver.jobs.group_of_pid(worker.pid) is None
+    else:
+        driver.jobs.read_scope_memory(process.cgroup_path)
+    if sees == "reused":
+        host.vanish(worker.pid)
+    host.fork(process.pid, pid=worker.pid)
+    assert not driver.is_drained(process)
+    host.exit(worker.pid)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert child.exit_code is None
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_a_stranger_that_got_the_pid_proves_an_end_even_if_the_next_call_fails(
+    host: FakeWindows, driver: WindowsProcessDriver, denied: bool
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    worker = host.fork(process.pid)
+    child = host.fork(worker.pid, escapes=True)
+    host.vanish(worker.pid)
+    port.queue.remove((7, worker.pid))
+
+    def reuse() -> None:
+        host.spawn(parent=4, pid=worker.pid, denied=denied)
+        call = "QueryInformationJobObject" if denied else "GetProcessTimes"
+        during(host, "OpenProcess", lambda: fail_once(host, call))
+
+    during(host, "GetQueuedCompletionStatus", reuse)
+    with pytest.raises(DriverError, match="error 31"):
+        driver.is_drained(process)
+    host.fail.clear()
+    host.meanwhile = lambda _: None
+    host.vanish(worker.pid)
+    host.fork(process.pid, pid=worker.pid)
+    port.queue.clear()
+    assert not driver.is_drained(process)
+    host.exit(worker.pid)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert child.exit_code is None
+
+
 def test_a_process_that_was_only_reported_to_have_ended_was_in_the_job(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
@@ -2576,6 +2651,30 @@ def test_the_rest_of_the_list_is_inspected_if_the_port_neither_takes_a_mark_nor_
     host.fail.clear()
     assert not driver.is_drained(process)
     breached(driver, process)
+
+
+def test_marks_that_fail_do_not_read_more_notices_than_allowed(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+
+    def start() -> None:
+        for _ in range(100):
+            host.spawn(parent=4)
+        port.queue.extend([(4, 0)] * 200)
+
+    during(host, "NtQuerySystemInformation", start)
+    host.fail["PostQueuedCompletionStatus"] = 1450
+    with monkeypatch.context() as patched:
+        patched.setattr("ballastd.probes.windows_scope._BUDGET", 10)
+        with pytest.raises(DriverError, match="keeps starting processes while"):
+            driver.is_drained(process)
+    assert len(port.queue) >= 190
+    host.fail.clear()
+    healthy(host, driver, process)
 
 
 def test_a_process_of_the_job_that_may_not_be_opened_is_an_error(
