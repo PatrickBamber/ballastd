@@ -59,6 +59,8 @@ __all__ = [
     "exec_start",
     "has_dot_components",
     "install",
+    "installed_daemon",
+    "installed_env_file",
     "launchd_domain",
     "preflight",
     "render",
@@ -564,6 +566,70 @@ def _launchd_tokens(data: bytes) -> tuple[list[TokenFile], str]:
         else:
             named.append(TokenFile(Path(path), required=True))
     return named, "\n".join(rest)
+
+
+class InstalledDaemon(NamedTuple):
+    """What the command of an installed service says about where its daemon listens."""
+
+    config: Path
+    host: str | None
+    port: int | None
+
+
+def installed_daemon(platform: Platform, path: Path) -> InstalledDaemon:
+    """How the unit or plist that ``ballast service install`` wrote starts the daemon.
+
+    :class:`ServiceError` unless ``install`` would write the very same command: whoever edited
+    it can have moved the daemon, and nobody may take another one for it.
+    """
+    try:
+        data = path.read_bytes()
+        words = _launchd_words(data) if platform == "launchd" else _systemd_words(path, data)
+        options = dict(zip(words[2::2], words[3::2], strict=True))
+        port, env_file = options.get("--port"), options.get("--env-file")
+        spec = ServiceSpec(
+            platform=platform,
+            scope="user",
+            executable=Path(words[0]),
+            config=Path(options["--config"]),
+            env_file=None if env_file is None else Path(env_file),
+            host=options.get("--host"),
+            port=None if port is None else int(port),
+        )
+        if spec.argv() == tuple(words):
+            return InstalledDaemon(spec.config, spec.host, spec.port)
+        reason = "its command was edited"
+    except OSError as exc:
+        reason = str(exc.strerror)
+    except (ServiceError, ValueError, LookupError):
+        reason = "its command was edited"
+    raise ServiceError(f"cannot tell from {path} where the daemon listens: {reason}")
+
+
+def _launchd_words(data: bytes) -> list[str]:
+    return [str(word) for word in plistlib.loads(data).get("ProgramArguments", [])]
+
+
+_EXEC_START_RE = re.compile(r"^[ \t]*ExecStart[ \t]*=(.*)$", re.MULTILINE)
+_EXEC_WORD_RE = re.compile(r'"((?:[^"\\]|\\["\\])*)"|([^\s"\\]+)')
+
+
+def _systemd_words(path: Path, data: bytes) -> list[str]:
+    """The arguments that :func:`exec_start` wrote, or an error if it was somebody else.
+
+    A drop-in can replace the command as well.
+    """
+    added = sorted(path.with_name(f"{path.name}.d").glob("*.conf"))
+    found = [_EXEC_START_RE.findall(os.fsdecode(d)) for d in (data, *map(Path.read_bytes, added))]
+    if len(found[0]) != 1 or any(found[1:]):
+        raise ValueError("not one command")
+    words: list[str] = []
+    for quoted, plain in _EXEC_WORD_RE.findall(found[0][0]):
+        word = re.sub(r"\\(.)", r"\1", quoted) if quoted else plain
+        words.append((word.replace("$$", "$") if words else word).replace("%%", "%"))
+    if exec_start(words) != found[0][0]:
+        raise ValueError("written in another way")
+    return words
 
 
 # -- operations ------------------------------------------------------------------------

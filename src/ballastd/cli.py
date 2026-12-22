@@ -58,7 +58,7 @@ from ballastd.client import (
     profile_acquire_timeout,
     quote_segment,
 )
-from ballastd.clientconf import Role, resolve_connection, without_other_daemon
+from ballastd.clientconf import Role, resolve_connection, resolve_installed
 from ballastd.config import DaemonConfig, DriverKind, load_config, windows_problem
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
@@ -199,10 +199,8 @@ def _resolve_client(
     timeout: float,
     *,
     as_json: bool = False,
-    config_dir: Path | None = None,
     token_env: str | None = None,
     no_token: bool = False,
-    environ: Mapping[str, str] | None = None,
 ) -> BallastClient:
     conn = resolve_connection(
         role,
@@ -211,8 +209,6 @@ def _resolve_client(
         token=token,
         token_env=token_env,
         warn=_warn,
-        config_dir=config_dir,
-        environ=environ,
     )
     chosen = None if no_token else conn.token
     return _make_client(conn.url, conn.uds, chosen, timeout, as_json=as_json)
@@ -2142,6 +2138,35 @@ def service_install(
     _emit(as_json, report.to_json(), lambda: _human_service(report.to_json()))
 
 
+def _installed_client(
+    platform: Any, unit: Path, token: str | None, timeout: float, force: bool, *, as_json: bool
+) -> BallastClient | None:
+    """A client for the daemon that the installed service runs, and for no other.
+
+    If that cannot be told, this fails, or is ``None`` with ``force``.
+    """
+    from ballastd import service as svc  # noqa: PLC0415
+
+    try:
+        daemon = svc.installed_daemon(platform, unit)
+        tokens = None if token else svc.installed_env_file(platform, unit)
+        conn = resolve_installed(
+            daemon.config,
+            host=daemon.host,
+            port=daemon.port,
+            env_file=tokens.path if tokens else None,
+            token=token,
+            warn=_warn,
+        )
+    except (svc.ServiceError, ConfigError) as exc:
+        if force:
+            _warn(str(exc))
+            return None
+        advice = "name it with --url or --uds, and its token with --token, or pass --force"
+        _fail(EXIT_FAILED, "drain_failed", f"{exc}; {advice}", as_json=as_json)
+    return _make_client(conn.url, conn.uds, conn.token, timeout, as_json=as_json)
+
+
 def _drain_before_uninstall(
     client: BallastClient, *, force: bool, as_json: bool
 ) -> tuple[dict[str, Any] | None, list[str]]:
@@ -2203,9 +2228,10 @@ def service_uninstall(
 ) -> None:
     """Stop, disable and remove the ballastd service (optionally draining it first).
 
-    --url/--uds/--token only matter with --drain, which asks the daemon that the
-    installed service's config describes. BALLAST_URL and BALLAST_UDS, and the tokens
-    set next to them, can be for another one and are ignored.
+    --url/--uds/--token only matter with --drain. By default that asks the daemon the
+    installed service runs, at the address and with the token file it was installed with.
+    BALLAST_URL and BALLAST_UDS, and the tokens next to them, can be for another one and
+    are ignored.
     """
     from ballastd import service as svc  # noqa: PLC0415
 
@@ -2221,20 +2247,15 @@ def service_uninstall(
             notes.append("not installed: nothing to drain")
         elif drain_first:
             svc.uninstall_preflight(platform, scope, path)  # type: ignore[arg-type]
-            # The installed daemon's own config/env file: /etc/ballastd for --scope system.
-            paths = svc.service_paths(platform, scope)  # type: ignore[arg-type]
-            named = url is not None or uds is not None
-            client = _resolve_client(
-                "mutate",
-                url,
-                uds,
-                token,
-                timeout,
-                as_json=as_json,
-                config_dir=paths.config.parent,
-                environ=None if named else without_other_daemon(os.environ, _warn),
-            )
-            drained, notes = _drain_before_uninstall(client, force=force, as_json=as_json)
+            client: BallastClient | None
+            if url is not None or uds is not None:
+                client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+            else:
+                client = _installed_client(platform, path, token, timeout, force, as_json=as_json)
+            if client is None:
+                notes.append("drain skipped, daemon unknown; uninstalled anyway (--force)")
+            else:
+                drained, notes = _drain_before_uninstall(client, force=force, as_json=as_json)
         report = svc.uninstall(
             platform,
             scope,  # type: ignore[arg-type]
