@@ -394,6 +394,7 @@ def test_verifier_populated_pinned_and_unreadable_fail_closed(
 # -- process driver scope cleanup ----------------------------------------------------------
 
 
+@pytest.mark.linux
 def test_process_driver_stop_removes_released_scope(root: Path, proc: Path) -> None:
     driver = ProcessDriver(parent=PARENT, probe=CgroupV2Probe(root, proc))
     path = scope(root, "job")
@@ -402,6 +403,7 @@ def test_process_driver_stop_removes_released_scope(root: Path, proc: Path) -> N
     driver.finalize(identity("job"))  # idempotent on a removed scope
 
 
+@pytest.mark.linux
 def test_process_driver_stop_keeps_pinned_scope(root: Path, proc: Path) -> None:
     driver = ProcessDriver(parent=PARENT, probe=CgroupV2Probe(root, proc))
     path = scope(root, "job", stat=with_stat(file=4096, shmem=4096))
@@ -412,6 +414,7 @@ def test_process_driver_stop_keeps_pinned_scope(root: Path, proc: Path) -> None:
     assert path.is_dir()
 
 
+@pytest.mark.linux
 def test_process_driver_finalize_removes_residual_scope(root: Path, proc: Path) -> None:
     driver = ProcessDriver(parent=PARENT, probe=CgroupV2Probe(root, proc))
     path = scope(root, "job")
@@ -419,6 +422,7 @@ def test_process_driver_finalize_removes_residual_scope(root: Path, proc: Path) 
     assert not path.exists()
 
 
+@pytest.mark.linux
 def test_reclaim_scope_handles_residual_removed_and_pinned(root: Path, proc: Path) -> None:
     driver = ProcessDriver(parent=PARENT, probe=CgroupV2Probe(root, proc))
     residual = scope(root, "residual")
@@ -463,6 +467,7 @@ async def _recover_process_host(
     return time.monotonic() - started, orch, report
 
 
+@pytest.mark.linux
 def test_recovery_clears_stuck_stopping_rows_fast(root: Path, proc: Path, tmp_path: Path) -> None:
     """Dead processes, one scope already removed and one with a kernel residual."""
     path = tmp_path / DB_FILENAME
@@ -491,6 +496,7 @@ def test_recovery_clears_stuck_stopping_rows_fast(root: Path, proc: Path, tmp_pa
         orch.store.close()
 
 
+@pytest.mark.linux
 def test_recovery_keeps_pinned_stopping_row_charged_without_stalling(
     root: Path, proc: Path, tmp_path: Path
 ) -> None:
@@ -514,6 +520,7 @@ def test_recovery_keeps_pinned_stopping_row_charged_without_stalling(
         orch.store.close()
 
 
+@pytest.mark.linux
 def test_reaper_retry_of_pinned_scope_is_fast_and_releases_once_freed(
     root: Path, proc: Path, tmp_path: Path
 ) -> None:

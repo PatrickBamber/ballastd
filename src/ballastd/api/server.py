@@ -111,6 +111,7 @@ from ballastd.orchestrator import (
     UnknownSpec,
     WorkloadBusy,
 )
+from ballastd.probes.macos_uma import read_unix_sockets
 
 __all__ = [
     "ApiError",
@@ -567,6 +568,17 @@ def _lock_socket_path(path: Path) -> int:
     return fd
 
 
+def _bound_unix_sockets() -> frozenset[str]:
+    """The paths of all bound Unix sockets, also of those that nobody listens on."""
+    try:
+        if hostos.is_macos():
+            return read_unix_sockets()
+        rows = Path("/proc/net/unix").read_text().splitlines()
+    except (OSError, ProbeError) as exc:
+        raise ConfigError(f"cannot tell which Unix sockets are in use: {exc}") from exc
+    return frozenset(row.split(maxsplit=7)[7] for row in rows if len(row.split()) > 7)
+
+
 def _bind_uds(path: Path) -> tuple[socket.socket, _UnixSocket]:
     lock_fd = _lock_socket_path(path)
     try:
@@ -583,10 +595,7 @@ def _bind_uds(path: Path) -> tuple[socket.socket, _UnixSocket]:
                 if path.exists() and not os.path.samestat(original, path.lstat()):
                     raise ConfigError(f"{path} changed during socket inspection") from None
                 # A bound, not-yet-listening Unix socket also refuses connections.
-                if any(
-                    line.split(maxsplit=7)[-1] == str(path)
-                    for line in Path("/proc/net/unix").read_text().splitlines()
-                ):
+                if str(path) in _bound_unix_sockets():
                     raise ConfigError(f"{path} is already bound") from None
                 path.unlink(missing_ok=True)
             else:

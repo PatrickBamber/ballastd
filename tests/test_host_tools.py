@@ -88,6 +88,7 @@ def test_demo_cgroup_roundtrip() -> None:
             parse_demo_cgroup(bad)
 
 
+@pytest.mark.linux
 def test_demo_driver_real_process_lifecycle() -> None:
     driver = DemoDriver()
     spec = LaunchSpec(argv=(sys.executable, "-c", "import time; time.sleep(60)"))
@@ -117,6 +118,7 @@ def test_demo_driver_real_process_lifecycle() -> None:
         driver.kill(process)
 
 
+@pytest.mark.linux
 def test_demo_driver_launch_failure_is_driver_error() -> None:
     from ballastd.errors import DriverError  # noqa: PLC0415
 
@@ -137,6 +139,7 @@ def test_synthetic_host_sweep_is_constant() -> None:
 # -- doctor ----------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_doctor_reports_without_writing(proc: Path, tmp_path: Path) -> None:
     sys_root = tmp_path / "sys"
     put(sys_root / "fs/cgroup/cgroup.controllers", "memory cpu")
@@ -163,6 +166,7 @@ def test_doctor_reports_without_writing(proc: Path, tmp_path: Path) -> None:
     assert db.read_bytes() == before
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_doctor_fails_closed(proc: Path, tmp_path: Path) -> None:
     (proc / "pressure/memory").unlink()
     db = tmp_path / DB_FILENAME
@@ -344,6 +348,7 @@ def test_cli_serve_refuses_unsafe_bind(tmp_path: Path) -> None:
     assert EXIT_FAILED == 1
 
 
+@pytest.mark.usefixtures("simulated_linux")
 @pytest.mark.parametrize("counter", ["[N/A]", "[Not Supported]"])
 def test_shared_gpu_inventory_and_configured_parent(
     proc: Path, tmp_path: Path, counter: str

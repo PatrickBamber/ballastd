@@ -153,6 +153,7 @@ def test_bad_targets(bad: str) -> None:
         SystemdDriver(bad)
 
 
+@pytest.mark.linux
 def test_readiness(probe: Mock) -> None:
     runner = Mock(return_value=result())
     d = ProcessDriver(probe=probe, runner=runner, timeout=2)
@@ -177,6 +178,7 @@ def test_readiness(probe: Mock) -> None:
         d.is_alive(PROCESS)
 
 
+@pytest.mark.linux
 def test_process(tmp_path: Path, probe: Mock) -> None:
     probe.path.return_value = tmp_path / "job"
     probe.file.side_effect = lambda group, name: tmp_path / name
@@ -226,6 +228,7 @@ def test_removed_scope_requires_terminal_state(probe: Mock) -> None:
         d.is_drained(PROCESS)
 
 
+@pytest.mark.linux
 def test_clean_stop(probe: Mock) -> None:
     probe.is_drained.return_value = True
     probe.scope_pids.return_value = ()
@@ -234,6 +237,7 @@ def test_clean_stop(probe: Mock) -> None:
     probe.file.assert_not_called()
 
 
+@pytest.mark.linux
 def test_failed_launch(tmp_path: Path, probe: Mock) -> None:
     probe.path.return_value = tmp_path / "scope"
     probe.is_populated.return_value = False
@@ -246,6 +250,7 @@ def test_failed_launch(tmp_path: Path, probe: Mock) -> None:
     popen.return_value.wait.assert_called_once()
 
 
+@pytest.mark.linux
 def test_restarted_driver_can_reclaim_workers(tmp_path: Path, probe: Mock) -> None:
     probe.is_alive.return_value = False
     probe.file.return_value = tmp_path / "cgroup.kill"
