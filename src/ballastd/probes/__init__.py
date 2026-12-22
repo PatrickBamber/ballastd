@@ -31,6 +31,9 @@ from ballastd.probes.protocol import (
 )
 from ballastd.probes.rocm_sysfs import RocmSysfsProbe
 from ballastd.probes.usage import SharedGpuUsage
+from ballastd.probes.windows_gpu import WindowsGpuProbe
+from ballastd.probes.windows_jobs import WindowsJobProbe
+from ballastd.probes.windows_memory import WindowsMemoryProbe
 
 __all__ = [
     "AllGpus",
@@ -61,6 +64,9 @@ __all__ = [
     "ScopeMemory",
     "ScopeState",
     "SharedGpuUsage",
+    "WindowsGpuProbe",
+    "WindowsJobProbe",
+    "WindowsMemoryProbe",
     "WorkloadUsage",
     "WorkloadUsageProbe",
 ]

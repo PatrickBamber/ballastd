@@ -2,11 +2,11 @@
 
 The ``ballast`` client (``--version``, ``mcp config``, ``init``, ``doctor`` and
 every command that talks to a daemon over ``--url``) must import and run on
-any OS, including Windows. The daemon itself, its state store and the
-service-manager integration rely on POSIX facilities (``fcntl`` advisory
-locks, uid ownership checks, ``O_NOFOLLOW``, sessions/signals), and launching
-workloads needs cgroup v2 (Linux) or process groups with ``vm_stat`` (macOS), so
-those paths call into this module and fail with a typed
+any OS, including Windows. The daemon and its state store run on POSIX hosts and
+on Windows; what differs between them (exclusive file locks, opening a file
+without following links, who may own it) is implemented here once. Paths that
+exist on some OSes only (Unix sockets, cgroup v2, process groups with ``vm_stat``,
+``ballast service``) call into this module and fail with a typed
 :class:`~ballastd.errors.PlatformUnsupportedError` instead of an
 ``ImportError``/``AttributeError`` when the facility is missing.
 
@@ -16,8 +16,13 @@ it can be exercised on any host.
 
 from __future__ import annotations
 
+import errno
+import importlib
 import os
+import stat
 import sys
+from pathlib import Path
+from typing import Any
 
 from ballastd.errors import PlatformUnsupportedError
 
@@ -30,6 +35,7 @@ except ImportError:  # Windows: no POSIX advisory locks
 
 __all__ = [
     "CLIENT_HINT",
+    "PACKAGED_PYTHON_PROBLEM",
     "SERVICE_PLATFORMS",
     "flock_exclusive",
     "flock_release",
@@ -37,7 +43,12 @@ __all__ = [
     "getuid",
     "is_linux",
     "is_macos",
+    "is_packaged_windows_python",
+    "is_redirect",
     "is_windows",
+    "open_private",
+    "owned_by_user",
+    "require_daemon_host",
     "require_linux",
     "require_posix",
     "require_workload_host",
@@ -51,6 +62,17 @@ CLIENT_HINT = (
 #: Hosts ``ballast service`` can manage.
 SERVICE_PLATFORMS = "Linux (systemd) and macOS (launchd)"
 
+PACKAGED_PYTHON_PROBLEM = (
+    "the 'process' driver cannot run on the Python of the Microsoft Store: Windows creates the "
+    "child processes of a packaged app outside Job Objects and refuses to put them into one "
+    "(AssignProcessToJobObject error 5), so workloads could not be contained; install ballastd "
+    "with a Python from python.org or uv"
+)
+"""Why :func:`is_packaged_windows_python` rules out launching workloads."""
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
 
 def is_windows() -> bool:
     return sys.platform == "win32"
@@ -62,6 +84,16 @@ def is_linux() -> bool:
 
 def is_macos() -> bool:
     return sys.platform == "darwin"
+
+
+def is_packaged_windows_python(prefix: str | None = None) -> bool:
+    """Is this the Microsoft Store's Python, or a virtual environment made with it?
+
+    ``prefix`` defaults to :data:`sys.base_prefix`, which names the installation behind a
+    virtual environment. Packaged apps live in a directory called ``WindowsApps``.
+    """
+    path = sys.base_prefix if prefix is None else prefix
+    return "windowsapps" in path.lower().replace("/", "\\").split("\\")
 
 
 def _posix_ok() -> bool:
@@ -77,6 +109,23 @@ def require_posix(feature: str) -> None:
         )
 
 
+def _msvcrt(feature: str) -> Any:
+    try:
+        return importlib.import_module("msvcrt")
+    except ImportError as exc:
+        raise PlatformUnsupportedError(
+            f"{feature} is not supported on {sys.platform}: msvcrt is missing; {CLIENT_HINT}"
+        ) from exc
+
+
+def require_daemon_host(feature: str) -> None:
+    """Raise :class:`PlatformUnsupportedError` unless a daemon's state can live here."""
+    if is_windows():
+        _msvcrt(feature)
+    else:
+        require_posix(feature)
+
+
 def require_linux(feature: str) -> None:
     """Raise :class:`PlatformUnsupportedError` unless this is a Linux host."""
     require_posix(feature)
@@ -88,7 +137,10 @@ def require_linux(feature: str) -> None:
 
 
 def require_workload_host(feature: str) -> None:
-    """Raise :class:`PlatformUnsupportedError` unless real workloads can be managed here."""
+    """Raise :class:`PlatformUnsupportedError` unless this is a POSIX host with real workloads.
+
+    Windows has conditions of its own: :func:`ballastd.config.windows_problem`.
+    """
     require_posix(feature)
     if not (is_linux() or is_macos()):
         raise PlatformUnsupportedError(
@@ -98,14 +150,73 @@ def require_workload_host(feature: str) -> None:
 
 
 def flock_exclusive(fd: int, feature: str) -> None:
-    """Non-blocking exclusive ``flock``; :class:`BlockingIOError` if already held."""
+    """Non-blocking exclusive file lock; :class:`BlockingIOError` if already held.
+
+    ``flock`` on POSIX hosts, a lock on the first byte on Windows. The OS drops
+    either when the process ends.
+    """
+    if is_windows():
+        msvcrt = _msvcrt(feature)
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EDEADLK):
+                raise BlockingIOError(errno.EAGAIN, "the file is locked") from exc
+            raise
+        return
     require_posix(feature)
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def flock_release(fd: int) -> None:
-    if _HAVE_FLOCK:
+    if is_windows():
+        msvcrt = _msvcrt("releasing a file lock")
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    elif _HAVE_FLOCK:
         fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def is_redirect(st: os.stat_result) -> bool:
+    """Does this ``lstat`` result describe a symlink or a Windows directory junction?"""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attributes = getattr(st, "st_file_attributes", 0)
+    tag = getattr(st, "st_reparse_tag", 0)
+    return bool(attributes & _FILE_ATTRIBUTE_REPARSE_POINT) and tag == _IO_REPARSE_TAG_MOUNT_POINT
+
+
+def owned_by_user(st: os.stat_result, feature: str, *, writable: int) -> bool:
+    """Is this file ours, with none of the ``writable`` mode bits set?
+
+    Windows has neither uids nor mode bits (access follows from the inherited ACL),
+    so there is nothing to compare there and the answer is yes.
+    """
+    if is_windows():
+        return True
+    return st.st_uid == geteuid(feature) and not st.st_mode & writable
+
+
+def open_private(path: Path, flags: int, feature: str, mode: int = 0o600) -> int:
+    """``os.open`` that never follows a symlink at ``path`` and is not inherited.
+
+    Windows has no ``O_NOFOLLOW``: the opened file is compared with what ``path``
+    itself names instead, and refused with ``ELOOP`` if that is something else.
+    """
+    require_daemon_host(feature)
+    if not is_windows():
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    extra = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+    fd = os.open(path, flags | extra, mode)
+    try:
+        named = path.lstat()
+        if is_redirect(named) or not os.path.samestat(named, os.fstat(fd)):
+            raise OSError(errno.ELOOP, "refusing to follow a link", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def geteuid(feature: str) -> int:

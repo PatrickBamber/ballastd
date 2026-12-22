@@ -35,13 +35,16 @@ All must pass with zero warnings before committing. Verification runbook:
 | `ledger.py`, `lease.py`, `lifecycle.py`, `topology.py` | Pure core: headroom equation, gates, leases, state machine (mirrors `formal/BallastdLedger.tla`) |
 | `store/` | Fail-closed SQLite WAL store + forward-only migrations |
 | `orchestrator/` | Async engine (admit/evict/start/stop), planner, PSI guard, reaper, crash recovery |
-| `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups; `demo`, `fake`) |
+| `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
-| `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`/`require_workload_host`, guarded `flock`, `geteuid`) → `PlatformUnsupportedError` |
+| `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`/`require_workload_host`/`require_daemon_host`, file lock via `flock` or `msvcrt`, `geteuid`) → `PlatformUnsupportedError` |
+| `win32.py` | ctypes wrapper for kernel32 (jobs, processes, memory); loadable only on Windows, faked by `tests/windows_fakes.py` |
+| `probes/windows_{memory,gpu,jobs}.py` | Windows memory; registry + PDH VRAM (total, per process); job-scoped usage, reservation targets, boot id |
+| `drivers/windows_process.py` | Windows `process` driver: argv-only, suspended launch into a Job Object, Ctrl+Break then `TerminateJobObject` |
 | `envfile.py` | `serve --env-file`: fail-closed bearer-token file loading (POSIX) |
 | `drivers/docker.py`, `drivers/dispatch.py` | Per-workload `driver = "docker"` containers; `DispatchDriver` routes by `LaunchSpec.driver` at launch and by cgroup path afterwards (also after restart) |
 | `delegation.py` | `cgroup_parent = "auto"` → `<delegated unit cgroup>/workloads` (daemon in `supervisor` leaf) |
@@ -138,9 +141,27 @@ All must pass with zero warnings before committing. Verification runbook:
   launchd `service install` checks the file, token values and bind safety up front.
 - `ballastd.cli` (and every module) imports on Windows: no top-level `fcntl`/`pwd`/`grp`/
   `resource`/`termios`, no unguarded `os.getuid`/`geteuid`/`fchmod`/`signal.SIGKILL`.
-  POSIX-only paths (daemon, state store, Unix sockets, drivers, `service`) go through
-  `ballastd.hostos` and fail with `platform_unsupported` (exit 2); client commands,
-  `init`, `doctor` and `mcp config` must keep working (`tests/test_windows_portability.py`).
+  POSIX-only paths (Unix sockets, cgroup/docker/demo drivers, `--env-file`, `service`) go
+  through `ballastd.hostos` and fail with `platform_unsupported` (exit 2); `serve`, the state
+  store, client commands, `init`, `doctor` and `mcp config` must keep working
+  (`tests/test_windows_portability.py`). `ctypes.WinDLL`, `winreg` and `msvcrt` are loaded on use.
+- Windows: a scope path names one Job Object with `KILL_ON_JOB_CLOSE`, so workloads end with the
+  daemon. The daemon joins a guard job (`WindowsJobProbe.guard`, never closed) before its first
+  launch, so a child is contained before it is assigned to its own job, suspended, and resumed only
+  once membership is confirmed; `.bat`/`.cmd` are refused (implicit `cmd.exe`). Children of packaged
+  programs (Microsoft Store Python) are created outside every job and may not be assigned to one
+  (error 5): `hostos.is_packaged_windows_python` is the only check for that; `windows_problem`, `doctor`
+  and `WindowsProcessDriver.launch` refuse the `process` driver on it, and a child that did not
+  inherit the guard job fails its launch. For packaged workloads `scope_state` and `terminate`
+  first capture descendants by parent PID (an open handle to each member keeps PIDs from being
+  reused); one that cannot be captured, or that ended before it could be opened and was not in the
+  job (more such than the job's `TotalProcesses` grew), breaches the scope for good
+  (`_Scope.breach`): it stays `POPULATED` and is never removed, even after that process has ended,
+  without failing sweeps. Memory is credited back only when the job is empty or gone. Boot ids include the hashed
+  `MachineGuid`; without one there is no boot id. A LUID belongs to one card only, and GPU indices
+  count inactive cards too, so no card takes another one's number. Per-process VRAM is PDH `Local Usage`, else `Dedicated Usage`; a card
+  whose figures cannot be told apart fails the sweep instead of reading as 0 (only `init` and
+  `doctor` show it as 0, with a warning). Never use `Win32_VideoController.AdapterRAM` (4 GiB cap).
 
 ## HTTP API
 

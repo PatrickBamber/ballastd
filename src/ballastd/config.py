@@ -9,6 +9,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BeforeValidator, Field, StrictBool, field_validator, model_validator
 from pydantic.types import Strict
 
+from ballastd import hostos
 from ballastd.errors import ConfigError
 from ballastd.lease import CgroupPath
 from ballastd.strict import (
@@ -31,6 +32,7 @@ __all__ = [
     "WorkloadPolicyConfig",
     "concrete_cgroup_parent",
     "load_config",
+    "windows_problem",
 ]
 
 DEFAULT_PORT = 7433
@@ -52,8 +54,8 @@ class ApiConfig(StrictModel):
 
 
 DriverKind = Literal["process", "demo", "fake"]
-"""``process``: real argv processes in delegated cgroup v2 scopes, or on macOS in
-process groups of their own (production).
+"""``process``: real argv processes in delegated cgroup v2 scopes, or in
+process groups of their own on macOS and Job Objects on Windows (production).
 ``demo``: real argv child processes without cgroups and synthetic, constant pool
 availability (development and end-to-end verification only).
 ``fake``: nothing is ever spawned (in-memory driver; tests and dry demos)."""
@@ -74,7 +76,7 @@ class DaemonOptions(StrictModel):
     admission_timeout_s: PositiveSeconds = 120.0
     psi_guard: StrictBool = True
     """Block admissions while PSI/refault signals show thrashing (``process`` driver on
-    Linux only: macOS has no PSI)."""
+    Linux only: macOS and Windows have no PSI)."""
 
 
 class WorkloadPolicyConfig(StrictModel):
@@ -122,6 +124,20 @@ def concrete_cgroup_parent(options: DaemonOptions) -> str:
     if options.cgroup_parent == "auto":
         raise ConfigError("cgroup_parent 'auto' must be resolved before the runtime starts")
     return options.cgroup_parent
+
+
+def windows_problem(config: DaemonConfig, driver: DriverKind) -> str | None:
+    """Why a daemon on Windows cannot serve this config with ``driver``, if it cannot."""
+    if driver == "demo":
+        return "the 'demo' driver needs Linux; use 'process' or 'fake'"
+    if driver == "process" and hostos.is_packaged_windows_python():
+        return hostos.PACKAGED_PYTHON_PROBLEM
+    if config.api.uds is not None:
+        return "[api] uds: Unix sockets are not supported on Windows; use TCP"
+    containers = sorted(w.name for w in config.workloads if w.driver == "docker")
+    if driver == "process" and containers:
+        return f"workload(s) {', '.join(containers)}: driver = 'docker' needs a Linux host"
+    return None
 
 
 def load_config(path: Path) -> DaemonConfig:

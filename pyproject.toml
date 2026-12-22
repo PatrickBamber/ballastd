@@ -14,8 +14,8 @@ authors = [{ name = "ballastd contributors" }]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "License :: OSI Approved :: Apache Software License",
-    # The daemon runs on Linux and macOS; the `ballast` client (remote --url commands,
-    # init, doctor, mcp config) also runs on Windows.
+    # The daemon and the `ballast` client (remote --url commands, init, doctor, mcp config)
+    # run on Linux, macOS and Windows.
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
@@ -80,6 +80,8 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # S104: tests assert that binding all interfaces is refused.
 "tests/**" = ["S101", "PLR2004", "S108", "S104"]
+"tests/windows_fakes.py" = ["N802"]
+"tests/test_windows_process.py" = ["S603"]
 # Click commands receive one positional parameter per CLI option.
 "src/ballastd/cli.py" = ["PLR0917"]
 

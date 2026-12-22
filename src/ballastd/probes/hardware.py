@@ -13,6 +13,7 @@ from ballastd.probes.macos_uma import AppleGpuProbe
 from ballastd.probes.nvml import NvmlProbe
 from ballastd.probes.protocol import GpuMemory, GpuMemoryProbe
 from ballastd.probes.rocm_sysfs import RocmSysfsProbe
+from ballastd.probes.windows_gpu import WindowsGpuProbe
 from ballastd.topology import Topology
 
 
@@ -55,6 +56,7 @@ class HardwareDetector:
         *,
         nvidia: GpuMemoryProbe | None = None,
         apple: GpuMemoryProbe | None = None,
+        windows: WindowsGpuProbe | None = None,
         system: str | None = None,
         total_memory: Callable[[], int] = native_total_memory,
     ):
@@ -63,6 +65,7 @@ class HardwareDetector:
         self.sources = (nvidia or NvmlProbe(), RocmSysfsProbe(sys_root))
         self.nvidia = self.sources[0]
         self.apple = apple or AppleGpuProbe()
+        self.windows = windows
         self.system = system
         self.total_memory = total_memory
 
@@ -118,8 +121,18 @@ class HardwareDetector:
             system,
         )
 
+    def _native_gpus(self, system: str) -> tuple[tuple[GpuMemory, ...], tuple[str, ...]]:
+        if system == "win32":
+            return (self.windows or WindowsGpuProbe(nvidia=self.nvidia)).inventory()
+        gpus = self.apple if system == "darwin" else self.nvidia
+        try:
+            return gpus.read_gpu_memory(), ()
+        except ProbeError as exc:
+            return (), (str(exc),)
+
     def _detect_native(self, system: str) -> HardwareReport:
-        """Inventory without procfs/sysfs: RAM from the OS, NVIDIA GPUs via NVML/nvidia-smi.
+        """Inventory without procfs/sysfs: RAM from the OS, GPUs via NVML/nvidia-smi and,
+        on Windows, from the registry (any vendor).
 
         macOS has no NVIDIA driver: there the only GPU is that of Apple Silicon, which
         shares the host's memory.
@@ -127,13 +140,7 @@ class HardwareDetector:
         PSI, cgroup v2 and dmem are Linux-only and reported as absent.
         """
         ram = self.total_memory()
-        warnings: list[str] = []
-        try:
-            gpus = self.apple if system == "darwin" else self.nvidia
-            cards = list(gpus.read_gpu_memory())
-        except ProbeError as exc:
-            cards = []
-            warnings.append(str(exc))
+        cards, warnings = self._native_gpus(system)
         vram = {
             f"gpu{i}": (card.selector, card.vram_total - card.vram_reserved, 0)
             for i, card in enumerate(cards)
@@ -147,6 +154,4 @@ class HardwareDetector:
                 topology = Topology.unified(capacity_bytes=ram, floor_bytes=0, gpu_domains=shared)
             else:
                 topology = Topology.unified(capacity_bytes=ram, floor_bytes=0)
-        return HardwareReport(
-            None, False, False, False, tuple(cards), topology, tuple(warnings), system
-        )
+        return HardwareReport(None, False, False, False, cards, topology, warnings, system)

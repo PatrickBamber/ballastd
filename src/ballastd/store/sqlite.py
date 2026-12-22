@@ -105,6 +105,7 @@ __all__ = [
     "validate_contents",
 ]
 
+_FEATURE = "the local state store"
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _SIDECARS = ("-wal", "-shm", "-journal")
 _S = WorkloadState
@@ -244,27 +245,25 @@ def check_db_file(path: Path) -> tuple[int, int]:
     """Validate an existing database file; return its ``(st_dev, st_ino)`` identity.
 
     Refuses a missing file, a symlink, a non-regular file and anything without
-    the SQLite header. The file is opened with ``O_NOFOLLOW`` and inspected via
+    the SQLite header. The file is opened without following links and inspected via
     the same descriptor, so the identity returned is the file that was checked.
     """
     try:
         check_state_dir(path.parent)
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        fd = hostos.open_private(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0), _FEATURE)
     except FileNotFoundError as exc:
         raise StateStoreMissing(f"state store {path} does not exist") from exc
     except OSError as exc:
         if path.is_symlink():
             raise StateStoreCorrupt(f"state store {path} is a symlink; refusing it") from exc
+        if path.is_dir():
+            raise StateStoreCorrupt(f"state store {path} is not a regular file") from exc
         raise StateStoreUnavailable(f"cannot read state store {path}: {exc}") from exc
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise StateStoreCorrupt(f"state store {path} is not a regular file")
-        if (
-            st.st_uid != hostos.geteuid("the local state store")
-            or st.st_mode & 0o022
-            or st.st_nlink != 1
-        ):
+        if not hostos.owned_by_user(st, _FEATURE, writable=0o022) or st.st_nlink != 1:
             raise StateStoreCorrupt(f"unsafe owner, permissions or hard links on {path}")
         header = os.read(fd, len(_SQLITE_MAGIC))
     except OSError as exc:
@@ -284,7 +283,7 @@ def require_identity(path: Path, identity: tuple[int, int]) -> None:
         st = path.lstat()
     except OSError as exc:
         raise StateStoreUnavailable(f"cannot stat state store {path}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode) or (st.st_dev, st.st_ino) != identity:
+    if hostos.is_redirect(st) or (st.st_dev, st.st_ino) != identity:
         raise StateStoreConflict(f"state store {path} was replaced while it was being opened")
 
 
@@ -329,7 +328,7 @@ class StateStore:
             if candidate.exists() or candidate.is_symlink():
                 raise StateStoreExists(f"refusing to create state store: {candidate} exists")
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            fd = hostos.open_private(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, _FEATURE)
         except FileExistsError as exc:
             raise StateStoreExists(f"refusing to create state store: {path} exists") from exc
         except OSError as exc:
