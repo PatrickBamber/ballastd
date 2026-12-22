@@ -105,10 +105,17 @@ def driver(host: FakeWindows, jobs: WindowsJobProbe) -> WindowsProcessDriver:
     return make_driver(host, jobs)
 
 
+def unpackaged() -> bool:
+    """These tests run on simulated processes, whatever Python runs the tests."""
+    return False
+
+
 def make_driver(host: FakeWindows, jobs: WindowsJobProbe) -> WindowsProcessDriver:
     environ = {"SystemRoot": "C:\\Windows", "PATH": "C:\\bin", "BALLASTD_MUTATE_TOKEN": "secret"}
     popen: Any = partial(FakePopen, host)
-    return WindowsProcessDriver(jobs, popen=popen, environ=environ, timeout=0.1)
+    return WindowsProcessDriver(
+        jobs, popen=popen, environ=environ, timeout=0.1, packaged=unpackaged
+    )
 
 
 def test_structure_sizes_match_the_64_bit_sdk() -> None:
@@ -264,7 +271,10 @@ def test_popen_gets_argv_and_a_minimal_environment(
         return seen[-1]
 
     WindowsProcessDriver(
-        jobs, popen=popen, environ={"systemroot": "C:\\Windows", "PATH": "x", "HF_TOKEN": "t"}
+        jobs,
+        popen=popen,
+        environ={"systemroot": "C:\\Windows", "PATH": "x", "HF_TOKEN": "t"},
+        packaged=unpackaged,
     ).launch("w1", SPEC)
     assert seen[0].argv == ["server.exe", "--port", "8080"]
     assert seen[0].kwargs["env"] == {"SYSTEMROOT": "C:\\Windows", "Path": "C:\\tools"}
@@ -292,7 +302,7 @@ def test_a_daemon_crash_right_after_process_creation_leaves_nothing(host: FakeWi
 
     jobs = WindowsJobProbe(host.api, boot_id=WIN_BOOT)
     with pytest.raises(SystemExit):
-        WindowsProcessDriver(jobs, popen=crash).launch("w1", SPEC)
+        WindowsProcessDriver(jobs, popen=crash, packaged=unpackaged).launch("w1", SPEC)
     assert created[0].process.suspended
     assert created[0].process.exit_code is not None
 
@@ -406,20 +416,72 @@ def test_a_child_older_than_the_member_with_its_parents_pid_is_not_ours(
     assert driver.is_drained(process)
 
 
-def test_an_escaped_child_that_cannot_be_contained_blocks_the_release(
+def breached(driver: WindowsProcessDriver, process: ProcessIdentity) -> None:
+    """However often one asks, the scope is neither drained nor removable."""
+    workload = process.cgroup_path.rpartition("/")[2]
+    for _ in range(2):
+        assert not driver.is_drained(process)
+        assert driver.jobs.scope_state(process.cgroup_path) is ScopeState.POPULATED
+        with pytest.raises(DriverError, match="escaped the job object"):
+            driver.kill(process)
+        with pytest.raises(DriverError, match="escaped the job object"):
+            driver.finalize(process)
+        with pytest.raises(DriverError, match="escaped the job object"):
+            driver.reclaim_scope(workload)
+
+
+def test_an_escaped_child_that_exits_leaves_its_grandchild_undrained(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
     process = driver.launch("w1", SPEC)
-    host.fork(process.pid, escapes=True)
-    host.fail["AssignProcessToJobObject"] = 5
-    with pytest.raises(DriverError):
-        driver.kill(process)
-    assert host.processes[process.pid].exit_code == 1
-    with pytest.raises(DriverError):
-        driver.is_drained(process)
+    child = host.fork(process.pid, escapes=True, unassignable=True)
+    assert not driver.is_drained(process)
+    grandchild = host.fork(child.pid, escapes=True, unassignable=True)
+    host.exit(child.pid)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert grandchild.exit_code is None
+
+
+def test_a_grandchild_nobody_saw_start_still_counts(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid, escapes=True, unassignable=True)
+    assert not driver.is_drained(process)
+    between = host.fork(child.pid, escapes=True, unassignable=True)
+    unseen = host.fork(between.pid, escapes=True, unassignable=True)
+    for pid in (between.pid, child.pid, process.pid):
+        host.exit(pid)
+    breached(driver, process)
+    host.exit(unseen.pid)
+    breached(driver, process)
+
+
+@pytest.mark.parametrize("step", ["AssignProcessToJobObject", "OpenProcess"])
+def test_a_breach_outlives_its_cause(
+    host: FakeWindows, driver: WindowsProcessDriver, step: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid, escapes=True)
+    host.fail[step] = 5
+    assert not driver.is_drained(process)
     host.fail.clear()
-    driver.kill(process)
-    assert driver.is_drained(process)
+    breached(driver, process)
+    assert child.exit_code == 1
+    assert [r.levelname for r in caplog.records] == ["ERROR"]
+    assert f"process {child.pid} escaped the job object of /ballast/w1" in caplog.text
+
+
+def test_what_an_unassignable_child_starts_is_contained_if_possible(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid, escapes=True, unassignable=True)
+    grandchild = host.fork(child.pid, escapes=True)
+    with pytest.raises(DriverError, match=f"process {child.pid} escaped"):
+        driver.kill(process)
+    assert (child.exit_code, grandchild.exit_code) == (None, 1)
 
 
 @pytest.mark.parametrize("terminate_fails", [False, True])
@@ -431,22 +493,48 @@ def test_an_unassignable_child_neither_saves_the_others_nor_goes_unreported(
     other = host.fork(process.pid, escapes=True)
     if terminate_fails:
         host.fail["TerminateJobObject"] = 6
-    with pytest.raises(DriverError, match=rf"process {stuck.pid}, which escaped .*error 5"):
+    with pytest.raises(DriverError, match=rf"process {stuck.pid} escaped .*error 5"):
         driver.kill(process)
     host.fail.clear()
     assert (other.exit_code, host.processes[process.pid].exit_code) == (
         (None, None) if terminate_fails else (1, 1)
     )
-    for _ in range(2):
-        with pytest.raises(DriverError, match=f"process {stuck.pid}, which escaped"):
-            driver.is_drained(process)
-    with pytest.raises(DriverError):
-        driver.finalize(process)
-    host.exit(stuck.pid)
-    driver.kill(process)
-    assert driver.is_drained(process)
-    driver.finalize(process)
-    assert not host.open_handles()
+    breached(driver, process)
+
+
+def test_a_breached_workload_does_not_fail_the_sweep_for_others(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process, healthy = driver.launch("w1", SPEC), driver.launch("w2", SPEC)
+    host.processes[process.pid].working_set = GIB
+    host.fork(process.pid, escapes=True, unassignable=True, working_set=5 * GIB)
+    usage = driver.jobs.read_workload_usage("w1", process.cgroup_path)
+    assert (usage.usage, usage.populated) == ({"host": GIB}, True)
+    host.exit(process.pid)
+    usage = driver.jobs.read_workload_usage("w1", process.cgroup_path)
+    assert (usage.usage, usage.populated) == ({"host": 0}, True)
+    driver.kill(healthy)
+    assert driver.is_drained(healthy)
+    driver.finalize(healthy)
+
+
+def test_an_endless_chain_of_escapes_is_not_a_release(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = driver.launch("w1", SPEC)
+    host.exit(process.pid)
+    chain = [process.pid]
+    parents = host.api.process_parents
+
+    def racing() -> dict[int, int]:
+        chain.append(host.fork(chain[-1], escapes=True).pid)
+        seen = parents()
+        host.exit(chain[-1])
+        return seen
+
+    monkeypatch.setattr(host.api, "process_parents", racing)
+    with pytest.raises(DriverError, match="keeps starting processes"):
+        driver.is_drained(process)
 
 
 def test_finalize_reaps_the_child_of_a_job_that_is_already_closed(
@@ -494,7 +582,7 @@ def test_failed_create_process_leaves_no_job(host: FakeWindows, jobs: WindowsJob
         raise FileNotFoundError("no such program")
 
     with pytest.raises(LaunchRejected, match="no such program"):
-        WindowsProcessDriver(jobs, popen=popen).launch("w1", SPEC)
+        WindowsProcessDriver(jobs, popen=popen, packaged=unpackaged).launch("w1", SPEC)
     assert not host.workload_jobs()
     assert not host.open_handles()
 
