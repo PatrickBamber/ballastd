@@ -67,12 +67,13 @@ What Windows does not reveal, and this cannot tell:
   notice that it ended was lost, and so was that it joined, or that the next process of the
   job with its PID did. Even that is noticed if the job was asked after the first became
   known to us, and before the next one joined.
-* A child that escapes within the same tick of the clock as its parent was created, or while
-  the clock is set back, breaches the scope, although it is one of ours, unless its parent
-  is on an earlier list. A setback of 50 ms or less cannot be told from a coarse clock. If a
-  PID passed from a stranger to a process of the job within that time, a child of the
-  stranger can seem to be younger than that process, and is taken for its child. A clock set
-  back and forth again between two readings goes unnoticed.
+* A child that escapes within the same tick of the clock as its parent was created, or
+  while the clock is set back, breaches the scope, although it is one of ours, unless its
+  parent is on an earlier list. The same goes for what escapes from a child as old as that.
+  A setback of 50 ms or less cannot be told from a coarse clock. If a PID passed from a
+  stranger to a process of the job within that time, a child of the stranger can seem to be
+  younger than that process, and is taken for its child. A clock set back and forth again
+  between two readings goes unnoticed.
 * A PID can pass from one process to another between two looks, or before a listed process
   is inspected. If a listed process was in the job, but the PID's present holder may not
   be opened, it breaches the scope needlessly. If it had escaped, but the port had
@@ -588,10 +589,10 @@ class JobScope:
 
         That is who was started by a trusted member, by a ghost, or by another one of these.
         The child of any other member can be older than its parent's time in the job, and
-        whoever was on the previous list without being trusted remains in doubt. If a
-        stranger had the parent's PID before, its child must be younger than the parent, and
-        nothing is known about that of a ghost, nor if one has the PID by now, which can be
-        the ghost itself.
+        whoever was on the previous list without being trusted remains in doubt. As a stranger
+        can have had the PID of a new one before, its child must be younger. Nothing is known
+        about that of a ghost if a stranger had the PID on the previous list, or has it by
+        now, which can be the ghost itself.
         """
         children: defaultdict[int, list[ProcessEntry]] = defaultdict(list)
         for entry in ours:
@@ -612,9 +613,7 @@ class JobScope:
             for entry in children.pop(parent, ()):
                 if entry.created > start:
                     born.add(entry)
-                    reused = entry.pid in self._foreign
-                    since = entry.created + self._clock.shift if reused else -math.inf
-                    ahead.append((entry.pid, since))
+                    ahead.append((entry.pid, entry.created + self._clock.shift))
         return frozenset(born)
 
     def _survey(self, listing: _Listing) -> None:

@@ -2600,6 +2600,31 @@ def test_what_a_listed_stranger_started_is_not_that_of_a_ghost_with_its_pid(
     assert grandchild.exit_code is None
 
 
+@pytest.mark.parametrize("setback", [0, 25])
+def test_an_older_process_is_not_the_child_of_a_new_one_with_its_parents_pid(
+    host: FakeWindows, driver: WindowsProcessDriver, setback: int
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    host.pace_ms = 5
+    stranger = host.spawn(parent=4)
+    guest = host.fork(stranger.pid)
+    host.vanish(stranger.pid)
+    if setback:
+        host.go_on(30_000)
+        grandchild = host.fork(guest.pid)
+        host.set_back(setback)
+        host.fork(process.pid, pid=stranger.pid)
+    else:
+        host.fork(process.pid, pid=stranger.pid)
+        grandchild = host.fork(guest.pid)
+    host.jobs[job_name(process.cgroup_path)].add(guest.pid)
+    with suppress(DriverError):
+        driver.kill(process)
+    assert guest.exit_code == 1
+    assert grandchild.exit_code is None
+
+
 @pytest.mark.parametrize("held", ["by the port", "by the list", "by the scope"])
 def test_that_a_process_ends_right_after_it_is_held_says_nothing_about_earlier_ones(
     host: FakeWindows, driver: WindowsProcessDriver, held: str
