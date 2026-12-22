@@ -1,0 +1,149 @@
+# Setting up ballastd
+
+One machine, one daemon. The defaults work without editing anything: the daemon
+listens only on this machine, needs no account, no root and no open port. Everything
+about your network and security is your choice, and is made in two small files.
+
+| File | What it holds |
+| --- | --- |
+| `~/.config/ballastd/ballastd.toml` | Memory pools, workloads, address and port. No secrets |
+| `~/.config/ballastd/ballastd.env` | Bearer tokens, only if you want them (mode 0600) |
+
+`$XDG_CONFIG_HOME` is respected. Keep both files out of version control.
+
+## 1. Install and start
+
+You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/) (or `pipx`, with
+`pipx install` instead of `uv tool install`). ballastd is not on PyPI yet, so install
+it from the repository:
+
+```sh
+uv tool install git+https://github.com/PatrickBamber/ballastd
+ballast init --detect -o ~/.config/ballastd/ballastd.toml
+ballast doctor --config ~/.config/ballastd/ballastd.toml
+```
+
+`init --detect` only reads your hardware and writes a config that fits it. `doctor`
+changes nothing and says what is missing, if anything.
+
+Then start it:
+
+| System | Command |
+| --- | --- |
+| Linux, macOS | `ballast service install` (add `--dry-run` to see what it would do) |
+| Windows | `ballast serve --config "$HOME\.config\ballastd\ballastd.toml"` |
+| Just trying it | Add `--fake` to `ballast serve`: nothing is ever launched |
+
+On Windows write `"$HOME\.config\ballastd\ballastd.toml"` for the path in the first
+commands as well, and use a Python from python.org or uv, not the Microsoft Store's.
+
+Check it with `ballast status`, or open `http://127.0.0.1:7433/ui`.
+
+## 2. Tell it what you run
+
+Add each heavy program to `ballastd.toml`, with the most memory it needs:
+
+```toml
+[[workloads]]
+name = "my-model"
+charges = { gpu0 = "8GiB" }
+[workloads.launch]
+argv = ["/usr/bin/my-server", "--port", "8080"]
+```
+
+`gpu0` and `host` are the domains `init --detect` found; they are listed in the file.
+Then run `ballast config check ~/.config/ballastd/ballastd.toml`, restart the daemon
+(`ballast service install` again does that), and try `ballast plan my-model`: it says
+what would happen without doing it.
+
+## 3. Connect an agent
+
+```sh
+ballast mcp config --client claude-code     # or codex, cursor, generic
+```
+
+This prints an entry to paste into the client. It names the environment variable
+`BALLASTD_TOKEN` for a token but never contains one. If your daemon has no tokens,
+you can add `--no-token`. Plugins are described in [PLUGINS.md](PLUGINS.md).
+
+## 4. Choose who can reach it
+
+| You want | Do this |
+| --- | --- |
+| Only this machine (default) | Nothing |
+| Only this machine, but not every local program | Set tokens (below) |
+| Your other machines, simplest | Leave the default and use an SSH tunnel (below) |
+| Your other machines, directly | Tokens, and `host` under `[api]` (below) |
+
+### Tokens
+
+There are two scopes. `read` shows the state; `mutate` can also start, stop, reserve
+and drain. On Linux and macOS:
+
+```sh
+umask 077
+printf 'BALLASTD_READ_TOKEN=%s\nBALLASTD_MUTATE_TOKEN=%s\n' \
+  "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/.config/ballastd/ballastd.env
+ballast service install                     # Linux
+ballast service install --env-file ~/.config/ballastd/ballastd.env     # macOS
+```
+
+`ballast` on the same machine finds the file by itself. On Windows, set the two
+variables in the environment of `ballast serve` instead. To replace a token, change
+the file and run the install command again. Several tokens, separated by commas, are
+accepted for each scope, so you can give each client its own and withdraw it.
+
+### From another machine, through a tunnel
+
+Nothing changes on the daemon's side. It works with any network you already have:
+
+```sh
+ssh -N -L 7433:127.0.0.1:7433 you@your-server
+```
+
+`ballast status` and `http://127.0.0.1:7433/ui` on your side then show the server. If
+it has tokens, set `BALLASTD_TOKEN` to one of them first.
+This is also the way to use all of the web GUI remotely: the daemon refuses changes
+from web pages that were not opened on a loopback address.
+
+### From another machine, directly
+
+1. Set tokens first. Without them the daemon refuses to start on any address but
+   loopback.
+2. In `ballastd.toml`, set the address to listen on. Prefer that of one interface, such
+   as your VPN's, to `0.0.0.0`, which means all of them:
+
+   ```toml
+   [api]
+   host = "<address of this machine>"
+   port = 7433
+   ```
+
+3. Run `ballast service install` again, and allow the port in your firewall, only for
+   the network that needs it. ballastd never changes firewall, VPN or SSH settings.
+4. On the other machine:
+
+   ```sh
+   export BALLAST_URL=http://<address or name>:7433
+   export BALLASTD_TOKEN=<one of the tokens>
+   ballast status
+   ballast mcp config --client claude-code --url "$BALLAST_URL"
+   ```
+
+ballastd speaks plain HTTP, so a token can be read by whoever can read the traffic.
+Use a network that encrypts (a VPN such as WireGuard), or put a reverse proxy with TLS
+in front of the loopback address, with tokens set, and give clients its `https://` URL.
+Do not expose
+the port to the internet.
+
+## 5. Change or remove it
+
+- Address, port, pools, safety floors (`floor_bytes`), workloads and their limits are
+  all in `ballastd.toml`. `ballast config check FILE` reports mistakes and unknown keys.
+- `state_dir` is relative to the config file unless it is absolute.
+- Upgrade: `uv tool upgrade ballastd`, then `ballast service install`.
+- Remove: `ballast service uninstall --drain`, `uv tool uninstall ballastd`, and delete
+  `~/.config/ballastd`.
+
+What is and isn't supported on each system is in the [README](../README.md). What
+ballastd guarantees about security is in [SECURITY.md](../SECURITY.md).
