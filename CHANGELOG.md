@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Plugins** for Claude Code (`plugins/claude-code`) and for ChatGPT and Codex
+  (`plugins/chatgpt`, portable Agent Plugins format). Each packages the existing
+  `ballast mcp` server with a `ballastd` skill. Local installation only, see
+  `docs/PLUGINS.md`; nothing is submitted to a public directory.
+- `scripts/check_release_package.py` builds the wheel and sdist, checks their
+  metadata and contents, and runs `ballast` from the wheel in a clean virtual
+  environment. It never uploads. CI runs it in place of the plain build.
+
+### Changed
+
+- Package metadata: keywords, more classifiers and project URLs, an explicit sdist
+  file list, and `hatchling>=1.27`. The licence classifier is gone because the
+  SPDX `license` field replaces it. README links are absolute, so they also work
+  on a package index.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
