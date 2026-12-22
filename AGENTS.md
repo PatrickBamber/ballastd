@@ -182,8 +182,9 @@ All must pass with zero warnings before committing. Verification runbook:
   and ended are `_Ghost` records (PID, until when), never bare PIDs: each is kept until a list
   taken after its end was judged. A join notice dates a ghost by the PID's present
   holder only if it was read before that one was looked up, or while it is held. A ghost whose PID now belongs
-  to a process we may not open never explains a listed process. Notices that arrive while a list is judged are
-  dealt with on that list. Known strangers and what they start stay strangers. A handle
+  to a process we may not open never explains a listed process. The port is read until it has
+  no more to tell before a listed process is looked for and before anything is concluded. A notice explains a
+  listed process only if it was read by the first attempt to judge the list. Known strangers and what they start stay strangers. A handle
   leaves `JobScope` only once `CloseHandle` succeeded, a scope leaves the probe only once its job is closed;
   handles without another owner go to `Kernel32.discard`, which keeps trying. A scope is empty
   only if its job was empty and every member had ended *before* the list was taken. Memory is

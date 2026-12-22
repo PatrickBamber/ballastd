@@ -1384,6 +1384,172 @@ def test_a_handle_nobody_owns_is_closed_as_soon_as_possible(host: FakeWindows) -
     assert not host.open_handles()
 
 
+@pytest.mark.parametrize("ends", [False, True])
+@pytest.mark.parametrize("step", ["OpenProcess", "AssignProcessToJobObject"])
+def test_nothing_is_concluded_before_the_port_has_no_more_to_tell(
+    host: FakeWindows, driver: WindowsProcessDriver, step: str, ends: bool
+) -> None:
+    """The last notice arrives while another process is looked into, or put into the job."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    first, second = host.fork(process.pid), host.fork(process.pid)
+    child = host.fork(second.pid, escapes=True)
+    host.vanish(first.pid)
+    host.vanish(second.pid)
+    if step != "OpenProcess":
+        host.fork(process.pid, escapes=True)
+    if ends:
+        host.exit(process.pid)
+    port.queue.clear()
+
+    def deliver() -> None:
+        port.queue.append((6, first.pid))
+        during(host, step, lambda: port.queue.append((6, second.pid)))
+
+    around_the_list(host, after=deliver)
+    assert not driver.is_drained(process)
+    breached(driver, process)
+    assert child.exit_code is None
+
+
+@pytest.mark.parametrize("step", ["GetQueuedCompletionStatus", "OpenProcess"])
+def test_a_late_notice_explains_a_listed_child_that_was_not_looked_for_yet(
+    host: FakeWindows, driver: WindowsProcessDriver, step: str
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    children: list[Any] = []
+
+    def start() -> None:
+        children.extend(host.fork(process.pid) for _ in range(2))
+        port.queue.clear()
+
+    def arrive() -> None:
+        port.queue.append((6, children[1].pid))
+        host.vanish(children[1].pid)
+
+    def deliver() -> None:
+        port.queue.append((6, children[0].pid))
+        during(host, step, arrive, nth=2 if step[0] == "G" else 1)
+
+    around_the_list(host, start, deliver)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+def judged_with_a_late_notice(nth: int, *, escapes: bool, orphaned: bool) -> bool | None:
+    """Report a short-lived job process right before the ``nth`` call after the list was taken.
+
+    Was that in time, that is before the port was read for the last time? ``None`` if the
+    look needs fewer calls.
+    """
+    host = FakeWindows()
+    driver = make_driver(host, WindowsJobProbe(host.api, boot_id=WIN_BOOT))
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    started: list[Any] = []
+    calls = 0
+
+    def start() -> None:
+        started.append(host.fork(process.pid))
+        started.append(host.fork(started[0].pid if orphaned else process.pid))
+        if orphaned:
+            host.vanish(started[0].pid)
+        if escapes:
+            started.append(host.fork(started[1].pid, escapes=True))
+            host.vanish(started[1].pid)
+        port.queue.clear()
+        port.queue.append((6, started[0].pid))
+
+    def meanwhile(name: str) -> None:
+        nonlocal calls
+        if started:
+            calls += 1
+            if calls == nth:
+                port.queue.append((6, started[1].pid))
+                if not escapes:
+                    host.exit(started[1].pid)
+        elif name == "NtQuerySystemInformation":
+            start()
+
+    host.meanwhile = meanwhile
+    assert not driver.is_drained(process)
+    host.meanwhile = lambda _: None
+    if calls < nth:
+        return None
+    in_time = (6, started[1].pid) not in port.queue
+    if not escapes:
+        healthy(host, driver, process)
+    elif in_time:
+        breached(driver, process)
+        assert started[2].exit_code is None
+    return in_time
+
+
+@pytest.mark.parametrize("escapes", [False, True])
+@pytest.mark.parametrize("orphaned", [False, True])
+def test_a_notice_may_arrive_at_any_moment_while_a_list_is_judged(
+    escapes: bool, orphaned: bool
+) -> None:
+    """Only a real escape breaches, and it does unless it is reported too late to be read."""
+    outcomes = [
+        judged_with_a_late_notice(nth, escapes=escapes, orphaned=orphaned) for nth in range(1, 60)
+    ]
+    judged = [in_time for in_time in outcomes if in_time is not None]
+    assert outcomes[-1] is None
+    assert judged.count(True) >= 5
+    assert judged == sorted(judged, reverse=True)
+
+
+def test_a_stray_replaced_by_a_job_process_while_a_list_is_judged_is_followed_up(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """It is taken for the job process, but not what it left behind."""
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+
+    def start() -> None:
+        other = host.fork(process.pid)
+        stray = host.fork(process.pid, escapes=True)
+        started.extend((other, stray, host.fork(stray.pid)))
+
+    def replace() -> None:
+        stray = started[1]
+        host.vanish(stray.pid)
+        host.fork(process.pid, pid=stray.pid)
+        host.vanish(stray.pid)
+
+    around_the_list(host, start, lambda: during(host, "OpenProcess", replace))
+    assert not driver.is_drained(process)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert started[2].exit_code is None
+
+
+def test_a_workload_that_never_lets_a_look_finish_is_an_error(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    host.fork(process.pid, escapes=True, unassignable=True)
+
+    def storm(name: str) -> None:
+        if name == "AssignProcessToJobObject":
+            host.vanish(host.fork(process.pid).pid)
+
+    host.meanwhile = storm
+    with pytest.raises(DriverError, match="keeps starting processes while"):
+        driver.is_drained(process)
+    host.meanwhile = lambda _: None
+    breached(driver, process)
+
+
 class Race:
     """Random processes that come and go before any library call, and what is true of them.
 
