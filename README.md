@@ -328,13 +328,38 @@ Verification: [docs/verify-ballastd.md](docs/verify-ballastd.md).
 | --- | --- |
 | Host memory of a workload | Its cgroup's working set, `max(0, memory.current - inactive_file)`. Shared memory (`shmem`, `/dev/shm`, CUDA IPC) counts as used. If `memory.stat` can't be read, all of `memory.current` counts |
 | GPU memory on unified-memory NVIDIA GPUs (GB10) | NVML's per-process figure for every process in the workload's cgroup, added to the working set. `cudaMalloc` takes system RAM there but charges it to no cgroup, so `memory.current` alone misses it |
-| VRAM of discrete NVIDIA GPUs | NVML's per-process figure, in the GPU's own pool |
-| VRAM of AMD GPUs | Not available per process. The pool's free VRAM is observed, and a workload's VRAM charge stays held in full |
+| VRAM of discrete NVIDIA GPUs on Linux | NVML's per-process figure, in the GPU's own pool |
+| VRAM of AMD GPUs on Linux | DRM fdinfo (`/proc/<pid>/fdinfo`, Linux 5.19 or later) of every process in the workload's cgroup, in the GPU's own pool. Each DRM client counts once, however many descriptors or processes hold it. `amd-smi process --json` is the fallback for processes whose fdinfo can't be read |
+| GTT of AMD GPUs on Linux | The same sources, in the host pool. GTT may include pinned host memory the cgroup is already charged for, so the larger of GTT and working set counts, never their sum |
 
 Docker containers and native processes are measured the same way. What can't be
 measured is never assumed to be free: if NVML is missing or reports `[N/A]` on a
 unified-memory host, the daemon logs a warning and keeps that part of the charge
-held. On a discrete GPU the sweep fails instead.
+held. On a discrete NVIDIA GPU the sweep fails instead.
+
+### AMD GPUs
+
+> **Not yet verified on hardware.** Per-process attribution on Linux AMD GPUs (DRM
+> fdinfo and the `amd-smi` fallback) is tested only with unit tests and synthetic
+> fixtures modelled on the upstream kernel and `amd-smi` sources. It still awaits
+> verification on a real Linux AMD host
+> ([checklist](docs/verify-ballastd.md#8-amd-gpus-pending-hardware-verification)).
+
+AMD memory that can't be measured never fails a sweep. The daemon logs a warning
+and that part of the charge stays held, as if there were no per-process figures:
+
+- Reading fdinfo needs ptrace access, usually the same user. Containers running as
+  root are typically unreadable to a user-level daemon.
+- `amd-smi` runs as the daemon's user, so it often can't read them either. It also
+  adds up duplicated descriptors, so its figures can be too high. They are capped at
+  what the card has in use beyond the memory fdinfo accounts for, and within one
+  workload only the largest counts. They can still be too high while other processes
+  use the same card. If `amd-smi` is missing, fails, takes over 3 s or doesn't know
+  the processes, it isn't tried again for 60 s.
+- Buffers shared between DRM clients (dma-buf, HIP IPC) aren't credited on kernels
+  that report them (`drm-shared-vram`). Older kernels don't, so such a buffer can
+  count twice there. Figures that add up to more than the card has in use are
+  dropped.
 
 A sweep can't read everything at one instant. GPU memory on a unified-memory host
 therefore counts only as far as a process held it both before and after the host
@@ -347,7 +372,8 @@ anonymous memory. That can only lower headroom.
 
 `ballast calibrate --cgroup PATH` samples the same combined figure and recommends
 a charge from its peak. Run it under the workload's heaviest load. It doesn't use
-`memory.peak`, which includes page cache and misses GPU memory.
+`memory.peak`, which includes page cache and misses GPU memory. AMD VRAM and GTT
+aren't part of its recommendation.
 
 ### Headroom telemetry
 

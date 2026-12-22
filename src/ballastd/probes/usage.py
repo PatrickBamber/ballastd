@@ -18,24 +18,41 @@ Unlike the VRAM path of a sweep it never fails. No GPU, no driver, or ``[N/A]``
 for a process just means that memory goes unattributed. That is the safe side:
 usage only ever *lowers* what a workload or reservation still owes, so missing
 usage keeps more of the charge held.
+
+:class:`AmdGpuUsage` does the same for the VRAM and GTT of AMD GPUs, from DRM
+fdinfo (:mod:`ballastd.probes.drm_fdinfo`) with ``amd-smi`` as a fallback.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from typing import TypeVar
 
 from ballastd.errors import ProbeError
+from ballastd.probes.amd_smi import AmdSmi
+from ballastd.probes.drm_fdinfo import DrmFdinfoProbe
 from ballastd.probes.protocol import GpuMemory, GpuMemoryProbe, GpuProcessProbe
 
-__all__ = ["CgroupOf", "SharedGpuProcess", "SharedGpuReading", "SharedGpuUsage", "in_scope"]
+__all__ = [
+    "AmdGpuProcess",
+    "AmdGpuReading",
+    "AmdGpuUsage",
+    "CgroupOf",
+    "ScopePids",
+    "SharedGpuProcess",
+    "SharedGpuReading",
+    "SharedGpuUsage",
+    "credited",
+    "in_scope",
+]
 
 log = logging.getLogger("ballastd")
 
 #: ``pid -> cgroup path`` of a live process, or ``None`` if it no longer exists.
 CgroupOf = Callable[[int], str | None]
+ScopePids = Callable[[str], Iterable[int]]
 
 _T = TypeVar("_T")
 
@@ -145,3 +162,159 @@ class SharedGpuUsage:
             if group is not None:
                 rows.append(SharedGpuProcess(row.pid, group, gpu, row.used_bytes))
         return SharedGpuReading(tuple(rows), problem)
+
+
+@dataclass(frozen=True, slots=True)
+class AmdGpuProcess:
+    """What one process holds on one AMD GPU."""
+
+    pid: int
+    group: str
+    index: int
+    vram_bytes: int
+    gtt_bytes: int
+    exact: bool = True
+    """From fdinfo, with every DRM client counted once. ``amd-smi`` figures are not
+    exact: they may contain duplicates, also of what another process reports."""
+
+
+def _no_groups() -> Mapping[int, str]:
+    return {}
+
+
+@dataclass(frozen=True, slots=True)
+class AmdGpuReading:
+    processes: tuple[AmdGpuProcess, ...] = ()
+    unmeasured: Mapping[int, str] = field(default_factory=_no_groups)
+    """``pid -> cgroup path`` of the processes whose memory (or part of it) is unknown."""
+
+
+def credited(figures: Iterable[tuple[int, bool]]) -> int:
+    """What the ``(bytes, exact)`` figures of one owner prove it holds in one pool.
+
+    Exact figures are disjoint and add up. The others may repeat each other or an
+    exact one, so only the largest counts, and only beyond the exact sum.
+    """
+    exact = largest = 0
+    for used, is_exact in figures:
+        if is_exact:
+            exact += used
+        else:
+            largest = max(largest, used)
+    return max(exact, largest)
+
+
+class AmdGpuUsage:
+    """VRAM and GTT of the processes in given scopes, on every AMD GPU.
+
+    Only the processes asked about are inspected. A DRM client that several of them
+    hold (a descriptor inherited across ``fork``) is counted for the first alone.
+    """
+
+    def __init__(
+        self,
+        cards: GpuMemoryProbe,
+        fdinfo: DrmFdinfoProbe,
+        smi: AmdSmi | None,
+        *,
+        cgroup_of: CgroupOf,
+        scope_pids: ScopePids,
+    ) -> None:
+        self._cards = cards
+        self._fdinfo = fdinfo
+        self._smi = smi
+        self._cgroup_of = cgroup_of
+        self._scope_pids = scope_pids
+        self._incomplete = False
+
+    def read(self, scopes: Iterable[str], pids: Iterable[int] = ()) -> AmdGpuReading:
+        """GPU memory of every process in ``scopes`` and of ``pids``. Never raises.
+
+        The cgroup of a process is looked up after its memory was read, so a PID
+        that passed to a process elsewhere is not credited to the scope.
+        """
+        wanted = set(pids)
+        for scope in scopes:
+            try:
+                wanted.update(self._scope_pids(scope))
+            except ProbeError:
+                continue
+        found, unknown = self._measure(sorted(wanted))
+        groups = {pid: self._group(pid) for pid in {p.pid for p in found} | unknown}
+        processes = tuple(
+            replace(p, group=group) for p in found if (group := groups[p.pid]) is not None
+        )
+        unmeasured = {pid: group for pid in unknown if (group := groups[pid]) is not None}
+        if bool(unmeasured) != self._incomplete:
+            self._incomplete = bool(unmeasured)
+            if unmeasured:
+                log.warning(
+                    "AMD GPU usage is incomplete (cannot measure %d process(es), e.g. %d; "
+                    "DRM fdinfo needs ptrace access); the memory it misses stays charged in full",
+                    len(unmeasured),
+                    min(unmeasured),
+                )
+        return AmdGpuReading(processes, unmeasured)
+
+    def _group(self, pid: int) -> str | None:
+        try:
+            return self._cgroup_of(pid)
+        except ProbeError:
+            return None
+
+    def _measure(self, pids: list[int]) -> tuple[list[AmdGpuProcess], set[int]]:
+        """What each process holds (its cgroup left empty), and which are unknown."""
+        if not pids:
+            return [], set()
+        try:
+            cards = {
+                card.pci_bus_id.lower(): card
+                for card in self._cards.read_gpu_memory()
+                if card.pci_bus_id is not None
+            }
+        except ProbeError:
+            return [], set(pids)
+        found: list[AmdGpuProcess] = []
+        unknown: set[int] = set()
+        counted: set[tuple[str, int]] = set()
+        for pid in pids:
+            clients = self._fdinfo.read_clients(pid)
+            if clients is None:
+                unknown.add(pid)
+                continue
+            for client in clients:
+                card = cards.get(client.pdev)
+                if card is None:
+                    unknown.add(pid)
+                elif client.key not in counted:
+                    counted.add(client.key)
+                    found.append(
+                        AmdGpuProcess(pid, "", card.index, client.vram_bytes, client.gtt_bytes)
+                    )
+        fallback = self._from_smi(unknown, cards, found)
+        return found + fallback, unknown - {p.pid for p in fallback}
+
+    def _from_smi(
+        self, pids: set[int], cards: Mapping[str, GpuMemory], exact: list[AmdGpuProcess]
+    ) -> list[AmdGpuProcess]:
+        """``amd-smi`` figures, each at most what its card has in use beyond ``exact``."""
+        rows = self._smi.read_processes(pids) if self._smi is not None else None
+        found: list[AmdGpuProcess] = []
+        for row in rows or ():
+            card = cards.get(row.pdev)
+            if card is None:
+                continue
+            others = [p for p in exact if p.index == card.index]
+            vram = max(0, card.vram_used - sum(p.vram_bytes for p in others))
+            gtt = max(0, (card.gtt_used or 0) - sum(p.gtt_bytes for p in others))
+            found.append(
+                AmdGpuProcess(
+                    row.pid,
+                    "",
+                    card.index,
+                    min(row.vram_bytes, vram),
+                    min(row.gtt_bytes, gtt),
+                    exact=False,
+                )
+            )
+        return found
