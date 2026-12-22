@@ -812,6 +812,28 @@ def test_launchd_uses_the_default_token_file_once_it_exists(home: Path) -> None:
     assert arguments()[-2:] == ["--env-file", str(tokens)]
 
 
+@pytest.mark.parametrize("error", [PermissionError, OSError])
+def test_launchd_is_told_of_a_token_file_that_cannot_be_looked_for(
+    home: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    """The daemon then refuses to start instead of running without tokens."""
+    tokens = home / ".config/ballastd/ballastd.env"
+    lstat = Path.lstat
+
+    def refuse(path: Path) -> os.stat_result:
+        if path == tokens:
+            raise error("no")
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", refuse)
+    printed = CliRunner().invoke(
+        main, ["service", "print", "--platform", "launchd", "--executable", str(EXE)]
+    )
+    assert printed.exit_code == 0, printed.output
+    words = plistlib.loads(printed.output.encode())["ProgramArguments"]
+    assert words[-2:] == ["--env-file", str(tokens)]
+
+
 def test_cli_preflight_before_config_missing(
     home: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
