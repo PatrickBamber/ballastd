@@ -181,8 +181,11 @@ All must pass with zero warnings before committing. Verification runbook:
   the process list of a failed look is judged again before a new one is taken. PIDs that joined
   and ended are `_Ghost` records (PID, until when), never bare PIDs: each is kept until a list
   taken after its end was judged. A join notice dates a ghost by the PID's present
-  holder only if it was read before that one was looked up, or while it is held. Known strangers and what they start stay strangers. A handle
-  leaves `JobScope` only once `CloseHandle` succeeded, a scope leaves the probe only once its job is closed. A scope is empty
+  holder only if it was read before that one was looked up, or while it is held. A ghost whose PID now belongs
+  to a process we may not open never explains a listed process. Notices that arrive while a list is judged are
+  dealt with on that list. Known strangers and what they start stay strangers. A handle
+  leaves `JobScope` only once `CloseHandle` succeeded, a scope leaves the probe only once its job is closed;
+  handles without another owner go to `Kernel32.discard`, which keeps trying. A scope is empty
   only if its job was empty and every member had ended *before* the list was taken. Memory is
   credited back only when the scope is empty or gone. Boot ids include the hashed
   `MachineGuid`; without one there is no boot id. A LUID belongs to one card only, and GPU indices
