@@ -72,7 +72,7 @@ from ballastd.probes.windows_jobs import (
     scope_bytes,
 )
 from ballastd.probes.windows_memory import WindowsMemoryProbe, parse_physical_memory
-from ballastd.probes.windows_scope import _Clock
+from ballastd.probes.windows_scope import _Backlog, _Clock
 from ballastd.store import StateStore
 from ballastd.store.lock import StateDirLock
 from ballastd.win32 import (
@@ -2653,6 +2653,66 @@ def test_the_rest_of_the_list_is_inspected_if_the_port_neither_takes_a_mark_nor_
     breached(driver, process)
 
 
+@pytest.mark.parametrize("dropped", [False, True])
+def test_a_backlog_costs_nothing_for_those_already_written_off(dropped: bool) -> None:
+    def cost(former: int) -> float:
+        backlog = _Backlog()
+        for pid in range(former + 40):
+            backlog.add(pid)
+        for pid in range(former if dropped else 0):
+            backlog.drop(pid)
+        backlog.only(frozenset())
+        times = []
+        for _ in range(5):
+            start = time.perf_counter()
+            for _ in range(100):
+                assert len(backlog.first(40)) == 40
+                backlog.only(frozenset())
+            times.append(time.perf_counter() - start)
+        return min(times)
+
+    assert cost(200_000) < 20 * cost(0)
+
+
+@pytest.mark.parametrize("known", [False, True])
+@pytest.mark.parametrize("ends", [False, True])
+def test_a_stranger_that_joins_unreported_right_before_the_list_is_a_parent(
+    host: FakeWindows, driver: WindowsProcessDriver, known: bool, ends: bool
+) -> None:
+    """What it starts then is ours, whether it was on the list before or is new, too."""
+    process = driver.launch("w1", SPEC)
+    strangers = [host.spawn(parent=4)] if known else []
+    assert not driver.is_drained(process)
+    job = host.jobs[job_name(process.cgroup_path)]
+    port = job.port
+    assert port is not None
+    children: list[Any] = []
+
+    def join() -> None:
+        if not known:
+            strangers.append(host.spawn(parent=4))
+        job.add(strangers[0].pid)
+        port.queue.clear()
+        children.append(host.fork(strangers[0].pid, escapes=True, unassignable=True))
+        if ends:
+            fail_once(host, "GetProcessTimes" if not known else "QueryInformationJobObject", leave)
+
+    def leave() -> None:
+        end(host, strangers[0])
+        if not known:
+            port.queue.clear()
+
+    during(host, "NtQuerySystemInformation", join)
+    with suppress(DriverError):
+        assert not driver.is_drained(process)
+    assert not driver.is_drained(process)
+    if not ends:
+        host.exit(strangers[0].pid)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert children[0].exit_code is None
+
+
 def test_a_backlog_makes_no_look_slower_than_the_one_before(
     host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2969,6 +3029,28 @@ class Race:
         self.muted |= muted
         self.start_from(self.root, self.ours, escapes=False, pid=victim.pid)
 
+    def enlist(self, _name: str, index: int, muted: bool) -> None:
+        """A stranger is put into the job and starts a process. What it had started is nobody's."""
+        process = self.pick(self.strangers, index)
+        job = self.host.jobs[job_name(self.process.cgroup_path)]
+        if process is None or self.root.exit_code is not None or job.port is None:
+            return
+        family = {process.pid}
+        for other in self.strangers:
+            if other.parent in family:
+                family.add(other.pid)
+        self.strangers = [p for p in self.strangers if p.pid not in family]
+        self.ours.append(process)
+        self.parents.discard((process.pid, process.created))
+        self.escaped = True
+        job.add(process.pid)
+        if muted:
+            job.port.queue.remove((6, process.pid))
+            self.unreported = True
+            self.joined_unreported.add((process.pid, process.created))
+            self.lost |= process.pid in self.ended_unreported
+        self.start_from(process, self.ours, escapes=True, pid=None)
+
     def fork(self, _name: str, index: int, reuse: bool) -> None:
         self.start(self.ours, index, escapes=False, reuse=reuse)
 
@@ -3053,6 +3135,7 @@ STEP = st.tuples(
             "swap",
             "swap",
             "intrude",
+            "enlist",
             "setback",
         ]
     ),
