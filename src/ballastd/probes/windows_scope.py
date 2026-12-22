@@ -62,10 +62,11 @@ What Windows does not reveal, and this cannot tell:
   scheduler) is that program's child, not the workload's.
 * Windows does not guarantee to deliver job notifications (it can run out of kernel
   memory). A lost one, or one that arrives only after its process was inspected, can breach a
-  scope needlessly: it could as well be about a later process with that PID. An escaped
-  process can be hidden only if its parent joined and ended before it could be held, the
-  notice that it ended was lost, and so was that it joined, or that the next process of the
-  job with its PID did. Even that is noticed if the job was asked after the first became
+  scope needlessly: it could as well be about a later process with that PID. So can the notice
+  that a process ended right after it was seen in the job, before the port was marked. An
+  escaped process can be hidden only if its parent joined and ended before it could be held,
+  the notice that it ended was lost, and so was that it joined, or that the next process of
+  the job with its PID did. Even that is noticed if the job was asked after the first became
   known to us, and before the next one joined.
 * A child that escapes within the same tick of the clock as its parent was created, or
   while the clock is set back, breaches the scope, although it is one of ours, unless its
@@ -138,18 +139,25 @@ def denied(exc: BaseException | None) -> bool:
 
 
 @dataclass(slots=True)
+class _Past:
+    """Whether the job has had another process with the PID of one we opened, once known.
+
+    That is told by what was reported before a mark put into the port as soon as it was seen
+    in the job. The handle keeps out later ones, so whatever is reported after that is about
+    this one, also if it ends before anything else is found out about it.
+    """
+
+    other: bool | None = None
+
+
+@dataclass(slots=True)
 class _Member:
     """A process of the scope, whose open handle keeps its PID from being reused."""
 
     handle: int
     entry: ProcessEntry
     inside: bool
-    succeeds: bool | None = None
-    """Whether the job has had another process with its PID before, once that is known.
-
-    That is told by what was reported before it was held. Its handle keeps out later ones, so
-    all that is reported after that is about this one.
-    """
+    past: _Past
     trusted: bool = False
     """Whether it was ours when the previous list was taken, and so is all it started since."""
 
@@ -246,6 +254,8 @@ class _Sight:
     """How often the port had reported its PID before it was looked for, once that is known."""
     handle: int | None = None
     """Whoever had its PID then, and so has it still."""
+    past: _Past = field(default_factory=_Past)
+    """What is known about those that had the PID before that process, if it is in the job."""
     place: str | None = None
     """Where that process was."""
     escaped: bool = False
@@ -461,9 +471,10 @@ class JobScope:
         if handle is None:
             raise ProbeError(f"process {pid} is gone")
         self._retired.append(handle)
+        past = self._recall(pid, _Past(), inside=False)
         clock = self._read_clock(_Clock())
         processes = self.api.processes()
-        member = self._hold(pid, inside=False)
+        member = self._hold(pid, past, inside=False)
         self._conclude(processes, clock, frozenset(), frozenset({member.entry}))
         return member
 
@@ -680,6 +691,7 @@ class JobScope:
             holder = self.members.get(entry.pid)
             if (holder is not None and holder.inside) or self.api.in_job(sight.handle, self.job):
                 sight.place = _INSIDE
+                self._recall(entry.pid, sight.past)
                 self._joined.add(entry.pid)
             else:
                 sight.place = _OUTSIDE if self.api.running(sight.handle) else _ENDED
@@ -690,33 +702,34 @@ class JobScope:
                 self._mark(partial(self._count, listing, entry, sight, others=1))
             sight.verdict = _ENDED
         elif sight.place == _INSIDE:
-            self._keep(entry, sight, sight.handle, inside=True)
+            self._keep(entry, sight, sight.handle, sight.past)
         else:
             sight.verdict = sight.place
 
-    def _keep(self, entry: ProcessEntry, sight: _Sight, handle: int, *, inside: bool) -> _Member:
+    def _keep(
+        self, entry: ProcessEntry, sight: _Sight, handle: int, past: _Past, *, inside: bool = True
+    ) -> _Member:
         """Make a listed process a member, with the handle it was seen with."""
-        member = _Member(handle, entry, inside)
+        member = self.members[entry.pid] = _Member(handle, entry, inside, past)
         sight.handle = None
-        self._admit(member)
         return member
 
-    def _admit(self, member: _Member) -> None:
-        """Hold a process from now on, and note what has been reported about its PID so far.
+    def _recall(self, pid: int, past: _Past, *, inside: bool = True) -> _Past:
+        """Note what has been reported so far about the PID of a process we have opened.
 
         If the port cannot be marked, later reports count as well.
         """
-        self.members[member.entry.pid] = member
         with suppress(OSError, ProbeError):
-            self._mark(partial(self._compare, member, int(member.inside)))
+            self._mark(partial(self._compare, pid, past, inside=inside))
+        return past
 
-    def _compare(self, member: _Member, own: int) -> None:
-        """See if anything reported cannot be about this member, which accounts for one notice.
+    def _compare(self, pid: int, past: _Past, *, inside: bool) -> None:
+        """See if anything reported is about another process: one in the job accounts for a notice.
 
         One that has ended is taken to be another, as the notice that it joined can be lost.
         """
-        reported = self._joined.reported.get(member.entry.pid)
-        member.succeeds = reported is not None and (reported.ended or reported.notices > own)
+        reported = self._joined.reported.get(pid)
+        past.other = reported is not None and (reported.ended or reported.notices > int(inside))
 
     def _judge(self, listing: _Listing) -> bool:
         """Deal with everything on the list; is the scope empty?
@@ -856,11 +869,11 @@ class JobScope:
         if until is None:
             self._read_port()
             member = self.members[pid]
-            if member.succeeds is None:
-                self._compare(member, int(member.inside))
-            if member.succeeds:
+            if member.past.other is None:
+                self._compare(pid, member.past, inside=member.inside)
+            if member.past.other:
                 until = member.entry.created
-            member.succeeds = False
+            member.past.other = False
         if until is not None:
             ghosts[pid] = max(until, ghosts.get(pid, until))
         self._joined.drop(pid)
@@ -879,7 +892,7 @@ class JobScope:
             return math.inf
         self._retired.append(handle)
         if self.api.in_job(handle, self.job):
-            self._hold(pid, inside=True)
+            self._hold(pid, self._recall(pid, _Past()), inside=True)
             return None
         self._joined.gone(pid)
         running = self.api.running(handle)
@@ -891,11 +904,10 @@ class JobScope:
             self._listing.sights[holder].escaped = True
         return holder.created
 
-    def _hold(self, pid: int, *, inside: bool) -> _Member:
+    def _hold(self, pid: int, past: _Past, *, inside: bool) -> _Member:
         """Make the process opened last a member."""
-        member = _Member(self._retired[-1], self._identify(pid, self._retired[-1]), inside)
-        self._retired.pop()
-        self._admit(member)
+        entry = self._identify(pid, self._retired[-1])
+        member = self.members[pid] = _Member(self._retired.pop(), entry, inside, past)
         return member
 
     def _holds(self, entry: ProcessEntry) -> bool:
@@ -915,7 +927,8 @@ class JobScope:
             inside = self.api.in_job(sight.handle, self.job)
             why = None if inside else self._doubt(listing, entry)
             if why is None:
-                member = self._keep(entry, sight, sight.handle, inside=inside)
+                past = self._recall(entry.pid, _Past(), inside=inside)
+                member = self._keep(entry, sight, sight.handle, past, inside=inside)
                 if not inside:
                     self._contain(entry.pid, member)
         elif why == _ENDED and listing.excuses(entry):
