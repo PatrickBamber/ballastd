@@ -88,7 +88,7 @@ and drain. On Linux and macOS:
     see=$(openssl rand -hex 32) && change=$(openssl rand -hex 32) &&
     new=$(mktemp ./ballastd.env.XXXXXX) &&
     printf 'BALLASTD_READ_TOKEN=%s\nBALLASTD_MUTATE_TOKEN=%s\n' "$see" "$change" > "$new" &&
-    mv -f "$new" ballastd.env
+    [ ! -d ballastd.env ] && mv -f "$new" ballastd.env
 ) && ballast service install
 ```
 
@@ -100,14 +100,24 @@ accepted for each scope, so you can give each client its own and withdraw it.
 
 ### From another machine, through a tunnel
 
-Nothing changes on the daemon's side. It works with any network you already have:
+Nothing changes on the daemon's side. It works with any network you already have. On
+your side use a port of its own, so that the server is not mistaken for a daemon on the
+machine you sit at:
 
 ```sh
-ssh -N -L 7433:127.0.0.1:7433 you@your-server
+ssh -N -L 17433:127.0.0.1:7433 you@your-server
 ```
 
-`ballast status` and `http://127.0.0.1:7433/ui` on your side then show the server. If
-it has tokens, set `BALLASTD_TOKEN` to one of them first.
+Then, in another terminal:
+
+```sh
+export BALLAST_URL=http://127.0.0.1:17433
+export BALLASTD_TOKEN=<one of the tokens>   # only if the server has any
+ballast status
+```
+
+`http://127.0.0.1:17433/ui` shows the server, too. With `BALLAST_URL` set, `ballast` never
+sends the tokens in your own `ballastd.env`.
 This is also the way to use all of the web GUI remotely: the daemon refuses changes
 from web pages that were not opened on a loopback address.
 
