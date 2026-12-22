@@ -48,7 +48,7 @@ class Function:
         return self.call(*args)
 
 
-@dataclass
+@dataclass(eq=False)
 class FakeProcess:
     pid: int
     created: int
