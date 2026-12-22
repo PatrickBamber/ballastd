@@ -68,6 +68,7 @@ __all__ = [
     "resolve_connection",
     "role_token_vars",
     "user_config_dir",
+    "without_other_daemon",
 ]
 
 Role = Literal["read", "mutate"]
@@ -77,6 +78,7 @@ CONFIG_FILENAME = "ballastd.toml"
 ENV_FILENAME = "ballastd.env"
 #: Client-side token variables, in precedence order.
 CLIENT_TOKEN_ENV = ("BALLAST_TOKEN", "BALLASTD_TOKEN")
+_ENDPOINT_ENV = ("BALLAST_UDS", "BALLAST_URL")
 _READ_VAR = "BALLASTD_READ_TOKEN"
 _MUTATE_VAR = "BALLASTD_MUTATE_TOKEN"
 
@@ -198,6 +200,21 @@ def resolve_connection(
         endpoint_source=source,
         token_source=token_source,
     )
+
+
+def without_other_daemon(
+    environ: Mapping[str, str], warn: Callable[[str], None]
+) -> Mapping[str, str]:
+    """``environ`` for a command about the daemon of this machine and no other.
+
+    If it names an endpoint, that can be any host, and the tokens in it are for that one.
+    """
+    if not any(environ.get(name) for name in _ENDPOINT_ENV):
+        return environ
+    names = {*_ENDPOINT_ENV, *CLIENT_TOKEN_ENV, *role_token_vars("read")}
+    ignored = ", ".join(sorted(names & environ.keys()))
+    warn(f"ignored, as this is about the installed service: {ignored}")
+    return {name: value for name, value in environ.items() if name not in names}
 
 
 def _resolve_endpoint(

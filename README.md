@@ -104,7 +104,8 @@ Service details:
   running after a plain uninstall. `uninstall --drain` first calls the
   running daemon's `POST /drain`: it releases every reservation and stops every
   leased workload with verified release. If the drain fails, nothing is
-  uninstalled unless you pass `--force`.
+  uninstalled unless you pass `--force`. It asks the daemon that the service's
+  config describes, whatever `BALLAST_URL` says.
 - `install` keeps the unit's `--host`/`--port` consistent with the config's
   `[api]`: a flag equal to the config's value is dropped, and one that differs
   is kept with a note, because local `ballast` clients read the config to find

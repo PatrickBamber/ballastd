@@ -629,6 +629,42 @@ def test_a_file_that_is_no_lock_file_keeps_its_content(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
+def test_a_server_too_busy_to_answer_does_not_hold_up_the_start(
+    uds_settings: ServerSettings,
+) -> None:
+    path = uds_settings.uds
+    assert path is not None
+    with socket.socket(socket.AF_UNIX) as other:
+        other.bind(str(path))
+        other.listen(0)
+        waiting = [socket.socket(socket.AF_UNIX) for _ in range(4)]
+        for client in waiting:
+            client.setblocking(False)
+            client.connect_ex(str(path))
+        refusal = "in use" if sys.platform == "linux" else "no record of"
+        with pytest.raises(ConfigError, match=refusal):
+            bind_sockets(uds_settings)
+        for client in waiting:
+            client.close()
+        assert path.is_socket()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
+def test_a_link_is_never_followed_to_a_socket(uds_settings: ServerSettings) -> None:
+    path = uds_settings.uds
+    assert path is not None
+    with socket.socket(socket.AF_UNIX) as other:
+        other.bind(str(path.with_name("other")))
+        other.listen()
+        path.symlink_to("other")
+        with pytest.raises(ConfigError, match="not a socket"):
+            bind_sockets(uds_settings)
+        other.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            other.accept()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
 def test_a_lock_file_that_cannot_be_read_is_given_up(
     uds_settings: ServerSettings, monkeypatch: pytest.MonkeyPatch
 ) -> None:

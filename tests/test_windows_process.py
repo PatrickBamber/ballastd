@@ -2749,6 +2749,32 @@ def test_a_guest_as_old_as_the_job_process_with_its_parents_pid_vouches_for_nobo
     assert child.exit_code is None
 
 
+@pytest.mark.parametrize("failures", [0, 2])
+def test_a_guest_that_could_not_be_inspected_vouches_for_nobody(
+    host: FakeWindows, driver: WindowsProcessDriver, failures: int
+) -> None:
+    """A process of the job had the PID of its parent, but only after it was on a list."""
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    guest = host.fork(stranger.pid)
+    host.vanish(stranger.pid)
+    if failures:
+        fail_repeatedly(host, "OpenProcess", failures)
+    assert not driver.is_drained(process)
+    host.meanwhile = lambda _: None
+    child = host.fork(guest.pid)
+    host.go_on(10_000)
+    launcher = host.fork(process.pid, pid=stranger.pid)
+    host.vanish(launcher.pid)
+    host.jobs[job_name(process.cgroup_path)].add(guest.pid)
+    assert not driver.is_drained(process)
+    with suppress(DriverError):
+        driver.kill(process)
+    assert guest.exit_code == 1
+    assert child.exit_code is None
+
+
 def test_what_a_launcher_with_the_pid_of_a_listed_stranger_leaves_is_not_touched(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:

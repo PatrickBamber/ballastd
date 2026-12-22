@@ -635,7 +635,8 @@ class JobScope:
         certainly be older than that one.
 
         A PID can have had two holders among these, one on the list and one held since, and is
-        looked at again for each. Whoever is the child of neither remains.
+        looked at again for each. Whoever is the child of neither remains. So does one that was
+        on the previous list, but could not be inspected: it seemed to be a stranger then.
         """
         children: defaultdict[int, list[ProcessEntry]] = defaultdict(list)
         held = (member.entry for member in self.members.values())
@@ -659,7 +660,7 @@ class JobScope:
             parent, start, stop = ahead.popleft()
             others: list[ProcessEntry] = []
             for entry in children.pop(parent, ()):
-                if start < entry.created < stop:
+                if start < entry.created < stop and entry not in self._unsure:
                     born.add(entry)
                     ahead.append((entry.pid, entry.created + self._clock.shift, math.inf))
                 else:

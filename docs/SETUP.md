@@ -110,7 +110,8 @@ and drain. On Linux and macOS:
 ```
 
 Then check that `curl -i http://127.0.0.1:7433/status` answers `401`, and that `ballast
-status` works. It takes the tokens from that file by itself, so the daemon uses them, too.
+status` works in a new terminal, without settings for another machine. It takes the tokens
+from that file by itself, so the daemon uses them, too.
 On Windows, set the two variables in the environment of `ballast serve` instead.
 
 To replace a token, change the file and run `ballast service install` again, which keeps
@@ -142,6 +143,9 @@ ballast status
 `http://127.0.0.1:17433/ui` shows the server, too. With `BALLAST_URL` set, `ballast` never
 sends the tokens in your own `ballastd.env`, and the first line makes it forget those of
 another daemon that this terminal may know.
+From now on every `ballast` command in this terminal, such as `ballast drain`, is for the
+server. Use another terminal for a daemon on the machine you sit at.
+
 This is also the way to use all of the web GUI remotely: the daemon refuses changes
 from web pages that were not opened on a loopback address.
 
@@ -168,6 +172,8 @@ from web pages that were not opened on a loopback address.
    export BALLASTD_TOKEN=<one of the tokens>
    ballast status
    ```
+
+   Here, too, that terminal is for the server only.
 
 For an agent on the other machine, give the server's token a name of its own:
 

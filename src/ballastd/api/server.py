@@ -610,9 +610,13 @@ def _identity(found: os.stat_result) -> bytes:
 
 
 def _answers(path: Path) -> bool:
+    """Does somebody listen? One that has no room for another client at the moment does."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.setblocking(False)
         try:
             probe.connect(str(path))
+        except BlockingIOError:
+            return True
         except OSError:
             return False
     return True
@@ -626,14 +630,13 @@ def _remove_stale_socket(path: Path, lock_fd: int) -> None:
     names the socket that was made for ``path``. Its maker held the lock that we hold now,
     so it has ended. Anything else stays, and the user decides.
     """
-    in_use = _answers(path)
     try:
         found = path.lstat()
     except FileNotFoundError:
         return
     if not stat.S_ISSOCK(found.st_mode):
         raise ConfigError(f"{path} exists and is not a socket")
-    if in_use:
+    if _answers(path):
         raise ConfigError(f"{path} is in use by a running server")
     if _read_record(lock_fd) != _identity(found):
         raise ConfigError(
