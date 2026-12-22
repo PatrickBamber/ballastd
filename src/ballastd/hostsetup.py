@@ -160,11 +160,6 @@ def render_config(
     return text
 
 
-def default_driver(system: str) -> str:
-    """The driver ``ballast init`` picks: the only one macOS can serve is ``fake``."""
-    return "fake" if system == "darwin" else "process"
-
-
 def detected_config(report: HardwareReport, **kwargs: Any) -> str:
     kind = "unified memory" if report.topology.is_unified else "discrete GPU"
     header = [
@@ -176,9 +171,14 @@ def detected_config(report: HardwareReport, **kwargs: Any) -> str:
     ]
     if report.system == "darwin" and kwargs.get("driver") == "fake":
         header[2:2] = [
-            'Host: darwin. driver = "fake" is the only driver that runs on macOS: the daemon',
-            "admits and tracks leases but never launches workloads (`ballast run` still runs",
-            'your command). For real launches use driver = "process" on a Linux host.',
+            'Host: darwin. driver = "fake" admits and tracks leases but never launches',
+            'workloads. For real launches use driver = "process".',
+        ]
+    elif report.system == "darwin" and kwargs.get("driver") == "process":
+        header[2:2] = [
+            "Host: darwin. Each workload runs in its own process group: usage is the resident",
+            "memory of its largest process (ps), availability comes from vm_stat, and there is",
+            "no PSI guard.",
         ]
     elif not report.system.startswith("linux"):
         header.insert(
