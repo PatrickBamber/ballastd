@@ -110,6 +110,8 @@ class FakeWindows:
         self.calls: list[str] = []
         self.meanwhile: Callable[[str], None] = lambda _: None
         """Called with the name of every library call right before it: what others do."""
+        self.lingering: list[FakeProcess] = []
+        """Processes that are listed although they have ended."""
         self.breaks: list[int] = []
         self.looked_up: list[int] = []
         """The PIDs passed to ``OpenProcess``."""
@@ -159,6 +161,14 @@ class FakeWindows:
         process = FakeProcess(pid, self._clock, **kwargs)
         self.processes[pid] = process
         return process
+
+    def twin(self, process: FakeProcess, **kwargs: Any) -> FakeProcess:
+        """Another process a list cannot tell from one that has ended, all within one tick."""
+        assert process.exit_code is not None
+        self.fork(process.parent, pid=process.pid, **kwargs)
+        self._clock = process.created
+        self.processes[process.pid].created = process.created
+        return self.processes[process.pid]
 
     def go_on(self, ms: int) -> None:
         self._clock += ms * 10_000
@@ -359,7 +369,7 @@ class FakeWindows:
     def NtQuerySystemInformation(self, kind: int, buffer: Any, size: int, returned: Any) -> int:
         """Entries of different lengths, as the threads of a process follow it."""
         assert kind == 5
-        alive = [p for p in self.processes.values() if p.exit_code is None]
+        alive = [p for p in self.processes.values() if p.exit_code is None or p in self.lingering]
         entries = [FakeProcess(0, 0), FakeProcess(4, 0), self.own, *alive]
         lengths = [256 + 80 * (1 + n % 3) for n in range(len(entries))]
         returned._obj.value = sum(lengths) + self.list_growth
