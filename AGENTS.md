@@ -138,9 +138,12 @@ All must pass with zero warnings before committing. Verification runbook:
   daemon. The daemon joins a guard job (`WindowsJobProbe.guard`, never closed) before its first
   launch, so a child is contained before it is assigned to its own job, suspended, and resumed only
   once membership is confirmed; `.bat`/`.cmd` are refused (implicit `cmd.exe`). Children of packaged
-  programs (Microsoft Store Python) are created outside every job: `scope_state` and `terminate`
+  programs (Microsoft Store Python) are created outside every job and may not be assigned to one
+  (error 5): `hostos.is_packaged_windows_python` is the only check for that; `windows_problem`, `doctor`
+  and `WindowsProcessDriver.launch` refuse the `process` driver on it, and a child that did not
+  inherit the guard job fails its launch. For packaged workloads `scope_state` and `terminate`
   first capture descendants by parent PID (an open handle to each member keeps PIDs from being
-  reused). Memory is credited back only when the job is empty or gone. Boot ids include the hashed
+  reused); one that cannot be captured is an error, never a release. Memory is credited back only when the job is empty or gone. Boot ids include the hashed
   `MachineGuid`; without one there is no boot id. A LUID belongs to one card only, and GPU indices
   count inactive cards too, so no card takes another one's number. Per-process VRAM is PDH `Local Usage`, else `Dedicated Usage`; a card
   whose figures cannot be told apart fails the sweep instead of reading as 0 (only `init` and

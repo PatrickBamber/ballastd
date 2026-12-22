@@ -25,11 +25,12 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from ballastd import cli, win32
+from ballastd import cli, hostos, win32
 from ballastd.api import runtime as runtime_module
 from ballastd.api.runtime import DaemonRuntime, ServerSettings, build_components
 from ballastd.client import BallastClient
-from ballastd.config import DaemonConfig
+from ballastd.config import DaemonConfig, windows_problem
+from ballastd.doctor import CheckStatus, run_doctor
 from ballastd.drivers.protocol import Driver, Finalizer, ScopeOwner
 from ballastd.drivers.windows_process import (
     WindowsProcessDriver,
@@ -85,6 +86,7 @@ from tests.windows_fakes import (
 )
 
 ON_WINDOWS = sys.platform == "win32"
+STORE_PREFIX = r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.11_3.11.9_x64"
 SPEC = LaunchSpec(argv=("server.exe", "--port", "8080"), env={"Path": "C:\\tools"})
 
 
@@ -313,15 +315,33 @@ def test_nothing_is_launched_without_the_guard_job(
     assert not host.handles
 
 
-def test_a_daemon_whose_children_escape_says_so_once(
-    host: FakeWindows, driver: WindowsProcessDriver, caplog: pytest.LogCaptureFixture
+def test_a_daemon_whose_children_escape_launches_nothing(
+    host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
     host.inherits_jobs = False
-    for name in ("w1", "w2"):
-        process = driver.launch(name, SPEC)
-        assert host.jobs[job_name(process.cgroup_path)].pids == [process.pid]
-    assert [r.levelname for r in caplog.records] == ["WARNING"]
-    assert "Microsoft Store" in caplog.text
+    with pytest.raises(DriverError, match="Microsoft Store"):
+        driver.launch("w1", SPEC)
+    (child,) = host.processes.values()
+    assert child.suspended
+    assert child.exit_code is not None
+    assert driver.reclaim_scope("w1")
+    assert not host.workload_jobs()
+
+
+def test_a_packaged_python_is_refused_before_anything_starts(
+    host: FakeWindows, jobs: WindowsJobProbe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    popen: Any = partial(FakePopen, host)
+    injected = WindowsProcessDriver(jobs, popen=popen, packaged=lambda: True)
+    default = WindowsProcessDriver(jobs, popen=popen)
+    monkeypatch.setattr(sys, "base_prefix", STORE_PREFIX)
+    for driver in (injected, default):
+        with pytest.raises(LaunchRejected, match=r"error 5.*python\.org or uv"):
+            driver.launch("w1", SPEC)
+    assert not host.processes
+    assert not host.jobs
+    monkeypatch.setattr(sys, "base_prefix", "C:\\Python312")
+    assert default.launch("w1", SPEC).pid in host.processes
 
 
 def test_descendants_created_outside_the_job_are_put_into_it(
@@ -400,6 +420,44 @@ def test_an_escaped_child_that_cannot_be_contained_blocks_the_release(
     host.fail.clear()
     driver.kill(process)
     assert driver.is_drained(process)
+
+
+@pytest.mark.parametrize("terminate_fails", [False, True])
+def test_an_unassignable_child_neither_saves_the_others_nor_goes_unreported(
+    host: FakeWindows, driver: WindowsProcessDriver, terminate_fails: bool
+) -> None:
+    process = driver.launch("w1", SPEC)
+    stuck = host.fork(process.pid, escapes=True, unassignable=True)
+    other = host.fork(process.pid, escapes=True)
+    if terminate_fails:
+        host.fail["TerminateJobObject"] = 6
+    with pytest.raises(DriverError, match=rf"process {stuck.pid}, which escaped .*error 5"):
+        driver.kill(process)
+    host.fail.clear()
+    assert (other.exit_code, host.processes[process.pid].exit_code) == (
+        (None, None) if terminate_fails else (1, 1)
+    )
+    for _ in range(2):
+        with pytest.raises(DriverError, match=f"process {stuck.pid}, which escaped"):
+            driver.is_drained(process)
+    with pytest.raises(DriverError):
+        driver.finalize(process)
+    host.exit(stuck.pid)
+    driver.kill(process)
+    assert driver.is_drained(process)
+    driver.finalize(process)
+    assert not host.open_handles()
+
+
+def test_finalize_reaps_the_child_of_a_job_that_is_already_closed(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    held = driver.jobs._scopes.pop(process.cgroup_path)
+    for handle in (held.job, *held.members.values()):
+        host.api.close(handle)
+    driver.finalize(process)
+    assert not driver._children
 
 
 def test_an_incomplete_process_list_is_an_error(
@@ -719,7 +777,15 @@ def test_daemon_admits_measures_and_releases_a_workload(
 
 
 windows_only = pytest.mark.skipif(not ON_WINDOWS, reason="needs Windows")
-STORE_PYTHON = "windowsapps" in sys.base_prefix.lower()
+contained = pytest.mark.skipif(
+    hostos.is_packaged_windows_python(),
+    reason="the Microsoft Store's Python starts children outside Job Objects; "
+    "use a Python from python.org or uv",
+)
+store_python_only = pytest.mark.skipif(
+    not (ON_WINDOWS and hostos.is_packaged_windows_python()),
+    reason="needs the Microsoft Store's Python",
+)
 
 _TREE = """
 import pathlib, subprocess, sys, time
@@ -765,10 +831,10 @@ def real() -> Iterator[WindowsProcessDriver]:
     """A driver with job names of its own, which leaves no job behind if a test fails."""
     driver = WindowsProcessDriver(WindowsJobProbe(), parent=f"/ballast-{uuid.uuid4().hex}")
     yield driver
-    for scope in list(driver.jobs._scopes):
+    for scope in list(driver._children):
         driver.jobs.terminate(scope)
         _until(partial(_released, driver, scope))
-        driver.jobs.remove(scope)
+        driver._discard(scope)
 
 
 def _released(driver: WindowsProcessDriver, scope: str) -> bool:
@@ -797,6 +863,7 @@ def _tree(driver: WindowsProcessDriver, tmp_path: Path) -> tuple[ProcessIdentity
 
 
 @windows_only
+@contained
 def test_real_job_contains_measures_and_ends_the_tree(
     real: WindowsProcessDriver, tmp_path: Path
 ) -> None:
@@ -815,6 +882,7 @@ def test_real_job_contains_measures_and_ends_the_tree(
 
 
 @windows_only
+@contained
 def test_real_tree_dies_with_the_last_job_handle(
     real: WindowsProcessDriver, tmp_path: Path
 ) -> None:
@@ -823,10 +891,26 @@ def test_real_tree_dies_with_the_last_job_handle(
     for handle in (held.job, *held.members.values()):
         real.jobs.api.close(handle)
     _until(lambda: all(_gone(real.jobs.api, pid) for pid in pids), lambda: pids)
+    real.finalize(process)
+    assert not real._children
+
+
+@store_python_only
+def test_real_store_python_refuses_the_process_driver(
+    real: WindowsProcessDriver, tmp_path: Path
+) -> None:
+    cfg = config(tmp_path, [sys.executable])
+    assert windows_problem(cfg, "process") == hostos.PACKAGED_PYTHON_PROBLEM
+    assert windows_problem(cfg, "fake") is None
+    checks = {c.name: c.status for c in run_doctor(config=cfg).checks}
+    assert checks["python"] is checks["platform_config"] is CheckStatus.FAIL
+    with pytest.raises(LaunchRejected, match="Microsoft Store"):
+        real.launch("w1", LaunchSpec(argv=(sys.executable, "-c", "pass")))
+    assert not real._children
 
 
 @windows_only
-@pytest.mark.skipif(STORE_PYTHON, reason="children of the Store's Python escape every job")
+@contained
 def test_real_crash_right_after_process_creation_leaves_nothing() -> None:
     argv = [sys.executable, "-c", _CRASH, f"/ballast-{uuid.uuid4().hex}"]
     done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
@@ -837,8 +921,9 @@ def test_real_crash_right_after_process_creation_leaves_nothing() -> None:
 @windows_only
 @pytest.mark.parametrize("argv", [["--version"], ["init", "--detect"], ["doctor", "--json"]])
 def test_real_client_commands(argv: list[str]) -> None:
+    refused = argv[0] == "doctor" and hostos.is_packaged_windows_python()
     result = CliRunner().invoke(cli.main, argv)
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == (cli.EXIT_FAILED if refused else 0), result.output
 
 
 @windows_only
@@ -860,6 +945,7 @@ def test_real_memory_and_boot_id() -> None:
 
 
 @windows_only
+@contained
 def test_real_daemon_serves_and_takes_its_workloads_along(tmp_path: Path) -> None:
     path = tmp_path / "ballastd.toml"
     argv = [sys.executable, "-c", "import time; time.sleep(120)"]

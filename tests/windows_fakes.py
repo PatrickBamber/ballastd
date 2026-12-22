@@ -50,6 +50,7 @@ class FakeProcess:
     suspended: bool = False
     denied: bool = False
     survives_break: bool = False
+    unassignable: bool = False
 
 
 @dataclass
@@ -207,7 +208,7 @@ class FakeWindows:
 
     def AssignProcessToJobObject(self, job: int, process: int) -> int:
         target = self._process(process)
-        if target.exit_code is not None:
+        if target.exit_code is not None or target.unassignable:
             return self._failed(5)
         self._job(job).pids.append(target.pid)
         return 1

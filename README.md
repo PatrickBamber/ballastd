@@ -114,13 +114,15 @@ machine with an AMD Radeon card.
 - Every workload runs in its own Job Object, assigned before its first
   instruction runs. Stopping it sends Ctrl+Break, then terminates the job with
   all its descendants after the grace period.
-- **Use a Python from python.org or uv, not the Microsoft Store's**, for the daemon
-  and for Python workloads. Windows creates the children of the Store's Python (also
-  in a virtual environment made with it) outside every job. ballastd finds them by
-  their parent and puts them into the job on every sweep and before it stops a
-  workload, but one whose parent has already ended can be missed, and one that starts
-  while the daemon crashes can be left behind. `ballast doctor` warns if ballastd
-  itself runs on it.
+- **Install ballastd with a Python from python.org or uv, not the Microsoft
+  Store's.** Windows creates the children of the Store's Python (also in a virtual
+  environment made with it) outside Job Objects and refuses to put them into one, so
+  workloads could not be contained. `ballast serve` refuses the `process` driver there
+  and `ballast doctor` fails; client commands and the `fake` driver work.
+- Use such a Python for workloads as well. A workload that is a packaged program can
+  start children outside its job. ballastd looks for them by their parent; if Windows
+  refuses to put one into the job, sweeps fail and nothing new is admitted until that
+  child has ended. One whose parent has already ended can be missed.
 - **Workloads end when the daemon exits**, also when it crashes
   (`KILL_ON_JOB_CLOSE`). On Linux they survive and are adopted again.
 - RAM comes from `GlobalMemoryStatusEx`. VRAM of AMD, NVIDIA and Intel cards comes
