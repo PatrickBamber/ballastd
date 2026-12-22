@@ -39,7 +39,8 @@ workload started is left. It rests on four facts:
    ghost with its PID, so that whatever it started is looked for as well.
 
 Whose child a process is follows without a clock if its parent was on the previous list,
-as that has had its PID ever since. Otherwise it must be younger than its parent. Creation
+as that has had its PID ever since. If the parent was ours by then, so is the child, which
+is new. Otherwise it must be younger than its parent, and the parent ours from its start. Creation
 times can be as coarse as the system clock, and that can be set back, which shows in
 comparison with the uptime. Whoever may be ours, given how far it was set back since the
 previous list, counts. But one that may be the child of whoever had the parent's PID
@@ -79,6 +80,10 @@ What Windows does not reveal, and this cannot tell:
   itself is found on the next list all the same. If a stranger had the PID of a process of
   the job right before or after it, a child of the stranger that is new, too, can be taken
   for one of ours if one of the two has ended. It is left alone, but breaches the scope.
+* If a stranger is put into the job, a child it has started since the last look, but not in
+  the job, may be older than that. It is left alone, but breaches the scope. The stranger is
+  taken for one of ours from its start, and that child with it, if one of those it descends
+  from was never listed, and a process of the job had the same PID.
 * A breach is not stored. Closing the job ends only what is in it, so after a restart of
   the daemon an escaped process is nobody's.
 """
@@ -249,6 +254,10 @@ class _Listing:
     notices: Counter[int]
     """How often the port has reported each PID, except those reported and dealt with before."""
     sights: dict[ProcessEntry, _Sight] = field(default_factory=dict)
+    held: frozenset[ProcessEntry] = frozenset()
+    """The members when it was taken."""
+    natives: frozenset[ProcessEntry] = frozenset()
+    """Those that have been ours from the start, as far as the last round could tell."""
     passing: _Ghosts = field(default_factory=dict)
     """Those that turned out since to have ended, before or after it was taken."""
 
@@ -346,6 +355,10 @@ class JobScope:
     """
     _previous: frozenset[ProcessEntry] = frozenset()
     """Everyone on the previous list."""
+    _trusted: frozenset[ProcessEntry] = frozenset()
+    """Those on it that were ours by then, so whatever they have started since is ours."""
+    _foreign: frozenset[int] = frozenset()
+    """The PIDs of all others on it."""
     _listing: _Listing | None = None
     _retired: list[int] = field(default_factory=list)
     _marks: dict[int, Callable[[], None]] = field(default_factory=dict)
@@ -408,7 +421,7 @@ class JobScope:
         clock = self._read_clock(_Clock())
         processes = self.api.processes()
         member = self._hold(pid, inside=False)
-        self._conclude(processes, clock, frozenset())
+        self._conclude(processes, clock, frozenset(), frozenset({member.entry}))
         return member
 
     def enter(self, pid: int) -> None:
@@ -475,7 +488,9 @@ class JobScope:
             {pid: reported.notices for pid, reported in self._joined.reported.items()}
         )
         clock = self._read_clock(_Clock())
-        return _Listing(self.api.processes(), idle, ended, self._ghosts, clock, notices)
+        held = frozenset(member.entry for member in self.members.values())
+        processes = self.api.processes()
+        return _Listing(processes, idle, ended, self._ghosts, clock, notices, held=held)
 
     def _read_clock(self, clock: _Clock) -> _Clock:
         """Find out how far the clock was set back since the previous list, and since a new one.
@@ -492,11 +507,17 @@ class JobScope:
         return clock
 
     def _conclude(
-        self, processes: tuple[ProcessEntry, ...], clock: _Clock, kept: frozenset[ProcessEntry]
+        self,
+        processes: tuple[ProcessEntry, ...],
+        clock: _Clock,
+        kept: frozenset[ProcessEntry],
+        trusted: frozenset[ProcessEntry],
     ) -> None:
         """Remember of a list what the next one is compared with."""
         self._settled = frozenset(processes) - kept
         self._previous = frozenset(processes)
+        self._trusted = trusted
+        self._foreign = frozenset(entry.pid for entry in processes if entry not in trusted)
         self._clock = clock
 
     def _pinned(self, pid: int) -> bool:
@@ -504,9 +525,42 @@ class JobScope:
         member = self.members.get(pid)
         return member is not None and member.entry in self._previous
 
-    def _still_ours(self, entry: ProcessEntry) -> bool:
+    def _still_ours(self, listing: _Listing, entry: ProcessEntry) -> bool:
         """Is a descendant held, or certainly ours even if nothing could be done about it?"""
-        return self._holds(entry) or self._doubt(entry) is None
+        return self._holds(entry) or self._doubt(listing, entry) is None
+
+    def _natives(self, ours: _Entries) -> frozenset[ProcessEntry]:
+        """Which of the descendants have been ours from the start.
+
+        That is who was started by a trusted member, by a ghost, or by another one of these.
+        The child of any other member can be older than its parent's time in the job, and
+        whoever was on the previous list without being trusted remains in doubt. If a
+        stranger had the parent's PID before, its child must be younger than the parent, and
+        nothing is known about that of a ghost.
+        """
+        children: defaultdict[int, list[ProcessEntry]] = defaultdict(list)
+        for entry in ours:
+            if entry in self._trusted or entry not in self._previous:
+                children[entry.parent].append(entry)
+        known = {entry.pid for entry in ours}
+        ahead: deque[tuple[int, float]] = deque()
+        for parent in children:
+            if parent in self.members:
+                bears = self.members[parent].entry in self._trusted
+            else:
+                bears = parent not in known and parent not in self._foreign
+            if bears:
+                ahead.append((parent, -math.inf))
+        born: set[ProcessEntry] = set()
+        while ahead:
+            parent, start = ahead.popleft()
+            for entry in children.pop(parent, ()):
+                if entry.created > start:
+                    born.add(entry)
+                    reused = entry.pid in self._foreign
+                    since = entry.created + self._clock.shift if reused else -math.inf
+                    ahead.append((entry.pid, since))
+        return frozenset(born)
 
     def _survey(self, listing: _Listing) -> None:
         """Look at every process that is new on the list, before more of them end.
@@ -586,7 +640,7 @@ class JobScope:
 
         Until all of it succeeded nothing is concluded, and the list stays to be judged. The
         job is asked again, as a process may have joined it unreported right before the list
-        was taken. If that was a stranger before, what it has started since is ours as well.
+        was taken. What that has started may be ours as well.
         """
         self.pids()
         self._read_port()
@@ -596,6 +650,7 @@ class JobScope:
             ours = listing.descendants(
                 self.members, self._pinned, self._settled, self._clock.leeway
             )
+            listing.natives = self._natives(ours)
             for entry in ours:
                 sight = listing.sights.get(entry)
                 if sight is not None and sight.verdict is None and not self._holds(entry):
@@ -612,11 +667,12 @@ class JobScope:
                 break
         else:
             raise self._restless()
-        kept = frozenset(entry for entry in ours if self._still_ours(entry))
+        kept = frozenset(entry for entry in ours if self._still_ours(listing, entry))
         self._ghosts = listing.passing
         self._retired.extend(self.members.pop(pid).handle for pid in listing.ended)
         self._retired.extend(listing.handles())
-        self._conclude(listing.processes, listing.clock, kept)
+        trusted = listing.held | (kept & listing.natives)
+        self._conclude(listing.processes, listing.clock, kept, trusted)
         self._listing = None
         quiet = listing.idle and not (self.members or self._ghosts or self._joined)
         return quiet and self.breach is None
@@ -756,7 +812,7 @@ class JobScope:
         why = sight.verdict
         if why == _OUTSIDE and sight.handle is not None:
             inside = self.api.in_job(sight.handle, self.job)
-            why = None if inside else self._doubt(entry)
+            why = None if inside else self._doubt(listing, entry)
             if why is None:
                 member = self._keep(entry, sight, sight.handle, inside=inside)
                 if not inside:
@@ -773,13 +829,20 @@ class JobScope:
         """
         return ProcessEntry(pid, self.api.parent_of(handle), self.api.created_at(handle))
 
-    def _doubt(self, entry: ProcessEntry) -> str | None:
-        """Why a process outside the job may be a stranger, if it may."""
-        if self._pinned(entry.parent):
-            return None
+    def _doubt(self, listing: _Listing, entry: ProcessEntry) -> str | None:
+        """Why a process outside the job may be a stranger, if it may.
+
+        It is new since the previous list, so whoever was ours by then was so when it started
+        this one. A parent that is new as well was ours from its start if we know whose child
+        it is. Any other can have started this one before it was put into the job.
+        """
         parent = self.members.get(entry.parent)
         if parent is None:
             return "its parent has ended, so it cannot be told from a stranger"
+        if parent.entry in self._trusted:
+            return None
+        if parent.entry not in listing.natives:
+            return "its parent was put into the job, maybe after it had started it"
         if entry.created < parent.entry.created - self._clock.leeway:
             return "its parent has ended, so it cannot be told from a stranger"
         if entry.created <= parent.entry.created + self._clock.shift:

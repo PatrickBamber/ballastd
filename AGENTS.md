@@ -176,7 +176,8 @@ All must pass with zero warnings before committing. Verification runbook:
   reused), the job's completion port (who joined or ended) and its list of PIDs, and one `NtQuerySystemInformation` list with
   creation times; never from the job's `TotalProcesses`. A process is assigned to a job only if its parent
   is held, its own handle confirms parent and creation time, and it is provably that parent's child: the
-  parent was on the previous list (`JobScope._pinned`), or it is younger by more than the clock was set back since
+  parent was ours when the previous list was taken (`JobScope._trusted`), or it has been ours from its start
+  (`JobScope._natives`; not a stranger that was put into the job, whose earlier children are nobody's) and the child is younger by more than the clock was set back since
   (`_Clock`, measured against the uptime; creation times can be as coarse as the system clock). Creation times are never compared for
   anything else that a list or a mark can order; what ran before the workload is known from a list, not by age. A child outside the job that may not be assigned (error 5),
   ended first or has an unprovable parent (also one of the same age) breaches the scope for good: it
