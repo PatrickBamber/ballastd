@@ -81,13 +81,16 @@ There are two scopes. `read` shows the state; `mutate` can also start, stop, res
 and drain. On Linux and macOS:
 
 ```sh
-umask 077
-printf 'BALLASTD_READ_TOKEN=%s\nBALLASTD_MUTATE_TOKEN=%s\n' \
-  "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/.config/ballastd/ballastd.env
-ballast service install
+(
+  umask 077
+  see=$(openssl rand -hex 32) && change=$(openssl rand -hex 32) &&
+    printf 'BALLASTD_READ_TOKEN=%s\nBALLASTD_MUTATE_TOKEN=%s\n' "$see" "$change" \
+      > ~/.config/ballastd/ballastd.env
+) && ballast service install
 ```
 
-The service and `ballast` on the same machine find the file by themselves. On Windows, set the two
+Then check that `curl -i http://127.0.0.1:7433/status` answers `401`. The service and
+`ballast` on the same machine find the file by themselves. On Windows, set the two
 variables in the environment of `ballast serve` instead. To replace a token, change
 the file and run the install command again. Several tokens, separated by commas, are
 accepted for each scope, so you can give each client its own and withdraw it.
