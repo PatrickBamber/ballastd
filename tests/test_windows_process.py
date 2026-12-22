@@ -2871,6 +2871,118 @@ def test_what_escaped_from_a_process_that_is_no_longer_held_is_found_all_the_sam
     assert escaped.exit_code is None
 
 
+@pytest.mark.parametrize("first", [False, True])
+@pytest.mark.parametrize("known", [False, True])
+def test_one_that_is_listed_after_it_was_let_go_of_does_not_hide_what_it_started(
+    host: FakeWindows,
+    driver: WindowsProcessDriver,
+    monkeypatch: pytest.MonkeyPatch,
+    first: bool,
+    known: bool,
+) -> None:
+    """It ends while no list can be taken, and is still on the next one: it has no successor."""
+    monkeypatch.setattr("ballastd.probes.windows_scope._SPARE", 0)
+    process = driver.launch("w1", SPEC)
+    root = host.processes[process.pid]
+    parent = root if first else host.fork(process.pid)
+    if known:
+        assert not driver.is_drained(process)
+    host.go_on(10_000)
+    escaped = host.fork(parent.pid, escapes=True)
+    for ended in {root, parent}:
+        host.lingering.append(ended)
+        host.exit(ended.pid)
+    host.fail["NtQuerySystemInformation"] = 0xC0000001
+    for _ in range(2):
+        with pytest.raises(DriverError):
+            driver.is_drained(process)
+    assert root not in host.handles.values()
+    assert parent not in host.handles.values()
+    host.fail.clear()
+    assert not driver.is_drained(process)
+    host.lingering.clear()
+    for _ in range(3):
+        assert not driver.is_drained(process)
+    assert escaped.exit_code is None
+
+
+def test_a_later_holder_of_the_pid_of_one_that_was_let_go_of_is_told_from_it_again(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the very next list can still show the one that was let go of."""
+    monkeypatch.setattr("ballastd.probes.windows_scope._SPARE", 0)
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid)
+    assert not driver.is_drained(process)
+    host.exit(child.pid)
+    host.fail["NtQuerySystemInformation"] = 0xC0000001
+    with pytest.raises(DriverError):
+        driver.is_drained(process)
+    host.fail.clear()
+    for _ in range(2):
+        assert not driver.is_drained(process)
+    del host.processes[child.pid]
+    host.fork(process.pid, pid=child.pid)
+    host.vanish(child.pid)
+    strangers: list[Any] = []
+
+    def reuse() -> None:
+        host.go_on(10_000)
+        strangers.append(host.spawn(parent=4, pid=child.pid))
+        host.go_on(10_000)
+        strangers.append(host.fork(child.pid))
+
+    around_the_list(host, before=reuse)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
+    assert [stranger.exit_code for stranger in strangers] == [None, None]
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_one_that_ended_right_after_the_list_does_not_hide_what_it_started_once_let_go_of(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch, inside: bool
+) -> None:
+    """What it started since is only on the next list, and can only be found by its PID.
+
+    If it was not in the job itself, that is known only of an earlier process with its PID.
+    """
+    monkeypatch.setattr("ballastd.probes.windows_scope._SPARE", 0)
+    process = driver.launch("w1", SPEC)
+    started: list[Any] = []
+
+    def arrive() -> None:
+        pid = None
+        if not inside:
+            pid = host.fork(process.pid).pid
+            host.vanish(pid)
+        started.append(host.fork(process.pid, escapes=not inside, pid=pid))
+        host.exit(process.pid)
+        around_the_list(host, after=leave)
+
+    def leave() -> None:
+        host.go_on(10_000)
+        started.append(host.fork(started[0].pid, escapes=True))
+        host.lingering.append(started[0])
+        host.exit(started[0].pid)
+
+    assert not driver.is_drained(process)
+    during(host, "WaitForSingleObject", arrive)
+    assert not driver.is_drained(process)
+    assert driver.jobs._scopes[process.cgroup_path].breach is None
+    worker, escaped = started
+    assert worker in host.handles.values()
+    host.fail["NtQuerySystemInformation"] = 0xC0000001
+    with pytest.raises(DriverError):
+        driver.is_drained(process)
+    assert worker not in host.handles.values()
+    host.fail.clear()
+    assert not driver.is_drained(process)
+    host.lingering.clear()
+    for _ in range(3):
+        assert not driver.is_drained(process)
+    assert escaped.exit_code is None
+
+
 @pytest.mark.parametrize("reused", ["after the list", "but the list fails", "before the list"])
 def test_a_guest_whose_parent_got_the_pid_of_a_ghost_vouches_for_nobody(
     host: FakeWindows, driver: WindowsProcessDriver, reused: str
@@ -4213,7 +4325,7 @@ class Race:
         self.steps = list(steps)
         self.wait = self.steps[0][0] if self.steps else 0
         self.lost = self.escaped = self.reused = self.veiled = self.muted = self.nudged = False
-        self.hushed = self.lingers = False
+        self.hushed = self.lingers = self.blinded = False
         self.unreported = False
         self.joined_unreported: set[FakeProcess] = set()
         self.ended_unreported: set[int] = set()
@@ -4229,9 +4341,13 @@ class Race:
             getattr(self, kind)(name, index, flag)
             self.wait = self.steps[0][0] if self.steps else 0
         self.wait -= 1
-        if name == "NtQuerySystemInformation" and name not in self.host.fail:
-            alive = (p for p in self.host.processes.values() if p.exit_code is None)
-            self.listed.update(alive)
+        if name == "NtQuerySystemInformation":
+            if self.blinded:
+                self.host.fail[name] = 0xC0000001
+                self.blinded = False
+            if name not in self.host.fail:
+                alive = (p for p in self.host.processes.values() if p.exit_code is None)
+                self.listed.update(alive)
 
     def untouchable(self) -> list[Any]:
         """The strangers, and what one had started that was put into the job afterwards.
@@ -4405,6 +4521,10 @@ class Race:
     def fault(self, name: str, _index: int, _flag: bool) -> None:
         self.host.fail[name] = 0xC0000001 if name.startswith("Nt") else 31
 
+    def blind(self, _name: str, _index: int, _flag: bool) -> None:
+        """The next list of all processes cannot be taken."""
+        self.blinded = True
+
     def tie(self, _name: str, _index: int, _flag: bool) -> None:
         self.host.same_tick = True
 
@@ -4490,6 +4610,52 @@ def test_no_interleaving_releases_a_running_scope_or_touches_a_stranger(
         assert race.driver.is_drained(race.process)
         race.driver.finalize(race.process)
         assert not race.host.open_handles()
+
+
+FORGETFUL_STEP = st.tuples(
+    st.sampled_from([0, 0, 0, 1, 2, 5, 9, 20]),
+    st.sampled_from(
+        [
+            "fork",
+            "fork",
+            "escape",
+            "escape",
+            "end",
+            "end",
+            "end",
+            "stranger",
+            "fault",
+            "blind",
+            "blind",
+            "linger",
+            "enlist",
+            "swap",
+            "intrude",
+            "twin",
+        ]
+    ),
+    st.integers(0, 5),
+    st.sampled_from([True, True, False]),
+)
+
+
+@settings(max_examples=400, deadline=None)
+@given(steps=st.lists(FORGETFUL_STEP, min_size=5, max_size=30), kill=st.booleans())
+def test_no_interleaving_releases_a_running_scope_that_let_go_of_processes(
+    steps: list[tuple[int, str, int, bool]], kill: bool
+) -> None:
+    """Every look that fails lets go of all that have ended (see ``JobScope._shed``)."""
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr("ballastd.probes.windows_scope._SPARE", -1)
+        race = Race(steps)
+        for _ in range(6):
+            if race.look() is ScopeState.RELEASED and not race.lost:
+                assert race.pick(race.ours, 0) is None
+            if kill:
+                with suppress(DriverError):
+                    race.driver.kill(race.process)
+            assert not any(race.inside(p) for p in race.untouchable())
+            assert all(p.exit_code in (None, 0) for p in race.untouchable())
 
 
 class FairRace(Race):
