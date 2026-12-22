@@ -22,7 +22,12 @@ them are treated as security bugs:
   configured bearer tokens is refused at startup (`ensure_bind_allowed`, exit 2).
 - **Scoped bearer tokens:** tokens must be at least 16 characters, are compared
   with `hmac.compare_digest`, and `mutate` strictly implies `read`. Auth runs
-  before request body parsing on all routes except `GET /health`.
+  before request body parsing on all routes except `GET /health` and the static
+  files of the web GUI (`/ui`, `/ui/assets/*`).
+- **Web GUI:** its files are identical for every caller and never contain a token.
+  They are sent with a Content-Security-Policy that allows only the daemon's own
+  scripts and styles and forbids framing. The browser keeps the token in
+  `sessionStorage` only.
 - **No state changes from web pages:** every method but `GET`, `HEAD` and `OPTIONS`
   is refused (403) if its `Origin` is not a loopback host, with or without tokens.
   Without tokens a non-loopback `Host` over TCP is refused as well (DNS

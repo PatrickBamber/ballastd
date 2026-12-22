@@ -2,7 +2,7 @@
 
 > Agent-first local AI resource manager for one Linux host. Admits, leases, evicts and verifies release of memory-heavy workloads (models, speech services) across unified-memory and discrete-GPU pools, so agents can start and switch workloads without OOM kills or thrashing.
 
-Interfaces: `ballast` CLI (also installed as `ballastd`), loopback HTTP API (default http://127.0.0.1:7433, optional Unix socket), and an MCP server (stdio via `ballast mcp`, streamable HTTP at `/mcp`). Requests with unknown fields are rejected (HTTP 422). Non-loopback binds require bearer tokens (`read` / `mutate` scopes).
+Interfaces: `ballast` CLI (also installed as `ballastd`), loopback HTTP API (default http://127.0.0.1:7433, optional Unix socket), a web GUI for people at `/ui`, and an MCP server (stdio via `ballast mcp`, streamable HTTP at `/mcp`). Requests with unknown fields are rejected (HTTP 422). Non-loopback binds require bearer tokens (`read` / `mutate` scopes).
 
 ## Install (Linux, cgroup v2, Python 3.11+)
 
