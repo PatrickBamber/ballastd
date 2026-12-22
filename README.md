@@ -263,8 +263,9 @@ startup stops for manual scope inspection.
 The authenticated `GET /doctor` endpoint and MCP `doctor` tool inspect the daemon
 host. The CLI `ballast doctor` checks the local host.
 
-Agents: start with [AGENTS.md](AGENTS.md) or [llms.txt](llms.txt).
-Verification: [docs/verify-ballastd.md](docs/verify-ballastd.md).
+Agents: start with [AGENTS.md](https://github.com/PatrickBamber/ballastd/blob/main/AGENTS.md) or [llms.txt](https://github.com/PatrickBamber/ballastd/blob/main/llms.txt).
+Verification: [docs/verify-ballastd.md](https://github.com/PatrickBamber/ballastd/blob/main/docs/verify-ballastd.md).
+Claude Code, Codex and ChatGPT plugins: [docs/PLUGINS.md](https://github.com/PatrickBamber/ballastd/blob/main/docs/PLUGINS.md).
 
 ## Memory accounting
 
@@ -340,7 +341,7 @@ gets the same path or PID isn't credited.
 
 ## Scope
 
-See [SCOPE.md](SCOPE.md) for v0.2.0 boundaries and non-goals.
+See [SCOPE.md](https://github.com/PatrickBamber/ballastd/blob/main/SCOPE.md) for v0.2.0 boundaries and non-goals.
 
 ## Development
 
@@ -354,6 +355,7 @@ python3 -m venv .venv
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
 .venv/bin/mypy                   # strict
+python3 scripts/check_release_package.py   # build, inspect and test-install wheel + sdist (needs uv)
 ```
 
 Set `HYPOTHESIS_PROFILE=ci` for a longer property-test run.
@@ -383,4 +385,4 @@ Source layout (`src/ballastd/`):
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](https://github.com/PatrickBamber/ballastd/blob/main/LICENSE).
