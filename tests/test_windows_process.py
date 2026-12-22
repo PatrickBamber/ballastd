@@ -1282,13 +1282,115 @@ def test_a_scope_that_could_not_be_closed_completely_can_be_removed_later(
     assert not host.workload_jobs()
 
 
+@pytest.mark.parametrize("last", [False, True])
+def test_a_stray_that_may_not_be_opened_is_not_taken_for_the_process_whose_pid_it_got(
+    host: FakeWindows, driver: WindowsProcessDriver, last: bool
+) -> None:
+    """Its parent ends before the list is taken, so no later look would find it."""
+    process = driver.launch("w1", SPEC)
+    parent = host.processes[process.pid] if last else host.fork(process.pid)
+    assert not driver.is_drained(process)
+    strays: list[Any] = []
+
+    def reuse() -> None:
+        worker = host.fork(parent.pid)
+        host.vanish(worker.pid)
+        strays.append(host.fork(parent.pid, pid=worker.pid, escapes=True, denied=True))
+        host.exit(parent.pid)
+
+    during(host, "QueryInformationJobObject", reuse, nth=3)
+    assert not driver.is_drained(process)
+    if not last:
+        host.exit(process.pid)
+    breached(driver, process)
+    assert strays[0].exit_code is None
+
+
+@pytest.mark.parametrize("ends", [False, True])
+def test_a_notice_that_arrives_while_a_list_is_judged_is_followed_up_on_that_list(
+    host: FakeWindows, driver: WindowsProcessDriver, ends: bool
+) -> None:
+    process = driver.launch("w1", SPEC)
+    port = host.jobs[job_name(process.cgroup_path)].port
+    assert port is not None
+    worker = host.fork(process.pid)
+    child = host.fork(worker.pid, escapes=True)
+    host.vanish(worker.pid)
+    if ends:
+        host.exit(process.pid)
+    port.queue.clear()
+
+    def deliver() -> None:
+        port.queue.append((6, process.pid))
+        during(
+            host,
+            "GetQueuedCompletionStatus",
+            lambda: port.queue.append((6, worker.pid)),
+            nth=2,
+        )
+
+    around_the_list(host, after=deliver)
+    assert not driver.is_drained(process)
+    if not ends:
+        host.exit(process.pid)
+    breached(driver, process)
+    assert child.exit_code is None
+
+
+@pytest.mark.parametrize(
+    ("step", "nth"),
+    [
+        ("SetInformationJobObject", 1),
+        ("CreateIoCompletionPort", 1),
+        ("SetInformationJobObject", 2),
+    ],
+)
+def test_a_job_that_could_neither_be_set_up_nor_closed_does_not_keep_its_name(
+    host: FakeWindows, driver: WindowsProcessDriver, step: str, nth: int
+) -> None:
+    driver.jobs.guard()
+    during(host, step, lambda: host.fail.update({step: 8, "CloseHandle": 6}), nth)
+    with pytest.raises(LaunchRejected, match="error 8"):
+        driver.launch("w1", SPEC)
+    assert host.workload_jobs()
+    host.fail.clear()
+    healthy(host, driver, driver.launch("w1", SPEC))
+    assert not host.workload_jobs()
+
+
+def test_a_scope_whose_removal_failed_can_be_created_again(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def popen(*_args: Any, **_kwargs: Any) -> Any:
+        host.fail["CloseHandle"] = 6
+        raise FileNotFoundError("missing")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(driver, "popen", popen)
+        with pytest.raises(DriverError, match="error 6"):
+            driver.launch("w1", SPEC)
+    host.fail.clear()
+    healthy(host, driver, driver.launch("w1", SPEC))
+
+
+def test_a_handle_nobody_owns_is_closed_as_soon_as_possible(host: FakeWindows) -> None:
+    process = host.spawn(parent=4)
+    host.fail["CloseHandle"] = 6
+    with host.api.process(process.pid) as opened:
+        assert opened is not None
+    assert host.open_handles() == [opened]
+    host.fail.clear()
+    assert host.api.open_job("missing") is None
+    assert not host.open_handles()
+
+
 class Race:
     """Random processes that come and go before any library call, and what is true of them.
 
     ``lost`` is set by the one thing no process list can show: an escaped process that
     started another one and ended without ever being listed. PIDs are reused at any time,
-    by the workload and by strangers, processes can be as old as their parents, and any
-    call can fail; that excuses nothing.
+    by the workload and by strangers, processes can be as old as their parents, those
+    outside the job can be closed to us, and any call can fail; that excuses nothing.
     """
 
     def __init__(self, steps: list[tuple[int, str, int, bool]]) -> None:
@@ -1304,7 +1406,7 @@ class Race:
         self.parents: set[tuple[int, int]] = set()
         self.steps = list(steps)
         self.wait = self.steps[0][0] if self.steps else 0
-        self.lost = self.escaped = self.reused = False
+        self.lost = self.escaped = self.reused = self.veiled = False
 
     def inside(self, process: Any) -> bool:
         job = self.host.jobs[job_name(self.process.cgroup_path)]
@@ -1333,7 +1435,10 @@ class Race:
         self.reused |= pid is not None
         self.parents.add((parent.pid, parent.created))
         inside = self.inside(parent)
-        group.append(self.host.fork(parent.pid, escapes=escapes, pid=pid))
+        outside = escapes or not inside
+        child = self.host.fork(parent.pid, escapes=escapes, pid=pid, denied=self.veiled and outside)
+        self.veiled = False
+        group.append(child)
         self.escaped |= inside and escapes
 
     def fork(self, _name: str, index: int, reuse: bool) -> None:
@@ -1363,6 +1468,9 @@ class Race:
     def tie(self, _name: str, _index: int, _flag: bool) -> None:
         self.host.same_tick = True
 
+    def veil(self, _name: str, _index: int, _flag: bool) -> None:
+        self.veiled = True
+
     def look(self) -> ScopeState | None:
         self.host.meanwhile = self.before
         try:
@@ -1376,7 +1484,9 @@ class Race:
 
 STEP = st.tuples(
     st.sampled_from([0, 0, 0, 1, 2, 5, 9]),
-    st.sampled_from(["fork", "fork", "escape", "end", "end", "end", "stranger", "fault", "tie"]),
+    st.sampled_from(
+        ["fork", "fork", "escape", "end", "end", "end", "stranger", "fault", "tie", "veil"]
+    ),
     st.integers(0, 5),
     st.booleans(),
 )
