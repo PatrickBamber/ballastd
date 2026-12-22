@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "ballastd": {
+      "type": "stdio",
+      "command": "ballast",
+      "args": ["mcp", "--transport", "stdio"],
+      "env": {
+        "BALLAST_URL": "${BALLASTD_URL:-}",
+        "BALLASTD_TOKEN": "${BALLASTD_TOKEN:-}"
+      }
+    }
+  }
+}

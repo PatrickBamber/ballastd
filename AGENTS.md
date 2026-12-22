@@ -11,6 +11,7 @@ memory pools. CLI: `ballast`. Python ≥ 3.11, MIT.
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 .venv/bin/mypy src tests             # strict
 python3 scripts/check_hygiene.py     # tracked-file OSS hygiene scan
+python3 scripts/check_release_package.py   # build wheel + sdist, inspect, install in a clean venv; never uploads
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--env-file F]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
 ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [--cgroup P | --pid N] [--no-scope] [-- CMD…]
@@ -154,6 +155,10 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | `renew_reservation` | mutate | `reservation_id`, `owner`, `ttl_s?` |
 | `release_reservation` | mutate | `reservation_id`, `owner` |
 | `drain` | mutate | `close?` |
+
+Plugins (`plugins/claude-code`, `plugins/chatgpt`; install: `docs/PLUGINS.md`) wrap this server.
+Their versions follow `ballastd.__version__`; the JSON tool calls in each `SKILL.md` are validated
+against the tool schemas by `tests/test_plugins.py`. Codex loads the portable `mcp.json`, not `.mcp.json`.
 
 Agents: `plan_workload` before `acquire_lease`; always `release_lease` when done.
 For work ballastd does not launch, `reserve_memory` (with its `cgroup` or `pid` if known)

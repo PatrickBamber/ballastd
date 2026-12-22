@@ -1,0 +1,19 @@
+{
+  "name": "ballastd",
+  "displayName": "ballastd",
+  "version": "0.2.0",
+  "description": "Check memory headroom, plan admission, and hold leases or reservations for heavy local AI workloads through the ballastd daemon.",
+  "author": {
+    "name": "ballastd contributors",
+    "url": "https://github.com/PatrickBamber/ballastd"
+  },
+  "homepage": "https://github.com/PatrickBamber/ballastd",
+  "repository": "https://github.com/PatrickBamber/ballastd",
+  "license": "MIT",
+  "keywords": ["memory", "gpu", "vram", "unified-memory", "local-ai", "resource-manager", "mcp"],
+  "icon": "./.claude-plugin/icon.png",
+  "network": {
+    "hosts": ["127.0.0.1"]
+  },
+  "skills": "./skills/"
+}
