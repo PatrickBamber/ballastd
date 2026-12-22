@@ -200,9 +200,16 @@ def _resolve_client(
     *,
     as_json: bool = False,
     config_dir: Path | None = None,
+    token_env: str | None = None,
 ) -> BallastClient:
     conn = resolve_connection(
-        role, url=url, uds=uds, token=token, warn=_warn, config_dir=config_dir
+        role,
+        url=url,
+        uds=uds,
+        token=token,
+        token_env=token_env,
+        warn=_warn,
+        config_dir=config_dir,
     )
     return _make_client(conn.url, conn.uds, conn.token, timeout, as_json=as_json)
 
@@ -1682,7 +1689,8 @@ def calibrate(
     "--token-env",
     default=None,
     help="Read the daemon bearer token from this env var instead (overrides --token; "
-    "if it is unset or empty, the usual mutate-role resolution applies).",
+    "if it is unset or empty, the usual mutate-role resolution applies, except that a name "
+    "of your own never gives the tokens of other variables to another daemon).",
 )
 @click.option(
     "--host", default="127.0.0.1", show_default=True, help="streamable-http bind address."
@@ -1711,11 +1719,9 @@ def mcp(
     """
     if click.get_current_context().invoked_subcommand is not None:
         return  # e.g. `mcp config`: needs no daemon client
-    if token_env is not None:
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", token_env) is None:
-            _fail(EXIT_INVALID, "invalid_argument", f"invalid --token-env {token_env!r}")
-        token = os.environ.get(token_env) or token
-    client = _resolve_client("mutate", url, uds, token, timeout)
+    if token_env is not None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", token_env) is None:
+        _fail(EXIT_INVALID, "invalid_argument", f"invalid --token-env {token_env!r}")
+    client = _resolve_client("mutate", url, uds, token, timeout, token_env=token_env)
     from ballastd.mcp.backends import RemoteBackend  # noqa: PLC0415
     from ballastd.mcp.server import McpServer  # noqa: PLC0415
     from ballastd.mcp.transports import create_mcp_app, run_stdio  # noqa: PLC0415

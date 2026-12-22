@@ -616,6 +616,7 @@ class TestReservations:
         assert host.held("ram", target) == GIB
 
 
+@pytest.mark.linux
 def test_the_daemon_wires_amd_usage(tmp_path: Path) -> None:
     config = DaemonConfig.model_validate(
         {"state_dir": str(tmp_path / "state"), "topology": SPLIT.model_dump(mode="json")}

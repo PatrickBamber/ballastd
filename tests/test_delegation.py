@@ -302,6 +302,7 @@ def test_prepare_reports_write_failure(tmp_path: Path) -> None:
         prepare_delegated_subtree(resolved, tmp_path / "absent", pid=1)
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_resolve_config_cgroups(roots: tuple[Path, Path], tmp_path: Path) -> None:
     proc, cg = roots
     cfg = auto_config(tmp_path)
@@ -329,6 +330,7 @@ def _delegation(report_checks: object) -> tuple[CheckStatus, str]:
     return check.status, check.detail
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_doctor_auto_predicts_user_service_with_zero_warnings(
     roots: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -345,6 +347,7 @@ def test_doctor_auto_predicts_user_service_with_zero_warnings(
     assert f"{SERVICE}/workloads" in detail
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_doctor_auto_checks_running_service(roots: tuple[Path, Path], tmp_path: Path) -> None:
     proc, cg = roots
     cgroup_dir(cg, SERVICE)
@@ -373,6 +376,7 @@ def test_doctor_auto_checks_running_service(roots: tuple[Path, Path], tmp_path: 
     assert "memory controller" in detail
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_doctor_auto_inside_the_daemon(roots: tuple[Path, Path], tmp_path: Path) -> None:
     """``GET /doctor`` runs in the daemon itself, in the supervisor leaf."""
     proc, cg = roots
@@ -395,6 +399,7 @@ def test_doctor_auto_inside_the_daemon(roots: tuple[Path, Path], tmp_path: Path)
     assert status is CheckStatus.WARN
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_doctor_auto_without_user_manager_warns(roots: tuple[Path, Path], tmp_path: Path) -> None:
     proc, cg = roots
     status, detail = _delegation(
@@ -422,6 +427,7 @@ def test_doctor_auto_without_user_manager_warns(roots: tuple[Path, Path], tmp_pa
     assert "auto:" in detail
 
 
+@pytest.mark.usefixtures("simulated_linux")
 @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
 def test_doctor_auto_service_not_writable(roots: tuple[Path, Path], tmp_path: Path) -> None:
     proc, cg = roots
@@ -443,6 +449,7 @@ def test_doctor_auto_service_not_writable(roots: tuple[Path, Path], tmp_path: Pa
     assert "Delegate=yes" in detail
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_doctor_auto_root_without_system_slice_warns(
     roots: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -465,6 +472,7 @@ def test_doctor_auto_root_without_system_slice_warns(
     assert "/system.slice/ballastd.service/workloads" in detail
 
 
+@pytest.mark.usefixtures("simulated_linux")
 @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
 def test_non_writable_user_slice_is_not_delegation(
     roots: tuple[Path, Path], tmp_path: Path
@@ -491,6 +499,7 @@ def test_non_writable_user_slice_is_not_delegation(
     assert user_delegation_available(cg, UID)
 
 
+@pytest.mark.usefixtures("simulated_linux")
 @pytest.mark.parametrize("inside", [False, True])
 def test_doctor_auto_flags_unusable_workloads_child(
     roots: tuple[Path, Path], tmp_path: Path, inside: bool
@@ -513,6 +522,7 @@ def test_doctor_auto_flags_unusable_workloads_child(
     assert "workloads has member processes" in detail
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_doctor_cli_reads_config_from_env(
     roots: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -533,6 +543,7 @@ def test_doctor_cli_reads_config_from_env(
 # -- init ----------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_init_detect_emits_auto_when_user_delegation_exists(
     roots: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -567,6 +578,7 @@ def test_render_config_explicit_parent() -> None:
 # -- serve ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("simulated_linux")
 def test_serve_refuses_unresolvable_auto(
     roots: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

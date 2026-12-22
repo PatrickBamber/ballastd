@@ -268,5 +268,23 @@ def test_cli_mcp_reads_custom_token_env(monkeypatch: pytest.MonkeyPatch) -> None
         CliRunner().invoke(main, ["mcp", "--token-env", "MY_TOKEN"], env=no_tokens).exit_code == 0
     )
     assert tokens == ["m" * 16, "d" * 16, "d" * 16, None]
+    tokens.clear()
+    elsewhere = ["mcp", "--url", "https://ballast.example.com", "--token-env"]
+    everything = {
+        "BALLAST_TOKEN": "a" * 16,
+        "BALLASTD_TOKEN": "b" * 16,
+        "BALLASTD_MUTATE_TOKEN": "c" * 16,
+    }
+    unset = CliRunner().invoke(main, [*elsewhere, "MY_TOKEN"], env=everything)
+    assert unset.exit_code == 0
+    assert "MY_TOKEN is not set" in unset.stderr
+    for args, extra in (
+        (["MY_TOKEN"], {"MY_TOKEN": "m" * 16}),
+        (["MY_TOKEN", "--token", "t" * 16], {}),
+        (["BALLASTD_TOKEN"], {"BALLASTD_TOKEN": ""}),
+    ):
+        done = CliRunner().invoke(main, [*elsewhere, *args], env=everything | extra)
+        assert done.exit_code == 0
+    assert tokens == [None, "m" * 16, "t" * 16, "a" * 16]
     bad = CliRunner().invoke(main, ["mcp", "--token-env", "1BAD"])
     assert bad.exit_code == EXIT_INVALID

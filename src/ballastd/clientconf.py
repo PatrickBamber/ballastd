@@ -32,6 +32,11 @@ lists contribute their first entry)
    malformed file is ignored with a warning that never contains a value, and
    unrelated keys in it are skipped without being named.
 
+``ballast mcp --token-env NAME`` puts the variable ``NAME`` before all of these. If it is
+empty, they apply as usual, unless ``NAME`` is one of its own (none of the above) and the
+endpoint may be any host. It then stands for the token of that daemon, and the others may
+belong to another one: only ``--token`` is still used.
+
 The defaults only ever come from the invoking user's own config directory, so
 ``sudo`` or a shared host never hands one user's token to another. This module
 is importable on every OS; the env file is POSIX-only and skipped elsewhere.
@@ -166,13 +171,14 @@ def resolve_connection(
     url: str | None = None,
     uds: str | None = None,
     token: str | None = None,
+    token_env: str | None = None,
     environ: Mapping[str, str] | None = None,
     config_dir: Path | None = None,
     warn: Callable[[str], None] = lambda _: None,
 ) -> Connection:
     """Resolve the daemon endpoint and bearer token (see the module docstring).
 
-    ``url``/``uds``/``token`` are the explicit flags (``None`` when not given).
+    ``url``/``uds``/``token``/``token_env`` are the explicit flags (``None`` when not given).
     ``config_dir`` defaults to :func:`user_config_dir`.
     """
     environ = os.environ if environ is None else environ
@@ -181,7 +187,10 @@ def resolve_connection(
     # The env file holds the tokens of the daemon this directory configures: use it only
     # for that daemon, never for an endpoint the caller pointed somewhere else.
     local = source in (str(directory / CONFIG_FILENAME), "default")
-    chosen, token_source = _resolve_token(role, token, environ, directory if local else None, warn)
+    named = {} if token_env is None else {token_env: environ.get(token_env)}
+    chosen, token_source = _resolve_token(
+        role, {**named, "--token": token}, environ, directory if local else None, warn
+    )
     return Connection(
         url=endpoint_url,
         uds=endpoint_uds,
@@ -215,23 +224,28 @@ def _resolve_endpoint(
 
 def _resolve_token(
     role: Role,
-    token: str | None,
+    flags: Mapping[str, str | None],
     environ: Mapping[str, str],
     directory: Path | None,
     warn: Callable[[str], None],
 ) -> tuple[str | None, str | None]:
-    """``(token, source)``: flag, then environment, then ``directory``'s env file (if any)."""
-    if (explicit := _first_token(token)) is not None:
-        return explicit, "--token"
+    """``(token, source)``: flags, then environment, then ``directory``'s env file (if any).
+
+    ``flags`` has the token for ``--token``, and that of the variable ``--token-env`` names.
+    """
     names = (*CLIENT_TOKEN_ENV, *role_token_vars(role))
-    for name in names:
-        if value := _first_token(environ.get(name)):
-            return value, name
+    own = flags.keys() - {"--token", *names} if directory is None else set()
+    others = {} if own else {name: environ.get(name) for name in names}
+    for source, value in (*flags.items(), *others.items()):
+        if chosen := _first_token(value):
+            return chosen, source
+    for name in own:
+        warn(f"{name} is not set: no token is sent")
     if directory is None:
         return None, None
     env_path = directory / ENV_FILENAME
     loaded = _env_file_tokens(env_path, warn)
     for name in names:
-        if value := _first_token(loaded.get(name)):
-            return value, f"{env_path}:{name}"
+        if chosen := _first_token(loaded.get(name)):
+            return chosen, f"{env_path}:{name}"
     return None, None

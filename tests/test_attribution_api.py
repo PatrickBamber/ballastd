@@ -198,6 +198,7 @@ def test_attribution_needs_the_mutate_scope(tmp_path: Path) -> None:
     run_app(tmp_path, scenario, auth=AuthConfig.from_tokens(read=[READ], mutate=[MUTATE]))
 
 
+@pytest.mark.linux
 def test_process_daemon_measures_unified_memory(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     config = config.model_copy(
@@ -540,6 +541,7 @@ def test_signal_while_probing_reserves_nothing(
 def test_command_never_starts_after_the_reservation_is_lost(
     stub: Stub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(cli_module, "_local_boot_id", lambda: BOOT)
     _reserve_routes(stub)
     error = {"code": "reservation_expired", "message": "gone", "details": None}
     stub.routes[("POST", "/reservations/rsv-1/renew")] = (410, {"error": error})

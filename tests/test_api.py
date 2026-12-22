@@ -460,6 +460,7 @@ def test_mcp_http(tmp_path: Path) -> None:
     run_app(tmp_path, scenario, auth=AuthConfig.from_tokens(read=[READ], mutate=[MUTATE]))
 
 
+@pytest.mark.linux
 def test_openapi_and_production_wiring(tmp_path: Path) -> None:
     cfg = make_config(tmp_path)
     spec = create_app(ServerSettings(config=cfg, driver="fake")).openapi()
@@ -526,12 +527,12 @@ def test_exclusive_runtime_and_background_health(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
-def test_socket_replacement_survives_cleanup(tmp_path: Path) -> None:
+def test_socket_replacement_survives_cleanup(tmp_path: Path, short_path: Path) -> None:
     import socket  # noqa: PLC0415
 
     from ballastd.api.server import bind_sockets  # noqa: PLC0415
 
-    path = tmp_path / "service.sock"
+    path = short_path / "service.sock"
     settings = ServerSettings(config=make_config(tmp_path), driver="fake", uds=path, tcp=False)
     bound = bind_sockets(settings)
     with socket.socket(socket.AF_UNIX) as replacement:
@@ -542,6 +543,36 @@ def test_socket_replacement_survives_cleanup(tmp_path: Path) -> None:
         with pytest.raises(ConfigError):
             bind_sockets(settings)
         assert path.is_socket()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets")
+def test_a_socket_left_over_on_macos_is_replaced_unless_it_may_be_in_use(
+    tmp_path: Path, short_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """There is no ``/proc/net/unix`` there. A daemon that crashed leaves its socket."""
+    import socket  # noqa: PLC0415
+
+    from ballastd.api import server  # noqa: PLC0415
+    from ballastd.errors import ProbeError  # noqa: PLC0415
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    path = short_path / "service.sock"
+    settings = ServerSettings(config=make_config(tmp_path), driver="fake", uds=path, tcp=False)
+    with socket.socket(socket.AF_UNIX) as crashed:
+        crashed.bind(str(path))
+
+    def unknown() -> frozenset[str]:
+        raise ProbeError("netstat failed")
+
+    monkeypatch.setattr(server, "read_unix_sockets", unknown)
+    with pytest.raises(ConfigError, match="cannot tell"):
+        server.bind_sockets(settings)
+    monkeypatch.setattr(server, "read_unix_sockets", lambda: frozenset({str(path)}))
+    with pytest.raises(ConfigError, match="already bound"):
+        server.bind_sockets(settings)
+    assert path.is_socket()
+    monkeypatch.setattr(server, "read_unix_sockets", lambda: frozenset({f"{path}2"}))
+    server.bind_sockets(settings).close()
 
 
 def test_failed_sweep_cannot_recommend_acquisition(
