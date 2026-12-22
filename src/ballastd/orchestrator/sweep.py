@@ -29,8 +29,16 @@ from ballastd.probes.protocol import (
     TargetProbe,
     WorkloadUsageProbe,
 )
-from ballastd.probes.usage import CgroupOf, SharedGpuReading, SharedGpuUsage, in_scope
-from ballastd.reservation import CgroupTarget
+from ballastd.probes.usage import (
+    AmdGpuReading,
+    AmdGpuUsage,
+    CgroupOf,
+    SharedGpuReading,
+    SharedGpuUsage,
+    credited,
+    in_scope,
+)
+from ballastd.reservation import CgroupTarget, PidTarget
 from ballastd.strict import FrozenDict
 from ballastd.topology import (
     DomainId,
@@ -127,8 +135,13 @@ class ProbeSweepSource:
       other read failure fails the whole sweep (fail closed).
     * Device usage (with ``gpu_processes`` and ``cgroup_of``): each process's
       memory on a VRAM-pool GPU is attributed to the workload whose cgroup
-      contains it, in that pool. Platforms without per-process telemetry
-      (AMD) report no device usage; the charge then stays fully reserved.
+      contains it, in that pool.
+    * AMD GPUs (with ``amd_gpus``): VRAM the same way, but memory that cannot be
+      measured is left out (its charge stays held) instead of failing the sweep.
+      GTT is system RAM and belongs to the host pool. It may include pinned process
+      memory the cgroup is charged for as well, and nothing tells how much, so an
+      owner's host usage is the larger of the two figures, never their sum. Figures
+      that add up to more than the card has in use are not credited at all.
     * Unified-memory GPUs (with ``shared_gpus``): what each process allocated
       through the driver comes out of system RAM but is charged to no cgroup. It
       is added in the GPU's own domain of the host pool, as far as it was held
@@ -150,6 +163,7 @@ class ProbeSweepSource:
         gpu_processes: GpuProcessProbe | None = None,
         cgroup_of: CgroupOf | None = None,
         shared_gpus: SharedGpuUsage | None = None,
+        amd_gpus: AmdGpuUsage | None = None,
         targets: TargetProbe | None = None,
     ) -> None:
         self._topology = topology
@@ -159,6 +173,7 @@ class ProbeSweepSource:
         self._gpu_processes = gpu_processes
         self._cgroup_of = cgroup_of
         self._shared_gpus = shared_gpus
+        self._amd_gpus = amd_gpus
         self._targets = targets
         # Device usage is reported in one domain of its pool; the engine maps it
         # onto whichever domain of that physical pool the workload is charged in.
@@ -169,6 +184,12 @@ class ProbeSweepSource:
                 self._device_domain[pool.id] = domains[0]
         host_pools = [p.id for p in topology.pools if p.kind is not PoolKind.VRAM]
         self._host_pool: PoolId | None = host_pools[0] if host_pools else None
+        gtt = sorted(d.id for d in topology.domains if d.kind is DomainKind.GTT)
+        self._has_gtt = bool(gtt)
+        if self._host_pool is not None:
+            hosts = [d.id for d in topology.domains if d.pool == self._host_pool]
+            if hosts:
+                self._device_domain[self._host_pool] = (gtt or hosts)[0]
 
     def read(
         self,
@@ -186,12 +207,20 @@ class ProbeSweepSource:
             usage, held = self._host_usage(workloads, holds, scopes, devices)
         self._add_shared_usage(scopes, holds, shared, usage, held)
         self._add_device_usage(scopes, holds, devices, usage, held)
-        after, _ = self._observe()
+        amd = self._read_amd(scopes, holds, devices, held)
+        after, devices_after = self._observe()
         available = {pool: min(free, after[pool]) for pool, free in before.items()}
-        if self._host_pool is not None:
-            capacity = self._topology.pool(self._host_pool).capacity_bytes
-            unused = max(0, capacity - self._used_by_workloads(usage))
-            available[self._host_pool] = min(available[self._host_pool], unused)
+        in_use = {
+            pool: max(gpu.vram_used, devices_after[pool].vram_used)
+            for pool, gpu in devices.items()
+            if gpu.vendor is GpuVendor.AMD
+        }
+        cards = {devices[pool].index: pool for pool in in_use}
+        self._add_amd_usage(amd, scopes, holds, usage, held, cards=cards, in_use=in_use)
+        for pool in in_use if self._host_pool is None else (self._host_pool, *in_use):
+            capacity = self._topology.pool(pool).capacity_bytes
+            unused = max(0, capacity - self._used_by_workloads(usage, pool))
+            available[pool] = min(available[pool], unused)
         confirmed = {rid: n for rid, n in held.items() if self._is_current(holds[rid])}
         return SweepReading(available, usage, confirmed)
 
@@ -235,8 +264,10 @@ class ProbeSweepSource:
         except ProbeError:
             return False
 
-    def _used_by_workloads(self, usage: Mapping[str, Mapping[DomainId, int]]) -> int:
-        domains = {d.id for d in self._topology.domains if d.pool == self._host_pool}
+    def _used_by_workloads(
+        self, usage: Mapping[str, Mapping[DomainId, int]], pool_id: PoolId
+    ) -> int:
+        domains = {d.id for d in self._topology.domains if d.pool == pool_id}
         return sum(n for used in usage.values() for d, n in used.items() if d in domains)
 
     def _shared_domain(self, gpu: GpuMemory) -> DomainId | None:
@@ -281,8 +312,8 @@ class ProbeSweepSource:
     ) -> dict[str, int]:
         """Host memory of every attributed reservation that can be measured now.
 
-        One in a VRAM pool starts at 0. GPU memory is added by ``_add_shared_usage``
-        and ``_add_device_usage``.
+        One in a VRAM pool starts at 0. GPU memory is added by ``_add_shared_usage``,
+        ``_add_device_usage`` and ``_add_amd_usage``.
         """
         targets = self._targets
         if not holds or targets is None:
@@ -292,7 +323,8 @@ class ProbeSweepSource:
             target = hold.target
             gpu = devices.get(hold.pool_id)
             if gpu is not None:
-                if self._gpu_processes is not None and gpu.vendor is GpuVendor.NVIDIA:
+                nvidia = gpu.vendor is GpuVendor.NVIDIA
+                if (self._gpu_processes if nvidia else self._amd_gpus) is not None:
                     held[rid] = 0  # else there is no per-process telemetry
                 continue
             try:
@@ -352,3 +384,93 @@ class ProbeSweepSource:
                 continue
             domain = self._device_domain[pool_id]
             usage[owner][domain] = usage[owner].get(domain, 0) + row.used_bytes
+
+    def _read_amd(
+        self,
+        scopes: Mapping[str, str],
+        holds: Mapping[str, AttributedHold],
+        devices: Mapping[PoolId, GpuMemory],
+        held: Mapping[str, int],
+    ) -> AmdGpuReading:
+        """AMD GPU memory of every workload and measured hold, if the topology has any."""
+        has_amd = self._has_gtt or any(g.vendor is GpuVendor.AMD for g in devices.values())
+        if self._amd_gpus is None or not has_amd:
+            return AmdGpuReading()
+        targets = [holds[rid].target for rid in held]
+        return self._amd_gpus.read(
+            [*scopes.values(), *(t.cgroup_path for t in targets if isinstance(t, CgroupTarget))],
+            [t.pid for t in targets if isinstance(t, PidTarget)],
+        )
+
+    def _add_amd_usage(
+        self,
+        reading: AmdGpuReading,
+        scopes: Mapping[str, str],
+        holds: Mapping[str, AttributedHold],
+        usage: dict[str, dict[DomainId, int]],
+        held: dict[str, int],
+        *,
+        cards: Mapping[int, PoolId],
+        in_use: Mapping[PoolId, int],
+    ) -> None:
+        """Give each process's VRAM and GTT on AMD GPUs to one owner at most.
+
+        ``cards`` maps a card index to its pool, ``in_use`` a pool to its card's used VRAM.
+        A reservation in a VRAM pool with a process that cannot be measured is
+        itself not measured.
+        """
+        of_workload: dict[PoolId, dict[str, list[tuple[int, bool]]]] = {}
+        of_hold: dict[str, list[tuple[int, bool]]] = {}
+        for process in reading.processes:
+            owner = _owner(process.group, scopes)
+            for pool_id, used in (
+                (cards.get(process.index), process.vram_bytes),
+                (self._host_pool, process.gtt_bytes),
+            ):
+                if pool_id is None:
+                    continue
+                figure = (used, process.exact)
+                if owner is not None:
+                    of_workload.setdefault(pool_id, {}).setdefault(owner, []).append(figure)
+                    continue
+                rid = _holder(process.pid, process.group, pool_id, holds, held)
+                if rid is not None:
+                    of_hold.setdefault(rid, []).append(figure)
+        for pool_id, owners in of_workload.items():
+            limit = in_use.get(pool_id, self._topology.pool(pool_id).capacity_bytes)
+            self._raise_usage(
+                usage, pool_id, {o: credited(figures) for o, figures in owners.items()}, limit
+            )
+        for rid, figures in of_hold.items():
+            held[rid] = max(held[rid], credited(figures))
+        for pid, group in reading.unmeasured.items():
+            for pool_id in in_use:
+                rid = _holder(pid, group, pool_id, holds, held)
+                if rid is not None:
+                    del held[rid]
+
+    def _raise_usage(
+        self,
+        usage: dict[str, dict[DomainId, int]],
+        pool_id: PoolId,
+        used: Mapping[str, int],
+        limit: int,
+    ) -> None:
+        """Bring each workload's usage in one pool up to ``used``, where it is lower.
+
+        If the pool's workloads would then use more than ``limit``, which is
+        impossible, some memory was reported twice. Nothing tells which, so none of
+        it is credited and the charges stay held.
+        """
+        if pool_id not in self._device_domain:
+            return
+        missing = {
+            owner: max(0, amount - self._used_by_workloads({owner: usage[owner]}, pool_id))
+            for owner, amount in used.items()
+        }
+        if self._used_by_workloads(usage, pool_id) + sum(missing.values()) > limit:
+            return
+        domain = self._device_domain[pool_id]
+        for owner, amount in missing.items():
+            if amount:
+                usage[owner][domain] = usage[owner].get(domain, 0) + amount
