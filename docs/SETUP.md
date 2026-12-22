@@ -63,13 +63,15 @@ what would happen without doing it.
 ## 3. Connect an agent
 
 ```sh
-ballast mcp config --client claude-code --no-token     # or codex, cursor, generic
+ballast mcp config --client claude-code --url http://127.0.0.1:7433 --no-token   # or codex, cursor, generic
 ```
 
-This prints an entry to paste into the client. With `--no-token` it never sends one that
-is meant for another daemon. If you set tokens (below), leave that out: the entry then
-names the environment variable `BALLASTD_TOKEN`, but never contains the token. Plugins are
-described in [PLUGINS.md](PLUGINS.md).
+This prints an entry to paste into the client. `--url` names the daemon on this machine, with
+the `port` of your file: without it the entry is for whatever `BALLAST_URL` names, such as an
+SSH tunnel to another machine. With `--no-token` it never sends a token that is meant for
+another daemon. If you set tokens (below), leave `--no-token` out: the entry then names the
+environment variable `BALLASTD_TOKEN`, but never contains the token. Plugins are described
+in [PLUGINS.md](PLUGINS.md).
 
 ## 4. Choose who can reach it
 

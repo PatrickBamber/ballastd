@@ -67,6 +67,9 @@ All must pass with zero warnings before committing. Verification runbook:
 - Every request/config/tool-argument model forbids unknown fields (HTTP 422 / MCP `isError`).
 - Never bind a non-loopback address without bearer tokens (`ensure_bind_allowed`, exit 2).
 - Tokens: ≥16 chars, compared with `hmac.compare_digest` against all tokens; `mutate` ⊇ `read`.
+- `serve --uds PATH` holds `PATH.lock`, which records the socket it made (inode, mtime). After a
+  crash only that socket is replaced; a stop removes it in `_Server.shutdown` (uvicorn then raises
+  SIGTERM again, so nothing after `serve` runs). Never decide from a list of the system that a socket is unused.
 - Memory is credited back only after *verified* release (driver + cgroup drained + fresh sweep).
 - Active reservations count against headroom everywhere (plan, lease, reservation); their
   evictions take the same pool switch locks and verified release as workloads. `drain`

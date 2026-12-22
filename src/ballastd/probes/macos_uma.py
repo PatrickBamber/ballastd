@@ -42,7 +42,6 @@ __all__ = [
     "available_bytes",
     "parse_vm_stat",
     "read_sysctl",
-    "read_unix_sockets",
     "run_tool",
 ]
 
@@ -50,7 +49,6 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 _SYSCTL = "/usr/sbin/sysctl"
 _VM_STAT = "/usr/bin/vm_stat"
-_NETSTAT = "/usr/sbin/netstat"
 _TOOL_TIMEOUT_S = 5.0
 
 TOOL_ENV = {"LC_ALL": "C", "TZ": "UTC0"}
@@ -130,14 +128,6 @@ def _output(argv: list[str], runner: Runner) -> str:
 
 def read_sysctl(name: str, runner: Runner) -> str:
     return _output([_SYSCTL, "-n", name], runner).strip()
-
-
-def read_unix_sockets(runner: Runner = subprocess.run) -> frozenset[str]:
-    """The paths of all bound Unix sockets, also of those that nobody listens on."""
-    rows = _output([_NETSTAT, "-an", "-f", "unix"], runner).splitlines()
-    if not any(row.split()[-1:] == ["Addr"] for row in rows):
-        raise ProbeError("netstat lists no Unix sockets")
-    return frozenset(row.split(maxsplit=8)[8] for row in rows if len(row.split()) > 8)
 
 
 def _positive_sysctl(name: str, runner: Runner) -> int:
