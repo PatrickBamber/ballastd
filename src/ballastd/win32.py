@@ -26,6 +26,7 @@ __all__ = [
     "Kernel32",
     "MemoryStatusEx",
     "PhysicalMemory",
+    "ProcessEntry32",
     "ProcessMemory",
     "ProcessMemoryCountersEx2",
     "ThreadEntry32",
@@ -40,6 +41,7 @@ CREATE_SUSPENDED: Final = 0x0000_0004
 
 ERROR_FILE_NOT_FOUND: Final = 2
 ERROR_ACCESS_DENIED: Final = 5
+ERROR_NO_MORE_FILES: Final = 18
 ERROR_INVALID_PARAMETER: Final = 87
 ERROR_ALREADY_EXISTS: Final = 183
 ERROR_MORE_DATA: Final = 234
@@ -56,6 +58,7 @@ PROCESS_SET_QUOTA: Final = 0x0100
 PROCESS_QUERY_LIMITED_INFORMATION: Final = 0x1000
 SYNCHRONIZE: Final = 0x0010_0000
 THREAD_SUSPEND_RESUME: Final = 0x0002
+TH32CS_SNAPPROCESS: Final = 0x0002
 TH32CS_SNAPTHREAD: Final = 0x0004
 
 WAIT_OBJECT_0: Final = 0
@@ -171,6 +174,23 @@ class ThreadEntry32(ctypes.Structure):
     ]
 
 
+class ProcessEntry32(ctypes.Structure):
+    """``PROCESSENTRY32W``; the name is declared as UTF-16 units, as Windows lays it out."""
+
+    _fields_ = [
+        ("dwSize", _DWORD),
+        ("cntUsage", _DWORD),
+        ("th32ProcessID", _DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", _DWORD),
+        ("cntThreads", _DWORD),
+        ("th32ParentProcessID", _DWORD),
+        ("pcPriClassBase", ctypes.c_int32),
+        ("dwFlags", _DWORD),
+        ("szExeFile", ctypes.c_uint16 * 260),
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class PhysicalMemory:
     total: int
@@ -217,10 +237,13 @@ _PROTOTYPES: tuple[tuple[str, Any, tuple[Any, ...]], ...] = (
     ("TerminateJobObject", _BOOL, (_HANDLE, ctypes.c_uint32)),
     ("IsProcessInJob", _BOOL, (_HANDLE, _HANDLE, _PVOID)),
     ("OpenProcess", _HANDLE, (_DWORD, _BOOL, _DWORD)),
+    ("GetCurrentProcess", _HANDLE, ()),
     ("GetProcessTimes", _BOOL, (_HANDLE, _PVOID, _PVOID, _PVOID, _PVOID)),
     ("WaitForSingleObject", _DWORD, (_HANDLE, _DWORD)),
     ("K32GetProcessMemoryInfo", _BOOL, (_HANDLE, _PVOID, _DWORD)),
     ("CreateToolhelp32Snapshot", _HANDLE, (_DWORD, _DWORD)),
+    ("Process32FirstW", _BOOL, (_HANDLE, _PVOID)),
+    ("Process32NextW", _BOOL, (_HANDLE, _PVOID)),
     ("Thread32First", _BOOL, (_HANDLE, _PVOID)),
     ("Thread32Next", _BOOL, (_HANDLE, _PVOID)),
     ("OpenThread", _HANDLE, (_DWORD, _BOOL, _DWORD)),
@@ -278,8 +301,8 @@ class Kernel32:
     def uptime_ms(self) -> int:
         return int(self._dll.GetTickCount64())
 
-    def create_job(self, name: str) -> int:
-        """A new job whose processes all die with its last handle.
+    def create_job(self, name: str | None = None) -> int:
+        """A new job (unnamed by default) whose processes all die with its last handle.
 
         Raises :class:`FileExistsError` if a job of that name already exists.
         """
@@ -359,6 +382,10 @@ class Kernel32:
         self._check(self._dll.IsProcessInJob(process, job, ctypes.byref(result)), "IsProcessInJob")
         return bool(result.value)
 
+    def current_process(self) -> int:
+        """A pseudo handle to this process; it need not be closed."""
+        return int(self._dll.GetCurrentProcess())
+
     def open_process(self, pid: int, *, manage: bool = False) -> int | None:
         """A handle to a process; ``None`` only if there is no such process.
 
@@ -419,23 +446,43 @@ class Kernel32:
         )
         return ProcessMemory(int(basic.WorkingSetSize), None)
 
-    def resume(self, pid: int) -> None:
-        """Start a process created with :data:`CREATE_SUSPENDED`."""
-        snapshot = self._dll.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+    def _snapshot(
+        self, kind: int, entry: ctypes.Structure, first: str, following: str
+    ) -> Iterator[None]:
+        """Fill ``entry`` with every process or thread of the system in turn."""
+        snapshot = self._dll.CreateToolhelp32Snapshot(kind, 0)
         if not snapshot or snapshot == INVALID_HANDLE:
             raise Win32Error("CreateToolhelp32Snapshot", self._error())
-        resumed = False
         try:
-            entry = ThreadEntry32()
-            entry.dwSize = ctypes.sizeof(entry)
-            more = self._dll.Thread32First(snapshot, ctypes.byref(entry))
+            more = getattr(self._dll, first)(snapshot, ctypes.byref(entry))
             while more:
-                if entry.th32OwnerProcessID == pid:
-                    resumed = self._resume_thread(int(entry.th32ThreadID)) or resumed
-                more = self._dll.Thread32Next(snapshot, ctypes.byref(entry))
+                yield
+                more = getattr(self._dll, following)(snapshot, ctypes.byref(entry))
+            if (code := self._error()) != ERROR_NO_MORE_FILES:
+                raise Win32Error(following, code)
         finally:
             self.close(int(snapshot))
-        if not resumed:
+
+    def process_parents(self) -> dict[int, int]:
+        """The parent PID of every process. A parent may have ended and its PID be reused."""
+        entry = ProcessEntry32()
+        entry.dwSize = ctypes.sizeof(entry)
+        return {
+            int(entry.th32ProcessID): int(entry.th32ParentProcessID)
+            for _ in self._snapshot(TH32CS_SNAPPROCESS, entry, "Process32FirstW", "Process32NextW")
+        }
+
+    def resume(self, pid: int) -> None:
+        """Start a process created with :data:`CREATE_SUSPENDED`."""
+        entry = ThreadEntry32()
+        entry.dwSize = ctypes.sizeof(entry)
+        threads = [
+            int(entry.th32ThreadID)
+            for _ in self._snapshot(TH32CS_SNAPTHREAD, entry, "Thread32First", "Thread32Next")
+            if entry.th32OwnerProcessID == pid
+        ]
+        resumed = [self._resume_thread(thread) for thread in threads]
+        if not any(resumed):
             raise Win32Error("ResumeThread", self._error())
 
     def _resume_thread(self, thread_id: int) -> bool:

@@ -7,6 +7,8 @@ from collections.abc import Iterator
 import pytest
 from hypothesis import HealthCheck, settings
 
+from ballastd import hostos
+
 LINUX_MODULES = (
     "test_attribution_api.py",
     "test_clientconf.py",
@@ -28,6 +30,17 @@ simulates Windows on a POSIX host. On Windows ``test_windows_process`` and
 ``test_windows_gpu`` run against the real system instead."""
 
 collect_ignore = list(LINUX_MODULES) if sys.platform == "win32" else []
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Skip those modules also if one is named on the command line, which overrides
+    ``collect_ignore``."""
+    if not hostos.is_windows():
+        return
+    for item in items:
+        if item.path.name in LINUX_MODULES:
+            item.add_marker(pytest.mark.skip(reason="needs or simulates on a POSIX host"))
+
 
 settings.register_profile(
     "default",

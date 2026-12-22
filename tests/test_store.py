@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import sqlite3
 import sys
@@ -446,6 +447,23 @@ class TestFailClosed:
         path = tmp_path / DB_FILENAME
         path.mkdir()
         with pytest.raises(StateStoreCorrupt):
+            StateStore.open(path)
+
+    def test_directory_that_cannot_be_opened_as_on_windows(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / DB_FILENAME
+        path.mkdir()
+
+        def denied(*_args: object, **_kwargs: object) -> int:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+        monkeypatch.setattr(os, "open", denied)
+        with pytest.raises(StateStoreCorrupt, match="not a regular file"):
+            StateStore.open(path)
+        path.rmdir()
+        path.write_bytes(b"")
+        with pytest.raises(StateStoreUnavailable):
             StateStore.open(path)
 
     @needs_file_modes
