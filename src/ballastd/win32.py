@@ -557,7 +557,7 @@ class Kernel32:
                 self.discard(handle)
 
     def now(self) -> int:
-        """The time as :meth:`created_at` counts it, but always precise."""
+        """The time as :meth:`created_at` counts it. Unlike the uptime, it can be set back."""
         time = FileTime()
         self._dll.GetSystemTimePreciseAsFileTime(ctypes.byref(time))
         return int(time.dwHighDateTime) << 32 | int(time.dwLowDateTime)

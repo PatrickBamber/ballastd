@@ -174,15 +174,18 @@ All must pass with zero warnings before committing. Verification runbook:
   the limits). It decides only from: held handles (an open handle keeps a PID from being
   reused), the job's completion port (who joined) and its list of PIDs, and one `NtQuerySystemInformation` list with
   creation times; never from the job's `TotalProcesses`. A process is assigned to a job only if its parent
-  is held, its own handle confirms parent and creation time, and it is younger than that parent (creation
-  times can be as coarse as the system clock). A child outside the job that may not be assigned (error 5),
+  is held, its own handle confirms parent and creation time, and it is provably that parent's child: the
+  parent was on the previous list (`JobScope._pinned`), or it is younger by more than the clock was set back since
+  (`_Clock`, measured against the uptime; creation times can be as coarse as the system clock). Creation times are never compared for
+  anything else that a list or a mark can order; what ran before the workload is known from a list, not by age. A child outside the job that may not be assigned (error 5),
   ended first or has an unprovable parent (also one of the same age) breaches the scope for good: it
   stays `POPULATED` and is never removed, without failing sweeps. A failed call alone never breaches;
   the process list of a failed look is judged again before a new one is taken. PIDs that joined
   and ended are `_Ghosts` (PID, until when), never bare PIDs: each is kept until a list
   taken after its end was judged. A join notice dates a ghost by the PID's present
-  holder only if it was read before that one was looked up, or while it is held. What `job_pids` names is
-  remembered with the time (`_Reported.seen`), so a later process with that PID does not pass for it. Nothing is
+  holder only if it was read before that one was looked up, or while it is held. What the job names
+  (`JobScope._ask`, the only caller of `job_pids` here) is remembered like a notice; a mark tells whether the PID's holder
+  can be a later process. Nothing is
   concluded before the port has no more to tell. Every new process on a list is inspected right after the
   list was taken (`JobScope._survey`), each behind a mark in the port (`Kernel32.mark`) that tells
   which notices came before, whenever they are read. A `_Sight` keeps what was seen and the open handle until the list
