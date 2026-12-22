@@ -2491,6 +2491,44 @@ def test_that_a_held_process_ends_says_nothing_about_earlier_ones_with_its_pid(
     assert child.exit_code is None
 
 
+def test_a_stranger_that_is_listed_again_after_it_has_ended_is_not_new(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    stranger = host.spawn(parent=4)
+    child = host.fork(stranger.pid)
+    host.vanish(stranger.pid)
+    host.fork(process.pid, pid=stranger.pid)
+    host.lingering.append(child)
+    around_the_list(host, after=lambda: host.exit(child.pid))
+    for _ in range(3):
+        assert not driver.is_drained(process)
+    healthy(host, driver, process)
+
+
+def test_an_escape_closed_to_us_is_not_forgotten_for_a_similar_process_in_the_job(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    assert not driver.is_drained(process)
+    escaped = host.fork(process.pid, escapes=True, denied=True)
+
+    def pass_on() -> None:
+        between = host.fork(escaped.pid)
+        host.fork(between.pid)
+        host.vanish(between.pid)
+        host.vanish(escaped.pid)
+        host.twin(escaped)
+
+    around_the_list(host, after=lambda: during(host, JOB_QUERY, pass_on))
+    assert not driver.is_drained(process)
+    assert host.processes[escaped.pid] in host.handles.values()
+    host.exit(escaped.pid)
+    host.exit(process.pid)
+    breached(driver, process)
+
+
 def test_a_process_that_joins_and_ends_while_a_list_is_judged_may_be_on_the_next(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:

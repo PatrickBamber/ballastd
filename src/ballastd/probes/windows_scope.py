@@ -283,10 +283,15 @@ class _Listing:
     def handles(self) -> Iterator[int]:
         return (sight.handle for sight in self.sights.values() if sight.handle is not None)
 
-    def outlived(self, entry: ProcessEntry) -> bool:
-        """Was it seen to have ended? Then one that is held now is another, however similar."""
+    def outlived(self, entry: ProcessEntry, held: bool) -> bool:
+        """Has it ended? Then one that is held now is another, however similar.
+
+        If it could not be opened, but one like it is ``held``, that is another as well.
+        """
         sight = self.sights.get(entry)
-        return sight is not None and sight.verdict == _ENDED
+        if sight is None:
+            return False
+        return sight.verdict == _ENDED or (held and isinstance(sight.verdict, Win32Error))
 
     def excuses(self, entry: ProcessEntry) -> bool:
         """May a process that has ended have been in the job, going by the port?
@@ -384,8 +389,9 @@ class JobScope:
     _dead: dict[ProcessEntry, int] = field(default_factory=dict)
     """The handles of processes that have ended, but may still be on the next list.
 
-    Windows can list a process for a moment after it has ended. As its handle pins the PID, no
-    other one can be taken for it. It is closed once a list does not show the process.
+    Windows can list a process for a moment after it has ended. As its handle, or that of
+    whoever had the PID next, pins the PID, no other one can be taken for it. It is closed
+    once a list does not show the process.
     """
     _foreign: frozenset[int] = frozenset()
     """The PIDs on it of all that were not ours by then, or not for sure."""
@@ -741,7 +747,7 @@ class JobScope:
             raise self._restless()
         kept = frozenset(entry for entry in ours if self._still_ours(listing, entry))
         self._ghosts = listing.passing
-        past = frozenset(filter(listing.outlived, listing.sights))
+        past = frozenset(e for e in listing.sights if listing.outlived(e, self._holds(e)))
         self._bury(listing)
         trusted = listing.held | (kept & listing.natives)
         self._conclude(listing.processes, listing.clock, kept, trusted, past)
@@ -759,6 +765,10 @@ class JobScope:
         for pid in listing.ended:
             member = self.members.pop(pid)
             self._keep_dead(member.entry, member.handle)
+        for entry, sight in listing.sights.items():
+            if sight.verdict == _ENDED and sight.handle is not None:
+                self._keep_dead(entry, sight.handle)
+                sight.handle = None
         for entry in listing.dead - listing.shown:
             self._retired.append(self._dead.pop(entry))
         self._retired.extend(listing.handles())
@@ -889,7 +899,7 @@ class JobScope:
 
     def _resolve(self, listing: _Listing, entry: ProcessEntry) -> None:
         """See that a descendant is in the job, or breach the scope for what was found."""
-        if self._holds(entry) and not listing.outlived(entry):
+        if self._holds(entry) and not listing.outlived(entry, held=True):
             member = self.members[entry.pid]
             if not member.inside:
                 self._contain(entry.pid, member)
