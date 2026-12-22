@@ -51,6 +51,7 @@ def test_every_snippet_parses_and_never_embeds_secrets(
     assert snippet.to_json()["content"] == snippet.content
     unauthenticated = render_snippet(client, transport, executable=EXE, token_env=None)
     assert "TOKEN" not in unauthenticated.content
+    assert ("--no-token" in unauthenticated.content) == (transport == "stdio")
     assert "--token-env" not in unauthenticated.content
     assert "Authorization" not in unauthenticated.content
 
@@ -285,6 +286,10 @@ def test_cli_mcp_reads_custom_token_env(monkeypatch: pytest.MonkeyPatch) -> None
     ):
         done = CliRunner().invoke(main, [*elsewhere, *args], env=everything | extra)
         assert done.exit_code == 0
-    assert tokens == [None, "m" * 16, "t" * 16, "a" * 16]
+    none = CliRunner().invoke(main, [*elsewhere[:-1], "--no-token"], env=everything)
+    assert none.exit_code == 0
+    assert tokens == [None, "m" * 16, "t" * 16, "a" * 16, None]
+    both = CliRunner().invoke(main, [*elsewhere, "MY_TOKEN", "--no-token"], env=everything)
+    assert both.exit_code == EXIT_INVALID
     bad = CliRunner().invoke(main, ["mcp", "--token-env", "1BAD"])
     assert bad.exit_code == EXIT_INVALID

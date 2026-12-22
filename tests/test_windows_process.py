@@ -2463,6 +2463,41 @@ def test_an_unreported_escape_is_not_forgotten_for_a_similar_process_in_the_job(
     breached(driver, process)
 
 
+@pytest.mark.parametrize("call", ["NtQueryInformationProcess", "GetProcessTimes"])
+def test_a_process_seen_to_have_ended_is_not_forgotten_if_the_next_call_fails(
+    host: FakeWindows, driver: WindowsProcessDriver, call: str
+) -> None:
+    """Or an escaped process that looks like it would be taken for the stranger it was."""
+    process = driver.launch("w1", SPEC)
+    stranger = host.spawn(parent=4)
+    assert not driver.is_drained(process)
+    started: list[Any] = []
+
+    def start() -> None:
+        host.same_tick = True
+        started.append(host.fork(stranger.pid))
+
+    def end() -> None:
+        host.exit(started[0].pid)
+        fail_once(host, call)
+
+    around_the_list(host, before=start, after=lambda: during(host, "WaitForSingleObject", end))
+    assert not driver.is_drained(process)
+    host.meanwhile = lambda _: None
+    held = started[0] in host.handles.values()
+    if held:
+        assert not driver.is_drained(process)
+    host.vanish(started[0].pid)
+    host.jobs[job_name(process.cgroup_path)].add(stranger.pid)
+    twin = host.twin(started[0], escapes=True)
+    assert identity(twin) == identity(started[0])
+    host.exit(stranger.pid)
+    host.exit(process.pid)
+    for _ in range(3):
+        assert not driver.is_drained(process) or twin.exit_code is not None
+    assert held
+
+
 def test_a_process_like_one_that_has_ended_is_not_the_parent_of_a_strangers_child(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
