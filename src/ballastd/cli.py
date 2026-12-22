@@ -58,7 +58,7 @@ from ballastd.client import (
     profile_acquire_timeout,
     quote_segment,
 )
-from ballastd.clientconf import Role, resolve_connection
+from ballastd.clientconf import Role, resolve_connection, without_other_daemon
 from ballastd.config import DaemonConfig, DriverKind, load_config, windows_problem
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
@@ -202,6 +202,7 @@ def _resolve_client(
     config_dir: Path | None = None,
     token_env: str | None = None,
     no_token: bool = False,
+    environ: Mapping[str, str] | None = None,
 ) -> BallastClient:
     conn = resolve_connection(
         role,
@@ -211,6 +212,7 @@ def _resolve_client(
         token_env=token_env,
         warn=_warn,
         config_dir=config_dir,
+        environ=environ,
     )
     chosen = None if no_token else conn.token
     return _make_client(conn.url, conn.uds, chosen, timeout, as_json=as_json)
@@ -2201,8 +2203,9 @@ def service_uninstall(
 ) -> None:
     """Stop, disable and remove the ballastd service (optionally draining it first).
 
-    --url/--uds/--token only matter with --drain; they resolve like any
-    mutating client command (see `ballast drain`).
+    --url/--uds/--token only matter with --drain, which asks the daemon that the
+    installed service's config describes. BALLAST_URL and BALLAST_UDS, and the tokens
+    set next to them, can be for another one and are ignored.
     """
     from ballastd import service as svc  # noqa: PLC0415
 
@@ -2220,6 +2223,7 @@ def service_uninstall(
             svc.uninstall_preflight(platform, scope, path)  # type: ignore[arg-type]
             # The installed daemon's own config/env file: /etc/ballastd for --scope system.
             paths = svc.service_paths(platform, scope)  # type: ignore[arg-type]
+            named = url is not None or uds is not None
             client = _resolve_client(
                 "mutate",
                 url,
@@ -2228,6 +2232,7 @@ def service_uninstall(
                 timeout,
                 as_json=as_json,
                 config_dir=paths.config.parent,
+                environ=None if named else without_other_daemon(os.environ, _warn),
             )
             drained, notes = _drain_before_uninstall(client, force=force, as_json=as_json)
         report = svc.uninstall(
