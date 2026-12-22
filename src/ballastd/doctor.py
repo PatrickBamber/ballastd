@@ -328,10 +328,10 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
         checks.append(
             DoctorCheck(
                 "platform",
-                CheckStatus.WARN,
-                "darwin: ballast works here as a client (--url / BALLAST_URL) and can serve "
-                "locally with the 'fake' driver (admission and leases only; it never launches "
-                "workloads); the 'process' and 'demo' drivers need Linux (cgroup v2, PSI, /proc)",
+                CheckStatus.OK,
+                "darwin: the 'process' driver runs workloads in process groups (ps, vm_stat); "
+                "the 'fake' driver never launches any; the 'demo' driver and docker workloads "
+                "need Linux",
             )
         )
     elif not linux:
@@ -402,14 +402,16 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
 
     options = cfg.daemon if cfg is not None else DaemonOptions()
     if not linux:
-        if cfg is not None and (system == "win32" or options.driver != "fake"):
+        served = ("process", "fake") if system == "darwin" else ()
+        docker = [w.name for w in cfg.workloads if w.launch.driver == "docker"] if cfg else []
+        if cfg is not None and options.driver not in served:
             checks.append(
                 DoctorCheck(
                     "platform_config",
                     CheckStatus.FAIL,
                     f"this config (driver {options.driver!r}) cannot be served on {system}: "
                     "run the daemon on Linux"
-                    + ("" if system == "win32" else " (only the 'fake' driver runs here)"),
+                    + (f" (drivers that run here: {', '.join(served)})" if served else ""),
                 )
             )
         elif cfg is not None:
@@ -417,9 +419,18 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
                 DoctorCheck(
                     "platform_config",
                     CheckStatus.OK,
-                    f"the 'fake' driver can be served on {system} (leases only; no launches)",
+                    f"the {options.driver!r} driver can be served on {system}"
+                    + (" (leases only; no launches)" if options.driver == "fake" else ""),
                 )
             )
+            if docker and options.driver == "process":
+                checks.append(
+                    DoctorCheck(
+                        "docker_workloads",
+                        CheckStatus.WARN,
+                        f"docker workloads cannot be launched on {system}: {', '.join(docker)}",
+                    )
+                )
     elif options.driver == "process" and options.cgroup_parent == "auto":
         checks.append(
             _check_auto_delegation(

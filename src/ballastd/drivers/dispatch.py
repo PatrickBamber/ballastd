@@ -4,8 +4,9 @@ Launch dispatches on :attr:`~ballastd.workload.LaunchSpec.driver`. Every later
 operation dispatches on the :class:`~ballastd.lease.ProcessIdentity` alone, so
 it works the same after a daemon restart as in the process that launched it:
 
-* a scope directly under the delegated parent is a native workload
-  (:class:`~ballastd.drivers.process.ProcessDriver`);
+* a scope directly under the native driver's parent is a native workload
+  (:class:`~ballastd.drivers.process.ProcessDriver` in a cgroup, or
+  :class:`~ballastd.drivers.macos_process.MacosProcessDriver` in a process group);
 * any other scope must be a docker container cgroup
   (``.../docker-<id>.scope`` or ``.../docker/<id>``) whose container carries
   the ``ballastd.workload_id`` label; its container id comes from the path.
@@ -19,6 +20,10 @@ workloads never invoke the ``docker`` CLI: it runs only to launch a docker
 workload, to handle a container cgroup, or to reclaim a launch whose kind
 this instance never saw (after a restart), and then only if the CLI is
 installed. Without it, ballastd could never have created a container.
+
+On macOS containers run in a virtual machine, where the host can neither measure
+them nor verify their release. There is no container driver there (``docker`` is
+``None``), and a docker workload is refused before anything starts.
 """
 
 from __future__ import annotations
@@ -26,26 +31,38 @@ from __future__ import annotations
 import shutil
 import threading
 from collections.abc import Callable
+from typing import Protocol
 
 from ballastd.drivers.docker import DockerDriver, container_id_of, container_name
-from ballastd.drivers.process import ProcessDriver
-from ballastd.drivers.protocol import ExitStatus
-from ballastd.errors import DriverError
+from ballastd.drivers.protocol import Driver, ExitStatus, Finalizer, ScopeOwner
+from ballastd.errors import DriverError, LaunchRejected
 from ballastd.lease import ProcessIdentity
 from ballastd.workload import LaunchSpec, WorkloadDriver
 
-__all__ = ["DispatchDriver"]
+__all__ = ["DispatchDriver", "NativeDriver"]
+
+
+class NativeDriver(Driver, Finalizer, ScopeOwner, Protocol):
+    """What launches native workloads: every scope it makes is directly under ``parent``."""
+
+    @property
+    def parent(self) -> str: ...
+
+    def stop(self, process: ProcessIdentity, grace: float = 5) -> None: ...
 
 
 class DispatchDriver:
     def __init__(
         self,
-        process: ProcessDriver,
-        docker: Callable[[str], DockerDriver],
+        process: NativeDriver,
+        docker: Callable[[str], DockerDriver] | None,
         *,
         docker_installed: Callable[[], bool] = lambda: shutil.which("docker") is not None,
     ) -> None:
-        """``docker(ref)`` builds a driver for one container, by name or full id."""
+        """``docker(ref)`` builds a driver for one container, by name or full id.
+
+        ``None``: this host cannot manage containers.
+        """
         self.process = process
         self._docker = docker
         self._docker_installed = docker_installed
@@ -62,6 +79,8 @@ class DispatchDriver:
             self._kinds[workload_id] = spec.driver
         if spec.driver == "process":
             return self.process.launch(workload_id, spec)
+        if self._docker is None:
+            raise LaunchRejected("docker workloads need a Linux host (cgroup v2)")
         identity = self._docker(container_name(workload_id)).launch(workload_id, spec)
         container_id = container_id_of(identity.cgroup_path)
         if container_id is None:  # pragma: no cover - DockerDriver.launch verified it
@@ -80,7 +99,7 @@ class DispatchDriver:
         if known is not None:
             return known
         container_id = container_id_of(process.cgroup_path)
-        if container_id is None:
+        if container_id is None or self._docker is None:
             raise DriverError(f"foreign scope {process.cgroup_path}")
         container = self._docker(container_id)
         info = container.info()
@@ -89,7 +108,7 @@ class DispatchDriver:
         with self._lock:
             return self._containers.setdefault(process, container)
 
-    def _target(self, process: ProcessIdentity) -> ProcessDriver | DockerDriver:
+    def _target(self, process: ProcessIdentity) -> NativeDriver | DockerDriver:
         return self._container(process) or self.process
 
     def request_stop(self, process: ProcessIdentity) -> None:
@@ -122,6 +141,8 @@ class DispatchDriver:
         released = True
         if kind != "docker":
             released = self.process.reclaim_scope(workload_id)
+        if self._docker is None:
+            return released
         if kind == "docker" or (kind is None and self._docker_installed()):
             with self._lock:
                 container = self._reclaimers.get(workload_id)

@@ -26,11 +26,12 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ballastd import hostos
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed
 from ballastd.config import DEFAULT_PORT, DaemonConfig, DriverKind, concrete_cgroup_parent
 from ballastd.drivers.docker import container_id_of
 from ballastd.drivers.protocol import Driver
-from ballastd.errors import BallastError
+from ballastd.errors import BallastError, ConfigError
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator import (
     Orchestrator,
@@ -47,7 +48,14 @@ from ballastd.orchestrator import (
 )
 from ballastd.orchestrator.attribution import HostAttributor, ReservationAttributor
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
-from ballastd.probes import AllGpus, CgroupV2Probe, LinuxUMAProbe, NvmlProbe, SharedGpuUsage
+from ballastd.probes import (
+    AllGpus,
+    CgroupV2Probe,
+    LinuxUMAProbe,
+    NvmlProbe,
+    ProcessGroupProbe,
+    SharedGpuUsage,
+)
 from ballastd.probes.protocol import CgroupProbe
 from ballastd.store import DB_FILENAME, StateStore
 from ballastd.store.lock import StateDirLock
@@ -60,6 +68,7 @@ __all__ = [
     "DaemonRuntime",
     "ServerSettings",
     "build_components",
+    "macos_components",
 ]
 
 log = logging.getLogger("ballastd")
@@ -79,6 +88,28 @@ class Components:
     """Reaper liveness (``None``: the driver's view)."""
     attributor: ReservationAttributor | None = None
     """Verifies reservation targets (``None``: this host cannot measure them)."""
+
+
+def macos_components(config: DaemonConfig, probe: ProcessGroupProbe | None = None) -> Components:
+    """The ``process`` driver on macOS: process groups, ``ps`` and ``vm_stat``.
+
+    There is no PSI, so no thrash guard. Reservations can be attributed to a
+    process, not to a cgroup. A VRAM pool cannot be observed and is refused.
+    """
+    from ballastd.drivers.dispatch import DispatchDriver  # noqa: PLC0415
+    from ballastd.drivers.macos_process import MacosProcessDriver  # noqa: PLC0415
+
+    if any(p.kind is PoolKind.VRAM for p in config.topology.pools):
+        raise ConfigError("macOS has no VRAM pools; run `ballast init --detect` on this host")
+    groups = probe or ProcessGroupProbe()
+    native = MacosProcessDriver(Path(config.state_dir) / "launches", probe=groups)
+    return Components(
+        DispatchDriver(native, None),
+        ProbeSweepSource(config.topology, groups.host, groups, targets=groups),
+        groups,
+        groups.host.read_boot_id(),
+        attributor=HostAttributor(groups),
+    )
 
 
 def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
@@ -101,6 +132,8 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
         host = SyntheticHost(topology, demo.is_alive)
         host.bind_boot(boot_id)
         return Components(demo, host, host, boot_id)
+    if hostos.is_macos():
+        return macos_components(config)
     from ballastd.drivers.dispatch import DispatchDriver  # noqa: PLC0415
     from ballastd.drivers.docker import DockerDriver  # noqa: PLC0415
     from ballastd.drivers.process import ProcessDriver  # noqa: PLC0415

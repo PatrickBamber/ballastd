@@ -110,6 +110,8 @@ class RefaultCounters(StrictModel):
 class GpuVendor(StrEnum):
     NVIDIA = "nvidia"
     AMD = "amd"
+    APPLE = "apple"
+    """The integrated GPU of Apple Silicon (always unified memory)."""
 
 
 class GpuMemory(StrictModel):
