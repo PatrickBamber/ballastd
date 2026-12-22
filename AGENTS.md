@@ -35,12 +35,13 @@ All must pass with zero warnings before committing. Verification runbook:
 | `ledger.py`, `lease.py`, `lifecycle.py`, `topology.py` | Pure core: headroom equation, gates, leases, state machine (mirrors `formal/BallastdLedger.tla`) |
 | `store/` | Fail-closed SQLite WAL store + forward-only migrations |
 | `orchestrator/` | Async engine (admit/evict/start/stop), planner, PSI guard, reaper, crash recovery |
-| `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, `demo`, `fake`) |
+| `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups; `demo`, `fake`) |
+| `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
-| `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`, guarded `flock`, `geteuid`) → `PlatformUnsupportedError` |
+| `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`/`require_workload_host`, guarded `flock`, `geteuid`) → `PlatformUnsupportedError` |
 | `envfile.py` | `serve --env-file`: fail-closed bearer-token file loading (POSIX) |
 | `drivers/docker.py`, `drivers/dispatch.py` | Per-workload `driver = "docker"` containers; `DispatchDriver` routes by `LaunchSpec.driver` at launch and by cgroup path afterwards (also after restart) |
 | `delegation.py` | `cgroup_parent = "auto"` → `<delegated unit cgroup>/workloads` (daemon in `supervisor` leaf) |
@@ -111,6 +112,16 @@ All must pass with zero warnings before committing. Verification runbook:
   `DispatchDriver` (a container outlives its profile's removal), but native workloads never
   invoke the docker CLI: only docker launches, container cgroups, or reclaiming an
   unknown-kind launch with the CLI installed do.
+- macOS scopes are process groups named `/ballast-pgrp/<pgid>-<leader start>`; their usage is the
+  largest member's RSS, never a sum (forks share pages), and of all PID holds only the largest is
+  credited (`targets_share_pages`). A group is gone only if `killpg(pgid, 0)` says `ESRCH`, only
+  zombies are left, its leader is a later process, or a member is in another session. `ps` failing
+  or listing nothing for an existing group is an error, never "empty".
+- A macOS group is signalled only while proven to be the workload's: unreaped leader (`anchor`),
+  leader start time, or a member seen earlier. Otherwise `GroupUnproven`: no signal, no usage,
+  charge held. The driver reaps its child only once the whole group is gone.
+  `vm_stat` inactive and purgeable pages overlap: use the larger, never both. `ps` gets one `-o` per column (BSD ps reads `-o pid=,rss=` as one column).
+  `MacosProcessDriver` stores the launch record before it releases the helper to exec argv.
 - Tests never touch host services: use `fake`/`demo` drivers, temp dirs, loopback, marker-tagged children.
 - No personal paths, LAN/VPN IPs, secrets or org names in tracked files.
 - `cgroup_parent = "auto"` is resolved (and the subtree prepared) before the runtime

@@ -24,6 +24,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from ballastd import hostos
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.errors import ConfigError
 from ballastd.lease import validate_cgroup_path
@@ -265,10 +266,15 @@ def resolve_config_cgroups(
     """Return ``config`` with ``cgroup_parent = "auto"`` resolved and prepared.
 
     Only the ``process`` driver uses cgroups; other drivers get ``config`` back
-    unchanged. Raises :class:`~ballastd.errors.ConfigError` when ``auto`` cannot
+    unchanged, and so does macOS, whose ``process`` driver contains workloads in
+    process groups. Raises :class:`~ballastd.errors.ConfigError` when ``auto`` cannot
     be resolved, so the daemon refuses to start instead of failing every launch.
     """
-    if driver != "process" or config.daemon.cgroup_parent != AUTO_CGROUP_PARENT:
+    if (
+        hostos.is_macos()
+        or driver != "process"
+        or config.daemon.cgroup_parent != AUTO_CGROUP_PARENT
+    ):
         return config
     resolved = resolve_auto(cgroup_root, proc_root, pid=pid)
     prepare_delegated_subtree(resolved, cgroup_root, pid=pid)
