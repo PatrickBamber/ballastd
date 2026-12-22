@@ -84,11 +84,10 @@ and drain. On Linux and macOS:
 umask 077
 printf 'BALLASTD_READ_TOKEN=%s\nBALLASTD_MUTATE_TOKEN=%s\n' \
   "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/.config/ballastd/ballastd.env
-ballast service install                     # Linux
-ballast service install --env-file ~/.config/ballastd/ballastd.env     # macOS
+ballast service install
 ```
 
-`ballast` on the same machine finds the file by itself. On Windows, set the two
+The service and `ballast` on the same machine find the file by themselves. On Windows, set the two
 variables in the environment of `ballast serve` instead. To replace a token, change
 the file and run the install command again. Several tokens, separated by commas, are
 accepted for each scope, so you can give each client its own and withdraw it.

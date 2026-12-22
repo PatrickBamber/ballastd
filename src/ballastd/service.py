@@ -639,7 +639,11 @@ def _check_launchd_auth(spec: ServiceSpec, euid: int, bind_host: str | None) -> 
         if bind_host is not None:
             ensure_bind_allowed(bind_host, auth)
     except ConfigError as exc:
-        hint = "" if spec.env_file is not None else " (launchd: pass --env-file with the tokens)"
+        hint = (
+            ""
+            if spec.env_file is not None
+            else " (launchd: put the tokens in ballastd.env next to the config, or pass --env-file)"
+        )
         raise ServiceError(f"{exc}{hint}", invalid=True) from None
 
 

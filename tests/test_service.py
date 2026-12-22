@@ -795,6 +795,23 @@ def test_cli_env_file_is_absolute(home: Path, monkeypatch: pytest.MonkeyPatch) -
     assert arguments[-2:] == ["--env-file", f"{home}/x.env"]
 
 
+def test_launchd_uses_the_default_token_file_once_it_exists(home: Path) -> None:
+    """Installing again without naming it must not turn token auth off."""
+    command = ["service", "print", "--platform", "launchd", "--executable", str(EXE)]
+
+    def arguments() -> list[str]:
+        printed = CliRunner().invoke(main, command)
+        assert printed.exit_code == 0, printed.output
+        words: list[str] = plistlib.loads(printed.output.encode())["ProgramArguments"]
+        return words
+
+    assert "--env-file" not in arguments()
+    tokens = home / ".config/ballastd/ballastd.env"
+    tokens.parent.mkdir(parents=True)
+    tokens.symlink_to(home / "missing")
+    assert arguments()[-2:] == ["--env-file", str(tokens)]
+
+
 def test_cli_preflight_before_config_missing(
     home: Path, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
