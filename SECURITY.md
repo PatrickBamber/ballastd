@@ -35,4 +35,7 @@ them are treated as security bugs:
 - **Fail-closed state & containment:** the daemon holds an exclusive lock on
   `state_dir`, rejects symlinked or tampered state files, verifies process
   identity (`boot_id`, `pid`, `start_time_ticks`, `cgroup_path`), and credits
-  memory back only after verified cgroup drain and a fresh probe sweep.
+  memory back only after verified cgroup drain and a fresh probe sweep. On Windows
+  the scope is a Job Object instead of a cgroup, and links are rejected, but the
+  owner and access rights of `state_dir` are not checked: keep it inside your
+  user profile.

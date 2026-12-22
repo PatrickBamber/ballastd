@@ -127,8 +127,9 @@ class ProbeSweepSource:
       other read failure fails the whole sweep (fail closed).
     * Device usage (with ``gpu_processes`` and ``cgroup_of``): each process's
       memory on a VRAM-pool GPU is attributed to the workload whose cgroup
-      contains it, in that pool. Platforms without per-process telemetry
-      (AMD) report no device usage; the charge then stays fully reserved.
+      contains it, in that pool. GPUs without per-process telemetry (vendors not in
+      ``process_vendors``: AMD on Linux) report no device usage; the charge then
+      stays fully reserved.
     * Unified-memory GPUs (with ``shared_gpus``): what each process allocated
       through the driver comes out of system RAM but is charged to no cgroup. It
       is added in the GPU's own domain of the host pool, as far as it was held
@@ -151,6 +152,7 @@ class ProbeSweepSource:
         gpus: GpuMemoryProbe | None = None,
         *,
         gpu_processes: GpuProcessProbe | None = None,
+        process_vendors: frozenset[GpuVendor] = frozenset({GpuVendor.NVIDIA}),
         cgroup_of: CgroupOf | None = None,
         shared_gpus: SharedGpuUsage | None = None,
         targets: TargetProbe | None = None,
@@ -161,6 +163,7 @@ class ProbeSweepSource:
         self._usage = usage
         self._gpus = gpus
         self._gpu_processes = gpu_processes
+        self._process_vendors = process_vendors
         self._cgroup_of = cgroup_of
         self._shared_gpus = shared_gpus
         self._targets = targets
@@ -297,7 +300,7 @@ class ProbeSweepSource:
             target = hold.target
             gpu = devices.get(hold.pool_id)
             if gpu is not None:
-                if self._gpu_processes is not None and gpu.vendor is GpuVendor.NVIDIA:
+                if self._gpu_processes is not None and gpu.vendor in self._process_vendors:
                     held[rid] = 0  # else there is no per-process telemetry
                 continue
             try:
@@ -336,7 +339,7 @@ class ProbeSweepSource:
         if not devices or not (scopes or held):
             return
         pool_of_device = {(g.vendor, g.index): pool for pool, g in devices.items()}
-        if not any(g.vendor is GpuVendor.NVIDIA for g in devices.values()):
+        if not any(g.vendor in self._process_vendors for g in devices.values()):
             return
         groups: dict[int, str | None] = {}
         for row in self._gpu_processes.read_gpu_process_memory():

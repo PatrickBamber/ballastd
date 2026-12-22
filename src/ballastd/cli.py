@@ -28,6 +28,7 @@ role's daemon token variable, then the user's default ``ballastd.toml`` /
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import logging
 import math
@@ -43,7 +44,7 @@ import time
 from collections.abc import Callable, Mapping
 from functools import wraps
 from pathlib import Path
-from typing import Any, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 import click
 from pydantic import ValidationError
@@ -58,11 +59,14 @@ from ballastd.client import (
     quote_segment,
 )
 from ballastd.clientconf import Role, resolve_connection
-from ballastd.config import DaemonConfig, DriverKind, load_config
+from ballastd.config import DaemonConfig, DriverKind, load_config, windows_problem
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
 from ballastd.hostsetup import detected_config, render_config
 from ballastd.transientscope import new_unit, scope_prefix, wait_for_scope
+
+if TYPE_CHECKING:
+    from ballastd.store import StateStore
 
 # Keep this module importable on every OS (incl. Windows, where there is no ``fcntl``):
 # the daemon, its state store and the service manager are imported lazily, inside the
@@ -234,22 +238,33 @@ def _unsupported(exc: PlatformUnsupportedError, *, as_json: bool = False) -> NoR
     _fail(EXIT_INVALID, exc.code, str(exc), as_json=as_json)
 
 
-def _require_posix(feature: str, *, as_json: bool = False) -> None:
+def _require_daemon_host(feature: str, *, as_json: bool = False) -> None:
     try:
-        hostos.require_posix(feature)
+        hostos.require_daemon_host(feature)
     except PlatformUnsupportedError as exc:
         _unsupported(exc, as_json=as_json)
-
-
-def _require_driver_host(driver: DriverKind) -> None:
-    require = hostos.require_linux if driver == "demo" else hostos.require_workload_host
-    require(f"the {driver!r} driver (`ballast serve`)")
 
 
 def _containment(cfg: DaemonConfig) -> str:
     if hostos.is_macos():
         return ", process groups"
+    if hostos.is_windows():
+        return ", job objects"
     return f", cgroup_parent={cfg.daemon.cgroup_parent}"
+
+
+def _require_servable(cfg: DaemonConfig, driver: DriverKind) -> None:
+    """Exit unless this host can run ``driver`` with ``cfg``."""
+    if hostos.is_windows():
+        problem = windows_problem(cfg, driver)
+        if problem is not None:
+            _fail(EXIT_INVALID, PlatformUnsupportedError.code, f"on {sys.platform}, {problem}")
+    elif driver in ("process", "demo"):
+        require = hostos.require_linux if driver == "demo" else hostos.require_workload_host
+        try:
+            require(f"the {driver!r} driver (`ballast serve`)")
+        except PlatformUnsupportedError as exc:
+            _unsupported(exc)
 
 
 def _load_config_or_exit(path: Path, *, as_json: bool = False) -> DaemonConfig:
@@ -370,7 +385,7 @@ def serve(
     audit_log: bool,
 ) -> None:
     """Run the ballastd daemon (HTTP API + /mcp)."""
-    _require_posix("running the ballastd daemon (`ballast serve`)")
+    _require_daemon_host("running the ballastd daemon (`ballast serve`)")
     from ballastd.api.auth import AuthConfig, ensure_bind_allowed  # noqa: PLC0415 - light CLI
     from ballastd.api.runtime import ServerSettings  # noqa: PLC0415
     from ballastd.api.server import create_app  # noqa: PLC0415
@@ -380,11 +395,7 @@ def serve(
         _fail(EXIT_INVALID, "invalid_argument", "--demo and --fake are mutually exclusive")
     cfg = _load_config_or_exit(config_path)
     driver: DriverKind = "demo" if demo else "fake" if fake else cfg.daemon.driver
-    if driver in ("process", "demo"):
-        try:
-            _require_driver_host(driver)
-        except PlatformUnsupportedError as exc:
-            _unsupported(exc)
+    _require_servable(cfg, driver)
     socket_path = uds or (Path(cfg.api.uds) if cfg.api.uds else None)
     if no_tcp and socket_path is None:
         _fail(EXIT_INVALID, "invalid_argument", "--no-tcp requires --uds")
@@ -533,12 +544,18 @@ def _attribution_text(r: dict[str, Any]) -> str:
     return f"{kind}={where} {state}"
 
 
-def _local_status(path: Path, as_json: bool) -> None:
-    from ballastd.store import StateStore  # noqa: PLC0415 - POSIX-only
+def _open_state(path: Path) -> StateStore:
+    """Open a local store read-only; imported on use to keep the client commands light."""
+    store: StateStore = importlib.import_module("ballastd.store").StateStore.open(
+        path, read_only=True
+    )
+    return store
 
-    _require_posix("reading a local state store", as_json=as_json)
+
+def _local_status(path: Path, as_json: bool) -> None:
+    _require_daemon_host("reading a local state store", as_json=as_json)
     try:
-        with StateStore.open(path, read_only=True) as store:
+        with _open_state(path) as store:
             workloads = [
                 w.model_dump(mode="json")
                 for w in store.list_workloads()
@@ -966,6 +983,8 @@ def _local_boot_id() -> str | None:
     from ballastd.probes import LinuxUMAProbe  # noqa: PLC0415
 
     try:
+        if hostos.is_windows():
+            return str(importlib.import_module("ballastd.probes.windows_jobs").read_boot_id())
         return LinuxUMAProbe().read_boot_id()
     except BallastError:
         return None
@@ -2252,11 +2271,9 @@ def state() -> None:
 @json_option
 def state_check(path: Path, as_json: bool) -> None:
     """Fully validate a state store without modifying it (fails closed)."""
-    from ballastd.store import StateStore  # noqa: PLC0415 - POSIX-only
-
-    _require_posix("reading a local state store", as_json=as_json)
+    _require_daemon_host("reading a local state store", as_json=as_json)
     try:
-        with StateStore.open(path, read_only=True) as store:
+        with _open_state(path) as store:
             data = {
                 "ok": True,
                 "schema_version": store.schema_version,

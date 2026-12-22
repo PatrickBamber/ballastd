@@ -180,6 +180,12 @@ def detected_config(report: HardwareReport, **kwargs: Any) -> str:
             "memory of its largest process (ps), availability comes from vm_stat, and there is",
             "no PSI guard.",
         ]
+    elif report.system == "win32":
+        header.insert(
+            2,
+            "Host: win32. Workloads run in job objects and end when the daemon exits; "
+            "cgroup_parent is only a name here, and docker workloads need a Linux host.",
+        )
     elif not report.system.startswith("linux"):
         header.insert(
             2,
