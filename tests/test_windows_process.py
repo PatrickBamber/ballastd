@@ -446,11 +446,11 @@ def breached(driver: WindowsProcessDriver, process: ProcessIdentity) -> None:
     for _ in range(2):
         assert not driver.is_drained(process)
         assert driver.jobs.scope_state(process.cgroup_path) is ScopeState.POPULATED
-        with pytest.raises(DriverError, match="escaped the job object"):
+        with pytest.raises(DriverError, match="running until ballastd is restarted"):
             driver.kill(process)
-        with pytest.raises(DriverError, match="escaped the job object"):
+        with pytest.raises(DriverError, match="running until ballastd is restarted"):
             driver.finalize(process)
-        with pytest.raises(DriverError, match="escaped the job object"):
+        with pytest.raises(DriverError, match="running until ballastd is restarted"):
             driver.reclaim_scope(workload)
 
 
@@ -2838,12 +2838,35 @@ def test_looks_that_go_on_failing_do_not_hold_ever_more_processes(
     escaped = host.fork(process.pid, escapes=True)
     for _ in range(2):
         assert not driver.is_drained(process)
-    healthy(host, driver, process)
+    with pytest.raises(DriverError, match="more than 5 of its processes ended"):
+        driver.kill(process)
     assert escaped.exit_code == 1
+    breached(driver, process)
+
+
+def test_a_scope_is_not_breached_while_all_that_have_ended_are_still_held(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ballastd.probes.windows_scope._SPARE", 5)
+    process = driver.launch("w1", SPEC)
+    children = [host.fork(process.pid) for _ in range(5)]
+    assert not driver.is_drained(process)
+    escaped = host.fork(children[0].pid, escapes=True)
+    for child in children:
+        host.exit(child.pid)
+    host.fail["NtQuerySystemInformation"] = 0xC0000001
+    for _ in range(3):
+        with pytest.raises(DriverError):
+            driver.is_drained(process)
+    assert driver.jobs._scopes[process.cgroup_path].breach is None
+    host.fail.clear()
+    host.exit(escaped.pid)
+    assert not driver.is_drained(process)
+    healthy(host, driver, process)
 
 
 @pytest.mark.parametrize("failing", ["NtQuerySystemInformation", "AssignProcessToJobObject"])
-def test_what_escaped_from_a_process_that_is_no_longer_held_is_found_all_the_same(
+def test_a_scope_that_let_go_of_what_started_an_escaped_process_is_never_released(
     host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch, failing: str
 ) -> None:
     """The next list may only come after the present one was judged."""
@@ -2893,94 +2916,44 @@ def test_one_that_is_listed_after_it_was_let_go_of_does_not_hide_what_it_started
         host.lingering.append(ended)
         host.exit(ended.pid)
     host.fail["NtQuerySystemInformation"] = 0xC0000001
-    for _ in range(2):
-        with pytest.raises(DriverError):
-            driver.is_drained(process)
+    with pytest.raises(DriverError):
+        driver.is_drained(process)
     assert root not in host.handles.values()
     assert parent not in host.handles.values()
     host.fail.clear()
     assert not driver.is_drained(process)
     host.lingering.clear()
-    for _ in range(3):
-        assert not driver.is_drained(process)
+    breached(driver, process)
     assert escaped.exit_code is None
 
 
-def test_a_later_holder_of_the_pid_of_one_that_was_let_go_of_is_told_from_it_again(
+def test_one_that_looks_like_a_process_that_was_let_go_of_is_not_taken_for_it(
     host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only the very next list can still show the one that was let go of."""
+    """The first is held, and its parent has ended before. The second runs outside the job."""
     monkeypatch.setattr("ballastd.probes.windows_scope._SPARE", 0)
     process = driver.launch("w1", SPEC)
-    child = host.fork(process.pid)
+    parent = host.fork(process.pid)
+    worker = host.fork(parent.pid)
     assert not driver.is_drained(process)
-    host.exit(child.pid)
-    host.fail["NtQuerySystemInformation"] = 0xC0000001
-    with pytest.raises(DriverError):
-        driver.is_drained(process)
-    host.fail.clear()
+    end(host, parent)
     for _ in range(2):
         assert not driver.is_drained(process)
-    del host.processes[child.pid]
-    host.fork(process.pid, pid=child.pid)
-    host.vanish(child.pid)
-    strangers: list[Any] = []
-
-    def reuse() -> None:
-        host.go_on(10_000)
-        strangers.append(host.spawn(parent=4, pid=child.pid))
-        host.go_on(10_000)
-        strangers.append(host.fork(child.pid))
-
-    around_the_list(host, before=reuse)
-    assert not driver.is_drained(process)
-    healthy(host, driver, process)
-    assert [stranger.exit_code for stranger in strangers] == [None, None]
-
-
-@pytest.mark.parametrize("inside", [False, True])
-def test_one_that_ended_right_after_the_list_does_not_hide_what_it_started_once_let_go_of(
-    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch, inside: bool
-) -> None:
-    """What it started since is only on the next list, and can only be found by its PID.
-
-    If it was not in the job itself, that is known only of an earlier process with its PID.
-    """
-    monkeypatch.setattr("ballastd.probes.windows_scope._SPARE", 0)
-    process = driver.launch("w1", SPEC)
-    started: list[Any] = []
-
-    def arrive() -> None:
-        pid = None
-        if not inside:
-            pid = host.fork(process.pid).pid
-            host.vanish(pid)
-        started.append(host.fork(process.pid, escapes=not inside, pid=pid))
-        host.exit(process.pid)
-        around_the_list(host, after=leave)
-
-    def leave() -> None:
-        host.go_on(10_000)
-        started.append(host.fork(started[0].pid, escapes=True))
-        host.lingering.append(started[0])
-        host.exit(started[0].pid)
-
-    assert not driver.is_drained(process)
-    during(host, "WaitForSingleObject", arrive)
-    assert not driver.is_drained(process)
-    assert driver.jobs._scopes[process.cgroup_path].breach is None
-    worker, escaped = started
-    assert worker in host.handles.values()
+    host.exit(worker.pid)
     host.fail["NtQuerySystemInformation"] = 0xC0000001
     with pytest.raises(DriverError):
         driver.is_drained(process)
     assert worker not in host.handles.values()
     host.fail.clear()
+    del host.processes[worker.pid]
+    host.processes.pop(parent.pid, None)
+    host.fork(process.pid, pid=parent.pid)
+    twin = host.twin(worker, escapes=True)
     assert not driver.is_drained(process)
-    host.lingering.clear()
-    for _ in range(3):
-        assert not driver.is_drained(process)
-    assert escaped.exit_code is None
+    host.exit(parent.pid)
+    host.exit(process.pid)
+    breached(driver, process)
+    assert twin.exit_code is None
 
 
 @pytest.mark.parametrize("reused", ["after the list", "but the list fails", "before the list"])
@@ -4336,6 +4309,7 @@ class Race:
 
     def before(self, name: str) -> None:
         self.host.fail.clear()
+        self.free_pids()
         while self.steps and self.wait == 0:
             _, kind, index, flag = self.steps.pop(0)
             getattr(self, kind)(name, index, flag)
@@ -4502,21 +4476,23 @@ class Race:
         self.lost |= unseen and key in self.parents
         if self.lingers and not process.denied:
             self.host.lingering.append(process)
-        elif process is not self.root and process not in self.host.handles.values():
-            del self.host.processes[process.pid]
-            self.free.append(process.pid)
-            self.dead.append(process)
+        self.free_pids()
+
+    def free_pids(self) -> None:
+        """The PIDs of those that have ended can be used again once no handle to them is open."""
+        pinned = [*self.host.lingering, *self.host.handles.values()]
+        for process in [p for p in self.host.processes.values() if p.exit_code is not None]:
+            if process not in pinned:
+                del self.host.processes[process.pid]
+                self.free.append(process.pid)
+                self.dead.append(process)
 
     def linger(self, _name: str, _index: int, on: bool) -> None:
         """Those that end from now on stay on the list for a while, or not any more."""
         self.lingers = on
-        for process in () if on else self.host.lingering:
-            if process is not self.root and process not in self.host.handles.values():
-                del self.host.processes[process.pid]
-                self.free.append(process.pid)
-                self.dead.append(process)
         if not on:
             self.host.lingering.clear()
+            self.free_pids()
 
     def fault(self, name: str, _index: int, _flag: bool) -> None:
         self.host.fail[name] = 0xC0000001 if name.startswith("Nt") else 31
