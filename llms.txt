@@ -12,7 +12,7 @@ With `$XDG_CONFIG_HOME` set, use it instead of `~/.config` throughout.
 2. `ballast init --detect -o ~/.config/ballastd/ballastd.toml` - read-only detection; sets `cgroup_parent = "auto"` when systemd user cgroup delegation is available
 3. `ballast doctor --config ~/.config/ballastd/ballastd.toml` - read-only; on Linux `cgroup_delegation` must be `ok`
 4. `ballast service install` - systemd user unit (`Delegate=yes`) on Linux, LaunchAgent on macOS; on Windows run `ballast serve --config <file>` instead; `--dry-run` / `ballast service print` preview it; `ballast service status` exits 0 only when running
-5. `ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]` - prints a client entry that reads the bearer token from `$BALLASTD_TOKEN` (never inlined)
+5. `ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]` - prints a client entry that reads the bearer token from `$BALLASTD_TOKEN` (never inlined); add `--no-token` if the daemon has no tokens (the default)
 
 Exit codes: 0 ok, 1 check failed / service manager error / service not running, 2 invalid input or config, 3 daemon unreachable, 4 refused, 5 auth, 6 unavailable, 7 lease/reservation lost. macOS: the `process` driver runs native workloads in process groups, measured with `ps` and `vm_stat`; no docker workloads, `--cgroup` or `calibrate` (`--platform launchd` installs a LaunchAgent). Windows: the daemon runs natively with the `process` driver (Job Objects; workloads end when the daemon exits; not on the Microsoft Store's Python; no Docker workloads, `ballast service`, `--env-file` or Unix sockets).
 
