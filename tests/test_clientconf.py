@@ -753,6 +753,29 @@ def test_uninstall_drain_then_remove(installed: tuple[Path, _Runner], stub: Stub
     assert ["systemctl", "--user", "disable", "--now", "ballastd.service"] in runner.calls
 
 
+@pytest.mark.parametrize("name", ["BALLAST_URL", "BALLAST_UDS"])
+def test_uninstall_drains_the_installed_daemon_whatever_the_terminal_is_set_up_for(
+    installed: tuple[Path, _Runner],
+    xdg: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    unit, _ = installed
+    stub.routes[("POST", "/drain")] = (200, DRAINED)
+    _write(xdg / "ballastd.toml", f"[api]\nport = {stub.port}\n")
+    _write(xdg / "ballastd.env", f"BALLASTD_MUTATE_TOKEN={SECRET}\n")
+    monkeypatch.setenv(name, "http://127.0.0.1:1")
+    monkeypatch.setenv("BALLASTD_TOKEN", TOKEN_M)
+    args = ["service", "uninstall", "--platform", "systemd", "--drain", "--json"]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert stub.seen == [("POST", "/drain", f"Bearer {SECRET}", {"close": True})]
+    assert f"BALLASTD_TOKEN, {name}" in result.stderr
+    assert TOKEN_M not in result.output
+    assert not unit.exists()
+
+
 def test_uninstall_drain_fails_closed(installed: tuple[Path, _Runner], stub: Stub) -> None:
     unit, runner = installed
     stub.routes[("POST", "/drain")] = (200, {**DRAINED, "ok": False, "errors": [
