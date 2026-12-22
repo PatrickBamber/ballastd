@@ -256,6 +256,8 @@ def check_db_file(path: Path) -> tuple[int, int]:
     except OSError as exc:
         if path.is_symlink():
             raise StateStoreCorrupt(f"state store {path} is a symlink; refusing it") from exc
+        if path.is_dir():
+            raise StateStoreCorrupt(f"state store {path} is not a regular file") from exc
         raise StateStoreUnavailable(f"cannot read state store {path}: {exc}") from exc
     try:
         st = os.fstat(fd)

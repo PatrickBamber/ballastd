@@ -51,7 +51,7 @@ from ballastd.errors import (
     StateStoreUnavailable,
 )
 from ballastd.hostsetup import detected_config, render_config
-from ballastd.probes import GpuMemory, GpuVendor, HardwareDetector, host_memory
+from ballastd.probes import GpuMemory, GpuVendor, HardwareDetector, host_memory, windows_jobs
 from ballastd.probes.host_memory import native_total_memory
 from ballastd.service import ServiceError, resolve_platform, write_atomic
 from ballastd.store import StateStore
@@ -132,7 +132,7 @@ def posix_which(*args, **kwargs):  # shutil.which needs _winapi on "win32": not 
 shutil.which = posix_which
 
 import ballastd.cli as cli  # noqa: E402
-from ballastd.probes import host_memory, nvml, windows_gpu  # noqa: E402
+from ballastd.probes import host_memory, nvml, windows_gpu
 
 assert "fcntl" not in sys.modules
 host_memory._windows_total_memory = lambda: 32 * 2**30  # no kernel32 here
@@ -655,6 +655,37 @@ def test_windows_doctor_report(tmp_path: Path) -> None:
     demo = run_doctor(_native(), config_path=config, system="win32")
     statuses = {c.name: c.status for c in demo.checks}
     assert statuses["platform_config"] is CheckStatus.FAIL
+
+
+@pytest.mark.parametrize(
+    ("prefix", "warned"),
+    [
+        (r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.13_3.13.14_x64", True),
+        (r"C:\Python313", False),
+        (r"C:\NotWindowsApps\python", False),
+    ],
+)
+def test_doctor_warns_about_the_store_python(
+    monkeypatch: pytest.MonkeyPatch, prefix: str, warned: bool
+) -> None:
+    monkeypatch.setattr(sys, "base_prefix", prefix)
+    report = run_doctor(_native(), system="win32")
+    assert report.ok
+    assert [c.status for c in report.checks if c.name == "python"] == (
+        [CheckStatus.WARN] if warned else []
+    )
+
+
+@pytest.mark.usefixtures("win32")
+def test_the_client_names_its_windows_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(windows_jobs, "read_boot_id", lambda: "a-boot")
+    assert cli._local_boot_id() == "a-boot"
+
+    def unknown() -> str:
+        raise ProbeError("no MachineGuid")
+
+    monkeypatch.setattr(windows_jobs, "read_boot_id", unknown)
+    assert cli._local_boot_id() is None
 
 
 def test_doctor_on_macos_allows_fake_driver_only(tmp_path: Path) -> None:

@@ -2,11 +2,22 @@
 
 A scope keeps the path form it has on Linux (``<parent>/<workload_id>``), so the
 store, the ledger and release verification are unchanged; here it names a Job
-Object. Every process a workload starts belongs to its job and cannot leave it,
-and the job is created with ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``: once the daemon,
-which holds the only handle, exits for whatever reason, Windows ends them all. So a
-restarted daemon finds no survivors to adopt, and a job name that no longer exists
-is positive evidence that the scope is gone.
+Object. What a workload starts belongs to its job, and the job is created with
+``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``: once the daemon, which holds the only handle,
+exits for whatever reason, Windows ends them all. So a restarted daemon finds no
+survivors to adopt, and a job name that no longer exists is positive evidence that the
+scope is gone.
+
+Two gaps in that are closed here:
+
+* A process is created before it can be put into its job. The daemon therefore first
+  joins a *guard* job of its own, which new processes inherit from their creation on.
+* The children of a packaged program (the Python of the Microsoft Store, also behind a
+  virtual environment) are created outside every job; Windows calls this the desktop
+  app breakaway. Whenever a scope is inspected or ended, descendants that are missing
+  from its job are looked up by their parent and put into it. The handle held on every
+  known process keeps its PID from being reused, so a parent PID names that process. A
+  child whose parent came and went between two looks is the one that stays unseen.
 
 Usage of a scope is a lower bound of the physical memory its processes occupy::
 
@@ -21,11 +32,13 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import logging
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any, Final
 
 from ballastd.errors import ProbeError, ScopeGone
@@ -48,7 +61,11 @@ UNMANAGED_GROUP: Final = "/unmanaged"
 _BOOT_KEY: Final = (
     r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters"
 )
+_MACHINE_KEY: Final = r"SOFTWARE\Microsoft\Cryptography"
 _BOOT_NAMESPACE: Final = uuid.UUID("6f0b1d0a-6a5b-5d0e-9b57-0c7d6f0b2a11")
+_CAPTURE_ROUNDS: Final = 16
+
+_log = logging.getLogger(__name__)
 
 
 def job_name(scope: str) -> str:
@@ -66,40 +83,59 @@ def scope_bytes(processes: Iterable[ProcessMemory]) -> int:
     return private + shared
 
 
-def derive_boot_id(marker: str) -> str:
-    return str(uuid.uuid5(_BOOT_NAMESPACE, marker))
+def derive_boot_id(machine: str, marker: str) -> str:
+    return str(uuid.uuid5(_BOOT_NAMESPACE, f"{machine.strip().lower()}/{marker}"))
+
+
+def _registry_value(path: str, name: str) -> object:
+    """A value below HKLM as 64-bit programs see it, or ``None`` if there is none."""
+    try:
+        registry: Any = importlib.import_module("winreg")
+        access = registry.KEY_READ | registry.KEY_WOW64_64KEY
+        with registry.OpenKey(registry.HKEY_LOCAL_MACHINE, path, 0, access) as key:
+            value: object = registry.QueryValueEx(key, name)[0]
+    except (ImportError, OSError):
+        return None
+    return value
 
 
 def _registry_boot_counter() -> int | None:
-    try:
-        registry: Any = importlib.import_module("winreg")
-        with registry.OpenKey(registry.HKEY_LOCAL_MACHINE, _BOOT_KEY) as key:
-            value, _ = registry.QueryValueEx(key, "BootId")
-    except (ImportError, OSError):
-        return None
+    value = _registry_value(_BOOT_KEY, "BootId")
     return value if isinstance(value, int) else None
+
+
+def _registry_machine() -> str | None:
+    value = _registry_value(_MACHINE_KEY, "MachineGuid")
+    return value if isinstance(value, str) else None
 
 
 def read_boot_id(
     api: Kernel32 | None = None,
     *,
+    machine: Callable[[], str | None] = _registry_machine,
     counter: Callable[[], int | None] = _registry_boot_counter,
     now: Callable[[], float] = time.time,
 ) -> str:
-    """A UUID that stays the same until Windows boots again.
+    """A UUID of this host that stays the same until Windows boots again.
 
-    From the boot counter Windows keeps in the registry, else from the minute it
-    booted. A clock change can alter the latter, which only makes a restarted daemon
-    drop its reservations: no workload outlives the daemon here.
+    From the installation's ``MachineGuid`` (hashed, so it is not disclosed) and the
+    boot counter Windows keeps in the registry, else the minute it booted. A clock
+    change can alter the latter, which only makes a restarted daemon drop its
+    reservations: no workload outlives the daemon here. Without a machine identity
+    there is no fallback, because two hosts must never share a boot id: a PID on one
+    would be taken for a process of the other.
     """
+    host = machine()
+    if host is None or not host.strip():
+        raise ProbeError("cannot tell this host from others: the registry has no MachineGuid")
     boots = counter()
     if boots is not None:
-        return derive_boot_id(f"count:{boots}")
+        return derive_boot_id(host, f"count:{boots}")
     try:
         uptime_s = (api or Kernel32()).uptime_ms() / 1000
     except OSError as exc:
         raise ProbeError(f"cannot tell when this host booted: {exc}") from exc
-    return derive_boot_id(f"minute:{round((now() - uptime_s) / 60)}")
+    return derive_boot_id(host, f"minute:{round((now() - uptime_s) / 60)}")
 
 
 def _denied(exc: BaseException | None) -> bool:
@@ -114,6 +150,14 @@ def _inspecting(what: str) -> Iterator[None]:
         raise ProbeError(f"cannot inspect {what}: {exc}") from exc
 
 
+@dataclass(slots=True)
+class _Scope:
+    """A job we own and an open handle to every process known to have been in it."""
+
+    job: int
+    members: dict[int, int] = field(default_factory=dict)
+
+
 class WindowsJobProbe:
     """Owns the daemon's job handles and answers what is in them.
 
@@ -124,23 +168,42 @@ class WindowsJobProbe:
     def __init__(self, api: Kernel32 | None = None, *, boot_id: str | None = None) -> None:
         self.api = api or Kernel32()
         self.boot_id = read_boot_id(self.api) if boot_id is None else boot_id
-        self._jobs: dict[str, int] = {}
+        self._scopes: dict[str, _Scope] = {}
+        self._guard: int | None = None
+        self._warned = False
         self._lock = threading.RLock()
+
+    def guard(self) -> None:
+        """Make processes this one creates die with it from their first moment on.
+
+        This process joins a job whose only handle it holds and never closes, so the
+        job ends exactly when this process does. Idempotent.
+        """
+        with self._lock:
+            if self._guard is not None:
+                return
+            job = self.api.create_job()
+            try:
+                self.api.assign(job, self.api.current_process())
+            except OSError:
+                self.api.close(job)
+                raise
+            self._guard = job
 
     def create(self, scope: str) -> None:
         """Create the scope's job. :class:`OSError` if it cannot be, or already exists."""
         with self._lock:
-            if scope in self._jobs:
+            if scope in self._scopes:
                 raise FileExistsError(f"job object for {scope} already exists")
-            self._jobs[scope] = self.api.create_job(job_name(scope))
+            self._scopes[scope] = _Scope(self.api.create_job(job_name(scope)))
 
     @contextmanager
     def _job(self, scope: str) -> Iterator[int | None]:
         """The scope's job handle, or ``None`` if no such job exists (any more)."""
         with self._lock:
-            held = self._jobs.get(scope)
+            held = self._scopes.get(scope)
             if held is not None:
-                yield held
+                yield held.job
                 return
         opened = self.api.open_job(job_name(scope))
         try:
@@ -151,11 +214,15 @@ class WindowsJobProbe:
 
     def adopt(self, scope: str, pid: int) -> ProcessIdentity:
         """Put a process that has not run yet into the scope's job and identify it."""
-        with self._job(scope) as job, self.api.process(pid, manage=True) as process:
-            if job is None or process is None:
+        with self._lock:
+            held = self._scopes.get(scope)
+            process = None if held is None else self.api.open_process(pid, manage=True)
+            if held is None or process is None:
                 raise ProbeError(f"process {pid} or its job object is gone")
-            self.api.assign(job, process)
-            if not self.api.in_job(process, job):
+            held.members[pid] = process
+            self._check_guard(process)
+            self.api.assign(held.job, process)
+            if not self.api.in_job(process, held.job):
                 raise ProbeError(f"process {pid} did not enter its job object")
             return ProcessIdentity(
                 boot_id=self.boot_id,
@@ -164,10 +231,89 @@ class WindowsJobProbe:
                 cgroup_path=scope,
             )
 
+    def _check_guard(self, process: int) -> None:
+        if self._guard is None or self._warned or self.api.in_job(process, self._guard):
+            return
+        self._warned = True
+        _log.warning(
+            "new processes do not inherit the daemon's job object, so one that is being "
+            "launched while the daemon crashes can be left behind (suspended). The Python of "
+            "the Microsoft Store behaves like this; run ballastd with another one"
+        )
+
+    def _capture(self, scope: _Scope) -> bool:
+        """Put descendants that were created outside the job into it; were there any?
+
+        Members that have ended are forgotten only after a look at the process list
+        that is later than their end: they cannot have had children since.
+        """
+        found = False
+        for _ in range(_CAPTURE_ROUNDS):
+            for pid in self.api.job_pids(scope.job):
+                if pid not in scope.members:
+                    self._track(scope, pid)
+            ended = [pid for pid, handle in scope.members.items() if not self.api.running(handle)]
+            parents = self.api.process_parents()
+            strays = [
+                (pid, parent)
+                for pid, parent in parents.items()
+                if parent in scope.members and pid not in scope.members
+            ]
+            joined = [pid for pid, parent in strays if self._join(scope, pid, parent)]
+            for pid in ended:
+                self.api.close(scope.members.pop(pid))
+            if not joined:
+                break
+            found = True
+        return found
+
+    def _track(self, scope: _Scope, pid: int) -> None:
+        handle = self.api.open_process(pid)
+        if handle is None:
+            return
+        if self.api.in_job(handle, scope.job):
+            scope.members[pid] = handle
+        else:
+            self.api.close(handle)
+
+    def _join(self, scope: _Scope, pid: int, parent: int) -> bool:
+        """Put a child of a member into the job, unless it is an earlier process's child."""
+        handle = self.api.open_process(pid, manage=True)
+        if handle is None:
+            return False
+        kept = False
+        try:
+            if self.api.created_at(handle) < self.api.created_at(scope.members[parent]):
+                return False
+            if not self.api.in_job(handle, scope.job):
+                try:
+                    self.api.assign(scope.job, handle)
+                except OSError:
+                    if self.api.running(handle):
+                        raise
+            kept = True
+        finally:
+            if not kept:
+                self.api.close(handle)
+        scope.members[pid] = handle
+        return True
+
     def terminate(self, scope: str) -> None:
         """End every process in the scope at once; nothing to do if it is gone."""
-        with _inspecting(f"the job object of {scope}"), self._job(scope) as job:
-            if job is not None:
+        with _inspecting(f"the job object of {scope}"), self._lock, self._job(scope) as job:
+            if job is None:
+                return
+            held = self._scopes.get(scope)
+            if held is None:
+                self.api.terminate_job(job)
+                return
+            try:
+                self._capture(held)
+            finally:
+                self.api.terminate_job(job)
+            for _ in range(_CAPTURE_ROUNDS):
+                if not self._capture(held):
+                    return
                 self.api.terminate_job(job)
 
     def remove(self, scope: str) -> None:
@@ -176,15 +322,23 @@ class WindowsJobProbe:
             state = self.scope_state(scope)
             if not state.released:
                 raise ProbeError(f"{scope} is {state.value}; refusing to remove it")
-            job = self._jobs.pop(scope, None)
-        if job is not None:
+            held = self._scopes.pop(scope, None)
+        if held is not None:
             with _inspecting(f"the job object of {scope}"):
-                self.api.close(job)
+                for handle in (*held.members.values(), held.job):
+                    self.api.close(handle)
 
     def scope_state(self, cgroup_path: str) -> ScopeState:
-        with _inspecting(f"the job object of {cgroup_path}"), self._job(cgroup_path) as job:
+        with (
+            _inspecting(f"the job object of {cgroup_path}"),
+            self._lock,
+            self._job(cgroup_path) as job,
+        ):
             if job is None:
                 return ScopeState.REMOVED
+            held = self._scopes.get(cgroup_path)
+            if held is not None:
+                self._capture(held)
             active = self.api.job_active(job)
             return ScopeState.POPULATED if active else ScopeState.RELEASED
 
@@ -224,8 +378,8 @@ class WindowsJobProbe:
         """
         with _inspecting(f"process {pid}"):
             with self._lock:
-                for scope, job in self._jobs.items():
-                    if pid in self.api.job_pids(job):
+                for scope, held in self._scopes.items():
+                    if pid in self.api.job_pids(held.job):
                         return scope
             try:
                 with self.api.process(pid) as process:

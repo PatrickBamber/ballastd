@@ -28,6 +28,7 @@ role's daemon token variable, then the user's default ``ballastd.toml`` /
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import logging
 import math
@@ -43,7 +44,7 @@ import time
 from collections.abc import Callable, Mapping
 from functools import wraps
 from pathlib import Path
-from typing import Any, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 import click
 from pydantic import ValidationError
@@ -62,6 +63,9 @@ from ballastd.config import DaemonConfig, DriverKind, load_config, windows_probl
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
 from ballastd.transientscope import new_unit, scope_prefix, wait_for_scope
+
+if TYPE_CHECKING:
+    from ballastd.store import StateStore
 
 # Keep this module importable on every OS (incl. Windows, where there is no ``fcntl``):
 # the daemon, its state store and the service manager are imported lazily, inside the
@@ -530,12 +534,18 @@ def _attribution_text(r: dict[str, Any]) -> str:
     return f"{kind}={where} {state}"
 
 
-def _local_status(path: Path, as_json: bool) -> None:
-    from ballastd.store import StateStore  # noqa: PLC0415 - light CLI
+def _open_state(path: Path) -> StateStore:
+    """Open a local store read-only; imported on use to keep the client commands light."""
+    store: StateStore = importlib.import_module("ballastd.store").StateStore.open(
+        path, read_only=True
+    )
+    return store
 
+
+def _local_status(path: Path, as_json: bool) -> None:
     _require_daemon_host("reading a local state store", as_json=as_json)
     try:
-        with StateStore.open(path, read_only=True) as store:
+        with _open_state(path) as store:
             workloads = [
                 w.model_dump(mode="json")
                 for w in store.list_workloads()
@@ -961,10 +971,11 @@ ATTRIBUTE_TIMEOUT_S = 15.0
 def _local_boot_id() -> str | None:
     """This host's boot id, so a daemon elsewhere refuses our cgroups and PIDs."""
     from ballastd.probes import LinuxUMAProbe  # noqa: PLC0415
-    from ballastd.probes.windows_jobs import read_boot_id  # noqa: PLC0415
 
     try:
-        return read_boot_id() if hostos.is_windows() else LinuxUMAProbe().read_boot_id()
+        if hostos.is_windows():
+            return str(importlib.import_module("ballastd.probes.windows_jobs").read_boot_id())
+        return LinuxUMAProbe().read_boot_id()
     except BallastError:
         return None
 
@@ -2251,11 +2262,9 @@ def state() -> None:
 @json_option
 def state_check(path: Path, as_json: bool) -> None:
     """Fully validate a state store without modifying it (fails closed)."""
-    from ballastd.store import StateStore  # noqa: PLC0415 - light CLI
-
     _require_daemon_host("reading a local state store", as_json=as_json)
     try:
-        with StateStore.open(path, read_only=True) as store:
+        with _open_state(path) as store:
             data = {
                 "ok": True,
                 "schema_version": store.schema_version,

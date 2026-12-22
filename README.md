@@ -107,18 +107,26 @@ LaunchAgent (`~/Library/LaunchAgents/dev.ballastd.daemon.plist`), generated
 with `plistlib` and tested on Linux CI; it has not yet been run on a real Mac.
 
 Windows status: the daemon runs natively (`ballast init --detect`, then
-`ballast serve --config ...`) with the `process` driver. It is new and tested
-against simulated Win32 calls on Linux; it has not yet been run on a real Windows
-machine.
+`ballast serve --config ...`) with the `process` driver. It is new: CI tests it
+against simulated Win32 calls on Linux, and it was tried by hand on one Windows 11
+machine with an AMD Radeon card.
 
 - Every workload runs in its own Job Object, assigned before its first
   instruction runs. Stopping it sends Ctrl+Break, then terminates the job with
   all its descendants after the grace period.
+- **Use a Python from python.org or uv, not the Microsoft Store's**, for the daemon
+  and for Python workloads. Windows creates the children of the Store's Python (also
+  in a virtual environment made with it) outside every job. ballastd finds them by
+  their parent and puts them into the job on every sweep and before it stops a
+  workload, but one whose parent has already ended can be missed, and one that starts
+  while the daemon crashes can be left behind. `ballast doctor` warns if ballastd
+  itself runs on it.
 - **Workloads end when the daemon exits**, also when it crashes
   (`KILL_ON_JOB_CLOSE`). On Linux they survive and are adopted again.
 - RAM comes from `GlobalMemoryStatusEx`. VRAM of AMD, NVIDIA and Intel cards comes
   from the registry and the GPU performance counters, in total and per process.
-  Integrated GPUs get no VRAM pool.
+  Integrated GPUs get no VRAM pool. If the usage of two cards cannot be told apart,
+  the daemon admits nothing instead of guessing.
 - Commands are argv only, so `.bat` and `.cmd` files are refused: Windows would run
   them through `cmd.exe`. Name the real executable instead.
 - Workloads get a small set of Windows variables plus the profile's own `env`,

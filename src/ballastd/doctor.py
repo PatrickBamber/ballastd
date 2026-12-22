@@ -33,6 +33,7 @@ from ballastd.errors import BallastError
 from ballastd.lease import validate_cgroup_path
 from ballastd.probes import HardwareDetector, HardwareReport
 from ballastd.probes.protocol import GpuMemory
+from ballastd.store import StateStore
 from ballastd.store.schema import DB_FILENAME
 from ballastd.topology import PoolKind
 
@@ -252,6 +253,21 @@ def _check_auto_delegation(  # noqa: PLR0911 - one return per diagnosis
     )
 
 
+def _packaged_python(prefix: str) -> list[DoctorCheck]:
+    """A warning if this Python (or the one behind this environment) is a packaged app."""
+    if "windowsapps" not in prefix.lower().replace("/", "\\").split("\\"):
+        return []
+    return [
+        DoctorCheck(
+            "python",
+            CheckStatus.WARN,
+            "ballastd runs on the Python of the Microsoft Store, whose child processes are "
+            "created outside job objects: a workload being launched while the daemon crashes "
+            "can be left behind. Use a Python from python.org or uv instead",
+        )
+    ]
+
+
 def _config_error(exc: BallastError | ValidationError) -> str:
     if isinstance(exc, ValidationError):
         first = exc.errors(include_url=False)[0]
@@ -261,8 +277,6 @@ def _config_error(exc: BallastError | ValidationError) -> str:
 
 
 def _check_state(db: Path, system: str) -> list[DoctorCheck]:
-    from ballastd.store import StateStore  # noqa: PLC0415 - keep doctor light
-
     checks: list[DoctorCheck] = []
     if db.is_symlink():
         return [DoctorCheck("state_store", CheckStatus.FAIL, f"{db} is a symlink; refusing it")]
@@ -338,6 +352,7 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
                 "the 'demo' driver, Unix sockets and `ballast service` are not available",
             )
         )
+        checks.extend(_packaged_python(sys.base_prefix))
     elif not linux:
         checks.append(
             DoctorCheck(

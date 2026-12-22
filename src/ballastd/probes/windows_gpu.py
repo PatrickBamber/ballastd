@@ -12,11 +12,12 @@ Intel cards work alike:
 * ``HKLM\\SOFTWARE\\Microsoft\\DirectX`` maps the LUID of a present adapter to its
   description, the same text as the class key's ``DriverDesc``.
 
-Without the last one the counters can still be attributed if the host has a single
-adapter. Otherwise usage is *unavailable*: :meth:`WindowsGpuProbe.read_gpu_memory`
-raises instead of reporting an occupied card as free, because admission relies on
-it. :meth:`WindowsGpuProbe.inventory` serves ``init`` and ``doctor``, which only need
-sizes, and reports zero usage with a warning.
+Every discrete card must end up with a LUID no other card has, or be known to be
+inactive because all live LUIDs belong to something else. Without the last source that
+still works if the host has a single adapter. Otherwise usage is *unavailable*:
+:meth:`WindowsGpuProbe.read_gpu_memory` raises instead of reporting an occupied card as
+free, because admission relies on it. :meth:`WindowsGpuProbe.inventory` serves ``init``
+and ``doctor``, which only need sizes, and reports zero usage with a warning.
 """
 
 from __future__ import annotations
@@ -95,11 +96,16 @@ Sample = tuple[str, int | None]
 
 @dataclass(frozen=True, slots=True)
 class Adapter:
-    """A display adapter's driver entry; ``luid`` is set once its counters are known."""
+    """A display adapter's driver entry; ``luid`` is set once its counters are known.
+
+    ``index`` counts the discrete cards of a vendor in registry order, including those
+    that are not active, so a card keeps its number when another one cannot be found.
+    """
 
     name: str
     vendor: GpuVendor
     vram_total: int
+    index: int = 0
     luid: int | None = None
 
     @property
@@ -184,7 +190,7 @@ def _subkeys(registry: Any, path: str) -> Iterator[tuple[str, Mapping[str, objec
 
 def read_class_adapters(registry: Any) -> tuple[Adapter, ...]:
     """Every GPU driver entry, including integrated GPUs and cards no longer present."""
-    adapters = []
+    adapters: list[Adapter] = []
     try:
         for key, values in _subkeys(registry, DISPLAY_CLASS_KEY):
             name = values.get("DriverDesc")
@@ -196,7 +202,8 @@ def read_class_adapters(registry: Any) -> tuple[Adapter, ...]:
             size = parse_number(values.get("HardwareInformation.qwMemorySize"))
             if size is None:
                 size = parse_number(values.get("HardwareInformation.MemorySize"))
-            adapters.append(Adapter(name.strip(), vendor, size or 0))
+            index = sum(a.discrete and a.vendor is vendor for a in adapters)
+            adapters.append(Adapter(name.strip(), vendor, size or 0, index))
     except OSError as exc:
         raise ProbeError(f"cannot read display adapters from the registry: {exc}") from exc
     return tuple(adapters)
@@ -220,29 +227,44 @@ def match_adapters(
     directx: Iterable[DirectXAdapter],
     dedicated: Mapping[int, int],
 ) -> tuple[Adapter, ...]:
-    """The adapters present now, each with the LUID its counters use.
+    """The adapters that may be active, each with the LUID its counters use.
 
-    ``dedicated`` is the dedicated memory in use per live LUID. If no name matches
-    a live LUID, a sole adapter owns the only LUID (or the only one with memory in use);
-    anything else is ambiguous, and the adapters are returned without a LUID.
+    ``dedicated`` is the dedicated memory in use per live LUID. A LUID is only given
+    away if exactly one name claims it. An adapter without one is left out if every
+    live LUID is accounted for, since its card is then not active; so is a leftover entry
+    without a memory size if the same card has a complete one. Otherwise it could be
+    behind any of the others: a sole adapter owns the only one (or the only one with
+    memory in use), and all else is ambiguous and returned without a LUID.
     """
-    live: dict[str, list[int]] = {}
+    claims: dict[int, set[str]] = {luid: set() for luid in dedicated}
     for entry in directx:
-        luids = live.setdefault(entry.name.casefold(), [])
-        if entry.luid in dedicated and entry.luid not in luids:
-            luids.append(entry.luid)
-    present = []
+        if entry.luid in claims:
+            claims[entry.luid].add(entry.name.casefold())
+    free: dict[str, list[int]] = {}
+    unknown = []
+    for luid, names in sorted(claims.items()):
+        if len(names) == 1:
+            free.setdefault(next(iter(names)), []).append(luid)
+        else:
+            unknown.append(luid)
+    if len(adapters) == 1 and adapters[0].name.casefold() not in free:
+        candidates = [luid for luid in unknown if dedicated[luid]] or unknown
+        if len(candidates) == 1:
+            return (replace(adapters[0], luid=candidates[0]),)
+    matched = []
     for adapter in adapters:
-        luids = sorted(live.get(adapter.name.casefold(), ()))
-        if luids:
-            live[adapter.name.casefold()] = luids[1:]
-            present.append(replace(adapter, luid=luids[0]))
-    if present:
-        return tuple(present)
-    candidates = [luid for luid, used in dedicated.items() if used] or list(dedicated)
-    if len(adapters) == 1 and len(candidates) == 1:
-        return (replace(adapters[0], luid=candidates[0]),)
-    return tuple(adapters)
+        name = adapter.name.casefold()
+        cards = {a.vram_total for a in adapters if a.discrete and a.name.casefold() == name}
+        luids = free.get(name, [])
+        if cards and not adapter.discrete:
+            continue
+        if luids and len(cards) > 1:
+            matched.append(adapter)
+        elif luids:
+            matched.append(replace(adapter, luid=luids.pop(0)))
+        elif unknown:
+            matched.append(adapter)
+    return tuple(matched)
 
 
 class CounterSource(Protocol):
@@ -454,7 +476,7 @@ class WindowsGpuProbe:
                 warnings.extend(f"{name} has a driver but is not active" for name in missing)
             except ProbeError as exc:
                 warnings.append(f"{exc}; GPU usage is shown as zero")
-                found = tuple(_memory(adapter, index, 0) for adapter, index in _numbered(adapters))
+                found = tuple(_memory(adapter, 0) for adapter in adapters if adapter.discrete)
         except ProbeError as exc:
             warnings.append(str(exc))
         try:
@@ -481,30 +503,20 @@ class WindowsGpuProbe:
             raise ProbeError("GPU adapter memory counters are not available")
         dedicated = _dedicated_by_luid(adapter_samples)
         cards = []
-        for adapter, index in _numbered(
-            match_adapters(adapters, read_directx_adapters(registry), dedicated)
-        ):
+        for adapter in match_adapters(adapters, read_directx_adapters(registry), dedicated):
+            if not adapter.discrete:
+                continue
             if adapter.luid is None:
                 raise ProbeError(f"cannot tell which GPU memory counters are {adapter.name}'s")
             used = min(dedicated[adapter.luid], adapter.vram_total)
-            cards.append(_Card(_memory(adapter, index, used), adapter.luid))
+            cards.append(_Card(_memory(adapter, used), adapter.luid))
         return tuple(cards), samples
 
 
-def _numbered(adapters: Iterable[Adapter]) -> Iterator[tuple[Adapter, int]]:
-    """Discrete adapters with their index among those of the same vendor."""
-    seen: dict[GpuVendor, int] = {}
-    for adapter in adapters:
-        if adapter.discrete:
-            index = seen.get(adapter.vendor, 0)
-            seen[adapter.vendor] = index + 1
-            yield adapter, index
-
-
-def _memory(adapter: Adapter, index: int, used: int) -> GpuMemory:
+def _memory(adapter: Adapter, used: int) -> GpuMemory:
     return GpuMemory(
         vendor=adapter.vendor,
-        index=index,
+        index=adapter.index,
         name=adapter.name,
         vram_total=adapter.vram_total,
         vram_used=used,

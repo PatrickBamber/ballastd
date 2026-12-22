@@ -15,14 +15,17 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
-from ballastd import win32
+from ballastd import cli, win32
 from ballastd.api import runtime as runtime_module
 from ballastd.api.runtime import DaemonRuntime, ServerSettings, build_components
 from ballastd.client import BallastClient
@@ -69,6 +72,7 @@ from ballastd.store import StateStore
 from ballastd.store.lock import StateDirLock
 from ballastd.win32 import Kernel32, PhysicalMemory, ProcessMemory, Win32Error
 from ballastd.workload import LaunchSpec
+from tests import conftest
 from tests.windows_fakes import (
     GIB,
     WIN_BOOT,
@@ -113,8 +117,11 @@ def test_structure_sizes_match_the_64_bit_sdk() -> None:
         win32.JobAccounting: 48,
         win32.ExtendedLimitInformation: 144,
         win32.ThreadEntry32: 28,
+        win32.ProcessEntry32: 568,
     }
     assert {s: ctypes.sizeof(s) for s in sizes} == sizes
+    assert win32.JobAccounting.ActiveProcesses.offset == 40
+    assert win32.ProcessEntry32.th32ParentProcessID.offset == 32
 
 
 def test_protocols(jobs: WindowsJobProbe, driver: WindowsProcessDriver) -> None:
@@ -133,6 +140,25 @@ def test_libraries_are_missing_off_windows() -> None:
         Kernel32().uptime_ms()
     with pytest.raises(ProbeError, match="only available on Windows"):
         WindowsMemoryProbe().read_meminfo()
+
+
+def test_posix_modules_are_skipped_on_windows_even_if_named(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def marks(platform: str) -> list[list[str]]:
+        monkeypatch.setattr(sys, "platform", platform)
+        added: list[list[str]] = [[], []]
+        items: Any = [
+            SimpleNamespace(path=Path(name), add_marker=lambda mark, to=to: to.append(mark.name))
+            for name, to in zip(
+                ("test_windows_portability.py", "test_ledger.py"), added, strict=True
+            )
+        ]
+        conftest.pytest_collection_modifyitems(items)
+        return added
+
+    assert marks("win32") == [["skip"], []]
+    assert marks("linux") == [[], []]
 
 
 def test_missing_export_is_an_os_error() -> None:
@@ -173,14 +199,35 @@ def test_scope_usage_never_counts_a_shared_page_twice(
 
 
 def test_boot_id_follows_the_boot_counter_then_the_boot_time(host: FakeWindows) -> None:
-    first = read_boot_id(host.api, counter=lambda: 41)
-    assert first == read_boot_id(host.api, counter=lambda: 41)
-    assert first != read_boot_id(host.api, counter=lambda: 42)
-    by_time = read_boot_id(host.api, counter=lambda: None, now=lambda: 1_000_000.0)
-    assert by_time == read_boot_id(host.api, counter=lambda: None, now=lambda: 1_000_010.0)
-    assert by_time != read_boot_id(host.api, counter=lambda: None, now=lambda: 1_001_000.0)
+    def boot(count: int | None, now: float = 0.0, machine: str = "machine-a") -> str:
+        return read_boot_id(
+            host.api, machine=lambda: machine, counter=lambda: count, now=lambda: now
+        )
+
+    assert boot(41) == boot(41)
+    assert boot(41) != boot(42)
+    assert boot(None, 1_000_000.0) == boot(None, 1_000_010.0)
+    assert boot(None, 1_000_000.0) != boot(None, 1_001_000.0)
     host.fail["GetTickCount64"] = 1
     assert WindowsJobProbe(host.api, boot_id=WIN_BOOT).boot_id == WIN_BOOT
+
+
+@pytest.mark.parametrize("count", [42, None])
+def test_boot_ids_of_two_hosts_never_collide(host: FakeWindows, count: int | None) -> None:
+    def boot(machine: str) -> str:
+        return read_boot_id(
+            host.api, machine=lambda: machine, counter=lambda: count, now=lambda: 1e6
+        )
+
+    ids = {boot(machine) for machine in ("machine-a", "machine-b", "MACHINE-B ")}
+    assert len(ids) == 2
+    assert not any("machine" in i for i in ids)
+
+
+@pytest.mark.parametrize("machine", [None, "", " "])
+def test_a_host_without_identity_has_no_boot_id(host: FakeWindows, machine: str | None) -> None:
+    with pytest.raises(ProbeError, match="MachineGuid"):
+        read_boot_id(host.api, machine=lambda: machine, counter=lambda: 42)
 
 
 def test_launch_joins_the_job_before_it_runs(
@@ -202,7 +249,7 @@ def test_launch_joins_the_job_before_it_runs(
     assert driver.is_alive(process)
     assert not driver.is_drained(process)
     assert driver.exit_status(process) is None
-    assert len(host.handles) == 1
+    assert len(host.open_handles()) == 2
 
 
 def test_popen_gets_argv_and_a_minimal_environment(
@@ -228,6 +275,142 @@ def test_environment_names_ignore_case() -> None:
     assert merged == {"TEMP": "t", "path": "b", "X": "1"}
 
 
+def test_of_several_spellings_of_a_variable_the_last_one_is_kept() -> None:
+    assert launch_environment({}, {"Path": "first", "PATH": "second"}) == {"PATH": "second"}
+    assert launch_environment({"path": "base"}, {"PATH": "1", "Path": "2"}) == {"Path": "2"}
+
+
+def test_a_daemon_crash_right_after_process_creation_leaves_nothing(host: FakeWindows) -> None:
+    created: list[FakePopen] = []
+
+    def crash(argv: list[str], **kwargs: Any) -> Any:
+        created.append(FakePopen(host, argv, **kwargs))
+        host.close_all()
+        raise SystemExit("the daemon is gone")
+
+    jobs = WindowsJobProbe(host.api, boot_id=WIN_BOOT)
+    with pytest.raises(SystemExit):
+        WindowsProcessDriver(jobs, popen=crash).launch("w1", SPEC)
+    assert created[0].process.suspended
+    assert created[0].process.exit_code is not None
+
+
+def test_the_guard_job_is_joined_once(host: FakeWindows, driver: WindowsProcessDriver) -> None:
+    driver.launch("w1", SPEC)
+    driver.launch("w2", SPEC)
+    (guard,) = [job for name, job in host.jobs.items() if name not in host.workload_jobs()]
+    assert guard.limits == win32.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    assert guard.pids == [host.own.pid, *host.processes]
+
+
+def test_nothing_is_launched_without_the_guard_job(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    host.fail["AssignProcessToJobObject"] = 5
+    with pytest.raises(LaunchRejected, match="AssignProcessToJobObject"):
+        driver.launch("w1", SPEC)
+    assert not host.processes
+    assert not host.handles
+
+
+def test_a_daemon_whose_children_escape_says_so_once(
+    host: FakeWindows, driver: WindowsProcessDriver, caplog: pytest.LogCaptureFixture
+) -> None:
+    host.inherits_jobs = False
+    for name in ("w1", "w2"):
+        process = driver.launch(name, SPEC)
+        assert host.jobs[job_name(process.cgroup_path)].pids == [process.pid]
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    assert "Microsoft Store" in caplog.text
+
+
+def test_descendants_created_outside_the_job_are_put_into_it(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid, escapes=True, working_set=GIB, private=GIB)
+    grandchild = host.fork(child.pid, escapes=True, working_set=GIB, private=GIB)
+    outsider = host.spawn(parent=4)
+    job = host.jobs[job_name(process.cgroup_path)]
+    assert job.pids == [process.pid]
+    usage = driver.jobs.read_workload_usage("w1", process.cgroup_path)
+    assert usage.usage == {"host": 2 * GIB}
+    assert job.pids == [process.pid, child.pid, grandchild.pid]
+    host.close_all()
+    assert None not in (child.exit_code, grandchild.exit_code)
+    assert outsider.exit_code is None
+
+
+def test_an_escaped_child_is_found_after_its_parent_has_ended(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid, escapes=True)
+    host.exit(process.pid)
+    assert not driver.is_drained(process)
+    driver.kill(process)
+    assert child.exit_code == 1
+    assert driver.is_drained(process)
+    driver.finalize(process)
+    assert not host.open_handles()
+
+
+def test_stopping_ends_escaped_children_and_those_they_start_meanwhile(
+    host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = driver.launch("w1", SPEC)
+    late: list[Any] = []
+    terminate = host.api.terminate_job
+
+    def racing(job: int, exit_code: int = 1) -> None:
+        if not late:
+            late.append(host.fork(process.pid, escapes=True))
+        terminate(job, exit_code)
+
+    monkeypatch.setattr(host.api, "terminate_job", racing)
+    child = host.fork(process.pid, escapes=True)
+    driver.kill(process)
+    assert child.exit_code == 1
+    assert late[0].exit_code == 1
+    assert driver.is_drained(process)
+
+
+def test_a_child_older_than_the_member_with_its_parents_pid_is_not_ours(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    foreign = host.spawn(parent=process.pid)
+    foreign.created = host.processes[process.pid].created - 1
+    driver.kill(process)
+    assert foreign.exit_code is None
+    assert driver.is_drained(process)
+
+
+def test_an_escaped_child_that_cannot_be_contained_blocks_the_release(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    host.fork(process.pid, escapes=True)
+    host.fail["AssignProcessToJobObject"] = 5
+    with pytest.raises(DriverError):
+        driver.kill(process)
+    assert host.processes[process.pid].exit_code == 1
+    with pytest.raises(DriverError):
+        driver.is_drained(process)
+    host.fail.clear()
+    driver.kill(process)
+    assert driver.is_drained(process)
+
+
+def test_an_incomplete_process_list_is_an_error(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    host.fail["Process32NextW"] = 8
+    with pytest.raises(DriverError):
+        driver.is_drained(process)
+
+
 @pytest.mark.parametrize("name", ["run.bat", "C:\\x\\Run.CMD", "run.cmd. .", "run.bat "])
 def test_batch_files_are_refused(
     host: FakeWindows, driver: WindowsProcessDriver, name: str
@@ -236,7 +419,7 @@ def test_batch_files_are_refused(
     with pytest.raises(LaunchRejected, match="shell"):
         driver.launch("w1", LaunchSpec(argv=(name, "&calc")))
     assert not host.processes
-    assert not host.jobs
+    assert not host.workload_jobs()
 
 
 def test_ordinary_programs_are_not_batch_files() -> None:
@@ -254,8 +437,8 @@ def test_failed_create_process_leaves_no_job(host: FakeWindows, jobs: WindowsJob
 
     with pytest.raises(LaunchRejected, match="no such program"):
         WindowsProcessDriver(jobs, popen=popen).launch("w1", SPEC)
-    assert not host.jobs
-    assert not host.handles
+    assert not host.workload_jobs()
+    assert not host.open_handles()
 
 
 def test_an_existing_job_is_never_taken_over(
@@ -265,7 +448,7 @@ def test_an_existing_job_is_never_taken_over(
     with pytest.raises(LaunchRejected, match="already exists"):
         driver.launch("w1", SPEC)
     assert not host.processes
-    assert list(host.handles) == [foreign]
+    assert host.open_handles() == [foreign]
 
 
 @pytest.mark.parametrize(
@@ -275,6 +458,7 @@ def test_an_existing_job_is_never_taken_over(
 def test_a_launch_that_fails_half_way_leaves_nothing_running(
     host: FakeWindows, driver: WindowsProcessDriver, step: str
 ) -> None:
+    driver.jobs.guard()
     host.fail[step] = 5
     with pytest.raises(DriverError) as info:
         driver.launch("w1", SPEC)
@@ -282,7 +466,7 @@ def test_a_launch_that_fails_half_way_leaves_nothing_running(
     assert all(p.exit_code is not None for p in host.processes.values())
     host.fail.clear()
     assert driver.reclaim_scope("w1")
-    assert not host.jobs
+    assert not host.workload_jobs()
 
 
 def test_stop_asks_with_ctrl_break(host: FakeWindows, driver: WindowsProcessDriver) -> None:
@@ -297,8 +481,8 @@ def test_stop_asks_with_ctrl_break(host: FakeWindows, driver: WindowsProcessDriv
     assert status.returncode == 255
     driver.finalize(process)
     driver.finalize(process)
-    assert not host.jobs
-    assert not host.handles
+    assert not host.workload_jobs()
+    assert not host.open_handles()
 
 
 def test_kill_ends_the_whole_tree(host: FakeWindows, driver: WindowsProcessDriver) -> None:
@@ -352,7 +536,7 @@ def test_reclaim_scope(host: FakeWindows, driver: WindowsProcessDriver) -> None:
     assert not driver.reclaim_scope("w1")
     assert host.processes[process.pid].exit_code == 1
     assert driver.reclaim_scope("w1")
-    assert not host.jobs
+    assert not host.workload_jobs()
 
 
 def test_nothing_survives_the_daemon_and_the_next_one_can_tell(
@@ -526,7 +710,7 @@ def test_daemon_admits_measures_and_releases_a_workload(
             assert record is not None
             assert record.state is WorkloadState.STOPPED
             assert process.exit_code is not None
-            assert not host.jobs
+            assert not host.workload_jobs()
         finally:
             await runtime.stop()
             monkeypatch.undo()
@@ -535,57 +719,126 @@ def test_daemon_admits_measures_and_releases_a_workload(
 
 
 windows_only = pytest.mark.skipif(not ON_WINDOWS, reason="needs Windows")
+STORE_PYTHON = "windowsapps" in sys.base_prefix.lower()
 
 _TREE = """
-import subprocess, sys, time
+import pathlib, subprocess, sys, time
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
 block = bytearray(64 * 2**20)
-print(child.pid, flush=True)
+pathlib.Path(sys.argv[1]).write_text(f"{child.pid}\\n")
 time.sleep(120)
 """
 
+_CRASH = """
+import os, subprocess, sys
+from ballastd.drivers.windows_process import WindowsProcessDriver
+from ballastd.probes.windows_jobs import WindowsJobProbe
+from ballastd.workload import LaunchSpec
 
-def _until(condition: Callable[[], bool], timeout_s: float = 20.0) -> None:
+def crash(argv, **kwargs):
+    print(subprocess.Popen(argv, **kwargs).pid, flush=True)
+    os._exit(3)
+
+driver = WindowsProcessDriver(WindowsJobProbe(), parent=sys.argv[1], popen=crash)
+driver.launch("w1", LaunchSpec(argv=(sys.executable, "-c", "import time; time.sleep(120)")))
+"""
+
+
+def _until(
+    condition: Callable[[], bool],
+    detail: Callable[[], object] = lambda: "",
+    timeout_s: float = 20.0,
+) -> None:
     deadline = time.monotonic() + timeout_s
     while not condition():
-        assert time.monotonic() < deadline, "timed out"
+        assert time.monotonic() < deadline, f"timed out: {detail()}"
         time.sleep(0.05)
+
+
+def _gone(api: Kernel32, pid: int) -> bool:
+    with api.process(pid) as process:
+        return process is None or not api.running(process)
 
 
 @pytest.fixture
 def real() -> Iterator[WindowsProcessDriver]:
-    driver = WindowsProcessDriver(WindowsJobProbe())
+    """A driver with job names of its own, which leaves no job behind if a test fails."""
+    driver = WindowsProcessDriver(WindowsJobProbe(), parent=f"/ballast-{uuid.uuid4().hex}")
     yield driver
-    for scope in list(driver.jobs._jobs):
+    for scope in list(driver.jobs._scopes):
         driver.jobs.terminate(scope)
+        _until(partial(_released, driver, scope))
+        driver.jobs.remove(scope)
 
 
-def _tree(driver: WindowsProcessDriver) -> tuple[ProcessIdentity, tuple[int, ...]]:
-    process = driver.launch("w1", LaunchSpec(argv=(sys.executable, "-c", _TREE)))
-    job = driver.jobs._jobs[process.cgroup_path]
-    _until(lambda: driver.jobs.api.job_active(job) >= 2)
+def _released(driver: WindowsProcessDriver, scope: str) -> bool:
+    return driver.jobs.scope_state(scope).released
+
+
+def _tree(driver: WindowsProcessDriver, tmp_path: Path) -> tuple[ProcessIdentity, tuple[int, ...]]:
+    """A workload and its child, once both are in the job."""
+    note = tmp_path / "child.pid"
+    argv = (sys.executable, "-c", _TREE, str(note))
+    process = driver.launch("w1", LaunchSpec(argv=argv))
+    job = driver.jobs._scopes[process.cgroup_path].job
+
+    def inside() -> bool:
+        assert driver.jobs.is_populated(process.cgroup_path)
+        text = note.read_text() if note.exists() else ""
+        return text.endswith("\n") and int(text) in driver.jobs.api.job_pids(job)
+
+    def found() -> object:
+        text = note.read_text() if note.exists() else None
+        parents = driver.jobs.api.process_parents()
+        return {"child": text, "job": driver.jobs.api.job_pids(job), "parents": parents}
+
+    _until(inside, found)
     return process, driver.jobs.api.job_pids(job)
 
 
 @windows_only
-def test_real_job_contains_measures_and_ends_the_tree(real: WindowsProcessDriver) -> None:
-    process, pids = _tree(real)
+def test_real_job_contains_measures_and_ends_the_tree(
+    real: WindowsProcessDriver, tmp_path: Path
+) -> None:
+    process, pids = _tree(real, tmp_path)
+    scope = process.cgroup_path
     assert process.pid in pids
-    assert {real.jobs.group_of_pid(pid) for pid in pids} == {process.cgroup_path}
+    assert len(pids) >= 2
+    assert {real.jobs.group_of_pid(pid) for pid in pids} == {scope}
     assert real.jobs.group_of_pid(os.getpid()) == UNMANAGED_GROUP
-    _until(lambda: real.jobs.read_scope_memory(process.cgroup_path).working_set >= 64 * 2**20)
+    _until(lambda: real.jobs.read_workload_usage("w1", scope).usage["host"] >= 64 * 2**20)
     real.kill(process)
     _until(lambda: real.is_drained(process) and not real.is_alive(process))
-    assert all(real.jobs.group_of_pid(pid) is None for pid in pids)
+    assert all(_gone(real.jobs.api, pid) for pid in pids)
     real.finalize(process)
-    assert real.jobs.scope_state(process.cgroup_path) is ScopeState.REMOVED
+    assert real.jobs.scope_state(scope) is ScopeState.REMOVED
 
 
 @windows_only
-def test_real_tree_dies_with_the_last_job_handle(real: WindowsProcessDriver) -> None:
-    process, pids = _tree(real)
-    real.jobs.api.close(real.jobs._jobs.pop(process.cgroup_path))
-    _until(lambda: all(real.jobs.group_of_pid(pid) is None for pid in pids))
+def test_real_tree_dies_with_the_last_job_handle(
+    real: WindowsProcessDriver, tmp_path: Path
+) -> None:
+    process, pids = _tree(real, tmp_path)
+    held = real.jobs._scopes.pop(process.cgroup_path)
+    for handle in (held.job, *held.members.values()):
+        real.jobs.api.close(handle)
+    _until(lambda: all(_gone(real.jobs.api, pid) for pid in pids), lambda: pids)
+
+
+@windows_only
+@pytest.mark.skipif(STORE_PYTHON, reason="children of the Store's Python escape every job")
+def test_real_crash_right_after_process_creation_leaves_nothing() -> None:
+    argv = [sys.executable, "-c", _CRASH, f"/ballast-{uuid.uuid4().hex}"]
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 3, done.stderr
+    _until(partial(_gone, Kernel32(), int(done.stdout)))
+
+
+@windows_only
+@pytest.mark.parametrize("argv", [["--version"], ["init", "--detect"], ["doctor", "--json"]])
+def test_real_client_commands(argv: list[str]) -> None:
+    result = CliRunner().invoke(cli.main, argv)
+    assert result.exit_code == 0, result.output
 
 
 @windows_only
@@ -620,7 +873,7 @@ def test_real_daemon_serves_and_takes_its_workloads_along(tmp_path: Path) -> Non
         encoding="utf-8",
     )
     command = [sys.executable, "-m", "ballastd", "serve", "--config", str(path), "--port", "0"]
-    daemon = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)  # noqa: S603
+    daemon = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
     watchdog = threading.Timer(60, daemon.kill)
     watchdog.start()
     try:
@@ -642,10 +895,4 @@ def test_real_daemon_serves_and_takes_its_workloads_along(tmp_path: Path) -> Non
         watchdog.cancel()
         if daemon.stderr is not None:
             daemon.stderr.close()
-    api = Kernel32()
-
-    def gone() -> bool:
-        with api.process(pid) as process:
-            return process is None or not api.running(process)
-
-    _until(gone)
+    _until(partial(_gone, Kernel32(), pid))
