@@ -481,6 +481,8 @@ class StatusResponse(StrictModel):
     The figures are then those of the last good one."""
     sweep_stale: StrictBool = False
     """The last good sweep is too old to trust (``/ready`` fails as well)."""
+    host_os: StrictStr | None = None
+    """Operating system, kernel release and architecture of the daemon's host."""
 
 
 class AcquireResponse(StrictModel):

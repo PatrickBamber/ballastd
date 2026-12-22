@@ -9,6 +9,7 @@ to status codes and MCP to tool errors.
 from __future__ import annotations
 
 import asyncio
+import platform
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -224,6 +225,7 @@ class BallastService:
         return StatusResponse(
             version=__version__,
             driver=rt.settings.driver,
+            host_os=f"{platform.system()} {platform.release()} ({platform.machine()})",
             boot_id=orch.boot_id,
             generation=st.generation,
             pools=tuple(

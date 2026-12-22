@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Web GUI** at `GET /ui`, served by the daemon from files in the package, with a
+  strict Content-Security-Policy and nothing loaded from other hosts. It shows pools,
+  workloads, leases and reservations, and can start, stop, evict, renew, release,
+  reserve and drain with the caller's own token, which stays in `sessionStorage`.
+  The files load without a token; every API route is gated as before.
+- `GET /status` and MCP `get_status` report `host_os` (operating system, kernel
+  release and architecture).
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

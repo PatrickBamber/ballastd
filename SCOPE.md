@@ -35,7 +35,8 @@ enough to maintain and verify properly.
 - **Workload drivers** that launch and stop processes via argv only (no shell),
   including single Docker containers (`driver = "docker"`).
 - **Interfaces:** `ballast` CLI (including standing leases with
-  `ballast lease`), local HTTP API, and an MCP server for agents.
+  `ballast lease`), local HTTP API, an MCP server for agents, and a small web GUI
+  that the daemon serves at `/ui`.
 - **Strict configuration and API validation**: unknown fields are rejected.
 - **Declarative workload profiles** in configuration files.
 
@@ -51,7 +52,8 @@ enough to maintain and verify properly.
 - Running the daemon on Windows.
 - User accounts, multi-tenant authentication or network-exposed APIs beyond
   the local host/LAN use the operator explicitly configures.
-- A graphical user interface.
+- A graphical user interface beyond that built-in page (no desktop app, no
+  frontend build or framework).
 
 ## Maintainer principles
 

@@ -37,6 +37,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `orchestrator/` | Async engine (admit/evict/start/stop), planner, PSI guard, reaper, crash recovery |
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, `demo`, `fake`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
+| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js`, `style.css`, `icon.svg` (no build step), read once at startup |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
@@ -82,6 +83,9 @@ All must pass with zero warnings before committing. Verification runbook:
   "still held?" check stays directly before `Popen`.
 - Every method but GET/HEAD/OPTIONS passes `BrowserGate` (after auth): non-loopback `Origin` ->
   403; without tokens over TCP also a non-loopback `Host`. GET routes must not change state.
+- The GUI is static and has no privileges: only the exact `UI_PATHS` skip `AuthGate`, and
+  its script uses the public API. Keep it free of inline script/style, external URLs and
+  markup built from data (`textContent` only). Tokens live in `sessionStorage` only.
 - The client reads tokens only from flags, env and the invoking user's own
   `ballastd.env` via `envfile.read_env_file` (fail-closed checks); warnings never contain
   token values or unknown key names. The env file's tokens go only to the daemon its
@@ -133,7 +137,7 @@ All must pass with zero warnings before committing. Verification runbook:
 
 ## HTTP API
 
-`GET /health` (open) · `GET /ready` · `GET /status` · `GET /doctor` ·
+`GET /health` (open) · `GET /ui`, `GET /ui/assets/{name}` (open, static) · `GET /ready` · `GET /status` · `GET /doctor` ·
 `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
 `DELETE /leases/{id}` · `GET /workloads` · `POST /workloads/{id}/stop` ·
 `GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
