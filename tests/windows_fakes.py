@@ -26,6 +26,12 @@ from ballastd.win32 import CREATE_SUSPENDED, INVALID_HANDLE, Kernel32, SystemPro
 
 GIB = 2**30
 WIN_BOOT = "11111111-1111-4111-8111-111111111111"
+FAILED = {
+    "WaitForSingleObject": 0xFFFFFFFF,
+    "ResumeThread": 0xFFFFFFFF,
+    "CreateToolhelp32Snapshot": INVALID_HANDLE,
+}
+"""What a failed call returns, unless that is 0 or an ``NTSTATUS``."""
 
 
 class Function:
@@ -121,7 +127,7 @@ class FakeWindows:
             self.meanwhile(name)
             if name in self.fail:
                 self.error = self.fail[name]
-                return self.error if name.startswith("Nt") else 0
+                return self.error if name.startswith("Nt") else FAILED.get(name, 0)
             self.error = 0
             return getattr(self, name)(*args)
 
