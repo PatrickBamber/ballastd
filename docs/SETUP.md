@@ -9,7 +9,8 @@ about your network and security is your choice, and is made in two small files.
 | `~/.config/ballastd/ballastd.toml` | Memory pools, workloads, address and port. No secrets |
 | `~/.config/ballastd/ballastd.env` | Bearer tokens, only if you want them (mode 0600) |
 
-`$XDG_CONFIG_HOME` is respected. Keep both files out of version control.
+If `$XDG_CONFIG_HOME` is set, both are in `$XDG_CONFIG_HOME/ballastd` instead, also
+wherever this guide says `~/.config/ballastd`. Keep them out of version control.
 
 ## 1. Install and start
 
@@ -19,8 +20,9 @@ it from the repository:
 
 ```sh
 uv tool install git+https://github.com/PatrickBamber/ballastd
-ballast init --detect -o ~/.config/ballastd/ballastd.toml
-ballast doctor --config ~/.config/ballastd/ballastd.toml
+config="${XDG_CONFIG_HOME:-$HOME/.config}/ballastd/ballastd.toml"
+ballast init --detect -o "$config"
+ballast doctor --config "$config"
 ```
 
 `init --detect` only reads your hardware and writes a config that fits it. `doctor`
@@ -34,8 +36,8 @@ Then start it:
 | Windows | `ballast serve --config "$HOME\.config\ballastd\ballastd.toml"` |
 | Just trying it | Add `--fake` to `ballast serve`: nothing is ever launched |
 
-On Windows write `"$HOME\.config\ballastd\ballastd.toml"` for the path in the first
-commands as well, and use a Python from python.org or uv, not the Microsoft Store's.
+On Windows write `"$HOME\.config\ballastd\ballastd.toml"` for `"$config"` in the first
+commands, and use a Python from python.org or uv, not the Microsoft Store's.
 
 Check it with `ballast status`, or open `http://127.0.0.1:7433/ui`.
 
@@ -82,10 +84,11 @@ and drain. On Linux and macOS:
 
 ```sh
 (
-  umask 077
-  see=$(openssl rand -hex 32) && change=$(openssl rand -hex 32) &&
-    printf 'BALLASTD_READ_TOKEN=%s\nBALLASTD_MUTATE_TOKEN=%s\n' "$see" "$change" \
-      > ~/.config/ballastd/ballastd.env
+  cd "${XDG_CONFIG_HOME:-$HOME/.config}/ballastd" &&
+    see=$(openssl rand -hex 32) && change=$(openssl rand -hex 32) &&
+    new=$(mktemp ./ballastd.env.XXXXXX) &&
+    printf 'BALLASTD_READ_TOKEN=%s\nBALLASTD_MUTATE_TOKEN=%s\n' "$see" "$change" > "$new" &&
+    mv -f "$new" ballastd.env
 ) && ballast service install
 ```
 
