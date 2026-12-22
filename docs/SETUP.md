@@ -111,13 +111,15 @@ ssh -N -L 17433:127.0.0.1:7433 you@your-server
 Then, in another terminal:
 
 ```sh
+unset BALLAST_UDS BALLAST_TOKEN BALLASTD_TOKEN BALLASTD_READ_TOKEN BALLASTD_MUTATE_TOKEN
 export BALLAST_URL=http://127.0.0.1:17433
 export BALLASTD_TOKEN=<one of the tokens>   # only if the server has any
 ballast status
 ```
 
 `http://127.0.0.1:17433/ui` shows the server, too. With `BALLAST_URL` set, `ballast` never
-sends the tokens in your own `ballastd.env`.
+sends the tokens in your own `ballastd.env`, and the first line makes it forget those of
+another daemon that this terminal may know.
 This is also the way to use all of the web GUI remotely: the daemon refuses changes
 from web pages that were not opened on a loopback address.
 
@@ -139,6 +141,7 @@ from web pages that were not opened on a loopback address.
 4. On the other machine:
 
    ```sh
+   unset BALLAST_UDS BALLAST_TOKEN BALLASTD_TOKEN BALLASTD_READ_TOKEN BALLASTD_MUTATE_TOKEN
    export BALLAST_URL=http://<address or name>:7433
    export BALLASTD_TOKEN=<one of the tokens>
    ballast status
