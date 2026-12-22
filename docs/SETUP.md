@@ -143,8 +143,9 @@ ballast status
 `http://127.0.0.1:17433/ui` shows the server, too. With `BALLAST_URL` set, `ballast` never
 sends the tokens in your own `ballastd.env`, and the first line makes it forget those of
 another daemon that this terminal may know.
-From now on every `ballast` command in this terminal, such as `ballast drain`, is for the
-server. Use another terminal for a daemon on the machine you sit at.
+From now on commands in this terminal that ask a daemon, such as `ballast drain`, ask the
+server. `ballast service`, `init` and `calibrate` are always about the machine you sit at.
+Use another terminal for the daemon there.
 
 This is also the way to use all of the web GUI remotely: the daemon refuses changes
 from web pages that were not opened on a loopback address.
@@ -173,7 +174,7 @@ from web pages that were not opened on a loopback address.
    ballast status
    ```
 
-   Here, too, that terminal is for the server only.
+   Here, too, that terminal is for the server, except for `ballast service`.
 
 For an agent on the other machine, give the server's token a name of its own:
 

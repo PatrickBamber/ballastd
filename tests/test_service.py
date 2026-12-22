@@ -954,6 +954,36 @@ def test_a_commented_out_token_setting_does_not_count(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("platform", ["systemd", "launchd"])
+@pytest.mark.parametrize("name", ["plain", "a b", "$HOME", "100%", 'q"uo\\te', "\u2028", "'x'"])
+@pytest.mark.parametrize(("host", "port"), [(None, None), ("::1", None), ("0.0.0.0", 8144)])
+def test_where_an_installed_daemon_listens_is_read_back(
+    tmp_path: Path, platform: svc.Platform, name: str, host: str | None, port: int | None
+) -> None:
+    unit = tmp_path / "unit"
+    config = tmp_path / name / "ballastd.toml"
+    made = spec(platform, config=config, host=host, port=port, executable=tmp_path / name)
+    unit.write_bytes(svc.render(made))
+    assert svc.installed_daemon(platform, unit) == (config, host, port)
+
+
+@pytest.mark.parametrize("platform", ["systemd", "launchd"])
+@pytest.mark.parametrize(
+    "content", [b"", b"ExecStart=\n", b"ExecStart=/x\n", b"ExecStart=/x serve"]
+)
+def test_a_command_that_install_did_not_write_is_not_guessed_at(
+    tmp_path: Path, platform: svc.Platform, content: bytes
+) -> None:
+    unit = tmp_path / "unit"
+    with pytest.raises(svc.ServiceError, match="No such file"):
+        svc.installed_daemon(platform, unit)
+    if platform == "launchd":
+        content = plistlib.dumps({"ProgramArguments": content.decode().split()})
+    unit.write_bytes(content)
+    with pytest.raises(svc.ServiceError, match="edited"):
+        svc.installed_daemon(platform, unit)
+
+
+@pytest.mark.parametrize("platform", ["systemd", "launchd"])
 def test_a_service_without_a_token_file_or_written_by_others_names_none(
     tmp_path: Path, platform: svc.Platform
 ) -> None:
