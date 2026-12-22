@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -52,6 +53,10 @@ from tests.test_orchestrator_recovery import _record, _starting
 
 S = WorkloadState
 POOL = "unified"
+
+
+REFUSED = "TimeoutError" if sys.platform == "win32" else "ConnectionRefused"
+"""Windows tries a closed port again for two seconds before it says that it is."""
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -236,7 +241,7 @@ def test_http_probe_status_range_and_unreachable(web: _StatusServer) -> None:
     )
     outcome = run_probe(gone, 1.0)
     assert not outcome.ready
-    assert "ConnectionRefused" in outcome.detail
+    assert REFUSED in outcome.detail
 
 
 def test_tcp_probe(web: _StatusServer) -> None:
@@ -301,7 +306,7 @@ def test_unreachable_probe_fails_at_startup_timeout_and_releases(store: StateSto
         message = str(info.value)
         assert "not ready within 0.6s" in message
         assert f"readiness probe {url}" in message
-        assert "ConnectionRefused" in message
+        assert REFUSED in message
         record = store.get_workload("vllm")
         assert record is not None
         assert record.state is S.FAILED

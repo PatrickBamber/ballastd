@@ -91,7 +91,7 @@ def strings(value: object, key: str = "") -> list[tuple[str, str]]:
 
 def test_every_plugin_json_file_is_a_valid_object() -> None:
     files = sorted(PLUGINS.rglob("*.json"))
-    assert {str(f.relative_to(PLUGINS)) for f in files} == {
+    assert {f.relative_to(PLUGINS).as_posix() for f in files} == {
         "chatgpt/.mcp.json",
         "chatgpt/marketplace.example.json",
         "chatgpt/mcp.json",
@@ -259,6 +259,7 @@ def test_chatgpt_configs_prefer_the_plugin_token(
     assert connection_of(monkeypatch, server["args"], env).token == "chosen-read"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the bash found there can be that of WSL")
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 @pytest.mark.parametrize("typed", ["chosen-read", ""], ids=["token", "empty"])
 def test_documented_tunnel_proxy_uses_only_the_typed_token(

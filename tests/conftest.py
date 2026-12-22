@@ -12,6 +12,7 @@ from hypothesis import HealthCheck, settings
 from ballastd import hostos
 
 LINUX_MODULES = (
+    "test_amd_usage.py",
     "test_attribution_api.py",
     "test_clientconf.py",
     "test_delegation.py",
@@ -22,13 +23,15 @@ LINUX_MODULES = (
     "test_host_tools.py",
     "test_lease_cli.py",
     "test_probes_linux.py",
+    "test_process_group.py",
     "test_release_semantics.py",
     "test_service.py",
     "test_unified_usage.py",
     "test_windows_portability.py",
 )
-"""Modules about cgroups, procfs, systemd or POSIX file modes, and the one that
-simulates Windows on a POSIX host. On Windows ``test_windows_process`` and
+"""Modules about cgroups, procfs, sysfs, process groups, systemd or POSIX file modes, and the
+one that simulates Windows on a POSIX host. Signal 0 asks a POSIX process whether it is alive,
+but is Ctrl+C for a whole console on Windows. On Windows ``test_windows_process`` and
 ``test_windows_gpu`` run against the real system instead."""
 
 collect_ignore = list(LINUX_MODULES) if sys.platform == "win32" else []
