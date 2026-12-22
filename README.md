@@ -31,10 +31,15 @@ Status: **v0.2.0 (alpha)**. Interfaces may still change between minor versions.
 Requires Python 3.11+ on Linux with cgroup v2, macOS or Windows (see the macOS and
 Windows status below). `uv tool install` (or
 `pipx install`) puts two equivalent commands on your `PATH`: `ballast` and
-`ballastd`.
+`ballastd`. It isn't on PyPI yet, so install it from the repository.
+
+**[docs/SETUP.md](https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md)
+is the step-by-step guide**: install, add your workloads, connect an agent, and choose
+your own network and security settings. By default nothing but this machine can
+reach the daemon.
 
 ```sh
-uv tool install ballastd        # from a checkout: uv tool install .
+uv tool install git+https://github.com/PatrickBamber/ballastd   # from a checkout: uv tool install .
 ballast init --detect -o ~/.config/ballastd/ballastd.toml   # read-only hardware detection
 ballast doctor --config ~/.config/ballastd/ballastd.toml   # read-only health checks
 ballast service install         # systemd user service; preview with --dry-run
