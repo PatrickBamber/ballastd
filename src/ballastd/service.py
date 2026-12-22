@@ -39,7 +39,7 @@ from typing import Any, Literal, NamedTuple
 
 from ballastd import __version__, hostos
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed
-from ballastd.clientconf import user_config_dir
+from ballastd.clientconf import Connection, resolve_installed, user_config_dir
 from ballastd.delegation import SERVICE_UNIT, SUPERVISOR_LEAF
 from ballastd.envfile import TOKEN_ENV_DEFAULTS, read_env_file
 from ballastd.errors import ConfigError
@@ -59,6 +59,7 @@ __all__ = [
     "exec_start",
     "has_dot_components",
     "install",
+    "installed_connection",
     "installed_daemon",
     "installed_env_file",
     "launchd_domain",
@@ -858,6 +859,39 @@ def _linger_note(
         report.notes.append(
             f"linger is off: the service stops when you log out; to keep it running: {hint}"
         )
+
+
+def installed_connection(
+    platform: Platform,
+    scope: Scope,
+    path: Path,
+    *,
+    token: str | None = None,
+    runner: Runner = run_command,
+    uid: int | None = None,
+    warn: Callable[[str], None] = lambda _: None,
+) -> tuple[Connection, int]:
+    """How to reach the daemon that the installed service runs, and its process ID.
+
+    Its config can have been edited since it was started, and another daemon can have the
+    address, so only one with that ID is the right one. :class:`ServiceError` or
+    :class:`ConfigError` if any of it cannot be told.
+    """
+    state = status(platform, scope, path, runner=runner, uid=uid).state
+    pid = str(state.get("MainPID" if platform == "systemd" else "pid"))
+    if not state["running"] or re.fullmatch("[1-9][0-9]*", pid) is None:
+        raise ServiceError("the installed service is not running")
+    daemon = installed_daemon(platform, path)
+    tokens = None if token else installed_env_file(platform, path)
+    connection = resolve_installed(
+        daemon.config,
+        host=daemon.host,
+        port=daemon.port,
+        env_file=tokens.path if tokens else None,
+        token=token,
+        warn=warn,
+    )
+    return connection, int(pid)
 
 
 def uninstall_preflight(
