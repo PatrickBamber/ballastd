@@ -36,8 +36,8 @@ configuration. It works on Linux, macOS and Windows.
    disturb", and hide desktop icons and other tray icons.
 
 "About & settings" in the GUI shows the ballastd version and the kind of system it runs on, such as
-`Linux 6.8.0 (x86_64)`. The GUI shows no live figures (tokens per second, CPU, network), as nothing
-real runs. Neither it nor the tray shows a computer name, user name, path, token or any
+`Linux 6.8.0 (x86_64)`. The tokens per second of `llama-3.1-8b` are invented, too, and CPU and
+network are not shown. Neither it nor the tray shows a computer name, user name, path, token or any
 address but `127.0.0.1`.
 
 ## What to show

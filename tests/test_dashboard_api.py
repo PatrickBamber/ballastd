@@ -186,6 +186,21 @@ def test_pools_name_their_domains_and_profiles_their_dependencies(tmp_path: Path
     run(tmp_path, scenario, workload("app", 1, depends_on=["db"]), workload("db", 1))
 
 
+def test_a_profile_says_what_it_is_if_the_configuration_does(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        profiles = (await c.request("GET", "/profiles")).data
+        said = {p["name"]: p["description"] for p in profiles}
+        assert said == {"app": "Answers questions.", "db": None}
+
+    run(tmp_path, scenario, workload("app", 1, description="Answers questions."), workload("db", 1))
+
+
+@pytest.mark.parametrize("description", ["", " ", "two\nlines", "x" * 201, 5])
+def test_a_description_is_one_short_line(tmp_path: Path, description: object) -> None:
+    with pytest.raises(ValueError, match=r"workloads\.0\.description"):
+        parse(tmp_path, workload("a", 1, description=description))
+
+
 def test_status_names_the_active_dependants(tmp_path: Path) -> None:
     async def scenario(c: AsgiClient) -> None:
         db, _ = await start(c, "db")
