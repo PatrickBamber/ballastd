@@ -1,7 +1,7 @@
 {
   "name": "ballastd",
   "displayName": "ballastd",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Check memory headroom, plan admission, and hold leases or reservations for heavy local AI workloads through the ballastd daemon.",
   "author": {
     "name": "ballastd contributors",

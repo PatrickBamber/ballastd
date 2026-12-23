@@ -2,6 +2,7 @@
 state_dir = "state"
 
 [daemon]
+display_name = "Demo machine"
 driver = "fake"
 sweep_interval_s = 1.0
 

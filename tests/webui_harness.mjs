@@ -258,6 +258,10 @@ globalThis.fetch = async (path, { method, headers, body }) => {
       const detail = given.details?.[decodeURIComponent(path.slice("workloads/".length))];
       return detail ? reply(200, detail) : reply(404, { error: { code: "unknown_workload" } });
     }
+    if (path === "about" && given.unlock && headers.Authorization === `Bearer ${TOKEN_B}`) {
+      if (world.slow) await world.slow.promise;
+      return reply(200, { ...views.about(), access: "control" });
+    }
     const found = views[path]();
     return reply(path === "ready" && !found.ready ? 503 : 200, found);
   }
@@ -348,6 +352,10 @@ const areas = [
   "workloads",
 ];
 const page = () => ({
+  access: $("access-level").textContent,
+  machine: $("machine").textContent,
+  unlockError: $("unlock-error").textContent,
+  replaced: stored.get("ballastd.token") === TOKEN_B,
   areas: Object.fromEntries(areas.map((id) => [id, serialise($(id))])),
   banner: { hidden: $("read-only").hidden, text: $("read-only").textContent },
   drain: control("drain"),
@@ -367,6 +375,19 @@ let clock = 0;
 const now = performance.now.bind(performance);
 performance.now = () => now() + clock;
 const steps = {
+  async unlock(mode) {
+    if (!$("about").open) await answer("access-level");
+    const submit = (value) => {
+      $("control-token").value = value;
+      $("unlock-form").emit("submit");
+    };
+    if (mode === "close" || mode === "race") world.slow = deferred();
+    submit(mode === "read" ? TOKEN_A : mode === "list" ? TOKEN_A + "," + TOKEN_B : TOKEN_B);
+    if (mode === "close") $("about").close();
+    if (mode === "race") submit(TOKEN_A);
+    world.slow?.resolve();
+    await settle();
+  },
   press,
   click: answer,
   async open([area, key, how = "click"]) {

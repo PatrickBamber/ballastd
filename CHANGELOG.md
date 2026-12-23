@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- The dashboard shows current access and lets a read-only user unlock full control
+  in Settings without clearing a working token first.
+- The dashboard and tray show the daemon's hostname or configured `[daemon]`
+  `display_name` and total pool capacity.
+- Optimise explains how many workloads stayed and when to check metrics.
+
 ## [0.4.0] - 2026-12-23
 
 A tray icon, a new dashboard with the details of each workload, and `ballast optimise`, which frees
