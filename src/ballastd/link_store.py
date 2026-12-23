@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -61,6 +61,9 @@ class State(Strict):
     grants: dict[Fingerprint, Grant] = Field(default_factory=dict)
     peers: dict[Fingerprint, Peer] = Field(default_factory=dict)
 
+    def inviting(self) -> bool:
+        return bool(self.invite_hash) and time.time() < self.expires
+
 
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -76,8 +79,25 @@ def _check(info: os.stat_result, *, directory: bool = False) -> None:
         raise LinkError("links require a private directory and files owned by this user")
 
 
+def _ensure_private_place(directory: Path) -> None:
+    """Windows has no mode bits: what keeps others out there is the user's own profile."""
+    if not hostos.is_windows():
+        return
+    profile = os.environ.get("USERPROFILE")
+    if not profile or not directory.resolve().is_relative_to(Path(profile).resolve()):
+        raise LinkError("on Windows links_dir has to be inside your user profile")
+
+
+def _crypto(name: str) -> Any:
+    try:
+        return importlib.import_module(f"cryptography.{name}")
+    except ImportError:
+        raise LinkError("linking machines needs the extra ballastd[links]") from None
+
+
 class Store:
     def __init__(self, directory: Path) -> None:
+        _ensure_private_place(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         _check(directory.lstat(), directory=True)
         self.directory = directory
@@ -113,10 +133,10 @@ class Store:
         return path
 
     def generate(self) -> tuple[str, str]:
-        x509 = importlib.import_module("cryptography.x509")
-        hashes = importlib.import_module("cryptography.hazmat.primitives.hashes")
-        serialization = importlib.import_module("cryptography.hazmat.primitives.serialization")
-        ec = importlib.import_module("cryptography.hazmat.primitives.asymmetric.ec")
+        x509 = _crypto("x509")
+        hashes = _crypto("hazmat.primitives.hashes")
+        serialization = _crypto("hazmat.primitives.serialization")
+        ec = _crypto("hazmat.primitives.asymmetric.ec")
 
         private = ec.generate_private_key(ec.SECP256R1())
         name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, secrets.token_hex(16))])
@@ -160,7 +180,7 @@ class Store:
 
     def enroll(self, code: str, pem: str) -> str:
         with self.edit() as state:
-            if time.time() >= state.expires or not hmac.compare_digest(
+            if not state.inviting() or not hmac.compare_digest(
                 state.invite_hash, digest(code.encode())
             ):
                 raise LinkError("invalid or expired invitation")

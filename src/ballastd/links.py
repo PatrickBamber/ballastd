@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import ssl
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -14,11 +16,21 @@ from typing import Literal
 import click
 from pydantic import Field
 
-from ballastd.api.environments import operation
-from ballastd.audit import audit
+from ballastd.audit import AUDIT_LOGGER, audit
+from ballastd.clientconf import CONFIG_FILENAME, user_config_dir
+from ballastd.config import load_config
+from ballastd.errors import BallastError
+from ballastd.link_scope import operation
 from ballastd.link_store import Access, Address, LinkError, Listener, Peer, Store, Strict, digest
 
+__all__ = ["CONTROL_TIMEOUT_S", "READ_TIMEOUT_S", "LinkError", "Links", "link"]
+
 Handler = Callable[[str, str, bytes, str], Awaitable[tuple[int, bytes]]]
+READ_TIMEOUT_S = 8.0
+CONTROL_TIMEOUT_S = 1800.0
+"""A start ends only when the model is ready, which its own daemon bounds."""
+_CONNECT_S = 5.0
+_MAX_ENROLL = 8 * 1024
 _MAX_REQUEST = 256 * 1024
 _MAX_REPLY = 8 * 1024 * 1024
 
@@ -67,9 +79,10 @@ async def _exchange(
 ) -> tuple[_Reply, str]:
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     async with asyncio.timeout(timeout):
-        reader, writer = await asyncio.open_connection(
-            address.host, address.port, ssl=context, ssl_handshake_timeout=5
-        )
+        async with asyncio.timeout(_CONNECT_S):
+            reader, writer = await asyncio.open_connection(
+                address.host, address.port, ssl=context, ssl_handshake_timeout=_CONNECT_S
+            )
         try:
             der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
             if not der or not hmac.compare_digest(digest(der), fingerprint):
@@ -86,7 +99,8 @@ class Links:
         self.store = Store(directory)
         self.server: asyncio.Server | None = None
         self.tasks: set[asyncio.Task[None]] = set()
-        self.outbound = asyncio.Semaphore(8)
+        self.slots = {"read": asyncio.Semaphore(8), "control": asyncio.Semaphore(8)}
+        """Apart, so that starts which take minutes never hold up the figures."""
 
     @property
     def fingerprint(self) -> str:
@@ -128,8 +142,11 @@ class Links:
         return identity
 
     async def request(self, peer_id: str, method: str, path: str, body: bytes) -> tuple[int, bytes]:
+        scope = operation(method, path)
+        if scope is None:
+            raise LinkError("unknown operation")
         try:
-            async with self.outbound:
+            async with self.slots[scope]:
                 peer = self.store.read().peers.get(peer_id)
                 if not peer:
                     raise LinkError("unknown peer")
@@ -141,10 +158,14 @@ class Links:
                     {"method": method, "path": path, "body": body.decode()}
                 )
                 reply, _ = await _exchange(
-                    peer, peer_id, context, request, 8 if method == "GET" else 120
+                    peer,
+                    peer_id,
+                    context,
+                    request,
+                    READ_TIMEOUT_S if scope == "read" else CONTROL_TIMEOUT_S,
                 )
                 if reply.access != peer.access:
-                    with self.store.edit() as state:
+                    with suppress(OSError, ValueError), self.store.edit() as state:
                         if state.peers.get(peer_id) == peer:
                             state.peers[peer_id].access = reply.access
                 return reply.status, reply.body.encode()
@@ -195,8 +216,10 @@ class Links:
     ) -> None:
         try:
             der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+            if not der and not self.store.read().inviting():
+                return
             async with asyncio.timeout(5):
-                data = await _read(reader, _MAX_REQUEST)
+                data = await _read(reader, _MAX_REQUEST if der else _MAX_ENROLL)
             if der:
                 reply = await self._dispatch(
                     digest(der), _Request.model_validate_json(data), handler
@@ -245,11 +268,36 @@ class _LinkGroup(click.Group):
 
 
 @click.group(cls=_LinkGroup)
-@click.option("--directory", required=True, type=click.Path(path_type=Path, file_okay=False))
+@click.option(
+    "--directory",
+    type=click.Path(path_type=Path, file_okay=False),
+    help="Default: links_dir in [api] of the default configuration.",
+)
 @click.pass_context
-def link(ctx: click.Context, directory: Path) -> None:
-    """Manage one-way dashboard links locally. Use the same directory as serve --links."""
-    ctx.obj = Links(directory)
+def link(ctx: click.Context, directory: Path | None) -> None:
+    """Link machines, so that one dashboard shows them all.
+
+    A link has one direction: `invite` and `approve` run on the machine to be shown,
+    `connect` on the one with the dashboard.
+    """
+    logger = logging.getLogger(AUDIT_LOGGER)
+    logger.setLevel(logging.INFO)
+    if not logging.getLogger().handlers:
+        logging.basicConfig(stream=sys.stderr, format="%(name)s %(message)s")
+    ctx.obj = Links(directory or _configured())
+
+
+def _configured() -> Path:
+    path = user_config_dir() / CONFIG_FILENAME
+    try:
+        found = load_config(path).api.links_dir
+    except (BallastError, ValueError):
+        raise click.UsageError(f"cannot read {path}: use --directory") from None
+    if found is None:
+        raise click.UsageError(
+            f'add links_dir = "links" to [api] in {path} and restart ballastd, or use --directory'
+        )
+    return Path(found)
 
 
 @link.command()
