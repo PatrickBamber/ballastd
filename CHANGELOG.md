@@ -34,6 +34,10 @@ Planned as 0.4.0.
 - `[workloads.metrics]` shows what a vLLM server (tokens/s, requests, KV cache) or Ollama (loaded
   models) reports. The host's CPU and network are shown on Linux. What is not measured is left out
   ([decision record](docs/decisions/0002-dashboard-metrics.md)).
+- **Details of a workload** in a drawer on the dashboard: memory now, its highest and its course, use, leases,
+  running time, recent events, dependencies, command, and what a vLLM server reports (tokens per second and
+  in total, requests, KV cache). New: `GET /workloads/{id}`. The history is in memory only.
+- `[workloads.metrics] api_key_env` names a variable with the key of a model server that asks for one.
 - **`ballast optimise`** and **Optimise** on the dashboard free the memory of idle workloads. A plan
   first says what would stop and what that frees; nothing stops before you agree, and what was used
   in the meantime is skipped. A workload is idle only if its server proves it (vLLM today), and is
@@ -51,6 +55,7 @@ Planned as 0.4.0.
 
 ### Changed
 
+- `GET /profiles` shows `[hidden]` for values in `argv` that look like secrets.
 - With a read token the dashboard's controls are off and say why, instead of failing when used.
 - ballastd has a logo, a sailboat with a ballast keel, on the dashboard and in the tray. The tray
   and the browser tab show it in green, amber or red (`web/status-*.png`, instead of `icon.svg`).

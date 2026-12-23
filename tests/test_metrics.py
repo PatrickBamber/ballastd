@@ -11,6 +11,7 @@ from contextlib import contextmanager, suppress
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from ballastd import metrics
 from ballastd.metrics import (
@@ -192,7 +193,7 @@ def test_ollama_with_nothing_loaded_and_with_very_many() -> None:
         b"\xff\xfe",
         "[" * 200_000,
     ],
-    ids=str,
+    ids=lambda body: repr(body[:12]),
 )
 def test_an_unusable_ollama_answer_is_nothing(body: str | bytes) -> None:
     assert read("ollama", reply(body)) is None
@@ -331,3 +332,34 @@ def test_a_long_damaged_line_costs_no_time(filler: str) -> None:
     assert time.process_time() - began < 1
     assert isinstance(found, VllmReading)
     assert found.running is None
+
+
+def test_a_key_is_sent_only_if_one_is_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MODEL_KEY", "k" * 40)
+    seen: list[bytes] = []
+    with serving(reply(QUIET_ENGINE), seen) as url:
+        plain = MetricsSource(kind="vllm", url=url)
+        keyed = MetricsSource(kind="vllm", url=url, api_key_env="MODEL_KEY")
+        assert read_metrics(plain, 5) is not None
+        assert read_metrics(keyed, 5) is not None
+    assert [b"Authorization: Bearer " + b"k" * 40 in request for request in seen] == [False, True]
+    assert "k" * 40 not in repr(keyed)
+
+
+@pytest.mark.parametrize("key", [None, "", "two words", "line\r\nX-Injected: 1", "caf\u00e9"])
+def test_without_a_usable_key_nothing_is_sent(
+    monkeypatch: pytest.MonkeyPatch, key: str | None
+) -> None:
+    monkeypatch.delenv("MODEL_KEY", raising=False)
+    if key is not None:
+        monkeypatch.setenv("MODEL_KEY", key)
+    seen: list[bytes] = []
+    with serving(reply(QUIET_ENGINE), seen) as url:
+        assert read_metrics(MetricsSource(kind="vllm", url=url, api_key_env="MODEL_KEY"), 5) is None
+    assert seen == []
+
+
+@pytest.mark.parametrize("name", ["", "A B", "1A", "BALLASTD_READ_TOKEN", "ballast_token"])
+def test_the_name_of_the_key_is_checked(name: str) -> None:
+    with pytest.raises(ValidationError):
+        MetricsSource(kind="vllm", url="http://127.0.0.1:8000", api_key_env=name)

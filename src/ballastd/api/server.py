@@ -587,6 +587,10 @@ def _install_extras(app: FastAPI, auth: AuthConfig) -> None:
         scopes = resolve_scopes(auth, request.headers.get("authorization"))
         return _json(_service(request).about(scopes))
 
+    @app.get("/workloads/{workload_id}")
+    async def workload(workload_id: str, _: Read, request: Request) -> JSONResponse:
+        return _json(_service(request).workload(workload_id))
+
     @app.get("/activity")
     async def activity(_: Read, request: Request) -> JSONResponse:
         return _json(await _service(request).activity())

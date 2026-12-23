@@ -41,6 +41,10 @@ export function record(name, value, format, at = performance.now()) {
   histories.set(name, history);
 }
 
+export function replay(name, points, format, gap) {
+  histories.set(name, { points, format, gap });
+}
+
 export const forget = () => histories.clear();
 
 function place(points, limit) {
@@ -67,7 +71,7 @@ export function sparkline(name, { label, limit = null }) {
   const runs = [];
   let before = null;
   for (const point of place(history.points, limit)) {
-    if (!before || point.at - before.at > GAP_MS) runs.push([]);
+    if (!before || point.at - before.at > (history.gap ?? GAP_MS)) runs.push([]);
     runs.at(-1).push(point);
     before = point;
   }

@@ -411,11 +411,20 @@ class DaemonRuntime:
         while not self._stop.is_set():
             try:
                 await self.orchestrator.sweep()
+                self._remember_usage(self.orchestrator)
             except BallastError as exc:
                 log.warning("probe sweep failed: %s", exc)
             except Exception:  # visible as the orchestrator's last_sweep_error, too
                 log.exception("probe sweep crashed")
             await self._sleep(interval)
+
+    @staticmethod
+    def _remember_usage(orchestrator: Orchestrator) -> None:
+        entries = {entry.workload_id: entry.usage for entry in orchestrator.ledger.entries()}
+        orchestrator.history.keep_only(entries)
+        now = orchestrator.now_ns()
+        for workload_id, usage in entries.items():
+            orchestrator.history.used(workload_id, usage, now)
 
     async def _use_loop(self, optimiser: Optimiser) -> None:
         while not self._stop.is_set():

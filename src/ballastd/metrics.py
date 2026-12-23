@@ -1,23 +1,26 @@
 """What a model server says about itself (``[workloads.metrics]``), for the web GUI.
 
 Optional and configured per workload, like a readiness probe: the address is an
-``http://`` URL on a loopback host, fetched with ``GET`` without credentials, redirects
-or proxies. No admission decision uses the answer. A figure that the server does not
-report is ``None``, never an estimate::
+``http://`` URL on a loopback host, fetched with ``GET`` without redirects or proxies, and
+without credentials unless ``api_key_env`` names the environment variable with a key. No
+admission decision uses the answer. A figure that the server does not report is ``None``,
+never an estimate. Each kind of server is one entry of ``_PROVIDERS``::
 
     [workloads.metrics]
     kind = "vllm"                       # or "ollama"
     url = "http://127.0.0.1:8000"       # base address, without /metrics
+    api_key_env = "VLLM_API_KEY"        # only if the server asks for a key
 """
 
 from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import socket
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlsplit
@@ -34,6 +37,8 @@ _MAX_MODELS = 32
 _MAX_NAME = 120
 _OK_RE = re.compile(rb"HTTP/1\.[01] 200(?: |$)")
 _LENGTH_RE = re.compile(rb"(?i)\r\ncontent-length:[ \t]*([^\r\n]*)")
+_KEY_RE = re.compile(r"[\x21-\x7e]+")
+_VARIABLE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _NAME_RE = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
 _TIME_RE = re.compile(r"-?[0-9]+")
 _COUNTERS = ("vllm:generation_tokens_total", "vllm:prompt_tokens_total")
@@ -46,6 +51,8 @@ class MetricsSource(StrictModel):
     kind: Literal["vllm", "ollama"]
     url: StrictStr
     """Base address on a loopback host; ``/metrics`` or ``/api/ps`` is added to it."""
+    api_key_env: StrictStr | None = None
+    """Variable of the daemon's environment with a key, sent as a bearer token to ``url`` only."""
 
     @field_validator("url")
     @classmethod
@@ -55,6 +62,18 @@ class MetricsSource(StrictModel):
         if parts.path not in ("", "/") or "?" in url:
             raise ValueError("metrics url must be a base address without a path or query")
         return url
+
+    @field_validator("api_key_env")
+    @classmethod
+    def _variable(cls, name: str | None) -> str | None:
+        """ballastd's own tokens never go to a model server."""
+        if name is None:
+            return None
+        if not _VARIABLE_RE.fullmatch(name):
+            raise ValueError("api_key_env must be the name of an environment variable")
+        if name.upper().startswith("BALLAST"):
+            raise ValueError("api_key_env must not name a variable of ballastd")
+        return name
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,17 +104,36 @@ class OllamaReading:
     models: tuple[OllamaModel, ...]
 
 
-def read_metrics(source: MetricsSource, timeout_s: float) -> VllmReading | OllamaReading | None:
+Reading = VllmReading | OllamaReading
+
+
+@dataclass(frozen=True, slots=True)
+class _Provider:
+    path: str
+    parse: Callable[[str], Reading]
+
+
+def read_metrics(source: MetricsSource, timeout_s: float) -> Reading | None:
     """One blocking request within ``timeout_s``; ``None`` if there is no usable answer."""
-    path = "/metrics" if source.kind == "vllm" else "/api/ps"
+    provider = _PROVIDERS[source.kind]
     try:
-        body = _get(source.url, path, time.monotonic() + timeout_s).decode("utf-8")
-        return _vllm(body) if source.kind == "vllm" else _ollama(json.loads(body))
+        key = _key(source.api_key_env)
+        body = _get(source.url, provider.path, time.monotonic() + timeout_s, key)
+        return provider.parse(body.decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
 
 
-def _get(url: str, path: str, deadline: float) -> bytes:
+def _key(variable: str | None) -> str | None:
+    if variable is None:
+        return None
+    key = os.environ.get(variable, "")
+    if not _KEY_RE.fullmatch(key):
+        raise ValueError(f"{variable} is not set to a usable key")
+    return key
+
+
+def _get(url: str, path: str, deadline: float, key: str | None = None) -> bytes:
     """HTTP/1.0, so that the body is plain and ends with the connection."""
     parts = urlsplit(url)
     host = parts.hostname or "127.0.0.1"
@@ -103,8 +141,9 @@ def _get(url: str, path: str, deadline: float) -> bytes:
     authority = f"[{host}]" if ":" in host else host
     request = (
         f"GET {path} HTTP/1.0\r\nHost: {authority}:{port}\r\n"
-        "User-Agent: ballastd-metrics\r\nAccept: */*\r\n\r\n"
+        "User-Agent: ballastd-metrics\r\nAccept: */*\r\n"
     )
+    request += "\r\n" if key is None else f"Authorization: Bearer {key}\r\n\r\n"
     received = bytearray()
     with socket.create_connection((host, port), timeout=_left(deadline)) as sock:
         sock.sendall(request.encode("ascii"))
@@ -193,7 +232,8 @@ def _sample(line: str) -> tuple[str, str, float] | None:
     return name, labels, value
 
 
-def _ollama(reply: object) -> OllamaReading:
+def _ollama(text: str) -> OllamaReading:
+    reply: object = json.loads(text)
     models = reply.get("models") if isinstance(reply, dict) else None
     if not isinstance(models, list):
         raise ValueError("no list of models")
@@ -213,3 +253,9 @@ def _ollama_models(models: list[object]) -> Iterable[OllamaModel]:
 
 def _size(value: object) -> int | None:
     return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+_PROVIDERS: Mapping[str, _Provider] = {
+    "vllm": _Provider("/metrics", _vllm),
+    "ollama": _Provider("/api/ps", _ollama),
+}

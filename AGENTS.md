@@ -42,8 +42,9 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
-| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `charts.js` (icons, sparklines, rings), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
+| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
 | `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
+| `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
 | `usage.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure), and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
 | `buildinfo.py` | Commit of an installation from git (PEP 610), for `GET /about` |
 | `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
@@ -116,10 +117,11 @@ All must pass with zero warnings before committing. Verification runbook:
   line that cannot be read is unknown as a whole; counters are compared per series, not as totals. `Optimiser.apply` asks again and begins the stop in the same
   synchronous step that judges the answer; it takes a plan once, and only `reclaim_idle` profiles that
   are not pinned. Planning stops nothing and is open to read tokens.
-- Figures for people (`GET /activity`, `endings`, `depends_on`/`dependants`) never enter a decision (the
+- Figures for people (`GET /activity`, `GET /workloads/{id}`, `Orchestrator.history`, `endings`, `depends_on`/`dependants`) never enter a decision (the
   use of a workload is read separately, in the background, for `optimise` only). What was
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
-  loopback `http://` address, bounded in time and size.
+  loopback `http://` address, bounded in time and size, with a key only if `api_key_env` names a variable
+  (never one of ballastd's); without a usable key nothing is sent. An `argv` leaves the API only through `masked`.
 - The GUI is static and has no privileges: only the exact `UI_PATHS` skip `AuthGate`, and
   its script uses the public API. Its colours, spacing and type
   sizes are the variables at the top of `style.css`; every animation stops with
@@ -258,7 +260,7 @@ All must pass with zero warnings before committing. Verification runbook:
 
 `GET /health` (open) · `GET /ui`, `GET /ui/assets/{name}` (open, static) · `GET /ready` · `GET /status` · `GET /doctor` ·
 `GET /about` · `GET /activity` · `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
-`DELETE /leases/{id}` · `GET /workloads` · `POST /workloads/{id}/stop` ·
+`DELETE /leases/{id}` · `GET /workloads` · `GET /workloads/{id}` · `POST /workloads/{id}/stop` ·
 `GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
 `POST /optimise/plan` · `POST /optimise/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.

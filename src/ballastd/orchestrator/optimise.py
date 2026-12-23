@@ -24,7 +24,7 @@ from ballastd.audit import audit
 from ballastd.errors import UnknownPlan
 from ballastd.lease import Lease
 from ballastd.lifecycle import WorkloadState
-from ballastd.metrics import MetricsSource, OllamaReading, VllmReading, read_metrics
+from ballastd.metrics import MetricsSource, Reading, VllmReading, read_metrics
 from ballastd.orchestrator.engine import Orchestrator
 from ballastd.orchestrator.planner import release_gain
 from ballastd.topology import PoolId
@@ -46,7 +46,7 @@ _TIMEOUT_S: Final = 1.5
 
 _NS: Final = 1_000_000_000
 
-Reader = Callable[[MetricsSource, float], VllmReading | OllamaReading | None]
+Reader = Callable[[MetricsSource, float], Reading | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +160,9 @@ class Optimiser:
         self._tracker.observe(
             workload_id, reading, asked_at_ns=asked, answered_at_ns=self._orch.now_ns()
         )
+        if isinstance(reading, VllmReading) or reading is None:
+            tokens = None if reading is None else reading.generated_tokens
+            self._orch.history.counted(workload_id, tokens, self._orch.now_ns())
         return asked
 
     def use(self, workload_id: str) -> Use | None:
