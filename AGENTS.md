@@ -112,7 +112,8 @@ All must pass with zero warnings before committing. Verification runbook:
   scheme is not compared, a TLS proxy changes it) or in
   `[api] allowed_origins` (exact; refused at startup without tokens). GET routes must not change state.
 - A workload is `Idle` only if its server's own figures prove it up to the last reading; no signal, an old or
-  a failed reading is `Unknown`, never `Idle`. `Optimiser.apply` asks again and begins the stop in the same
+  a failed reading is `Unknown`, never `Idle`, and after a gap the time starts again. A metric with one
+  line that cannot be read is unknown as a whole; counters are compared per series, not as totals. `Optimiser.apply` asks again and begins the stop in the same
   synchronous step that judges the answer; it takes a plan once, and only `reclaim_idle` profiles that
   are not pinned. Planning stops nothing and is open to read tokens.
 - Figures for people (`GET /activity`, `endings`, `depends_on`/`dependants`) never enter a decision (the
@@ -129,13 +130,15 @@ All must pass with zero warnings before committing. Verification runbook:
 - The tray is a client only: existing endpoints, tokens from `resolve_connection`, no listener. Only
   `tray/desktop.py` imports pystray/Pillow, on use; the core never depends on them. `Stop`/`Evict`/`Drain`
   reach `Session.perform` only after `Desktop.confirm`, on the session whose figures were shown; a drain is
-  refused if the leases or reservations differ from those shown (looked up right before; the API has no
-  atomic check). Every menu is bound to its session: a click never reaches a daemon of a later refresh. Its texts never quote an exception that
+  refused if the leases or reservations differ from those shown (looked up right before, and `approved`
+  in `POST /drain`, which a daemon before 0.4.0 does not know). Every menu is bound to its session: a click never reaches a daemon of a later refresh. Its texts never quote an exception that
   could hold a token, and the autostart entry holds no address or token. Dialog texts are arguments of
   `osascript`, never part of the script. macOS changes run on the main thread in the default
   run-loop mode and Windows changes on the thread that owns the menu, so a menu never changes while it is open.
 - `approved_victims` is checked against the plan in the same synchronous step that begins
   the eviction; another victim means `eviction_not_approved` (409) and nothing is stopped.
+- `drain_all(approved=...)` compares the ids after the admissions under way have settled and new ones are
+  refused, in the same synchronous step that begins to release.
 - The client reads tokens only from flags, env and the invoking user's own
   `ballastd.env` via `envfile.read_env_file` (fail-closed checks); warnings never contain
   token values or unknown key names. The env file's tokens go only to the daemon its

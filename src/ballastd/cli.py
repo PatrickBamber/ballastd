@@ -722,6 +722,15 @@ def _human_optimised(done: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _optimise_plan(client: BallastClient, as_json: bool) -> Any:
+    try:
+        return client.call("POST", "/optimise/plan")
+    except ApiError as exc:
+        if exc.code != "not_found":
+            raise
+        _fail(EXIT_REFUSED, "not_supported", "this daemon is older than 0.4.0", as_json=as_json)
+
+
 @main.command()
 @_connection_options
 @click.option("--dry-run", is_flag=True, help="Only show the plan (a read token is enough).")
@@ -753,7 +762,7 @@ def optimise(
     client = _resolve_client(
         "read" if dry_run else "mutate", url, uds, token, timeout, as_json=as_json
     )
-    plan = _client_errors(as_json, lambda: client.call("POST", "/optimise/plan"))
+    plan = _client_errors(as_json, lambda: _optimise_plan(client, as_json))
     if not as_json:
         click.echo(_human_optimise_plan(plan))
     if dry_run or plan["plan_id"] is None or (as_json and not yes):
@@ -761,6 +770,8 @@ def optimise(
             _emit(as_json, {"plan": plan, "result": None}, str)
         return
     if not yes:
+        if sys.stdin is None:
+            _fail(EXIT_INVALID, "no_terminal", "cannot ask here: use --yes or --dry-run")
         click.confirm("Evict these now?", abort=True)
     done = _client_errors(
         as_json, lambda: client.call("POST", "/optimise/apply", {"plan_id": plan["plan_id"]})
@@ -2033,6 +2044,7 @@ def _autostart_result(as_json: bool, change: Callable[[Any], None]) -> None:
         enabled = entry.is_enabled()
         program = entry.program() if enabled else None
         works = program is not None and Path(program).is_file()
+        ours = entry.is_ours()
         data = {
             "enabled": enabled,
             "location": entry.location,
@@ -2042,7 +2054,9 @@ def _autostart_result(as_json: bool, change: Callable[[Any], None]) -> None:
         _fail(EXIT_INVALID, "autostart_failed", str(exc), as_json=as_json)
     state = "enabled" if data["enabled"] else "disabled"
     _emit(as_json, data, lambda: f"start at login: {state} ({data['location']})")
-    if enabled and not works:
+    if enabled and not ours:
+        _warn(f"{data['location']} was not made by ballast")
+    elif enabled and not works:
         _warn(
             f"the entry starts {program or 'a program that cannot be read from it'}, which is "
             "not there: run `ballast tray autostart enable` again"

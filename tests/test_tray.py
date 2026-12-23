@@ -31,7 +31,7 @@ from ballastd.api.auth import AuthConfig
 from ballastd.api.runtime import ServerSettings
 from ballastd.api.server import create_app
 from ballastd.cli import EXIT_INVALID, main
-from ballastd.client import BallastClient
+from ballastd.client import ApiError, ApiResponse, BallastClient
 from ballastd.clientconf import Connection
 from ballastd.tray import app as app_module
 from ballastd.tray import desktop as desktop_module
@@ -456,7 +456,7 @@ def test_drain_ends_everything_and_keeps_admission_open(daemon: str, requests_se
     action = offered(daemon, Drain)
     assert session_for(daemon).perform(action) == "Drained"
     bodies = [json.loads(body) for _, path, _, body in requests_seen if path == "/drain"]
-    assert bodies == [{"close": False}]
+    assert bodies == [{"close": False, "approved": sorted(action.holders)}]
     assert figures(daemon).holders == frozenset()
     assert session_for(daemon).snapshot().health is Health.HEALTHY
     lease(daemon)
@@ -470,6 +470,32 @@ def test_drain_is_refused_when_holders_changed(daemon: str, requests_seen: Seen)
         session_for(daemon).perform(action)
     assert not [path for _, path, _, _ in requests_seen if path == "/drain"]
     assert len(figures(daemon).leases) == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "ended"),
+    [(409, "drain_not_approved", False), (422, "invalid_request", True)],
+)
+def test_the_daemon_checks_the_drain_unless_it_is_too_old(
+    daemon: str, monkeypatch: pytest.MonkeyPatch, status: int, code: str, *, ended: bool
+) -> None:
+    lease(daemon)
+    action = offered(daemon, Drain)
+    session = session_for(daemon)
+    call = BallastClient.call
+
+    def refusing(self: BallastClient, method: str, path: str, body: Any = None, **kw: Any) -> Any:
+        if path == "/drain" and "approved" in body:
+            raise ApiError(ApiResponse(status, {"error": {"code": code}}))
+        return call(self, method, path, body, **kw)
+
+    monkeypatch.setattr(BallastClient, "call", refusing)
+    if ended:
+        assert session.perform(action) == "Drained"
+    else:
+        with pytest.raises(ActionFailed, match="Nothing was drained"):
+            session.perform(action)
+    assert (figures(daemon).leases == []) is ended
 
 
 @pytest.mark.parametrize("kind", [Stop, Evict, Drain])

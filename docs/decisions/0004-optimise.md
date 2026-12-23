@@ -16,7 +16,8 @@ makes a workload idle:
   counters have not moved for `idle_after_s` (900 seconds by default). Today that is vLLM, through
   `[workloads.metrics]`.
 - Its lease was not renewed in that time either.
-- The figures are recent. The time counts up to the last answer, not up to now.
+- The figures are recent and without a gap. The time counts up to the last answer, not up to now,
+  and starts again after an answer that was missing or could not be read in full.
 
 Everything else is not known, and stays. Ollama reports loaded models but no requests, so its
 workloads are never idle. So are those without `[workloads.metrics]`.
@@ -30,7 +31,7 @@ default. `evictable = false` always wins.
 the rest stays; it stops nothing, so a read token is enough. `POST /optimise/apply` takes the id of
 that plan, once, within 5 minutes. It asks each server again, and reads the answer and begins the
 stop in one step that nothing can interrupt. What was used in between, or can't be proven idle
-any more, is skipped. The stop is the ordinary one, with verified release.
+any more, is skipped, also if it has been used and is idle again. The stop is the ordinary one, with verified release.
 
 `tests/test_usage.py` checks "what was used lately is never idle" with random histories. The TLA+ model
 was not extended: it has no notion of requests, and for the ledger this stop is an ordinary one.

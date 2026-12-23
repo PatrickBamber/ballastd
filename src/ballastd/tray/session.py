@@ -20,6 +20,8 @@ READ_TIMEOUT_S = 10.0
 _DENIED = frozenset({401, 403})
 _GONE = 404
 _UNCLEAR = 500
+_NOT_UNDERSTOOD = 422
+_CHANGED = "Nothing was drained: leases or reservations have changed"
 _PROFILES = TypeAdapter(list[Profile])
 
 
@@ -113,9 +115,19 @@ class Session:
             raise ActionFailed("The answer did not come from a known ballastd") from None
 
     def _drain(self, action: Drain) -> str:
+        """The daemon ends only what was shown. One before 0.4.0 does not know ``approved``."""
         if Status.model_validate(self._read("/status")).holders != action.holders:
-            raise ActionFailed("Nothing was drained: leases or reservations have changed")
-        reply = _Drained.model_validate(self.actor.call("POST", "/drain", {"close": False}))
+            raise ActionFailed(_CHANGED)
+        order = {"close": False}
+        try:
+            found = self.actor.call("POST", "/drain", {**order, "approved": sorted(action.holders)})
+        except ApiError as exc:
+            if exc.code == "drain_not_approved":
+                raise ActionFailed(_CHANGED) from None
+            if exc.status != _NOT_UNDERSTOOD:
+                raise
+            found = self.actor.call("POST", "/drain", order)
+        reply = _Drained.model_validate(found)
         if not reply.ok:
             raise ActionFailed(
                 f"The drain did not finish: {len(reply.errors)} could not be released"

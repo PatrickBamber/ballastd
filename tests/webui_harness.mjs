@@ -334,6 +334,7 @@ const areas = [
   "notices",
   "pools",
   "reservations",
+  "summary",
   "workloads",
 ];
 const page = () => ({

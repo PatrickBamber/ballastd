@@ -62,8 +62,14 @@ class Candidate:
 
     workload_id: str
     lease_id: str
+    since_ns: int
+    """When it was last used. Another time when the plan is applied means use since then."""
     idle_s: float
     frees: Mapping[PoolId, int]
+
+    @property
+    def identity(self) -> tuple[str, str, int]:
+        return self.workload_id, self.lease_id, self.since_ns
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +144,7 @@ class Optimiser:
         self._tracker = UseTracker()
         self._plans: OrderedDict[str, _Stored] = OrderedDict()
         shortest = min(p.idle_after_s for p in (*policies.values(), self._default))
-        self.interval_s = max(1.0, min(15.0, shortest / 4))
+        self.interval_s = max(0.1, min(15.0, shortest / 4))
         """Between two readings of each server."""
 
     async def observe(self) -> None:
@@ -189,15 +195,23 @@ class Optimiser:
             gains = {p: release_gain(topology, entry, p) for p in topology.pool_ids}
             frees = {p: gain for p, gain in gains.items() if gain}
             idle_s = max(0, now - use.since_ns) / _NS
-            candidates.append(Candidate(wid, lease.lease_id, idle_s, frees))
-        plan_id = f"opt-{secrets.token_hex(8)}" if candidates else None
-        plan = OptimisePlan(plan_id, tuple(candidates), tuple(kept))
+            candidates.append(Candidate(wid, lease.lease_id, use.since_ns, idle_s, frees))
         self._drop_expired(now)
+        plan_id = self._plan_id(candidates) if candidates else None
+        plan = OptimisePlan(plan_id, tuple(candidates), tuple(kept))
         if plan_id is not None:
             self._plans[plan_id] = _Stored(plan, now + round(PLAN_LIFETIME_S * _NS))
             while len(self._plans) > _PLANS:
                 self._plans.popitem(last=False)
         return plan
+
+    def _plan_id(self, candidates: list[Candidate]) -> str:
+        """The same proposal keeps its id, so that asking often pushes out nobody's plan."""
+        proposal = [c.identity for c in candidates]
+        for plan_id, stored in self._plans.items():
+            if [c.identity for c in stored.plan.candidates] == proposal:
+                return plan_id
+        return f"opt-{secrets.token_hex(8)}"
 
     async def apply(self, plan_id: str) -> Applied:
         """Stop what the plan names and is still idle. A plan can be applied once."""
@@ -253,6 +267,8 @@ class Optimiser:
         if self._orch.closing or self._orch.status().draining:
             return "the daemon is draining or stopping"
         use = self._use(lease, read_since_ns=asked_at_ns)
+        if isinstance(use, Idle) and use.since_ns != candidate.since_ns:
+            return "used since the plan"
         return self._refusal(candidate.workload_id, use)
 
     def _running(self, workload_id: str) -> Lease | None:

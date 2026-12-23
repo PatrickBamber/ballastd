@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import TYPE_CHECKING, ClassVar
 
 from ballastd.errors import BallastError
@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AdmissionTimeout",
+    "DrainNotApproved",
     "Draining",
     "EvictionFailed",
     "EvictionNotApproved",
@@ -61,6 +62,15 @@ class EvictionFailed(OrchestratorError):
     """A victim's release could not be verified; the request was rolled back."""
 
     code: ClassVar[str] = "eviction_failed"
+
+
+class DrainNotApproved(OrchestratorError):
+    """Something is held that the caller did not approve; nothing was ended."""
+
+    code: ClassVar[str] = "drain_not_approved"
+
+    def __init__(self, ids: Collection[str]) -> None:
+        super().__init__(f"nothing was drained: also held now: {', '.join(sorted(ids))}")
 
 
 class EvictionNotApproved(OrchestratorError):

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import platform
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -578,9 +578,11 @@ class BallastService:
         orch = self.runtime.orchestrator
         return self._reservation_view(orch.release_reservation(reservation_id, owner))
 
-    async def drain(self, *, close: bool = False) -> DrainResponse:
+    async def drain(
+        self, *, close: bool = False, approved: Collection[str] | None = None
+    ) -> DrainResponse:
         """Release every reservation and stop every leased workload (verified)."""
-        report = await self.runtime.orchestrator.drain_all(close=close)
+        report = await self.runtime.orchestrator.drain_all(close=close, approved=approved)
         return DrainResponse(
             ok=report.ok,
             released_leases=tuple(

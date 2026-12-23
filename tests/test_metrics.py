@@ -198,9 +198,8 @@ def test_an_unusable_ollama_answer_is_nothing(body: str | bytes) -> None:
     assert read("ollama", reply(body)) is None
 
 
-@pytest.mark.parametrize("text", ["vllm:num_requests_running nothing\n", b"\xff\xfe"])
-def test_an_unusable_vllm_answer_is_nothing(text: str | bytes) -> None:
-    assert read("vllm", reply(text)) is None
+def test_an_unusable_vllm_answer_is_nothing() -> None:
+    assert read("vllm", reply(b"\xff\xfe")) is None
 
 
 @pytest.mark.parametrize("status", ["201 Created", "404 Not Found", "500 Error", "2000 OK"])
@@ -277,3 +276,48 @@ def test_a_closed_port_is_nothing() -> None:
         url = f"http://127.0.0.1:{sock.getsockname()[1]}"
         source = MetricsSource.model_validate({"kind": "vllm", "url": url})
         assert read_metrics(source, 1) is None
+
+
+QUIET_ENGINE = """vllm:num_requests_running{engine="0"} 0.0
+vllm:num_requests_waiting{engine="0"} 0.0
+vllm:generation_tokens_total{engine="0"} 5.0
+vllm:prompt_tokens_total{engine="0"} 5.0
+"""
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'vllm:num_requests_running{engine="1"}  1',
+        'vllm:num_requests_running{engine="1"}\t1.0 ',
+        ' vllm:num_requests_running {engine="1"} 1 -5\r',
+        'vllm:num_requests_running{engine="\u2028\x0b"} 1',
+    ],
+)
+def test_a_running_request_is_seen_however_the_line_is_spaced(line: str) -> None:
+    found = read("vllm", reply(QUIET_ENGINE + line + "\n"))
+    assert isinstance(found, VllmReading)
+    assert found.running == 1.0
+
+
+@pytest.mark.parametrize("line", ["{} NaN", "{} -1", "{} 1 2 3", "{} one", "{", "", " 1e999"])
+def test_a_line_that_cannot_be_read_makes_its_figure_unknown(line: str) -> None:
+    found = read("vllm", reply(f"{QUIET_ENGINE}vllm:num_requests_running{line}\n"))
+    assert isinstance(found, VllmReading)
+    assert (found.running, found.waiting) == (None, 0.0)
+
+
+def test_equal_totals_of_other_engines_are_other_counters() -> None:
+    def tokens(one: int, two: int, started: int = 1) -> VllmReading:
+        name = "vllm:generation_tokens_total"
+        text = (
+            f'{name}{{e="0"}} {one}\n{name}{{e="1"}} {two}\nprocess_start_time_seconds {started}\n'
+        )
+        found = read("vllm", reply(text))
+        assert isinstance(found, VllmReading)
+        assert found.generated_tokens == 10.0
+        return found
+
+    assert tokens(5, 5).counters == tokens(5, 5).counters
+    assert tokens(5, 5).counters != tokens(0, 10).counters
+    assert tokens(5, 5).counters != tokens(5, 5, started=2).counters

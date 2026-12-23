@@ -106,6 +106,7 @@ from ballastd.mcp.server import (
 from ballastd.orchestrator import (
     AdmissionTimeout,
     Draining,
+    DrainNotApproved,
     EvictionFailed,
     EvictionNotApproved,
     InsufficientMemory,
@@ -132,6 +133,8 @@ __all__ = [
 
 log = logging.getLogger("ballastd")
 
+_DRAIN_ALL = DrainBody()
+
 _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (UnknownSpec, 404),
     (UnknownLease, 404),
@@ -147,6 +150,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (ReservationConflict, 409),
     (InsufficientMemory, 409),
     (EvictionFailed, 409),
+    (DrainNotApproved, 409),
     (EvictionNotApproved, 409),
     (WorkloadBusy, 409),
     (GateClosed, 409),
@@ -537,10 +541,10 @@ def create_app(
         return _json(_service(request).release_reservation(reservation_id, body.owner))
 
     @app.post("/drain")
-    async def drain(_: Mutate, request: Request, body: DrainBody | None = None) -> JSONResponse:
-        if body is not None and body.expected_pid not in (None, os.getpid()):
+    async def drain(_: Mutate, request: Request, body: DrainBody = _DRAIN_ALL) -> JSONResponse:
+        if body.expected_pid not in (None, os.getpid()):
             raise ApiError(409, "another_daemon", "this daemon has another process ID")
-        return _json(await _service(request).drain(close=body is not None and body.close))
+        return _json(await _service(request).drain(close=body.close, approved=body.approved))
 
     @app.get("/workloads")
     async def workloads(_: Read, request: Request, include_finished: bool = False) -> JSONResponse:

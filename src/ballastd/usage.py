@@ -36,7 +36,7 @@ class Unknown:
 
 Use = InUse | Idle | Unknown
 
-_Counters = tuple[float, float]
+_Counters = tuple[float, float, frozenset[tuple[str, str, float]]]
 
 NO_SIGNAL = "its server reports no requests and tokens"
 NOT_READ = "its server did not answer"
@@ -66,7 +66,9 @@ class UseTracker:
         asked_at_ns: int,
         answered_at_ns: int,
     ) -> None:
-        """Use counts from when the answer came, evidence of none only from the question."""
+        """Use counts from when the answer came, evidence of none only from the question.
+        After an answer that was missing or incomplete the time starts again: a request or a
+        restart of the server could have gone unseen."""
         before = self._tracks.get(workload_id)
         if not isinstance(reading, VllmReading):
             problem = NOT_READ if reading is None else NO_SIGNAL
@@ -77,8 +79,9 @@ class UseTracker:
         if running is None or waiting is None or generated is None or prompted is None:
             self._keep(workload_id, before, NO_SIGNAL, asked_at_ns, answered_at_ns)
             return
-        counters = (generated, prompted)
-        used = running > 0 or waiting > 0 or before is None or before.counters != counters
+        counters = (generated, prompted, reading.counters)
+        known = before is not None and before.problem is None and before.counters == counters
+        used = running > 0 or waiting > 0 or not known
         self._tracks[workload_id] = _Track(
             last_used_ns=answered_at_ns if used or before is None else before.last_used_ns,
             read_at_ns=asked_at_ns if before is None else max(asked_at_ns, before.read_at_ns),

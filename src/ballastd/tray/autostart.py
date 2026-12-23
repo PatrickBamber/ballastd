@@ -55,6 +55,9 @@ class Autostart(Protocol):
 
     def is_enabled(self) -> bool: ...
 
+    def is_ours(self) -> bool:
+        """Whether ``enable`` and ``disable`` may touch it."""
+
     def program(self) -> str | None:
         """What the entry starts, if there is one that can be read."""
 
@@ -106,10 +109,13 @@ class _GeneratedFile:
     def _read(self) -> bytes:
         return self.path.read_bytes() if self.is_enabled() else b""
 
+    def is_ours(self) -> bool:
+        return not self.path.is_symlink() and (
+            not self.path.exists() or _MARKER.encode() in self.path.read_bytes()
+        )
+
     def _check_ours(self) -> None:
-        if self.path.is_symlink() or (
-            self.path.exists() and _MARKER.encode() not in self.path.read_bytes()
-        ):
+        if not self.is_ours():
             raise ServiceError(f"{self.path} was not made by ballast; left alone", invalid=True)
 
     def disable(self) -> bool:
@@ -158,10 +164,13 @@ class LaunchAgent(_GeneratedFile):
 
     def program(self) -> str | None:
         try:
-            arguments = plistlib.loads(self._read())["ProgramArguments"]
-        except (plistlib.InvalidFileException, ExpatError, LookupError, TypeError, ValueError):
+            entry = plistlib.loads(self._read())
+        except (plistlib.InvalidFileException, ExpatError, AttributeError, LookupError, ValueError):
             return None
-        return arguments[0] if arguments and isinstance(arguments[0], str) else None
+        match entry:
+            case {"ProgramArguments": [str() as program, *_]}:
+                return program
+        return None
 
 
 class RunKey:
@@ -196,6 +205,9 @@ class RunKey:
             registry.DeleteValue(key, RUN_VALUE)
             return True
         return False
+
+    def is_ours(self) -> bool:
+        return True
 
     def _line(self) -> str | None:
         registry = self._winreg

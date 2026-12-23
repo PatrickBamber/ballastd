@@ -22,6 +22,7 @@ from ballastd.orchestrator.engine import (
 from ballastd.orchestrator.errors import (
     AdmissionTimeout,
     Draining,
+    DrainNotApproved,
     EvictionFailed,
     EvictionNotApproved,
     InsufficientMemory,
@@ -70,6 +71,7 @@ from ballastd.orchestrator.verify import ReleaseCheck, ReleaseVerifier
 __all__ = [
     "AdmissionTimeout",
     "DrainFailure",
+    "DrainNotApproved",
     "DrainReport",
     "Draining",
     "DriverLiveness",

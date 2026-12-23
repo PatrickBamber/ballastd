@@ -305,3 +305,23 @@ def test_a_start_that_fails_ends_as_failed(
             assert "cannot launch" in reason
 
     run(tmp_path, scenario, workload("a", 1, **fields))
+
+
+def test_a_drain_ends_only_what_was_approved(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        _, first = await start(c, "one")
+        body = {"bytes": GIB, "owner": "me"}
+        held = (await c.request("POST", "/reservations", body)).data["reservation"]
+        approved = [first, held["reservation_id"]]
+        _, second = await start(c, "two")
+        for listed in ([], approved):
+            refused = await c.request("POST", "/drain", {"approved": listed})
+            assert (refused.status, refused.data["error"]["code"]) == (409, "drain_not_approved")
+            assert second in refused.data["error"]["message"]
+        found = await state(c)
+        assert (len(found["leases"]), len(found["reservations"])) == (2, 1)
+        assert (await c.request("GET", "/ready")).status == 200
+        done = await c.request("POST", "/drain", {"approved": [*approved, second, "lease-gone"]})
+        assert (done.data["ok"], (await state(c))["leases"]) == (True, [])
+
+    run(tmp_path, scenario, workload("one", 4), workload("two", 4))

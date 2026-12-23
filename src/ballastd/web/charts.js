@@ -9,6 +9,9 @@ const ICONS = {
   renew: "M13 8a5 5 0 1 1-1.500-3.600M13 2.500v3h-3",
   release: "M4.500 7.500V5a3.500 3.500 0 0 1 6.700-1.400M3.500 7.500h9v6h-9z",
   refresh: "M13 8a5 5 0 1 1-1.500-3.600M13 2.500v3h-3",
+  lock: "M4 7.500h8v6H4zM5.500 7.500V5.500a2.500 2.500 0 0 1 5 0v2",
+  settings:
+    "M8 5.800a2.200 2.200 0 1 0 0 4.400 2.200 2.200 0 0 0 0-4.400M8 1.800v2M8 12.200v2M1.800 8h2M12.200 8h2M3.600 3.600l1.400 1.400M11 11l1.400 1.400M12.400 3.600 11 5M5 11l-1.400 1.400",
   cpu: "M4.500 4.500h7v7h-7zM6 1.500v3M10 1.500v3M6 11.500v3M10 11.500v3M1.500 6h3M1.500 10h3M11.500 6h3M11.500 10h3",
   down: "M8 2.500v9M4 8l4 4 4-4",
   up: "M8 13.500v-9M4 8l4-4 4 4",
@@ -108,6 +111,24 @@ export function readAt(element, share) {
     top: nearest.y / HEIGHT,
     text: `${history.format(nearest.value)}, ${duration(ago)} ago`,
   };
+}
+
+const ARC = Math.PI * 26;
+
+export function gauge(share) {
+  const d = "M 6 32 A 26 26 0 0 1 58 32";
+  const drawn = Math.min(1, Math.max(0, share));
+  return svg(
+    "svg",
+    { class: "gauge", viewBox: "0 0 64 36", "aria-hidden": "true" },
+    svg("path", { class: "gauge-track", d }),
+    svg("path", {
+      class: "gauge-fill",
+      d,
+      "stroke-dasharray": ARC.toFixed(2),
+      "stroke-dashoffset": (ARC * (1 - drawn)).toFixed(2),
+    }),
+  );
 }
 
 const RADIUS = 26;
