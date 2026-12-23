@@ -24,6 +24,8 @@ ballast optimise [--dry-run] [--yes]   # plan, ask, evict idle workloads
 ballast demo [--port N]   # made-up machine for recordings (docs/DEMO.md)
 ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
 ballast service install|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd] [--dry-run]
+ballast link [--directory D] listen HOST PORT|invite|pending|approve FP [--control]|revoke FP|list   # on the target
+ballast link connect HOST PORT --name N --fingerprint FP|disconnect FP   # on the dashboard's machine; needs ballastd[links]
 ballast service uninstall --drain [--force]   # POST /drain first; fails closed unless --force
 ```
 
@@ -42,7 +44,9 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
-| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
+| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `environments.js` (linked machines), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
+| `links.py`, `link_store.py`, `link_scope.py` | `ballast link`: mTLS listener and client, invitations, grants and keys on disk, the list of operations a link may carry. Why: `docs/decisions/0008-linked-environments.md` |
+| `api/environments.py`, `api/placement.py`, `web/environments.js` | `/environments`: this and the linked machines, one hop; `POST /placement`: compares dry runs, starts nothing; the tabs, the overview and the choice |
 | `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
 | `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
 | `usage.py`, `idlepolicy.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure); which idle ones are offered (pure, replaceable `OptimisePolicy`); and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
@@ -131,6 +135,14 @@ All must pass with zero warnings before committing. Verification runbook:
   Every action uses the `api` of the session that started it (`openSession`), never a
   later token, and sends the `approved_victims` the user saw. The drawer stays with the workload ID it was opened for and never
   moves to a successor by itself.
+- A link carries only what `link_scope.operation` lists, checked on both sides, one hop. What it may do is the
+  lesser of the caller's own scope and the target's grant, which is read again for every request. `link_scopes` in
+  an ASGI scope is set by `Environments.dispatch` only. No ballastd token crosses a link. The link listener is the one
+  that may bind beyond loopback without tokens: mutual TLS takes their place, and a client without a certificate is
+  heard only while an invitation is open. An invitation is sent only after the target's fingerprint matched, and never
+  logged or stored in clear. A peer's 401 never reaches the browser, which would end the user's session.
+- `POST /placement` compares dry runs and never acquires; a start needs the user's choice and confirmation and goes to
+  that daemon with `approved_victims` and `placement_group`. A lost answer is unknown, never a reason to try again or elsewhere.
 - The tray is a client only: existing endpoints, tokens from `resolve_connection`, no listener. Only
   `tray/desktop.py` imports pystray/Pillow, on use; the core never depends on them. `Stop`/`Evict`/`Drain`
   reach `Session.perform` only after `Desktop.confirm`, on the session whose figures were shown; a drain is
@@ -264,7 +276,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /about` · `GET /activity` · `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
 `DELETE /leases/{id}` · `GET /workloads` · `GET /workloads/{id}` · `POST /workloads/{id}/stop` ·
 `GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
-`POST /optimise/plan` · `POST /optimise/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
+`GET /environments` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools

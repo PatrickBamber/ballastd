@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Linked machines** (`ballast link`, optional extra `ballastd[links]`): one dashboard with an overview of
+  all machines and a tab for each. Pairing takes a single-use invitation and a fingerprint compared on both
+  sides; each link has a key of its own, only looks unless the target approves control, and can be revoked at
+  any time. See [Several machines](README.md#several-machines).
+- **Where should it run?** Profiles with the same `placement_group` are compared across linked machines before
+  a start. The dashboard recommends one; nothing starts until you confirm, and only the chosen machine's own
+  daemon admits it.
+
+### Changed
+
+
 - The dashboard shows current access and lets a read-only user unlock full control
   in Settings without clearing a working token first.
 - The dashboard and tray show the daemon's hostname or configured `[daemon]`

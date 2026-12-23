@@ -1,6 +1,6 @@
-# 0005: Linked environments
+# 0008: Linked environments
 
-Status: proposed for 0.5. Design only.
+Status: accepted December 2026, with placement recommendations from the start.
 
 ## One dashboard, independent machines
 
@@ -68,13 +68,31 @@ same daemon before retrying. Never start a second copy elsewhere on timeout.
 Keep Drain and Optimise per machine. Defer automatic placement, migration of live
 workloads and routing individual model requests.
 
-## Decision requested
+## How it is built
 
-Should 0.5 start with direct pairing, All and per-machine tabs, then add placement
-recommendations once read-only aggregation and revocation have been tested?
+| Part | Choice | Instead of |
+| --- | --- | --- |
+| Transport | One length-prefixed JSON message each way per TLS 1.3 connection, from the standard library | A second HTTP server and client, with redirects, proxies and headers to forbid |
+| Keys and certificates | `cryptography`, only with the extra `ballastd[links]` | Running `openssl`, or a dependency for everybody |
+| Trust | Pinned SHA-256 fingerprints of self-signed certificates, a new key per link | A private certificate authority, which one leaked key would open completely |
+| State | `links.json` and one key file per link in `links_dir`, written atomically under a lock | The state database, which the daemon holds while the command has to change it |
+| Pairing | The command line on both machines | The browser, which would then handle the invitation |
 
-Keep direct pairing usable without an account. A later paid service could offer device
-discovery, team invitations and an encrypted relay for machines behind NAT. A relay
-would still see connection metadata and incur bandwidth costs. Require local approval
-of peer identities even after account sign-in. The service should have no daemon
-control credentials, and a service outage should leave direct links usable.
+The listener is an exception to the rule that ballastd never listens beyond loopback without bearer tokens:
+its mutual TLS takes their place. The dashboard forwards only the operations in `link_scope.py`, which the
+target checks again, together with its grant. Neither side forwards on to a third machine.
+
+A start through a link may take as long as the model needs to load, so changes have a long limit and never
+hold up the figures. If the answer is lost, the dashboard says that the outcome is unknown and does not
+try again.
+
+The recommendation prefers, in this order: a copy that runs already, a start that stops nothing, the fewest
+stops, and the most memory left in the tightest pool. It compares dry runs, and changes nothing. A running
+copy counts only if it was started with the current configuration.
+
+## Later
+
+Automatic placement, moving live workloads and routing single requests stay out. Direct links have to work
+without an account. A paid service could later offer discovery, team invitations and an encrypted relay for
+machines behind NAT. It would see connection metadata, so machines would still approve each other's
+fingerprints locally, and it would never hold a credential that controls a daemon.
