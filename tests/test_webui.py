@@ -123,8 +123,12 @@ def test_page_is_self_contained_and_has_nothing_the_policy_blocks(tmp_path: Path
         scan = PageScan()
         scan.feed(page.text)
         assert scan.inline == []
-        targets = {str(page.url.join(reference).path) for reference in scan.references}
-        by_script = {"dom.js", "charts.js", "visual.js"}
+        targets = {
+            str(page.url.join(reference).path)
+            for reference in scan.references
+            if reference[0] != "#"
+        }
+        by_script = {"dom.js", "charts.js", "visual.js", "status-green.png", "status-red.png"}
         assert targets == {f"/ui/assets/{name}" for name in ASSETS.keys() - by_script}
         for link in scan.links:
             assert (link["href"] or "").startswith("https://github.com/PatrickBamber/ballastd")
