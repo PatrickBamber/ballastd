@@ -30,7 +30,10 @@ silently override, or be overridden by, the file. Values are handed to the
 daemon's auth configuration only; they are never exported to ``os.environ``,
 so workloads cannot inherit them. Error messages never contain values.
 
-POSIX only (like ``ballast serve`` itself).
+On Windows the file is opened without following a link at its path
+(:func:`ballastd.hostos.open_private`), and instead of uid and mode its access list
+must name nobody but this user, ``SYSTEM`` and the administrators
+(:mod:`ballastd.win32_acl`).
 """
 
 from __future__ import annotations
@@ -83,6 +86,8 @@ def _open_flags() -> int:
 
 def _open(path: Path) -> int:
     try:
+        if hostos.is_windows():
+            return hostos.open_private(path, os.O_RDONLY, "--env-file")
         return os.open(path, _open_flags())
     except OSError as exc:
         if exc.errno == errno.ELOOP or (exc.errno == errno.EMLINK and path.is_symlink()):
@@ -100,17 +105,25 @@ def _unreadable(path: Path, exc: OSError) -> EnvFileError:
     return EnvFileError(f"--env-file {path} cannot be read ({exc.strerror or exc.errno})")
 
 
-def _check_descriptor(fd: int, path: Path, euid: int) -> None:
-    try:
-        info = os.fstat(fd)
-    except OSError as exc:
-        raise _unreadable(path, exc) from None
-    if not stat.S_ISREG(info.st_mode):
-        raise EnvFileError(f"--env-file {path} is not a regular file")
-    if info.st_uid != euid:
+def _check_private(fd: int, path: Path, info: os.stat_result, euid: int | None) -> None:
+    if hostos.is_windows():
+        try:
+            problem = hostos.windows_access_problem(fd, "--env-file")
+        except OSError as exc:
+            raise EnvFileError(
+                f"--env-file {path}: its access rights cannot be read ({exc.strerror})"
+            ) from None
+        if problem is not None:
+            raise EnvFileError(
+                f"--env-file {path} {problem}; it holds secrets and must be accessible only "
+                "to your user, SYSTEM and Administrators: change it under Properties > Security"
+            )
+        return
+    owner = hostos.geteuid("--env-file") if euid is None else euid
+    if info.st_uid != owner:
         raise EnvFileError(
             f"--env-file {path} is owned by uid {info.st_uid}, not by the daemon's user "
-            f"(uid {euid}); chown it"
+            f"(uid {owner}); chown it"
         )
     mode = stat.S_IMODE(info.st_mode)
     if mode & 0o077:
@@ -118,6 +131,16 @@ def _check_descriptor(fd: int, path: Path, euid: int) -> None:
             f"--env-file {path} has mode {mode:04o}; it holds secrets and must not be "
             f"accessible to group or others: chmod 600 {path}"
         )
+
+
+def _check_descriptor(fd: int, path: Path, euid: int | None) -> None:
+    try:
+        info = os.fstat(fd)
+    except OSError as exc:
+        raise _unreadable(path, exc) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise EnvFileError(f"--env-file {path} is not a regular file")
+    _check_private(fd, path, info, euid)
     if info.st_size > MAX_ENV_FILE_BYTES:
         raise EnvFileError(f"--env-file {path} is larger than {MAX_ENV_FILE_BYTES} bytes")
 
@@ -196,16 +219,15 @@ def read_env_file(
 ) -> dict[str, str]:
     """Securely read ``path`` and return its ``KEY -> VALUE`` pairs.
 
-    ``euid`` (default: this process's) is the uid that must own the file.
+    ``euid`` (default: this process's) is the uid that must own the file (not used on Windows).
     ``ignore_unknown`` skips keys outside ``allowed`` (see :func:`parse_env_text`).
     Raises :class:`EnvFileError` (exit 2) for any problem, or
-    :class:`~ballastd.errors.PlatformUnsupportedError` off POSIX.
+    :class:`~ballastd.errors.PlatformUnsupportedError` on a host without the facilities.
     """
-    hostos.require_posix("--env-file")
-    owner = hostos.geteuid("--env-file") if euid is None else euid
+    hostos.require_daemon_host("--env-file")
     fd = _open(path)
     try:
-        _check_descriptor(fd, path, owner)
+        _check_descriptor(fd, path, euid)
         data = _read(fd, path)
     finally:
         os.close(fd)

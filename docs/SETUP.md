@@ -112,7 +112,7 @@ and drain. On Linux and macOS:
 Then check that `curl -i http://127.0.0.1:7433/status` answers `401`, and that `ballast
 status` works in a new terminal, without settings for another machine. It takes the tokens
 from that file by itself, so the daemon uses them, too.
-On Windows, set the two variables in the environment of `ballast serve` instead.
+On Windows, write the file into your user profile and start `ballast serve --env-file PATH`.
 
 To replace a token, change the file and run `ballast service install` again, which keeps
 using the file that was named last. Several tokens, separated by commas, are accepted for

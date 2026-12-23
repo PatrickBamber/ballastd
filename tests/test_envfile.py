@@ -388,21 +388,13 @@ def test_serve_env_file_wrong_owner(
     assert captured == []
 
 
-def test_serve_env_file_on_windows_is_platform_unsupported(
-    fake_config: Path, tokens: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
-    result = serve(fake_config, "--env-file", str(tokens))
-    assert result.exit_code == cli.EXIT_INVALID
-    assert result.stderr.startswith("platform_unsupported: ")
-
-
-def test_read_env_file_off_posix_is_platform_unsupported(
+def test_read_env_file_without_the_facilities_is_platform_unsupported(
     tokens: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from ballastd.errors import PlatformUnsupportedError  # noqa: PLC0415
 
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "msvcrt", None)
     with pytest.raises(PlatformUnsupportedError):
         read_env_file(tokens, TOKEN_ENV_DEFAULTS)
 

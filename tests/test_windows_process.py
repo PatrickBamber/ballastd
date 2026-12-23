@@ -26,7 +26,7 @@ from typing import Any, Final
 
 import pytest
 from click.testing import CliRunner
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from ballastd import cli, hostos, win32
@@ -4559,8 +4559,12 @@ class Race:
         for process in [p for p in self.host.processes.values() if p.exit_code is not None]:
             if process not in pinned:
                 del self.host.processes[process.pid]
-                self.free.append(process.pid)
+                self.freed(process).append(process.pid)
                 self.dead.append(process)
+
+    def freed(self, _process: FakeProcess) -> list[int]:
+        """Where the PID of one that has ended waits to be used again."""
+        return self.free
 
     def linger(self, _name: str, _index: int, on: bool) -> None:
         """Those that end from now on stay on the list for a while, or not any more."""
@@ -4738,12 +4742,26 @@ class FairRace(Race):
         needed = [self.root, *outside, *(self.starters[p] for p in outside)]
         group = self.strangers if foreign else [p for p in self.ours if p not in needed]
         process = self.pick(group, index)
-        self.free = self.frees[foreign]
         if process is not None:
             self.stop(process, foreign=foreign)
 
+    def freed(self, process: FakeProcess) -> list[int]:
+        """Its own group's, however much later the last handle to it is closed."""
+        return self.frees[process in self.strangers]
+
 
 @settings(max_examples=300, deadline=None)
+@example(
+    steps=[
+        (9, "stranger", 0, False),
+        (0, "escape", 0, False),
+        (9, "end", 0, True),
+        (0, "fork", 1, False),
+        (5, "fork", 0, True),
+        (0, "end", 0, False),
+    ],
+    settling=0,
+)
 @given(
     steps=st.lists(
         st.tuples(

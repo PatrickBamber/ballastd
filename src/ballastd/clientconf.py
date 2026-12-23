@@ -39,7 +39,8 @@ belong to another one: only ``--token`` is still used.
 
 The defaults only ever come from the invoking user's own config directory, so
 ``sudo`` or a shared host never hands one user's token to another. This module
-is importable on every OS; the env file is POSIX-only and skipped elsewhere.
+is importable on every OS; on Windows the access list of the env file is checked
+instead of its owner and mode.
 """
 
 from __future__ import annotations
