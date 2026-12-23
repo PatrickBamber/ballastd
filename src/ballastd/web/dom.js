@@ -35,6 +35,10 @@ export function patch(parent, children) {
   for (const child of parent.children) {
     if (child.dataset.key) keyed.set(child.dataset.key, child);
   }
+  const wanted = new Set(children.map((child) => child.dataset?.key));
+  for (const [key, child] of keyed) {
+    if (!wanted.has(key)) child.remove();
+  }
   let cursor = parent.firstChild;
   for (const next of children) {
     const key = next.dataset?.key;

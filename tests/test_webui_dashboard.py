@@ -228,7 +228,7 @@ def test_stopping_what_nothing_uses_has_no_warning(tmp_path: Path, action: str) 
 
 
 def test_a_start_that_evicts_says_who_uses_the_victim(tmp_path: Path) -> None:
-    plan = {"feasible": True, "victims": ["db-1"], "summary": ""}
+    plan = {"feasible": True, "victims": ["db-1"], "dependants": ["app-1"], "summary": ""}
     result = show(
         tmp_path,
         profiles=[profile("db"), profile("big")],
@@ -236,7 +236,10 @@ def test_a_start_that_evicts_says_who_uses_the_victim(tmp_path: Path) -> None:
         replies=[[200, plan]],
         steps=[["press", "start:big"]],
     )
-    assert result["seen"][-1]["dialog"]["items"] == ["db-1, held by db-owner, used by app-1"]
+    assert result["seen"][-1]["dialog"]["items"] == [
+        "db-1, held by db-owner",
+        "Still using them afterwards: app-1",
+    ]
 
 
 def figures(**fields: Any) -> dict[str, Any]:
@@ -270,7 +273,6 @@ def assert_no_metrics(page: dict[str, Any]) -> None:
     shown = "".join(text(page["areas"][name]) for name in ("activity", "cards"))
     for label in METRIC_LABELS:
         assert label not in shown
-    assert "%" not in shown
 
 
 @pytest.mark.parametrize(

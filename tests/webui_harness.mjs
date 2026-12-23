@@ -224,16 +224,17 @@ const views = {
     ...given.status,
     pools: [{ ...world.pool, ...given.pool }],
   }),
-  profiles: () => given.profiles ?? [
-    {
-      name: "big",
-      driver: "process",
-      charges: { host: 45 * GIB },
-      evictable: true,
-      active: [],
-      depends_on: [],
-    },
-  ],
+  profiles: () =>
+    given.profiles ?? [
+      {
+        name: "big",
+        driver: "process",
+        charges: { host: 45 * GIB },
+        evictable: true,
+        active: [],
+        depends_on: [],
+      },
+    ],
   ready: () => given.ready ?? { ready: true, checks: {} },
 };
 
