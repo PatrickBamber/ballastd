@@ -41,7 +41,9 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
-| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js`, `style.css`, `icon.svg` (no build step), read once at startup |
+| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are also the tray's icons; replace the files to change the logo |
+| `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
+| `buildinfo.py` | Commit of an installation from git (PEP 610), for `GET /about` |
 | `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
 | `demo.py`, `demo.toml` | `ballast demo`: `fake` driver, loopback, temporary state directory, no tokens or configuration; shows no path, user or host name |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
@@ -102,11 +104,16 @@ All must pass with zero warnings before committing. Verification runbook:
 - `last_sweep_error`/`sweep_age_s` live on the orchestrator and describe every sweep.
 - `ballast run|reserve` do slow work in `_prepare`, before anything is held; the
   "still held?" check stays directly before `Popen`.
-- Every method but GET/HEAD/OPTIONS passes `BrowserGate` (after auth): non-loopback `Origin` ->
-  403; without tokens over TCP also a non-loopback `Host`. GET routes must not change state.
+- Every method but GET/HEAD/OPTIONS passes `BrowserGate` (after auth): a foreign `Origin` ->
+  403; without tokens over TCP also a non-loopback `Host`. Not foreign: loopback hosts, and only with
+  tokens an `Origin` equal to scheme + `Host` (without tokens that proves nothing: DNS rebinding) or in
+  `[api] allowed_origins` (exact; refused at startup without tokens). GET routes must not change state.
+- Figures for people (`GET /activity`, `endings`, `depends_on`/`dependants`) never enter a decision. What was
+  not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
+  loopback `http://` address, bounded in time and size.
 - The GUI is static and has no privileges: only the exact `UI_PATHS` skip `AuthGate`, and
-  its script uses the public API. Keep it free of inline script/style, external URLs and
-  markup built from data (`textContent` only). Tokens live in `sessionStorage` only.
+  its script uses the public API. Keep it free of inline script/style, external URLs (but links
+  to this repository in the About panel) and markup built from data (`textContent` only). Tokens live in `sessionStorage` only.
   Every action uses the `api` of the session that started it (`openSession`), never a
   later token, and sends the `approved_victims` the user saw.
 - The tray is a client only: existing endpoints, tokens from `resolve_connection`, no listener. Only
@@ -237,7 +244,7 @@ All must pass with zero warnings before committing. Verification runbook:
 ## HTTP API
 
 `GET /health` (open) · `GET /ui`, `GET /ui/assets/{name}` (open, static) · `GET /ready` · `GET /status` · `GET /doctor` ·
-`POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
+`GET /about` · `GET /activity` · `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
 `DELETE /leases/{id}` · `GET /workloads` · `POST /workloads/{id}/stop` ·
 `GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
 `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.

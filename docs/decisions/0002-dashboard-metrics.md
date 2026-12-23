@@ -1,0 +1,39 @@
+# 0002: The dashboard has no front-end libraries and shows only real figures
+
+Status: accepted, December 2026.
+
+## Question
+
+The dashboard (`/ui`) gets cards, a graph and live figures. What does it need for that, and
+where do the figures come from?
+
+## Decision
+
+**No new dependency**, neither in the page nor in the daemon.
+
+| Need | Used | Instead of |
+| --- | --- | --- |
+| Graph | SVG from about 150 lines of JavaScript, fixed in three columns: holders, workloads, pools | A graph library, which needs a build step or a copy in the repository |
+| Animation | CSS, off with `prefers-reduced-motion` | An animation library |
+| vLLM | `GET /metrics`, five known series read with one pattern | `prometheus-client`, which is made for the serving side |
+| Ollama | `GET /api/ps` | The `ollama` package |
+| CPU and network of the host | `/proc/stat`, `/proc/net/dev` | `psutil`, a compiled package for two figures |
+
+**Figures are real or absent.** A model server is asked only if its workload has
+`[workloads.metrics]`, and only while it runs. The address has to be on a loopback host, as
+with readiness probes: no credentials, redirects or proxies, 1.5 seconds and 4 MiB at most. What it
+does not report is left out. A rate needs two samples, so it is missing in the first
+seconds, after a long pause and after the server restarted, and never shown as 0. `ballast demo`
+shows none, as nothing real runs there.
+
+**Nothing is measured in the background.** `GET /activity` takes a sample when somebody
+looks, at most every 2 seconds, however many look. No admission decision uses it.
+
+## Limits
+
+- CPU and network only on Linux. macOS and Windows would need more native code or `psutil`;
+  the dashboard leaves them out there.
+- Ollama does not report tokens per second or waiting requests, so only the loaded models
+  and their sizes are shown.
+- `depends_on` is only information: a graph and a warning. Nothing is started, stopped or
+  kept because of it.

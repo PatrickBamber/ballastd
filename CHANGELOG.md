@@ -25,8 +25,30 @@ Planned as 0.4.0.
   workloads in two pools, no programs, no tokens, and nothing in common with the real daemon.
   [docs/DEMO.md](docs/DEMO.md) is the script.
 
+- **Dashboard** (`/ui`): a card per workload with its state, memory and controls, a graph of
+  holders, workloads and pools, and live figures. Transitions respect
+  `prefers-reduced-motion`. Buttons say what they do, and a panel has the version, links and
+  settings. Still no build step and no library.
+- `[workloads.metrics]` shows what a vLLM server (tokens/s, requests, KV cache) or Ollama (loaded
+  models) reports. The host's CPU and network are shown on Linux. What is not measured is left out
+  ([decision record](docs/decisions/0002-dashboard-metrics.md)).
+- `depends_on` in a workload says which others it uses. The graph shows it, and plans, the
+  dashboard and the tray name what depends on a workload before it is stopped. It changes no decision.
+- `[api] allowed_origins` for a reverse proxy that changes the `Host` header. It needs tokens.
+- `GET /about` and `GET /activity`; `GET /status` has `endings`, and `dependants` and `domains`
+  per workload and pool.
+
+### Changed
+
+- With a read token the dashboard's controls are off and say why, instead of failing when used.
+- The icons of the tray and the dashboard are the same files, `web/status-green.png`,
+  `status-amber.png` and `status-red.png`, instead of `icon.svg`.
+
 ### Fixed
 
+- **The dashboard works from another machine.** With tokens set, actions on `/ui` opened at the
+  daemon's own address, such as a VPN address, were refused with "origin not allowed". A valid
+  token is still required, and nothing changes without tokens. The refusals now say what to do.
 - A client token with a character that an HTTP header cannot carry, such as a line break, is
   refused without being shown. The error of Python's HTTP library quoted it.
 

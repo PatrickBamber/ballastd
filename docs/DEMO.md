@@ -35,8 +35,9 @@ configuration. It works on Linux, macOS and Windows.
    user and computer name. If you need one, first run `PS1='$ '; clear`. Turn on "do not
    disturb", and hide desktop icons and other tray icons.
 
-The GUI shows the ballastd version and the kind of system it runs on, such as `Linux 6.8.0
-(x86_64)`. Neither it nor the tray shows a computer name, user name, path, token or any
+"About & settings" in the GUI shows the ballastd version and the kind of system it runs on, such as
+`Linux 6.8.0 (x86_64)`. The GUI shows no live figures (tokens per second, CPU, network), as nothing
+real runs. Neither it nor the tray shows a computer name, user name, path, token or any
 address but `127.0.0.1`.
 
 ## What to show
@@ -45,11 +46,11 @@ address but `127.0.0.1`.
 | --- | --- | --- |
 | 1 | Open the tray menu | **Green.** Headroom of two pools, three workloads, the largest model |
 | 2 | Open "Workloads" and "Leases" | Who holds what |
-| 3 | "Open dashboard" | The same in the browser |
-| 4 | In the browser, start `flux-schnell` | **Amber**: 8% of `vram` left. The icon follows within 5 seconds |
+| 3 | "Open dashboard" | The same in the browser: cards, and a graph in which `document-index` depends on `llama-3.1-8b` |
+| 4 | In the browser, "Start workload" on `flux-schnell` | **Amber**: 8% of `vram` left. The icon follows within 5 seconds |
 | 5 | In the tray, `flux-schnell`, "Evict…", then Cancel | Nothing happens without a confirmation |
-| 6 | The same, and confirm | Green again |
-| 7 | In the browser, start `qwen3-32b` | It lists what has to stop first. Confirm: amber, and a new largest model |
+| 6 | The same, and confirm | Green again. Its card says "Evicted" |
+| 7 | In the browser, "Start workload" on `qwen3-32b` | It lists what has to stop first, and that `document-index` uses one of them. Confirm: amber, and a new largest model |
 | 8 | In the tray, `qwen3-32b`, "Stop…", and confirm | Its lease is released. Green |
 | 9 | "Drain everything…", and confirm | No workloads, all memory free |
 | 10 | Press Ctrl+C in the terminal of `ballast demo` | **Red**: the daemon is not reachable |
