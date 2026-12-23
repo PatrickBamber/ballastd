@@ -28,9 +28,10 @@ nothing uses helps nobody. What keeps this safe is not a setting: use has to be 
 confirms the plan, and each server is asked again before the stop. An earlier draft asked for
 `reclaim_idle = true` for each workload; then the usual answer would have been an empty plan.
 
-`reclaim_idle = false` in `[policies.<workload>]` **pins** a workload that has to stay loaded, for
+`reclaim_idle = false` in `[policies.<workload>]` **pins** a workload against Optimise, for
 example because loading it takes long. The plan says so and leaves it out, and the drawer shows
-"Pinned". `evictable = false` pins it too, against every eviction.
+"Pinned". It can still be evicted to make room for another workload. `evictable = false` prevents that too:
+then only a person can stop it.
 
 **Plan, then apply.** `POST /optimise/plan` names what would stop, what that frees and why
 the rest stays; it stops nothing, so a read token is enough. `POST /optimise/apply` takes the id of
