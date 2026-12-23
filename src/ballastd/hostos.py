@@ -254,10 +254,12 @@ def open_private(path: Path, flags: int, feature: str, mode: int = 0o600) -> int
     return fd
 
 
-def windows_access_problem(fd: int, feature: str) -> str | None:
-    """Why the open file is not private to this user, by its Windows access list."""
+def windows_access_problem(target: int | Path, feature: str) -> str | None:
+    """Why an open file or a path is not private to this user, by its Windows access list."""
     acl: Any = importlib.import_module("ballastd.win32_acl")
-    found: str | None = acl.FileAccess().problem(_msvcrt(feature).get_osfhandle(fd))
+    found: str | None = acl.FileAccess().problem(
+        str(target) if isinstance(target, Path) else _msvcrt(feature).get_osfhandle(target)
+    )
     return found
 
 

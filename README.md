@@ -181,11 +181,16 @@ Python. CI tests it against simulated Win32 calls on Linux.
   `ballast service` and the PSI pressure guard. They are
   refused with a message, except the PSI guard, which stays off.
 - `serve --env-file` and the client read a token file only if nobody but your user, `SYSTEM` and the
-  administrators may open it. In your user profile that is the default.
+  administrators may open it. `links_dir` has to be as private. Some tools give other accounts access to a
+  whole user profile. Then lock the configuration directory, in PowerShell:
+
+  ```powershell
+  icacls "$HOME\.config\ballastd" /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+  ```
 - To start the daemon at logon, make a Task Scheduler task that runs `ballast serve --config PATH
   --env-file PATH` as your user. Workloads end with the task.
-- The daemon does not check the access rights of `state_dir`. Keep it inside
-  your user profile.
+- The daemon does not check the access rights of `state_dir`, `ballastd.toml` or its own program files.
+  Keep them inside your user profile, where only you can change them.
 
 ## Interfaces
 

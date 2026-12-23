@@ -221,7 +221,8 @@ All must pass with zero warnings before committing. Verification runbook:
   names, refuses a key also set in the environment, never echoes values (nor unknown
   key names: a bare base32 token parses as `KEY=`) and never exports them to `os.environ`.
   On Windows the access list of the open handle takes the place of uid and mode: only the user, `SYSTEM` and
-  administrators; whatever `win32_acl.problem` does not understand is refused.
+  administrators; whatever `win32_acl.problem` does not understand is refused. The same goes for
+  `links_dir` and each file in it (`link_store._check`).
   launchd `service install` checks the file, token values and bind safety up front.
 - `ballastd.cli` (and every module) imports on Windows: no top-level `fcntl`/`pwd`/`grp`/
   `resource`/`termios`, no unguarded `os.getuid`/`geteuid`/`fchmod`/`signal.SIGKILL`.

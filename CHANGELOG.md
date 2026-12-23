@@ -29,6 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Windows: `serve --env-file` works, and the client and tray read the tokens of the local daemon from
   `ballastd.env`, if only your user, `SYSTEM` and the administrators can open that file.
+- Windows: links are refused if other accounts can open `links_dir` or a key in it.
 - Windows: `ballast link connect` no longer waits for a prompt when its input is `NUL`.
 
 ## [0.4.0] - 2026-12-23

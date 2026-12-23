@@ -301,6 +301,29 @@ def test_windows_keeps_keys_inside_the_profile(
     assert not (tmp_path / "shared").exists()
 
 
+def test_windows_refuses_keys_that_other_accounts_can_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Links(tmp_path / "links").store
+    identity, _ = store.generate()
+    key = store.key(identity)
+    shared: list[Path] = []
+    monkeypatch.setattr(hostos, "is_windows", lambda: True)
+    monkeypatch.setattr(
+        hostos,
+        "windows_access_problem",
+        lambda place, _feature: "is accessible to WD" if place in shared else None,
+    )
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert Links(tmp_path / "links").store.key(identity) == key
+    shared.append(key)
+    with pytest.raises(LinkError, match="accessible to WD"):
+        store.key(identity)
+    shared[:] = [tmp_path / "links"]
+    with pytest.raises(LinkError, match="accessible to WD"):
+        Links(tmp_path / "links")
+
+
 def test_the_command_finds_the_directory_in_the_configuration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
