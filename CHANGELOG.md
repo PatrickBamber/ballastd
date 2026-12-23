@@ -14,7 +14,9 @@ and agent plugins.
 ### Upgrading from 0.2.0
 
 - **Run `ballast service install` once after the upgrade**, before you ever use
-  `ballast service uninstall --drain`. It restarts the daemon. A daemon of 0.2.0 that is
+  `ballast service uninstall --drain`. Give it the same `--scope`, `--config`, `--host`
+  and `--port` as when you installed the service: of the old options only the token file
+  is kept. It restarts the daemon. A daemon of 0.2.0 that is
   still running can't confirm that it is the installed one, so the drain is refused and
   nothing is uninstalled.
 - **If you use `serve --uds PATH`, delete the old socket file once**, with the daemon
@@ -131,8 +133,8 @@ and agent plugins.
 
 - Code that nothing used: the `SystemdDriver` class (no configuration could select it),
   the `is_ready` helper of the drivers, the listing of `dmem` regions, two memory readers,
-  and four API schema classes that no route returned. No command, route, MCP tool or
-  setting changes.
+  six API schema classes that no route used, and the constant `ballastd.lease.NEVER`. No
+  command, route, MCP tool or setting changes.
 
 ### Security
 
@@ -140,8 +142,9 @@ and agent plugins.
   accepted versions are `fastapi>=0.133`, `starlette>=1.7` and `click>=8.2`. The FastAPI
   versions allowed before could bring in a Starlette with published vulnerabilities. The
   test suite passes with the lowest accepted version of every runtime dependency.
-- Dependabot proposes updates of the Python packages and GitHub Actions every week, and
-  the workflows name each action by its commit.
+- Dependabot looks every week for new versions of the GitHub Actions, which the workflows
+  now name by their commit, and for Python packages that the accepted versions exclude.
+  Security updates are proposed at any time.
 
 ## [0.2.0] - 2026-12-21
 

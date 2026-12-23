@@ -58,8 +58,6 @@ __all__ = [
     "DrainRequest",
     "DrainResponse",
     "DrainedLeaseView",
-    "ErrorDetail",
-    "ErrorResponse",
     "LeaseView",
     "NoArguments",
     "OwnerRequest",
@@ -505,15 +503,3 @@ class ProfileView(StrictModel):
     (admission, evictions, startup gate, readiness and a failed start's stop):
     a client timeout at least this long never gives up on a request the daemon
     is still serving."""
-
-
-class ErrorDetail(StrictModel):
-    loc: tuple[StrictStr | StrictInt, ...]
-    msg: StrictStr
-    type: StrictStr
-
-
-class ErrorResponse(StrictModel):
-    code: NonEmptyStr
-    message: StrictStr
-    details: tuple[ErrorDetail, ...] = ()
