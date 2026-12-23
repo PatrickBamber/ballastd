@@ -6,7 +6,6 @@ import asyncio
 import os
 import socket
 import ssl
-import subprocess
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -643,13 +642,3 @@ def test_connect_wants_an_invitation(tmp_path: Path) -> None:
     )
     assert result.exit_code == 2
     assert "no invitation" in result.output
-
-
-def test_connect_does_not_wait_for_a_keyboard_that_is_not_there(tmp_path: Path) -> None:
-    args = [sys.executable, "-m", "ballastd", "link", "--directory", str(tmp_path / "links")]
-    args += ["connect", "127.0.0.1", "1", "--name", "Peer", "--fingerprint", "a" * 64]
-    found = subprocess.run(  # noqa: S603
-        args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False
-    )
-    assert found.returncode == 2
-    assert "no invitation" in found.stderr

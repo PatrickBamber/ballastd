@@ -39,9 +39,10 @@ def problem(sddl: str, user: str) -> str | None:
     """Why a file with this owner and access list is not private to ``user`` (a SID).
 
     ``None`` means it is. An access list that is missing (everyone has access) or
-    has entries of an unknown kind is a problem.
+    has entries of an unknown kind is a problem. Windows abbreviates the built-in
+    administrator account, whose SID ends in 500, as ``LA``.
     """
-    trusted = _ALWAYS_TRUSTED | {user}
+    trusted = _ALWAYS_TRUSTED | {user} | ({"LA"} if user.endswith("-500") else set())
     descriptor = _DESCRIPTOR.fullmatch(sddl)
     if descriptor is None:
         return "has no access list that ballastd can judge"
