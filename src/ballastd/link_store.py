@@ -139,6 +139,10 @@ class Store:
         _check(path.lstat(), path)
         return path
 
+    def forget_key(self, identity: str) -> None:
+        """Delete a key, also one that is no longer private and so may not be used."""
+        (self.directory / f"{identity}.pem").unlink(missing_ok=True)
+
     def generate(self) -> tuple[str, str]:
         x509 = _crypto("x509")
         hashes = _crypto("hazmat.primitives.hashes")

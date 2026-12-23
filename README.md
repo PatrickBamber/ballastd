@@ -187,10 +187,12 @@ Python. CI tests it against simulated Win32 calls on Linux.
   ```powershell
   icacls "$HOME\.config\ballastd" /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
   ```
+
+  That protects this directory only, not the program files.
 - To start the daemon at logon, make a Task Scheduler task that runs `ballast serve --config PATH
   --env-file PATH` as your user. Workloads end with the task.
 - The daemon does not check the access rights of `state_dir`, `ballastd.toml` or its own program files.
-  Keep them inside your user profile, where only you can change them.
+  Keep them where no other account can write: whoever changes them can run programs as you.
 
 ## Interfaces
 

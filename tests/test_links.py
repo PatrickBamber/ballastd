@@ -301,6 +301,17 @@ def test_windows_keeps_keys_inside_the_profile(
     assert not (tmp_path / "shared").exists()
 
 
+def test_a_key_that_is_no_longer_private_can_still_be_deleted(tmp_path: Path) -> None:
+    store = Links(tmp_path / "links").store
+    identity, _ = store.generate()
+    key = store.key(identity)
+    key.chmod(0o644)
+    with pytest.raises(LinkError):
+        store.key(identity)
+    store.forget_key(identity)
+    assert not key.exists()
+
+
 def test_windows_refuses_keys_that_other_accounts_can_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
