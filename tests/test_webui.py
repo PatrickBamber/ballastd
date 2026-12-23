@@ -31,13 +31,14 @@ ASSETS = {
     "app.js": "text/javascript",
     "style.css": "text/css",
     "dom.js": "text/javascript",
+    "charts.js": "text/javascript",
     "visual.js": "text/javascript",
     "status-green.png": "image/png",
     "status-amber.png": "image/png",
     "status-red.png": "image/png",
 }
 PAGES = ("/ui", *(f"/ui/assets/{name}" for name in ASSETS))
-SCRIPTS = ("dom.js", "visual.js", "app.js")
+SCRIPTS = ("dom.js", "charts.js", "visual.js", "app.js")
 HARNESS = Path(__file__).with_name("webui_harness.mjs")
 NODE = shutil.which("node")
 TOKENS = AuthConfig.from_tokens(read=[READ], mutate=[MUTATE])
@@ -123,7 +124,7 @@ def test_page_is_self_contained_and_has_nothing_the_policy_blocks(tmp_path: Path
         scan.feed(page.text)
         assert scan.inline == []
         targets = {str(page.url.join(reference).path) for reference in scan.references}
-        by_script = {"dom.js", "visual.js", "status-green.png", "status-red.png"}
+        by_script = {"dom.js", "charts.js", "visual.js", "status-green.png", "status-red.png"}
         assert targets == {f"/ui/assets/{name}" for name in ASSETS.keys() - by_script}
         for link in scan.links:
             assert (link["href"] or "").startswith("https://github.com/PatrickBamber/ballastd")

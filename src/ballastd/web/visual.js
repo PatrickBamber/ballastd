@@ -1,3 +1,4 @@
+import { icon, ring, sparkline } from "./charts.js";
 import { capitalize, duration, gib, h, svg } from "./dom.js";
 
 const BADGES = {
@@ -12,6 +13,10 @@ const REASONS = {
   operator_stop: "by the operator",
   lease_released: "its lease was released",
   lease_expired: "its lease expired",
+  ttl_expired: "its lease expired",
+  idle_expired: "it was idle for too long",
+  start_failed: "it did not start",
+  orphan_process_dead: "its process ended by itself",
 };
 
 export function badge(workload, ending = null) {
@@ -46,7 +51,7 @@ function meter(domain, charge, used) {
   );
 }
 
-const rate = (value) => (value >= 100 ? value.toFixed(0) : value.toFixed(1));
+export const rate = (value) => (value >= 100 ? value.toFixed(0) : value.toFixed(1));
 
 function fact(name, value) {
   return h("div", { "data-key": name }, h("dt", null, name), h("dd", null, value));
@@ -71,15 +76,33 @@ function serverFacts(activity) {
   ]);
   if (activity.models && !models.length) models.push(["Models", "none loaded"]);
   if (!found.length && !models.length) return null;
+  const speed = activity.generated_tokens_per_s != null;
   return h(
-    "dl",
-    { class: "facts live", "data-key": "live" },
-    found.map(([name, value, format]) => fact(name, format(value))),
-    models.map(([name, value]) => fact(name, value)),
+    "div",
+    { class: "live", "data-key": "live" },
+    speed ? sparkline(`tokens:${activity.workload_id}`, { label: "Tokens per second" }) : null,
+    h(
+      "dl",
+      { class: "facts" },
+      found.map(([name, value, format]) => fact(name, format(value))),
+      models.map(([name, value]) => fact(name, value)),
+    ),
   );
 }
 
-function card(key, profile, workload, ending, activity, buttons) {
+function poolShare(charges, workload, pools) {
+  const shares = pools.map((pool) => {
+    const taken = pool.domains
+      .filter((domain) => domain in charges)
+      .reduce((sum, domain) => sum + Math.max(charges[domain], workload?.usage[domain] ?? 0), 0);
+    return { pool: pool.pool, share: pool.capacity_bytes ? taken / pool.capacity_bytes : 0 };
+  });
+  const { pool, share } = shares.reduce((a, b) => (b.share > a.share ? b : a));
+  const percent = `${Math.round(100 * share)}%`;
+  return ring(share, percent, `${workload ? "Takes" : "Would take"} ${percent} of ${pool}`);
+}
+
+function card(pools, key, profile, workload, ending, activity, buttons) {
   const charges = (workload ?? profile).charges;
   const depends = profile?.depends_on ?? [];
   return h(
@@ -92,8 +115,13 @@ function card(key, profile, workload, ending, activity, buttons) {
     h(
       "header",
       { class: "card-head", "data-key": "head" },
-      h("h3", null, workload?.spec_name ?? profile.name),
-      badge(workload, ending),
+      poolShare(charges, workload, pools),
+      h(
+        "div",
+        { class: "card-name" },
+        h("h3", null, workload?.spec_name ?? profile.name),
+        badge(workload, ending),
+      ),
     ),
     h(
       "p",
@@ -128,37 +156,68 @@ export function workloadCards(status, profiles, activity, { startButton, activeB
     const active = status.workloads.filter((workload) => workload.spec_name === name);
     if (!active.length) {
       const ending = endings.get(name);
-      return [card(`card:${name}`, profile, null, ending, null, startButton(profile))];
+      return [
+        card(status.pools, `card:${name}`, profile, null, ending, null, startButton(profile)),
+      ];
     }
     return active.map((workload, index) => {
       const id = workload.workload_id;
       const key = index ? `card:${name}/${id}` : `card:${name}`;
       const buttons = activeButtons(workload, profile, index === 0);
-      return card(key, profile, workload, null, live.get(id), buttons);
+      return card(status.pools, key, profile, workload, null, live.get(id), buttons);
     });
   });
   const order = (element) => (element.getAttribute("data-key").includes("/") ? 1 : 0);
   if (!cards.length)
-    return [h("p", { class: "empty", "data-key": "none" }, "No workloads are configured.")];
+    return [calm("No workloads yet", "Add one to ballastd.toml and restart the daemon.")];
   return cards.sort((a, b) => order(a) - order(b));
 }
 
-function perSecond(bytes) {
+export function perSecond(bytes) {
   if (bytes < 1e6) return `${(bytes / 1e3).toFixed(0)} kB/s`;
   return bytes < 1e9 ? `${(bytes / 1e6).toFixed(1)} MB/s` : `${(bytes / 1e9).toFixed(2)} GB/s`;
 }
 
-export function activityFacts(host) {
+export function activityTiles(host) {
   return [
-    ["CPU", host?.cpu_percent, (n) => `${n.toFixed(0)}%`],
-    ["Network in", host?.net_received_bytes_per_s, perSecond],
-    ["Network out", host?.net_sent_bytes_per_s, perSecond],
+    ["cpu", "CPU", host?.cpu_percent, (n) => `${n.toFixed(0)}%`, 100],
+    ["down", "Network in", host?.net_received_bytes_per_s, perSecond, null],
+    ["up", "Network out", host?.net_sent_bytes_per_s, perSecond, null],
   ]
-    .filter(([, value]) => value != null)
-    .map(([name, value, format]) => fact(name, format(value)));
+    .filter(([, , value]) => value != null)
+    .map(([name, label, value, format, limit]) =>
+      h(
+        "div",
+        { class: "tile", "data-key": label },
+        h("span", { class: "tile-label" }, icon(name), label),
+        h("strong", null, format(value)),
+        sparkline(`host:${name}`, { label, limit }),
+      ),
+    );
 }
 
-const COLUMN = { holder: 0, workload: 330, pool: 660 };
+export const recordHost = (host, keep) => {
+  keep("host:cpu", host.cpu_percent, (n) => `${n.toFixed(1)}%`);
+  keep("host:down", host.net_received_bytes_per_s, perSecond);
+  keep("host:up", host.net_sent_bytes_per_s, perSecond);
+};
+
+export function calm(title, text) {
+  return h(
+    "div",
+    { class: "calm", "data-key": "none" },
+    svg(
+      "svg",
+      { viewBox: "0 0 120 60", "aria-hidden": "true" },
+      svg("path", { class: "wave", d: "M0 34q15-10 30 0t30 0 30 0 30 0V60H0z" }),
+      svg("path", { class: "wave near", d: "M0 42q15-8 30 0t30 0 30 0 30 0V60H0z" }),
+    ),
+    h("p", { class: "calm-title" }, title),
+    h("p", { class: "soft" }, text),
+  );
+}
+
+const COLUMN = { holder: 0, workload: 345, pool: 690 };
 const WIDTH = 210;
 const HEIGHT = 40;
 const STEP = 56;
@@ -196,24 +255,37 @@ function around(from, to) {
   return `M ${x} ${y1} C ${reach} ${y1}, ${reach} ${y2}, ${x + 7} ${y2}`;
 }
 
-function edge(kind, from, to, width, title) {
+function edge([kind, fromId, toId, width, title], places, focus) {
+  const [from, to] = [places.get(fromId), places.get(toId)];
+  const d = kind === "depends" ? around(from, to) : across(from, to);
+  const flows = kind === "memory" && ["running", "reservation"].includes(from.state);
   return svg(
-    "path",
+    "g",
     {
       class: `edge edge-${kind}`,
-      "data-key": `${kind}:${from.id}>${to.id}`,
-      d: kind === "depends" ? around(from, to) : across(from, to),
-      "stroke-width": width,
-      "marker-end": kind === "depends" ? "url(#arrow)" : null,
+      "data-key": `${kind}:${fromId}>${toId}`,
+      "data-dim": focus && focus !== fromId && focus !== toId ? "true" : null,
     },
     svg("title", null, title),
+    svg("path", {
+      d,
+      "stroke-width": width,
+      "marker-end": kind === "depends" ? "url(#arrow)" : null,
+    }),
+    flows ? svg("path", { class: "flow", d }) : null,
   );
 }
 
-function drawNode({ id, kind, name, detail, state, x, y }) {
+function drawNode({ id, kind, name, detail, state, x, y }, near) {
   return svg(
     "g",
-    { class: `node node-${kind}`, "data-key": id, "data-state": state ?? null },
+    {
+      class: `node node-${kind}`,
+      "data-key": id,
+      "data-node": id,
+      "data-state": state ?? null,
+      "data-dim": near && !near.has(id) ? "true" : null,
+    },
     svg("title", null, `${name}, ${detail}`),
     svg("rect", { x, y, width: WIDTH, height: HEIGHT, rx: 5 }),
     svg("text", { x: x + 10, y: y + 17 }, shorten(name)),
@@ -283,12 +355,16 @@ function relations(status, profiles) {
   return { nodes: [...nodes.values()], edges };
 }
 
-export function graph(status, profiles) {
+export function graph(status, profiles, focus = null) {
   if (!status.workloads.length && !status.reservations.length) {
-    return [h("p", { class: "empty", "data-key": "none" }, "Nothing is running or reserved.")];
+    return [calm("All quiet", "Nothing is running or reserved. Start a workload to see it here.")];
   }
   const { nodes, edges } = relations(status, profiles);
   const { places, height } = layout(nodes);
+  const touching = edges.filter(([, from, to]) => focus === from || focus === to);
+  const near = places.has(focus)
+    ? new Set([focus, ...touching.flatMap(([, from, to]) => [from, to])])
+    : null;
   const heading = (x, text) => svg("text", { class: "column", x, y: 14, "data-key": text }, text);
   return [
     svg(
@@ -320,10 +396,8 @@ export function graph(status, profiles) {
       heading(COLUMN.holder, "Held by"),
       heading(COLUMN.workload, "Workloads and reservations"),
       heading(COLUMN.pool, "Memory pools"),
-      edges.map(([kind, from, to, width, title]) =>
-        edge(kind, places.get(from), places.get(to), width, title),
-      ),
-      [...places.values()].map(drawNode),
+      edges.map((found) => edge(found, places, near && focus)),
+      [...places.values()].map((node) => drawNode(node, near)),
     ),
   ];
 }

@@ -9,7 +9,7 @@
     <link rel="stylesheet" href="ui/assets/style.css" />
     <script type="module" src="ui/assets/app.js"></script>
   </head>
-  <body>
+  <body id="page">
     <header class="topbar">
       <h1>
         <img
@@ -54,19 +54,36 @@
       </form>
     </section>
 
+    <section id="unreachable" class="unreachable" role="alert" hidden>
+      <span class="beacon" aria-hidden="true"></span>
+      <div>
+        <h2 id="unreachable-title"></h2>
+        <p id="unreachable-text" class="soft"></p>
+      </div>
+      <button type="button" id="retry">Try now</button>
+    </section>
+
+    <div id="loading" class="loading" role="status" aria-label="Loading">
+      <div class="shape"></div>
+      <div class="shape"></div>
+    </div>
+
+    <div id="readout" class="readout" aria-hidden="true" hidden></div>
+
     <main id="main" hidden>
       <p id="read-only" class="alert" data-level="info" hidden></p>
       <div id="alerts" class="alerts"></div>
 
-      <section class="panel" aria-labelledby="pools-title">
-        <header class="panel-head"><h2 id="pools-title">Memory pools</h2></header>
+      <section aria-labelledby="pools-title">
+        <header class="section-head"><h2 id="pools-title">Memory</h2></header>
         <div id="pools" class="pools"></div>
       </section>
 
-      <section class="panel" aria-labelledby="overview-title">
-        <header class="panel-head">
-          <h2 id="overview-title">Overview</h2>
-          <dl id="activity" class="facts"></dl>
+      <section id="activity" class="tiles" aria-label="Activity of this machine"></section>
+
+      <section aria-labelledby="overview-title">
+        <header class="section-head">
+          <h2 id="overview-title">Workloads</h2>
           <button type="button" id="drain" class="danger">Drain pool (stop new work)</button>
         </header>
         <div id="cards" class="cards"></div>
@@ -86,8 +103,11 @@
         </div>
       </section>
 
-      <section class="panel" aria-labelledby="workloads-title">
-        <header class="panel-head"><h2 id="workloads-title">All workloads</h2></header>
+      <details class="panel">
+        <summary>
+          <h2 id="workloads-title">Workload table</h2>
+          <span id="workloads-count" class="count"></span>
+        </summary>
         <div class="table-wrap" tabindex="0" role="region" aria-labelledby="workloads-title">
           <table>
             <thead>
@@ -103,10 +123,13 @@
             <tbody id="workloads"></tbody>
           </table>
         </div>
-      </section>
+      </details>
 
-      <section class="panel" aria-labelledby="leases-title">
-        <header class="panel-head"><h2 id="leases-title">Active leases</h2></header>
+      <details class="panel">
+        <summary>
+          <h2 id="leases-title">Leases</h2>
+          <span id="leases-count" class="count"></span>
+        </summary>
         <div class="table-wrap" tabindex="0" role="region" aria-labelledby="leases-title">
           <table>
             <thead>
@@ -121,12 +144,13 @@
             <tbody id="leases"></tbody>
           </table>
         </div>
-      </section>
+      </details>
 
-      <section class="panel" aria-labelledby="reservations-title">
-        <header class="panel-head">
+      <details class="panel">
+        <summary>
           <h2 id="reservations-title">Reservations</h2>
-        </header>
+          <span id="reservations-count" class="count"></span>
+        </summary>
         <div class="table-wrap" tabindex="0" role="region" aria-labelledby="reservations-title">
           <table>
             <thead>
@@ -189,7 +213,7 @@
             Stop lower-priority workloads if there is not enough room
           </label>
         </form>
-      </section>
+      </details>
     </main>
 
     <dialog id="confirm" aria-labelledby="confirm-title">

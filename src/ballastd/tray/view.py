@@ -91,12 +91,21 @@ def gib(amount: int) -> str:
     return f"{value:.0f} GiB" if abs(value) >= 10 else f"{value:.1f} GiB"
 
 
+def _gauge(percent: int | None) -> str:
+    """Headroom in ten steps, so that the menu shows it at a glance and changes rarely."""
+    filled = 0 if percent is None else min(10, max(0, (percent + 5) // 10))
+    return "\u2588" * filled + "\u2591" * (10 - filled)
+
+
+_SIGNS = {"running": "\u25cf", "starting": "\u25d0", "reserved": "\u25d0", "stopping": "\u25d1"}
+
+
 def _pool(pool: Pool) -> Entry:
     if pool.headroom_bytes is None or pool.capacity_bytes is None:
         return Entry(f"{pool.pool}: headroom not measured")
     return Entry(
         f"{pool.pool}: {gib(pool.headroom_bytes)} of {gib(pool.capacity_bytes)} "
-        f"headroom ({pool.percent}%)"
+        f"headroom ({pool.percent}%)  {_gauge(pool.percent)}"
     )
 
 
@@ -111,7 +120,8 @@ def _workload(workload: Workload, *, pinned: bool, busy: bool) -> Entry:
         if workload.lease_id is not None:
             children.append(Entry("Stop\u2026", Stop(name, workload.lease_id, owner, used)))
         children.append(Entry("Evict\u2026", Evict(name, owner, pinned, used)))
-    return Entry(name, children=tuple(children))
+    sign = _SIGNS.get(workload.state, "\u25cb")
+    return Entry(f"{sign} {name}", children=tuple(children))
 
 
 def _expiry(seconds: float | None) -> str:

@@ -36,6 +36,7 @@ _PAGE: Final = "index.html"
 _ASSETS: Final = {
     "app.js": "text/javascript",
     "dom.js": "text/javascript",
+    "charts.js": "text/javascript",
     "visual.js": "text/javascript",
     "style.css": "text/css",
     "status-green.png": "image/png",
