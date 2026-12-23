@@ -426,9 +426,10 @@ Evict these now? [y/N]:
 `--dry-run` only shows the plan, `--yes` does not ask. Right before a workload is stopped its
 server is asked again, and one that was used since the plan is skipped.
 
-Every idle workload is offered, also if somebody holds its lease. To keep one loaded however long it
-is idle, pin it with `reclaim_idle = false`. The plan then says why it stays, and the drawer on the
-dashboard shows it as "Pinned".
+Every idle workload is offered, also if somebody holds its lease. To keep
+Optimise from stopping one, pin it with `reclaim_idle = false`. The plan then says why it stays, and
+the drawer on the dashboard shows it as "Pinned". It may still be evicted to make room for another
+workload; `evictable = false` prevents both.
 
 ```toml
 [policies.chat]
