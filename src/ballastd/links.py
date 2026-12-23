@@ -20,6 +20,7 @@ from typing import Concatenate, Literal, ParamSpec
 import click
 from pydantic import Field
 
+from ballastd import hostos
 from ballastd.audit import AUDIT_LOGGER, audit
 from ballastd.clientconf import CONFIG_FILENAME, user_config_dir
 from ballastd.config import load_config
@@ -459,7 +460,7 @@ def invite(links: Links) -> None:
 
 def _invitation() -> str:
     """Typed unseen, or piped in: a hidden prompt on Windows waits for the keyboard all the same."""
-    if sys.stdin.isatty():
+    if hostos.at_keyboard():
         return str(click.prompt("Invitation", hide_input=True))
     code = sys.stdin.readline().strip()
     if not code:

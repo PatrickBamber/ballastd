@@ -90,7 +90,9 @@ try again.
 
 The recommendation prefers, in this order: a copy that runs already, a start that stops nothing, the fewest
 stops, and the most memory left in the tightest pool. It compares dry runs, and changes nothing. A running
-copy counts only if it was started with the current configuration.
+copy counts only if it was started with the current configuration. Only machines known to allow control are
+asked. A new grant is known after the next answer of any kind from that machine, which an open dashboard gets
+within seconds; a script that only calls `POST /placement` has to read something from it first.
 
 ## Later
 
