@@ -85,6 +85,8 @@ availability (development and end-to-end verification only).
 
 
 class DaemonOptions(StrictModel):
+    display_name: Annotated[SafeText, Field(max_length=64)] | None = None
+    """Machine label in the dashboard and tray. Defaults to the daemon's hostname."""
     driver: DriverKind = "process"
     cgroup_parent: Literal["auto"] | CgroupPath = "/ballast"
     """Delegated cgroup v2 subtree the ``process`` driver creates workload scopes in.

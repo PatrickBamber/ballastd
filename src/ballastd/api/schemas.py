@@ -568,6 +568,7 @@ class ReadyResponse(StrictModel):
 
 
 class StatusResponse(StrictModel):
+    display_name: StrictStr
     version: StrictStr
     driver: StrictStr
     boot_id: StrictStr

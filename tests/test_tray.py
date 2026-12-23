@@ -131,6 +131,15 @@ def test_health_follows_the_headroom(
     assert ("headroom not known in unified" in snapshot.summary) is (percent is None)
 
 
+def test_tooltip_and_menu_identify_the_daemon_and_only_total_known_capacities() -> None:
+    found = status(32 * GIB, 128 * GIB).model_copy(update={"display_name": "Example host"})
+    snapshot = healthy(found)
+    assert snapshot.summary == "ballastd on Example host (128 GiB total) is healthy"
+    assert build_menu(snapshot, dashboard=None)[0].text == snapshot.summary
+    partial = found.model_copy(update={"pools": [*found.pools, Pool(pool="other")]})
+    assert healthy(partial).summary == "ballastd on Example host: headroom not known in other"
+
+
 def test_percent_is_rounded_down_and_unknown_stays_unknown() -> None:
     assert Pool(pool="p", capacity_bytes=100_000, headroom_bytes=9999).percent == 9
     assert Pool(pool="p", capacity_bytes=1000, headroom_bytes=None).percent is None
