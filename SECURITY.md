@@ -33,7 +33,8 @@ them are treated as security bugs:
   then only to redeem it. Every request is checked against the grant on disk and a fixed list of
   operations. The keys are files of the user only (on Windows: inside the user's profile). Connections that
   have not proven who they are count against small limits per host and in total, apart from those of approved
-  dashboards. Many hosts together could still delay a dashboard, so listen on a LAN or VPN address, not on the
+  dashboards. When all is full, the host with the most connections gives way. A flood from many addresses could still
+  delay a dashboard, so listen on a LAN or VPN address, not on the
   internet. What to know before you grant control:
   - A dashboard machine that is taken over can use the links it has. On one without tokens, every local
     process can use them too, just as it can change that machine's own workloads.

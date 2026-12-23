@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import logging
 import socket
 import ssl
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from functools import wraps
 from pathlib import Path
 from typing import Concatenate, Literal, ParamSpec
@@ -45,6 +46,17 @@ _PER_DASHBOARD = 24
 _MAX_ENROLL = 8 * 1024
 _MAX_REQUEST = 256 * 1024
 _MAX_REPLY = 8 * 1024 * 1024
+
+
+def _host(address: str) -> str:
+    """Whom a connection counts for: an IPv6 host has a whole /64 to choose from."""
+    try:
+        ip = ipaddress.ip_address(address.partition("%")[0])
+    except ValueError:
+        return address
+    if ip.version == 4:
+        return address
+    return str(ip.ipv4_mapped or ipaddress.ip_network((ip, 64), strict=False))
 
 
 class LinkBusy(LinkError):
@@ -173,12 +185,17 @@ class Links:
             peer = self.store.read().peers.get(peer_id)
             if not peer:
                 raise LinkError("unknown peer")
-            if scope == "control" and self.slots[peer_id, scope].locked():
-                raise LinkBusy("too many changes under way")
             request = _Request.model_validate(
                 {"method": method, "path": path, "body": body.decode()}
             )
+            slot = self.slots[peer_id, scope]
+            if scope == "control":
+                if slot.locked():
+                    raise LinkBusy("too many changes under way")
+                await slot.acquire()
             call = asyncio.create_task(self._send(peer_id, peer, scope, request))
+            if scope == "control":
+                call.add_done_callback(lambda _: slot.release())
             self.calls.add(call)
             call.add_done_callback(self.calls.discard)
             try:
@@ -204,7 +221,8 @@ class Links:
         context.check_hostname = False
         context.load_verify_locations(cadata=peer.certificate)
         context.load_cert_chain(self.store.key(peer.identity))
-        async with asyncio.timeout(limit), self.slots[peer_id, scope]:
+        waiting = self.slots[peer_id, scope] if scope == "read" else nullcontext()
+        async with asyncio.timeout(limit), waiting:
             reply, _ = await _exchange(peer, peer_id, context, request, limit)
         return reply
 
@@ -246,20 +264,31 @@ class Links:
             context.load_verify_locations(cadata=grant.certificate)
 
         def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            host = str((writer.get_extra_info("peername") or ("",))[0])
-            hosts = list(self.arriving.values())
-            if (
-                self.server is None
-                or len(hosts) >= _ARRIVING
-                or hosts.count(host) >= _ARRIVING_PER_HOST
-            ):
+            host = _host(str((writer.get_extra_info("peername") or ("",))[0]))
+            if self.server is None or not self._make_room(host):
                 writer.transport.abort()
                 return
             task = asyncio.create_task(self._serve(reader, writer, context, handler))
             self.arriving[task] = host
+            task.add_done_callback(lambda _: writer.transport.abort())
             task.add_done_callback(self._done)
 
         self.server = await asyncio.start_server(accept, state.listener.host, state.listener.port)
+
+    def _make_room(self, host: str) -> bool:
+        """Let a host in; if all is full, at the cost of the one with the most connections."""
+        hosts = Counter(self.arriving.values())
+        if hosts[host] >= _ARRIVING_PER_HOST:
+            return False
+        if hosts.total() < _ARRIVING:
+            return True
+        busiest, count = hosts.most_common(1)[0]
+        if count <= hosts[host] + 1:
+            return False
+        oldest = next(task for task, found in self.arriving.items() if found == busiest)
+        del self.arriving[oldest]
+        oldest.cancel()
+        return True
 
     def _done(self, task: asyncio.Task[None]) -> None:
         self.arriving.pop(task, None)
@@ -299,6 +328,8 @@ class Links:
     ) -> None:
         heard = False
         try:
+            if getattr(reader, "_buffer", b""):
+                raise LinkError("sent in clear before TLS, so it must not pass for more")
             await writer.start_tls(context, ssl_handshake_timeout=5)
             der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
             heard = (

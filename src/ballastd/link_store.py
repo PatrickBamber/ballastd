@@ -191,7 +191,10 @@ class Store:
                 raise LinkError("invalid or duplicate identity")
             x509 = _crypto("x509")
             limits = x509.load_pem_x509_certificate(pem.encode()).extensions
-            if limits.get_extension_for_class(x509.BasicConstraints).value.ca:
+            if not any(
+                isinstance(found.value, x509.BasicConstraints) and not found.value.ca
+                for found in limits
+            ):
                 raise LinkError("a dashboard's certificate may not issue others")
             probe = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             probe.load_verify_locations(cadata=pem)
