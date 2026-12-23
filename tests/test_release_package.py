@@ -6,7 +6,6 @@ import importlib.util
 import io
 import sys
 import tarfile
-import tomllib
 import zipfile
 from pathlib import Path
 from types import ModuleType
@@ -18,7 +17,6 @@ from ballastd import __version__
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
-PROJECT: dict[str, Any] = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]
 PACKAGE_FILES = ["ballastd/__init__.py", "ballastd/py.typed"]
 TRACKED = [
     "LICENSE",
@@ -46,6 +44,7 @@ def _load_release() -> ModuleType:
 
 
 release = _load_release()
+PROJECT: dict[str, Any] = release.read_project(ROOT)
 
 
 def metadata(readme: str = "# ballastd\n\n[docs](https://example.com/docs)\n") -> bytes:
@@ -92,6 +91,24 @@ def test_project_metadata_is_ready_for_an_index() -> None:
     )
     readme = metadata((ROOT / "README.md").read_text("utf-8"))
     assert release.check_metadata(readme, PROJECT, "readme") == []
+
+
+@pytest.mark.parametrize(
+    ("project", "module"),
+    [
+        ('version = "1.0"', '__version__ = "1.0"'),
+        ('dynamic = ["version", "readme"]', '__version__ = "1.0"'),
+        ('dynamic = ["version"]', ""),
+        ('dynamic = ["version"]', '__version__ = "1.0"\n__version__ = "1.1"'),
+    ],
+)
+def test_the_version_has_one_source(tmp_path: Path, project: str, module: str) -> None:
+    (tmp_path / "pyproject.toml").write_text(f"[project]\n{project}\n", "utf-8")
+    source = tmp_path / release.VERSION_FILE
+    source.parent.mkdir(parents=True)
+    source.write_text(module, "utf-8")
+    with pytest.raises(release.ToolError):
+        release.read_project(tmp_path)
 
 
 def test_complete_artifacts_pass() -> None:

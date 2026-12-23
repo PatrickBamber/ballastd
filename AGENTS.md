@@ -59,6 +59,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/drm_fdinfo.py`, `probes/amd_smi.py` | amdgpu clients from `/proc/<pid>/fdinfo`; `amd-smi process\|list --json` fallback (fixture-verified only, no real AMD hardware yet) |
 | `transientscope.py` | `systemd-run --user --scope` for `ballast reserve -- CMD` |
 | `readiness.py` | `[workloads.readiness]` probes (loopback HTTP GET / TCP connect, validated at load); STARTING -> RUNNING only once it passes |
+| `__init__.py` | `__version__`, the only place the version is set (`pyproject.toml` reads it; the plugin manifests must equal it) |
 | `audit.py` | `ballastd.audit` INFO decision log: one `event=... key=value` line per admission/eviction/lease/reservation/workload transition/drain |
 | `clientconf.py` | Client endpoint/token resolution: flags → `BALLAST_*` env → role token env → `~/.config/ballastd/ballastd.{toml,env}` → default |
 

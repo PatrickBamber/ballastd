@@ -6,7 +6,7 @@ and other heavy workloads may use a machine's memory at the same time, so coding
 agents, scripts and humans can start and switch workloads without triggering
 out-of-memory kills or memory thrashing.
 
-Status: **v0.2.0 (alpha)**. Interfaces may still change between minor versions.
+Status: **v0.3.0 (alpha)**. Interfaces may still change between minor versions.
 
 ## What it does
 
@@ -466,7 +466,7 @@ gets the same path or PID isn't credited.
 
 ## Scope
 
-See [SCOPE.md](https://github.com/PatrickBamber/ballastd/blob/main/SCOPE.md) for v0.2.0 boundaries and non-goals.
+See [SCOPE.md](https://github.com/PatrickBamber/ballastd/blob/main/SCOPE.md) for v0.3.0 boundaries and non-goals.
 See [docs/ROADMAP.md](https://github.com/PatrickBamber/ballastd/blob/main/docs/ROADMAP.md) for what comes next and what has been
 verified on which hardware.
 
