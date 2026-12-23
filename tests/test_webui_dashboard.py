@@ -633,7 +633,7 @@ def test_optimise_shows_the_plan_and_applies_only_what_was_approved(
         (
             "control",
             {**OPTIMISE_PLAN, "plan_id": None, "reclaim": [], "frees": {}},
-            "Nothing to optimise",
+            "1 workload kept",
         ),
     ],
 )
@@ -821,3 +821,42 @@ def test_no_name_in_the_graph_is_cut(tmp_path: Path) -> None:
         assert "".join(lines[:-1]) == name
         assert max(map(len, lines)) <= 25
     assert "\u2026" not in text(page["areas"]["graph"])
+
+
+def test_header_and_verified_unlock(tmp_path: Path) -> None:
+    pages = show(
+        tmp_path,
+        unlock=True,
+        about={"access": "read"},
+        status={"display_name": "Test host"},
+        pool={"capacity_bytes": 12 * GIB},
+        steps=[["unlock", mode] for mode in ("read", "list", "race", "close", "control")],
+    )["seen"]
+    assert pages[0]["machine"] == "Test host · 12.00 GiB total"
+    for page in pages[:-1]:
+        assert page["access"].startswith("Read only")
+        assert page["drain"]["disabled"]
+        assert not page["replaced"]
+    for page in pages[1:4]:
+        assert "BALLASTD_MUTATE_TOKEN" in page["unlockError"]
+    assert pages[-1]["access"] == "Full control"
+    assert pages[-1]["replaced"]
+    assert not pages[-1]["drain"]["disabled"]
+
+
+def test_unknown_usage_explains_metrics(tmp_path: Path) -> None:
+    plan = {
+        **OPTIMISE_PLAN,
+        "reclaim": [],
+        "frees": {},
+        "kept": [
+            {"workload_id": "db-1", "reason": "not known to be idle: no signal"},
+            {"workload_id": "app-1", "reason": "in use"},
+        ],
+    }
+    result = optimising(tmp_path, "read", plan, ["click", "confirm-cancel"])
+    dialog = result["seen"][1]["dialog"]
+    assert dialog["title"] == "2 workloads kept"
+    assert "Use not known for 1" in dialog["text"]
+    assert "[workloads.metrics]" in dialog["text"]
+    assert dialog["action"] is None

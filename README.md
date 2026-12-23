@@ -351,6 +351,9 @@ pools, workloads, leases and reservations, and to start, stop, renew, reserve an
 drain. The page is static and part of the package: it loads nothing from other
 hosts, and it refreshes every 3 seconds while its tab is visible.
 
+- The header names the daemon and shows the total capacity of its pools. Set
+  `display_name = "Studio"` under `[daemon]` to override the hostname in the dashboard
+  and tray. Anyone with status access can see this name.
 - **On top** are the headroom of all pools together, how many workloads run, the health, and the tokens
   per second if a server reports them.
 - **Memory pools** shows for each pool what is free, what takes the rest, and how that went since you
@@ -395,7 +398,11 @@ hosts, and it refreshes every 3 seconds while its tab is visible.
 - **Tokens.** Without bearer tokens the page works at once. With them it asks for
   one and keeps it in `sessionStorage`, so it is forgotten when you close the tab or
   press **Clear Token**. A `read` token shows everything, but its controls are off and
-  say why: they need a control token (`mutate` scope).
+  need a control token (`mutate` scope). Click **Read only** in the header or go to
+  **Settings → Unlock full control**. Paste one token from `BALLASTD_MUTATE_TOKEN`
+  on the daemon machine (normally in `~/.config/ballastd/ballastd.env`). A failed
+  attempt leaves the current session intact. Opening the dashboard from the tray
+  does not transfer its credentials. Use a trusted connection to the daemon.
 - **Start workload** plans first. If other workloads would have to stop, it lists them and
   asks. Only the listed ones can be stopped (`approved_victims`): if others are needed
   by then, the daemon refuses and the page asks again. The lease is held by `web-ui`

@@ -30,6 +30,8 @@
         <svg class="wordmark" role="img" aria-label="ballastd"><use href="#wordmark" /></svg>
       </h1>
       <span id="version" class="pill quiet"></span>
+      <strong id="machine"></strong>
+      <button type="button" id="access-level" hidden></button>
       <span id="example" class="pill" hidden>Example data</span>
       <div class="controls">
         <p id="connection" class="connection" data-state="connecting" role="status">Connecting</p>
@@ -288,6 +290,7 @@
     <dialog id="confirm" aria-labelledby="confirm-title">
       <h2 id="confirm-title"></h2>
       <p id="confirm-text"></p>
+      <button type="button" id="metrics-help" hidden>Metrics setup for Optimise</button>
       <div id="confirm-items" class="groups"></div>
       <div class="dialog-actions">
         <button type="button" id="confirm-cancel">Cancel</button>
@@ -311,6 +314,20 @@
     </dialog>
 
     <dialog id="about" class="drawer" aria-labelledby="about-title">
+      <section class="settings" aria-labelledby="settings-title">
+        <h3 id="settings-title">Settings</h3>
+        <form id="unlock-form" class="unlock" hidden>
+          <label for="control-token">Unlock full control</label>
+          <p id="unlock-help" class="soft"></p>
+          <input type="password" id="control-token" autocomplete="off" spellcheck="false"
+            aria-describedby="unlock-help" required />
+          <button class="primary" type="submit">Unlock full control</button>
+          <p id="unlock-error" role="alert"></p>
+        </form>
+        <label class="toggle"
+          ><input type="checkbox" id="auto-refresh" checked /> Auto-refresh</label
+        >
+      </section>
       <div class="brand">
         <svg class="mark" aria-hidden="true"><use href="#mark" /></svg>
         <svg class="wordmark" aria-hidden="true"><use href="#wordmark" /></svg>
@@ -319,6 +336,10 @@
       <p>Decides which local AI workload gets the memory of this machine, and when.</p>
       <dl id="about-facts" class="facts about-facts"></dl>
       <ul class="links">
+        <li>
+          <a href="https://github.com/PatrickBamber/ballastd#idle-workloads"
+            target="_blank" rel="noopener noreferrer">Metrics setup for Optimise</a>
+        </li>
         <li>
           <a
             href="https://github.com/PatrickBamber/ballastd"
@@ -361,12 +382,7 @@
         </li>
       </ul>
       <p class="soft">Built by Patrick Bamber</p>
-      <section class="settings" aria-labelledby="settings-title">
-        <h3 id="settings-title">Settings</h3>
-        <label class="toggle"
-          ><input type="checkbox" id="auto-refresh" checked /> Auto-refresh</label
-        >
-      </section>
+
       <div class="dialog-actions">
         <button type="button" id="about-close">Close</button>
       </div>
