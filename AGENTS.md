@@ -106,7 +106,8 @@ All must pass with zero warnings before committing. Verification runbook:
   "still held?" check stays directly before `Popen`.
 - Every method but GET/HEAD/OPTIONS passes `BrowserGate` (after auth): a foreign `Origin` ->
   403; without tokens over TCP also a non-loopback `Host`. Not foreign: loopback hosts, and only with
-  tokens an `Origin` equal to scheme + `Host` (without tokens that proves nothing: DNS rebinding) or in
+  tokens an `Origin` whose host and port equal `Host` (without tokens that proves nothing: DNS rebinding; the
+  scheme is not compared, a TLS proxy changes it) or in
   `[api] allowed_origins` (exact; refused at startup without tokens). GET routes must not change state.
 - Figures for people (`GET /activity`, `endings`, `depends_on`/`dependants`) never enter a decision. What was
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
