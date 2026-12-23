@@ -2050,6 +2050,10 @@ dialog .links {
     padding: var(--space-4);
   }
 
+  .bubble::before {
+    left: 3rem;
+  }
+
   .hero .spark {
     flex-basis: 100%;
   }
