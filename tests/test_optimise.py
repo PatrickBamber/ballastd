@@ -91,7 +91,7 @@ def serve(
         *(workload(n, 4, metrics={"kind": "vllm", "url": s.url}) for n, s in models.items()),
         *(workload(name, 4) for name in plain),
     ]
-    rules = {"reclaim_idle": True, "idle_after_s": IDLE_AFTER, **(policy or {})}
+    rules = {"idle_after_s": IDLE_AFTER, **(policy or {})}
     config = parse(
         tmp_path,
         *specs,
@@ -223,7 +223,7 @@ def test_the_answer_that_decides_is_asked_for_after_the_plan_is_applied(
 @pytest.mark.parametrize(
     ("policy", "reason"),
     [
-        ({"reclaim_idle": False}, "idle, but its lease protects it (reclaim_idle is not set)"),
+        ({"reclaim_idle": False}, "idle, but pinned (reclaim_idle = false)"),
         ({"evictable": False}, "idle, but pinned (evictable = false)"),
     ],
 )
@@ -240,6 +240,27 @@ def test_a_protected_workload_is_shown_as_idle_but_never_offered(
         assert plan["kept"] == [{"workload_id": wid, "reason": reason}]
 
     serve(tmp_path, scenario, {"model": servers()}, policy=policy)
+
+
+def test_without_any_policy_an_idle_workload_is_offered(
+    tmp_path: Path, servers: Callable[[], Server]
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        free, _ = await start(c, "free")
+        pinned, _ = await start(c, "pinned")
+        await until_idle(c, free, pinned)
+        profiles = (await c.request("GET", "/profiles")).data
+        assert {p["name"]: p["reclaim_idle"] for p in profiles} == {"free": True, "pinned": False}
+        plan = await ask(c, "plan")
+        assert [r["workload_id"] for r in plan["reclaim"]] == [free]
+        reason = "idle, but pinned (reclaim_idle = false)"
+        assert plan["kept"] == [{"workload_id": pinned, "reason": reason}]
+        done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
+        assert done == {"stopped": [free], "skipped": [], "failed": []}
+        assert [w["workload_id"] for w in (await state(c))["workloads"]] == [pinned]
+
+    policies = {"pinned": {"reclaim_idle": False}}
+    serve(tmp_path, scenario, {"free": servers(), "pinned": servers()}, policies=policies)
 
 
 def test_without_a_signal_a_workload_is_unknown_and_stays(tmp_path: Path) -> None:
@@ -304,14 +325,14 @@ def test_a_read_token_sees_the_plan_but_cannot_apply_it(
 
 
 @pytest.mark.parametrize("policies", [{}, {"model": {"evictable": True}}])
-def test_a_lease_protects_its_workload_unless_the_policy_says_otherwise(
+def test_an_idle_workload_is_offered_unless_its_policy_pins_it(
     tmp_path: Path, servers: Callable[[], Server], policies: dict[str, Any]
 ) -> None:
     async def scenario(c: AsgiClient) -> None:
         wid, _ = await start(c, "model")
         await until_idle(c, wid)
         plan = await ask(c, "plan")
-        assert (plan["plan_id"], len(plan["kept"])) == (None, 1)
+        assert ([r["workload_id"] for r in plan["reclaim"]], plan["kept"]) == ([wid], [])
 
     serve(tmp_path, scenario, {"model": servers()}, policies=policies)
 

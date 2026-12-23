@@ -426,11 +426,13 @@ Evict these now? [y/N]:
 `--dry-run` only shows the plan, `--yes` does not ask. Right before a workload is stopped its
 server is asked again, and one that was used since the plan is skipped.
 
-A workload is offered only if you allow it, because its lease otherwise protects it:
+Every idle workload is offered, also if somebody holds its lease. To keep one loaded however long it
+is idle, pin it with `reclaim_idle = false`. The plan then says why it stays, and the drawer on the
+dashboard shows it as "Pinned".
 
 ```toml
 [policies.chat]
-reclaim_idle = true                 # its lease does not protect it while it is idle
+reclaim_idle = false                # pinned: never offered. Default: true
 idle_after_s = 1800                 # default: `idle_after_s` in [daemon], 900 seconds
 
 [[workloads]]

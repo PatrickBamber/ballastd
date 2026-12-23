@@ -106,8 +106,9 @@ class WorkloadPolicyConfig(StrictModel):
     priority: Annotated[int, Strict(), Field(ge=-1000, le=1000)] = 0
     """Lower priorities are evicted first."""
     evictable: StrictBool = True
-    reclaim_idle: StrictBool = False
-    """``ballast optimise`` may stop it while it is idle, although somebody holds its lease."""
+    reclaim_idle: StrictBool = True
+    """``ballast optimise`` offers to stop it while it is idle, although somebody holds its
+    lease. ``false`` pins it: it stays however long it is idle."""
     idle_after_s: PositiveSeconds | None = None
     """Overrides ``daemon.idle_after_s``."""
 
