@@ -106,7 +106,7 @@ class BallastClient:
         parts = urlsplit(url)
         if uds is None:
             if parts.scheme not in ("http", "https") or not parts.hostname:
-                raise ValueError(f"invalid daemon URL {url!r}")
+                raise ValueError("invalid daemon URL: need http(s)://host[:port]")
             _ = parts.port  # raises ValueError for a malformed or out-of-range port
         self._parts = parts
         self._uds = uds
