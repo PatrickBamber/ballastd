@@ -29,7 +29,7 @@ default. `evictable = false` always wins.
 
 **Plan, then apply.** `POST /optimise/plan` names what would stop, what that frees and why
 the rest stays; it stops nothing, so a read token is enough. `POST /optimise/apply` takes the id of
-that plan, once, within 5 minutes. It asks each server again, and reads the answer and begins the
+that plan, once, within 5 minutes; asking again prolongs nothing. It asks each server again, and reads the answer and begins the
 stop in one step that nothing can interrupt. What was used in between, or can't be proven idle
 any more, is skipped, also if it has been used and is idle again. The stop is the ordinary one, with verified release.
 

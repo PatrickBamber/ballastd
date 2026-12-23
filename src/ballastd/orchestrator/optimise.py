@@ -86,6 +86,7 @@ class OptimisePlan:
     """``None`` if there is nothing to stop."""
     candidates: tuple[Candidate, ...]
     kept: tuple[Kept, ...]
+    expires_in_s: float = 0.0
 
     @property
     def frees(self) -> Mapping[PoolId, int]:
@@ -197,21 +198,25 @@ class Optimiser:
             idle_s = max(0, now - use.since_ns) / _NS
             candidates.append(Candidate(wid, lease.lease_id, use.since_ns, idle_s, frees))
         self._drop_expired(now)
-        plan_id = self._plan_id(candidates) if candidates else None
-        plan = OptimisePlan(plan_id, tuple(candidates), tuple(kept))
+        plan_id, expires_at = self._ticket(candidates, now) if candidates else (None, now)
+        left = (expires_at - now) / _NS
+        plan = OptimisePlan(plan_id, tuple(candidates), tuple(kept), left)
         if plan_id is not None:
-            self._plans[plan_id] = _Stored(plan, now + round(PLAN_LIFETIME_S * _NS))
+            self._plans[plan_id] = _Stored(plan, expires_at)
             while len(self._plans) > _PLANS:
                 self._plans.popitem(last=False)
         return plan
 
-    def _plan_id(self, candidates: list[Candidate]) -> str:
-        """The same proposal keeps its id, so that asking often pushes out nobody's plan."""
+    def _ticket(self, candidates: list[Candidate], now_ns: int) -> tuple[str, int]:
+        """Id and end of the plan. While half of its time is left the same proposal keeps both,
+        so that asking often pushes out nobody's plan and prolongs none."""
+        lifetime = round(PLAN_LIFETIME_S * _NS)
         proposal = [c.identity for c in candidates]
         for plan_id, stored in self._plans.items():
-            if [c.identity for c in stored.plan.candidates] == proposal:
-                return plan_id
-        return f"opt-{secrets.token_hex(8)}"
+            same = [c.identity for c in stored.plan.candidates] == proposal
+            if same and stored.expires_at_ns - now_ns >= lifetime / 2:
+                return plan_id, stored.expires_at_ns
+        return f"opt-{secrets.token_hex(8)}", now_ns + lifetime
 
     async def apply(self, plan_id: str) -> Applied:
         """Stop what the plan names and is still idle. A plan can be applied once."""

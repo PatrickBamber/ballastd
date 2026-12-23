@@ -321,3 +321,13 @@ def test_equal_totals_of_other_engines_are_other_counters() -> None:
     assert tokens(5, 5).counters == tokens(5, 5).counters
     assert tokens(5, 5).counters != tokens(0, 10).counters
     assert tokens(5, 5).counters != tokens(5, 5, started=2).counters
+
+
+@pytest.mark.parametrize("filler", [" ", "{", "}", "\t", "1 "])
+def test_a_long_damaged_line_costs_no_time(filler: str) -> None:
+    text = f"{QUIET_ENGINE}vllm:num_requests_running{filler * 500_000}x\n"
+    began = time.process_time()
+    found = read("vllm", reply(text))
+    assert time.process_time() - began < 1
+    assert isinstance(found, VllmReading)
+    assert found.running is None

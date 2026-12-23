@@ -134,7 +134,7 @@ export function gauge(share) {
 const RADIUS = 26;
 const AROUND = 2 * Math.PI * RADIUS;
 
-export function ring(share, { text, of, measured, title }) {
+export function ring(share, { text, measured, title }) {
   const drawn = Math.min(1, Math.max(0, share));
   return h(
     "div",
@@ -159,6 +159,6 @@ export function ring(share, { text, of, measured, title }) {
         "stroke-dashoffset": (AROUND * (1 - drawn)).toFixed(2),
       }),
     ),
-    h("span", null, text, h("small", null, of)),
+    h("span", null, text),
   );
 }

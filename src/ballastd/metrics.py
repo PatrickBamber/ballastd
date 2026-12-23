@@ -34,9 +34,8 @@ _MAX_MODELS = 32
 _MAX_NAME = 120
 _OK_RE = re.compile(rb"HTTP/1\.[01] 200(?: |$)")
 _LENGTH_RE = re.compile(rb"(?i)\r\ncontent-length:[ \t]*([^\r\n]*)")
-_SAMPLE_RE = re.compile(
-    r"([a-z_]+:?[a-z_]*)[ \t]*(?:\{(.*)\})?[ \t]+([^ \t]+)(?:[ \t]+-?[0-9]+)?[ \t]*"
-)
+_NAME_RE = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
+_TIME_RE = re.compile(r"-?[0-9]+")
 _COUNTERS = ("vllm:generation_tokens_total", "vllm:prompt_tokens_total")
 _REQUESTS = ("vllm:num_requests_running", "vllm:num_requests_waiting")
 _FILLS = ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc")
@@ -143,12 +142,12 @@ def _vllm(text: str) -> VllmReading:
         named = [name for name in (*_REQUESTS, *_COUNTERS, *_FILLS, _STARTED) if name in line]
         if not named or line.startswith("#"):
             continue
-        match = _SAMPLE_RE.fullmatch(line.strip(" \t\r"))
-        value = math.nan if match is None else _amount(match[3])
-        if math.isfinite(value) and match is not None:
-            found.setdefault(match[1], []).append((match[2] or "", value))
-        else:
+        sample = _sample(line)
+        if sample is None:
             broken.update(named)
+        else:
+            name, labels, value = sample
+            found.setdefault(name, []).append((labels, value))
 
     def values(name: str) -> list[float]:
         return [] if name in broken else [value for _, value in found.get(name, [])]
@@ -173,13 +172,25 @@ def _vllm(text: str) -> VllmReading:
     )
 
 
-def _amount(text: str) -> float:
-    """NaN if it is no amount."""
+def _sample(line: str) -> tuple[str, str, float] | None:
+    """Name, labels and amount of a line, in linear time; ``None`` if it has none."""
+    head, brace, tail = line.partition("{")
+    if brace:
+        labels, end, rest = tail.rpartition("}")
+        name = head.strip()
+        fields = rest.split() if end else []
+    else:
+        labels = ""
+        name, *fields = line.split()
+    if len(fields) not in (1, 2) or not _NAME_RE.fullmatch(name):
+        return None
     try:
-        value = float(text)
+        value = float(fields[0])
     except ValueError:
-        return math.nan
-    return value if value >= 0 else math.nan
+        return None
+    if not (math.isfinite(value) and value >= 0) or not all(map(_TIME_RE.fullmatch, fields[1:])):
+        return None
+    return name, labels, value
 
 
 def _ollama(reply: object) -> OllamaReading:

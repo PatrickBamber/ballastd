@@ -107,13 +107,13 @@ function poolShare(charges, workload, pools) {
     b.share > a.share ? b : a,
   );
   if (share == null) {
-    return ring(0, { text: "?", of: pool, measured: false, title: `Size of ${pool} not measured` });
+    return ring(0, { text: "?", measured: false, title: `Size of ${pool} not measured` });
   }
   const percent = `${Math.round(100 * share)}%`;
   const title = measured
     ? `Uses ${percent} of ${pool}, measured`
     : `${workload ? "Is promised" : "Would be promised"} ${percent} of ${pool}, as declared`;
-  return ring(share, { text: percent, of: pool, measured, title });
+  return ring(share, { text: percent, measured, title });
 }
 
 const USES = { in_use: "In use", idle: "Idle", unknown: "Use not known" };
@@ -147,6 +147,12 @@ function amount(charges, workload) {
   );
 }
 
+const sources = (charges, pools) =>
+  pools
+    .filter((pool) => pool.domains.some((domain) => domain in charges))
+    .map(({ pool }) => pool)
+    .join(" and ");
+
 function card(pools, key, profile, workload, ending, activity, buttons) {
   const charges = (workload ?? profile).charges;
   const depends = profile?.depends_on ?? [];
@@ -173,6 +179,7 @@ function card(pools, key, profile, workload, ending, activity, buttons) {
       "p",
       { class: "soft", "data-key": "holder" },
       profile?.driver === "docker" ? "Container" : profile ? "Process" : "Profile removed",
+      ` in ${sources(charges, pools)}`,
       workload ? `, held by ${workload.owner}` : "",
       !workload && ending ? `, ended ${endingText(ending)}` : "",
       workload?.readiness ? `, ${workload.readiness}` : "",
@@ -274,7 +281,7 @@ const figure = (name, label, tone, pill, big, side, text) =>
       pill == null ? null : h("span", { class: "pill" }, pill),
     ),
     h("div", { class: "summary-main" }, h("p", { class: "amount" }, big), side),
-    h("p", { class: "summary-text", title: text }, text),
+    h("p", { class: "summary-text" }, text),
   );
 
 const HEALTH = {
@@ -301,15 +308,20 @@ function headroomSummary(pools) {
   }
   const share = total("headroom_bytes") / total("capacity_bytes");
   const [value, unit] = gibAvailable(total("headroom_bytes")).split(" ");
-  const missing = pools.length - known.length;
   return figure(
     "headroom",
     "Memory headroom",
     share < 0.1 ? "warning" : "brand",
-    `${Math.floor(100 * share)}% free`,
-    [h("strong", null, value), h("span", { class: "soft" }, `${unit} free`)],
+    `${Math.floor(100 * share)}% left`,
+    [h("strong", null, value), h("span", { class: "soft" }, `${unit} headroom`)],
     gauge(share),
-    `of ${gib(total("capacity_bytes"))} in ${count}` + (missing ? `, ${missing} not measured` : ""),
+    pools.length > 1
+      ? pools
+          .map(
+            (p) => `${p.pool} ${p.headroom_bytes == null ? "?" : gibAvailable(p.headroom_bytes)}`,
+          )
+          .join(" \u00b7 ")
+      : `of ${gib(total("capacity_bytes"))}, ${gibAvailable(known[0].admissible_bytes)} free to admit`,
   );
 }
 
@@ -322,6 +334,12 @@ function workloadSummary({ workloads, endings }, profiles) {
   const counts = new Map();
   for (const state of states) counts.set(state, (counts.get(state) ?? 0) + 1);
   const running = counts.get("running") ?? 0;
+  counts.delete("running");
+  const seen = new Set([...active, ...endings.map((ending) => ending.spec_name)]);
+  const never = profiles.filter((profile) => !seen.has(profile.name)).length;
+  if (never) counts.set("not running", never);
+  const idle = workloads.filter((workload) => workload.use?.state === "idle").length;
+  if (idle) counts.set("idle", idle);
   const text = [...counts].map(([state, count]) => `${count} ${state}`).join(" \u00b7 ");
   return figure(
     "loaded",
@@ -336,7 +354,7 @@ function workloadSummary({ workloads, endings }, profiles) {
         h("i", { "data-state": w.use?.state === "idle" ? "idle" : w.state, title: w.spec_name }),
       ),
     ),
-    text || "Nothing was started yet",
+    text || (running ? "Every configured workload is running" : "Nothing is configured"),
   );
 }
 
@@ -398,13 +416,23 @@ export const summary = (status, profiles, activity, colour, alerts) =>
   ].filter(Boolean);
 
 const COLUMN = { holder: 0, workload: 345, pool: 690 };
-const WIDTH = 210;
-const HEIGHT = 40;
-const STEP = 56;
+const WIDTH = 220;
+const LINE = 14;
+const LINE_LETTERS = 25;
+const GAP = 16;
 const TOP = 28;
 const FULL_WIDTH = COLUMN.pool + WIDTH;
 
-const shorten = (text, most) => (text.length > most ? `${text.slice(0, most - 1)}\u2026` : text);
+function broken(text, most) {
+  const lines = [];
+  for (let rest = text; rest;) {
+    const dash = rest.length > most ? rest.lastIndexOf("-", most - 1) + 1 : 0;
+    const end = dash > most / 2 ? dash : most;
+    lines.push(rest.slice(0, end));
+    rest = rest.slice(end);
+  }
+  return lines;
+}
 
 function layout(nodes) {
   const counts = {};
@@ -412,32 +440,54 @@ function layout(nodes) {
   const rows = Math.max(1, ...Object.values(counts));
   const seen = {};
   const places = new Map();
-  for (const node of nodes) {
+  const drawn = nodes.map((node) => ({ ...node, lines: broken(node.name, LINE_LETTERS) }));
+  const tall = Math.max(1, ...drawn.map(({ lines }) => lines.length)) * LINE + 26;
+  const step = tall + GAP;
+  for (const node of drawn) {
     const index = seen[node.kind] ?? 0;
     seen[node.kind] = index + 1;
-    const offset = ((rows - counts[node.kind]) * STEP) / 2;
-    places.set(node.id, { ...node, x: COLUMN[node.kind], y: TOP + offset + index * STEP });
+    const offset = ((rows - counts[node.kind]) * step) / 2;
+    places.set(node.id, { ...node, tall, x: COLUMN[node.kind], y: TOP + offset + index * step });
   }
-  return { places, height: TOP + rows * STEP };
+  return { places, height: TOP + rows * step };
 }
 
-function across(from, to) {
-  const [x1, y1] = [from.x + WIDTH, from.y + HEIGHT / 2];
-  const [x2, y2] = [to.x - 7, to.y + HEIGHT / 2];
+const inset = (tall, y) => 10 * Math.abs((2 * y) / tall - 1);
+
+function ports(edges, places) {
+  const arriving = new Map();
+  for (const found of edges.filter(([kind]) => kind === "memory")) {
+    arriving.set(found[2], [...(arriving.get(found[2]) ?? []), found]);
+  }
+  const at = new Map();
+  for (const [id, found] of arriving) {
+    const { tall } = places.get(id);
+    found.sort((a, b) => places.get(a[1]).y - places.get(b[1]).y);
+    found.forEach((each, index) => at.set(each, (tall * (index + 1)) / (found.length + 1)));
+  }
+  return at;
+}
+
+function across(from, to, port) {
+  const [x1, y1] = [from.x + WIDTH, from.y + from.tall / 2];
+  const [x2, y2] = [
+    to.x - 7 + (port == null ? 0 : inset(to.tall, port)),
+    to.y + (port ?? to.tall / 2),
+  ];
   const middle = (x1 + x2) / 2;
   return `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${x2} ${y2}`;
 }
 
 function around(from, to) {
   const x = from.x + WIDTH;
-  const [y1, y2] = [from.y + HEIGHT * 0.75, to.y + HEIGHT * 0.25];
+  const [y1, y2] = [from.y + from.tall * 0.75, to.y + to.tall * 0.25];
   const reach = x + 34 + Math.abs(y2 - y1) / 8;
   return `M ${x} ${y1} C ${reach} ${y1}, ${reach} ${y2}, ${x + 7} ${y2}`;
 }
 
-function edge([kind, fromId, toId, width, title], places, focus) {
+function edge([kind, fromId, toId, width, title], places, focus, port) {
   const [from, to] = [places.get(fromId), places.get(toId)];
-  const d = kind === "depends" ? around(from, to) : across(from, to);
+  const d = kind === "depends" ? around(from, to) : across(from, to, port);
   const flows = kind !== "memory" || ["running", "reservation"].includes(from.state);
   return svg(
     "g",
@@ -456,10 +506,10 @@ function edge([kind, fromId, toId, width, title], places, focus) {
   );
 }
 
-const hexagon = (x, y) =>
-  `M ${x + 10} ${y} H ${x + WIDTH - 10} L ${x + WIDTH} ${y + HEIGHT / 2} L ${x + WIDTH - 10} ${y + HEIGHT} H ${x + 10} L ${x} ${y + HEIGHT / 2} Z`;
+const hexagon = (x, y, tall) =>
+  `M ${x + 10} ${y} H ${x + WIDTH - 10} L ${x + WIDTH} ${y + tall / 2} L ${x + WIDTH - 10} ${y + tall} H ${x + 10} L ${x} ${y + tall / 2} Z`;
 
-function drawNode({ id, kind, name, detail, state, x, y }, near) {
+function drawNode({ id, kind, name, lines, detail, state, x, y, tall }, near) {
   return svg(
     "g",
     {
@@ -471,11 +521,11 @@ function drawNode({ id, kind, name, detail, state, x, y }, near) {
     },
     svg("title", null, `${name}, ${detail}`),
     kind === "pool"
-      ? svg("path", { class: "shape-of", d: hexagon(x, y) })
-      : svg("rect", { class: "shape-of", x, y, width: WIDTH, height: HEIGHT, rx: 6 }),
+      ? svg("path", { class: "shape-of", d: hexagon(x, y, tall) })
+      : svg("rect", { class: "shape-of", x, y, width: WIDTH, height: tall, rx: 6 }),
     svg("circle", { class: "node-dot", cx: x + WIDTH - 14, cy: y + 13, r: 3 }),
-    svg("text", { x: x + 14, y: y + 17 }, shorten(name, 23)),
-    svg("text", { class: "node-detail", x: x + 14, y: y + 32 }, shorten(detail, 26)),
+    lines.map((line, index) => svg("text", { x: x + 14, y: y + 17 + index * LINE }, line)),
+    svg("text", { class: "node-detail", x: x + 14, y: y + 18 + lines.length * LINE }, detail),
   );
 }
 
@@ -588,6 +638,7 @@ export function graph(status, profiles, { focus = null, compact = false } = {}) 
   const { nodes, edges } = relations(status, profiles);
   if (compact) return chains(nodes, edges);
   const { places, height } = layout(nodes);
+  const at = ports(edges, places);
   const touching = edges.filter(([, from, to]) => focus === from || focus === to);
   const near = places.has(focus)
     ? new Set([focus, ...touching.flatMap(([, from, to]) => [from, to])])
@@ -625,7 +676,7 @@ export function graph(status, profiles, { focus = null, compact = false } = {}) 
       heading(COLUMN.holder, "Held by"),
       heading(COLUMN.workload, "Workloads and reservations"),
       heading(COLUMN.pool, "Memory pools"),
-      edges.map((found) => edge(found, places, near && focus)),
+      edges.map((found) => edge(found, places, near && focus, at.get(found))),
       [...places.values()].map((node) => drawNode(node, near)),
     ),
   ];

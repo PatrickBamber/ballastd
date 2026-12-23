@@ -358,6 +358,32 @@ def test_an_old_plan_cannot_be_applied(
     serve(tmp_path, scenario, {"model": servers()})
 
 
+def test_asking_again_does_not_prolong_a_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, servers: Callable[[], Server]
+) -> None:
+    monkeypatch.setattr("ballastd.orchestrator.optimise.PLAN_LIFETIME_S", 1.0)
+
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "model")
+        await until_idle(c, wid)
+        first = await ask(c, "plan")
+        await asyncio.sleep(0.2)
+        again = await ask(c, "plan")
+        assert again["plan_id"] == first["plan_id"]
+        assert again["expires_in_s"] <= first["expires_in_s"] - 0.2
+        await asyncio.sleep(0.4)
+        later = await ask(c, "plan")
+        assert later["plan_id"] != first["plan_id"]
+        await asyncio.sleep(0.5)
+        expired, valid = [
+            await c.request("POST", "/optimise/apply", {"plan_id": p["plan_id"]})
+            for p in (first, later)
+        ]
+        assert (expired.status, valid.status) == (404, 200)
+
+    serve(tmp_path, scenario, {"model": servers()})
+
+
 PLAN = {
     "plan_id": "opt-1",
     "reclaim": [
