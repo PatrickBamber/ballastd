@@ -457,6 +457,16 @@ def invite(links: Links) -> None:
     click.echo(f"Invitation (private, expires in 5 minutes): {code}")
 
 
+def _invitation() -> str:
+    """Typed unseen, or piped in: a hidden prompt on Windows waits for the keyboard all the same."""
+    if sys.stdin.isatty():
+        return str(click.prompt("Invitation", hide_input=True))
+    code = sys.stdin.readline().strip()
+    if not code:
+        raise click.UsageError("no invitation: type it when asked, or pipe it in")
+    return code
+
+
 def _fingerprint(value: str) -> str:
     if len(value) != 64 or any(c not in "0123456789abcdef" for c in value.lower()):
         raise click.BadParameter("expected the full SHA-256 fingerprint")
@@ -473,7 +483,7 @@ def connect(links: Links, host: str, port: int, name: str, fingerprint: str) -> 
     """Verify the target, then request approval of a new dashboard key."""
     if not name.strip() or not name.isprintable() or len(name) > 80:
         raise click.BadParameter("expected a printable name of 1 to 80 characters")
-    code = click.prompt("Invitation", hide_input=True)
+    code = _invitation()
     address = Address(host=host, port=port)
     links.store.read()
     try:
