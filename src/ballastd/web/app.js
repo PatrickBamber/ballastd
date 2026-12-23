@@ -116,7 +116,8 @@ function button(action, id, label, { tone = "", disabled = false, title = null }
       "data-key": key,
       "data-action": action,
       "data-id": id,
-      disabled: disabled || busy || readOnly(),
+      disabled: disabled || readOnly(),
+      "aria-disabled": busy ? "true" : null,
       title: readOnly() ? READ_ONLY : title,
     },
     icon(ICON_OF[action]),
@@ -490,10 +491,9 @@ function renderLogo(colour) {
 
 function connection() {
   if (state.locked) return ["locked", "Token needed"];
-  const age = state.data ? `, updated ${duration(elapsed())} ago` : "";
-  if (state.offline) return ["offline", `Offline${age}`];
+  if (state.offline) return ["offline", "Offline"];
   if (!state.data) return ["connecting", "Connecting"];
-  return $("auto-refresh").checked ? ["live", `Live${age}`] : ["paused", `Paused${age}`];
+  return $("auto-refresh").checked ? ["live", "Live"] : ["paused", "Paused"];
 }
 
 const RETRY = "This page keeps trying.";
@@ -503,6 +503,7 @@ function render() {
   const [name, text] = connection();
   $("connection").dataset.state = name;
   if ($("connection").textContent !== text) $("connection").textContent = text;
+  $("age").textContent = data && !state.locked ? `updated ${duration(elapsed())} ago` : "";
   $("login").hidden = !state.locked;
   $("main").hidden = !data;
   $("loading").hidden = Boolean(data || state.locked || state.offline);
@@ -578,7 +579,8 @@ function render() {
   ]) {
     $(`${name}-count`).textContent = String(found.length);
   }
-  $("drain").disabled = readOnly() || state.pending.has("drain");
+  $("drain").disabled = readOnly();
+  $("drain").setAttribute("aria-disabled", String(state.pending.has("drain")));
   $("drain").title = readOnly() ? READ_ONLY : DRAIN_TIP;
 }
 
@@ -643,7 +645,7 @@ async function refresh() {
       api("GET", "status"),
       api("GET", "profiles"),
       api("GET", "ready", undefined, { alsoAccept: 503 }),
-      state.about ?? api("GET", "about"),
+      api("GET", "about"),
     ]);
     data = { status, profiles, ready };
     about = found;
@@ -703,7 +705,6 @@ async function perform(key, work) {
     if (session === state.session) {
       if (error.status === 401) rejectToken();
       else {
-        if (error.lacksScope) state.about = null;
         notify("error", explain(error));
       }
     }
@@ -735,7 +736,7 @@ const dependants = (workload) => ({
   }),
 });
 
-const PLAN_USERS = "In use by, and not stopped:";
+const PLAN_USERS = "Still using them afterwards:";
 
 async function approveStart(name, plan, changed) {
   const running = state.data?.status.workloads.some((w) => w.spec_name === name);
@@ -887,11 +888,13 @@ const actions = {
 
   async reserve(api, body) {
     if (body.evict) {
+      const used = state.data.status.workloads.filter((w) => w.dependants.length);
       const approved = await confirmAction({
         title: "Reserve and stop workloads if needed?",
         text:
           `If ${gib(body.bytes)} are not free, the daemon stops lower-priority workloads, ` +
-          "whoever holds them.",
+          `whoever holds them.${used.length ? " Some of them are in use by others:" : ""}`,
+        items: used.map((w) => `${w.workload_id}, used by ${w.dependants.join(", ")}`),
         action: "Reserve",
       });
       if (!approved) return null;
@@ -906,7 +909,10 @@ $("main").addEventListener("click", (event) => {
   const target = event.target.closest("button[data-action]");
   if (!target) return;
   const { action, id, key } = target.dataset;
-  perform(key, (api) => actions[action](api, id));
+  perform(key, async (api) => {
+    await refresh();
+    return actions[action](api, id);
+  });
 });
 
 $("retry").addEventListener("click", () => refresh());

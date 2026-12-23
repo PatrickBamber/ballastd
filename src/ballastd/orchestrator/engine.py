@@ -551,7 +551,7 @@ class Orchestrator:
     def _audit_workload(self, event: AuditEvent, wid: str, **fields: AuditValue) -> None:
         """A workload lifecycle audit line with its spec, owner and per-pool charge."""
         record = self._store.get_workload(wid)
-        if record is not None:
+        if record is not None and fields.get("launched") is not False:
             self._note_ending(event, record, fields.get("reason"))
         base: dict[str, AuditValue] = {"workload_id": wid}
         if record is not None:

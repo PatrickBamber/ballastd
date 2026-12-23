@@ -41,7 +41,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
-| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are also the tray's icons; replace the files to change the logo |
+| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `charts.js` (icons, sparklines, rings), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are also the tray's icons; replace the files to change the logo |
 | `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
 | `buildinfo.py` | Commit of an installation from git (PEP 610), for `GET /about` |
 | `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
@@ -112,7 +112,9 @@ All must pass with zero warnings before committing. Verification runbook:
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
   loopback `http://` address, bounded in time and size.
 - The GUI is static and has no privileges: only the exact `UI_PATHS` skip `AuthGate`, and
-  its script uses the public API. Keep it free of inline script/style, external URLs (but links
+  its script uses the public API. Its colours, spacing and type
+  sizes are the variables at the top of `style.css`; every animation stops with
+  `prefers-reduced-motion`. Keep it free of inline script/style, external URLs (but links
   to this repository in the About panel) and markup built from data (`textContent` only). Tokens live in `sessionStorage` only.
   Every action uses the `api` of the session that started it (`openSession`), never a
   later token, and sends the `approved_victims` the user saw.

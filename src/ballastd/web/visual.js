@@ -16,6 +16,7 @@ const REASONS = {
   ttl_expired: "its lease expired",
   idle_expired: "it was idle for too long",
   start_failed: "it did not start",
+  drain: "drained",
   orphan_process_dead: "its process ended by itself",
 };
 

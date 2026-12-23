@@ -213,7 +213,7 @@ the one that `BALLAST_URL` names. It needs a graphical session.
 | Amber, exclamation mark | A memory pool has less than 10% headroom, or was not measured |
 | Red, cross | The daemon is down, not ready, or does not accept the token |
 
-The menu lists each pool's headroom, the largest model loaded, the workloads and the leases.
+The menu lists each pool's headroom, also as a bar, the largest model loaded, the workloads and the leases.
 Stop, evict and drain ask first. "Open dashboard" opens `/ui`.
 
 **Windows and macOS:** install the extra along with ballastd:

@@ -25,9 +25,9 @@ Planned as 0.4.0.
   workloads in two pools, no programs, no tokens, and nothing in common with the real daemon.
   [docs/DEMO.md](docs/DEMO.md) is the script.
 
-- **Dashboard** (`/ui`): a card per workload with its state, memory and controls, a graph of
-  holders, workloads and pools, and live figures. Transitions respect
-  `prefers-reduced-motion`. Buttons say what they do, and a panel has the version, links and
+- **Dashboard** (`/ui`): a new design. Each pool shows what is free, with its recent course; a
+  card per workload its state, share of memory and controls; a graph who holds what, takes it from
+  where and depends on what. Changes are animated, unless the system asks for reduced motion. Buttons say what they do, and a panel has the version, links and
   settings. Still no build step and no library.
 - `[workloads.metrics]` shows what a vLLM server (tokens/s, requests, KV cache) or Ollama (loaded
   models) reports. The host's CPU and network are shown on Linux. What is not measured is left out

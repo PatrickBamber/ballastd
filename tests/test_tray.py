@@ -232,7 +232,7 @@ def test_menu_shows_figures_note_and_dashboard() -> None:
     texts = [entry.text for entry in flatten(menu)]
     assert texts[:2] == ["ballastd 1.2.3 is healthy", "Drained"]
     for text in (
-        "unified: 0.0 GiB of 0.0 GiB headroom (50%)",
+        "unified: 0.0 GiB of 0.0 GiB headroom (50%)  " + "\u2588" * 5 + "\u2591" * 5,
         "Largest model loaded: small (20 GiB)",
         "Workloads: 1",
         "Leases: 1",
