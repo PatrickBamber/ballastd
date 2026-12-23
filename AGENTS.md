@@ -45,7 +45,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
 | `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
 | `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
-| `usage.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure), and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
+| `usage.py`, `idlepolicy.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure); which idle ones are offered (pure, replaceable `OptimisePolicy`); and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
 | `buildinfo.py` | Commit of an installation from git (PEP 610), for `GET /about` |
 | `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
 | `demo.py`, `demo.toml` | `ballast demo`: `fake` driver, loopback, temporary state directory, no tokens or configuration; shows no path, user or host name |
@@ -116,7 +116,8 @@ All must pass with zero warnings before committing. Verification runbook:
   a failed reading is `Unknown`, never `Idle`, and after a gap the time starts again. A metric with one
   line that cannot be read is unknown as a whole; counters are compared per series, not as totals. `Optimiser.apply` asks again and begins the stop in the same
   synchronous step that judges the answer; it takes a plan once, and never a profile
-  that is pinned (`reclaim_idle = false` or `evictable = false`; every other one is offered by default). Planning stops nothing and is open to read tokens.
+  that is pinned (`reclaim_idle = false` or `evictable = false`; every other one is offered by default). An `OptimisePolicy` is asked only about
+  what is proven idle and not pinned, and can only hold it back; it never decides that something is idle. Planning stops nothing and is open to read tokens.
 - Figures for people (`GET /activity`, `GET /workloads/{id}`, `Orchestrator.history`, `endings`, `depends_on`/`dependants`) never enter a decision (the
   use of a workload is read separately, in the background, for `optimise` only). What was
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a

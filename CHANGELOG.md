@@ -41,8 +41,9 @@ Planned as 0.4.0.
 - **`ballast optimise`** and **Optimise** on the dashboard free the memory of idle workloads. A plan
   first says what would stop and what that frees; nothing stops before you agree, and what was used
   in the meantime is skipped. A workload is idle only if its server proves it (vLLM today). By
-  default every idle workload is offered, also one with a lease; `reclaim_idle = false` in its policy
-  pins it, which the plan and the drawer say. Cards show "In use", "Idle" or "Use not
+  default an idle workload is offered, also one with a lease, but not if it is recently active (used 3
+  times or more within the last hour; `recent_uses`, `recent_within_s`). `reclaim_idle = false` in its
+  policy pins it. The plan says why each one stays. `[daemon] optimise_policy = "off"` turns it off. Cards show "In use", "Idle" or "Use not
   known", and the tray says when there is memory to free. New: `POST /optimise/plan`,
   `POST /optimise/apply`, `[daemon] idle_after_s`, `[policies.X] reclaim_idle` and `idle_after_s`, and `use` per workload in `GET /status`
   ([decision record](docs/decisions/0004-optimise.md)).
