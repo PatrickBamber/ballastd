@@ -237,6 +237,7 @@ class DaemonRuntime:
         self.settings = settings
         self._factory = components_factory
         self._orchestrator: Orchestrator | None = None
+        self.on_shutdown: list[Callable[[], None]] = []
         self._optimiser: Optimiser | None = None
         self._store: StateStore | None = None
         self._lock: StateDirLock | None = None
@@ -464,6 +465,8 @@ class DaemonRuntime:
         """Refuse new admissions and end readiness probing (idempotent, never waits)."""
         if self._orchestrator is not None:
             self._orchestrator.begin_shutdown()
+        for notify in self.on_shutdown:
+            notify()
 
     async def stop(self, drain_timeout_s: float = 30.0) -> None:
         if self._orchestrator is not None:

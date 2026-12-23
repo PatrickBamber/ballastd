@@ -52,6 +52,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+links = [
+    "cryptography>=42",
+]
 tray = [
     "pillow>=11",
     "pystray>=0.19.5,<0.20",

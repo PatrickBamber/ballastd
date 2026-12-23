@@ -183,10 +183,19 @@ class LaunchSpec(StrictModel):
         return self
 
 
+TargetFingerprint = Annotated[str, StringConstraints(strict=True, pattern=r"^[a-f0-9]{64}$")]
+
+
 class WorkloadSpec(StrictModel):
     """A declarative workload profile from configuration."""
 
     name: Identifier
+    placement_group: Identifier | None = None
+    """Explicitly equivalent profiles on different machines share this identifier."""
+    placement_targets: (
+        Annotated[tuple[TargetFingerprint, ...], BeforeValidator(require_sequence)] | None
+    ) = None
+    """Allowed alternative target fingerprints. An empty list keeps launches here."""
     description: Annotated[SafeText, StringConstraints(max_length=200)] | None = None
     """What it is, in a sentence. For people only: shown in the web GUI."""
     driver: WorkloadDriver = "process"
