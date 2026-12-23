@@ -40,6 +40,7 @@ from ballastd.drivers.windows_process import WindowsProcessDriver
 from ballastd.errors import BallastError, ConfigError
 from ballastd.idlepolicy import POLICIES, IdleRules
 from ballastd.lifecycle import WorkloadState
+from ballastd.metrics import read_metrics
 from ballastd.orchestrator import (
     Orchestrator,
     OrchestratorConfig,
@@ -55,7 +56,7 @@ from ballastd.orchestrator import (
 )
 from ballastd.orchestrator.attribution import HostAttributor, ReservationAttributor
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
-from ballastd.orchestrator.optimise import Optimiser
+from ballastd.orchestrator.optimise import Optimiser, Reader
 from ballastd.probes import (
     AllGpus,
     AmdGpuUsage,
@@ -219,6 +220,7 @@ class ServerSettings:
     port: int = DEFAULT_PORT
     uds: Path | None = None
     tcp: bool = True
+    read_metrics: Reader = read_metrics
 
     def __post_init__(self) -> None:
         if self.tcp:
@@ -402,6 +404,7 @@ class DaemonRuntime:
             },
             idle_after_s=idle_after,
             policy=POLICIES[cfg.daemon.optimise_policy],
+            read=self.settings.read_metrics,
         )
         reaper = Reaper(orchestrator, components.liveness)
         self._tasks = [
