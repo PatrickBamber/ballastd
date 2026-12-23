@@ -174,7 +174,7 @@ class Links:
                     certificate=certificate,
                 )
         except BaseException:
-            self.store.key(identity).unlink()
+            self.store.forget_key(identity)
             raise
         return identity
 
@@ -557,6 +557,6 @@ def disconnect(links: Links, fingerprint: str) -> None:
         peer = state.peers.pop(fingerprint, None)
         if not peer:
             raise LinkError("unknown target")
-    links.store.key(peer.identity).unlink(missing_ok=True)
+    links.store.forget_key(peer.identity)
     audit("link.pair", peer=fingerprint, result="disconnected")
     click.echo(f"Disconnected {fingerprint}")
