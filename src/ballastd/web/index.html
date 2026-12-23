@@ -1,23 +1,48 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="dark">
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
     <title>ballastd</title>
-    <link rel="icon" type="image/svg+xml" href="ui/assets/icon.svg">
-    <link rel="stylesheet" href="ui/assets/style.css">
+    <link rel="icon" id="favicon" type="image/png" href="ui/assets/status-amber.png" />
+    <link rel="stylesheet" href="ui/assets/style.css" />
     <script type="module" src="ui/assets/app.js"></script>
   </head>
-  <body>
+  <body id="page">
+    <svg class="shapes" aria-hidden="true">
+      <symbol id="mark" viewBox="2 3 60 54">
+        <path d="M4 29H60L51.5 42H12.5Z" />
+        <path d="M28 42H36V46.5H28Z" />
+        <rect x="20" y="46.5" width="24" height="9" rx="3" />
+        <path d="M33.5 25V5L50.5 25Z" />
+      </symbol>
+      <symbol id="wordmark" viewBox="163 54 276 53">
+        <path
+          d="M185 106.9Q179.8 106.9 177.1 105.1Q174.3 103.3 173 101.1H171.7V105.9H163.4V54.1H171.9V73.9H173.1Q174 72.5 175.4 71.2Q176.8 69.9 179.2 69.1Q181.5 68.3 185 68.3Q189.5 68.3 193.3 70.5Q197.1 72.7 199.4 76.9Q201.7 81.1 201.7 87V88.2Q201.7 94.1 199.4 98.3Q197.1 102.5 193.3 104.7Q189.5 106.9 185 106.9ZM182.5 99.5Q187.1 99.5 190.1 96.5Q193.2 93.6 193.2 88V87.3Q193.2 81.7 190.2 78.7Q187.1 75.7 182.5 75.7Q177.9 75.7 174.8 78.7Q171.8 81.7 171.8 87.3V88Q171.8 93.6 174.8 96.5Q177.9 99.5 182.5 99.5Z M221.3 106.9Q217.4 106.9 214.3 105.6Q211.2 104.2 209.4 101.6Q207.6 99 207.6 95.3Q207.6 91.5 209.4 89Q211.2 86.5 214.4 85.2Q217.6 83.9 221.6 83.9H232.2V81.7Q232.2 78.8 230.5 77Q228.7 75.2 224.9 75.2Q221.2 75.2 219.3 76.9Q217.4 78.7 216.8 81.4L209 78.8Q209.9 75.9 211.8 73.6Q213.8 71.2 217.1 69.7Q220.3 68.3 225 68.3Q232.2 68.3 236.3 71.9Q240.5 75.5 240.5 82.3V96.7Q240.5 98.9 242.5 98.9H245.6V105.9H239.6Q237 105.9 235.3 104.6Q233.6 103.2 233.6 101V100.8H232.3Q231.9 101.8 230.8 103.3Q229.6 104.8 227.4 105.9Q225.1 106.9 221.3 106.9ZM222.7 100Q226.9 100 229.6 97.6Q232.2 95.2 232.2 91.1V90.3H222.2Q219.4 90.3 217.7 91.6Q216 92.8 216 95Q216 97.3 217.8 98.6Q219.5 100 222.7 100Z M251.9 105.9V54.1H260.4V105.9Z M270.5 105.9V54.1H279V105.9Z M300.4 106.9Q296.5 106.9 293.4 105.6Q290.3 104.2 288.5 101.6Q286.7 99 286.7 95.3Q286.7 91.5 288.5 89Q290.3 86.5 293.5 85.2Q296.7 83.9 300.7 83.9H311.3V81.7Q311.3 78.8 309.6 77Q307.8 75.2 304 75.2Q300.3 75.2 298.4 76.9Q296.5 78.7 295.9 81.4L288.1 78.8Q289 75.9 290.9 73.6Q292.9 71.2 296.2 69.7Q299.4 68.3 304.1 68.3Q311.3 68.3 315.4 71.9Q319.6 75.5 319.6 82.3V96.7Q319.6 98.9 321.6 98.9H324.7V105.9H318.7Q316.1 105.9 314.4 104.6Q312.7 103.2 312.7 101V100.8H311.4Q311 101.8 309.9 103.3Q308.7 104.8 306.5 105.9Q304.2 106.9 300.4 106.9ZM301.8 100Q306 100 308.7 97.6Q311.3 95.2 311.3 91.1V90.3H301.3Q298.5 90.3 296.8 91.6Q295.2 92.8 295.2 95Q295.2 97.3 296.9 98.6Q298.6 100 301.8 100Z M346.1 106.9Q339 106.9 334.4 103.8Q329.8 100.7 328.9 94.7L336.7 92.7Q337.3 95.6 338.6 97.2Q339.9 98.8 341.9 99.5Q343.8 100.2 346.1 100.2Q349.6 100.2 351.3 98.9Q353.1 97.6 353.1 95.7Q353.1 93.7 351.4 92.7Q349.7 91.7 346.3 91.1L344 90.7Q340.2 90 337.1 88.7Q334 87.4 332.2 85.2Q330.3 82.9 330.3 79.4Q330.3 74 334.2 71.2Q338.2 68.3 344.6 68.3Q350.7 68.3 354.8 71Q358.8 73.8 360 78.4L352.1 80.7Q351.5 77.6 349.5 76.4Q347.5 75.1 344.6 75.1Q341.7 75.1 340.1 76.1Q338.5 77.1 338.5 79Q338.5 81 340.1 81.9Q341.7 82.9 344.5 83.4L346.8 83.8Q350.9 84.5 354.2 85.7Q357.5 86.9 359.4 89.1Q361.3 91.3 361.3 95.1Q361.3 100.8 357.2 103.9Q353.1 106.9 346.1 106.9Z M383 105.9Q379.5 105.9 377.4 103.8Q375.3 101.7 375.3 98.1V76.4H365.7V69.3H375.3V57.6H383.8V69.3H394.3V76.4H383.8V96.6Q383.8 98.9 385.9 98.9H393.2V105.9Z M417.1 106.9Q412.7 106.9 408.9 104.7Q405 102.5 402.7 98.3Q400.4 94.1 400.4 88.2V87Q400.4 81.1 402.7 76.9Q405 72.7 408.8 70.5Q412.6 68.3 417.1 68.3Q420.6 68.3 422.9 69.1Q425.3 69.9 426.7 71.2Q428.2 72.5 429 73.9H430.2V54.1H438.7V105.9H430.4V101.1H429.1Q427.8 103.3 425.1 105.1Q422.3 106.9 417.1 106.9ZM419.6 99.5Q424.3 99.5 427.3 96.5Q430.4 93.6 430.4 88V87.3Q430.4 81.7 427.3 78.7Q424.3 75.7 419.6 75.7Q415 75.7 412 78.7Q408.9 81.7 408.9 87.3V88Q408.9 93.6 412 96.5Q415 99.5 419.6 99.5Z"
+        />
+      </symbol>
+    </svg>
+
     <header class="topbar">
-      <h1>ballastd</h1>
-      <dl id="facts" class="facts"></dl>
+      <h1>
+        <svg id="logo" class="mark" role="img" aria-label="Starting"><use href="#mark" /></svg>
+        <svg class="wordmark" role="img" aria-label="ballastd"><use href="#wordmark" /></svg>
+      </h1>
+      <span id="version" class="pill quiet"></span>
+      <span id="example" class="pill" hidden>Example data</span>
       <div class="controls">
         <p id="connection" class="connection" data-state="connecting" role="status">Connecting</p>
-        <label class="toggle"><input type="checkbox" id="auto-refresh" checked> Auto-refresh</label>
+        <span id="age" class="soft age"></span>
         <button type="button" id="refresh">Refresh</button>
         <button type="button" id="clear-token" hidden>Clear Token</button>
+        <button
+          type="button"
+          id="about-open"
+          class="square"
+          aria-label="About &amp; settings"
+          title="About &amp; settings"
+        ></button>
       </div>
     </header>
 
@@ -29,13 +54,13 @@
       <h2 id="login-title">Bearer token required</h2>
       <p>
         This daemon only answers requests that carry a token. A <strong>read</strong> token shows
-        everything on this page. A <strong>mutate</strong> token can also start, stop, reserve
-        and drain.
+        everything on this page. A control token (<strong>mutate</strong> scope) can also start,
+        stop, reserve and drain.
       </p>
       <form id="login-form" autocomplete="off">
         <label for="token">Token</label>
         <div class="field-row">
-          <input type="password" id="token" autocomplete="off" spellcheck="false" required>
+          <input type="password" id="token" autocomplete="off" spellcheck="false" required />
           <button type="submit" class="primary">Connect</button>
         </div>
         <p id="login-error" class="field-error" role="alert"></p>
@@ -45,112 +70,279 @@
       </form>
     </section>
 
+    <section id="unreachable" class="unreachable" role="alert" hidden>
+      <span class="beacon" aria-hidden="true"></span>
+      <div>
+        <h2 id="unreachable-title"></h2>
+        <p id="unreachable-text" class="soft"></p>
+      </div>
+      <button type="button" id="retry">Try now</button>
+    </section>
+
+    <div id="loading" class="loading" role="status" aria-label="Loading">
+      <div class="pool">
+        <span class="shape shape-title"></span>
+        <span class="shape shape-figure"></span>
+        <span class="shape shape-bar"></span>
+        <span class="shape shape-legend"></span>
+      </div>
+      <div class="cards">
+        <div class="card"><span class="shape shape-card"></span></div>
+        <div class="card"><span class="shape shape-card"></span></div>
+        <div class="card"><span class="shape shape-card"></span></div>
+      </div>
+    </div>
+
+    <div id="readout" class="readout" aria-hidden="true" hidden></div>
+
     <main id="main" hidden>
+      <div id="summary" class="summary"></div>
       <div id="alerts" class="alerts"></div>
 
-      <section class="panel" aria-labelledby="pools-title">
-        <header class="panel-head"><h2 id="pools-title">Memory pools</h2></header>
+      <section aria-labelledby="pools-title">
+        <header class="section-head"><h2 id="pools-title">Memory pools</h2></header>
         <div id="pools" class="pools"></div>
       </section>
 
-      <section class="panel" aria-labelledby="workloads-title">
-        <header class="panel-head"><h2 id="workloads-title">Workloads</h2></header>
-        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="workloads-title">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Workload</th>
-                <th scope="col">State</th>
-                <th scope="col">Driver</th>
-                <th scope="col" class="num">Declared memory</th>
-                <th scope="col" class="num">Observed memory</th>
-                <th scope="col" class="actions-head">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="workloads"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <section class="panel" aria-labelledby="leases-title">
-        <header class="panel-head"><h2 id="leases-title">Active leases</h2></header>
-        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="leases-title">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Lease</th>
-                <th scope="col">Workload</th>
-                <th scope="col">Held by</th>
-                <th scope="col">Expires</th>
-                <th scope="col" class="actions-head">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="leases"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <section class="panel" aria-labelledby="reservations-title">
-        <header class="panel-head">
-          <h2 id="reservations-title">Reservations</h2>
-          <button type="button" id="drain" class="danger">Drain</button>
+      <section aria-labelledby="overview-title">
+        <header class="section-head">
+          <h2 id="overview-title">Workloads</h2>
         </header>
-        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="reservations-title">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Reservation</th>
-                <th scope="col">Pool</th>
-                <th scope="col">Held by</th>
-                <th scope="col" class="num">Requested</th>
-                <th scope="col" class="num">Still held</th>
-                <th scope="col">Expires</th>
-                <th scope="col" class="actions-head">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="reservations"></tbody>
-          </table>
+        <div class="control-bar">
+          <span id="access" class="label"></span>
+          <button type="button" id="optimise" class="primary">Optimise</button>
+          <button type="button" id="drain" class="danger">Drain pool (stop new work)</button>
+          <p id="read-only" class="bubble" role="note" hidden></p>
         </div>
-        <form id="reserve-form" class="reserve" autocomplete="off" aria-labelledby="reserve-title">
-          <h3 id="reserve-title">New reservation</h3>
-          <div class="fields">
-            <label>Pool <select id="reserve-pool" required></select></label>
-            <label>
-              Size (GiB)
-              <input type="number" id="reserve-size" min="0.01" step="any" required>
-            </label>
-            <label>
-              Lasts (minutes)
-              <input type="number" id="reserve-minutes" min="1" max="1440" step="any" value="60"
-                required>
-            </label>
-            <label>
-              Held by
-              <input type="text" id="reserve-owner" value="web-ui" maxlength="63"
-                pattern="[a-z0-9][a-z0-9._:\-]*"
-                title="Lowercase letters, digits, dot, underscore, colon and dash" required>
-            </label>
-            <label>
-              What it is for (optional)
-              <input type="text" id="reserve-label" maxlength="200">
-            </label>
-            <button type="submit" id="reserve-submit" class="primary">Reserve</button>
-          </div>
-          <label class="toggle">
-            <input type="checkbox" id="reserve-evict">
-            Stop lower-priority workloads if there is not enough room
-          </label>
-        </form>
+        <div id="cards" class="cards"></div>
+      </section>
+
+      <section aria-labelledby="graph-title">
+        <header class="section-head">
+          <h2 id="graph-title">Who uses what</h2>
+          <ul class="legend">
+            <li><span class="line line-lease"></span><span class="soft">Holds a lease</span></li>
+            <li><span class="line line-memory"></span><span class="soft">Takes memory</span></li>
+            <li><span class="line line-depends"></span><span class="soft">Depends on</span></li>
+          </ul>
+        </header>
+        <div class="panel table-wrap" tabindex="0" role="region" aria-labelledby="graph-title">
+          <div id="graph" class="graph"></div>
+        </div>
+      </section>
+
+      <section id="activity-section" aria-labelledby="activity-title">
+        <header class="section-head"><h2 id="activity-title">This machine, live</h2></header>
+        <div id="activity" class="tiles"></div>
+      </section>
+
+      <section aria-labelledby="tables-title">
+        <header class="section-head"><h2 id="tables-title">Detailed tables</h2></header>
+        <div class="stack">
+          <details class="panel">
+            <summary>
+              <h3 id="workloads-title">Workload table</h3>
+              <span id="workloads-count" class="count"></span>
+            </summary>
+            <div class="table-wrap" tabindex="0" role="region" aria-labelledby="workloads-title">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Workload</th>
+                    <th scope="col">State</th>
+                    <th scope="col">Driver</th>
+                    <th scope="col" class="num">Declared memory</th>
+                    <th scope="col" class="num">Observed memory</th>
+                    <th scope="col" class="actions-head">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="workloads"></tbody>
+              </table>
+            </div>
+          </details>
+
+          <details class="panel">
+            <summary>
+              <h3 id="leases-title">Leases</h3>
+              <span id="leases-count" class="count"></span>
+            </summary>
+            <div class="table-wrap" tabindex="0" role="region" aria-labelledby="leases-title">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Lease</th>
+                    <th scope="col">Workload</th>
+                    <th scope="col">Held by</th>
+                    <th scope="col">Expires</th>
+                    <th scope="col" class="actions-head">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="leases"></tbody>
+              </table>
+            </div>
+          </details>
+
+          <details class="panel">
+            <summary>
+              <h3 id="reservations-title">Reservations</h3>
+              <span id="reservations-count" class="count"></span>
+            </summary>
+            <div class="table-wrap" tabindex="0" role="region" aria-labelledby="reservations-title">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Reservation</th>
+                    <th scope="col">Pool</th>
+                    <th scope="col">Held by</th>
+                    <th scope="col" class="num">Requested</th>
+                    <th scope="col" class="num">Still held</th>
+                    <th scope="col">Expires</th>
+                    <th scope="col" class="actions-head">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="reservations"></tbody>
+              </table>
+            </div>
+            <form
+              id="reserve-form"
+              class="reserve"
+              autocomplete="off"
+              aria-labelledby="reserve-title"
+            >
+              <h4 id="reserve-title">New reservation</h4>
+              <div class="fields">
+                <label
+                  >Pool
+                  <select id="reserve-pool" required></select
+                ></label>
+                <label>
+                  Size (GiB)
+                  <input type="number" id="reserve-size" min="0.01" step="any" required />
+                </label>
+                <label>
+                  Lasts (minutes)
+                  <input
+                    type="number"
+                    id="reserve-minutes"
+                    min="1"
+                    max="1440"
+                    step="any"
+                    value="60"
+                    required
+                  />
+                </label>
+                <label>
+                  Held by
+                  <input
+                    type="text"
+                    id="reserve-owner"
+                    value="web-ui"
+                    maxlength="63"
+                    pattern="[a-z0-9][a-z0-9._:\-]*"
+                    title="Lowercase letters, digits, dot, underscore, colon and dash"
+                    required
+                  />
+                </label>
+                <label>
+                  What it is for (optional)
+                  <input type="text" id="reserve-label" maxlength="200" />
+                </label>
+                <button type="submit" id="reserve-submit" class="primary">Reserve</button>
+              </div>
+              <label class="toggle">
+                <input type="checkbox" id="reserve-evict" />
+                Stop lower-priority workloads if there is not enough room
+              </label>
+            </form>
+          </details>
+        </div>
       </section>
     </main>
 
     <dialog id="confirm" aria-labelledby="confirm-title">
       <h2 id="confirm-title"></h2>
       <p id="confirm-text"></p>
-      <ul id="confirm-items"></ul>
+      <div id="confirm-items" class="groups"></div>
       <div class="dialog-actions">
         <button type="button" id="confirm-cancel">Cancel</button>
         <button type="button" id="confirm-ok" class="danger"></button>
+      </div>
+    </dialog>
+
+    <dialog id="detail" class="drawer" aria-labelledby="detail-title">
+      <header class="detail-head">
+        <h2 id="detail-title"></h2>
+        <button type="button" id="detail-close">Close</button>
+      </header>
+      <div id="detail-body" class="detail-body"></div>
+      <div
+        id="detail-notices"
+        class="notices"
+        role="log"
+        aria-live="polite"
+        aria-label="Messages"
+      ></div>
+    </dialog>
+
+    <dialog id="about" class="drawer" aria-labelledby="about-title">
+      <div class="brand">
+        <svg class="mark" aria-hidden="true"><use href="#mark" /></svg>
+        <svg class="wordmark" aria-hidden="true"><use href="#wordmark" /></svg>
+      </div>
+      <h2 id="about-title">About ballastd</h2>
+      <p>Decides which local AI workload gets the memory of this machine, and when.</p>
+      <dl id="about-facts" class="facts about-facts"></dl>
+      <ul class="links">
+        <li>
+          <a
+            href="https://github.com/PatrickBamber/ballastd"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Source code</a
+          >
+        </li>
+        <li>
+          <a
+            href="https://github.com/PatrickBamber/ballastd#readme"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Documentation</a
+          >
+        </li>
+        <li>
+          <a
+            href="https://github.com/PatrickBamber/ballastd/blob/main/CHANGELOG.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Changes</a
+          >
+        </li>
+        <li>
+          <a
+            href="https://github.com/PatrickBamber/ballastd/issues"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Report a problem</a
+          >
+        </li>
+        <li>
+          <a
+            href="https://github.com/PatrickBamber/ballastd/blob/main/LICENSE"
+            target="_blank"
+            rel="noopener noreferrer"
+            >MIT License</a
+          >
+        </li>
+      </ul>
+      <p class="soft">Built by Patrick Bamber</p>
+      <section class="settings" aria-labelledby="settings-title">
+        <h3 id="settings-title">Settings</h3>
+        <label class="toggle"
+          ><input type="checkbox" id="auto-refresh" checked /> Auto-refresh</label
+        >
+      </section>
+      <div class="dialog-actions">
+        <button type="button" id="about-close">Close</button>
       </div>
     </dialog>
   </body>

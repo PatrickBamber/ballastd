@@ -232,6 +232,9 @@ def check_install(wheel: Path, version: str, work: Path) -> list[str]:
     location = run([python, "-c", "import ballastd; print(ballastd.__file__)"], cwd=home, env=env)
     if not Path(location.strip()).is_relative_to(venv):
         problems.append(f"install: ballastd was imported from {location.strip()}")
+    extras = "from importlib.util import find_spec as f; print(f('pystray') or f('PIL'))"
+    if run([python, "-c", extras], cwd=home, env=env).strip() != "None":
+        problems.append("install: the tray extra is installed without being asked for")
     for command in ("ballast", "ballastd"):
         reported = run([str(bin_dir / command), "--version"], cwd=home, env=env).strip()
         print(f"  {command} --version: {reported}")

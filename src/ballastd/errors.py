@@ -54,6 +54,7 @@ __all__ = [
     "TopologyError",
     "UnknownDomain",
     "UnknownLease",
+    "UnknownPlan",
     "UnknownPool",
     "UnknownReservation",
     "UnknownWorkload",
@@ -170,6 +171,10 @@ class GateClosed(LedgerError):
 
 
 # -- leases ------------------------------------------------------------------
+
+
+class UnknownPlan(BallastError):
+    code: ClassVar[str] = "unknown_plan"
 
 
 class LeaseError(BallastError):

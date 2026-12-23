@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
-from collections.abc import Iterable, Mapping
+import re
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from urllib.parse import urlsplit
@@ -26,10 +27,12 @@ from ballastd.errors import ConfigError
 __all__ = [
     "MIN_TOKEN_LENGTH",
     "AuthConfig",
+    "Origin",
     "Scope",
     "bearer_token",
     "browser_refusal",
     "ensure_bind_allowed",
+    "ensure_origins_allowed",
     "is_loopback_host",
 ]
 
@@ -129,32 +132,113 @@ def ensure_bind_allowed(host: str, auth: AuthConfig) -> None:
         )
 
 
-def _hostname(netloc_url: str) -> str | None:
+def ensure_origins_allowed(origins: Collection[Origin], auth: AuthConfig) -> None:
+    """Without tokens, a page of an allowed origin could change anything at once."""
+    if origins and not auth.enabled:
+        raise ConfigError(
+            "[api] allowed_origins needs bearer-token auth; configure a read and/or mutate token "
+            "(BALLASTD_READ_TOKEN / BALLASTD_MUTATE_TOKEN) or remove allowed_origins"
+        )
+
+
+_NAME_RE = re.compile(r"[a-z0-9_]([a-z0-9._-]*[a-z0-9_.])?")
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+@dataclass(frozen=True, slots=True)
+class Origin:
+    """Where a web page came from, as a browser sends it in ``Origin``."""
+
+    scheme: str
+    host: str
+    port: int
+
+    @classmethod
+    def parse(cls, text: str) -> Origin | None:
+        """``None`` for anything but ``http(s)://host[:port]`` (so also for ``null``)."""
+        try:
+            parts = urlsplit(text)
+            port = parts.port
+        except ValueError:
+            return None
+        default = _DEFAULT_PORTS.get(parts.scheme)
+        if default is None or not parts.hostname or "@" in parts.netloc:
+            return None
+        if not _is_host(parts.hostname) or parts.netloc.endswith(":") or port == 0:
+            return None
+        if text.lower() != f"{parts.scheme}://{parts.netloc}".lower() or not text.isascii():
+            return None
+        return cls(parts.scheme, parts.hostname, default if port is None else port)
+
+    def serves(self, host: str | None) -> bool:
+        """Is ``host``, a ``Host`` header, the address this origin was loaded from?
+
+        The scheme is not compared: behind a proxy with TLS, the page has ``https`` and the
+        daemon sees ``http``.
+        """
+        return host is not None and Origin.parse(f"{self.scheme}://{host}") == self
+
+
+def _is_host(name: str) -> bool:
     try:
-        return urlsplit(netloc_url).hostname
-    except ValueError:  # e.g. an unterminated IPv6 literal
+        ipaddress.ip_address(name)
+    except ValueError:
+        return _NAME_RE.fullmatch(name) is not None
+    return True
+
+
+def _hostname(host: str) -> str | None:
+    try:
+        return urlsplit(f"//{host}").hostname
+    except ValueError:
         return None
 
 
+_ORIGIN_NEEDS_TOKENS = (
+    "origin not allowed: without bearer tokens, only pages opened on the daemon's own machine "
+    "(localhost) may change anything. Configure tokens to use the dashboard from elsewhere"
+)
+_ORIGIN_UNKNOWN = (
+    "origin not allowed: this page was not loaded from the daemon's own address. Add its origin "
+    "(scheme, host and port) to allowed_origins under [api] in ballastd.toml and restart the daemon"
+)
+_HOST_NEEDS_TOKENS = (
+    "host not allowed: without bearer tokens, the daemon may only be addressed as localhost, "
+    "127.0.0.1 or [::1]"
+)
+
+
 def browser_refusal(
-    origin: str | None, host: str | None, *, auth_enabled: bool, over_tcp: bool
+    origin: str | None,
+    host: str | None,
+    *,
+    auth_enabled: bool,
+    over_tcp: bool,
+    allowed_origins: Collection[Origin] = (),
 ) -> str | None:
     """Why a request that may change state must be refused, or ``None``.
 
-    * **CSRF**: browsers send ``Origin`` with every cross-origin POST/DELETE, so
-      one that names anything but a loopback host is refused. Other clients send none.
+    * **CSRF**: browsers send ``Origin`` with every POST/DELETE, so one that names
+      a foreign page is refused. Other clients send none. Pages of loopback hosts are
+      not foreign. With tokens, neither is the page that the daemon itself served
+      (``Origin`` and ``Host`` name the same address) nor one of ``allowed_origins``.
+      The token stays required: this check only runs after authentication.
     * **DNS rebinding**: a page whose own name was re-pointed at 127.0.0.1 is
       same-origin for the browser, but its ``Host`` still carries that name. Without
       tokens the daemon only ever listens on loopback, so any other ``Host`` is
-      refused. With tokens (which such a page does not have) the daemon may be
-      reached under any name. No browser can open a Unix socket.
+      refused, and equal ``Origin`` and ``Host`` prove nothing. With tokens (which
+      such a page does not have) the daemon may be reached under any name. No browser
+      can open a Unix socket.
     """
     if origin is not None:
-        name = _hostname(origin)
-        if name is None or not is_loopback_host(name):
-            return "origin not allowed"
+        page = Origin.parse(origin)
+        own = page is not None and is_loopback_host(page.host)
+        if auth_enabled and page is not None:
+            own = own or page.serves(host) or page in allowed_origins
+        if not own:
+            return _ORIGIN_UNKNOWN if auth_enabled else _ORIGIN_NEEDS_TOKENS
     if host is not None and over_tcp and not auth_enabled:
-        name = _hostname(f"//{host}")
+        name = _hostname(host)
         if name is None or not is_loopback_host(name):
-            return "host not allowed"
+            return _HOST_NEEDS_TOKENS
     return None

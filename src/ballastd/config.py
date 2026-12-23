@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tomllib
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
@@ -10,6 +11,7 @@ from pydantic import BeforeValidator, Field, StrictBool, field_validator, model_
 from pydantic.types import Strict
 
 from ballastd import hostos
+from ballastd.api.auth import Origin
 from ballastd.errors import ConfigError
 from ballastd.lease import CgroupPath
 from ballastd.strict import (
@@ -44,6 +46,25 @@ class ApiConfig(StrictModel):
     port: Annotated[int, Strict(), Field(ge=1, le=65535)] = DEFAULT_PORT
     uds: SafeText | None = None
     """Optional Unix domain socket path, served in addition to TCP (mode 0600)."""
+    allowed_origins: Annotated[tuple[SafeText, ...], BeforeValidator(require_sequence)] = ()
+    """Further web origins (``https://ballast.example``) whose pages may change something,
+    such as a reverse proxy that rewrites ``Host``. Needs bearer tokens, which every request
+    still has to carry. The daemon's own address needs no entry."""
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def _exact_origins(cls, origins: tuple[str, ...]) -> tuple[str, ...]:
+        for origin in origins:
+            if Origin.parse(origin) is None:
+                raise ValueError(
+                    f"{origin!r} is not an origin: write http(s)://host[:port] without a path, "
+                    "wildcard or trailing slash"
+                )
+        return origins
+
+    @property
+    def origins(self) -> frozenset[Origin]:
+        return frozenset(o for o in map(Origin.parse, self.allowed_origins) if o is not None)
 
     @field_validator("host")
     @classmethod
@@ -74,6 +95,8 @@ class DaemonOptions(StrictModel):
     reap_interval_s: PositiveSeconds = 5.0
     """Idle/TTL/orphan reaper period."""
     admission_timeout_s: PositiveSeconds = 120.0
+    idle_after_s: PositiveSeconds = 900.0
+    """A workload whose server reports no use for this long is idle."""
     psi_guard: StrictBool = True
     """Block admissions while PSI/refault signals show thrashing (``process`` driver on
     Linux only: macOS and Windows have no PSI)."""
@@ -83,6 +106,10 @@ class WorkloadPolicyConfig(StrictModel):
     priority: Annotated[int, Strict(), Field(ge=-1000, le=1000)] = 0
     """Lower priorities are evicted first."""
     evictable: StrictBool = True
+    reclaim_idle: StrictBool = False
+    """``ballast optimise`` may stop it while it is idle, although somebody holds its lease."""
+    idle_after_s: PositiveSeconds | None = None
+    """Overrides ``daemon.idle_after_s``."""
 
 
 class DaemonConfig(StrictModel):
@@ -113,6 +140,14 @@ class DaemonConfig(StrictModel):
                         f"workload {w.name!r} charges {total} bytes on pool {pool_id!r}, "
                         "more than capacity minus floor"
                     )
+            if strangers := sorted(set(w.depends_on) - set(names)):
+                raise ValueError(f"workload {w.name!r} depends on unknown workloads {strangers}")
+        try:
+            TopologicalSorter({w.name: w.depends_on for w in self.workloads}).prepare()
+        except CycleError as exc:
+            raise ValueError(
+                f"depends_on goes round in a circle: {' -> '.join(exc.args[1])}"
+            ) from None
         unknown_policies = sorted(set(self.policies) - set(names))
         if unknown_policies:
             raise ValueError(f"policies name unknown workloads {unknown_policies}")

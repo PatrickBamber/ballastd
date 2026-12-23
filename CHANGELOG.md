@@ -6,6 +6,75 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Planned as 0.4.0.
+
+### Added
+
+- **Tray icon** (`ballast tray`), an optional extra: `ballastd[tray]`. Green is healthy, amber
+  means that a pool has less than 10% headroom, red that the daemon is down, not ready or
+  refuses the token. The menu shows each pool's headroom, the workloads, the leases and the
+  largest model loaded, and offers stop, evict and drain, each after a confirmation, and the
+  dashboard (`/ui`). It is a client of the existing HTTP API with the endpoint and tokens
+  that `ballast` uses, and listens on nothing. The daemon and its dependencies are unchanged.
+  See [docs/SETUP.md](docs/SETUP.md#5-add-a-tray-icon) and the
+  [decision record](docs/decisions/0001-tray-stack.md).
+- `ballast tray autostart enable|disable|status` starts it at login: an XDG autostart entry on
+  Linux, a LaunchAgent on macOS, the user's `Run` registry key on Windows. None of them
+  contains an address or a token. `status` warns if the program it starts is gone.
+- `ballast demo` runs a made-up machine to show or record the tray and the web GUI: invented
+  workloads in two pools, no programs, no tokens, and nothing in common with the real daemon.
+  [docs/DEMO.md](docs/DEMO.md) is the script.
+
+- **Dashboard** (`/ui`): a new design. A strip on top has the headroom of all pools, what is loaded,
+  the health and the tokens per second. Each pool shows what is free, with its recent course; a
+  card per workload its state, share of memory and controls; a graph who holds what, takes it from
+  where and depends on what. Changes are animated, unless the system asks for reduced
+  motion. Buttons say what they do, and a panel has the version, links and settings. Still no
+  build step and no library.
+- `[workloads.metrics]` shows what a vLLM server (tokens/s, requests, KV cache) or Ollama (loaded
+  models) reports. The host's CPU and network are shown on Linux. What is not measured is left out
+  ([decision record](docs/decisions/0002-dashboard-metrics.md)).
+- **Details of a workload** in a drawer on the dashboard: memory now, its highest and its course, use, leases,
+  running time, recent events, dependencies, command, and what a vLLM server reports (tokens per second and
+  in total, requests, KV cache). New: `GET /workloads/{id}`. The history is in memory only.
+- `[workloads.metrics] api_key_env` names a variable with the key of a model server that asks for one.
+- **`ballast optimise`** and **Optimise** on the dashboard free the memory of idle workloads. A plan
+  first says what would stop and what that frees; nothing stops before you agree, and what was used
+  in the meantime is skipped. A workload is idle only if its server proves it (vLLM today), and is
+  offered only with `reclaim_idle = true` in its policy. Cards show "In use", "Idle" or "Use not
+  known", and the tray says when there is memory to free. New: `POST /optimise/plan`,
+  `POST /optimise/apply`, `[daemon] idle_after_s`, `[policies.X] reclaim_idle` and `idle_after_s`, and `use` per workload in `GET /status`
+  ([decision record](docs/decisions/0004-optimise.md)).
+- `depends_on` in a workload says which others it uses. The graph shows it, and plans, the
+  dashboard and the tray name what depends on a workload before it is stopped. It changes no decision.
+- `[api] allowed_origins` for a reverse proxy that changes the `Host` header. It needs tokens.
+- `POST /drain` accepts `approved`, the lease and reservation ids that may end. If anything else is
+  held by then, nothing ends (`drain_not_approved`). The dashboard and the tray send what they showed.
+- `GET /about` and `GET /activity`; `GET /status` has `endings`, and `dependants` and `domains`
+  per workload and pool.
+
+### Changed
+
+- `GET /profiles` shows `[hidden]` for values in `argv` that look like secrets.
+- With a read token the dashboard's controls are off and say why, instead of failing when used.
+- ballastd has a logo, a sailboat with a ballast keel, on the dashboard and in the tray. The tray
+  and the browser tab show it in green, amber or red (`web/status-*.png`, instead of `icon.svg`).
+
+### Fixed
+
+- **The dashboard works from another machine.** With tokens set, actions on `/ui` opened at the
+  daemon's own address, such as a VPN address, were refused with "origin not allowed". A valid
+  token is still required, and nothing changes without tokens. The refusals now say what to do.
+- A client token with a character that an HTTP header cannot carry, such as a line break, is
+  refused without being shown. The error of Python's HTTP library quoted it.
+
+### Known limits
+
+- **GNOME** shows tray icons only with the AppIndicator extension (Ubuntu ships it). Without
+  it, `ballast tray` says so; use the dashboard at `/ui`.
+- **On Linux** the tray needs PyGObject and AppIndicator from the distribution, so its
+  environment has to see the system's Python packages.
+
 ## [0.3.0] - 2026-12-23
 
 ballastd now runs workloads on macOS and Windows as well as Linux, and has a web GUI

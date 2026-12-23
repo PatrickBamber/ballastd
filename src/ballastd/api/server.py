@@ -50,6 +50,7 @@ from starlette.types import Scope as AsgiScope
 from ballastd import __version__, hostos
 from ballastd.api.auth import (
     AuthConfig,
+    Origin,
     Scope,
     bearer_token,
     browser_refusal,
@@ -60,6 +61,7 @@ from ballastd.api.schemas import (
     AcquireRequest,
     ActivateRequest,
     DrainBody,
+    OptimiseApplyRequest,
     OwnerRequest,
     PlanRequest,
     ReleaseBody,
@@ -90,6 +92,7 @@ from ballastd.errors import (
     StateStoreError,
     TopologyError,
     UnknownLease,
+    UnknownPlan,
     UnknownPool,
     UnknownReservation,
     UnknownWorkload,
@@ -103,6 +106,7 @@ from ballastd.mcp.server import (
 from ballastd.orchestrator import (
     AdmissionTimeout,
     Draining,
+    DrainNotApproved,
     EvictionFailed,
     EvictionNotApproved,
     InsufficientMemory,
@@ -129,11 +133,14 @@ __all__ = [
 
 log = logging.getLogger("ballastd")
 
+_DRAIN_ALL = DrainBody()
+
 _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (UnknownSpec, 404),
     (UnknownLease, 404),
     (UnknownWorkload, 404),
     (UnknownReservation, 404),
+    (UnknownPlan, 404),
     (UnknownPool, 404),
     (LeaseOwnerMismatch, 409),
     (ReservationOwnerMismatch, 409),
@@ -143,6 +150,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (ReservationConflict, 409),
     (InsufficientMemory, 409),
     (EvictionFailed, 409),
+    (DrainNotApproved, 409),
     (EvictionNotApproved, 409),
     (WorkloadBusy, 409),
     (GateClosed, 409),
@@ -222,7 +230,14 @@ def _require(scope: Scope) -> Callable[[Request], Awaitable[None]]:
     async def dependency(request: Request) -> None:
         scopes = resolve_scopes(_auth(request), request.headers.get("authorization"))
         if scopes is not None and scope not in scopes:
-            raise ApiError(403, "forbidden", f"this endpoint requires the {scope.value!r} scope")
+            hint = (
+                ": this token is read-only. Use a control token (mutate scope) instead"
+                if scope is Scope.MUTATE
+                else ""
+            )
+            raise ApiError(
+                403, "forbidden", f"this endpoint requires the {scope.value!r} scope{hint}"
+            )
 
     return dependency
 
@@ -271,9 +286,12 @@ class BrowserGate:
     It guards by method, not by route, so a new mutating route cannot forget it.
     """
 
-    def __init__(self, app: ASGIApp, auth: AuthConfig) -> None:
+    def __init__(
+        self, app: ASGIApp, auth: AuthConfig, allowed_origins: frozenset[Origin] = frozenset()
+    ) -> None:
         self.app = app
         self.auth = auth
+        self.allowed_origins = allowed_origins
 
     async def __call__(self, scope: AsgiScope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and scope["method"] not in _SAFE_METHODS:
@@ -284,6 +302,7 @@ class BrowserGate:
                 headers.get("host"),
                 auth_enabled=self.auth.enabled,
                 over_tcp=server is None or server[1] is not None,  # (path, None): Unix socket
+                allowed_origins=self.allowed_origins,
             )
             if why is not None:
                 await JSONResponse(error_body("forbidden", why), status_code=403)(
@@ -294,13 +313,17 @@ class BrowserGate:
 
 
 def install_gates(
-    app: FastAPI, auth: AuthConfig, *, open_paths: frozenset[str] = OPEN_PATHS
+    app: FastAPI,
+    auth: AuthConfig,
+    *,
+    open_paths: frozenset[str] = OPEN_PATHS,
+    allowed_origins: frozenset[Origin] = frozenset(),
 ) -> None:
     """Authentication first (401), then the browser check (403), then the routes.
 
     Starlette runs the middleware added last first.
     """
-    app.add_middleware(BrowserGate, auth=auth)
+    app.add_middleware(BrowserGate, auth=auth, allowed_origins=allowed_origins)
     app.add_middleware(AuthGate, auth=auth, open_paths=open_paths)
 
 
@@ -375,6 +398,18 @@ async def mcp_endpoint(request: Request, server: McpServer, auth: AuthConfig) ->
 # -- application -----------------------------------------------------------------------
 
 
+def _optimise_routes(app: FastAPI) -> None:
+    @app.post("/optimise/plan")
+    async def optimise_plan(_: Read, request: Request) -> JSONResponse:
+        return _json(_service(request).optimise_plan())
+
+    @app.post("/optimise/apply")
+    async def optimise_apply(
+        body: OptimiseApplyRequest, _: Mutate, request: Request
+    ) -> JSONResponse:
+        return _json(await _service(request).optimise_apply(body.plan_id))
+
+
 def create_app(
     settings: ServerSettings,
     *,
@@ -403,9 +438,14 @@ def create_app(
     app.state.auth = settings.auth
     app.state.runtime = runtime
     app.state.service = service
-    install_gates(app, settings.auth, open_paths=OPEN_PATHS | UI_PATHS)
+    install_gates(
+        app,
+        settings.auth,
+        open_paths=OPEN_PATHS | UI_PATHS,
+        allowed_origins=settings.config.api.origins,
+    )
     install_error_handlers(app)
-    install_ui(app)
+    _install_extras(app, settings.auth)
     mcp = McpServer(_local_backend(service))
 
     @app.exception_handler(RequestValidationError)
@@ -501,10 +541,10 @@ def create_app(
         return _json(_service(request).release_reservation(reservation_id, body.owner))
 
     @app.post("/drain")
-    async def drain(_: Mutate, request: Request, body: DrainBody | None = None) -> JSONResponse:
-        if body is not None and body.expected_pid not in (None, os.getpid()):
+    async def drain(_: Mutate, request: Request, body: DrainBody = _DRAIN_ALL) -> JSONResponse:
+        if body.expected_pid not in (None, os.getpid()):
             raise ApiError(409, "another_daemon", "this daemon has another process ID")
-        return _json(await _service(request).drain(close=body is not None and body.close))
+        return _json(await _service(request).drain(close=body.close, approved=body.approved))
 
     @app.get("/workloads")
     async def workloads(_: Read, request: Request, include_finished: bool = False) -> JSONResponse:
@@ -535,6 +575,25 @@ def create_app(
         return await mcp_endpoint(request, mcp, settings.auth)
 
     return app
+
+
+def _install_extras(app: FastAPI, auth: AuthConfig) -> None:
+    """The web GUI, the reads that only it needs, and ``ballast optimise``."""
+    install_ui(app)
+    _optimise_routes(app)
+
+    @app.get("/about")
+    async def about(_: Read, request: Request) -> JSONResponse:
+        scopes = resolve_scopes(auth, request.headers.get("authorization"))
+        return _json(_service(request).about(scopes))
+
+    @app.get("/workloads/{workload_id}")
+    async def workload(workload_id: str, _: Read, request: Request) -> JSONResponse:
+        return _json(_service(request).workload(workload_id))
+
+    @app.get("/activity")
+    async def activity(_: Read, request: Request) -> JSONResponse:
+        return _json(await _service(request).activity())
 
 
 def _local_backend(service: BallastService) -> Any:
