@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Self
+from typing import Annotated, Self
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
     "LOW_HEADROOM_PERCENT",
@@ -15,6 +16,7 @@ __all__ = [
     "Lease",
     "Offline",
     "Pool",
+    "Profile",
     "Readiness",
     "Reservation",
     "Snapshot",
@@ -23,6 +25,9 @@ __all__ = [
 ]
 
 LOW_HEADROOM_PERCENT = 10
+
+_Bytes = Annotated[int, Field(ge=0, lt=2**63)]
+_SignedBytes = Annotated[int, Field(gt=-(2**63), lt=2**63)]
 
 
 class Health(StrEnum):
@@ -39,8 +44,8 @@ class _Reply(BaseModel):
 
 class Pool(_Reply):
     pool: str
-    capacity_bytes: int | None = None
-    headroom_bytes: int | None = None
+    capacity_bytes: _Bytes | None = None
+    headroom_bytes: _SignedBytes | None = None
 
     @property
     def percent(self) -> int | None:
@@ -49,11 +54,6 @@ class Pool(_Reply):
             return None
         return self.headroom_bytes * 100 // self.capacity_bytes
 
-    @property
-    def is_low(self) -> bool:
-        """Unknown is never plenty."""
-        return self.percent is None or self.percent < LOW_HEADROOM_PERCENT
-
 
 class Workload(_Reply):
     workload_id: str
@@ -61,8 +61,8 @@ class Workload(_Reply):
     state: str
     owner: str
     lease_id: str | None = None
-    charges: dict[str, int]
-    usage: dict[str, int | None] = {}
+    charges: dict[str, _Bytes]
+    usage: dict[str, _Bytes | None] = {}
 
     @property
     def bytes(self) -> int:
@@ -102,6 +102,11 @@ class Status(_Reply):
         return frozenset(leases | {r.reservation_id for r in self.reservations})
 
 
+class Profile(_Reply):
+    name: str
+    evictable: bool = True
+
+
 class Check(_Reply):
     ok: bool
     detail: str = ""
@@ -124,19 +129,34 @@ class Snapshot:
     health: Health
     summary: str
     status: Status | None = None
+    pinned: frozenset[str] = frozenset()
+    """The profiles that are never evicted automatically."""
 
     @classmethod
-    def judge(cls, status: Status, readiness: Readiness) -> Self:
+    def judge(cls, status: Status, readiness: Readiness, profiles: Sequence[Profile] = ()) -> Self:
+        """Not measured counts as low, as unknown is never plenty."""
+        pinned = frozenset(p.name for p in profiles if not p.evictable)
+        health, summary = cls._judge(status, readiness)
+        return cls(health, summary, status, pinned)
+
+    @staticmethod
+    def _judge(status: Status, readiness: Readiness) -> tuple[Health, str]:
         name = f"ballastd {status.version}"
         if not readiness.ready:
             failing = sorted(check for check, found in readiness.checks.items() if not found.ok)
             detail = f" ({', '.join(failing).replace('_', ' ')})" if failing else ""
-            return cls(Health.DOWN, f"{name} is not healthy{detail}", status)
-        low = [pool.pool for pool in status.pools if pool.is_low]
+            return Health.DOWN, f"{name} is not healthy{detail}"
+        percents = {pool.pool: pool.percent for pool in status.pools}
+        low = [
+            p for p, left in percents.items() if left is not None and left < LOW_HEADROOM_PERCENT
+        ]
         if low:
             text = f"{name}: under {LOW_HEADROOM_PERCENT}% headroom in {', '.join(low)}"
-            return cls(Health.LOW, text, status)
-        return cls(Health.HEALTHY, f"{name} is healthy", status)
+            return Health.LOW, text
+        unknown = [pool for pool, left in percents.items() if left is None]
+        if unknown:
+            return Health.LOW, f"{name}: headroom not known in {', '.join(unknown)}"
+        return Health.HEALTHY, f"{name} is healthy"
 
     @classmethod
     def offline(cls, offline: Offline) -> Self:

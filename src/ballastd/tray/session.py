@@ -3,21 +3,37 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from ballastd.client import ApiError, BallastClient, DaemonUnreachable, quote_segment
 from ballastd.clientconf import Connection, resolve_connection
-from ballastd.tray.model import Offline, Readiness, Snapshot, Status
+from ballastd.tray.model import Offline, Profile, Readiness, Snapshot, Status
 from ballastd.tray.view import Destructive, Drain, Evict, Stop
 
 __all__ = ["ActionFailed", "Session", "connect", "dashboard_url"]
 
 READ_TIMEOUT_S = 10.0
 _DENIED = frozenset({401, 403})
+_GONE = 404
+_UNCLEAR = 500
+_PROFILES = TypeAdapter(list[Profile])
+
+
+class _Ended(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    state: str
+
+
+class _Drained(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    ok: bool
+    errors: list[Any]
 
 
 class ActionFailed(Exception):
@@ -35,10 +51,14 @@ def dashboard_url(connection: Connection) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class Session:
-    """One endpoint and its tokens. An action uses the session whose figures the user saw."""
+    """One endpoint and its tokens. An action uses the session whose figures the user saw.
 
-    reader: BallastClient
-    actor: BallastClient
+    Two of them are equal if they reach the same daemon with the same tokens.
+    """
+
+    connections: tuple[Connection, Connection] = field(repr=False)
+    reader: BallastClient = field(compare=False)
+    actor: BallastClient = field(compare=False)
     dashboard: str | None
 
     def snapshot(self) -> Snapshot:
@@ -59,7 +79,8 @@ class Session:
         ready = self.reader.request("GET", "/ready", timeout=READ_TIMEOUT_S)
         if ready.status not in (200, 503):
             raise ApiError(ready)
-        return Snapshot.judge(status, Readiness.model_validate(ready.data))
+        profiles = _PROFILES.validate_python(self._read("/profiles"))
+        return Snapshot.judge(status, Readiness.model_validate(ready.data), profiles)
 
     def _read(self, path: str) -> Any:
         return self.reader.call("GET", path, timeout=READ_TIMEOUT_S)
@@ -82,25 +103,28 @@ class Session:
         except ApiError as exc:
             if exc.status in _DENIED:
                 raise ActionFailed("Not allowed: this needs a token that may change") from None
-            raise ActionFailed(f"Refused: {exc.message}") from None
+            if exc.status == _GONE:
+                raise ActionFailed("Nothing was changed: it is no longer there") from None
+            if exc.status >= _UNCLEAR:
+                text = f"It failed (HTTP {exc.status}). Check what is still running."
+                raise ActionFailed(text) from None
+            raise ActionFailed(f"ballastd refused (HTTP {exc.status})") from None
         except ValidationError:
             raise ActionFailed("The answer did not come from a known ballastd") from None
 
     def _drain(self, action: Drain) -> str:
         if Status.model_validate(self._read("/status")).holders != action.holders:
             raise ActionFailed("Nothing was drained: leases or reservations have changed")
-        reply = self.actor.call("POST", "/drain", {"close": False})
-        errors = reply.get("errors") if isinstance(reply, dict) else None
-        if errors is None:
-            raise ActionFailed("The answer did not come from a known ballastd")
-        if errors:
-            raise ActionFailed(f"The drain did not finish: {len(errors)} could not be released")
+        reply = _Drained.model_validate(self.actor.call("POST", "/drain", {"close": False}))
+        if not reply.ok:
+            raise ActionFailed(
+                f"The drain did not finish: {len(reply.errors)} could not be released"
+            )
         return "Drained"
 
 
 def _ended(workload_id: str, reply: object) -> str:
-    state = reply.get("state") if isinstance(reply, dict) else None
-    return f"{workload_id} is {state or 'ending'}"
+    return f"{workload_id} is {_Ended.model_validate(reply).state}"
 
 
 def connect(
@@ -117,6 +141,7 @@ def connect(
     if (read.url, read.uds) != (mutate.url, mutate.uds):
         raise ValueError("the configuration changed while it was read")
     return Session(
+        connections=(read, mutate),
         reader=BallastClient(read.url, uds=read.uds, token=read.token, timeout=timeout),
         actor=BallastClient(mutate.url, uds=mutate.uds, token=mutate.token, timeout=timeout),
         dashboard=dashboard_url(read),

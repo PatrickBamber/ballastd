@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import threading
+import time
 from collections.abc import Callable
+from functools import partial
 from typing import Protocol
 
 from ballastd.tray.model import Health, Offline, Snapshot
@@ -21,14 +24,25 @@ from ballastd.tray.view import (
 
 __all__ = ["Desktop", "TrayApp"]
 
+log = logging.getLogger("ballastd.tray")
+
+_NOTE_S = 60.0
+
 
 class Desktop(Protocol):
     """What the tray needs from the desktop it runs on."""
 
-    def run(self, on_ready: Callable[[], None], on_action: Callable[[Action], None]) -> None:
+    def run(self, on_ready: Callable[[], None]) -> None:
         """Show the icon and handle clicks until :meth:`stop`. Needs the main thread."""
 
-    def show(self, health: Health, title: str, menu: tuple[Entry, ...]) -> None: ...
+    def show(
+        self,
+        health: Health,
+        title: str,
+        menu: tuple[Entry, ...],
+        on_action: Callable[[Action], None],
+    ) -> None:
+        """Replace what is shown. A click on this menu goes to this ``on_action``."""
 
     def confirm(self, question: Confirmation) -> bool:
         """Ask, with "no" as the default. Blocks; never called on the main thread."""
@@ -53,11 +67,12 @@ class TrayApp:
         self._session: Session | None = None
         self._snapshot = Snapshot.offline(Offline("Connecting to ballastd"))
         self._note: str | None = None
+        self._note_until = 0.0
         self._busy = False
-        self._shown: tuple[Health, str, tuple[Entry, ...]] | None = None
+        self._shown: tuple[object, ...] | None = None
 
     def run(self) -> None:
-        self._desktop.run(self._start, self.act)
+        self._desktop.run(self._start)
         self._closing.set()
         self._wake.set()
 
@@ -68,7 +83,10 @@ class TrayApp:
     def _poll(self) -> None:
         while not self._closing.is_set():
             self._wake.clear()
-            self.refresh()
+            try:
+                self.refresh()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("cannot update the tray: %s", type(exc).__name__)
             self._wake.wait(self._interval_s)
 
     def refresh(self) -> None:
@@ -79,23 +97,30 @@ class TrayApp:
             snapshot = session.snapshot()
         except ValueError:
             snapshot = Snapshot.offline(Offline("The address or token of ballastd is not usable"))
+        except Exception as exc:  # noqa: BLE001
+            snapshot = Snapshot.offline(Offline(f"The tray failed ({type(exc).__name__})"))
         with self._lock:
             self._session, self._snapshot = session, snapshot
         self._render()
 
     def _render(self) -> None:
         with self._lock:
+            if not self._busy and time.monotonic() >= self._note_until:
+                self._note = None
             session, snapshot = self._session, self._snapshot
             dashboard = None if session is None else session.dashboard
             menu = build_menu(snapshot, dashboard=dashboard, busy=self._busy, note=self._note)
             view = (snapshot.health, snapshot.summary, menu)
-            if view == self._shown:
+            if self._shown == (session, *view):
                 return
-            self._shown = view
-            self._desktop.show(*view)
+            self._desktop.show(*view, partial(self.act, session))
+            self._shown = (session, *view)
 
-    def act(self, action: Action) -> None:
-        """Handle a click. Returns at once, as this is the thread that draws the menu."""
+    def act(self, session: Session | None, action: Action) -> None:
+        """Handle a click on a menu made from the figures of ``session``.
+
+        Returns at once, as this is the thread that draws the menu.
+        """
         match action:
             case Quit():
                 self._desktop.stop()
@@ -103,7 +128,6 @@ class TrayApp:
                 self._desktop.open_url(action.url)
             case _:
                 with self._lock:
-                    session = self._session
                     if self._busy or session is None:
                         return
                     self._busy = True
@@ -126,6 +150,7 @@ class TrayApp:
             with self._lock:
                 self._busy = False
                 self._note = note
+                self._note_until = time.monotonic() + _NOTE_S
             self._render()
             self._wake.set()
         if note is not None:

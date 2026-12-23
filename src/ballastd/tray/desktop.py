@@ -3,7 +3,8 @@
 pystray draws the icon and its menu, Pillow the image. Two things pystray leaves open are
 settled here. On macOS a click is matched with the menu that is current when it is handled,
 and AppKit may only be used on the main thread, so every change waits there until no menu
-is open. On Linux its last resort, plain X11, has no menu, so it is refused.
+is open. On Windows a new menu destroys the one that is open, so changes wait there, too.
+On Linux its last resort, plain X11, has no menu, so it is refused.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import subprocess
 import threading
 import webbrowser
 from collections.abc import Callable
+from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, Any
 
 from ballastd import hostos
@@ -78,38 +80,41 @@ class _PystrayDesktop:
     def __init__(self, pystray: Any) -> None:
         self._pystray = pystray
         self._icon = pystray.Icon(_NAME, draw_icon(Health.DOWN), _TITLE)
-        self._on_action: Callable[[Action], None] = lambda _: None
 
-    def run(self, on_ready: Callable[[], None], on_action: Callable[[Action], None]) -> None:
-        self._on_action = on_action
-
+    def run(self, on_ready: Callable[[], None]) -> None:
         def setup(icon: Any) -> None:
             self._on_main(lambda: setattr(icon, "visible", True))
             on_ready()
 
         self._icon.run(setup)
 
-    def show(self, health: Health, title: str, menu: tuple[Entry, ...]) -> None:
+    def show(
+        self,
+        health: Health,
+        title: str,
+        menu: tuple[Entry, ...],
+        on_action: Callable[[Action], None],
+    ) -> None:
         def apply() -> None:
             self._icon.icon = draw_icon(health)
             self._icon.title = _shorten(title, _TITLE_LIMIT)
-            self._icon.menu = self._menu(menu)
+            self._icon.menu = self._menu(menu, on_action)
 
         self._on_main(apply)
 
-    def _menu(self, entries: tuple[Entry, ...]) -> Any:
-        return self._pystray.Menu(*(self._item(entry) for entry in entries))
+    def _menu(self, entries: tuple[Entry, ...], on_action: Callable[[Action], None]) -> Any:
+        return self._pystray.Menu(*(self._item(entry, on_action) for entry in entries))
 
-    def _item(self, entry: Entry) -> Any:
+    def _item(self, entry: Entry, on_action: Callable[[Action], None]) -> Any:
         if entry == SEPARATOR:
             return self._pystray.Menu.SEPARATOR
         text = self._label(entry.text)
         if entry.children:
-            return self._pystray.MenuItem(text, self._menu(entry.children))
+            return self._pystray.MenuItem(text, self._menu(entry.children, on_action))
         action = entry.action
         if action is None:
             return self._pystray.MenuItem(text, None, enabled=False)
-        return self._pystray.MenuItem(text, lambda _icon, _item: self._on_action(action))
+        return self._pystray.MenuItem(text, lambda _icon, _item: on_action(action))
 
     def _label(self, text: str) -> str:
         return text
@@ -162,28 +167,33 @@ class LinuxDesktop(_PystrayDesktop):
 
         def ask() -> bool:
             nonlocal agreed
-            gtk = self._gtk
-            dialog = gtk.MessageDialog(
-                message_type=gtk.MessageType.WARNING,
-                buttons=gtk.ButtonsType.NONE,
-                text=question.title,
-                secondary_text=question.text,
-                title=_TITLE,
-            )
             try:
-                dialog.add_button("Cancel", gtk.ResponseType.CANCEL)
-                dialog.add_button(question.button, gtk.ResponseType.OK)
-                dialog.set_default_response(gtk.ResponseType.CANCEL)
-                dialog.set_keep_above(True)
-                agreed = dialog.run() == gtk.ResponseType.OK
+                agreed = self._ask(question)
             finally:
-                dialog.destroy()
                 answered.set()
             return False
 
         self._glib.idle_add(ask)
         answered.wait()
         return agreed
+
+    def _ask(self, question: Confirmation) -> bool:
+        gtk = self._gtk
+        dialog = gtk.MessageDialog(
+            message_type=gtk.MessageType.WARNING,
+            buttons=gtk.ButtonsType.NONE,
+            text=question.title,
+            secondary_text=question.text,
+            title=_TITLE,
+        )
+        try:
+            dialog.add_button("Cancel", gtk.ResponseType.CANCEL)
+            dialog.add_button(question.button, gtk.ResponseType.OK)
+            dialog.set_default_response(gtk.ResponseType.CANCEL)
+            dialog.set_keep_above(True)
+            return bool(dialog.run() == gtk.ResponseType.OK)
+        finally:
+            dialog.destroy()
 
 
 _CONFIRM_SCRIPT = (
@@ -212,7 +222,15 @@ def _osascript(script: tuple[str, ...], *arguments: str) -> subprocess.Completed
     )
 
 
+_ACCESSORY = 1
+
+
 class MacDesktop(_PystrayDesktop):
+    def __init__(self, pystray: Any) -> None:
+        super().__init__(pystray)
+        application = importlib.import_module("AppKit").NSApplication.sharedApplication()
+        application.setActivationPolicy_(_ACCESSORY)
+
     def _on_main(self, change: Callable[[], None]) -> None:
         core = importlib.import_module("CoreFoundation")
         loop = core.CFRunLoopGetMain()
@@ -233,9 +251,43 @@ _MB_DEFBUTTON2 = 0x100
 _MB_SETFOREGROUND = 0x10000
 _MB_TOPMOST = 0x40000
 _IDOK = 1
+_WM_CHANGE = 0x8001
 
 
 class WindowsDesktop(_PystrayDesktop):
+    """Changes are made by the thread that owns the menu, once none is open."""
+
+    def __init__(self, pystray: Any) -> None:
+        super().__init__(pystray)
+        self._win32 = importlib.import_module("pystray._util.win32")
+        self._changes: SimpleQueue[Callable[[], None]] = SimpleQueue()
+        self._clicks = 0
+        handlers = self._icon._message_handlers
+        self._on_click = handlers[self._win32.WM_NOTIFY]
+        handlers[self._win32.WM_NOTIFY] = self._click
+        handlers[_WM_CHANGE] = self._change
+
+    def _click(self, wparam: int, lparam: int) -> None:
+        """pystray returns from this only when the menu is closed. Clicks can be nested."""
+        self._clicks += 1
+        try:
+            self._on_click(wparam, lparam)
+        finally:
+            self._clicks -= 1
+            self._change()
+
+    def _change(self, _wparam: int = 0, _lparam: int = 0) -> None:
+        while not self._clicks:
+            try:
+                change = self._changes.get_nowait()
+            except Empty:
+                return
+            change()
+
+    def _on_main(self, change: Callable[[], None]) -> None:
+        self._changes.put(change)
+        self._win32.PostMessage(self._icon._hwnd, _WM_CHANGE, 0, 0)
+
     def _label(self, text: str) -> str:
         return text.replace("&", "&&")
 

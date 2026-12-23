@@ -38,6 +38,7 @@ class Evict:
 
     workload_id: str
     owner: str
+    pinned: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +98,7 @@ def _pool(pool: Pool) -> Entry:
     )
 
 
-def _workload(workload: Workload, *, busy: bool) -> Entry:
+def _workload(workload: Workload, *, pinned: bool, busy: bool) -> Entry:
     name, owner = workload.workload_id, workload.owner
     children = [
         Entry(f"{workload.state.capitalize()}, {gib(workload.bytes)}"),
@@ -107,7 +108,7 @@ def _workload(workload: Workload, *, busy: bool) -> Entry:
         children.append(SEPARATOR)
         if workload.lease_id is not None:
             children.append(Entry("Stop\u2026", Stop(name, workload.lease_id, owner)))
-        children.append(Entry("Evict\u2026", Evict(name, owner)))
+        children.append(Entry("Evict\u2026", Evict(name, owner, pinned)))
     return Entry(name, children=tuple(children))
 
 
@@ -129,14 +130,17 @@ def _group(title: str, children: list[Entry]) -> Entry:
     return Entry(f"{title}: {len(children) or 'none'}", children=tuple(children))
 
 
-def _figures(status: Status, *, busy: bool) -> list[Entry]:
+def _figures(status: Status, pinned: frozenset[str], *, busy: bool) -> list[Entry]:
     largest = status.largest
     loaded = "none" if largest is None else f"{largest.spec_name} ({gib(largest.bytes)})"
     return [
         *(_pool(pool) for pool in status.pools),
         SEPARATOR,
         Entry(f"Largest model loaded: {loaded}"),
-        _group("Workloads", [_workload(w, busy=busy) for w in status.workloads]),
+        _group(
+            "Workloads",
+            [_workload(w, pinned=w.spec_name in pinned, busy=busy) for w in status.workloads],
+        ),
         _group("Leases", [_lease(lease) for lease in status.leases]),
         SEPARATOR,
     ]
@@ -151,7 +155,7 @@ def build_menu(
         entries[1:1] = [Entry(note)]
     status = snapshot.status
     if status is not None:
-        entries += _figures(status, busy=busy)
+        entries += _figures(status, snapshot.pinned, busy=busy)
         if status.holders and not busy:
             drain = Drain(len(status.leases), len(status.reservations), status.holders)
             entries.append(Entry("Drain everything\u2026", drain))
@@ -173,7 +177,8 @@ def confirmation(action: Destructive) -> Confirmation:
             return Confirmation(
                 "Evict this workload?",
                 f"This stops {action.workload_id} as the operator. {action.owner} loses it "
-                "without being asked.",
+                "without being asked."
+                + (" It is configured never to be evicted automatically." * action.pinned),
                 "Evict workload",
             )
         case Drain():
