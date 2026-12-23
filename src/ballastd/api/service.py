@@ -496,6 +496,7 @@ class BallastService:
             out.append(
                 ProfileView(
                     name=spec.name,
+                    description=spec.description,
                     driver=spec.driver,
                     charges=spec.charges,
                     argv=masked(spec.launch.argv),

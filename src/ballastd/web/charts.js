@@ -55,11 +55,13 @@ function place(points, limit) {
     at,
     value,
     x: WIDTH * (1 - (last - at) / span),
-    y: HEIGHT - 4 - (HEIGHT - 8) * (top > 0 ? Math.min(1, Math.max(0, value / top)) : 0),
+    y: level(top > 0 ? value / top : 0),
   }));
 }
 
-export function sparkline(name, { label, limit = null }) {
+const level = (share) => HEIGHT - 4 - (HEIGHT - 8) * Math.min(1, Math.max(0, share));
+
+export function sparkline(name, { label, limit = null, mark = null }) {
   const history = histories.get(name);
   if (!history || history.points.length < 2) {
     return h(
@@ -95,6 +97,12 @@ export function sparkline(name, { label, limit = null }) {
       "svg",
       { viewBox: `0 0 ${WIDTH} ${HEIGHT}`, preserveAspectRatio: "none", "aria-hidden": "true" },
       svg("path", { class: "spark-area", d: area }),
+      mark == null || !limit
+        ? null
+        : svg("path", {
+            class: "spark-mark",
+            d: `M 0 ${level(mark / limit).toFixed(1)} H ${WIDTH}`,
+          }),
       svg("path", { class: "spark-line", d: line }),
       svg("path", { class: "spark-end", d: `M ${before.x.toFixed(1)} ${before.y.toFixed(1)} h 0` }),
     ),

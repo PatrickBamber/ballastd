@@ -370,6 +370,7 @@ hosts, and it refreshes every 3 seconds while its tab is visible.
   ```toml
   [[workloads]]
   name = "vllm"
+  description = "Chat model for the coding agent"   # optional: shown on its card
   depends_on = ["embeddings"]       # optional: a line in the graph, and a warning
   [workloads.metrics]
   kind = "vllm"                     # tokens/s, requests, KV cache; or "ollama": loaded models

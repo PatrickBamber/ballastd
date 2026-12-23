@@ -7,7 +7,14 @@ from collections.abc import Mapping
 from pathlib import PureWindowsPath
 from typing import Annotated, Literal, Self
 
-from pydantic import BeforeValidator, Field, StrictStr, field_validator, model_validator
+from pydantic import (
+    BeforeValidator,
+    Field,
+    StrictStr,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from ballastd.hostos import is_windows
 from ballastd.metrics import MetricsSource
@@ -19,6 +26,7 @@ from ballastd.strict import (
     NonEmptyFrozenMap,
     NonEmptyStr,
     PositiveSeconds,
+    SafeText,
     StrictModel,
     require_sequence,
 )
@@ -179,6 +187,8 @@ class WorkloadSpec(StrictModel):
     """A declarative workload profile from configuration."""
 
     name: Identifier
+    description: Annotated[SafeText, StringConstraints(max_length=200)] | None = None
+    """What it is, in a sentence. For people only: shown in the web GUI."""
     driver: WorkloadDriver = "process"
     """``process`` (native, default) or ``docker`` (``launch.argv[0]`` is the image)."""
     launch: LaunchSpec
