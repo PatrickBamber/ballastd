@@ -21,7 +21,8 @@ the memory of idle workloads after you agree.
 
 ### Added
 
-- **Tray icon** (`ballast tray`), an optional extra: `ballastd[tray]`. Green is healthy, amber
+- **Tray icon** (`ballast tray`), an optional extra: `ballastd[tray]`. Green is healthy (on macOS white or
+  black, like the icons around it), amber
   means that a pool has less than 10% headroom, red that the daemon is down, not ready or
   refuses the token. The menu shows each pool's headroom, the workloads, the leases and the
   largest model loaded, and offers stop, evict and drain, each after a confirmation, and the
@@ -45,6 +46,10 @@ the memory of idle workloads after you agree.
 - `[workloads.metrics]` shows what a vLLM server (tokens/s, requests, KV cache) or Ollama (loaded
   models) reports. The host's CPU and network are shown on Linux. What is not measured is left out
   ([decision record](docs/decisions/0002-dashboard-metrics.md)).
+- **What things are**: `description` in a workload says in a sentence what it is, and the dashboard shows
+  it on the card and in the drawer. Short texts explain pools, workloads, holders and reservations. The
+  chart of a pool shows the memory in use or promised, and as a dashed line the limit up to which
+  ballastd starts something.
 - **Details of a workload** in a drawer on the dashboard: memory now, its highest and its course, use, leases,
   running time, recent events, dependencies, command, and what a vLLM server reports (tokens per second and
   in total, requests, KV cache). New: `GET /workloads/{id}`. The history is in memory only.
@@ -92,6 +97,9 @@ the memory of idle workloads after you agree.
   it, `ballast tray` says so; use the dashboard at `/ui`.
 - **On Linux** the tray needs PyGObject and AppIndicator from the distribution, so its
   environment has to see the system's Python packages.
+- **Tested by hand** before this release: the daemon, dashboard and tray on Linux (DGX Spark), and the
+  dashboard and tray on macOS 27 (M2 Pro) with real clicks. On Windows 11 the tray's menu and dialogs
+  were tested from code, not yet with a mouse. Live figures were tested with vLLM, not with a real Ollama.
 
 ## [0.3.0] - 2026-12-23
 
