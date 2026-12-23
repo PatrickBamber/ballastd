@@ -671,6 +671,8 @@ class ProfileView(StrictModel):
     idle_ttl_s: PositiveSeconds | None
     priority: StrictInt
     evictable: StrictBool
+    reclaim_idle: StrictBool = True
+    """``ballast optimise`` may offer to stop it while it is idle."""
     active: tuple[Identifier, ...] = ()
     """Charged workloads currently running this profile."""
     depends_on: tuple[Identifier, ...] = ()

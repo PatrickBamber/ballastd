@@ -426,12 +426,20 @@ Evict these now? [y/N]:
 `--dry-run` only shows the plan, `--yes` does not ask. Right before a workload is stopped its
 server is asked again, and one that was used since the plan is skipped.
 
-A workload is offered only if you allow it, because its lease otherwise protects it:
+An idle workload is offered also if somebody holds its lease. Two kinds stay, and the plan says why:
+
+- **Recently active**: used at least 3 times within the last hour, so probably needed again soon.
+- **Pinned** with `reclaim_idle = false`. The drawer on the dashboard shows it. It may still be evicted
+  to make room for another workload; `evictable = false` prevents both.
+
+`optimise_policy = "off"` in `[daemon]` turns Optimise off.
 
 ```toml
 [policies.chat]
-reclaim_idle = true                 # its lease does not protect it while it is idle
+reclaim_idle = false                # pinned: never offered. Default: true
 idle_after_s = 1800                 # default: `idle_after_s` in [daemon], 900 seconds
+recent_uses = 3                     # this many uses ...
+recent_within_s = 3600              # ... within this time: recently active. 0 uses: never
 
 [[workloads]]
 name = "chat"

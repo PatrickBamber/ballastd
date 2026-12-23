@@ -270,3 +270,19 @@ def test_what_became_of_an_action_is_said_in_the_drawer(tmp_path: Path) -> None:
     assert "busy right now" in text(seen[3]["areas"]["detail-notices"])
     assert "busy right now" not in text(seen[3]["areas"]["notices"])
     assert "busy right now" in text(seen[4]["areas"]["notices"])
+
+
+@pytest.mark.parametrize(
+    ("policy", "setting"),
+    [({}, None), ({"reclaim_idle": False}, "reclaim_idle"), ({"evictable": False}, "evictable")],
+)
+def test_a_pinned_workload_has_a_badge(
+    tmp_path: Path, policy: dict[str, bool], setting: str | None
+) -> None:
+    given = daemon()
+    given["profiles"][0].update(policy)
+    page = show(tmp_path, steps=[OPEN], **given)["seen"][-1]
+    badges = keyed(page, "pinned", BODY)
+    assert [text(b) for b in badges] == ([] if setting is None else ["Pinned"])
+    assert all(f"({setting} = false)" in b["attrs"]["title"] for b in badges)
+    assert ("Never stops it" in parts(page)["profile"]) == (setting is not None)

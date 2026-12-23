@@ -13,6 +13,7 @@ from pydantic.types import Strict
 from ballastd import hostos
 from ballastd.api.auth import Origin
 from ballastd.errors import ConfigError
+from ballastd.idlepolicy import PolicyName
 from ballastd.lease import CgroupPath
 from ballastd.strict import (
     FrozenMap,
@@ -23,6 +24,7 @@ from ballastd.strict import (
     require_sequence,
 )
 from ballastd.topology import Topology
+from ballastd.usage import USES_KEPT
 from ballastd.workload import WorkloadSpec
 
 __all__ = [
@@ -97,6 +99,8 @@ class DaemonOptions(StrictModel):
     admission_timeout_s: PositiveSeconds = 120.0
     idle_after_s: PositiveSeconds = 900.0
     """A workload whose server reports no use for this long is idle."""
+    optimise_policy: PolicyName = "recent-use"
+    """Which idle workloads ``ballast optimise`` offers. ``"off"``: none."""
     psi_guard: StrictBool = True
     """Block admissions while PSI/refault signals show thrashing (``process`` driver on
     Linux only: macOS and Windows have no PSI)."""
@@ -106,10 +110,15 @@ class WorkloadPolicyConfig(StrictModel):
     priority: Annotated[int, Strict(), Field(ge=-1000, le=1000)] = 0
     """Lower priorities are evicted first."""
     evictable: StrictBool = True
-    reclaim_idle: StrictBool = False
-    """``ballast optimise`` may stop it while it is idle, although somebody holds its lease."""
+    reclaim_idle: StrictBool = True
+    """``ballast optimise`` offers to stop it while it is idle, although somebody holds its
+    lease. ``false`` pins it: optimise leaves it, but an admission may still evict it."""
     idle_after_s: PositiveSeconds | None = None
     """Overrides ``daemon.idle_after_s``."""
+    recent_uses: Annotated[int, Strict(), Field(ge=0, le=USES_KEPT)] = 3
+    """Used this often within ``recent_within_s``, it is recently active, and optimise does
+    not offer it. ``0``: offer it as soon as it is idle."""
+    recent_within_s: PositiveSeconds = 3600.0
 
 
 class DaemonConfig(StrictModel):

@@ -21,6 +21,7 @@ from ballastd.api.runtime import ServerSettings
 from ballastd.api.server import create_app
 from ballastd.cli import main
 from ballastd.client import ApiError, ApiResponse, BallastClient
+from ballastd.idlepolicy import IdleWorkload
 from ballastd.orchestrator import Orchestrator
 from tests.asgi import AsgiClient, running
 from tests.test_dashboard_api import GIB, endings, parse, start, state, workload
@@ -85,18 +86,19 @@ def serve(
     policy: dict[str, Any] | None = None,
     policies: dict[str, Any] | None = None,
     auth: AuthConfig | None = None,
+    optimise_policy: str = "recent-use",
     plain: tuple[str, ...] = (),
 ) -> None:
     specs = [
         *(workload(n, 4, metrics={"kind": "vllm", "url": s.url}) for n, s in models.items()),
         *(workload(name, 4) for name in plain),
     ]
-    rules = {"reclaim_idle": True, "idle_after_s": IDLE_AFTER, **(policy or {})}
+    rules = {"idle_after_s": IDLE_AFTER, **(policy or {})}
     config = parse(
         tmp_path,
         *specs,
         policies={spec["name"]: rules for spec in specs} if policies is None else policies,
-        daemon={"idle_after_s": IDLE_AFTER},
+        daemon={"idle_after_s": IDLE_AFTER, "optimise_policy": optimise_policy},
     )
 
     async def run() -> None:
@@ -223,7 +225,7 @@ def test_the_answer_that_decides_is_asked_for_after_the_plan_is_applied(
 @pytest.mark.parametrize(
     ("policy", "reason"),
     [
-        ({"reclaim_idle": False}, "idle, but its lease protects it (reclaim_idle is not set)"),
+        ({"reclaim_idle": False}, "idle, but pinned (reclaim_idle = false)"),
         ({"evictable": False}, "idle, but pinned (evictable = false)"),
     ],
 )
@@ -240,6 +242,96 @@ def test_a_protected_workload_is_shown_as_idle_but_never_offered(
         assert plan["kept"] == [{"workload_id": wid, "reason": reason}]
 
     serve(tmp_path, scenario, {"model": servers()}, policy=policy)
+
+
+def test_without_any_policy_an_idle_workload_is_offered(
+    tmp_path: Path, servers: Callable[[], Server]
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        free, _ = await start(c, "free")
+        pinned, _ = await start(c, "pinned")
+        await until_idle(c, free, pinned)
+        profiles = (await c.request("GET", "/profiles")).data
+        assert {p["name"]: p["reclaim_idle"] for p in profiles} == {"free": True, "pinned": False}
+        plan = await ask(c, "plan")
+        assert [r["workload_id"] for r in plan["reclaim"]] == [free]
+        reason = "idle, but pinned (reclaim_idle = false)"
+        assert plan["kept"] == [{"workload_id": pinned, "reason": reason}]
+        done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
+        assert done == {"stopped": [free], "skipped": [], "failed": []}
+        assert [w["workload_id"] for w in (await state(c))["workloads"]] == [pinned]
+
+    policies = {"pinned": {"reclaim_idle": False}}
+    serve(tmp_path, scenario, {"free": servers(), "pinned": servers()}, policies=policies)
+
+
+def test_what_was_used_several_times_lately_is_not_offered(
+    tmp_path: Path, servers: Callable[[], Server], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ballastd.usage._APART_NS", 0)
+    often, once = servers(), servers()
+
+    async def scenario(c: AsgiClient) -> None:
+        recurring, _ = await start(c, "often")
+        rare, _ = await start(c, "once")
+        await until_idle(c, recurring, rare)
+        plan = await ask(c, "plan")
+        assert {r["workload_id"] for r in plan["reclaim"]} == {recurring, rare}
+        once.tokens += 1
+        for _ in range(3):
+            often.tokens += 1
+            await asyncio.sleep(0.25)
+        await until_idle(c, recurring, rare)
+        reason = "idle, but recently active: used 3 times in the last 60 min"
+        uses = {w["workload_id"]: w["use"] for w in (await state(c))["workloads"]}
+        assert (uses[recurring]["reclaimable"], uses[recurring]["reason"]) == (False, reason)
+        plan = await ask(c, "plan")
+        assert [r["workload_id"] for r in plan["reclaim"]] == [rare]
+        assert plan["kept"] == [{"workload_id": recurring, "reason": reason}]
+
+    serve(tmp_path, scenario, {"often": often, "once": once})
+
+
+def test_optimise_can_be_switched_off(tmp_path: Path, servers: Callable[[], Server]) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "model")
+        await until_idle(c, wid)
+        plan = await ask(c, "plan")
+        assert (plan["plan_id"], plan["reclaim"]) == (None, [])
+        assert "Optimise is off" in plan["kept"][0]["reason"]
+
+    serve(tmp_path, scenario, {"model": servers()}, optimise_policy="off")
+
+
+class OfferAll:
+    """Another policy, as wrong as it can be: it holds nothing back."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def keep(self, workload: IdleWorkload) -> str | None:
+        self.asked.append(workload.spec_name)
+        return None
+
+
+def test_another_policy_is_never_asked_about_what_is_in_use_unknown_or_pinned(
+    tmp_path: Path, servers: Callable[[], Server], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = OfferAll()
+    monkeypatch.setattr("ballastd.api.runtime.POLICIES", {"recent-use": policy})
+    busy = servers()
+    busy.active = 1
+
+    async def scenario(c: AsgiClient) -> None:
+        ids = {name: (await start(c, name))[0] for name in ("idle", "busy", "pinned", "plain")}
+        await until_idle(c, ids["idle"], ids["pinned"])
+        plan = await ask(c, "plan")
+        assert [r["workload_id"] for r in plan["reclaim"]] == [ids["idle"]]
+        assert set(policy.asked) == {"idle"}
+
+    models = {"idle": servers(), "busy": busy, "pinned": servers()}
+    policies = {"pinned": {"reclaim_idle": False}}
+    serve(tmp_path, scenario, models, policies=policies, plain=("plain",))
 
 
 def test_without_a_signal_a_workload_is_unknown_and_stays(tmp_path: Path) -> None:
@@ -304,14 +396,14 @@ def test_a_read_token_sees_the_plan_but_cannot_apply_it(
 
 
 @pytest.mark.parametrize("policies", [{}, {"model": {"evictable": True}}])
-def test_a_lease_protects_its_workload_unless_the_policy_says_otherwise(
+def test_an_idle_workload_is_offered_unless_its_policy_pins_it(
     tmp_path: Path, servers: Callable[[], Server], policies: dict[str, Any]
 ) -> None:
     async def scenario(c: AsgiClient) -> None:
         wid, _ = await start(c, "model")
         await until_idle(c, wid)
         plan = await ask(c, "plan")
-        assert (plan["plan_id"], len(plan["kept"])) == (None, 1)
+        assert ([r["workload_id"] for r in plan["reclaim"]], plan["kept"]) == ([wid], [])
 
     serve(tmp_path, scenario, {"model": servers()}, policies=policies)
 
