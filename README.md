@@ -351,9 +351,11 @@ pools, workloads, leases and reservations, and to start, stop, renew, reserve an
 drain. The page is static and part of the package: it loads nothing from other
 hosts, and it refreshes every 3 seconds while its tab is visible.
 
-- **Overview** has a card per workload with its state (Running, Starting, Stopping,
-  Evicted, Failed), its memory and its controls. **Who uses what** draws who holds which
-  workload, which pool it takes memory from, and what it depends on.
+- **Memory** shows for each pool what is free, what takes the rest, and how that went since you
+  opened the page (up to 5 minutes, kept in the page only).
+- **Workloads** has a card for each with its state (Running, Starting, Stopping, Evicted, Failed),
+  its share of the pool and its controls. **Who uses what** draws who holds which workload,
+  which pool it takes memory from, and what it depends on. The tables below have every detail.
 - **Live figures** are real or absent. CPU and network of the host are shown on Linux. A
   workload shows what its model server reports, if you say where:
 

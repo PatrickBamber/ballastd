@@ -13,7 +13,8 @@ where do the figures come from?
 
 | Need | Used | Instead of |
 | --- | --- | --- |
-| Graph | SVG from about 150 lines of JavaScript, fixed in three columns: holders, workloads, pools | A graph library, which needs a build step or a copy in the repository |
+| Graph | SVG from about 200 lines of JavaScript, fixed in three columns: holders, workloads, pools | A graph library, which needs a build step or a copy in the repository |
+| Sparklines and rings | SVG paths; the history is only what this page has seen | A chart library |
 | Animation | CSS, off with `prefers-reduced-motion` | An animation library |
 | vLLM | `GET /metrics`, five known series read with one pattern | `prometheus-client`, which is made for the serving side |
 | Ollama | `GET /api/ps` | The `ollama` package |
