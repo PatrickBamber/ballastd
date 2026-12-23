@@ -661,6 +661,7 @@ class AcquireResponse(StrictModel):
 
 class ProfileView(StrictModel):
     name: Identifier
+    description: StrictStr | None = None
     driver: WorkloadDriver = "process"
     charges: FrozenMap[Identifier, ByteCount]
     argv: tuple[StrictStr, ...]

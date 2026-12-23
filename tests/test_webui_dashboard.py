@@ -351,7 +351,7 @@ def test_names_with_markup_stay_text(tmp_path: Path) -> None:
     owner, model, needed = "<b>owner</b>", "<script>m</script>", "<iframe>"
     result = show(
         tmp_path,
-        profiles=[profile(HOSTILE, depends_on=[needed])],
+        profiles=[profile(HOSTILE, depends_on=[needed], description=f"What {HOSTILE}")],
         status={
             "workloads": [
                 workload(
@@ -377,6 +377,7 @@ def test_names_with_markup_stay_text(tmp_path: Path) -> None:
     )
     _, page = result["seen"]
     cards, graph = (text(page["areas"][name]) for name in ("cards", "graph"))
+    assert f"What {HOSTILE}" in cards
     for value in (HOSTILE, owner, model, needed):
         assert value in cards
     for value in (HOSTILE, owner, needed):
@@ -503,6 +504,33 @@ def test_a_ring_shows_use_only_when_all_of_it_is_measured(
     assert ring["attrs"]["title"].split("%")[0].endswith(f" {percent}")
     assert ("data-measured" in ring["attrs"]) == measured
     assert ring["attrs"]["title"].endswith("measured" if measured else "as declared")
+
+
+def test_a_card_says_what_the_workload_is_only_if_that_is_known(tmp_path: Path) -> None:
+    (page,) = show(
+        tmp_path, profiles=[profile("known", description="Turns speech into text."), profile("new")]
+    )["seen"]
+    (known,), (new,) = (keyed(page, f"card:{name}", "cards") for name in ("known", "new"))
+    assert "Turns speech into text." in text(known)
+    assert not [e for e in walk(new) if e["attrs"].get("data-key") == "what"]
+
+
+@pytest.mark.parametrize(
+    ("headroom", "shown", "limit_at", "line_at"),
+    [(11, "13.00 GiB", 11.7, 46.2), (-4, "28.00 GiB", 23.7, 4.0)],
+)
+def test_the_chart_of_a_pool_shows_what_is_taken_against_the_limit(
+    tmp_path: Path, headroom: int, shown: str, limit_at: float, line_at: float
+) -> None:
+    pool = {"capacity_bytes": 24 * GIB, "headroom_bytes": headroom * GIB, "floor_bytes": 2 * GIB}
+    seen = show(tmp_path, pool=pool, steps=[["wait"], ["wait"]])["seen"]
+    (chart,) = (e for e in elements(seen[-1], "pools") if e["attrs"].get("class") == "hero-chart")
+    assert f"In use or promised {shown}" in text(chart)
+    assert "Limit 22.00 GiB" in text(chart)
+    (mark,) = (e for e in walk(chart) if e["attrs"].get("class") == "spark-mark")
+    (line,) = (e for e in walk(chart) if e["attrs"].get("class") == "spark-line")
+    assert float(mark["attrs"]["d"].split()[2]) == pytest.approx(limit_at)
+    assert float(line["attrs"]["d"].split()[2]) == pytest.approx(line_at)
 
 
 def test_a_pool_of_unknown_size_has_no_percentage(tmp_path: Path) -> None:
