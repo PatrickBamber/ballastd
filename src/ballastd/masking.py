@@ -13,8 +13,9 @@ __all__ = ["MASK", "masked"]
 MASK = "[hidden]"
 
 _WORD = (
-    r"(?:(?<![a-z0-9])(?:accesstoken|apikeys?|authorization|authtoken|bearer|credentials?|keys?"
-    r"|passphrase|passwd|passwords?|secretkey|secrets?|token)"
+    r"(?:(?:(?<![a-z0-9])|(?<=\A-[a-z]))"
+    r"(?:(?:access|api|auth|bearer|hf|refresh)[-_]?tokens?|token|apikeys?|secretkey|keys?|secrets?"
+    r"|authorization|bearer|credentials?|pass|passphrase|passwd|passwords?)"
     r"|(?-i:(?<=[A-Za-z0-9])(?:Authorization|Credentials?|Keys?|Passwords?|Secrets?|Token)))"
 )
 _NAMED_RE = re.compile(rf"{_WORD}\Z", re.IGNORECASE)
