@@ -221,7 +221,16 @@ export function workloadCards(status, profiles, activity, { startButton, activeB
     if (!active.length) {
       const ending = endings.get(name);
       return [
-        card(status.pools, `card:${name}`, profile, null, ending, null, startButton(profile), machine),
+        card(
+          status.pools,
+          `card:${name}`,
+          profile,
+          null,
+          ending,
+          null,
+          startButton(profile),
+          machine,
+        ),
       ];
     }
     return active.map((workload, index) => {

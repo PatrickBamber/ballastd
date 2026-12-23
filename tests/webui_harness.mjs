@@ -203,7 +203,9 @@ const given = scenario === "scripted" ? JSON.parse(process.argv[4]) : {};
 const replies = given.replies ?? [];
 
 const views = {
-  environments: () => ({ environments: given.environments ?? [{id: "local", name: "Local", access: world.access}] }),
+  environments: () => ({
+    environments: given.environments ?? [{ id: "local", name: "Local", access: world.access }],
+  }),
   about: () => ({
     version: "0",
     commit: null,
@@ -253,6 +255,13 @@ const reply = (status, body) => ({
 
 globalThis.fetch = async (path, { method, headers, body }) => {
   if (world.offline) throw new TypeError("offline");
+  if (method === "GET" && path.startsWith("environments/")) {
+    const [, id, route] = path.split("/");
+    const peer = given.peers?.[id];
+    const down = { error: { code: "peer_unavailable", message: "Machine unavailable." } };
+    if (!peer || peer.offline) return reply(503, down);
+    return reply(200, peer[route] ?? views[route]());
+  }
   if (method === "GET") {
     if (path === "activity" && world.activityFails) return reply(500, {});
     if (path.startsWith("workloads/")) {
@@ -338,8 +347,11 @@ const serialise = (node) =>
       };
 const control = (id) => ({ disabled: $(id).disabled, title: $(id).title });
 const areas = [
+  "choices",
   "detail-body",
   "detail-notices",
+  "environments",
+  "fleet",
   "about-facts",
   "activity",
   "alerts",
@@ -355,6 +367,7 @@ const areas = [
 const page = () => ({
   access: $("access-level").textContent,
   machine: $("machine").textContent,
+  placing: $("placement").open,
   unlockError: $("unlock-error").textContent,
   replaced: stored.get("ballastd.token") === TOKEN_B,
   areas: Object.fromEntries(areas.map((id) => [id, serialise($(id))])),
@@ -438,6 +451,20 @@ const steps = {
   async offline() {
     world.offline = true;
     await refreshTwice();
+  },
+  async choose(index) {
+    const target = $("choices").children[index];
+    $("choices").emit("click", target);
+    await settle();
+  },
+  async select(id) {
+    const target = $("environments").children.find((tab) => tab.dataset.environment === id);
+    $("environments").emit("click", target);
+    await settle();
+  },
+  async peerBecomes([id, change]) {
+    Object.assign(given.peers[id], change);
+    await answer("refresh");
   },
   async activityFails() {
     world.activityFails = true;
