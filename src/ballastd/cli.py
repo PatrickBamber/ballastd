@@ -64,6 +64,7 @@ from ballastd.config import DaemonConfig, DriverKind, load_config, windows_probl
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
 from ballastd.hostsetup import detected_config, render_config
+from ballastd.links import link
 from ballastd.transientscope import new_unit, scope_prefix, wait_for_scope
 
 if TYPE_CHECKING:
@@ -292,6 +293,9 @@ def _load_config_or_exit(path: Path, *, as_json: bool = False) -> DaemonConfig:
 @click.version_option(__version__, prog_name="ballast")
 def main() -> None:
     """Coordinate memory-heavy local AI workloads."""
+
+
+main.add_command(link)
 
 
 # -- serve -----------------------------------------------------------------------------

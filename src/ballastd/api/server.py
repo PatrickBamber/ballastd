@@ -28,6 +28,7 @@ import errno
 import json
 import logging
 import os
+import platform
 import re
 import socket
 import stat
@@ -56,6 +57,8 @@ from ballastd.api.auth import (
     browser_refusal,
     ensure_bind_allowed,
 )
+from ballastd.api.environments import Environments
+from ballastd.api.placement import register_placement
 from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings, build_components
 from ballastd.api.schemas import (
     AcquireRequest,
@@ -97,6 +100,7 @@ from ballastd.errors import (
     UnknownReservation,
     UnknownWorkload,
 )
+from ballastd.links import Links
 from ballastd.mcp.server import (
     FORBIDDEN,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -226,9 +230,21 @@ def resolve_scopes(auth: AuthConfig, authorization: str | None) -> frozenset[Sco
     return scopes
 
 
+def _scopes(request: Request) -> frozenset[Scope] | None:
+    linked: frozenset[Scope] | None = request.scope.get("link_scopes")
+    if linked is not None:
+        return linked
+    return resolve_scopes(_auth(request), request.headers.get("authorization"))
+
+
+def _access(request: Request) -> str:
+    scopes = _scopes(request)
+    return "control" if scopes is None or Scope.MUTATE in scopes else "read"
+
+
 def _require(scope: Scope) -> Callable[[Request], Awaitable[None]]:
     async def dependency(request: Request) -> None:
-        scopes = resolve_scopes(_auth(request), request.headers.get("authorization"))
+        scopes = _scopes(request)
         if scopes is not None and scope not in scopes:
             hint = (
                 ": this token is read-only. Use a control token (mutate scope) instead"
@@ -264,7 +280,12 @@ class AuthGate:
         self.open_paths = open_paths
 
     async def __call__(self, scope: AsgiScope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and self.auth.enabled and scope["path"] not in self.open_paths:
+        if (
+            scope["type"] == "http"
+            and "link_scopes" not in scope
+            and self.auth.enabled
+            and scope["path"] not in self.open_paths
+        ):
             try:
                 resolve_scopes(self.auth, Headers(scope=scope).get("authorization"))
             except ApiError as exc:
@@ -410,6 +431,15 @@ def _optimise_routes(app: FastAPI) -> None:
         return _json(await _service(request).optimise_apply(body.plan_id))
 
 
+def _open_links(directory: Path) -> Links | None:
+    """Linked machines are an extra: without them, this one is managed all the same."""
+    try:
+        return Links(directory)
+    except OSError as exc:
+        logging.getLogger(__name__).warning("linked machines are off: %s", exc)
+        return None
+
+
 def create_app(
     settings: ServerSettings,
     *,
@@ -419,12 +449,22 @@ def create_app(
     ensure_bind_allowed(settings.host if settings.tcp else "127.0.0.1", settings.auth)
     runtime = DaemonRuntime(settings, components_factory)
     service = BallastService(runtime)
+    directory = settings.config.api.links_dir
+    links = _open_links(Path(directory)) if directory is not None else None
+    if links:
+        runtime.on_shutdown.append(links.begin_shutdown)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await runtime.start()
         try:
-            yield
+            if links:
+                await links.start(environments.dispatch)
+            try:
+                yield
+            finally:
+                if links:
+                    await links.close()
         finally:
             await runtime.stop()
 
@@ -435,6 +475,11 @@ def create_app(
         docs_url=None,
         redoc_url=None,
     )
+    environments = Environments(
+        app, settings.config.daemon.display_name or platform.node() or "Local", links
+    )
+    environments.install(_access)
+    register_placement(app, environments.members, environments.request)
     app.state.auth = settings.auth
     app.state.runtime = runtime
     app.state.service = service
@@ -445,7 +490,12 @@ def create_app(
         allowed_origins=settings.config.api.origins,
     )
     install_error_handlers(app)
-    _install_extras(app, settings.auth)
+    _install_extras(app)
+    _install_routes(app, service, settings.auth)
+    return app
+
+
+def _install_routes(app: FastAPI, service: BallastService, auth: AuthConfig) -> None:
     mcp = McpServer(_local_backend(service))
 
     @app.exception_handler(RequestValidationError)
@@ -494,6 +544,10 @@ def create_app(
 
     @app.post("/leases")
     async def acquire(body: AcquireRequest, _: Mutate, request: Request) -> JSONResponse:
+        if body.placement_group is not None:
+            spec = _service(request).runtime.orchestrator.spec(body.workload)
+            if spec.placement_group != body.placement_group:
+                raise ApiError(409, "placement_changed", "Profile changed. Request a new plan.")
         result = await _service(request).acquire(
             body.workload,
             body.owner,
@@ -572,19 +626,17 @@ def create_app(
 
     @app.api_route("/mcp", methods=["GET", "POST", "DELETE"], include_in_schema=False)
     async def mcp_route(request: Request) -> Response:
-        return await mcp_endpoint(request, mcp, settings.auth)
-
-    return app
+        return await mcp_endpoint(request, mcp, auth)
 
 
-def _install_extras(app: FastAPI, auth: AuthConfig) -> None:
+def _install_extras(app: FastAPI) -> None:
     """The web GUI, the reads that only it needs, and ``ballast optimise``."""
     install_ui(app)
     _optimise_routes(app)
 
     @app.get("/about")
     async def about(_: Read, request: Request) -> JSONResponse:
-        scopes = resolve_scopes(auth, request.headers.get("authorization"))
+        scopes = _scopes(request)
         return _json(_service(request).about(scopes))
 
     @app.get("/workloads/{workload_id}")

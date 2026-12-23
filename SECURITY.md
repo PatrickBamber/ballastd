@@ -27,6 +27,20 @@ them are treated as security bugs:
 - **Metrics:** the daemon asks a model server for figures only at the configured `http://`
   address on a loopback host, without credentials, redirects or proxies, and with limits on
   time and size. `GET /about` and `GET /activity` need a token like every other route.
+- **Linked machines** (off unless `[api] links_dir` is set and `ballast link listen` was run): a
+  separate TLS 1.3 listener that speaks nothing but the link protocol. It hears a client without an
+  approved certificate only while an invitation is open, for at most 8 KiB and 5 seconds, and
+  then only to redeem it. Every request is checked against the grant on disk and a fixed list of
+  operations. The keys are files of the user only (on Windows: inside the user's profile). Connections that
+  have not proven who they are count against small limits per host and in total, apart from those of approved
+  dashboards. When all is full, the host with the most connections gives way. A flood from many addresses could still
+  delay a dashboard, so listen on a LAN or VPN address, not on the
+  internet. What to know before you grant control:
+  - A dashboard machine that is taken over can use the links it has. On one without tokens, every local
+    process can use them too, just as it can change that machine's own workloads.
+  - A linked machine describes itself, so it could claim room or a running copy to be recommended. You
+    always see its name and confirm.
+  - Revoking ends access for every later request. A change that has begun runs to its end.
 - **Tray icon:** `ballast tray` only sends requests, with the tokens every client uses, and
   listens on nothing. It never shows or logs a token, puts none in its start-at-login entry,
   and stops, evicts or drains only after a confirmation.
