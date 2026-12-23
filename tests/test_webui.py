@@ -124,7 +124,7 @@ def test_page_is_self_contained_and_has_nothing_the_policy_blocks(tmp_path: Path
         scan.feed(page.text)
         assert scan.inline == []
         targets = {str(page.url.join(reference).path) for reference in scan.references}
-        by_script = {"dom.js", "charts.js", "visual.js", "status-green.png", "status-red.png"}
+        by_script = {"dom.js", "charts.js", "visual.js"}
         assert targets == {f"/ui/assets/{name}" for name in ASSETS.keys() - by_script}
         for link in scan.links:
             assert (link["href"] or "").startswith("https://github.com/PatrickBamber/ballastd")
@@ -347,6 +347,10 @@ def run_script(tmp_path: Path, scenario: str, *args: str) -> dict[str, Any]:
     return result
 
 
+def names(dialog: dict[str, Any]) -> list[str]:
+    return [item[0] for group in dialog["groups"] for item in group["items"]]
+
+
 @pytest.mark.skipif(NODE is None, reason="needs Node.js to run the GUI script")
 class TestScript:
     @pytest.mark.parametrize(
@@ -381,9 +385,9 @@ class TestScript:
     def test_changed_victims_are_confirmed_again(self, tmp_path: Path) -> None:
         result = run_script(tmp_path, "victims_appear_after_plan")
         assert result["first"]["open"]
-        assert result["first"]["items"] == ["small-1"]
+        assert names(result["first"]) == ["small-1"]
         assert result["second"]["open"]
-        assert result["second"]["items"] == ["small-2"]
+        assert names(result["second"]) == ["small-2"]
         approvals = [
             c["body"]["approved_victims"] for c in result["calls"] if c["path"] == "leases"
         ]

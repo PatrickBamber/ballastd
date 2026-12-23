@@ -206,8 +206,13 @@ def test_stopping_warns_about_the_dependants(
     )
     _, asked, done = result["seen"]
     assert asked["dialog"]["open"]
-    assert "depends on it" in asked["dialog"]["text"]
-    assert asked["dialog"]["items"] == ["app-1, held by app-owner", "gone-1"]
+    assert asked["dialog"]["groups"] == [
+        {
+            "tone": "keep",
+            "heading": "Keeps running, but may stop working (2)",
+            "items": [["app-1", "held by app-owner"], ["gone-1"]],
+        }
+    ]
     assert done["dialog"]["open"] is False
     sent = [(call["method"], call["path"]) for call in result["calls"]]
     assert sent == ([(method, path)] if answer == "confirm-ok" else [])
@@ -223,8 +228,7 @@ def test_stopping_what_nothing_uses_has_no_warning(tmp_path: Path, action: str) 
     )
     asked = result["seen"][-1]["dialog"]
     assert asked["open"]
-    assert "depends on" not in asked["text"]
-    assert asked["items"] == []
+    assert asked["groups"] == []
 
 
 def test_a_start_that_evicts_says_who_uses_the_victim(tmp_path: Path) -> None:
@@ -236,9 +240,13 @@ def test_a_start_that_evicts_says_who_uses_the_victim(tmp_path: Path) -> None:
         replies=[[200, plan]],
         steps=[["press", "start:big"]],
     )
-    assert result["seen"][-1]["dialog"]["items"] == [
-        "db-1, held by db-owner",
-        "Still using them afterwards: app-1",
+    assert result["seen"][-1]["dialog"]["groups"] == [
+        {"tone": "stop", "heading": "Will stop (1)", "items": [["db-1", "held by db-owner"]]},
+        {
+            "tone": "keep",
+            "heading": "Keeps running, but may stop working (1)",
+            "items": [["app-1"]],
+        },
     ]
 
 
@@ -375,7 +383,7 @@ def test_names_with_markup_stay_text(tmp_path: Path) -> None:
         assert value in graph
     assert HOSTILE in text(page["areas"]["workloads"])
     assert HOSTILE in page["dialog"]["text"]
-    assert page["dialog"]["items"] == ["<svg onload=a()>"]
+    assert page["dialog"]["groups"][0]["items"] == [["<svg onload=a()>"]]
     for element in elements(page):
         assert element["tag"] not in {"IMG", "SCRIPT", "IFRAME", "B"}
         assert not [name for name in element["attrs"] if name.startswith("on")]
@@ -419,14 +427,14 @@ def test_the_logo_follows_the_rules_of_the_tray(
     (page,) = show(tmp_path, pool=pool, ready=None if ready else NOT_READY)["seen"]
     tray = Snapshot.judge(tray_status(headroom, capacity), Readiness(ready=ready))
     assert _COLOURS[tray.health] == colour
-    assert page["logo"]["src"] == page["favicon"] == f"ui/assets/status-{colour}.png"
-    assert page["logo"]["alt"]
+    assert page["logos"] == [colour]
+    assert page["favicon"] == f"ui/assets/status-{colour}.png"
 
 
 def test_the_logo_turns_red_when_the_daemon_stops_answering(tmp_path: Path) -> None:
     before, after = show(tmp_path, steps=[["offline", ""]])["seen"]
-    assert before["logo"]["src"] == "ui/assets/status-green.png"
-    assert after["logo"]["src"] == after["favicon"] == "ui/assets/status-red.png"
+    assert before["logos"] == ["green"]
+    assert after["logos"] == ["red"]
 
 
 def test_the_graph_has_an_edge_per_dependency_and_names_a_missing_one(tmp_path: Path) -> None:
@@ -450,3 +458,38 @@ def test_the_graph_has_an_edge_per_dependency_and_names_a_missing_one(tmp_path: 
     (running,) = keyed(page, "workload:db-1", "graph")
     assert running["attrs"]["data-state"] == "running"
     assert "Not running" not in text(running)
+
+
+def test_a_phone_gets_the_same_graph_in_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    given: dict[str, Any] = {
+        "profiles": [profile("app", depends_on=["db"]), profile("db")],
+        "status": {"workloads": [workload("app"), workload("db")]},
+    }
+    drawn = {}
+    for phone in ("0", "1"):
+        monkeypatch.setenv("PHONE", phone)
+        (page,) = show(tmp_path, **given)["seen"]
+        drawn[phone] = {
+            e["attrs"]["data-key"] for e in elements(page, "graph") if e["tag"].upper() == "G"
+        }
+    (picture,) = keyed(page, "layers", "graph")
+    assert int(picture["attrs"]["viewBox"].split()[2]) < 390
+    assert drawn["0"] == drawn["1"] != set()
+
+
+def test_a_ring_tells_measured_from_declared_memory(tmp_path: Path) -> None:
+    (page,) = show(
+        tmp_path,
+        profiles=[profile("db"), profile("app")],
+        status={"workloads": [workload("db", usage={"host": GIB}), workload("app")]},
+    )["seen"]
+    measured, declared = (
+        next(e for e in walk(keyed(page, f"card:{name}")[0]) if e["attrs"].get("class") == "ring")
+        for name in ("db", "app")
+    )
+    assert measured["attrs"]["data-measured"] == "true"
+    assert "as declared" not in measured["attrs"]["title"]
+    assert "data-measured" not in declared["attrs"]
+    assert declared["attrs"]["title"].endswith(", as declared")

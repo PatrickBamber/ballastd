@@ -159,6 +159,10 @@ globalThis.document = {
   createElementNS: (_, tag) => new FakeElement(tag),
   addEventListener() {},
 };
+globalThis.matchMedia = () => ({ matches: process.env.PHONE === "1" });
+for (const colour of ["green", "amber", "red"]) {
+  $(`logo-${colour}`).setAttribute("src", `ui/assets/status-${colour}.png`);
+}
 globalThis.sessionStorage = {
   getItem: (key) => stored.get(key) ?? null,
   setItem: (key, value) => stored.set(key, value),
@@ -281,7 +285,11 @@ const press = async (key) => {
 const dialog = () => ({
   open: $("confirm").open,
   text: $("confirm-text").textContent,
-  items: $("confirm-items").children.map((item) => item.textContent),
+  groups: $("confirm-items").children.map((group) => ({
+    tone: group.getAttribute("data-tone"),
+    heading: group.children[0].textContent,
+    items: group.children[1].children.map((item) => item.children.map((part) => part.textContent)),
+  })),
 });
 const answer = async (id) => {
   $(id).emit("click");
@@ -329,7 +337,7 @@ const page = () => ({
   banner: { hidden: $("read-only").hidden, text: $("read-only").textContent },
   drain: control("drain"),
   reserve: control("reserve-submit"),
-  logo: { src: $("logo").getAttribute("src"), alt: $("logo").getAttribute("alt") },
+  logos: ["green", "amber", "red"].filter((colour) => !$(`logo-${colour}`).hidden),
   favicon: $("favicon").getAttribute("href"),
   dialog: dialog(),
 });
