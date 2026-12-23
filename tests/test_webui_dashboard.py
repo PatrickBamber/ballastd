@@ -515,19 +515,22 @@ def test_a_card_says_what_the_workload_is_only_if_that_is_known(tmp_path: Path) 
     assert not [e for e in walk(new) if e["attrs"].get("data-key") == "what"]
 
 
-def test_the_chart_of_a_pool_shows_what_is_taken_below_the_limit(tmp_path: Path) -> None:
-    pool = {"capacity_bytes": 24 * GIB, "headroom_bytes": 11 * GIB, "floor_bytes": 2 * GIB}
+@pytest.mark.parametrize(
+    ("headroom", "shown", "limit_at", "line_at"),
+    [(11, "13.00 GiB", 11.7, 46.2), (-4, "28.00 GiB", 23.7, 4.0)],
+)
+def test_the_chart_of_a_pool_shows_what_is_taken_against_the_limit(
+    tmp_path: Path, headroom: int, shown: str, limit_at: float, line_at: float
+) -> None:
+    pool = {"capacity_bytes": 24 * GIB, "headroom_bytes": headroom * GIB, "floor_bytes": 2 * GIB}
     seen = show(tmp_path, pool=pool, steps=[["wait"], ["wait"]])["seen"]
     (chart,) = (e for e in elements(seen[-1], "pools") if e["attrs"].get("class") == "hero-chart")
-    assert "Taken 13.00 GiB" in text(chart)
+    assert f"In use or promised {shown}" in text(chart)
     assert "Limit 22.00 GiB" in text(chart)
     (mark,) = (e for e in walk(chart) if e["attrs"].get("class") == "spark-mark")
     (line,) = (e for e in walk(chart) if e["attrs"].get("class") == "spark-line")
-    height = {
-        "limit": float(mark["attrs"]["d"].split()[2]),
-        "taken": float(line["attrs"]["d"].split()[2]),
-    }
-    assert height == {"limit": pytest.approx(11.7), "taken": pytest.approx(46.2)}
+    assert float(mark["attrs"]["d"].split()[2]) == pytest.approx(limit_at)
+    assert float(line["attrs"]["d"].split()[2]) == pytest.approx(line_at)
 
 
 def test_a_pool_of_unknown_size_has_no_percentage(tmp_path: Path) -> None:

@@ -475,8 +475,8 @@ def demo(port: int | None) -> None:
     from ballastd.demo import (  # noqa: PLC0415
         DEMO_HOST,
         DEMO_PORT,
+        ExampleModel,
         demo_config,
-        example_metrics,
         load_initial,
     )
 
@@ -498,10 +498,11 @@ def demo(port: int | None) -> None:
     configure_daemon_logging("error", audit=False)
     with tempfile.TemporaryDirectory(prefix="ballastd-demo-", ignore_cleanup_errors=True) as work:
         settings = ServerSettings(
-            config=demo_config(Path(work), example_metrics()),
+            config=demo_config(Path(work)),
             driver="fake",
             host=DEMO_HOST,
             port=port,
+            read_metrics=ExampleModel().read,
         )
         try:
             ok = run_server(create_app(settings), settings, log_level="error", on_started=started)

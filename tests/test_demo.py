@@ -15,6 +15,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import suppress
+from itertools import pairwise
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -22,8 +23,8 @@ import pytest
 
 from ballastd.cli import EXIT_UNAVAILABLE
 from ballastd.client import BallastClient, DaemonUnreachable
-from ballastd.demo import DEMO_HOST, DEMO_PORT, INITIAL, demo_config, example_metrics
-from ballastd.metrics import VllmReading, read_metrics
+from ballastd.demo import DEMO_HOST, DEMO_PORT, INITIAL, ExampleModel, demo_config
+from ballastd.metrics import tokens_since
 from ballastd.tray.model import Health
 from ballastd.tray.session import connect
 
@@ -47,23 +48,16 @@ def test_every_demo_workload_says_what_it_is(tmp_path: Path) -> None:
     assert all(spec.description for spec in demo_config(tmp_path).workloads)
 
 
-def test_the_example_model_reports_like_a_real_server(tmp_path: Path) -> None:
-    url = example_metrics()
-    assert url.startswith("http://127.0.0.1:")
-    (source,) = [w.metrics for w in demo_config(tmp_path, url).workloads if w.metrics]
-    assert (source.kind, source.url) == ("vllm", url)
-
-    def tokens() -> float:
-        reading = read_metrics(source, 5)
-        assert isinstance(reading, VllmReading)
-        assert reading.running == 1
-        assert reading.waiting == 0
-        assert reading.generated_tokens is not None
-        return reading.generated_tokens
-
-    before = tokens()
-    time.sleep(0.2)
-    assert tokens() > before
+def test_the_example_model_answers_at_a_plausible_speed(tmp_path: Path) -> None:
+    now = 0.0
+    model = ExampleModel(lambda: now)
+    (source,) = [w.metrics for w in demo_config(tmp_path).workloads if w.metrics]
+    readings = []
+    for now in range(0, 60, 5):  # noqa: B007
+        readings.append(model.read(source, 1))
+    speeds = [tokens_since(a, b, "generated") for a, b in pairwise(readings)]
+    assert all(s is not None and 30 * 5 < s < 55 * 5 for s in speeds)
+    assert len(set(speeds)) > 3
 
 
 @pytest.mark.skipif(not (ROOT / "docs" / "DEMO.md").is_file(), reason="docs/DEMO.md not written")
@@ -155,6 +149,14 @@ def test_a_demo_runs_and_leaves_nothing_behind(
     client.call("POST", "/leases", {"workload": "flux-schnell", "owner": "artist"})
     assert session.snapshot().health is Health.LOW
     assert client.call("POST", "/plan", {"workload": "qwen3-32b"})["victims"]
+
+    def speed() -> float | None:
+        (llama,) = client.call("GET", "/activity")["workloads"]
+        assert llama["workload_id"].startswith("llama-3.1-8b")
+        found: float | None = llama["generated_tokens_per_s"]
+        return found
+
+    wait_for(lambda: (speed() or 0) > 0, process)
 
     seen = ""
     for path in ("/status", "/profiles", "/ready", "/ui"):
