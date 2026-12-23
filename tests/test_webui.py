@@ -138,7 +138,7 @@ def test_page_is_self_contained_and_has_nothing_the_policy_blocks(tmp_path: Path
         assert all(client.get(target).status_code == 200 for target in targets)
     for name in (*SCRIPTS, "style.css"):
         text = web_text(name).replace('"http://www.w3.org/2000/svg"', "")
-        text = text.replace('"url(#arrow)"', "")
+        text = text.replace("`url(#arrow-${kind})`", "")
         assert re.search(r"https?://|@import|url\(", text) is None
 
 

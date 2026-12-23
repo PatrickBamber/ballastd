@@ -564,10 +564,9 @@ def optimising(tmp_path: Path, access: str, plan: Any, *steps: Any, reply: Any =
 def test_each_card_says_whether_it_is_used(tmp_path: Path) -> None:
     page = optimising(tmp_path, "control", OPTIMISE_PLAN)["seen"][0]
     uses = {e["attrs"]["data-use"]: e for e in elements(page, "cards") if "data-use" in e["attrs"]}
-    assert text(uses["idle"]) == "Idlelast used 32 min 0 s ago"
+    assert text(uses["idle"]) == "Idlelast used 32 min 0 s agoOptimise can free its memory"
     assert text(uses["in_use"]) == "In uselast used 2 s ago"
-    assert text(uses["unknown"]) == "Use not known"
-    assert uses["unknown"]["attrs"]["title"] == "it reports no figures"
+    assert text(uses["unknown"]) == "Use not knownit reports no figures"
     assert page["optimise"]["text"] == "Optimise (1 idle)"
 
 
@@ -583,7 +582,7 @@ def test_optimise_shows_the_plan_and_applies_only_what_was_approved(
             "tone": "stop",
             "heading": "Will be evicted (1)",
             "items": [
-                ["db-1", "idle for 32 min 0 s, frees 20.00 GiB of unified, held by db-owner"]
+                ["db-1", "idle for 32 min 0 s, held by db-owner", "frees 20.00 GiB of unified"]
             ],
         },
         {
@@ -618,6 +617,18 @@ def test_a_plan_that_cannot_be_applied_is_only_shown(
     assert before["optimise"]["disabled"] is False
     assert (asked["dialog"]["title"], asked["dialog"]["action"]) == (title, None)
     assert [call["path"] for call in result["calls"]] == ["optimise/plan"]
+
+
+def test_a_partly_failed_optimise_says_everything(tmp_path: Path) -> None:
+    reply = {
+        "stopped": ["db-1"],
+        "skipped": [{"workload_id": "app-1", "reason": "in use"}],
+        "failed": [{"workload_id": "other-1", "reason": "unproven"}],
+    }
+    result = optimising(tmp_path, "control", OPTIMISE_PLAN, ["click", "confirm-ok"], reply=reply)
+    shown = text(result["seen"][-1]["areas"]["notices"])
+    for expected in ("Evicted db-1.", "app-1: in use", "other-1: unproven"):
+        assert expected in shown
 
 
 @pytest.mark.parametrize("outcome", ["skipped", "failed"])
@@ -674,13 +685,14 @@ def test_the_drain_dialog_lists_what_is_held_now(tmp_path: Path) -> None:
     ]
 
 
-@pytest.mark.parametrize("change", ["leases", "reservations"])
-def test_a_drain_is_refused_if_something_changed_since_the_dialog(
-    tmp_path: Path, change: str
-) -> None:
-    steps = [["click", "drain"], ["statusBecomes", {change: []}], ["click", "confirm-ok"]]
-    result = show(tmp_path, **busy_daemon("control"), steps=steps)
-    assert result["calls"] == []
+def test_a_drain_sends_what_was_approved_and_says_if_there_is_more(tmp_path: Path) -> None:
+    error = {"code": "drain_not_approved", "message": "x", "details": []}
+    steps = [["click", "drain"], ["statusBecomes", {"leases": []}], ["click", "confirm-ok"]]
+    result = show(
+        tmp_path, **busy_daemon("control"), replies=[[409, {"error": error}]], steps=steps
+    )
+    (call,) = result["calls"]
+    assert call["body"] == {"close": False, "approved": ["lease-db-1", "rsv-1"]}
     assert "Nothing was drained" in text(result["seen"][-1]["areas"]["notices"])
 
 
@@ -721,3 +733,48 @@ def test_the_history_ends_with_the_session(tmp_path: Path) -> None:
     before, after = show(tmp_path, steps=[["click", "clear-token"]])["seen"]
     assert lines(before)
     assert lines(after) == []
+
+
+def test_the_summary_adds_up_what_is_known(tmp_path: Path) -> None:
+    activity = {
+        "host": NO_HOST,
+        "workloads": [
+            figures(generated_tokens_per_s=40.0, requests_running=2, requests_waiting=1),
+            figures(workload_id="app-1", generated_tokens_per_s=8.5, requests_running=1),
+        ],
+    }
+    (page,) = show(
+        tmp_path,
+        profiles=[profile("db"), profile("app"), profile("other")],
+        pool={"headroom_bytes": 16 * GIB},
+        status={"workloads": [workload("db"), workload("app", "starting")]},
+        activity=activity,
+    )["seen"]
+    shown = {name: text(keyed(page, name, "summary")[0]) for name in SUMMARY}
+    assert "16.00" in shown["headroom"]
+    assert "25% free" in shown["headroom"]
+    assert "1 running" in shown["loaded"]
+    assert "1 starting" in shown["loaded"]
+    assert "Healthy" in shown["health"]
+    assert "48.5" in shown["throughput"]
+    assert "3 requests running" in shown["throughput"]
+
+
+SUMMARY = ("headroom", "loaded", "health", "throughput")
+
+
+def test_the_summary_leaves_out_what_is_not_measured(tmp_path: Path) -> None:
+    (page,) = show(tmp_path, pool={"headroom_bytes": None, "capacity_bytes": None})["seen"]
+    assert keyed(page, "throughput", "summary") == []
+    (headroom,) = keyed(page, "headroom", "summary")
+    assert "not measured" in text(headroom)
+    assert "%" not in text(headroom)
+    (health,) = keyed(page, "health", "summary")
+    assert "Low on memory" in text(health)
+
+
+def test_the_summary_counts_the_alerts(tmp_path: Path) -> None:
+    (page,) = show(tmp_path, ready=NOT_READY)["seen"]
+    (health,) = keyed(page, "health", "summary")
+    assert "1 alert" in text(health)
+    assert "recovering" in text(health)

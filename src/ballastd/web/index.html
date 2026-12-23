@@ -29,12 +29,20 @@
         <svg id="logo" class="mark" role="img" aria-label="Starting"><use href="#mark" /></svg>
         <svg class="wordmark" role="img" aria-label="ballastd"><use href="#wordmark" /></svg>
       </h1>
+      <span id="version" class="pill quiet"></span>
+      <span id="example" class="pill" hidden>Example data</span>
       <div class="controls">
         <p id="connection" class="connection" data-state="connecting" role="status">Connecting</p>
         <span id="age" class="soft age"></span>
         <button type="button" id="refresh">Refresh</button>
         <button type="button" id="clear-token" hidden>Clear Token</button>
-        <button type="button" id="about-open">About &amp; settings</button>
+        <button
+          type="button"
+          id="about-open"
+          class="square"
+          aria-label="About &amp; settings"
+          title="About &amp; settings"
+        ></button>
       </div>
     </header>
 
@@ -88,29 +96,29 @@
     <div id="readout" class="readout" aria-hidden="true" hidden></div>
 
     <main id="main" hidden>
-      <p id="read-only" class="alert" data-level="info" hidden></p>
+      <div id="summary" class="summary"></div>
       <div id="alerts" class="alerts"></div>
 
       <section aria-labelledby="pools-title">
-        <header class="section-head"><h2 id="pools-title">Memory</h2></header>
+        <header class="section-head"><h2 id="pools-title">Memory pools</h2></header>
         <div id="pools" class="pools"></div>
       </section>
-
-      <section id="activity" class="tiles" aria-label="Activity of this machine"></section>
 
       <section aria-labelledby="overview-title">
         <header class="section-head">
           <h2 id="overview-title">Workloads</h2>
-          <div class="section-actions">
-            <button type="button" id="optimise" class="primary">Optimise</button>
-            <button type="button" id="drain" class="danger">Drain pool (stop new work)</button>
-          </div>
         </header>
+        <div class="control-bar">
+          <span id="access" class="label"></span>
+          <button type="button" id="optimise" class="primary">Optimise</button>
+          <button type="button" id="drain" class="danger">Drain pool (stop new work)</button>
+          <p id="read-only" class="bubble" role="note" hidden></p>
+        </div>
         <div id="cards" class="cards"></div>
       </section>
 
-      <section class="panel" aria-labelledby="graph-title">
-        <header class="panel-head">
+      <section aria-labelledby="graph-title">
+        <header class="section-head">
           <h2 id="graph-title">Who uses what</h2>
           <ul class="legend">
             <li><span class="line line-lease"></span><span class="soft">Holds a lease</span></li>
@@ -118,122 +126,137 @@
             <li><span class="line line-depends"></span><span class="soft">Depends on</span></li>
           </ul>
         </header>
-        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="graph-title">
+        <div class="panel table-wrap" tabindex="0" role="region" aria-labelledby="graph-title">
           <div id="graph" class="graph"></div>
         </div>
       </section>
 
-      <details class="panel">
-        <summary>
-          <h2 id="workloads-title">Workload table</h2>
-          <span id="workloads-count" class="count"></span>
-        </summary>
-        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="workloads-title">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Workload</th>
-                <th scope="col">State</th>
-                <th scope="col">Driver</th>
-                <th scope="col" class="num">Declared memory</th>
-                <th scope="col" class="num">Observed memory</th>
-                <th scope="col" class="actions-head">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="workloads"></tbody>
-          </table>
-        </div>
-      </details>
+      <section id="activity-section" aria-labelledby="activity-title">
+        <header class="section-head"><h2 id="activity-title">This machine, live</h2></header>
+        <div id="activity" class="tiles"></div>
+      </section>
 
-      <details class="panel">
-        <summary>
-          <h2 id="leases-title">Leases</h2>
-          <span id="leases-count" class="count"></span>
-        </summary>
-        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="leases-title">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Lease</th>
-                <th scope="col">Workload</th>
-                <th scope="col">Held by</th>
-                <th scope="col">Expires</th>
-                <th scope="col" class="actions-head">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="leases"></tbody>
-          </table>
-        </div>
-      </details>
+      <section aria-labelledby="tables-title">
+        <header class="section-head"><h2 id="tables-title">Detailed tables</h2></header>
+        <div class="stack">
+          <details class="panel">
+            <summary>
+              <h3 id="workloads-title">Workload table</h3>
+              <span id="workloads-count" class="count"></span>
+            </summary>
+            <div class="table-wrap" tabindex="0" role="region" aria-labelledby="workloads-title">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Workload</th>
+                    <th scope="col">State</th>
+                    <th scope="col">Driver</th>
+                    <th scope="col" class="num">Declared memory</th>
+                    <th scope="col" class="num">Observed memory</th>
+                    <th scope="col" class="actions-head">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="workloads"></tbody>
+              </table>
+            </div>
+          </details>
 
-      <details class="panel">
-        <summary>
-          <h2 id="reservations-title">Reservations</h2>
-          <span id="reservations-count" class="count"></span>
-        </summary>
-        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="reservations-title">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Reservation</th>
-                <th scope="col">Pool</th>
-                <th scope="col">Held by</th>
-                <th scope="col" class="num">Requested</th>
-                <th scope="col" class="num">Still held</th>
-                <th scope="col">Expires</th>
-                <th scope="col" class="actions-head">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="reservations"></tbody>
-          </table>
+          <details class="panel">
+            <summary>
+              <h3 id="leases-title">Leases</h3>
+              <span id="leases-count" class="count"></span>
+            </summary>
+            <div class="table-wrap" tabindex="0" role="region" aria-labelledby="leases-title">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Lease</th>
+                    <th scope="col">Workload</th>
+                    <th scope="col">Held by</th>
+                    <th scope="col">Expires</th>
+                    <th scope="col" class="actions-head">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="leases"></tbody>
+              </table>
+            </div>
+          </details>
+
+          <details class="panel">
+            <summary>
+              <h3 id="reservations-title">Reservations</h3>
+              <span id="reservations-count" class="count"></span>
+            </summary>
+            <div class="table-wrap" tabindex="0" role="region" aria-labelledby="reservations-title">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Reservation</th>
+                    <th scope="col">Pool</th>
+                    <th scope="col">Held by</th>
+                    <th scope="col" class="num">Requested</th>
+                    <th scope="col" class="num">Still held</th>
+                    <th scope="col">Expires</th>
+                    <th scope="col" class="actions-head">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="reservations"></tbody>
+              </table>
+            </div>
+            <form
+              id="reserve-form"
+              class="reserve"
+              autocomplete="off"
+              aria-labelledby="reserve-title"
+            >
+              <h4 id="reserve-title">New reservation</h4>
+              <div class="fields">
+                <label
+                  >Pool
+                  <select id="reserve-pool" required></select
+                ></label>
+                <label>
+                  Size (GiB)
+                  <input type="number" id="reserve-size" min="0.01" step="any" required />
+                </label>
+                <label>
+                  Lasts (minutes)
+                  <input
+                    type="number"
+                    id="reserve-minutes"
+                    min="1"
+                    max="1440"
+                    step="any"
+                    value="60"
+                    required
+                  />
+                </label>
+                <label>
+                  Held by
+                  <input
+                    type="text"
+                    id="reserve-owner"
+                    value="web-ui"
+                    maxlength="63"
+                    pattern="[a-z0-9][a-z0-9._:\-]*"
+                    title="Lowercase letters, digits, dot, underscore, colon and dash"
+                    required
+                  />
+                </label>
+                <label>
+                  What it is for (optional)
+                  <input type="text" id="reserve-label" maxlength="200" />
+                </label>
+                <button type="submit" id="reserve-submit" class="primary">Reserve</button>
+              </div>
+              <label class="toggle">
+                <input type="checkbox" id="reserve-evict" />
+                Stop lower-priority workloads if there is not enough room
+              </label>
+            </form>
+          </details>
         </div>
-        <form id="reserve-form" class="reserve" autocomplete="off" aria-labelledby="reserve-title">
-          <h3 id="reserve-title">New reservation</h3>
-          <div class="fields">
-            <label
-              >Pool
-              <select id="reserve-pool" required></select
-            ></label>
-            <label>
-              Size (GiB)
-              <input type="number" id="reserve-size" min="0.01" step="any" required />
-            </label>
-            <label>
-              Lasts (minutes)
-              <input
-                type="number"
-                id="reserve-minutes"
-                min="1"
-                max="1440"
-                step="any"
-                value="60"
-                required
-              />
-            </label>
-            <label>
-              Held by
-              <input
-                type="text"
-                id="reserve-owner"
-                value="web-ui"
-                maxlength="63"
-                pattern="[a-z0-9][a-z0-9._:\-]*"
-                title="Lowercase letters, digits, dot, underscore, colon and dash"
-                required
-              />
-            </label>
-            <label>
-              What it is for (optional)
-              <input type="text" id="reserve-label" maxlength="200" />
-            </label>
-            <button type="submit" id="reserve-submit" class="primary">Reserve</button>
-          </div>
-          <label class="toggle">
-            <input type="checkbox" id="reserve-evict" />
-            Stop lower-priority workloads if there is not enough room
-          </label>
-        </form>
-      </details>
+      </section>
     </main>
 
     <dialog id="confirm" aria-labelledby="confirm-title">

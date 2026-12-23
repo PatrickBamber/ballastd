@@ -18,7 +18,7 @@ import re
 import socket
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -34,7 +34,13 @@ _MAX_MODELS = 32
 _MAX_NAME = 120
 _OK_RE = re.compile(rb"HTTP/1\.[01] 200(?: |$)")
 _LENGTH_RE = re.compile(rb"(?i)\r\ncontent-length:[ \t]*([^\r\n]*)")
-_SAMPLE_RE = re.compile(r"(vllm:[a-z_]+)(?:\{.*\})? ([^ ]+)(?: [0-9]+)?")
+_SAMPLE_RE = re.compile(
+    r"([a-z_]+:?[a-z_]*)[ \t]*(?:\{(.*)\})?[ \t]+([^ \t]+)(?:[ \t]+-?[0-9]+)?[ \t]*"
+)
+_COUNTERS = ("vllm:generation_tokens_total", "vllm:prompt_tokens_total")
+_REQUESTS = ("vllm:num_requests_running", "vllm:num_requests_waiting")
+_FILLS = ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc")
+_STARTED = "process_start_time_seconds"
 
 
 class MetricsSource(StrictModel):
@@ -61,6 +67,11 @@ class VllmReading:
     waiting: float | None = None
     kv_cache: float | None = None
     """Share in use, 0 to 1, of the fullest engine."""
+    counters: frozenset[tuple[str, str, float]] = field(
+        default=frozenset(), compare=False, repr=False
+    )
+    """Name, labels and value of each token counter, and when the server started if it says so.
+    Two equal totals can hide an engine that worked and one that restarted."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,27 +135,51 @@ def _left(deadline: float) -> float:
 
 
 def _vllm(text: str) -> VllmReading:
-    found: dict[str, list[float]] = {}
-    for line in text.splitlines():
-        match = _SAMPLE_RE.fullmatch(line)
-        if match is None:
+    """A figure of which any line cannot be read is left out as a whole: the rest of its
+    lines could be zeros while the lost one says that a request is running."""
+    found: dict[str, list[tuple[str, float]]] = {}
+    broken: set[str] = set()
+    for line in text.split("\n"):
+        named = [name for name in (*_REQUESTS, *_COUNTERS, *_FILLS, _STARTED) if name in line]
+        if not named or line.startswith("#"):
             continue
-        value = float(match[2])
-        if math.isfinite(value) and value >= 0:
-            found.setdefault(match[1], []).append(value)
+        match = _SAMPLE_RE.fullmatch(line.strip(" \t\r"))
+        value = math.nan if match is None else _amount(match[3])
+        if math.isfinite(value) and match is not None:
+            found.setdefault(match[1], []).append((match[2] or "", value))
+        else:
+            broken.update(named)
+
+    def values(name: str) -> list[float]:
+        return [] if name in broken else [value for _, value in found.get(name, [])]
 
     def total(name: str) -> float | None:
-        amount = sum(found[name]) if name in found else None
-        return amount if amount is not None and math.isfinite(amount) else None
+        each = values(name)
+        amount = sum(each)
+        return amount if each and math.isfinite(amount) else None
 
-    fill = found.get("vllm:kv_cache_usage_perc") or found.get("vllm:gpu_cache_usage_perc")
+    fill = values(_FILLS[0]) or values(_FILLS[1])
     return VllmReading(
-        generated_tokens=total("vllm:generation_tokens_total"),
-        prompt_tokens=total("vllm:prompt_tokens_total"),
-        running=total("vllm:num_requests_running"),
-        waiting=total("vllm:num_requests_waiting"),
+        generated_tokens=total(_COUNTERS[0]),
+        prompt_tokens=total(_COUNTERS[1]),
+        running=total(_REQUESTS[0]),
+        waiting=total(_REQUESTS[1]),
         kv_cache=max(fill) if fill and max(fill) <= 1 else None,
+        counters=frozenset(
+            (name, labels, value)
+            for name in (*_COUNTERS, _STARTED)
+            for labels, value in found.get(name, [])
+        ),
     )
+
+
+def _amount(text: str) -> float:
+    """NaN if it is no amount."""
+    try:
+        value = float(text)
+    except ValueError:
+        return math.nan
+    return value if value >= 0 else math.nan
 
 
 def _ollama(reply: object) -> OllamaReading:
