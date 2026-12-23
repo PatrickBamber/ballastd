@@ -2571,6 +2571,42 @@ button.opener:hover {
   padding-top: var(--space-2);
 }
 
+.fleet-list li {
+  animation: arrive var(--calm);
+}
+
+.fleet-list li[data-state="running"] .soft {
+  color: var(--good-ink);
+}
+
+.fleet-list
+  li:is(
+    [data-state="pending"],
+    [data-state="reserved"],
+    [data-state="starting"],
+    [data-state="evicting"],
+    [data-state="stopping"]
+  )
+  .soft {
+  color: var(--warning-ink);
+}
+
+.fleet-list li[data-state="failed"] .soft {
+  color: var(--critical-ink);
+}
+
+:is(.fleet-pool, #choices button)[data-low] .ring[data-measured] .ring-fill {
+  stroke: var(--warning-ink);
+}
+
+.fleet-row[data-health="warning"] .fleet-pool .ring[data-measured] .ring-fill {
+  stroke: var(--floor);
+}
+
+.fleet-row[data-health="warning"] :is(.fleet-pools, .fleet-list) {
+  opacity: 0.55;
+}
+
 .fleet-wait {
   grid-column: 2 / -2;
 }

@@ -99,7 +99,7 @@ def test_linked_machines_start_with_an_overview_and_a_tab_each(tmp_path: Path) -
     assert tabs == ["All", "Spark", "Mac"]
     rows = page["areas"]["fleet"]["children"]
     assert [row["attrs"]["data-health"] for row in rows] == ["live", "live"]
-    assert "24.00 GiB" in text(rows[1])
+    assert "20.00 GiB" in text(rows[1])
     assert "db" in text(rows[1])
     assert text(page["areas"]["cards"]) == ""
 
@@ -125,7 +125,9 @@ def test_a_lost_machine_keeps_its_last_figures_and_says_so(tmp_path: Path) -> No
     assert spark["attrs"]["data-health"] == "live"
     assert mac["attrs"]["data-health"] == "warning"
     assert "Offline" in text(mac)
-    assert "24.00 GiB" in text(mac)
+    assert "20.00 GiB" in text(mac)
+    assert "Last seen" in text(mac)
+    assert "Full control" not in text(mac)
     tab = after["areas"]["environments"]["children"][2]
     assert tab["attrs"]["data-health"] == "warning"
     assert before["areas"]["environments"]["children"][2]["attrs"]["data-health"] == "live"
@@ -193,12 +195,13 @@ def test_a_launch_offers_places_and_starts_only_the_confirmed_one(tmp_path: Path
     first, second = offered["areas"]["choices"]["children"]
     assert offered["placing"]
     assert "Mac" in text(first)
-    assert "Recommended" in text(first)
+    assert "Recommended \u00b7 Stops less" in text(first)
     assert "Nothing has to stop" in text(first)
     assert "50%" in text(first)
     assert "Recommended" not in text(second)
     assert "Stops db-1" in text(second)
     assert asked["dialog"]["title"] == "Mac \u00b7 Start chat?"
+    assert "will be left on Mac." in asked["dialog"]["text"]
     assert [call["path"] for call in result["calls"]] == ["placement", f"environments/{MAC}/leases"]
     assert result["calls"][1]["body"] == {
         "workload": "chat",
@@ -274,6 +277,6 @@ def test_a_machine_that_answers_nonsense_stops_no_other_figures(
     result = show(tmp_path, **fleet(["select", MAC], ["select", "local"], peers=peers))
     overview, opened, back = result["seen"]
     assert result["polls"] == 1
-    assert "24.00 GiB" not in text(overview["areas"]["fleet"]["children"][1])
+    assert "20.00 GiB" not in text(overview["areas"]["fleet"]["children"][1])
     assert not opened["areas"]["cards"].get("children")
     assert text(keyed(back, "machine", "cards")[0]) == "Spark"
