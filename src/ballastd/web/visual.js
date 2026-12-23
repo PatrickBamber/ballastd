@@ -158,7 +158,7 @@ export const sources = (charges, pools) =>
 const opener = (text) =>
   h("button", { type: "button", class: "opener", title: "Show details", "data-key": "open" }, text);
 
-function card(pools, key, profile, workload, ending, activity, buttons) {
+function card(pools, key, profile, workload, ending, activity, buttons, machine) {
   const charges = (workload ?? profile).charges;
   const depends = profile?.depends_on ?? [];
   return h(
@@ -176,6 +176,7 @@ function card(pools, key, profile, workload, ending, activity, buttons) {
       h("h3", null, opener(workload?.spec_name ?? profile.name)),
       badge(workload, ending),
     ),
+    machine && h("p", { class: "soft", "data-key": "machine" }, machine),
     profile?.description
       ? h("p", { class: "what", "data-key": "what" }, profile.description)
       : null,
@@ -209,7 +210,7 @@ function card(pools, key, profile, workload, ending, activity, buttons) {
   );
 }
 
-export function workloadCards(status, profiles, activity, { startButton, activeButtons }) {
+export function workloadCards(status, profiles, activity, { startButton, activeButtons, machine }) {
   const live = new Map((activity?.workloads ?? []).map((found) => [found.workload_id, found]));
   const endings = new Map(status.endings.map((ending) => [ending.spec_name, ending]));
   const known = new Map(profiles.map((profile) => [profile.name, profile]));
@@ -220,14 +221,23 @@ export function workloadCards(status, profiles, activity, { startButton, activeB
     if (!active.length) {
       const ending = endings.get(name);
       return [
-        card(status.pools, `card:${name}`, profile, null, ending, null, startButton(profile)),
+        card(
+          status.pools,
+          `card:${name}`,
+          profile,
+          null,
+          ending,
+          null,
+          startButton(profile),
+          machine,
+        ),
       ];
     }
     return active.map((workload, index) => {
       const id = workload.workload_id;
       const key = index ? `card:${name}/${id}` : `card:${name}`;
       const buttons = activeButtons(workload, profile, index === 0);
-      return card(status.pools, key, profile, workload, null, live.get(id), buttons);
+      return card(status.pools, key, profile, workload, null, live.get(id), buttons, machine);
     });
   });
   const order = (element) => (element.getAttribute("data-key").includes("/") ? 1 : 0);

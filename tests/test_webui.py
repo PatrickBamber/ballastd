@@ -29,6 +29,7 @@ from tests.test_api import MUTATE, READ, make_config
 
 ASSETS = {
     "app.js": "text/javascript",
+    "environments.js": "text/javascript",
     "style.css": "text/css",
     "dom.js": "text/javascript",
     "charts.js": "text/javascript",
@@ -39,7 +40,7 @@ ASSETS = {
     "status-red.png": "image/png",
 }
 PAGES = ("/ui", *(f"/ui/assets/{name}" for name in ASSETS))
-SCRIPTS = ("dom.js", "charts.js", "visual.js", "detail.js", "app.js")
+SCRIPTS = ("dom.js", "charts.js", "visual.js", "detail.js", "environments.js", "app.js")
 HARNESS = Path(__file__).with_name("webui_harness.mjs")
 NODE = shutil.which("node")
 TOKENS = AuthConfig.from_tokens(read=[READ], mutate=[MUTATE])

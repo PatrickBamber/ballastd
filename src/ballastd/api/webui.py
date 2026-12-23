@@ -35,6 +35,7 @@ _HEADERS: Final = {
 _PAGE: Final = "index.html"
 _ASSETS: Final = {
     "app.js": "text/javascript",
+    "environments.js": "text/javascript",
     "dom.js": "text/javascript",
     "charts.js": "text/javascript",
     "visual.js": "text/javascript",

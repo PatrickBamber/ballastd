@@ -46,6 +46,7 @@ from ballastd.api.schemas import (
     ReservationView,
     ReserveRequest,
     ReserveResponse,
+    ReusableInstance,
     StatusResponse,
     UseView,
     WorkloadDetail,
@@ -54,7 +55,7 @@ from ballastd.api.schemas import (
 )
 from ballastd.buildinfo import build_commit
 from ballastd.errors import BallastError, UnknownReservation, UnknownWorkload
-from ballastd.lease import Lease, TimerChoice, expires_at_ns
+from ballastd.lease import Lease, TimerChoice, expires_at_ns, is_expired
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
 from ballastd.masking import masked
@@ -401,10 +402,35 @@ class BallastService:
             stopped=done.stopped, skipped=_kept(done.skipped), failed=_kept(done.failed)
         )
 
+    def _reusable(self, workload: str, view: PlanResponse) -> ReusableInstance | None:
+        """A surviving process from a previous config cannot prove equivalence."""
+        orch = self.runtime.orchestrator
+        report = self.runtime.recovery
+        if report is None:
+            return None
+        recovered = {action.workload_id for action in report.actions}
+        margins = []
+        for pool in view.pools:
+            if pool.headroom_bytes is None:
+                return None
+            floor = orch.ledger.topology.pool(pool.pool).floor_bytes
+            margins.append((pool.headroom_bytes - floor, pool.pool))
+        remaining, limiting = min(margins)
+        for lease in orch.store.list_leases():
+            wid = lease.workload_id
+            if wid in recovered or orch.is_busy(wid) or is_expired(lease, now_ns=orch.now_ns()):
+                continue
+            record = orch.store.get_workload(wid)
+            if record and record.spec_name == workload and record.state is WorkloadState.RUNNING:
+                return ReusableInstance(
+                    workload_id=wid, limiting_pool=limiting, headroom_bytes=remaining
+                )
+        return None
+
     async def plan(self, workload: str) -> PlanResponse:
         """Dry run. Takes a fresh observation (no workload or lease changes)."""
         orch = self.runtime.orchestrator
-        orch.spec(workload)  # UnknownSpec -> 404 before touching probes
+        spec = orch.spec(workload)  # UnknownSpec -> 404 before touching probes
         observation_error = None
         try:
             await orch.sweep()
@@ -427,6 +453,10 @@ class BallastService:
             "thrash_reason": psi.reason,
             "observation_error": observation_error,
         }
+        if spec.placement_group is not None:
+            update["placement_group"] = spec.placement_group
+            if not blockers:
+                update["reusable"] = self._reusable(workload, view)
         if blockers:
             update |= {
                 "feasible": False,
@@ -503,6 +533,8 @@ class BallastService:
             out.append(
                 ProfileView(
                     name=spec.name,
+                    placement_group=spec.placement_group,
+                    placement_targets=spec.placement_targets,
                     description=spec.description,
                     driver=spec.driver,
                     charges=spec.charges,

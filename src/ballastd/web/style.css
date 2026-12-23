@@ -2423,6 +2423,268 @@ button.opener:hover {
   }
 }
 
+#environments,
+#fleet {
+  display: flex;
+  gap: var(--space-3);
+  margin: var(--space-5) var(--page-edge);
+}
+
+#environments {
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--line-strong);
+  gap: var(--space-1);
+}
+
+#environments button {
+  border: 0;
+  border-radius: var(--round-s) var(--round-s) 0 0;
+  background: transparent;
+  padding: var(--space-3) var(--space-4);
+  color: var(--ink-soft);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#environments button[data-health]::before {
+  content: "";
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: 50%;
+  background: var(--ink-soft);
+}
+
+#environments button[data-health="live"]::before {
+  background: var(--good-ink);
+}
+
+#environments button[data-health="warning"]::before {
+  background: var(--warning-ink);
+}
+
+#environments button:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+#environments [aria-pressed="true"] {
+  color: var(--brand-bright);
+  box-shadow: inset 0 -2px var(--brand);
+  background: linear-gradient(transparent, color-mix(in srgb, var(--brand) 14%, transparent));
+  animation: appear var(--quick);
+}
+
+#fleet {
+  flex-direction: column;
+}
+
+.fleet-row {
+  --signal: var(--ink-soft);
+
+  display: grid;
+  grid-template-columns: 1fr 1.35fr 1fr 1fr auto;
+  align-items: center;
+  gap: var(--space-5);
+  padding: var(--space-5);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--round-l);
+  box-shadow: inset 3px 0 var(--signal);
+  background:
+    radial-gradient(
+      36rem 17rem at 0 0,
+      color-mix(in srgb, var(--signal) 8%, transparent),
+      transparent
+    ),
+    var(--surface);
+  animation: arrive var(--calm);
+  transition: border-color var(--quick);
+}
+
+.fleet-row[data-health="live"] {
+  --signal: var(--good-ink);
+}
+
+.fleet-row[data-health="warning"] {
+  --signal: var(--warning-ink);
+}
+
+.fleet-row:hover {
+  border-color: var(--signal);
+}
+
+.fleet-row > *,
+.fleet-pool > *,
+#choices button > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.fleet-row h2 {
+  font-size: var(--text-xl);
+}
+
+.fleet-state {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  color: var(--signal);
+  margin-block: var(--space-1);
+}
+
+.fleet-state::before {
+  content: "";
+  width: var(--space-2);
+  height: var(--space-2);
+  background: currentColor;
+  border-radius: 50%;
+}
+
+[data-health="live"] .fleet-state::before {
+  animation: beat 2.8s ease infinite;
+}
+
+.fleet-pools,
+.fleet-list,
+.fleet-list ul,
+#choices {
+  display: grid;
+  gap: var(--space-2);
+  padding: 0;
+}
+
+.fleet-pool,
+.fleet-list h3,
+.fleet-list li {
+  display: flex;
+  gap: var(--space-3);
+  align-items: center;
+}
+
+.fleet-pool strong {
+  font-size: var(--text-xl);
+  font-variant-numeric: tabular-nums;
+}
+
+.fleet-list li {
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  padding-top: var(--space-2);
+}
+
+.fleet-list li {
+  animation: arrive var(--calm);
+}
+
+.fleet-list li[data-state="running"] .soft {
+  color: var(--good-ink);
+}
+
+.fleet-list
+  li:is(
+    [data-state="pending"],
+    [data-state="reserved"],
+    [data-state="starting"],
+    [data-state="evicting"],
+    [data-state="stopping"]
+  )
+  .soft {
+  color: var(--warning-ink);
+}
+
+.fleet-list li[data-state="failed"] .soft {
+  color: var(--critical-ink);
+}
+
+:is(.fleet-pool, #choices button)[data-low] .ring[data-measured] .ring-fill {
+  stroke: var(--warning-ink);
+}
+
+.fleet-row[data-health="warning"] .fleet-pool .ring[data-measured] .ring-fill {
+  stroke: var(--floor);
+}
+
+.fleet-row[data-health="warning"] :is(.fleet-pools, .fleet-list) {
+  opacity: 0.55;
+}
+
+.fleet-wait {
+  grid-column: 2 / -2;
+}
+
+#choices button {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  justify-items: start;
+  gap: var(--space-1);
+  text-align: left;
+  white-space: normal;
+  padding: var(--space-3);
+}
+
+#choices button:first-child {
+  border-color: var(--brand);
+  background: color-mix(in srgb, var(--brand) 8%, var(--surface));
+}
+
+#choices button:hover {
+  background: var(--hover);
+  border-color: var(--brand-bright);
+}
+
+#choices button {
+  animation: arrive var(--calm) backwards;
+}
+
+#choices button:nth-child(2) {
+  animation-delay: 0.06s;
+}
+
+#choices button:nth-child(n + 3) {
+  animation-delay: 0.12s;
+}
+
+#choices button:has(> .ring) {
+  grid-template-columns: auto 1fr auto;
+  column-gap: var(--space-4);
+}
+
+#choices button > .ring {
+  grid-row: 1 / 5;
+}
+
+#choices button:has(> .ring) > span:not(.pill) {
+  grid-column: 2 / -1;
+}
+
+#choices button:not(:has(> .ring)) > span:not(.pill) {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 68rem) {
+  .fleet-row {
+    grid-template-columns: 1fr 1fr;
+    gap: var(--space-4);
+  }
+
+  .fleet-row > button,
+  .fleet-wait {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 40rem) {
+  #environments,
+  #fleet {
+    margin: var(--space-3);
+  }
+
+  .fleet-row,
+  #choices button {
+    grid-template-columns: minmax(0, 1fr);
+    padding: var(--space-4);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   ::before,

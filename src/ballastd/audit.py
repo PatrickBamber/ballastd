@@ -38,6 +38,8 @@ __all__ = ["AUDIT_LOGGER", "AuditEvent", "AuditValue", "audit", "format_fields"]
 AUDIT_LOGGER = "ballastd.audit"
 
 AuditEvent = Literal[
+    "link.request",
+    "link.pair",
     "lease.acquire",
     "lease.renew",
     "lease.release",

@@ -226,6 +226,9 @@ MUTATING = [
     ("POST", "/plan", {"workload": "small"}),
     ("POST", "/optimise/plan", {}),
     ("POST", "/optimise/apply", {"plan_id": "opt-x"}),
+    ("POST", "/placement", {"environment": "local", "workload": "small"}),
+    ("POST", f"/environments/{'a' * 64}/drain", {}),
+    ("DELETE", f"/environments/{'a' * 64}/leases", {"owner": "o"}),
     ("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}),
 ]
 
