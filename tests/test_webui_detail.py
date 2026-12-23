@@ -82,7 +82,7 @@ def test_a_card_opens_what_is_known_of_its_workload(tmp_path: Path) -> None:
     assert after["detail"] == {"open": True, "title": "db"}
     shown = parts(after)
     assert "running for 1 h 1 min" in shown["about"]
-    for figure in ("Reserved4.00 GiB", "In use now2.00 GiB", "Highest seen3.00 GiB"):
+    for figure in ("Reserved4.00 GiB", "In use now2.00 GiB", "Peak3.00 GiB"):
         assert figure in shown["memory"]
     assert "starts again when ballastd restarts" in shown["memory"]
     assert "db-owner" in shown["leases"]
@@ -119,7 +119,7 @@ def test_nothing_measured_is_said_and_not_drawn(tmp_path: Path) -> None:
     shown = parts(page)
     assert "not measured" in shown["memory"]
     assert "In use now" not in shown["memory"]
-    assert "Highest seen" not in shown["memory"]
+    assert "Peak" not in shown["memory"]
     assert "Nothing since ballastd started" in shown["events"]
     assert not keyed(page, "spark:detail:memory:host", BODY)
 
@@ -128,7 +128,10 @@ def test_a_failed_request_leaves_what_the_page_knows(tmp_path: Path) -> None:
     (_, page) = show(tmp_path, steps=[OPEN], **daemon(details={}))["seen"]
     shown = parts(page)
     assert "Reserved4.00 GiB" in shown["memory"]
-    assert "Highest seen" not in shown["memory"]
+    assert "Peak" not in shown["memory"]
+    assert "not measured" not in shown["memory"]
+    assert "could not be read" in shown["memory"]
+    assert "Nothing since" not in shown["events"]
 
 
 @pytest.mark.parametrize("how", ["click", "keydown"])
@@ -205,3 +208,43 @@ def test_names_and_reasons_are_text(tmp_path: Path) -> None:
     page = show(tmp_path, steps=[OPEN], **given)["seen"][-1]
     assert not [e for e in elements(page, BODY) if e["tag"] == "IMG"]
     assert parts(page)["profile"].endswith(HOSTILE)
+
+
+def test_it_stays_with_its_workload_when_another_one_starts(tmp_path: Path) -> None:
+    successor = {**workload("db"), "workload_id": "db-2", "owner": "someone-else"}
+    given = daemon()
+    given["details"]["db-2"] = {**detail(), "workload": successor}
+    steps = [
+        OPEN,
+        ["statusBecomes", {"workloads": [successor]}],
+        ["click", "refresh"],
+        ["open", [BODY, "other-open"]],
+    ]
+    seen = show(tmp_path, steps=steps, **given)["seen"]
+    page = seen[3]
+    assert "ended" in text(keyed(page, "other", BODY)[0])
+    assert not [e for e in elements(page, BODY) if "data-action" in e["attrs"]]
+    assert "leases" not in parts(page)
+    assert "db-2" in parts(seen[4])["about"]
+    assert keyed(seen[4], "evict:db-2", BODY)
+
+
+def test_a_lost_connection_is_said_in_the_drawer(tmp_path: Path) -> None:
+    steps = [OPEN, ["offline", None], ["wait", 600]]
+    page = show(tmp_path, steps=steps, **daemon())["seen"][-1]
+    assert "last known state" in text(keyed(page, "lost", BODY)[0])
+    assert "running for 1 h 1 min" in parts(page)["about"]
+
+
+def test_what_became_of_an_action_is_said_in_the_drawer(tmp_path: Path) -> None:
+    refused = {"error": {"code": "busy", "message": "busy right now", "details": []}}
+    steps = [
+        OPEN,
+        ["pressIn", [BODY, "evict:db-1"]],
+        ["click", "confirm-ok"],
+        ["click", "detail-close"],
+    ]
+    seen = show(tmp_path, steps=steps, replies=[[409, refused]], **daemon())["seen"]
+    assert "busy right now" in text(seen[3]["areas"]["detail-notices"])
+    assert "busy right now" not in text(seen[3]["areas"]["notices"])
+    assert "busy right now" in text(seen[4]["areas"]["notices"])

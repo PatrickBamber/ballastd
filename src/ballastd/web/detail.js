@@ -15,12 +15,12 @@ const EVENTS = {
 const whole = (value) => Math.round(value).toLocaleString("en");
 
 export function subject({ status }, { name, id }) {
-  const workload =
-    status.workloads.find((found) => found.workload_id === id) ??
-    status.workloads.find((found) => found.spec_name === name) ??
-    null;
-  const ending = workload ? null : status.endings.find((found) => found.spec_name === name);
-  return { workload, ending, id: workload?.workload_id ?? ending?.workload_id ?? id };
+  const active = status.workloads.filter((found) => found.spec_name === name);
+  const workload = (id ? active.find((found) => found.workload_id === id) : active[0]) ?? null;
+  const last = status.endings.find((found) => found.spec_name === name);
+  const ending = !workload && last && (!id || last.workload_id === id) ? last : null;
+  const other = id && !workload ? active[0]?.workload_id : null;
+  return { workload, ending, other, id: id ?? workload?.workload_id ?? ending?.workload_id };
 }
 
 export function recordDetail(found, receivedAt) {
@@ -55,9 +55,10 @@ function covers(samples) {
   return `The last ${duration(samples[0].age_s - samples.at(-1).age_s)}. `;
 }
 
-const KEPT = "ballastd keeps this in memory only: it starts again when ballastd restarts.";
+const UNREAD = "Its history could not be read.";
+const KEPT = "Kept in memory only: starts again when ballastd restarts.";
 
-function memoryPart(charges, workload, found) {
+function memoryPart(charges, workload, found, failed) {
   const drawn = Object.keys(charges).filter((domain) =>
     found?.memory.some(({ usage }) => usage[domain] != null),
   );
@@ -76,7 +77,7 @@ function memoryPart(charges, workload, found) {
           { class: "figures" },
           figure("Reserved", gib(charge)),
           figure("In use now", used == null ? null : gib(used)),
-          figure("Highest seen", peak == null ? null : gib(peak)),
+          figure("Peak", peak == null ? null : gib(peak)),
         ),
         used == null || !charge
           ? null
@@ -90,7 +91,8 @@ function memoryPart(charges, workload, found) {
           : null,
       );
     }),
-    workload && !drawn.length
+    failed ? h("p", { class: "note", "data-key": "failed" }, UNREAD) : null,
+    workload && found && !drawn.length && !Object.keys(workload.usage).length
       ? h("p", { class: "soft", "data-key": "none" }, "Its use of memory is not measured.")
       : null,
     drawn.length ? h("p", { class: "note", "data-key": "note" }, covers(found.memory), KEPT) : null,
@@ -143,8 +145,8 @@ function modelPart(activity, found) {
       "p",
       { class: "note", "data-key": "note" },
       `Reported by its own server (${activity.source === "vllm" ? "vLLM" : "Ollama"}).`,
-      counted ? " Totals count from the start of that server." : "",
-      found?.rates.length > 1 ? " The line shows averages between ballastd's readings." : "",
+      counted ? " Totals since it started." : "",
+      found?.rates.length > 1 ? " The line shows averages." : "",
     ),
   );
 }
@@ -189,7 +191,7 @@ function relationPart(profile, workload) {
   );
 }
 
-function eventPart(found, later) {
+function eventPart(found, later, failed) {
   const events = [...(found?.events ?? [])].reverse();
   return section(
     "events",
@@ -208,7 +210,11 @@ function eventPart(found, later) {
             ),
           ),
         )
-      : h("p", { class: "soft" }, "Nothing since ballastd started."),
+      : h(
+          "p",
+          { class: "soft" },
+          failed ? UNREAD : found ? "Nothing since ballastd started." : "\u2026",
+        ),
   );
 }
 
@@ -232,9 +238,13 @@ function profilePart(profile) {
   );
 }
 
-export function detailView(data, shown, { found, activity, later, expiry, buttons, hint }) {
+export function detailView(
+  data,
+  shown,
+  { found, failed, lost, activity, later, expiry, buttons, hint },
+) {
   const { status, profiles } = data;
-  const { workload, ending, id } = subject(data, shown);
+  const { workload, ending, other, id } = subject(data, shown);
   const profile = profiles.find((each) => each.name === shown.name) ?? null;
   const charges = workload?.charges ?? profile?.charges ?? {};
   const seen = found?.workload.workload_id === id ? found : null;
@@ -242,6 +252,7 @@ export function detailView(data, shown, { found, activity, later, expiry, button
   const live = workload && activity?.workloads.find((each) => each.workload_id === id);
   const leases = status.leases.filter((lease) => workload && lease.workload_id === id);
   return [
+    lost ? h("p", { class: "alert", "data-level": "warning", "data-key": "lost" }, lost) : null,
     h(
       "div",
       { class: "detail-state", "data-key": "state" },
@@ -261,13 +272,33 @@ export function detailView(data, shown, { found, activity, later, expiry, button
         .filter(Boolean)
         .join(", "),
     ),
-    h("div", { class: "actions", "data-key": "actions" }, buttons(workload, profile)),
+    other
+      ? h(
+          "p",
+          { "data-key": "other" },
+          "This one has ended. ",
+          h(
+            "button",
+            {
+              type: "button",
+              "data-key": "other-open",
+              "data-open": shown.name,
+              "data-workload": other,
+            },
+            `Show ${other}`,
+          ),
+        )
+      : h("div", { class: "actions", "data-key": "actions" }, buttons(workload, profile)),
     hint ? h("p", { class: "note", "data-key": "hint" }, hint) : null,
-    memoryPart(charges, workload, seen),
-    modelPart(live, seen),
-    workload ? leasePart(leases, expiry) : null,
-    relationPart(profile, workload),
-    eventPart(seen, later),
-    profilePart(profile),
+    h(
+      "div",
+      { class: "detail-parts", "data-key": "parts" },
+      memoryPart(charges, workload, seen, failed),
+      modelPart(live, seen),
+      workload ? leasePart(leases, expiry) : null,
+      relationPart(profile, workload),
+      eventPart(seen, later, failed),
+      profilePart(profile),
+    ),
   ].filter(Boolean);
 }

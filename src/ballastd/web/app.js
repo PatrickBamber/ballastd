@@ -662,8 +662,12 @@ function renderDetail() {
   setText($("detail-title"), detail.name);
   const view = detailView(data, detail, {
     found: detail.found,
+    failed: detail.failed,
+    lost: state.offline
+      ? `Connection lost. This is the last known state, from ${duration(elapsed())} ago.`
+      : null,
     activity,
-    later: detail.found ? (performance.now() - detail.receivedAt) / 1000 : 0,
+    later: detail.found && !state.offline ? (performance.now() - detail.receivedAt) / 1000 : 0,
     expiry: (lease) => expiry(lease.expires_in_s),
     buttons: (workload, profile) =>
       workload ? endButtons(workload) : profile ? [startButton(profile)] : [],
@@ -677,21 +681,33 @@ async function refreshDetail(api) {
   const { detail, data } = state;
   const { id } = detail && data ? subject(data, detail) : {};
   if (!id) return;
+  const issued = ++detail.issued;
   const found = await api("GET", `workloads/${segment(id)}`).catch(() => null);
-  if (!found || state.detail !== detail) return;
-  detail.found = found;
-  detail.receivedAt = performance.now();
-  recordDetail(found, detail.receivedAt);
+  if (state.detail !== detail || issued < detail.applied) return;
+  detail.applied = issued;
+  detail.failed = !found;
+  if (found) {
+    detail.found = found;
+    detail.receivedAt = performance.now();
+    recordDetail(found, detail.receivedAt);
+  }
   renderDetail();
 }
 
 function openDetail(event) {
   const target = event.target.closest("[data-open]");
   if (!target || event.target.closest("[data-action]")) return;
-  state.detail = { name: target.dataset.open, id: target.dataset.workload ?? null, found: null };
+  state.detail = {
+    name: target.dataset.open,
+    id: target.dataset.workload ?? null,
+    found: null,
+    failed: false,
+    issued: 0,
+    applied: 0,
+  };
   $("detail-body").replaceChildren();
   renderDetail();
-  $("detail").showModal();
+  if (!$("detail").open) $("detail").showModal();
   refreshDetail(openSession());
 }
 
@@ -699,11 +715,12 @@ function notify(level, text) {
   const dismiss = h("button", { type: "button" }, "Dismiss");
   const notice = h("div", { class: "notice", "data-level": level }, h("span", null, text), dismiss);
   dismiss.addEventListener("click", () => notice.remove());
+  const area = $($("detail").open ? "detail-notices" : "notices");
   if (level === "ok") {
-    for (const old of [...$("notices").children]) if (old.dataset.level === "ok") old.remove();
+    for (const old of [...area.children]) if (old.dataset.level === "ok") old.remove();
   }
-  $("notices").append(notice);
-  while ($("notices").children.length > 3) $("notices").firstChild.remove();
+  area.append(notice);
+  while (area.children.length > 3) area.firstChild.remove();
   if (level === "ok") setTimeout(() => notice.remove(), 6000);
 }
 
@@ -725,6 +742,7 @@ function endSession({ locked, message = "" }) {
   state.detail = null;
   if ($("detail").open) $("detail").close();
   $("notices").replaceChildren();
+  $("detail-notices").replaceChildren();
   render();
   if (locked) $("token").focus();
 }
@@ -1135,7 +1153,7 @@ function act(event) {
 $("main").addEventListener("click", act);
 $("detail").addEventListener("click", act);
 
-for (const area of ["cards", "graph"]) $(area).addEventListener("click", openDetail);
+for (const area of ["cards", "graph", "detail-body"]) $(area).addEventListener("click", openDetail);
 $("graph").addEventListener("keydown", (event) => {
   const onNode = event.target.getAttribute("role") === "button";
   if (!onNode || !["Enter", " "].includes(event.key)) return;
@@ -1143,7 +1161,9 @@ $("graph").addEventListener("keydown", (event) => {
   openDetail(event);
 });
 $("detail").addEventListener("close", () => {
-  if (!$("detail").open) state.detail = null;
+  if ($("detail").open) return;
+  state.detail = null;
+  $("notices").append(...$("detail-notices").children);
 });
 $("detail-close").addEventListener("click", () => $("detail").close());
 

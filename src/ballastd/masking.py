@@ -17,30 +17,40 @@ _WORDS = (
     "|secretkey|secret|token"
 )
 _LAST_WORD_RE = re.compile(rf"(?i)(?:{_WORDS})")
-_ASSIGNED_RE = re.compile(
-    rf"(?i)((?<![a-z0-9])(?:{_WORDS})[\"']?[=:]\s*[\"']?(?:(?:bearer|basic)\s+)?)[^\s&,;\"']+"
-)
+_NAME = rf"(?<![a-z0-9])(?:{_WORDS})[\"']?\s{{0,9}}[=:]\s{{0,9}}"
+_QUOTED_RE = re.compile(rf"({_NAME}\")(?:[^\"\\]|\\.)*|({_NAME}')(?:[^'\\]|\\.)*", re.I)
+_PLAIN_RE = re.compile(rf"({_NAME}(?:(?:bearer|basic)\s+)?)[^\s&;\"']+", re.I)
 _BEARER_RE = re.compile(r"(?i)(\bbearer\s+)[^\s\"']+")
 _USER_RE = re.compile(r"(?<=://)[^\s/@]+@")
+_FLAG_RE = re.compile(r"--[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)*(?:=.*)?|-[A-Za-z]", re.DOTALL)
 
 
 def _names_secret(name: str) -> bool:
     return _LAST_WORD_RE.fullmatch(re.split(r"[-_.]", name)[-1]) is not None
 
 
+def _quoted(found: re.Match[str]) -> str:
+    return f"{found[1] or found[2]}{MASK}"
+
+
+def _within(argument: str) -> str:
+    text = _USER_RE.sub(f"{MASK}@", argument)
+    text = _QUOTED_RE.sub(_quoted, text)
+    text = _PLAIN_RE.sub(rf"\g<1>{MASK}", text)
+    return _BEARER_RE.sub(rf"\g<1>{MASK}", text)
+
+
 def masked(argv: Iterable[str]) -> tuple[str, ...]:
+    """Everything after a flag that names a secret is hidden up to the next flag, since some
+    take several values."""
     shown: list[str] = []
-    hide_next = False
+    hiding = False
     for argument in argv:
-        name, equals, _ = argument.partition("=")
-        if hide_next:
+        if hiding and not _FLAG_RE.fullmatch(argument):
             shown.append(MASK)
-            hide_next = False
-        elif equals and _names_secret(name):
-            shown.append(f"{name}={MASK}")
-        else:
-            hide_next = argument.startswith("-") and _names_secret(argument)
-            text = _USER_RE.sub(f"{MASK}@", argument)
-            text = _ASSIGNED_RE.sub(rf"\g<1>{MASK}", text)
-            shown.append(_BEARER_RE.sub(rf"\g<1>{MASK}", text))
+            continue
+        name, equals, _ = argument.partition("=")
+        secret = _names_secret(name)
+        hiding = secret and argument.startswith("-")
+        shown.append(f"{name}={MASK}" if secret and equals else _within(argument))
     return tuple(shown)
