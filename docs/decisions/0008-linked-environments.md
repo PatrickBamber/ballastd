@@ -83,7 +83,9 @@ its mutual TLS takes their place. The dashboard forwards only the operations in 
 target checks again, together with its grant. Neither side forwards on to a third machine.
 
 A start through a link may take as long as the model needs to load, so changes have a long limit and never
-hold up the figures. If the answer is lost, the dashboard says that the outcome is unknown and does not
+hold up the figures. Each linked machine has its own limit on calls under way: one that hangs delays no other,
+and a change over the limit is refused, never queued, as it could otherwise run long after the user gave up.
+Stopping the dashboard's daemon ends the calls it has open. If the answer is lost, the dashboard says that the outcome is unknown and does not
 try again.
 
 The recommendation prefers, in this order: a copy that runs already, a start that stops nothing, the fewest

@@ -53,6 +53,7 @@ __all__ = [
     "require_linux",
     "require_posix",
     "require_workload_host",
+    "sync_directory",
 ]
 
 #: What still works on a host that cannot run the daemon.
@@ -155,6 +156,18 @@ def require_workload_host(feature: str) -> None:
             f"{feature} is not supported on {sys.platform}: it needs Linux (cgroup v2) or "
             f"macOS (process groups); {CLIENT_HINT}"
         )
+
+
+def sync_directory(path: Path) -> None:
+    """Make a rename in ``path`` survive a power failure (Windows cannot open a directory)."""
+    flag = getattr(os, "O_DIRECTORY", None)
+    if flag is None:
+        return
+    fd = os.open(path, os.O_RDONLY | flag)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def flock_exclusive(fd: int, feature: str) -> None:

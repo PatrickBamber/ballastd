@@ -254,3 +254,26 @@ def test_an_old_reading_is_not_shown_as_live(tmp_path: Path) -> None:
     mac = page["areas"]["fleet"]["children"][1]
     assert "Stale" in text(mac)
     assert mac["attrs"]["data-health"] == "warning"
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        None,
+        {},
+        {"pools": [None], "workloads": [], "reservations": []},
+        {"pools": [], "workloads": [None], "reservations": []},
+        {"pools": [], "workloads": [], "reservations": {}},
+        {"pools": [], "workloads": [], "reservations": []},
+    ],
+)
+def test_a_machine_that_answers_nonsense_stops_no_other_figures(
+    tmp_path: Path, broken: Any
+) -> None:
+    peers = {MAC: {"status": broken}}
+    result = show(tmp_path, **fleet(["select", MAC], ["select", "local"], peers=peers))
+    overview, opened, back = result["seen"]
+    assert result["polls"] == 1
+    assert "24.00 GiB" not in text(overview["areas"]["fleet"]["children"][1])
+    assert not opened["areas"]["cards"].get("children")
+    assert text(keyed(back, "machine", "cards")[0]) == "Spark"

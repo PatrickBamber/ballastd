@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Callable
-from typing import TYPE_CHECKING
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
@@ -13,10 +13,9 @@ from starlette.types import Message
 
 from ballastd.api.auth import Scope
 from ballastd.link_scope import operation
+from ballastd.links import LinkBusy, Links
 
-if TYPE_CHECKING:
-    from ballastd.links import Links
-
+_log = logging.getLogger(__name__)
 
 MAX_BODY = 64 * 1024
 
@@ -35,6 +34,13 @@ async def _bounded(request: Request) -> bytes | None:
     return body
 
 
+def _read_only(about: bytes) -> tuple[int, bytes]:
+    try:
+        return 200, json.dumps(dict(json.loads(about), access="read")).encode()
+    except (ValueError, TypeError):
+        return _error(502, "peer_failed", "The linked machine gave an answer of no use")
+
+
 class Environments:
     def __init__(self, app: FastAPI, name: str, links: Links | None) -> None:
         self.app = app
@@ -42,11 +48,15 @@ class Environments:
         self.links = links
 
     def members(self) -> list[dict[str, str]]:
-        peers = self.links.peers() if self.links else []
+        """This machine and the linked ones; this one alone if the links cannot be read."""
         local = {"id": "local", "name": self.name, "access": "control"}
-        if self.links:
-            local["fingerprint"] = self.links.fingerprint
-        return [local, *peers]
+        if self.links is None:
+            return [local]
+        try:
+            return [dict(local, fingerprint=self.links.fingerprint), *self.links.peers()]
+        except (OSError, ValueError):
+            _log.warning("cannot read the linked machines")
+            return [local]
 
     async def dispatch(self, method: str, path: str, body: bytes, access: str) -> tuple[int, bytes]:
         """Re-enter the local handlers with only the authenticated link's scopes."""
@@ -93,6 +103,10 @@ class Environments:
             return _error(404, "unknown_operation", "Unknown linked operation")
         try:
             status, reply = await self.links.request(peer, method, path, body)
+        except LinkBusy:
+            return _error(
+                503, "peer_busy", "That machine is busy with other changes. Nothing was sent."
+            )
         except OSError:
             return _error(
                 503, "peer_unavailable", "Machine unavailable. Check its state before retrying."
@@ -127,5 +141,5 @@ class Environments:
                 else:
                     status, payload = await self.request(peer, request.method, path, body)
                 if path == "/about" and status == 200 and caller == "read":
-                    return JSONResponse(dict(json.loads(payload), access="read"))
+                    status, payload = _read_only(payload)
             return Response(payload, status_code=status, media_type="application/json")
