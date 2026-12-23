@@ -111,8 +111,9 @@ def _pool(pool: Pool) -> Entry:
 
 def _workload(workload: Workload, *, pinned: bool, busy: bool) -> Entry:
     name, owner, used = workload.workload_id, workload.owner, tuple(workload.dependants)
+    idle = ", idle" if workload.use is not None and workload.use.state == "idle" else ""
     children = [
-        Entry(f"{workload.state.capitalize()}, {gib(workload.bytes)}"),
+        Entry(f"{workload.state.capitalize()}{idle}, {gib(workload.bytes)}"),
         Entry(f"Held by {owner}"),
     ]
     if not busy:
@@ -142,13 +143,25 @@ def _group(title: str, children: list[Entry]) -> Entry:
     return Entry(f"{title}: {len(children) or 'none'}", children=tuple(children))
 
 
-def _figures(status: Status, pinned: frozenset[str], *, busy: bool) -> list[Entry]:
+def _hint(status: Status, dashboard: str | None) -> list[Entry]:
+    """Leads to the dashboard, which shows the plan before anything stops."""
+    if not (idle := status.reclaimable):
+        return []
+    more = f" and {len(idle) - 1} more" if len(idle) > 1 else ""
+    text = f"Idle, can be freed: {idle[0].spec_name} ({gib(idle[0].bytes)}){more}"
+    return [Entry(text, None if dashboard is None else OpenDashboard(dashboard))]
+
+
+def _figures(
+    status: Status, pinned: frozenset[str], dashboard: str | None, *, busy: bool
+) -> list[Entry]:
     largest = status.largest
     loaded = "none" if largest is None else f"{largest.spec_name} ({gib(largest.bytes)})"
     return [
         *(_pool(pool) for pool in status.pools),
         SEPARATOR,
         Entry(f"Largest model loaded: {loaded}"),
+        *_hint(status, dashboard),
         _group(
             "Workloads",
             [_workload(w, pinned=w.spec_name in pinned, busy=busy) for w in status.workloads],
@@ -167,7 +180,7 @@ def build_menu(
         entries[1:1] = [Entry(note)]
     status = snapshot.status
     if status is not None:
-        entries += _figures(status, snapshot.pinned, busy=busy)
+        entries += _figures(status, snapshot.pinned, dashboard, busy=busy)
         if status.holders and not busy:
             drain = Drain(len(status.leases), len(status.reservations), status.holders)
             entries.append(Entry("Drain everything\u2026", drain))

@@ -95,6 +95,8 @@ class DaemonOptions(StrictModel):
     reap_interval_s: PositiveSeconds = 5.0
     """Idle/TTL/orphan reaper period."""
     admission_timeout_s: PositiveSeconds = 120.0
+    idle_after_s: PositiveSeconds = 900.0
+    """A workload whose server reports no use for this long is idle."""
     psi_guard: StrictBool = True
     """Block admissions while PSI/refault signals show thrashing (``process`` driver on
     Linux only: macOS and Windows have no PSI)."""
@@ -104,6 +106,10 @@ class WorkloadPolicyConfig(StrictModel):
     priority: Annotated[int, Strict(), Field(ge=-1000, le=1000)] = 0
     """Lower priorities are evicted first."""
     evictable: StrictBool = True
+    reclaim_idle: StrictBool = False
+    """``ballast optimise`` may stop it while it is idle, although somebody holds its lease."""
+    idle_after_s: PositiveSeconds | None = None
+    """Overrides ``daemon.idle_after_s``."""
 
 
 class DaemonConfig(StrictModel):

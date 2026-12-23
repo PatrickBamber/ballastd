@@ -20,7 +20,7 @@ Planned as 0.4.0.
   [decision record](docs/decisions/0001-tray-stack.md).
 - `ballast tray autostart enable|disable|status` starts it at login: an XDG autostart entry on
   Linux, a LaunchAgent on macOS, the user's `Run` registry key on Windows. None of them
-  contains an address or a token.
+  contains an address or a token. `status` warns if the program it starts is gone.
 - `ballast demo` runs a made-up machine to show or record the tray and the web GUI: invented
   workloads in two pools, no programs, no tokens, and nothing in common with the real daemon.
   [docs/DEMO.md](docs/DEMO.md) is the script.
@@ -33,6 +33,13 @@ Planned as 0.4.0.
 - `[workloads.metrics]` shows what a vLLM server (tokens/s, requests, KV cache) or Ollama (loaded
   models) reports. The host's CPU and network are shown on Linux. What is not measured is left out
   ([decision record](docs/decisions/0002-dashboard-metrics.md)).
+- **`ballast optimise`** and **Optimise** on the dashboard free the memory of idle workloads. A plan
+  first says what would stop and what that frees; nothing stops before you agree, and what was used
+  in the meantime is skipped. A workload is idle only if its server proves it (vLLM today), and is
+  offered only with `reclaim_idle = true` in its policy. Cards show "In use", "Idle" or "Use not
+  known", and the tray says when there is memory to free. New: `POST /optimise/plan`,
+  `POST /optimise/apply`, `[daemon] idle_after_s`, and `use` per workload in `GET /status`
+  ([decision record](docs/decisions/0004-optimise.md)).
 - `depends_on` in a workload says which others it uses. The graph shows it, and plans, the
   dashboard and the tray name what depends on a workload before it is stopped. It changes no decision.
 - `[api] allowed_origins` for a reverse proxy that changes the `Host` header. It needs tokens.

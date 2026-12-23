@@ -247,6 +247,41 @@ def test_menu_shows_figures_note_and_dashboard() -> None:
     assert "Open dashboard" not in texts
 
 
+IDLE = {"state": "idle", "reclaimable": True, "last_used_s": 60.0, "from_a_newer_daemon": 1}
+
+
+def test_the_menu_says_what_idle_memory_can_be_freed_and_leads_to_the_plan() -> None:
+    found = status(
+        workloads=[
+            workload("w-1", use=IDLE),
+            workload("w-2", spec_name="big", charges={"host": 40 * GIB}, use=IDLE),
+            workload("w-3", use={"state": "idle", "reclaimable": False}),
+            workload("w-4", use={"state": "in_use"}),
+            workload("w-5", use=None),
+        ]
+    )
+    menu = build_menu(healthy(found), dashboard="http://127.0.0.1:1/ui")
+    (hint,) = [entry for entry in menu if entry.text.startswith("Idle")]
+    assert hint.text == "Idle, can be freed: big (40 GiB) and 1 more"
+    assert hint.action == OpenDashboard("http://127.0.0.1:1/ui")
+    states = [
+        e.children[0].text for e in next(e for e in menu if e.text == "Workloads: 5").children
+    ]
+    assert states == [
+        "Running, idle, 20 GiB",
+        "Running, idle, 40 GiB",
+        "Running, idle, 20 GiB",
+        "Running, 20 GiB",
+        "Running, 20 GiB",
+    ]
+
+
+@pytest.mark.parametrize("use", [None, {"state": "unknown"}, {"state": "idle"}])
+def test_there_is_no_hint_without_memory_to_free(use: dict[str, Any] | None) -> None:
+    menu = build_menu(healthy(status(workloads=[workload(use=use)])), dashboard=None)
+    assert not [entry for entry in menu if entry.text.startswith("Idle")]
+
+
 @pytest.mark.parametrize(
     ("action", "words"),
     [
@@ -839,10 +874,11 @@ def test_only_another_daemon_or_token_makes_a_new_menu(
     monkeypatch: pytest.MonkeyPatch, second: tuple[str, str], shows: int
 ) -> None:
     monkeypatch.setattr(Session, "snapshot", lambda _: healthy(held()))
-    unix = [("http://127.0.0.1:9", READ), second]
+    monkeypatch.delenv("BALLAST_TOKEN", raising=False)
+    endpoints = [("http://127.0.0.1:9", READ), second]
     sessions = [
-        connect(url=None, uds=url, token=token, timeout=1, warn=lambda _: None)
-        for url, token in unix
+        connect(url=url, uds=None, token=token, timeout=1, warn=lambda _: None)
+        for url, token in endpoints
     ]
     assert (sessions[0] == sessions[1]) is (shows == 1)
     desktop = FakeDesktop()
