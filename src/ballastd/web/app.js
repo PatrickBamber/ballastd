@@ -1144,14 +1144,19 @@ async function place(api, name) {
   const { environment, workload, reuse_id: id, victims, placement_group } = plan;
   const target = label(environments, environment);
   const group = (heading, tone, ids) => ({ heading, tone, items: ids.map((name) => ({ name })) });
+  const left =
+    plan.reuse || plan.limiting_pool == null
+      ? ""
+      : ` ${gibAvailable(plan.headroom_bytes)} of ${plan.limiting_pool} will be left on ${target}.`;
   const approved = await confirmAction({
     environment,
     title: plan.reuse ? `Use ${workload}?` : `Start ${workload}?`,
-    text: plan.reuse
-      ? `Open ${id}. Its existing lease stays with its owner.`
-      : victims.length
-        ? "These workloads have to stop to make room."
-        : "Nothing has to stop to make room.",
+    text:
+      (plan.reuse
+        ? `Open ${id}. Its existing lease stays with its owner.`
+        : victims.length
+          ? "These workloads have to stop to make room."
+          : "Nothing has to stop to make room.") + left,
     groups: [
       group("Will stop", "stop", victims),
       group("Keeps running, but may stop working", "keep", plan.dependants ?? []),

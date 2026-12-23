@@ -8,24 +8,30 @@ export function label(environments, id) {
   return duplicate ? `${entry.name} · ${id.slice(0, 8)}` : entry.name;
 }
 
-function poolRow({ pool, headroom_bytes: free, capacity_bytes: capacity }) {
+const LOW = 0.1;
+
+function poolRow({ pool, headroom_bytes: left, admissible_bytes: free, capacity_bytes: capacity }) {
   const measured = free != null && capacity > 0;
-  const share = measured ? free / capacity : null;
+  const share = measured ? Math.max(0, free / capacity) : null;
   return h(
     "div",
-    { class: "fleet-pool", "data-key": pool },
+    {
+      class: "fleet-pool",
+      "data-key": pool,
+      "data-low": measured && left / capacity < LOW ? "" : null,
+    },
     measured &&
       ring(share, {
         measured,
-        title: `${pool} headroom as a share of capacity`,
+        title: `Free to admit, as a share of ${pool}`,
         text: `${Math.floor(share * 100)}%`,
       }),
     h(
       "div",
       null,
       h("strong", null, measured ? gibAvailable(free) : "Not measured"),
-      h("p", { class: "soft" }, `${pool} · headroom`),
-      capacity != null && h("p", { class: "soft" }, `${gib(capacity)} total`),
+      measured && h("p", { class: "soft" }, "free to admit"),
+      h("p", { class: "soft" }, capacity != null ? `of ${gib(capacity)} ${pool}` : pool),
     ),
   );
 }
@@ -62,8 +68,12 @@ function row({ id, access }, name, snapshot) {
         { class: "fleet-state" },
         failed ? "Offline" : old ? "Stale" : status ? "Online" : "Connecting",
       ),
-      h("p", { class: "soft" }, access === "read" ? "Read only" : "Full control"),
-      h("p", { class: "soft" }, age ? `Updated ${age} ago` : "No reading yet"),
+      !old && h("p", { class: "soft" }, access === "read" ? "Read only" : "Full control"),
+      h(
+        "p",
+        { class: "soft" },
+        age ? `${old ? "Last seen" : "Updated"} ${age} ago` : "No reading yet",
+      ),
     ),
     status
       ? h("div", { class: "fleet-pools" }, status.pools.map(poolRow))
@@ -80,7 +90,7 @@ function row({ id, access }, name, snapshot) {
         status.workloads.map((item) =>
           h(
             "li",
-            { "data-key": item.workload_id, title: item.workload_id },
+            { "data-key": item.workload_id, "data-state": item.state, title: item.workload_id },
             h("strong", null, item.spec_name),
             h("span", { class: "soft" }, item.state),
           ),
@@ -146,10 +156,27 @@ export function navigation(tabs, fleet, environments, selected, snapshots) {
   );
 }
 
-function room(plan, status) {
+function advantage([first, second]) {
+  if (!second) return null;
+  if (first.reuse !== second.reuse) return "Already running";
+  if (first.victims.length < second.victims.length) return "Stops less";
+  return first.headroom_bytes > second.headroom_bytes ? "Most room left" : null;
+}
+
+function shareLeft(plan, status) {
   const pool = status?.pools.find((found) => found.pool === plan.limiting_pool);
   if (!pool?.capacity_bytes) return null;
-  const share = Math.max(0, Math.min(1, plan.headroom_bytes / pool.capacity_bytes));
+  return Math.max(0, Math.min(1, plan.headroom_bytes / pool.capacity_bytes));
+}
+
+function tight(plan, status) {
+  const share = shareLeft(plan, status);
+  return share != null && share < LOW;
+}
+
+function room(plan, status) {
+  const share = shareLeft(plan, status);
+  if (share == null) return null;
   return ring(share, {
     measured: true,
     title: `${plan.limiting_pool} left on this machine`,
@@ -158,15 +185,21 @@ function room(plan, status) {
 }
 
 export function choose(dialog, options, name, environments, candidates, snapshots) {
+  const reason = advantage(candidates);
   document.getElementById("placement-title").textContent = `Where should ${name} run?`;
   options.replaceChildren(
     ...candidates.map((plan, index) =>
       h(
         "button",
-        { type: "button", "data-choice": String(index) },
+        {
+          type: "button",
+          "data-choice": String(index),
+          "data-low": tight(plan, snapshots.get(plan.environment)?.status) ? "" : null,
+        },
         room(plan, snapshots.get(plan.environment)?.status),
         h("strong", null, label(environments, plan.environment)),
-        index === 0 && h("span", { class: "pill" }, "Recommended"),
+        index === 0 &&
+          h("span", { class: "pill" }, reason ? `Recommended · ${reason}` : "Recommended"),
         h("span", null, `${plan.reuse ? "Use running" : "Start"} ${plan.workload}`),
         plan.limiting_pool != null &&
           h(
