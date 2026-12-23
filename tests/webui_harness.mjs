@@ -334,6 +334,7 @@ const serialise = (node) =>
 const control = (id) => ({ disabled: $(id).disabled, title: $(id).title });
 const areas = [
   "detail-body",
+  "detail-notices",
   "about-facts",
   "activity",
   "alerts",
@@ -382,6 +383,10 @@ const steps = {
       .find((element) => element.dataset.key === key);
     $(area === "detail-body" ? "detail" : "main").emit("click", target);
     await settle();
+  },
+  async detailsBecome(change) {
+    given.details = change;
+    await answer("refresh");
   },
   async backdrop(id) {
     $(id).emit("click");
