@@ -20,6 +20,7 @@ from ballastd.metrics import (
     OllamaReading,
     VllmReading,
     read_metrics,
+    tokens_since,
 )
 
 Respond = Callable[[socket.socket], None]
@@ -363,3 +364,13 @@ def test_without_a_usable_key_nothing_is_sent(
 def test_the_name_of_the_key_is_checked(name: str) -> None:
     with pytest.raises(ValidationError):
         MetricsSource(kind="vllm", url="http://127.0.0.1:8000", api_key_env=name)
+
+
+def test_another_counter_that_went_back_makes_the_rate_unknown() -> None:
+    def reading(generated: float, prompt: float) -> VllmReading:
+        names = {"generation": generated, "prompt": prompt}
+        counters = frozenset((f"vllm:{n}_tokens_total", 'engine="0"', v) for n, v in names.items())
+        return VllmReading(generated_tokens=generated, prompt_tokens=prompt, counters=counters)
+
+    assert tokens_since(reading(10, 1000), reading(50, 30), "generated") is None
+    assert tokens_since(reading(10, 1000), reading(50, 1030), "generated") == 40

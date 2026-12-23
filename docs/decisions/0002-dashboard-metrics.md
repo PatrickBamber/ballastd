@@ -37,7 +37,7 @@ long nobody used it. Those readings decide nothing but what `optimise` may offer
 `GET /workloads/{id}` gives what the daemon saw of one workload (`history.py`): a sample of its memory
 every 5 seconds and a token rate per reading, 360 of each at most; the highest memory of every sweep; the
 last 32 events. It is a ring buffer in memory: no table, no dependency, and it starts again with the
-daemon, which the drawer says. "Peak" is therefore not a peak for sizing `charges`; that
+daemon, which the drawer says. The peak it shows is therefore no basis for sizing `charges`; that
 needs the store ([0004](0004-optimise.md), proposed for 0.5).
 
 Each kind of model server is one entry in `metrics._PROVIDERS`: a path and a function from its answer to

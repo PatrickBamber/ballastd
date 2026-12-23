@@ -99,7 +99,7 @@ def test_a_counter_that_started_again_has_no_rate() -> None:
     view = look(monitor, {"w": one})
     assert view.host == HostActivityView(net_sent_bytes_per_s=100.0)
     (shown,) = view.workloads
-    assert (shown.generated_tokens_per_s, shown.prompt_tokens_per_s) == (None, 2.0)
+    assert (shown.generated_tokens_per_s, shown.prompt_tokens_per_s) == (None, None)
 
 
 def test_a_total_without_its_parts_has_no_rate() -> None:
