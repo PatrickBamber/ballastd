@@ -747,10 +747,11 @@ def optimise(
 ) -> None:
     """Free the memory of idle workloads: shows a plan, asks, then evicts.
 
-    Every workload whose server reports no use for a while is in the plan, unless its
-    policy pins it (reclaim_idle = false or evictable = false). Each one is checked again
-    right before it is stopped, and skipped if it was used. With --json nothing is
-    applied without --yes. Exits 1 if memory could not be released.
+    Every workload whose server reports no use for a while is in the plan, unless it was
+    used several times lately or its policy pins it (reclaim_idle = false or
+    evictable = false). The plan says why. Each one is checked again right before
+    it is stopped, and skipped if it was used. With --json nothing is applied without
+    --yes. Exits 1 if memory could not be released.
     """
     if dry_run and yes:
         _fail(

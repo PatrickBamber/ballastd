@@ -22,11 +22,23 @@ makes a workload idle:
 Everything else is not known, and stays. Ollama reports loaded models but no requests, so its
 workloads are never idle. So are those without `[workloads.metrics]`.
 
-**Every idle workload is offered by default**, although somebody holds its lease. Every running
+**An idle workload is offered by default**, although somebody holds its lease. Every running
 workload has exactly one lease, so "idle and without a lease" would never be true, and memory that
 nothing uses helps nobody. What keeps this safe is not a setting: use has to be disproved, a person
 confirms the plan, and each server is asked again before the stop. An earlier draft asked for
 `reclaim_idle = true` for each workload; then the usual answer would have been an empty plan.
+
+**But not what is recently active.** Optimising is keeping the memory lean, not evicting at every
+pause: a model used every twenty minutes would be loaded again and again. So a workload used at least
+3 times within the last hour stays, and the plan says "recently active: used 3 times in the last 60
+min". Requests less than a minute apart are one use, and so is a long request. `recent_uses` and `recent_within_s` change it for each workload, and
+`recent_uses = 0` turns it off. The uses are kept in memory, so after a restart of the daemon it starts to count again.
+
+**The policy can be replaced.** `OptimisePolicy` in `idlepolicy.py` has one method, `keep`: why
+an idle workload is not offered, or nothing. It is asked only about workloads that are proven idle and not
+pinned. So a new policy can hold back more or less, but none can stop what is in use, not known or
+pinned. `[daemon] optimise_policy` chooses it: `"recent-use"` (the default) or `"off"`. Learned patterns
+of use are the next candidate ([0006](0006-usage-patterns.md), proposed for 0.5).
 
 `reclaim_idle = false` in `[policies.<workload>]` **pins** a workload against Optimise, for
 example because loading it takes long. The plan says so and leaves it out, and the drawer shows
