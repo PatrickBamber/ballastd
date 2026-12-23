@@ -6,23 +6,28 @@ import asyncio
 import os
 import socket
 import ssl
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from importlib.resources import files
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import FastAPI
 
 from ballastd import hostos
 from ballastd.api.auth import AuthConfig
-from ballastd.api.environments import MAX_BODY, Environments
+from ballastd.api.environments import MAX_BODY, Environments, _read_only
 from ballastd.api.runtime import ServerSettings
 from ballastd.api.server import create_app
 from ballastd.link_scope import operation
 from ballastd.link_store import Address
-from ballastd.links import LinkError, Links, link
+from ballastd.links import LinkBusy, LinkError, Links, link
 from tests.asgi import running
 from tests.test_api import MUTATE, READ, make_config
 
@@ -411,3 +416,164 @@ def test_refuses_unprotected_files(tmp_path: Path) -> None:
     key.chmod(0o644)
     with pytest.raises(LinkError):
         target.store.key(target.fingerprint)
+
+
+def test_connect_says_that_nothing_answered(tmp_path: Path) -> None:
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = str(free.getsockname()[1])
+        args = ["--directory", str(tmp_path / "links"), "connect", "127.0.0.1", port]
+        args += ["--name", "Peer", "--fingerprint", "a" * 64]
+        result = CliRunner().invoke(link, args, input="code\n")
+    assert result.exit_code == 1
+    assert "nothing answered at 127.0.0.1" in result.output
+    assert not list((tmp_path / "links").glob("*.pem"))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a second loopback address")
+def test_a_host_that_only_connects_cannot_keep_dashboards_out(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with _pair(tmp_path) as pair:
+            _cli(pair.directory, "approve", await pair.pair())
+            silent = [
+                await asyncio.open_connection(
+                    pair.address.host, pair.address.port, local_addr=("127.0.0.2", 0)
+                )
+                for _ in range(100)
+            ]
+            await asyncio.sleep(0.05)
+            assert len(pair.target.arriving) == 16
+            assert await pair.request() == 200
+            for _, writer in silent:
+                writer.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_machine_that_hangs_holds_up_no_other_and_not_the_shutdown(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        (tmp_path / "second").mkdir()
+        async with _pair(tmp_path) as slow, _pair(tmp_path / "second") as other:
+            _cli(slow.directory, "approve", await slow.pair(), "--control")
+            code = await other.invite()
+            identity = await slow.dashboard.connect(other.address, other.fingerprint, "Other", code)
+            _cli(other.directory, "approve", identity, "--control")
+            go_on = asyncio.Event()
+
+            async def hang(*call: str | bytes) -> tuple[int, bytes]:
+                slow.calls.append(("", "", b"", ""))
+                await go_on.wait()
+                return 200, b"{}"
+
+            await slow.target.close()
+            await slow.target.start(hang)
+            changes = [asyncio.create_task(slow.request("/leases", "POST")) for _ in range(8)]
+            async with asyncio.timeout(5):
+                while len(slow.calls) < 8:
+                    await asyncio.sleep(0.01)
+            with pytest.raises(LinkBusy):
+                await slow.request("/leases", "POST")
+            environments = Environments(FastAPI(), "One", slow.dashboard)
+            status, body = await environments.request(slow.fingerprint, "POST", "/leases", b"{}")
+            assert (status, b"Nothing was sent" in body) == (503, True)
+            assert len(slow.calls) == 8
+            answer = await slow.dashboard.request(other.fingerprint, "POST", "/leases", b"{}")
+            assert answer[0] == 200
+
+            slow.dashboard.begin_shutdown()
+            async with asyncio.timeout(3):
+                ended = await asyncio.gather(*changes, return_exceptions=True)
+            assert all(isinstance(found, LinkError) for found in ended)
+            with pytest.raises(LinkError):
+                await slow.request()
+            go_on.set()
+
+    asyncio.run(scenario())
+
+
+def test_a_listener_that_cannot_start_is_tried_again_and_stops_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ballastd.links._RETRY_S", 0.02)
+
+    async def scenario() -> None:
+        pair = Pair(tmp_path)
+        good = pair.target.store.path.read_bytes()
+        with socket.socket() as taken:
+            taken.bind((pair.address.host, pair.address.port))
+            taken.listen()
+            await pair.target.start(pair.dispatch)
+            assert pair.target.retry
+        pair.target.store.path.write_text("{")
+        assert len(Environments(FastAPI(), "One", pair.target).members()) == 1
+        pair.target.store.path.write_bytes(good)
+        async with asyncio.timeout(3):
+            while pair.target.server is None:
+                await asyncio.sleep(0.01)
+        _cli(pair.directory, "approve", await pair.pair())
+        assert await pair.request() == 200
+        await pair.target.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_certificate_that_may_issue_others_is_refused(tmp_path: Path) -> None:
+    private = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "issuer")])
+    now = datetime.now(UTC)
+    issuer = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(private.public_key())
+        .serial_number(1)
+        .not_valid_before(now)
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(private, hashes.SHA256())
+    )
+    _listen(tmp_path / "target")
+    store = Links(tmp_path / "target").store
+    pem = issuer.public_bytes(serialization.Encoding.PEM).decode()
+    with pytest.raises(LinkError, match="issue others"):
+        store.enroll(store.invite()[1], pem)
+    assert not store.read().grants
+
+
+def test_a_change_is_on_record_before_it_runs_and_reads_are_not(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def scenario() -> None:
+        async with _pair(tmp_path) as pair:
+            _cli(pair.directory, "approve", await pair.pair(), "--control")
+            caplog.clear()
+
+            async def broken(*_: str | bytes) -> tuple[int, bytes]:
+                raise RuntimeError
+
+            assert await pair.request() == 200
+            assert "link.request" not in caplog.text
+            await pair.target.close()
+            await pair.target.start(broken)
+            with pytest.raises(LinkError):
+                await pair.request("/leases", "POST")
+            assert "method=POST path=/leases result=begun" in caplog.text
+
+    caplog.set_level("INFO", logger="ballastd.audit")
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("about", [b"no json", b"[1]", b"null"])
+def test_an_odd_answer_about_a_machine_is_reported_as_its_fault(about: bytes) -> None:
+    assert _read_only(about)[0] == 502
+
+
+def test_a_directory_that_cannot_be_used_leaves_the_daemon_running(tmp_path: Path) -> None:
+    (tmp_path / "links").write_text("not a directory")
+
+    async def scenario() -> None:
+        async with running(_app(tmp_path, AuthConfig())) as daemon:
+            listed = await daemon.request("GET", "/environments")
+            assert [found["id"] for found in listed.data["environments"]] == ["local"]
+
+    asyncio.run(scenario())

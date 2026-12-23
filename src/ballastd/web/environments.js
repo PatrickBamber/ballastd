@@ -102,6 +102,15 @@ function row({ id, access }, name, snapshot) {
   );
 }
 
+export function readable(status) {
+  try {
+    row({ id: "" }, "", { status, receivedAt: 0 });
+    return Boolean(status);
+  } catch {
+    return false;
+  }
+}
+
 export function navigation(tabs, fleet, environments, selected, snapshots) {
   const all = selected === "all";
   tabs.hidden = environments.length < 2;

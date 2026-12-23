@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import socket
 import ssl
 import sys
 import time
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from functools import wraps
@@ -24,7 +26,9 @@ from ballastd.errors import BallastError
 from ballastd.link_scope import operation
 from ballastd.link_store import Access, Address, LinkError, Listener, Peer, Store, Strict, digest
 
-__all__ = ["CONTROL_TIMEOUT_S", "READ_TIMEOUT_S", "LinkError", "Links", "link"]
+__all__ = ["CONTROL_TIMEOUT_S", "READ_TIMEOUT_S", "LinkBusy", "LinkError", "Links", "link"]
+
+_log = logging.getLogger(__name__)
 
 P = ParamSpec("P")
 Handler = Callable[[str, str, bytes, str], Awaitable[tuple[int, bytes]]]
@@ -32,9 +36,19 @@ READ_TIMEOUT_S = 8.0
 CONTROL_TIMEOUT_S = 1800.0
 """A start ends only when the model is ready, which its own daemon bounds."""
 _CONNECT_S = 5.0
+_REJECTED = "invitation rejected: used or expired, so issue a new one"
+_RETRY_S = 15.0
+_PER_PEER = 8
+_ARRIVING = 64
+_ARRIVING_PER_HOST = 16
+_PER_DASHBOARD = 24
 _MAX_ENROLL = 8 * 1024
 _MAX_REQUEST = 256 * 1024
 _MAX_REPLY = 8 * 1024 * 1024
+
+
+class LinkBusy(LinkError):
+    """Nothing was sent, as too many changes on that machine are still under way."""
 
 
 class _Enroll(Strict):
@@ -100,9 +114,17 @@ class Links:
     def __init__(self, directory: Path) -> None:
         self.store = Store(directory)
         self.server: asyncio.Server | None = None
-        self.tasks: set[asyncio.Task[None]] = set()
-        self.slots = {"read": asyncio.Semaphore(8), "control": asyncio.Semaphore(8)}
-        """Apart, so that starts which take minutes never hold up the figures."""
+        self.retry: asyncio.Task[None] | None = None
+        self.arriving: dict[asyncio.Task[None], str] = {}
+        """Connections that have not proven who they are, by host."""
+        self.known: dict[asyncio.Task[None], str] = {}
+        """Connections of approved dashboards, by fingerprint."""
+        self.calls: set[asyncio.Task[_Reply]] = set()
+        self.stopping = False
+        self.slots: defaultdict[tuple[str, str], asyncio.Semaphore] = defaultdict(
+            lambda: asyncio.Semaphore(_PER_PEER)
+        )
+        """Per machine, and changes apart from figures: one that hangs holds up nothing else."""
 
     @property
     def fingerprint(self) -> str:
@@ -127,7 +149,7 @@ class Links:
                 address, fingerprint, context, _Enroll(invite=code, certificate=pem), 10
             )
             if reply.status != 202:
-                raise LinkError("invitation rejected")
+                raise LinkError(_REJECTED)
             with self.store.edit() as state:
                 if fingerprint in state.peers:
                     raise LinkError("target already linked")
@@ -145,36 +167,74 @@ class Links:
 
     async def request(self, peer_id: str, method: str, path: str, body: bytes) -> tuple[int, bytes]:
         scope = operation(method, path)
-        if scope is None:
-            raise LinkError("unknown operation")
+        if scope is None or self.stopping:
+            raise LinkError("unknown operation" if scope is None else "shutting down")
         try:
-            async with self.slots[scope]:
-                peer = self.store.read().peers.get(peer_id)
-                if not peer:
-                    raise LinkError("unknown peer")
-                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                context.check_hostname = False
-                context.load_verify_locations(cadata=peer.certificate)
-                context.load_cert_chain(self.store.key(peer.identity))
-                request = _Request.model_validate(
-                    {"method": method, "path": path, "body": body.decode()}
-                )
-                reply, _ = await _exchange(
-                    peer,
-                    peer_id,
-                    context,
-                    request,
-                    READ_TIMEOUT_S if scope == "read" else CONTROL_TIMEOUT_S,
-                )
-                if reply.access != peer.access:
-                    with suppress(OSError, ValueError), self.store.edit() as state:
-                        if state.peers.get(peer_id) == peer:
-                            state.peers[peer_id].access = reply.access
-                return reply.status, reply.body.encode()
+            peer = self.store.read().peers.get(peer_id)
+            if not peer:
+                raise LinkError("unknown peer")
+            if scope == "control" and self.slots[peer_id, scope].locked():
+                raise LinkBusy("too many changes under way")
+            request = _Request.model_validate(
+                {"method": method, "path": path, "body": body.decode()}
+            )
+            call = asyncio.create_task(self._send(peer_id, peer, scope, request))
+            self.calls.add(call)
+            call.add_done_callback(self.calls.discard)
+            try:
+                await asyncio.wait({call})
+            finally:
+                call.cancel()
+            if call.cancelled():
+                raise LinkError("shutting down")
+            reply = call.result()
+            if reply.access != peer.access:
+                with suppress(OSError, ValueError), self.store.edit() as state:
+                    if state.peers.get(peer_id) == peer:
+                        state.peers[peer_id].access = reply.access
+            return reply.status, reply.body.encode()
+        except LinkBusy:
+            raise
         except (OSError, ValueError, EOFError, OverflowError) as exc:
             raise LinkError("linked environment unavailable") from exc
 
+    async def _send(self, peer_id: str, peer: Peer, scope: str, request: _Request) -> _Reply:
+        limit = READ_TIMEOUT_S if scope == "read" else CONTROL_TIMEOUT_S
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.load_verify_locations(cadata=peer.certificate)
+        context.load_cert_chain(self.store.key(peer.identity))
+        async with asyncio.timeout(limit), self.slots[peer_id, scope]:
+            reply, _ = await _exchange(peer, peer_id, context, request, limit)
+        return reply
+
+    def begin_shutdown(self) -> None:
+        """End the calls to other machines, whose outcome is then unknown (never waits)."""
+        self.stopping = True
+        for call in self.calls:
+            call.cancel()
+
     async def start(self, handler: Handler) -> None:
+        """Listen for dashboards. A listener that cannot start is tried again, and stops nothing."""
+        if not await self._listen(handler):
+            self.retry = asyncio.create_task(self._keep_trying(handler))
+
+    async def _keep_trying(self, handler: Handler) -> None:
+        while True:
+            await asyncio.sleep(_RETRY_S)
+            if await self._listen(handler):
+                return
+
+    async def _listen(self, handler: Handler) -> bool:
+        try:
+            await self._open(handler)
+        except (OSError, ValueError) as exc:
+            reason = str(exc) if isinstance(exc, OSError) else type(exc).__name__
+            _log.warning("no other machine can connect here, trying again: %s", reason)
+            return False
+        return True
+
+    async def _open(self, handler: Handler) -> None:
         state = self.store.read()
         if not state.listener:
             return
@@ -186,28 +246,49 @@ class Links:
             context.load_verify_locations(cadata=grant.certificate)
 
         def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            if len(self.tasks) >= 32 or self.server is None:
-                writer.close()
+            host = str((writer.get_extra_info("peername") or ("",))[0])
+            hosts = list(self.arriving.values())
+            if (
+                self.server is None
+                or len(hosts) >= _ARRIVING
+                or hosts.count(host) >= _ARRIVING_PER_HOST
+            ):
+                writer.transport.abort()
                 return
             task = asyncio.create_task(self._serve(reader, writer, context, handler))
-            self.tasks.add(task)
+            self.arriving[task] = host
             task.add_done_callback(self._done)
 
-        self.server = await asyncio.start_server(
-            accept, state.listener.host, state.listener.port, ssl=context, ssl_handshake_timeout=5
-        )
+        self.server = await asyncio.start_server(accept, state.listener.host, state.listener.port)
 
     def _done(self, task: asyncio.Task[None]) -> None:
-        self.tasks.discard(task)
+        self.arriving.pop(task, None)
+        self.known.pop(task, None)
         if not task.cancelled() and task.exception() is not None:
             audit("link.request", result="failed")
 
     async def close(self) -> None:
+        if self.retry:
+            self.retry.cancel()
         if self.server:
             server, self.server = self.server, None
             server.close()
-            await asyncio.gather(*self.tasks, return_exceptions=True)
+            for task in self.arriving:
+                task.cancel()
+            await asyncio.gather(*self.arriving, *self.known, return_exceptions=True)
             await server.wait_closed()
+
+    def _admit(self, identity: str, task: asyncio.Task[None] | None) -> bool:
+        """Count a connection for its dashboard, no longer for its host."""
+        grant = self.store.read().grants.get(identity)
+        if not grant or not grant.access:
+            audit("link.request", peer=identity, result="unapproved")
+            return False
+        if task is None or list(self.known.values()).count(identity) >= _PER_DASHBOARD:
+            return False
+        self.arriving.pop(task, None)
+        self.known[task] = identity
+        return True
 
     async def _serve(
         self,
@@ -216,9 +297,16 @@ class Links:
         context: ssl.SSLContext,
         handler: Handler,
     ) -> None:
+        heard = False
         try:
+            await writer.start_tls(context, ssl_handshake_timeout=5)
             der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
-            if not der and not self.store.read().inviting():
+            heard = (
+                self._admit(digest(der), asyncio.current_task())
+                if der
+                else self.store.read().inviting()
+            )
+            if not heard:
                 return
             async with asyncio.timeout(5):
                 data = await _read(reader, _MAX_REQUEST if der else _MAX_ENROLL)
@@ -235,9 +323,11 @@ class Links:
             async with asyncio.timeout(5):
                 await _write(writer, reply, _MAX_REPLY)
         except (OSError, ValueError, EOFError, OverflowError):
-            return
+            heard = False
         finally:
-            await _close(writer)
+            if heard:
+                await _close(writer)
+            writer.transport.abort()
 
     async def _dispatch(self, identity: str, request: _Request, handler: Handler) -> _Reply:
         grant = self.store.read().grants.get(identity)
@@ -248,12 +338,14 @@ class Links:
         if not scope or (scope == "control" and grant.access != "control"):
             audit("link.request", peer=identity, result="forbidden")
             return _Reply(status=403, body='{"error":{"code":"forbidden"}}', access=grant.access)
+        origin = {"peer": identity, "method": request.method, "path": request.path}
+        if scope == "control":
+            audit("link.request", **origin, result="begun")
         status, body = await handler(
             request.method, request.path, request.body.encode(), grant.access
         )
-        audit(
-            "link.request", peer=identity, method=request.method, path=request.path, result=status
-        )
+        if scope == "control" or status >= 400:
+            audit("link.request", **origin, result=status)
         return _Reply(status=status, body=body.decode(), access=grant.access)
 
 
@@ -351,7 +443,17 @@ def connect(links: Links, host: str, port: int, name: str, fingerprint: str) -> 
     if not name.strip() or not name.isprintable() or len(name) > 80:
         raise click.BadParameter("expected a printable name of 1 to 80 characters")
     code = click.prompt("Invitation", hide_input=True)
-    identity = asyncio.run(links.connect(Address(host=host, port=port), fingerprint, name, code))
+    address = Address(host=host, port=port)
+    links.store.read()
+    try:
+        identity = asyncio.run(links.connect(address, fingerprint, name, code))
+    except (ConnectionRefusedError, TimeoutError, socket.gaierror):
+        raise LinkError(
+            f"nothing answered at {host} port {port}: is ballastd running there, and was it "
+            "restarted after `ballast link listen`?"
+        ) from None
+    except (EOFError, ConnectionError, ssl.SSLError):
+        raise LinkError(_REJECTED) from None
     click.echo(f"Dashboard fingerprint: {identity}")
     click.echo("Compare this fingerprint on the target before approving within 5 minutes.")
 

@@ -171,7 +171,11 @@ globalThis.sessionStorage = {
   removeItem: (key) => stored.delete(key),
 };
 globalThis.setInterval = () => 0;
-globalThis.setTimeout = () => 0;
+let polls = 0;
+globalThis.setTimeout = (action) => {
+  if (action.name === "poll") polls += 1;
+  return 0;
+};
 
 const world = {
   calls: [],
@@ -260,7 +264,7 @@ globalThis.fetch = async (path, { method, headers, body }) => {
     const peer = given.peers?.[id];
     const down = { error: { code: "peer_unavailable", message: "Machine unavailable." } };
     if (!peer || peer.offline) return reply(503, down);
-    return reply(200, peer[route] ?? views[route]());
+    return reply(200, route in peer ? peer[route] : views[route]());
   }
   if (method === "GET") {
     if (path === "activity" && world.activityFails) return reply(500, {});
@@ -573,4 +577,6 @@ const scenarios = {
 await import(pathToFileURL(script));
 await settle();
 const result = await scenarios[scenario]();
-process.stdout.write(JSON.stringify({ calls: world.calls, ...result }), () => process.exit(0));
+process.stdout.write(JSON.stringify({ calls: world.calls, polls, ...result }), () =>
+  process.exit(0),
+);
