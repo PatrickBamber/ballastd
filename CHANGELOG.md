@@ -6,7 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-Planned as 0.4.0.
+## [0.4.0] - 2026-12-23
+
+A tray icon, a new dashboard with the details of each workload, and `ballast optimise`, which frees
+the memory of idle workloads after you agree.
+
+### Upgrading from 0.3.0
+
+- The configuration, the state and the tokens stay as they are. Install the new version and restart the
+  daemon; on Linux running workloads are kept.
+- Update the daemon before the tray: the tray does not ask a daemon of 0.3.0 to drain, and that one does
+  not say which workloads are idle.
+- Optimise and live figures need `[workloads.metrics]` below a vLLM workload. Without it nothing changes.
 
 ### Added
 
@@ -43,7 +54,8 @@ Planned as 0.4.0.
   in the meantime is skipped. A workload is idle only if its server proves it (vLLM today). By
   default an idle workload is offered, also one with a lease, but not if it is recently active (used 3
   times or more within the last hour; `recent_uses`, `recent_within_s`). `reclaim_idle = false` in its
-  policy pins it. The plan says why each one stays. `[daemon] optimise_policy = "off"` turns it off. Cards show "In use", "Idle" or "Use not
+  policy pins it. The plan says why each one stays. `[daemon] optimise_policy = "off"` turns it off.
+  Cards show "In use", "Idle" or "Use not
   known", and the tray says when there is memory to free. New: `POST /optimise/plan`,
   `POST /optimise/apply`, `[daemon] idle_after_s`, `[policies.X] reclaim_idle` and `idle_after_s`, and `use` per workload in `GET /status`
   ([decision record](docs/decisions/0004-optimise.md)).
@@ -72,6 +84,10 @@ Planned as 0.4.0.
 
 ### Known limits
 
+- ballastd isn't on PyPI yet; [docs/SETUP.md](docs/SETUP.md) installs it from the repository.
+- Only vLLM reports enough to prove that a workload is idle. Ollama and all others are "use not known", and
+  stay loaded.
+- The recent uses and the figures in the drawer are kept in memory and start again with the daemon.
 - **GNOME** shows tray icons only with the AppIndicator extension (Ubuntu ships it). Without
   it, `ballast tray` says so; use the dashboard at `/ui`.
 - **On Linux** the tray needs PyGObject and AppIndicator from the distribution, so its
