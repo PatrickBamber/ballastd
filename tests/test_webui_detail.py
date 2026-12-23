@@ -229,6 +229,28 @@ def test_it_stays_with_its_workload_when_another_one_starts(tmp_path: Path) -> N
     assert keyed(seen[4], "evict:db-2", BODY)
 
 
+def test_opened_on_an_ended_workload_it_does_not_move_to_the_next(tmp_path: Path) -> None:
+    ending = {
+        "spec_name": "db",
+        "workload_id": "db-1",
+        "outcome": "evicted",
+        "reason": "idle_reclaimed",
+        "age_s": 4.0,
+    }
+    successor = {**workload("db"), "workload_id": "db-2"}
+    given = daemon()
+    given["status"] = {"workloads": [], "endings": [ending]}
+    steps = [
+        OPEN,
+        ["statusBecomes", {"workloads": [successor], "endings": [ending]}],
+        ["click", "refresh"],
+    ]
+    page = show(tmp_path, steps=steps, **given)["seen"][-1]
+    assert "db-2" not in parts(page)["about"]
+    assert keyed(page, "other-open", BODY)
+    assert not [e for e in elements(page, BODY) if "data-action" in e["attrs"]]
+
+
 def test_a_lost_connection_is_said_in_the_drawer(tmp_path: Path) -> None:
     steps = [OPEN, ["offline", None], ["wait", 600]]
     page = show(tmp_path, steps=steps, **daemon())["seen"][-1]

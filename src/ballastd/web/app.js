@@ -699,7 +699,7 @@ function openDetail(event) {
   if (!target || event.target.closest("[data-action]")) return;
   state.detail = {
     name: target.dataset.open,
-    id: target.dataset.workload ?? null,
+    id: target.dataset.workload ?? subject(state.data, { name: target.dataset.open }).id ?? null,
     found: null,
     failed: false,
     issued: 0,
