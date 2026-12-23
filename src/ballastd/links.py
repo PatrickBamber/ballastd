@@ -10,8 +10,9 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from functools import wraps
 from pathlib import Path
-from typing import Literal
+from typing import Concatenate, Literal, ParamSpec
 
 import click
 from pydantic import Field
@@ -25,6 +26,7 @@ from ballastd.link_store import Access, Address, LinkError, Listener, Peer, Stor
 
 __all__ = ["CONTROL_TIMEOUT_S", "READ_TIMEOUT_S", "LinkError", "Links", "link"]
 
+P = ParamSpec("P")
 Handler = Callable[[str, str, bytes, str], Awaitable[tuple[int, bytes]]]
 READ_TIMEOUT_S = 8.0
 CONTROL_TIMEOUT_S = 1800.0
@@ -284,7 +286,7 @@ def link(ctx: click.Context, directory: Path | None) -> None:
     logger.setLevel(logging.INFO)
     if not logging.getLogger().handlers:
         logging.basicConfig(stream=sys.stderr, format="%(name)s %(message)s")
-    ctx.obj = Links(directory or _configured())
+    ctx.obj = directory
 
 
 def _configured() -> Path:
@@ -300,10 +302,21 @@ def _configured() -> Path:
     return Path(found)
 
 
+def _with_links(command: Callable[Concatenate[Links, P], None]) -> Callable[P, None]:
+    """Open the directory only when the command runs, so that `--help` needs none."""
+
+    @wraps(command)
+    def run(*args: P.args, **kwargs: P.kwargs) -> None:
+        directory = click.get_current_context().obj
+        command(Links(directory or _configured()), *args, **kwargs)
+
+    return run
+
+
 @link.command()
 @click.argument("host")
 @click.argument("port", type=click.IntRange(1, 65535))
-@click.pass_obj
+@_with_links
 def listen(links: Links, host: str, port: int) -> None:
     """Configure the target's dedicated TLS listener. Restart serve to apply."""
     with links.store.edit() as state:
@@ -313,7 +326,7 @@ def listen(links: Links, host: str, port: int) -> None:
 
 
 @link.command()
-@click.pass_obj
+@_with_links
 def invite(links: Links) -> None:
     """Issue a single-use invitation, replacing any unused one."""
     identity, code = links.store.invite()
@@ -332,7 +345,7 @@ def _fingerprint(value: str) -> str:
 @click.argument("port", type=click.IntRange(1, 65535))
 @click.option("--name", required=True)
 @click.option("--fingerprint", required=True, type=_fingerprint)
-@click.pass_obj
+@_with_links
 def connect(links: Links, host: str, port: int, name: str, fingerprint: str) -> None:
     """Verify the target, then request approval of a new dashboard key."""
     if not name.strip() or not name.isprintable() or len(name) > 80:
@@ -344,7 +357,7 @@ def connect(links: Links, host: str, port: int, name: str, fingerprint: str) -> 
 
 
 @link.command()
-@click.pass_obj
+@_with_links
 def pending(links: Links) -> None:
     """Show unapproved dashboard fingerprints on the target."""
     for key, grant in links.store.read().grants.items():
@@ -355,7 +368,7 @@ def pending(links: Links) -> None:
 @link.command()
 @click.argument("fingerprint", type=_fingerprint)
 @click.option("--control", is_flag=True, help="Allow changes on this target, including drain.")
-@click.pass_obj
+@_with_links
 def approve(links: Links, fingerprint: str, control: bool) -> None:
     """Grant access after comparing the full dashboard fingerprint out of band."""
     with links.store.edit() as state:
@@ -368,7 +381,7 @@ def approve(links: Links, fingerprint: str, control: bool) -> None:
 
 
 @link.command("list")
-@click.pass_obj
+@_with_links
 def list_links(links: Links) -> None:
     """Show target grants and dashboards' last known access."""
     state = links.store.read()
@@ -381,7 +394,7 @@ def list_links(links: Links) -> None:
 
 @link.command()
 @click.argument("fingerprint", type=_fingerprint)
-@click.pass_obj
+@_with_links
 def revoke(links: Links, fingerprint: str) -> None:
     """Revoke a dashboard fingerprint on the target, including pending requests."""
     with links.store.edit() as state:
@@ -393,7 +406,7 @@ def revoke(links: Links, fingerprint: str) -> None:
 
 @link.command()
 @click.argument("fingerprint", type=_fingerprint)
-@click.pass_obj
+@_with_links
 def disconnect(links: Links, fingerprint: str) -> None:
     """Forget a target and delete this dashboard's private key for it."""
     with links.store.edit() as state:

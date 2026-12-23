@@ -298,6 +298,7 @@ def test_the_command_finds_the_directory_in_the_configuration(
     config = tmp_path / "ballastd" / "ballastd.toml"
     topology = files("ballastd").joinpath("demo.toml").read_text("utf-8")
     config.write_text(topology, "utf-8")
+    assert CliRunner().invoke(link, ["listen", "--help"]).exit_code == 0
     refused = CliRunner().invoke(link, ["list"])
     assert refused.exit_code == 2
     assert "links_dir" in refused.output
