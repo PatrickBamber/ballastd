@@ -221,27 +221,26 @@ def _vllm(text: str) -> VllmReading:
 def tokens_since(
     before: VllmReading, now: VllmReading, kind: Literal["generated", "prompt"]
 ) -> float | None:
-    """How many were counted in between; ``None`` if that is not certain. Compared for each
-    engine, as the total can grow although one of them started again."""
-    figure = _COUNTERS[0] if kind == "generated" else _COUNTERS[1]
+    """How many were counted in between; ``None`` if that is not certain. Every counter of
+    each engine is compared, as the total can grow although one of them started again."""
+
+    def split(reading: VllmReading) -> tuple[dict[tuple[str, str], float], set[tuple[str, float]]]:
+        amounts = {(name, labels): v for name, labels, v in reading.counters if name != _STARTED}
+        return amounts, {(labels, v) for name, labels, v in reading.counters if name == _STARTED}
+
+    (was, was_started), (current, started) = split(before), split(now)
+    if was.keys() != current.keys() or was_started != started:
+        return None
+    if any(current[series] < was[series] for series in was):
+        return None
     totals = (
         (before.generated_tokens, now.generated_tokens)
         if kind == "generated"
         else (before.prompt_tokens, now.prompt_tokens)
     )
-    if None in totals:
-        return None
-
-    def series(reading: VllmReading, name: str) -> dict[str, float]:
-        return {labels: value for found, labels, value in reading.counters if found == name}
-
-    was, current = series(before, figure), series(now, figure)
-    if not was or was.keys() != current.keys():
-        return None
-    if series(before, _STARTED) != series(now, _STARTED):
-        return None
-    grown = [current[labels] - was[labels] for labels in was]
-    return None if any(each < 0 for each in grown) else sum(grown)
+    figure = _COUNTERS[0] if kind == "generated" else _COUNTERS[1]
+    grown = [current[series] - was[series] for series in was if series[0] == figure]
+    return None if None in totals or not grown else sum(grown)
 
 
 def _sample(line: str) -> tuple[str, str, float] | None:
