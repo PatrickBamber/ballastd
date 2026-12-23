@@ -61,7 +61,8 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/windows_{memory,gpu,jobs}.py` | Windows memory; registry + PDH VRAM (total, per process); job-scoped usage, reservation targets, boot id |
 | `probes/windows_scope.py` | Which processes belong to a Job Object and whether all have ended: held handles, completion port, process list; containment and breach |
 | `drivers/windows_process.py` | Windows `process` driver: argv-only, suspended launch into a Job Object, Ctrl+Break then `TerminateJobObject` |
-| `envfile.py` | `serve --env-file`: fail-closed bearer-token file loading (POSIX) |
+| `envfile.py` | `serve --env-file`: fail-closed bearer-token file loading |
+| `win32_acl.py` | Whether only this user can open a file, from its Windows access list (`problem` is pure) |
 | `drivers/docker.py`, `drivers/dispatch.py` | Per-workload `driver = "docker"` containers; `DispatchDriver` routes by `LaunchSpec.driver` at launch and by cgroup path afterwards (also after restart) |
 | `delegation.py` | `cgroup_parent = "auto"` → `<delegated unit cgroup>/workloads` (daemon in `supervisor` leaf) |
 | `service.py` | systemd unit / launchd plist rendering, atomic install, injectable `Runner` |
@@ -219,10 +220,12 @@ All must pass with zero warnings before committing. Verification runbook:
   (regular, owned by euid, mode `& 0o077 == 0`, ≤ 64 KiB), allows only the token env
   names, refuses a key also set in the environment, never echoes values (nor unknown
   key names: a bare base32 token parses as `KEY=`) and never exports them to `os.environ`.
+  On Windows the access list of the open handle takes the place of uid and mode: only the user, `SYSTEM` and
+  administrators; whatever `win32_acl.problem` does not understand is refused.
   launchd `service install` checks the file, token values and bind safety up front.
 - `ballastd.cli` (and every module) imports on Windows: no top-level `fcntl`/`pwd`/`grp`/
   `resource`/`termios`, no unguarded `os.getuid`/`geteuid`/`fchmod`/`signal.SIGKILL`.
-  POSIX-only paths (Unix sockets, cgroup/docker/demo drivers, `--env-file`, `service`) go
+  POSIX-only paths (Unix sockets, cgroup/docker/demo drivers, `service`) go
   through `ballastd.hostos` and fail with `platform_unsupported` (exit 2); `serve`, the state
   store, client commands, `init`, `doctor` and `mcp config` must keep working
   (`tests/test_windows_portability.py`). `ctypes.WinDLL`, `winreg` and `msvcrt` are loaded on use.

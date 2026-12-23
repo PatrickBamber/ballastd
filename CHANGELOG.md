@@ -25,6 +25,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `display_name` and total pool capacity.
 - Optimise explains how many workloads stayed and when to check metrics.
 
+### Fixed
+
+- Windows: `serve --env-file` works, and the client and tray read the tokens of the local daemon from
+  `ballastd.env`, if only your user, `SYSTEM` and the administrators can open that file.
+- Windows: `ballast link connect` no longer waits for a prompt when its input is `NUL`.
+
 ## [0.4.0] - 2026-12-23
 
 A tray icon, a new dashboard with the details of each workload, and `ballast optimise`, which frees
