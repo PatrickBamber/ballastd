@@ -326,6 +326,14 @@ body[data-health="red"] #logo {
   --tone: var(--warning);
 }
 
+.state[data-state="in_use"] {
+  --tone: var(--brand);
+}
+
+.use[data-use="idle"] .state {
+  --tone: var(--depends);
+}
+
 .state[data-state="evicted"] {
   --tone: var(--serious);
 }
@@ -394,6 +402,14 @@ tbody {
   justify-content: space-between;
   gap: var(--space-2) var(--space-5);
   padding: var(--space-4) var(--space-4) 0;
+}
+
+.section-actions,
+.use {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 .section-head {
@@ -1417,6 +1433,10 @@ dialog h2 {
 
 .group[data-tone="keep"] {
   --tone: var(--warning);
+}
+
+.group[data-tone="calm"] {
+  --tone: var(--floor);
 }
 
 .group h3 {

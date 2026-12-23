@@ -20,6 +20,7 @@ ballast lease acquire W [--owner O] [--ttl S|never] [--idle-ttl S|never]   # sta
 ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # owner default: cli-<user>
 ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
+ballast optimise [--dry-run] [--yes]   # plan, ask, evict idle workloads
 ballast demo [--port N]   # made-up machine for recordings (docs/DEMO.md)
 ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
 ballast service install|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd] [--dry-run]
@@ -43,6 +44,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
 | `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `charts.js` (icons, sparklines, rings), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
 | `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
+| `usage.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure), and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
 | `buildinfo.py` | Commit of an installation from git (PEP 610), for `GET /about` |
 | `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
 | `demo.py`, `demo.toml` | `ballast demo`: `fake` driver, loopback, temporary state directory, no tokens or configuration; shows no path, user or host name |
@@ -109,7 +111,12 @@ All must pass with zero warnings before committing. Verification runbook:
   tokens an `Origin` whose host and port equal `Host` (without tokens that proves nothing: DNS rebinding; the
   scheme is not compared, a TLS proxy changes it) or in
   `[api] allowed_origins` (exact; refused at startup without tokens). GET routes must not change state.
-- Figures for people (`GET /activity`, `endings`, `depends_on`/`dependants`) never enter a decision. What was
+- A workload is `Idle` only if its server's own figures prove it up to the last reading; no signal, an old or
+  a failed reading is `Unknown`, never `Idle`. `Optimiser.apply` asks again and begins the stop in the same
+  synchronous step that judges the answer; it takes a plan once, and only `reclaim_idle` profiles that
+  are not pinned. Planning stops nothing and is open to read tokens.
+- Figures for people (`GET /activity`, `endings`, `depends_on`/`dependants`) never enter a decision (the
+  use of a workload is read separately, in the background, for `optimise` only). What was
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
   loopback `http://` address, bounded in time and size.
 - The GUI is static and has no privileges: only the exact `UI_PATHS` skip `AuthGate`, and
@@ -250,7 +257,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /about` · `GET /activity` · `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
 `DELETE /leases/{id}` · `GET /workloads` · `POST /workloads/{id}/stop` ·
 `GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
-`POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
+`POST /optimise/plan` · `POST /optimise/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools

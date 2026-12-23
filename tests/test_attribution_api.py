@@ -224,6 +224,8 @@ MUTATING = [
     ("POST", "/reservations/x/attribution", {"owner": "o", "pid": 1}),
     ("DELETE", "/reservations/x", {"owner": "o"}),
     ("POST", "/plan", {"workload": "small"}),
+    ("POST", "/optimise/plan", {}),
+    ("POST", "/optimise/apply", {"plan_id": "opt-x"}),
     ("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}),
 ]
 

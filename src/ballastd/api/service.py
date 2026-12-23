@@ -28,19 +28,24 @@ from ballastd.api.schemas import (
     DrainErrorView,
     DrainResponse,
     EndingView,
+    KeptView,
     LeaseView,
+    OptimiseApplyResponse,
+    OptimisePlanResponse,
     PlanResponse,
     PoolHeadroomView,
     PoolPlanView,
     ProfileView,
     PsiView,
     ReadyResponse,
+    ReclaimView,
     RecoveryActionView,
     ReservationAttributeBody,
     ReservationView,
     ReserveRequest,
     ReserveResponse,
     StatusResponse,
+    UseView,
     WorkloadSummary,
 )
 from ballastd.buildinfo import build_commit
@@ -49,8 +54,10 @@ from ballastd.lease import Lease, TimerChoice, expires_at_ns
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
 from ballastd.orchestrator import EvictionPlan, WorkloadBusy
+from ballastd.orchestrator.optimise import PLAN_LIFETIME_S, Kept, metrics_sources
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.store import DB_FILENAME, WorkloadRecord
+from ballastd.usage import Idle, InUse, Unknown
 
 __all__ = ["BallastService"]
 
@@ -83,6 +90,10 @@ def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
         ),
         summary=plan.describe(),
     )
+
+
+def _kept(found: Iterable[Kept]) -> tuple[KeptView, ...]:
+    return tuple(KeptView(workload_id=k.workload_id, reason=k.reason) for k in found)
 
 
 class BallastService:
@@ -176,6 +187,7 @@ class BallastService:
             if record.state is WorkloadState.STARTING
             else None,
             dependants=users.get(record.spec_name, ()) if record.state in CHARGED_STATES else (),
+            use=self._use_view(record.workload_id),
         )
 
     async def _psi(self) -> PsiView:
@@ -324,14 +336,58 @@ class BallastService:
         )
 
     async def activity(self) -> ActivityResponse:
-        orch = self.runtime.orchestrator
-        sources = {}
-        for entry in orch.ledger.entries():
-            record = orch.store.get_workload(entry.workload_id)
-            spec = None if record is None else orch.specs.get(record.spec_name)
-            if entry.state is WorkloadState.RUNNING and spec is not None and spec.metrics:
-                sources[entry.workload_id] = spec.metrics
-        return await self._activity.view(sources)
+        return await self._activity.view(metrics_sources(self.runtime.orchestrator))
+
+    def _use_view(self, workload_id: str) -> UseView | None:
+        optimiser = self.runtime.optimiser
+        now = self.runtime.orchestrator.now_ns()
+        match optimiser.use(workload_id):
+            case InUse(last):
+                return UseView(state="in_use", last_used_s=max(0, now - last) / _NS)
+            case Idle(since):
+                protection = optimiser.protection(workload_id)
+                return UseView(
+                    state="idle",
+                    last_used_s=max(0, now - since) / _NS,
+                    reclaimable=protection is None,
+                    reason=protection,
+                )
+            case Unknown(reason):
+                return UseView(state="unknown", reason=reason)
+            case None:
+                return None
+
+    def optimise_plan(self) -> OptimisePlanResponse:
+        """Which idle workloads could be stopped, and what that frees."""
+        store, users = self.runtime.orchestrator.store, self._users()
+        plan = self.runtime.optimiser.plan()
+        reclaim = []
+        for found in plan.candidates:
+            record = store.get_workload(found.workload_id)
+            if record is None:
+                continue
+            reclaim.append(
+                ReclaimView(
+                    workload_id=found.workload_id,
+                    owner=record.owner,
+                    idle_s=found.idle_s,
+                    frees=found.frees,
+                    dependants=users.get(record.spec_name, ()),
+                )
+            )
+        return OptimisePlanResponse(
+            plan_id=plan.plan_id,
+            expires_in_s=PLAN_LIFETIME_S,
+            reclaim=tuple(reclaim),
+            frees=plan.frees,
+            kept=_kept(plan.kept),
+        )
+
+    async def optimise_apply(self, plan_id: str) -> OptimiseApplyResponse:
+        done = await self.runtime.optimiser.apply(plan_id)
+        return OptimiseApplyResponse(
+            stopped=done.stopped, skipped=_kept(done.skipped), failed=_kept(done.failed)
+        )
 
     async def plan(self, workload: str) -> PlanResponse:
         """Dry run. Takes a fresh observation (no workload or lease changes)."""

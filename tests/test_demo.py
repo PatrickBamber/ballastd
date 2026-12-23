@@ -55,6 +55,10 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _default_interrupt() -> None:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 def start(tmp_path: Path, port: int) -> subprocess.Popen[str]:
     env = {
         **os.environ,
@@ -73,7 +77,7 @@ def start(tmp_path: Path, port: int) -> subprocess.Popen[str]:
         stderr=subprocess.PIPE,
         text=True,
         env=env,
-        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),  # noqa: PLW1509
+        preexec_fn=_default_interrupt if os.name == "posix" else None,  # noqa: PLW1509
     )
 
 

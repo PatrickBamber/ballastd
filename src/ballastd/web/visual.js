@@ -18,6 +18,7 @@ const REASONS = {
   start_failed: "it did not start",
   drain: "drained",
   orphan_process_dead: "its process ended by itself",
+  idle_reclaimed: "it was idle, freed by Optimise",
 };
 
 export function badge(workload, ending = null) {
@@ -98,18 +99,36 @@ function poolShare(charges, workload, pools) {
     const measured = domains.length > 0 && used.every((bytes) => bytes != null);
     const bytes = measured ? used : domains.map((domain) => charges[domain]);
     const taken = bytes.reduce((sum, each) => sum + each, 0);
-    const share = pool.capacity_bytes ? taken / pool.capacity_bytes : 0;
+    const share = pool.capacity_bytes ? taken / pool.capacity_bytes : null;
     return { pool: pool.pool, charged: domains.length > 0, measured, share };
   });
   const charged = shares.filter((found) => found.charged);
   const { pool, share, measured } = (charged.length ? charged : shares).reduce((a, b) =>
     b.share > a.share ? b : a,
   );
+  if (share == null) {
+    return ring(0, { text: "?", of: pool, measured: false, title: `Size of ${pool} not measured` });
+  }
   const percent = `${Math.round(100 * share)}%`;
   const title = measured
     ? `Uses ${percent} of ${pool}, measured`
     : `${workload ? "Is promised" : "Would be promised"} ${percent} of ${pool}, as declared`;
   return ring(share, { text: percent, of: pool, measured, title });
+}
+
+const USES = { in_use: "In use", idle: "Idle", unknown: "Use not known" };
+
+function useLine(use) {
+  if (!use) return null;
+  const advice = use.reclaimable ? "Optimise can free its memory." : use.reason;
+  return h(
+    "p",
+    { class: "use", "data-key": "use", "data-use": use.state, title: advice },
+    h("span", { class: "state", "data-state": use.state }, USES[use.state]),
+    use.last_used_s == null
+      ? null
+      : h("span", { class: "soft" }, `last used ${duration(use.last_used_s)} ago`),
+  );
 }
 
 function card(pools, key, profile, workload, ending, activity, buttons) {
@@ -141,6 +160,7 @@ function card(pools, key, profile, workload, ending, activity, buttons) {
       !workload && ending ? `, ended ${endingText(ending)}` : "",
       workload?.readiness ? `, ${workload.readiness}` : "",
     ),
+    useLine(workload?.use),
     h(
       "div",
       { class: "meters", "data-key": "meters" },
@@ -365,7 +385,7 @@ function relations(status, profiles) {
           target,
           1.5,
           title,
-          `Depends on ${target.slice("workload:".length)}`,
+          `Depends on ${target.slice("workload:".length)}${running.length ? "" : " (not running)"}`,
         ]);
       }
     }
@@ -383,7 +403,7 @@ function chains(nodes, edges) {
       return h(
         "article",
         { class: "chain", "data-key": id, "data-state": state },
-        h("p", { class: "chain-holder" }, byId.get(holder[1]).name),
+        h("p", { class: "chain-holder" }, `Held by ${byId.get(holder[1]).name}`),
         h(
           "div",
           { class: "chain-node" },

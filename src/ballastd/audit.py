@@ -57,6 +57,7 @@ AuditEvent = Literal[
     "workload.start_failed",
     "drain.begin",
     "drain.end",
+    "optimise.reclaim",
 ]
 
 AuditValue = str | int | float | bool | None

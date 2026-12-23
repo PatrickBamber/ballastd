@@ -254,6 +254,12 @@ class ReservationReleaseArgs(ReservationOwnerBody):
     reservation_id: Identifier
 
 
+class OptimiseApplyRequest(StrictModel):
+    """Body of ``POST /optimise/apply``: a plan that the caller has seen and approves."""
+
+    plan_id: Identifier
+
+
 class DrainRequest(StrictModel):
     """Optional body of ``POST /drain``."""
 
@@ -285,6 +291,18 @@ class LeaseView(StrictModel):
     pid: StrictInt | None = None
 
 
+class UseView(StrictModel):
+    """Whether something uses it, from what its server reports and its lease's renewals."""
+
+    state: Literal["in_use", "idle", "unknown"]
+    last_used_s: Annotated[float, Strict(), Field(ge=0)] | None = None
+    """How long ago, as far as it is known."""
+    reclaimable: StrictBool = False
+    """Idle, and ``ballast optimise`` may stop it."""
+    reason: StrictStr | None = None
+    """Why it is not known, or why it may not be stopped although it is idle."""
+
+
 class WorkloadSummary(StrictModel):
     workload_id: Identifier
     spec_name: Identifier
@@ -297,6 +315,8 @@ class WorkloadSummary(StrictModel):
     """While ``starting``: the last readiness probe result (e.g. ``HTTP 503``)."""
     dependants: tuple[Identifier, ...] = ()
     """Active workloads whose profile names this one in ``depends_on``."""
+    use: UseView | None = None
+    """Only while it runs."""
 
 
 class EndingView(StrictModel):
@@ -389,6 +409,43 @@ class PlanResponse(StrictModel):
     thrash_reason: StrictStr | None = None
     observation_error: StrictStr | None = None
     """Set if a fresh probe sweep failed; the plan then uses the last observation."""
+
+
+class ReclaimView(StrictModel):
+    """An idle workload that the plan would stop."""
+
+    workload_id: Identifier
+    owner: Identifier
+    idle_s: Annotated[float, Strict(), Field(ge=0)]
+    frees: FrozenMap[Identifier, ByteCount]
+    """Per pool, once its release is verified."""
+    dependants: tuple[Identifier, ...] = ()
+
+
+class KeptView(StrictModel):
+    workload_id: Identifier
+    reason: StrictStr
+
+
+class OptimisePlanResponse(StrictModel):
+    """``POST /optimise/plan``. Nothing is stopped until the plan is applied."""
+
+    plan_id: Identifier | None
+    """``None`` if there is nothing to stop. Valid once, for ``expires_in_s``."""
+    expires_in_s: StrictFloat
+    reclaim: tuple[ReclaimView, ...]
+    frees: FrozenMap[Identifier, ByteCount]
+    kept: tuple[KeptView, ...]
+    """Every other running workload."""
+
+
+class OptimiseApplyResponse(StrictModel):
+    stopped: tuple[Identifier, ...]
+    """Their memory is verified free."""
+    skipped: tuple[KeptView, ...]
+    """Not touched, for instance because they were used since the plan."""
+    failed: tuple[KeptView, ...]
+    """Told to stop, but their memory still counts as taken."""
 
 
 class PsiView(StrictModel):

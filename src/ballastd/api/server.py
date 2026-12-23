@@ -61,6 +61,7 @@ from ballastd.api.schemas import (
     AcquireRequest,
     ActivateRequest,
     DrainBody,
+    OptimiseApplyRequest,
     OwnerRequest,
     PlanRequest,
     ReleaseBody,
@@ -91,6 +92,7 @@ from ballastd.errors import (
     StateStoreError,
     TopologyError,
     UnknownLease,
+    UnknownPlan,
     UnknownPool,
     UnknownReservation,
     UnknownWorkload,
@@ -135,6 +137,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (UnknownLease, 404),
     (UnknownWorkload, 404),
     (UnknownReservation, 404),
+    (UnknownPlan, 404),
     (UnknownPool, 404),
     (LeaseOwnerMismatch, 409),
     (ReservationOwnerMismatch, 409),
@@ -391,6 +394,18 @@ async def mcp_endpoint(request: Request, server: McpServer, auth: AuthConfig) ->
 # -- application -----------------------------------------------------------------------
 
 
+def _optimise_routes(app: FastAPI) -> None:
+    @app.post("/optimise/plan")
+    async def optimise_plan(_: Read, request: Request) -> JSONResponse:
+        return _json(_service(request).optimise_plan())
+
+    @app.post("/optimise/apply")
+    async def optimise_apply(
+        body: OptimiseApplyRequest, _: Mutate, request: Request
+    ) -> JSONResponse:
+        return _json(await _service(request).optimise_apply(body.plan_id))
+
+
 def create_app(
     settings: ServerSettings,
     *,
@@ -426,7 +441,7 @@ def create_app(
         allowed_origins=settings.config.api.origins,
     )
     install_error_handlers(app)
-    _install_gui(app, settings.auth)
+    _install_extras(app, settings.auth)
     mcp = McpServer(_local_backend(service))
 
     @app.exception_handler(RequestValidationError)
@@ -558,9 +573,10 @@ def create_app(
     return app
 
 
-def _install_gui(app: FastAPI, auth: AuthConfig) -> None:
-    """The web GUI and the reads that only it needs."""
+def _install_extras(app: FastAPI, auth: AuthConfig) -> None:
+    """The web GUI, the reads that only it needs, and ``ballast optimise``."""
     install_ui(app)
+    _optimise_routes(app)
 
     @app.get("/about")
     async def about(_: Read, request: Request) -> JSONResponse:
