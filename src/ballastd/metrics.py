@@ -1,0 +1,164 @@
+"""What a model server says about itself (``[workloads.metrics]``), for the web GUI.
+
+Optional and configured per workload, like a readiness probe: the address is an
+``http://`` URL on a loopback host, fetched with ``GET`` without credentials, redirects
+or proxies. No admission decision uses the answer. A figure that the server does not
+report is ``None``, never an estimate::
+
+    [workloads.metrics]
+    kind = "vllm"                       # or "ollama"
+    url = "http://127.0.0.1:8000"       # base address, without /metrics
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import socket
+import time
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Literal
+from urllib.parse import urlsplit
+
+from pydantic import StrictStr, field_validator
+
+from ballastd.readiness import check_loopback_url
+from ballastd.strict import StrictModel
+
+__all__ = ["MetricsSource", "OllamaModel", "OllamaReading", "VllmReading", "read_metrics"]
+
+_MAX_REPLY = 4 * 1024 * 1024
+_MAX_MODELS = 32
+_MAX_NAME = 120
+_OK_RE = re.compile(rb"HTTP/1\.[01] 200(?: |$)")
+_SAMPLE_RE = re.compile(r"(vllm:[a-z_]+)(?:\{.*\})? ([^ ]+)(?: [0-9]+)?")
+
+
+class MetricsSource(StrictModel):
+    kind: Literal["vllm", "ollama"]
+    url: StrictStr
+    """Base address on a loopback host; ``/metrics`` or ``/api/ps`` is added to it."""
+
+    @field_validator("url")
+    @classmethod
+    def _base_address(cls, url: str) -> str:
+        check_loopback_url(url, "metrics url")
+        parts = urlsplit(url)
+        if parts.path not in ("", "/") or "?" in url:
+            raise ValueError("metrics url must be a base address without a path or query")
+        return url
+
+
+@dataclass(frozen=True, slots=True)
+class VllmReading:
+    generated_tokens: float | None = None
+    """Since the server started."""
+    prompt_tokens: float | None = None
+    running: float | None = None
+    waiting: float | None = None
+    kv_cache: float | None = None
+    """Share in use, 0 to 1, of the fullest engine."""
+
+
+@dataclass(frozen=True, slots=True)
+class OllamaModel:
+    name: str
+    bytes: int | None
+    vram_bytes: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class OllamaReading:
+    models: tuple[OllamaModel, ...]
+
+
+def read_metrics(source: MetricsSource, timeout_s: float) -> VllmReading | OllamaReading | None:
+    """One blocking request within ``timeout_s``; ``None`` if there is no usable answer."""
+    path = "/metrics" if source.kind == "vllm" else "/api/ps"
+    try:
+        body = _get(source.url, path, time.monotonic() + timeout_s).decode("utf-8")
+        return _vllm(body) if source.kind == "vllm" else _ollama(json.loads(body))
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _get(url: str, path: str, deadline: float) -> bytes:
+    """HTTP/1.0, so that the body is plain and ends with the connection."""
+    parts = urlsplit(url)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or 80
+    authority = f"[{host}]" if ":" in host else host
+    request = (
+        f"GET {path} HTTP/1.0\r\nHost: {authority}:{port}\r\n"
+        "User-Agent: ballastd-metrics\r\nAccept: */*\r\n\r\n"
+    )
+    received = bytearray()
+    with socket.create_connection((host, port), timeout=_left(deadline)) as sock:
+        sock.sendall(request.encode("ascii"))
+        while True:
+            sock.settimeout(_left(deadline))
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            received += chunk
+            if len(received) > _MAX_REPLY:
+                raise ValueError("the answer is too long")
+    head, end, body = bytes(received).partition(b"\r\n\r\n")
+    if not end or not _OK_RE.match(head.split(b"\r\n", 1)[0]):
+        raise ValueError("no HTTP 200")
+    if b"\r\ntransfer-encoding:" in head.lower():
+        raise ValueError("unexpected transfer encoding")
+    return body
+
+
+def _left(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("timed out")
+    return left
+
+
+def _vllm(text: str) -> VllmReading:
+    found: dict[str, list[float]] = {}
+    for line in text.splitlines():
+        match = _SAMPLE_RE.fullmatch(line)
+        if match is None:
+            continue
+        value = float(match[2])
+        if math.isfinite(value) and value >= 0:
+            found.setdefault(match[1], []).append(value)
+
+    def total(name: str) -> float | None:
+        return sum(found[name]) if name in found else None
+
+    fill = found.get("vllm:kv_cache_usage_perc") or found.get("vllm:gpu_cache_usage_perc")
+    return VllmReading(
+        generated_tokens=total("vllm:generation_tokens_total"),
+        prompt_tokens=total("vllm:prompt_tokens_total"),
+        running=total("vllm:num_requests_running"),
+        waiting=total("vllm:num_requests_waiting"),
+        kv_cache=max(fill) if fill and max(fill) <= 1 else None,
+    )
+
+
+def _ollama(reply: object) -> OllamaReading:
+    models = reply.get("models") if isinstance(reply, dict) else None
+    if not isinstance(models, list):
+        raise ValueError("no list of models")
+    return OllamaReading(tuple(_ollama_models(models[:_MAX_MODELS])))
+
+
+def _ollama_models(models: list[object]) -> Iterable[OllamaModel]:
+    for model in models:
+        if isinstance(model, dict) and isinstance(model.get("name"), str):
+            yield OllamaModel(
+                name=model["name"][:_MAX_NAME],
+                bytes=_size(model.get("size")),
+                vram_bytes=_size(model.get("size_vram")),
+            )
+
+
+def _size(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value < 2**63 else None

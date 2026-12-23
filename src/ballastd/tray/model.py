@@ -61,6 +61,7 @@ class Workload(_Reply):
     state: str
     owner: str
     lease_id: str | None = None
+    dependants: list[str] = []
     charges: dict[str, _Bytes]
     usage: dict[str, _Bytes | None] = {}
 

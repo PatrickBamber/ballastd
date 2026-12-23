@@ -482,6 +482,13 @@ def demo(port: int | None) -> None:
         click.echo(f"Demo running. Nothing in it is real. Ctrl+C ends it.\n  Web GUI: {url}/ui")
         click.echo(f"  Tray:    ballast tray --url {url}")
 
+    def finish(*_: object) -> None:
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGINT, finish)
+    signal.signal(signal.SIGTERM, finish)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, lambda *_: signal.raise_signal(signal.SIGTERM))
     configure_daemon_logging("error", audit=False)
     with tempfile.TemporaryDirectory(prefix="ballastd-demo-", ignore_cleanup_errors=True) as work:
         settings = ServerSettings(
@@ -677,6 +684,8 @@ def plan(client: BallastClient, workload: str, as_json: bool) -> None:
                 f"headroom={_gib(p['headroom_bytes'])} recovered={_gib(p['recovered_bytes'])} "
                 f"{'ok' if p['satisfied'] else 'SHORT'}"
             )
+        if data.get("dependants"):
+            lines.append(f"  used by: {', '.join(data['dependants'])} (depends_on a victim)")
         if data.get("thrashing"):
             lines.append(f"  thrash guard would refuse: {data.get('thrash_reason')}")
         return "\n".join(lines)

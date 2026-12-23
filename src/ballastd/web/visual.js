@@ -1,0 +1,329 @@
+import { capitalize, duration, gib, h, svg } from "./dom.js";
+
+const BADGES = {
+  reserved: "Starting",
+  starting: "Starting",
+  running: "Running",
+  stopping: "Stopping",
+};
+
+const REASONS = {
+  evicted: "to make room for another workload",
+  operator_stop: "by the operator",
+  lease_released: "its lease was released",
+  lease_expired: "its lease expired",
+};
+
+export function badge(workload, ending = null) {
+  if (workload) {
+    const text = BADGES[workload.state] ?? capitalize(workload.state);
+    return h("span", { class: "state", "data-state": workload.state }, text);
+  }
+  if (!ending) return h("span", { class: "state", "data-state": "idle" }, "Not running");
+  return h("span", { class: "state", "data-state": ending.outcome }, capitalize(ending.outcome));
+}
+
+function endingText(ending) {
+  const reason = ending.reason ? `: ${REASONS[ending.reason] ?? ending.reason}` : "";
+  return `${duration(ending.age_s)} ago${reason}`;
+}
+
+function meter(domain, charge, used) {
+  const share = charge && used != null ? Math.min(100, (100 * used) / charge) : 0;
+  const text = used == null ? `${gib(charge)} declared` : `${gib(used)} of ${gib(charge)}`;
+  return h(
+    "div",
+    { class: "meter", "data-key": domain },
+    h("span", { class: "soft" }, domain),
+    h("span", { class: "num" }, text),
+    used == null
+      ? null
+      : h(
+          "div",
+          { class: "track", role: "img", "aria-label": `${domain}: ${text}` },
+          h("div", { class: "fill", "data-fill": share }),
+        ),
+  );
+}
+
+const rate = (value) => (value >= 100 ? value.toFixed(0) : value.toFixed(1));
+
+function fact(name, value) {
+  return h("div", { "data-key": name }, h("dt", null, name), h("dd", null, value));
+}
+
+function serverFacts(activity) {
+  if (!activity) return null;
+  const found = [
+    ["Tokens/s", activity.generated_tokens_per_s, rate],
+    ["Prompt tokens/s", activity.prompt_tokens_per_s, rate],
+    ["Requests running", activity.requests_running, (n) => n.toFixed(0)],
+    ["Queued", activity.requests_waiting, (n) => n.toFixed(0)],
+    ["KV cache", activity.kv_cache_percent, (n) => `${n.toFixed(1)}%`],
+  ].filter(([, value]) => value != null);
+  const models = (activity.models ?? []).map((model) => [
+    model.name,
+    model.bytes == null
+      ? "loaded"
+      : model.vram_bytes == null
+        ? gib(model.bytes)
+        : `${gib(model.bytes)}, ${gib(model.vram_bytes)} on the GPU`,
+  ]);
+  if (activity.models && !models.length) models.push(["Models", "none loaded"]);
+  if (!found.length && !models.length) return null;
+  return h(
+    "dl",
+    { class: "facts live", "data-key": "live" },
+    found.map(([name, value, format]) => fact(name, format(value))),
+    models.map(([name, value]) => fact(name, value)),
+  );
+}
+
+function card(key, profile, workload, ending, activity, buttons) {
+  const charges = (workload ?? profile).charges;
+  const depends = profile?.depends_on ?? [];
+  return h(
+    "article",
+    {
+      class: "card",
+      "data-key": key,
+      "data-state": workload?.state ?? ending?.outcome ?? "idle",
+    },
+    h(
+      "header",
+      { class: "card-head", "data-key": "head" },
+      h("h3", null, workload?.spec_name ?? profile.name),
+      badge(workload, ending),
+    ),
+    h(
+      "p",
+      { class: "soft", "data-key": "holder" },
+      profile?.driver === "docker" ? "Container" : profile ? "Process" : "Profile removed",
+      workload ? `, held by ${workload.owner}` : "",
+      !workload && ending ? `, ended ${endingText(ending)}` : "",
+      workload?.readiness ? `, ${workload.readiness}` : "",
+    ),
+    h(
+      "div",
+      { class: "meters", "data-key": "meters" },
+      Object.entries(charges).map(([domain, charge]) =>
+        meter(domain, charge, workload?.usage[domain]),
+      ),
+    ),
+    depends.length
+      ? h("p", { class: "soft", "data-key": "depends" }, `Depends on ${depends.join(", ")}`)
+      : null,
+    serverFacts(activity),
+    h("div", { class: "actions", "data-key": "actions" }, buttons),
+  );
+}
+
+export function workloadCards(status, profiles, activity, { startButton, activeButtons }) {
+  const live = new Map((activity?.workloads ?? []).map((found) => [found.workload_id, found]));
+  const endings = new Map(status.endings.map((ending) => [ending.spec_name, ending]));
+  const known = new Map(profiles.map((profile) => [profile.name, profile]));
+  const names = new Set([...known.keys(), ...status.workloads.map((w) => w.spec_name)]);
+  const cards = [...names].flatMap((name) => {
+    const profile = known.get(name) ?? null;
+    const active = status.workloads.filter((workload) => workload.spec_name === name);
+    if (!active.length) {
+      const ending = endings.get(name);
+      return [card(`card:${name}`, profile, null, ending, null, startButton(profile))];
+    }
+    return active.map((workload, index) => {
+      const id = workload.workload_id;
+      const key = index ? `card:${name}/${id}` : `card:${name}`;
+      const buttons = activeButtons(workload, profile, index === 0);
+      return card(key, profile, workload, null, live.get(id), buttons);
+    });
+  });
+  const order = (element) => (element.getAttribute("data-key").includes("/") ? 1 : 0);
+  if (!cards.length)
+    return [h("p", { class: "empty", "data-key": "none" }, "No workloads are configured.")];
+  return cards.sort((a, b) => order(a) - order(b));
+}
+
+function perSecond(bytes) {
+  if (bytes < 1e6) return `${(bytes / 1e3).toFixed(0)} kB/s`;
+  return bytes < 1e9 ? `${(bytes / 1e6).toFixed(1)} MB/s` : `${(bytes / 1e9).toFixed(2)} GB/s`;
+}
+
+export function activityFacts(host) {
+  return [
+    ["CPU", host?.cpu_percent, (n) => `${n.toFixed(0)}%`],
+    ["Network in", host?.net_received_bytes_per_s, perSecond],
+    ["Network out", host?.net_sent_bytes_per_s, perSecond],
+  ]
+    .filter(([, value]) => value != null)
+    .map(([name, value, format]) => fact(name, format(value)));
+}
+
+const COLUMN = { holder: 0, workload: 330, pool: 660 };
+const WIDTH = 210;
+const HEIGHT = 40;
+const STEP = 56;
+const TOP = 28;
+const FULL_WIDTH = COLUMN.pool + WIDTH;
+
+const shorten = (text) => (text.length > 26 ? `${text.slice(0, 25)}\u2026` : text);
+
+function layout(nodes) {
+  const counts = {};
+  for (const { kind } of nodes) counts[kind] = (counts[kind] ?? 0) + 1;
+  const rows = Math.max(1, ...Object.values(counts));
+  const seen = {};
+  const places = new Map();
+  for (const node of nodes) {
+    const index = seen[node.kind] ?? 0;
+    seen[node.kind] = index + 1;
+    const offset = ((rows - counts[node.kind]) * STEP) / 2;
+    places.set(node.id, { ...node, x: COLUMN[node.kind], y: TOP + offset + index * STEP });
+  }
+  return { places, height: TOP + rows * STEP };
+}
+
+function across(from, to) {
+  const [x1, y1] = [from.x + WIDTH, from.y + HEIGHT / 2];
+  const [x2, y2] = [to.x, to.y + HEIGHT / 2];
+  const middle = (x1 + x2) / 2;
+  return `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${x2} ${y2}`;
+}
+
+function around(from, to) {
+  const x = from.x + WIDTH;
+  const [y1, y2] = [from.y + HEIGHT * 0.75, to.y + HEIGHT * 0.25];
+  const reach = x + 34 + Math.abs(y2 - y1) / 8;
+  return `M ${x} ${y1} C ${reach} ${y1}, ${reach} ${y2}, ${x + 7} ${y2}`;
+}
+
+function edge(kind, from, to, width, title) {
+  return svg(
+    "path",
+    {
+      class: `edge edge-${kind}`,
+      "data-key": `${kind}:${from.id}>${to.id}`,
+      d: kind === "depends" ? around(from, to) : across(from, to),
+      "stroke-width": width,
+      "marker-end": kind === "depends" ? "url(#arrow)" : null,
+    },
+    svg("title", null, title),
+  );
+}
+
+function drawNode({ id, kind, name, detail, state, x, y }) {
+  return svg(
+    "g",
+    { class: `node node-${kind}`, "data-key": id, "data-state": state ?? null },
+    svg("title", null, `${name}, ${detail}`),
+    svg("rect", { x, y, width: WIDTH, height: HEIGHT, rx: 5 }),
+    svg("text", { x: x + 10, y: y + 17 }, shorten(name)),
+    svg("text", { class: "node-detail", x: x + 10, y: y + 32 }, shorten(detail)),
+  );
+}
+
+function relations(status, profiles) {
+  const nodes = new Map();
+  const edges = [];
+  const add = (kind, name, detail, state) => {
+    const id = `${kind}:${name}`;
+    if (!nodes.has(id)) nodes.set(id, { id, kind, name, detail, state });
+    return id;
+  };
+  const poolOf = new Map();
+  for (const pool of status.pools) {
+    const left =
+      pool.headroom_bytes == null ? "not measured" : `${gib(pool.headroom_bytes)} headroom`;
+    add("pool", pool.pool, left);
+    for (const domain of pool.domains) poolOf.set(domain, pool);
+  }
+  const memory = (from, pool, bytes, name) => {
+    const width = 1.5 + (pool.capacity_bytes ? (12 * bytes) / pool.capacity_bytes : 0);
+    edges.push([
+      "memory",
+      from,
+      `pool:${pool.pool}`,
+      width,
+      `${name} takes ${gib(bytes)} of ${pool.pool}`,
+    ]);
+  };
+  const dependsOn = new Map(profiles.map((profile) => [profile.name, profile.depends_on]));
+  for (const workload of status.workloads) {
+    const name = workload.workload_id;
+    const id = add("workload", name, BADGES[workload.state] ?? workload.state, workload.state);
+    const holder = add("holder", workload.owner, "Holder");
+    edges.push(["lease", holder, id, 1.5, `${workload.owner} holds the lease of ${name}`]);
+    const perPool = new Map();
+    for (const [domain, charge] of Object.entries(workload.charges)) {
+      const pool = poolOf.get(domain);
+      if (pool)
+        perPool.set(pool, (perPool.get(pool) ?? 0) + Math.max(charge, workload.usage[domain] ?? 0));
+    }
+    for (const [pool, bytes] of perPool) memory(id, pool, bytes, name);
+  }
+  for (const reservation of status.reservations) {
+    const name = reservation.reservation_id;
+    const id = add("workload", name, `Reservation, ${gib(reservation.bytes)}`, "reservation");
+    const holder = add("holder", reservation.owner, "Holder");
+    edges.push(["lease", holder, id, 1.5, `${reservation.owner} holds ${name}`]);
+    const pool = status.pools.find((found) => found.pool === reservation.pool);
+    if (pool) memory(id, pool, reservation.bytes, name);
+  }
+  for (const workload of status.workloads) {
+    for (const needed of dependsOn.get(workload.spec_name) ?? []) {
+      const running = status.workloads.filter((found) => found.spec_name === needed);
+      const targets = running.length
+        ? running.map((found) => `workload:${found.workload_id}`)
+        : [add("workload", needed, "Not running", "idle")];
+      for (const target of targets) {
+        const title = `${workload.workload_id} depends on ${needed}`;
+        edges.push(["depends", `workload:${workload.workload_id}`, target, 1.5, title]);
+      }
+    }
+  }
+  return { nodes: [...nodes.values()], edges };
+}
+
+export function graph(status, profiles) {
+  if (!status.workloads.length && !status.reservations.length) {
+    return [h("p", { class: "empty", "data-key": "none" }, "Nothing is running or reserved.")];
+  }
+  const { nodes, edges } = relations(status, profiles);
+  const { places, height } = layout(nodes);
+  const heading = (x, text) => svg("text", { class: "column", x, y: 14, "data-key": text }, text);
+  return [
+    svg(
+      "svg",
+      {
+        "data-key": "graph",
+        viewBox: `-2 0 ${FULL_WIDTH + 4} ${height}`,
+        role: "img",
+        "aria-label": edges.map(([, , , , title]) => title).join(". "),
+      },
+      svg(
+        "defs",
+        { "data-key": "defs" },
+        svg(
+          "marker",
+          {
+            id: "arrow",
+            viewBox: "0 0 8 8",
+            refX: 1,
+            refY: 4,
+            markerWidth: 8,
+            markerHeight: 8,
+            markerUnits: "userSpaceOnUse",
+            orient: "auto",
+          },
+          svg("path", { class: "arrow", d: "M 0 0 L 8 4 L 0 8 z" }),
+        ),
+      ),
+      heading(COLUMN.holder, "Held by"),
+      heading(COLUMN.workload, "Workloads and reservations"),
+      heading(COLUMN.pool, "Memory pools"),
+      edges.map(([kind, from, to, width, title]) =>
+        edge(kind, places.get(from), places.get(to), width, title),
+      ),
+      [...places.values()].map(drawNode),
+    ),
+  ];
+}

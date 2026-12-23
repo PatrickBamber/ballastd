@@ -49,16 +49,21 @@ from ballastd.topology import PoolKind
 from ballastd.workload import WorkloadDriver
 
 __all__ = [
+    "AboutResponse",
     "AcquireRequest",
     "AcquireResponse",
     "ActivateRequest",
+    "ActivityResponse",
     "CheckView",
     "DrainBody",
     "DrainErrorView",
     "DrainRequest",
     "DrainResponse",
     "DrainedLeaseView",
+    "EndingView",
+    "HostActivityView",
     "LeaseView",
+    "LoadedModelView",
     "NoArguments",
     "OwnerRequest",
     "PlanRequest",
@@ -81,6 +86,7 @@ __all__ = [
     "ReserveResponse",
     "StatusResponse",
     "StopRequest",
+    "WorkloadActivityView",
     "WorkloadSummary",
 ]
 
@@ -289,11 +295,26 @@ class WorkloadSummary(StrictModel):
     lease_id: Identifier | None = None
     readiness: StrictStr | None = None
     """While ``starting``: the last readiness probe result (e.g. ``HTTP 503``)."""
+    dependants: tuple[Identifier, ...] = ()
+    """Active workloads whose profile names this one in ``depends_on``."""
+
+
+class EndingView(StrictModel):
+    """How the last workload of a profile ended, since the daemon started."""
+
+    spec_name: Identifier
+    workload_id: Identifier
+    outcome: Literal["stopped", "evicted", "failed"]
+    """``evicted``: stopped for another workload or by the operator, whoever held it."""
+    reason: StrictStr | None = None
+    age_s: Annotated[float, Strict(), Field(ge=0)]
 
 
 class PoolHeadroomView(StrictModel):
     pool: Identifier
     kind: Annotated[PoolKind, Field(strict=False), BeforeValidator(enum_input)]
+    domains: tuple[Identifier, ...] = ()
+    """The memory domains, as in a workload's ``charges``, that take from this pool."""
     capacity_bytes: ByteCount | None = None
     """Physical size of the pool (``None`` only from daemons before 0.2.0)."""
     floor_bytes: ByteCount
@@ -322,10 +343,13 @@ class PoolHeadroomView(StrictModel):
     its job allocates, that memory is counted twice."""
 
     @classmethod
-    def from_ledger(cls, ph: PoolHeadroom, kind: PoolKind) -> PoolHeadroomView:
+    def from_ledger(
+        cls, ph: PoolHeadroom, kind: PoolKind, domains: tuple[str, ...]
+    ) -> PoolHeadroomView:
         return cls(
             pool=ph.pool_id,
             kind=kind,
+            domains=domains,
             capacity_bytes=ph.capacity,
             floor_bytes=ph.floor,
             observed_available_bytes=ph.observed_available,
@@ -355,6 +379,8 @@ class PlanResponse(StrictModel):
     feasible: StrictBool
     needs_eviction: StrictBool
     victims: tuple[Identifier, ...]
+    dependants: tuple[Identifier, ...] = ()
+    """Other active workloads that use one of the victims (``depends_on``)."""
     reasons: tuple[StrictStr, ...]
     pools: tuple[PoolPlanView, ...]
     summary: StrictStr
@@ -474,6 +500,57 @@ class StatusResponse(StrictModel):
     """The last good sweep is too old to trust (``/ready`` fails as well)."""
     host_os: StrictStr | None = None
     """Operating system, kernel release and architecture of the daemon's host."""
+    endings: tuple[EndingView, ...] = ()
+    """The last one per profile; the daemon forgets them when it restarts."""
+
+
+class AboutResponse(StrictModel):
+    """``GET /about``: the installation, and what the caller may do with it."""
+
+    version: StrictStr
+    commit: StrictStr | None = None
+    """Only if it was installed from git."""
+    driver: StrictStr
+    host_os: StrictStr
+    access: Literal["open", "read", "control"]
+    """``open``: no tokens are configured. ``read``: the token cannot change anything."""
+
+
+class HostActivityView(StrictModel):
+    """``None``: not measured on this system, or not yet."""
+
+    cpu_percent: StrictFloat | None = None
+    """Of all CPUs together."""
+    net_received_bytes_per_s: StrictFloat | None = None
+    """All hardware network interfaces together."""
+    net_sent_bytes_per_s: StrictFloat | None = None
+
+
+class LoadedModelView(StrictModel):
+    name: StrictStr
+    bytes: ByteCount | None = None
+    vram_bytes: ByteCount | None = None
+
+
+class WorkloadActivityView(StrictModel):
+    """What the model server of a workload reports; ``None`` is what it does not."""
+
+    workload_id: Identifier
+    source: Literal["vllm", "ollama"]
+    generated_tokens_per_s: StrictFloat | None = None
+    prompt_tokens_per_s: StrictFloat | None = None
+    requests_running: StrictFloat | None = None
+    requests_waiting: StrictFloat | None = None
+    kv_cache_percent: StrictFloat | None = None
+    models: tuple[LoadedModelView, ...] | None = None
+
+
+class ActivityResponse(StrictModel):
+    """``GET /activity``: live figures for people. No decision of the daemon uses them."""
+
+    host: HostActivityView
+    workloads: tuple[WorkloadActivityView, ...]
+    """Running workloads with ``[workloads.metrics]`` whose server answered."""
 
 
 class AcquireResponse(StrictModel):
@@ -496,6 +573,7 @@ class ProfileView(StrictModel):
     evictable: StrictBool
     active: tuple[Identifier, ...] = ()
     """Charged workloads currently running this profile."""
+    depends_on: tuple[Identifier, ...] = ()
     readiness: ReadinessProbe | None = None
     """The probe that must pass before a workload of this profile is ``running``."""
     acquire_timeout_s: Annotated[float, Strict(), Field(gt=0)] | None = None

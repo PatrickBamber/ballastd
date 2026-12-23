@@ -30,6 +30,7 @@ class Stop:
     workload_id: str
     lease_id: str
     owner: str
+    dependants: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,7 @@ class Evict:
     workload_id: str
     owner: str
     pinned: bool = False
+    dependants: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +101,7 @@ def _pool(pool: Pool) -> Entry:
 
 
 def _workload(workload: Workload, *, pinned: bool, busy: bool) -> Entry:
-    name, owner = workload.workload_id, workload.owner
+    name, owner, used = workload.workload_id, workload.owner, tuple(workload.dependants)
     children = [
         Entry(f"{workload.state.capitalize()}, {gib(workload.bytes)}"),
         Entry(f"Held by {owner}"),
@@ -107,8 +109,8 @@ def _workload(workload: Workload, *, pinned: bool, busy: bool) -> Entry:
     if not busy:
         children.append(SEPARATOR)
         if workload.lease_id is not None:
-            children.append(Entry("Stop\u2026", Stop(name, workload.lease_id, owner)))
-        children.append(Entry("Evict\u2026", Evict(name, owner, pinned)))
+            children.append(Entry("Stop\u2026", Stop(name, workload.lease_id, owner, used)))
+        children.append(Entry("Evict\u2026", Evict(name, owner, pinned, used)))
     return Entry(name, children=tuple(children))
 
 
@@ -165,12 +167,17 @@ def build_menu(
     return tuple(entries)
 
 
+def _warning(dependants: tuple[str, ...]) -> str:
+    return f" Still in use by: {', '.join(dependants)}." if dependants else ""
+
+
 def confirmation(action: Destructive) -> Confirmation:
     match action:
         case Stop():
             return Confirmation(
                 "Stop this workload?",
-                f"This releases the lease held by {action.owner} and stops {action.workload_id}.",
+                f"This releases the lease held by {action.owner} and stops {action.workload_id}."
+                + _warning(action.dependants),
                 "Stop workload",
             )
         case Evict():
@@ -178,7 +185,8 @@ def confirmation(action: Destructive) -> Confirmation:
                 "Evict this workload?",
                 f"This stops {action.workload_id} as the operator. {action.owner} loses it "
                 "without being asked."
-                + (" It is configured never to be evicted automatically." * action.pinned),
+                + (" It is configured never to be evicted automatically." * action.pinned)
+                + _warning(action.dependants),
                 "Evict workload",
             )
         case Drain():

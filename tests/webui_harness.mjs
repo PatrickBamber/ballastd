@@ -156,6 +156,7 @@ globalThis.document = {
   hidden: false,
   getElementById: $,
   createElement: (tag) => new FakeElement(tag),
+  createElementNS: (_, tag) => new FakeElement(tag),
   addEventListener() {},
 };
 globalThis.sessionStorage = {
@@ -171,7 +172,10 @@ const world = {
   dialogs: [],
   plans: [],
   leases: [],
+  access: "control",
+  activity: { host: {}, workloads: [] },
   pool: {
+    domains: ["host"],
     pool: "unified",
     kind: "unified",
     capacity_bytes: 64 * GIB,
@@ -187,7 +191,17 @@ const world = {
   },
 };
 
+globalThis.location = { origin: "http://127.0.0.1:7433" };
+
 const views = {
+  about: () => ({
+    version: "0",
+    commit: null,
+    driver: "fake",
+    host_os: "Test",
+    access: world.access,
+  }),
+  activity: () => world.activity,
   status: () => ({
     version: "0",
     driver: "fake",
@@ -196,6 +210,7 @@ const views = {
     workloads: [],
     leases: [],
     reservations: [],
+    endings: [],
     unverified: {},
     inconsistent: null,
     psi: { thrashing: null },
@@ -204,7 +219,14 @@ const views = {
     sweep_stale: false,
   }),
   profiles: () => [
-    { name: "big", driver: "process", charges: { host: 45 * GIB }, evictable: true, active: [] },
+    {
+      name: "big",
+      driver: "process",
+      charges: { host: 45 * GIB },
+      evictable: true,
+      active: [],
+      depends_on: [],
+    },
   ],
   ready: () => ({ ready: true, checks: {} }),
 };

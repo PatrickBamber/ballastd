@@ -44,6 +44,7 @@ __all__ = [
     "ProbeOutcome",
     "ReadinessProbe",
     "TcpReadinessProbe",
+    "check_loopback_url",
     "is_loopback_host",
     "run_probe",
 ]
@@ -75,6 +76,28 @@ def _check_text(value: str, what: str) -> str:
     return value
 
 
+def check_loopback_url(url: str, what: str) -> None:
+    """``http://`` on a loopback host, without credentials or a fragment."""
+    _check_text(url, what)
+    if not url.isascii():
+        raise ValueError(f"{what} must be ASCII (percent-encode other characters)")
+    parts = urlsplit(url)
+    if parts.scheme != "http":
+        raise ValueError(f"{what} must use http:// (loopback only, no TLS)")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"{what} must not contain credentials")
+    if parts.fragment:
+        raise ValueError(f"{what} must not contain a fragment")
+    if not parts.hostname or not is_loopback_host(parts.hostname):
+        raise ValueError(f"{what} host must be loopback (127.0.0.1, ::1 or localhost)")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"{what} has an invalid port: {exc}") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"{what} has an invalid port: must be 1-65535")
+
+
 class _ProbeTiming(StrictModel):
     interval_s: ProbeSeconds = 2.0
     """Pause between attempts."""
@@ -94,24 +117,7 @@ class HttpReadinessProbe(_ProbeTiming):
     @field_validator("url")
     @classmethod
     def _loopback_url(cls, url: str) -> str:
-        _check_text(url, "readiness url")
-        if not url.isascii():
-            raise ValueError("readiness url must be ASCII (percent-encode other characters)")
-        parts = urlsplit(url)
-        if parts.scheme != "http":
-            raise ValueError("readiness url must use http:// (loopback only, no TLS)")
-        if parts.username is not None or parts.password is not None:
-            raise ValueError("readiness url must not contain credentials")
-        if parts.fragment:
-            raise ValueError("readiness url must not contain a fragment")
-        if not parts.hostname or not is_loopback_host(parts.hostname):
-            raise ValueError("readiness url host must be loopback (127.0.0.1, ::1 or localhost)")
-        try:
-            port = parts.port
-        except ValueError as exc:
-            raise ValueError(f"readiness url has an invalid port: {exc}") from None
-        if port is not None and not 1 <= port <= 65535:
-            raise ValueError("readiness url has an invalid port: must be 1-65535")
+        check_loopback_url(url, "readiness url")
         return url
 
     @model_validator(mode="after")

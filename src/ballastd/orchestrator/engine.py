@@ -260,6 +260,19 @@ class DrainReport:
         return not self.errors
 
 
+Outcome = Literal["stopped", "evicted", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class Ending:
+    """How a workload ended. In memory only, and only the last one per profile."""
+
+    workload_id: str
+    outcome: Outcome
+    reason: str | None
+    at_ns: int
+
+
 @dataclass(frozen=True, slots=True)
 class OrchestratorStatus:
     generation: int
@@ -431,6 +444,8 @@ class Orchestrator:
         self._sweep_lock = asyncio.Lock()
         self._in_critical = False
         self._inconsistent: str | None = None
+        self._end_reasons: dict[str, str] = {}
+        self._endings: dict[str, Ending] = {}
 
     # -- read side (never waits) ------------------------------------------------------
 
@@ -536,6 +551,8 @@ class Orchestrator:
     def _audit_workload(self, event: AuditEvent, wid: str, **fields: AuditValue) -> None:
         """A workload lifecycle audit line with its spec, owner and per-pool charge."""
         record = self._store.get_workload(wid)
+        if record is not None:
+            self._note_ending(event, record, fields.get("reason"))
         base: dict[str, AuditValue] = {"workload_id": wid}
         if record is not None:
             base |= {
@@ -1605,6 +1622,24 @@ class Orchestrator:
             if loop.time() >= deadline:
                 return False
             await asyncio.sleep(self.config.poll_interval_s)
+
+    def _note_ending(self, event: AuditEvent, record: WorkloadRecord, reason: AuditValue) -> None:
+        wid = record.workload_id
+        if event in ("workload.stopping", "workload.start_failed"):
+            self._end_reasons.setdefault(wid, str(reason))
+        elif event in ("workload.stopped", "workload.failed"):
+            why = self._end_reasons.pop(wid, None if reason is None else str(reason))
+            outcome: Outcome = "stopped"
+            if event == "workload.failed":
+                outcome = "failed"
+            elif why in ("evicted", "operator_stop"):
+                outcome = "evicted"
+            self._endings[record.spec_name] = Ending(wid, outcome, why, self.now_ns())
+
+    @property
+    def endings(self) -> Mapping[str, Ending]:
+        """The last :class:`Ending` of each profile that had one since the daemon started."""
+        return dict(self._endings)
 
     async def _abort_unbound(self, wid: str, process: ProcessIdentity) -> None:
         with suppress(BallastError):

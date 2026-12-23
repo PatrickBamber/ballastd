@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import socket
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -31,6 +32,8 @@ from ballastd.api.runtime import ServerSettings
 from ballastd.api.server import create_app
 from ballastd.cli import EXIT_INVALID, main
 from ballastd.client import BallastClient
+from ballastd.clientconf import Connection
+from ballastd.tray import app as app_module
 from ballastd.tray import desktop as desktop_module
 from ballastd.tray.app import TrayApp
 from ballastd.tray.model import Health, Offline, Pool, Readiness, Snapshot, Status, Workload
@@ -119,12 +122,28 @@ def test_health_follows_the_headroom(
 ) -> None:
     snapshot = healthy(status(headroom, capacity))
     assert snapshot.health is health
-    assert ("under 10% headroom in unified" in snapshot.summary) is (health is Health.LOW)
+    percent = None if headroom is None or not capacity else headroom * 100 // capacity
+    assert ("under 10% headroom in unified" in snapshot.summary) is (
+        percent is not None and percent < 10
+    )
+    assert ("headroom not known in unified" in snapshot.summary) is (percent is None)
 
 
 def test_percent_is_rounded_down_and_unknown_stays_unknown() -> None:
     assert Pool(pool="p", capacity_bytes=100_000, headroom_bytes=9999).percent == 9
     assert Pool(pool="p", capacity_bytes=1000, headroom_bytes=None).percent is None
+
+
+def test_a_low_pool_is_named_before_an_unknown_one() -> None:
+    found = Status.model_validate(
+        {
+            "version": "1",
+            "pools": [{"pool": "a"}, {"pool": "b", "capacity_bytes": 10, "headroom_bytes": 0}],
+            "workloads": [],
+            "leases": [],
+        }
+    )
+    assert healthy(found).summary == "ballastd 1: under 10% headroom in b"
 
 
 def test_not_ready_is_down_even_with_a_low_pool() -> None:
@@ -262,7 +281,7 @@ def test_no_dashboard_for_a_unix_socket() -> None:
     assert dashboard_url(connection) is None  # type: ignore[arg-type]
 
 
-Seen = list[tuple[str, str, dict[bytes, bytes], bytes]]
+Seen = list[tuple[str, str, dict[bytes, bytes], bytearray]]
 
 
 @pytest.fixture
@@ -276,17 +295,14 @@ def recording(app: ASGIApp, seen: Seen) -> ASGIApp:
             await app(scope, receive, send)
             return
         body = bytearray()
-        entry = (scope["method"], scope["path"], dict(scope["headers"]))
+        seen.append((scope["method"], scope["path"], dict(scope["headers"]), body))
 
         async def record() -> Message:
             message = await receive()
             body.extend(message.get("body", b""))
             return message
 
-        try:
-            await app(scope, record, send)
-        finally:
-            seen.append((*entry, bytes(body)))
+        await app(scope, record, send)
 
     return wrapped
 
@@ -360,7 +376,35 @@ def test_snapshot_of_a_real_daemon(
         "/health": None,
         "/status": f"Bearer {READ}".encode(),
         "/ready": f"Bearer {READ}".encode(),
+        "/profiles": f"Bearer {READ}".encode(),
     }
+    assert READ not in repr(session)
+    assert MUTATE not in repr(session)
+
+
+@pytest.mark.parametrize("kind", [Stop, Evict, Drain])
+def test_actions_send_the_mutate_token_and_reads_the_read_token(
+    daemon: str, requests_seen: Seen, monkeypatch: pytest.MonkeyPatch, kind: type[Action]
+) -> None:
+    lease(daemon)
+    action = offered(daemon, kind)
+    monkeypatch.setenv("BALLASTD_READ_TOKEN", READ)
+    monkeypatch.setenv("BALLASTD_MUTATE_TOKEN", MUTATE)
+    requests_seen.clear()
+    session_for(daemon, None).perform(action)
+    sent = [(method, headers.get(b"authorization")) for method, _, headers, _ in requests_seen]
+    assert [token for method, token in sent if method != "GET"] == [f"Bearer {MUTATE}".encode()]
+    assert {token for method, token in sent if method == "GET"} <= {f"Bearer {READ}".encode()}
+    assert len(sent) == (2 if kind is Drain else 1)
+
+
+@pytest.mark.parametrize(("name", "pinned"), [("pinned", True), ("small", False)])
+def test_evicting_a_pinned_profile_says_so(daemon: str, name: str, pinned: bool) -> None:
+    lease(daemon, name)
+    action = offered(daemon, Evict)
+    assert action.pinned is pinned
+    said = "configured never to be evicted automatically" in confirmation(action).text
+    assert said is pinned
 
 
 @pytest.mark.parametrize("kind", [Stop, Evict])
@@ -406,7 +450,7 @@ def test_a_read_token_changes_nothing(daemon: str, kind: type[Action]) -> None:
 def test_a_refusal_of_the_daemon_is_said(daemon: str) -> None:
     lease(daemon)
     stop = offered(daemon, Stop)
-    with pytest.raises(ActionFailed, match="Refused: "):
+    with pytest.raises(ActionFailed, match=r"ballastd refused \(HTTP 4\d\d\)|Not allowed"):
         session_for(daemon).perform(Stop(stop.workload_id, stop.lease_id, "someone-else"))
 
 
@@ -425,11 +469,16 @@ def test_a_wrong_token_gives_an_offline_snapshot(daemon: str) -> None:
     assert wrong not in repr(snapshot)
 
 
+Responder = Callable[[str, str, str], tuple[int, bytes]]
+
+
 @contextmanager
-def foreign(code: int, body: bytes) -> Iterator[str]:
+def answering(respond: Responder) -> Iterator[str]:
     class Handler(BaseHTTPRequestHandler):
         def answer(self) -> None:
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            sent = self.headers.get("Authorization", "")
+            code, body = respond(self.command, self.path, sent)
             self.send_response(code)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -449,6 +498,123 @@ def foreign(code: int, body: bytes) -> Iterator[str]:
         server.shutdown()
         server.server_close()
         thread.join(5)
+
+
+def foreign(code: int, body: bytes) -> AbstractContextManager[str]:
+    return answering(lambda *_: (code, body))
+
+
+EMPTY = {"version": "1", "pools": [], "workloads": [], "leases": []}
+ACTIONS: list[Stop | Evict | Drain] = [
+    Stop("w", "l", "o"),
+    Evict("w", "o"),
+    Drain(0, 0, frozenset()),
+]
+
+
+def daemon_that(change: tuple[int, bytes] | Responder) -> AbstractContextManager[str]:
+    def respond(method: str, path: str, sent: str) -> tuple[int, bytes]:
+        if method == "GET":
+            return 200, json.dumps(EMPTY).encode()
+        return change(method, path, sent) if callable(change) else change
+
+    return answering(respond)
+
+
+@pytest.mark.parametrize("action", ACTIONS)
+@pytest.mark.parametrize(
+    ("code", "text"),
+    [
+        (401, "Not allowed"),
+        (403, "Not allowed"),
+        (404, "no longer there"),
+        (409, "refused (HTTP 409)"),
+        (500, "failed (HTTP 500). Check what is still running"),
+        (502, "failed (HTTP 502). Check what is still running"),
+    ],
+)
+def test_an_error_text_never_quotes_the_daemon(
+    action: Stop | Evict | Drain, code: int, text: str
+) -> None:
+    def echo(method: str, path: str, sent: str) -> tuple[int, bytes]:
+        error = {"code": sent, "message": sent, "details": [sent]}
+        return code, json.dumps({"error": error}).encode()
+
+    with daemon_that(echo) as url:
+        desktop = FakeDesktop()
+        tray = TrayApp(desktop, lambda: session_for(url))
+        tray.refresh()
+        desktop.click(action)
+        finish()
+    (notice,) = desktop.notices
+    assert text in notice
+    assert MUTATE not in notice + repr(desktop.shown)
+
+
+@pytest.mark.parametrize("code", [409, 500, 502])
+def test_a_failed_read_never_quotes_the_daemon(code: int) -> None:
+    with answering(lambda _m, _p, sent: (code, sent.encode())) as url:
+        snapshot = session_for(url).snapshot()
+    assert snapshot.health is Health.DOWN
+    assert MUTATE not in repr(snapshot)
+
+
+@pytest.mark.parametrize("action", ACTIONS[:2])
+@pytest.mark.parametrize("body", [b"<html></html>", b"{}", b"", b'{"state": 1}', b"[]"])
+def test_an_unknown_answer_to_stop_or_evict_is_a_failure(action: Stop | Evict, body: bytes) -> None:
+    with daemon_that((200, body)) as url, pytest.raises(ActionFailed, match="known ballastd"):
+        session_for(url).perform(action)
+
+
+@pytest.mark.parametrize(
+    ("body", "text"),
+    [
+        (b'{"ok": false, "errors": []}', "did not finish: 0"),
+        (b'{"ok": false, "errors": ["a", "b"]}', "did not finish: 2"),
+        (b'{"errors": []}', "known ballastd"),
+        (b'{"ok": "yes", "errors": []}', "known ballastd"),
+    ],
+)
+def test_a_drain_that_is_not_ok_is_a_failure(body: bytes, text: str) -> None:
+    with daemon_that((200, body)) as url, pytest.raises(ActionFailed, match=text):
+        session_for(url).perform(Drain(0, 0, frozenset()))
+
+
+HUGE = 10**400
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"pools": [{"pool": "p", "capacity_bytes": HUGE, "headroom_bytes": 1}]},
+        {"pools": [{"pool": "p", "capacity_bytes": 1, "headroom_bytes": HUGE}]},
+        {"pools": [{"pool": "p", "capacity_bytes": 1, "headroom_bytes": -HUGE}]},
+        {"workloads": [workload(charges={"host": HUGE})]},
+        {"workloads": [workload(usage={"host": HUGE})]},
+        {"leases": [{"lease_id": "l", "workload_id": "w", "owner": "o", "expires_in_s": HUGE}]},
+    ],
+)
+def test_absurd_numbers_are_an_offline_snapshot(fields: dict[str, Any]) -> None:
+    answers = {
+        "/health": {},
+        "/status": {**EMPTY, **fields},
+        "/ready": {"ready": True},
+        "/profiles": [],
+    }
+    with answering(lambda _m, path, _s: (200, json.dumps(answers[path]).encode())) as url:
+        snapshot = session_for(url).snapshot()
+    assert (snapshot.health, snapshot.status) == (Health.DOWN, None)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [f"ftp://{USERINFO}@hidden.invalid/secret", f"http://{USERINFO}@/secret"],
+)
+def test_a_bad_url_is_not_quoted(url: str) -> None:
+    with pytest.raises(ValueError, match="invalid daemon URL") as raised:
+        BallastClient(url)
+    for part in ("user", "pw", "hidden", "secret"):
+        assert part not in str(raised.value)
 
 
 @pytest.mark.parametrize(
@@ -473,7 +639,7 @@ def test_a_foreign_server_is_offline_and_no_action_succeeds_there(code: int, bod
     assert (snapshot.health, snapshot.status) == (Health.DOWN, None)
 
 
-@pytest.mark.parametrize("action", [Stop("w", "l", "o"), Evict("w", "o"), Drain(0, 0, frozenset())])
+@pytest.mark.parametrize("action", ACTIONS)
 def test_a_daemon_that_is_down(action: Stop | Evict | Drain) -> None:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -506,29 +672,46 @@ def test_an_unsendable_token_is_never_quoted(
     assert BAD_TOKEN_PART not in captured.out + captured.err + caplog.text
 
 
+Shown = tuple[Health, str, tuple[Entry, ...], Callable[[Action], None]]
+
+
 class FakeDesktop:
     def __init__(self, answer: bool = True) -> None:
         self.answer = answer
-        self.shown: list[tuple[Health, str, tuple[Entry, ...]]] = []
+        self.shown: list[Shown] = []
         self.asked: list[Confirmation] = []
         self.notices: list[str] = []
         self.opened: list[str] = []
         self.stopped = False
+        self.failures = 0
         self.gate = threading.Event()
         self.gate.set()
         self.asking = threading.Event()
-        self.clicked: Callable[[Action], None] | None = None
         self.polled = threading.Event()
+        self.until: Callable[[], None] = lambda: None
 
-    def run(self, on_ready: Callable[[], None], on_action: Callable[[Action], None]) -> None:
-        self.clicked = on_action
+    def run(self, on_ready: Callable[[], None]) -> None:
         on_ready()
         assert self.polled.wait(5)
+        self.until()
 
-    def show(self, health: Health, title: str, menu: tuple[Entry, ...]) -> None:
-        self.shown.append((health, title, menu))
-        if title != "Connecting to ballastd":
+    def show(
+        self,
+        health: Health,
+        title: str,
+        menu: tuple[Entry, ...],
+        on_action: Callable[[Action], None],
+    ) -> None:
+        connecting = title == "Connecting to ballastd"
+        if self.failures and not connecting:
+            self.failures -= 1
+            raise RuntimeError("cannot draw this")
+        self.shown.append((health, title, menu, on_action))
+        if not connecting:
             self.polled.set()
+
+    def click(self, action: Action, menu: int = -1) -> None:
+        self.shown[menu][3](action)
 
     def confirm(self, question: Confirmation) -> bool:
         self.asked.append(question)
@@ -550,9 +733,12 @@ class FakeSession(Session):
     outcome: str | Exception
     performed: list[object]
 
-    def __init__(self, outcome: str | Exception = "done") -> None:
+    def __init__(self, outcome: str | Exception = "done", port: int = 1) -> None:
         client = BallastClient()
-        super().__init__(reader=client, actor=client, dashboard=None)
+        connection = Connection(f"http://127.0.0.1:{port}", None, None, "--url", None)
+        super().__init__(
+            connections=(connection, connection), reader=client, actor=client, dashboard=None
+        )
         object.__setattr__(self, "outcome", outcome)
         object.__setattr__(self, "performed", [])
 
@@ -577,6 +763,17 @@ def last_actions(desktop: FakeDesktop) -> list[Action]:
     return actions(desktop.shown[-1][2])
 
 
+def texts(menu: Shown) -> list[str]:
+    return [entry.text for entry in menu[2]]
+
+
+def wait_until(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+
 EVICT = Evict("w-1", "agent")
 
 
@@ -585,30 +782,74 @@ def test_an_action_runs_only_after_a_yes(answer: bool, performed: list[object]) 
     desktop, session = FakeDesktop(answer), FakeSession()
     tray = TrayApp(desktop, lambda: session)
     tray.refresh()
-    tray.act(EVICT)
+    desktop.click(EVICT)
     finish()
     assert desktop.asked == [confirmation(EVICT)]
     assert session.performed == performed
     assert desktop.notices == (["done"] if answer else [])
+    assert any("Working\u2026" in texts(menu) for menu in desktop.shown) is answer
     assert EVICT in last_actions(desktop)
 
 
-def test_clicks_while_busy_are_ignored_and_the_session_is_the_one_seen() -> None:
-    desktop, first, second = FakeDesktop(), FakeSession("one"), FakeSession("two")
-    current = [first]
-    tray = TrayApp(desktop, lambda: current[0])
+def test_clicks_while_busy_are_ignored() -> None:
+    desktop, session = FakeDesktop(), FakeSession()
+    tray = TrayApp(desktop, lambda: session)
     tray.refresh()
     desktop.gate.clear()
-    tray.act(EVICT)
+    desktop.click(EVICT)
     assert desktop.asking.wait(5)
-    current[0] = second
     tray.refresh()
     assert EVICT not in last_actions(desktop)
-    tray.act(EVICT)
+    desktop.click(EVICT, menu=0)
     desktop.gate.set()
     finish()
     assert len(desktop.asked) == 1
+    assert session.performed == [EVICT]
+
+
+@pytest.mark.parametrize("during_the_dialog", [False, True])
+def test_a_click_reaches_the_daemon_whose_menu_it_was(during_the_dialog: bool) -> None:
+    desktop, first, second = FakeDesktop(), FakeSession(port=1), FakeSession(port=2)
+    current = [first]
+    tray = TrayApp(desktop, lambda: current[0])
+    tray.refresh()
+    if during_the_dialog:
+        desktop.gate.clear()
+        desktop.click(EVICT)
+        assert desktop.asking.wait(5)
+    current[0] = second
+    tray.refresh()
+    assert len(desktop.shown) >= 2
+    if not during_the_dialog:
+        desktop.click(EVICT, menu=0)
+    desktop.gate.set()
+    finish()
     assert (first.performed, second.performed) == ([EVICT], [])
+
+
+@pytest.mark.parametrize(
+    ("second", "shows"),
+    [
+        (("http://127.0.0.1:9", READ), 1),
+        (("http://127.0.0.1:9", MUTATE), 2),
+        (("http://127.0.0.1:10", READ), 2),
+    ],
+)
+def test_only_another_daemon_or_token_makes_a_new_menu(
+    monkeypatch: pytest.MonkeyPatch, second: tuple[str, str], shows: int
+) -> None:
+    monkeypatch.setattr(Session, "snapshot", lambda _: healthy(held()))
+    unix = [("http://127.0.0.1:9", READ), second]
+    sessions = [
+        connect(url=None, uds=url, token=token, timeout=1, warn=lambda _: None)
+        for url, token in unix
+    ]
+    assert (sessions[0] == sessions[1]) is (shows == 1)
+    desktop = FakeDesktop()
+    tray = TrayApp(desktop, lambda: sessions.pop(0))
+    tray.refresh()
+    tray.refresh()
+    assert len(desktop.shown) == shows
 
 
 def test_a_failure_becomes_the_note_and_a_notice() -> None:
@@ -616,11 +857,27 @@ def test_a_failure_becomes_the_note_and_a_notice() -> None:
     session = FakeSession(ActionFailed("Refused: no"))
     tray = TrayApp(desktop, lambda: session)
     tray.refresh()
-    tray.act(EVICT)
+    desktop.click(EVICT)
     finish()
     assert desktop.notices == ["Refused: no"]
     assert desktop.shown[-1][2][1] == Entry("Refused: no")
     assert EVICT in last_actions(desktop)
+
+
+def test_a_note_disappears_after_a_while(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [1000.0]
+    monkeypatch.setattr("ballastd.tray.app.time", SimpleNamespace(monotonic=lambda: now[0]))
+    desktop = FakeDesktop()
+    tray = TrayApp(desktop, FakeSession)
+    tray.refresh()
+    desktop.click(EVICT)
+    finish()
+    now[0] += app_module._NOTE_S - 0.1
+    tray.refresh()
+    assert "done" in texts(desktop.shown[-1])
+    now[0] += 0.1
+    tray.refresh()
+    assert "done" not in texts(desktop.shown[-1])
 
 
 def test_an_unexpected_error_still_ends_busy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -630,11 +887,11 @@ def test_an_unexpected_error_still_ends_busy(monkeypatch: pytest.MonkeyPatch) ->
     session = FakeSession(RuntimeError("boom"))
     tray = TrayApp(desktop, lambda: session)
     tray.refresh()
-    tray.act(EVICT)
+    desktop.click(EVICT)
     finish()
     assert raised == [RuntimeError]
     assert EVICT in last_actions(desktop)
-    assert "Working\u2026" not in [e.text for e in desktop.shown[-1][2]]
+    assert "Working\u2026" not in texts(desktop.shown[-1])
 
 
 def test_an_unchanged_view_is_shown_once() -> None:
@@ -645,15 +902,65 @@ def test_an_unchanged_view_is_shown_once() -> None:
     assert len(desktop.shown) == 1
 
 
+def test_a_connection_that_fails_shows_down_without_its_text() -> None:
+    def fail() -> Session:
+        raise PermissionError("/private/place")
+
+    desktop = FakeDesktop()
+    TrayApp(desktop, fail).refresh()
+    assert desktop.shown[-1][:2] == (Health.DOWN, "The tray failed (PermissionError)")
+
+
+def test_a_menu_that_cannot_be_shown_is_tried_again(caplog: pytest.LogCaptureFixture) -> None:
+    desktop = FakeDesktop()
+    desktop.failures = 1
+    with caplog.at_level(logging.WARNING, "ballastd.tray"):
+        TrayApp(desktop, FakeSession, interval_s=0.01).run()
+        finish()
+    assert desktop.shown[-1][1] == "ballastd 1.2.3 is healthy"
+    assert "cannot update the tray: RuntimeError" in caplog.text
+    assert "cannot draw this" not in caplog.text
+
+
+def test_the_daemon_is_polled_again_and_again() -> None:
+    polls: list[int] = []
+
+    def dial() -> Session:
+        polls.append(1)
+        return FakeSession()
+
+    desktop = FakeDesktop()
+    desktop.until = lambda: wait_until(lambda: len(polls) >= 3)
+    TrayApp(desktop, dial, interval_s=0.01).run()
+    finish()
+
+
+def test_an_action_wakes_the_poll_at_once() -> None:
+    polls: list[int] = []
+
+    def dial() -> Session:
+        polls.append(1)
+        return FakeSession()
+
+    def act_and_wait() -> None:
+        desktop.click(EVICT)
+        wait_until(lambda: len(polls) >= 2)
+
+    desktop = FakeDesktop()
+    desktop.until = act_and_wait
+    TrayApp(desktop, dial, interval_s=3600).run()
+    finish()
+
+
 def test_dashboard_quit_and_clicks_before_a_connection() -> None:
     desktop = FakeDesktop()
     tray = TrayApp(desktop, FakeSession)
-    tray.act(EVICT)
+    tray.act(None, EVICT)
     assert desktop.asked == []
     url = session_for(f"http://{USERINFO}@127.0.0.1:9").dashboard
     assert url == "http://127.0.0.1:9/ui"
-    tray.act(OpenDashboard(url))
-    tray.act(Quit())
+    tray.act(None, OpenDashboard(url))
+    tray.act(None, Quit())
     assert desktop.opened == [url]
     assert desktop.stopped
 
@@ -662,10 +969,14 @@ def test_run_polls_until_the_desktop_ends() -> None:
     desktop = FakeDesktop()
     TrayApp(desktop, FakeSession, interval_s=60).run()
     finish()
-    assert [title for _, title, _ in desktop.shown] == [
+    assert [title for _, title, _, _ in desktop.shown] == [
         "Connecting to ballastd",
         "ballastd 1.2.3 is healthy",
     ]
+
+
+WM_NOTIFY = 0x401
+WM_CHANGE = 0x8001
 
 
 class FakeMenu:
@@ -689,6 +1000,14 @@ class FakeIcon:
         self.visible = False
         self.notices: list[tuple[str, str]] = []
         self.stopped = False
+        self._hwnd = 77
+        self.clicks: list[tuple[int, int]] = []
+        self.on_click: Callable[[], None] = lambda: None
+        self._message_handlers: dict[int, Callable[[int, int], None]] = {WM_NOTIFY: self._notify}
+
+    def _notify(self, wparam: int, lparam: int) -> None:
+        self.clicks.append((wparam, lparam))
+        self.on_click()
 
     def run(self, setup: Callable[[Any], None]) -> None:
         setup(self)
@@ -711,11 +1030,22 @@ class GError(Exception):
     pass
 
 
-def fake_gi(monkeypatch: pytest.MonkeyPatch, host: bool | None, answer: int = 1) -> list[Any]:
+def fake_gi(
+    monkeypatch: pytest.MonkeyPatch, host: bool | None, answer: int = 1, broken: str = ""
+) -> list[Any]:
     dialogs: list[Any] = []
+
+    def may_fail(step: str) -> None:
+        if step == broken:
+            raise GError(step)
+
+    def idle_add(callback: Callable[[], bool]) -> None:
+        with suppress(GError):
+            callback()
 
     class Dialog:
         def __init__(self, **fields: Any) -> None:
+            may_fail("build")
             self.fields = fields
             self.buttons: list[tuple[str, int]] = []
             self.default: int | None = None
@@ -723,6 +1053,7 @@ def fake_gi(monkeypatch: pytest.MonkeyPatch, host: bool | None, answer: int = 1)
             dialogs.append(self)
 
         def add_button(self, text: str, response: int) -> None:
+            may_fail("button")
             self.buttons.append((text, response))
 
         def set_default_response(self, response: int) -> None:
@@ -732,6 +1063,7 @@ def fake_gi(monkeypatch: pytest.MonkeyPatch, host: bool | None, answer: int = 1)
             pass
 
         def run(self) -> int:
+            may_fail("run")
             return answer
 
         def destroy(self) -> None:
@@ -753,7 +1085,7 @@ def fake_gi(monkeypatch: pytest.MonkeyPatch, host: bool | None, answer: int = 1)
         BusType=SimpleNamespace(SESSION=1),
         DBusCallFlags=SimpleNamespace(NONE=0),
     )
-    glib = SimpleNamespace(Error=GError, Variant=lambda *a: a, idle_add=lambda f: f())
+    glib = SimpleNamespace(Error=GError, Variant=lambda *a: a, idle_add=idle_add)
     fake_module(monkeypatch, "gi.repository", GLib=glib, Gtk=gtk, Gio=gio)
     return dialogs
 
@@ -768,10 +1100,30 @@ def fake_pystray(monkeypatch: pytest.MonkeyPatch, icon: type[FakeIcon] = FakeIco
     fake_module(monkeypatch, "pystray", Icon=icon, Menu=FakeMenu, MenuItem=FakeItem)
 
 
+Posted = list[tuple[int, int, int, int]]
+
+
 def opened(monkeypatch: pytest.MonkeyPatch, system: str, warnings: list[str] | None = None) -> Any:
     fake_pystray(monkeypatch)
     on_system(monkeypatch, system)
-    return desktop_module.open_desktop((warnings if warnings is not None else []).append)
+    policies: list[int] = []
+    application = SimpleNamespace(setActivationPolicy_=policies.append)
+    shared = SimpleNamespace(sharedApplication=lambda: application)
+    fake_module(monkeypatch, "AppKit", NSApplication=shared)
+    posted: Posted = []
+    fake_module(
+        monkeypatch,
+        "pystray._util.win32",
+        WM_NOTIFY=WM_NOTIFY,
+        PostMessage=lambda *message: posted.append(message),
+    )
+    desktop: Any = desktop_module.open_desktop((warnings if warnings is not None else []).append)
+    desktop.policies, desktop.posted = policies, posted
+    return desktop
+
+
+def flush(desktop: Any) -> None:
+    desktop._icon._message_handlers[WM_CHANGE](0, 0)
 
 
 @pytest.mark.parametrize("missing", ["pystray", "PIL"])
@@ -845,12 +1197,29 @@ def test_linux_dialog_has_no_as_default(
     assert dialog.fields["secondary_text"] == "text"
 
 
+@pytest.mark.parametrize(("broken", "built"), [("build", 0), ("button", 1), ("run", 1)])
+def test_a_linux_dialog_that_fails_means_no(
+    monkeypatch: pytest.MonkeyPatch, broken: str, built: int
+) -> None:
+    dialogs = fake_gi(monkeypatch, True, broken=broken)
+    desktop = opened(monkeypatch, "linux")
+    answers: list[bool] = []
+    thread = threading.Thread(
+        target=lambda: answers.append(desktop.confirm(Confirmation("T?", "text", "Go"))),
+        daemon=True,
+    )
+    thread.start()
+    thread.join(5)
+    assert answers == [False]
+    assert [dialog.destroyed for dialog in dialogs] == [True] * built
+
+
 def test_menu_items_click_inform_and_nest(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_gi(monkeypatch, True)
     desktop = opened(monkeypatch, "linux")
     clicked: list[Action] = []
     ready: list[bool] = []
-    desktop.run(lambda: ready.append(True), clicked.append)
+    desktop.run(lambda: ready.append(True))
     icon = desktop._icon
     assert ready == [True]
     assert icon.visible
@@ -860,7 +1229,7 @@ def test_menu_items_click_inform_and_nest(monkeypatch: pytest.MonkeyPatch) -> No
         Entry("go", EVICT),
         Entry("sub", children=(Entry("q", Quit()),)),
     )
-    desktop.show(Health.LOW, "t" * 300, menu)
+    desktop.show(Health.LOW, "t" * 300, menu, clicked.append)
     info, separator, go, sub = icon.menu.items
     assert (info.text, info.action, info.enabled) == ("A & B", None, False)
     assert separator == FakeMenu.SEPARATOR
@@ -896,8 +1265,9 @@ def test_macos_changes_wait_for_the_main_loop_in_the_default_mode(
         kCFRunLoopDefaultMode="default",
     )
     desktop = opened(monkeypatch, "macos")
-    desktop.run(lambda: None, lambda _: None)
-    desktop.show(Health.HEALTHY, "title", (Entry("x"),))
+    assert desktop.policies == [1]
+    desktop.run(lambda: None)
+    desktop.show(Health.HEALTHY, "title", (Entry("x"),), lambda _: None)
     icon = desktop._icon
     assert (icon.visible, icon.title, icon.menu) == (False, "ballastd", None)
     assert [(loop, mode) for loop, mode, _ in blocks] == [("main", "default")] * 2
@@ -938,7 +1308,9 @@ def test_macos_texts_are_arguments_and_never_part_of_the_script(
 
 def test_windows_labels_escape_ampersands(monkeypatch: pytest.MonkeyPatch) -> None:
     desktop = opened(monkeypatch, "windows")
-    desktop.show(Health.HEALTHY, "t", (Entry("a&b", children=(Entry("c & d", Quit()),)),))
+    menu = (Entry("a&b", children=(Entry("c & d", Quit()),)),)
+    desktop.show(Health.HEALTHY, "t", menu, lambda _: None)
+    flush(desktop)
     (outer,) = desktop._icon.menu.items
     assert outer.text == "a&&b"
     assert outer.action.items[0].text == "c && d"
@@ -964,8 +1336,62 @@ def test_windows_dialog_has_no_as_default(
     assert style & 0xF00 == 0x100
 
 
+def test_windows_changes_are_posted_to_the_thread_of_the_menu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    desktop = opened(monkeypatch, "windows")
+    desktop.show(Health.HEALTHY, "new", (), lambda _: None)
+    icon = desktop._icon
+    assert (icon.title, icon.menu) == ("ballastd", None)
+    assert desktop.posted == [(77, WM_CHANGE, 0, 0)]
+    flush(desktop)
+    assert icon.title == "new"
+    flush(desktop)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_windows_changes_wait_until_no_click_is_handled(
+    monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    desktop = opened(monkeypatch, "windows")
+    icon = desktop._icon
+    handlers = icon._message_handlers
+    titles: list[str] = []
+
+    def show(title: str) -> None:
+        desktop.show(Health.HEALTHY, title, (), lambda _: None)
+        flush(desktop)
+        titles.append(icon.title)
+
+    def inner() -> None:
+        show("second")
+
+    def outer() -> None:
+        show("first")
+        icon.on_click = inner
+        handlers[WM_NOTIFY](3, 4)
+        titles.append(icon.title)
+        if fails:
+            raise OSError("click")
+
+    def change() -> None:
+        applied.append(icon.title)
+
+    applied: list[str] = []
+    icon.on_click = outer
+    with pytest.raises(OSError, match="click") if fails else nullcontext():
+        handlers[WM_NOTIFY](1, 2)
+    assert titles == ["ballastd"] * 3
+    assert icon.title == "second"
+    assert icon.clicks == [(1, 2), (3, 4)]
+    icon.on_click = lambda: None
+    desktop._on_main(change)
+    handlers[WM_NOTIFY](5, 6)
+    assert applied == ["second"]
+
+
 def test_the_three_icons_differ_in_colour_and_in_shape() -> None:
-    icons = [desktop_module.draw_icon(health).convert("RGBA") for health in Health]
+    icons = [desktop_module.load_icon(health).convert("RGBA") for health in Health]
     colours = {icon.getpixel((10, 32)) for icon in icons}
     assert len(colours) == 3
     white = (255, 255, 255, 255)

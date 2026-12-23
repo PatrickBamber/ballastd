@@ -304,8 +304,9 @@ def test_authentication_is_checked_first(tmp_path: Path) -> None:
 def test_browser_refusal_reasons() -> None:
     assert browser_refusal(None, None, auth_enabled=False, over_tcp=True) is None
     why = browser_refusal(None, "evil.example", auth_enabled=False, over_tcp=True)
-    assert why == "host not allowed"
-    assert browser_refusal(None, "[::1", auth_enabled=False, over_tcp=True) == "host not allowed"
+    assert why is not None
+    assert why.startswith("host not allowed: ")
+    assert browser_refusal(None, "[::1", auth_enabled=False, over_tcp=True) == why
 
 
 # -- sweep telemetry -----------------------------------------------------------------------------
