@@ -64,6 +64,7 @@ from ballastd.config import DaemonConfig, DriverKind, load_config, windows_probl
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
 from ballastd.hostsetup import detected_config, render_config
+from ballastd.links import link
 from ballastd.transientscope import new_unit, scope_prefix, wait_for_scope
 
 if TYPE_CHECKING:
@@ -294,6 +295,9 @@ def main() -> None:
     """Coordinate memory-heavy local AI workloads."""
 
 
+main.add_command(link)
+
+
 # -- serve -----------------------------------------------------------------------------
 
 
@@ -379,7 +383,11 @@ def _token_environ(env_file: Path | None, read_var: str, mutate_var: str) -> Map
     help="One structured 'event=... key=value' line on stderr (journald) per admission, "
     "eviction, lease/reservation/workload transition and drain. Never contains tokens.",
 )
+@click.option(
+    "--links", type=click.Path(path_type=Path), help="Private directory managed by ballast link."
+)
 def serve(
+    links: Path | None,
     config_path: Path,
     host: str | None,
     port: int | None,
@@ -428,7 +436,7 @@ def serve(
             uds=socket_path,
             tcp=not no_tcp,
         )
-        app = create_app(settings)
+        app = create_app(settings, link_directory=links)
     except (ConfigError, PlatformUnsupportedError) as exc:
         _fail(EXIT_INVALID, exc.code, str(exc))
 

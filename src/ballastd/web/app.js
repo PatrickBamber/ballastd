@@ -1,5 +1,6 @@
 import { forget, icon, readAt, record, sparkline } from "./charts.js";
 import { detailView, recordDetail, subject } from "./detail.js";
+import { choose, label, navigation } from "./environments.js";
 import { duration, gib, gibAvailable, h, patch } from "./dom.js";
 import {
   activityTiles,
@@ -24,6 +25,9 @@ const $ = (id) => document.getElementById(id);
 
 const state = {
   session: 0,
+  selected: null,
+  environments: [],
+  snapshots: new Map(),
   issued: 0,
   activityIssued: 0,
   activityApplied: 0,
@@ -73,14 +77,15 @@ async function send(token, method, path, body, { alsoAccept = null } = {}) {
 }
 
 function openSession() {
-  const { session } = state;
+  const { session, selected } = state;
   const token = sessionStorage.getItem(TOKEN_KEY);
   const check = () => {
     if (session !== state.session) throw new SessionEnded();
   };
-  return async (...request) => {
+  return async (method, path, body, { environment = selected, ...options } = {}) => {
     check();
-    const reply = await send(token, ...request);
+    const prefix = environment === "local" ? "" : `environments/${segment(environment)}/`;
+    const reply = await send(token, method, prefix + path, body, options);
     check();
     return reply;
   };
@@ -92,7 +97,12 @@ const CONTROL_HELP =
 const READ_ONLY =
   "Your token is read-only. For a control token, open Settings → Unlock full control. " + CONTROL_HELP;
 
+const linked = () => state.environments.length > 1;
+const machine = (id = state.selected) => label(state.environments, id);
 const readOnly = () => state.about?.access === "read";
+const accessHelp = () => state.selected === "local" ? READ_ONLY :
+  "Read-only access. Control needs both a dashboard control token and approval on the target.";
+const unavailable = () => Boolean(state.offline || state.data?.status.sweep_stale);
 
 const segment = (value) => encodeURIComponent(value);
 
@@ -132,9 +142,9 @@ function button(action, id, label, { tone = "", disabled = false, title = null }
       "data-key": key,
       "data-action": action,
       "data-id": id,
-      disabled: disabled || readOnly(),
+      disabled: disabled || readOnly() || unavailable(),
       "aria-disabled": busy ? "true" : null,
-      title: readOnly() ? READ_ONLY : title,
+      title: readOnly() ? accessHelp() : title,
     },
     icon(readOnly() ? "lock" : ICON_OF[action]),
     h("span", null, busy ? "Working\u2026" : label),
@@ -259,7 +269,7 @@ function poolCard(pool, status) {
     h(
       "div",
       { class: "pool-head" },
-      h("h3", null, pool.pool),
+      h("h3", null, linked() ? `${machine()} · ${pool.pool}` : pool.pool),
       h("span", { class: "soft" }, POOL_KINDS[pool.kind] ?? pool.kind),
       h("span", { class: "state", "data-state": level }, word),
       h(
@@ -552,7 +562,7 @@ function renderLogo(colour) {
 function connection() {
   if (state.locked) return ["locked", "Token needed"];
   if (state.offline) return ["offline", "Offline"];
-  if (!state.data) return ["connecting", "Connecting"];
+  if (!state.data && state.selected !== "all") return ["connecting", "Connecting"];
   return $("auto-refresh").checked ? ["live", "Live"] : ["paused", "Paused"];
 }
 
@@ -565,13 +575,15 @@ const NO_RETRY = "Auto-refresh is off, so press Try now.";
 
 function render() {
   const { data } = state;
+  const all = state.selected === "all";
+  navigation($("environments"), $("fleet"), state.environments, state.selected, state.snapshots);
   const [name, text] = connection();
   $("connection").dataset.state = name;
   setText($("connection"), text);
   $("age").textContent = data && !state.locked ? `updated ${duration(elapsed())} ago` : "";
   $("login").hidden = !state.locked;
   $("main").hidden = !data;
-  $("loading").hidden = Boolean(data || state.locked || state.offline);
+  $("loading").hidden = Boolean(all || data || state.locked || state.offline);
   $("unreachable").hidden = !state.offline || state.locked;
   if (state.offline) {
     const title = data ? "Connection lost" : "The daemon does not answer";
@@ -587,10 +599,18 @@ function render() {
   $("clear-token").hidden = sessionStorage.getItem(TOKEN_KEY) == null;
   $("access-level").hidden = !data;
   $("unlock-form").hidden = !readOnly();
-  $("machine").textContent = "";
+  $("machine").textContent = all ? "All environments" : linked() ? machine() : "";
+  if (!data) {
+    $("version").textContent = "";
+    $("example").hidden = true;
+  }
   renderDetail();
   if (!data) {
-    renderLogo(state.offline ? "red" : "amber");
+    const healthy = all && state.environments.every(({ id }) => {
+      const item = state.snapshots.get(id);
+      return item?.status && !item.failed && !item.status.sweep_stale && !item.status.last_sweep_error;
+    });
+    renderLogo(state.offline ? "red" : healthy ? "green" : "amber");
     for (const id of [
       "summary",
       "alerts",
@@ -611,7 +631,7 @@ function render() {
   const { about, activity } = state;
   renderLogo(health(data));
   $("read-only").hidden = !readOnly();
-  $("read-only").textContent = READ_ONLY;
+  $("read-only").textContent = accessHelp();
   patch($("about-facts"), about ? aboutFacts(data, about) : []);
   const found = alerts(data);
   patch(
@@ -629,9 +649,9 @@ function render() {
   const memory = capacities.length && capacities.every(Number.isFinite)
     ? " · " + gib(capacities.reduce((sum, bytes) => sum + bytes, 0)) + " total"
     : "";
-  $("machine").textContent = status.display_name ? status.display_name + memory : "";
+  $("machine").textContent = linked() ? machine() + memory : status.display_name ? status.display_name + memory : "";
   $("access-level").textContent = readOnly()
-    ? "Read only · Unlock full control"
+    ? state.selected === "local" ? "Read only · Unlock full control" : "Read only · Linked machine"
     : about.access === "open" ? "Full control · No token required" : "Full control";
   $("version").textContent = about?.version ?? status.version;
   $("example").hidden = about?.driver !== "fake";
@@ -647,7 +667,7 @@ function render() {
   $("activity-section").hidden = $("activity").children.length === 0;
   patch(
     $("cards"),
-    workloadCards(status, profiles, activity, { startButton, activeButtons: endButtons }),
+    workloadCards(status, profiles, activity, { startButton, activeButtons: endButtons, machine: linked() ? machine() : null }),
   );
   widen($("cards"));
   patch($("graph"), graph(status, profiles, { focus: state.focus, compact: phone.matches }));
@@ -666,8 +686,8 @@ function render() {
     $("reserve-pool"),
     status.pools.map(({ pool }) => h("option", { value: pool, "data-key": pool }, pool)),
   );
-  $("reserve-submit").disabled = readOnly() || state.pending.has("reserve");
-  $("reserve-submit").title = readOnly() ? READ_ONLY : "";
+  $("reserve-submit").disabled = readOnly() || unavailable() || state.pending.has("reserve");
+  $("reserve-submit").title = readOnly() ? accessHelp() : "";
   const pools = status.pools.length > 1 ? "all pools" : "pool";
   const drain = state.pending.has("drain") ? "Draining\u2026" : `Drain ${pools} (stop new work)`;
   patch($("drain"), [icon(readOnly() ? "lock" : "drain"), h("span", null, drain)]);
@@ -685,9 +705,10 @@ function render() {
   $("optimise").dataset.idle = String(idle);
   $("optimise").setAttribute("aria-disabled", String(state.pending.has("optimise")));
   $("optimise").title = OPTIMISE_TIP;
-  $("drain").disabled = readOnly();
+  $("optimise").disabled = unavailable();
+  $("drain").disabled = readOnly() || unavailable();
   $("drain").setAttribute("aria-disabled", String(state.pending.has("drain")));
-  $("drain").title = readOnly() ? READ_ONLY : DRAIN_TIP;
+  $("drain").title = readOnly() ? accessHelp() : DRAIN_TIP;
 }
 
 const widen = (area) => {
@@ -699,7 +720,7 @@ const widen = (area) => {
 function renderDetail() {
   const { data, detail, activity } = state;
   if (!data || !detail) return;
-  setText($("detail-title"), detail.name);
+  setText($("detail-title"), linked() ? `${detail.name} · ${machine()}` : detail.name);
   const view = detailView(data, detail, {
     found: detail.found,
     failed: detail.failed,
@@ -711,7 +732,7 @@ function renderDetail() {
     expiry: (lease) => expiry(lease.expires_in_s),
     buttons: (workload, profile) =>
       workload ? endButtons(workload) : profile ? [startButton(profile)] : [],
-    hint: readOnly() ? READ_ONLY : null,
+    hint: readOnly() ? accessHelp() : null,
   });
   patch($("detail-body"), view);
   widen($("detail-body"));
@@ -737,9 +758,14 @@ async function refreshDetail(api) {
 function openDetail(event) {
   const target = event.target.closest("[data-open]");
   if (!target || event.target.closest("[data-action]")) return;
+  const name = target.dataset.open;
+  showDetail(name, target.dataset.workload ?? subject(state.data, { name }).id ?? null);
+}
+
+function showDetail(name, id) {
   state.detail = {
-    name: target.dataset.open,
-    id: target.dataset.workload ?? subject(state.data, { name: target.dataset.open }).id ?? null,
+    name,
+    id,
     found: null,
     failed: false,
     issued: 0,
@@ -764,7 +790,16 @@ function notify(level, text) {
   if (level === "ok") setTimeout(() => notice.remove(), 6000);
 }
 
-function endSession({ locked, message = "" }) {
+function endSession({ locked, message = "", selected = null }) {
+  state.selected = selected;
+  if (selected == null) {
+    state.environments = [];
+    state.snapshots.clear();
+    sessionStorage.removeItem(TOKEN_KEY);
+  }
+  if ($("placement").open) $("placement").close();
+  $("choices").replaceChildren();
+  $("readout").hidden = true;
   state.session += 1;
   state.pending = new Set();
   state.locked = locked;
@@ -774,7 +809,6 @@ function endSession({ locked, message = "" }) {
   forget();
   state.offline = null;
   state.data = null;
-  sessionStorage.removeItem(TOKEN_KEY);
   $("token").value = "";
   $("login-error").textContent = message;
   if ($("confirm").open) $("confirm").close();
@@ -807,14 +841,60 @@ async function refreshActivity(api) {
   }
 }
 
+async function selectEnvironment(selected) {
+  if (state.selected === selected) return;
+  endSession({ locked: false, selected });
+  await refresh();
+}
+
+for (const id of ["environments", "fleet"]) {
+  $(id).addEventListener("click", (event) => {
+    const selected = event.target.closest("[data-environment]")?.dataset.environment;
+    if (selected) selectEnvironment(selected);
+  });
+}
+
+async function sample(api, environment, issued) {
+  const prior = state.snapshots.get(environment);
+  const { session } = state;
+  let result;
+  try {
+    const status = await api("GET", "status", undefined, { environment });
+    if (![status.pools, status.workloads, status.reservations].every(Array.isArray)) throw new Error();
+    result = { status, receivedAt: performance.now() };
+  } catch {
+    result = { ...prior, failed: true };
+  }
+  if (session !== state.session || issued !== state.applied) return;
+  state.snapshots.set(environment, result);
+  render();
+}
+
 async function refresh() {
   const { session } = state;
   const issued = ++state.issued;
-  const api = openSession();
   let data = null;
   let about = null;
   let failure = null;
   try {
+    const { environments } = await openSession()("GET", "environments", undefined, { environment: "local" });
+    if (session !== state.session || issued < state.applied) return;
+    state.applied = issued;
+    state.environments = environments;
+    for (const id of state.snapshots.keys()) {
+      if (!environments.some((item) => item.id === id)) state.snapshots.delete(id);
+    }
+    state.selected ??= linked() ? "all" : "local";
+    if (state.selected === "all" && linked()) {
+      state.offline = null;
+      render();
+      await Promise.all(environments.map(({ id }) => sample(openSession(), id, issued)));
+      return;
+    }
+    if (!environments.some(({ id }) => id === state.selected)) {
+      return selectEnvironment("local");
+    }
+    const api = openSession();
     refreshActivity(api);
     const [status, profiles, ready, found] = await Promise.all([
       api("GET", "status"),
@@ -840,6 +920,7 @@ async function refresh() {
     state.data = data;
     state.about = about;
     state.receivedAt = performance.now();
+    state.snapshots.set(state.selected, { status: data.status, receivedAt: state.receivedAt });
     const { pools, sweep_stale: stale, last_sweep_error: failed } = data.status;
     for (const pool of stale || failed ? [] : pools) {
       record(`pool:${pool.pool}`, taken(pool), (value) => `${gib(value)} in use or promised`);
@@ -847,7 +928,7 @@ async function refresh() {
   }
   state.offline = failure;
   render();
-  if (data) refreshDetail(api);
+  if (data) refreshDetail(openSession());
 }
 
 async function poll() {
@@ -855,11 +936,11 @@ async function poll() {
   setTimeout(poll, POLL_MS);
 }
 
-function confirmAction({ title, text, groups = [], action, look = "danger", metricsHelp = false }) {
+function confirmAction({ title, text, groups = [], action, look = "danger", metricsHelp = false, environment = state.selected }) {
   const dialog = $("confirm");
   if (dialog.open) return Promise.resolve(false);
   $("metrics-help").hidden = !metricsHelp;
-  $("confirm-title").textContent = title;
+  $("confirm-title").textContent = linked() ? `${machine(environment)} · ${title}` : title;
   $("confirm-text").textContent = text;
   const filled = groups.filter(({ items }) => items.length);
   $("confirm-items").replaceChildren(
@@ -900,7 +981,7 @@ function confirmAction({ title, text, groups = [], action, look = "danger", metr
 
 async function perform(key, work) {
   const { session, pending } = state;
-  if (pending.has(key)) return false;
+  if (pending.has(key) || unavailable()) return false;
   pending.add(key);
   render();
   let done = false;
@@ -942,7 +1023,7 @@ const dependants = (ids) => ({
 
 async function approveStart(name, plan, changed) {
   const running = state.data?.status.workloads.some((w) => w.spec_name === name);
-  if (!plan.victims.length && !running && !changed) return true;
+  if (!linked() && !plan.victims.length && !running && !changed) return true;
   const reasons = [];
   if (changed) reasons.push("Memory use changed before it could start, so nothing was stopped.");
   if (running) reasons.push(`A copy of ${name} is already running, and this starts another one.`);
@@ -978,8 +1059,70 @@ async function startApproved(api, name) {
   }
 }
 
+$("choices").addEventListener("click", (event) => {
+  const index = event.target.closest("[data-choice]")?.dataset.choice;
+  if (index != null) $("placement").close(index);
+});
+$("placement-cancel").addEventListener("click", () => $("placement").close());
+
+async function place(api, name) {
+  const { selected, environments, session } = state;
+  const { candidates } = await api("POST", "placement", {
+    environment: selected,
+    workload: name,
+  }, { environment: "local" });
+  const usable = candidates.filter((plan) =>
+    environments.some((item) => item.id === plan.environment && item.access !== "read"));
+  if (!usable.length) throw new Error(`No reachable machine can run ${name} with your access.`);
+  const plan = await choose($("placement"), $("choices"), name, environments, usable);
+  if (!plan || state.session !== session) return null;
+  const { environment, workload, reuse_id: id, victims, placement_group } = plan;
+  const target = label(environments, environment);
+  const group = (heading, tone, ids) => ({ heading, tone, items: ids.map((name) => ({ name })) });
+  const approved = await confirmAction({
+    environment,
+    title: plan.reuse ? `Use ${workload}?` : `Start ${workload}?`,
+    text: plan.reuse ? `Open ${id}. Its existing lease stays with its owner.` :
+      victims.length ? "These workloads have to stop to make room." : "Nothing has to stop to make room.",
+    groups: [
+      group("Will stop", "stop", victims),
+      group("Keeps running, but may stop working", "keep", plan.dependants ?? []),
+    ],
+    look: victims.length ? "danger" : "primary",
+    action: plan.reuse ? "Open running workload" : victims.length ? "Stop these and start" : "Start",
+  });
+  if (!approved || state.session !== session || unavailable()) return null;
+  if (plan.reuse) {
+    const found = await api("GET", `workloads/${segment(id)}`, undefined, { environment });
+    const live = found.workload;
+    if (live.workload_id !== id || live.spec_name !== workload || live.state !== "running") {
+      throw new Error(`${id} is no longer running on ${target}. Check placement again.`);
+    }
+    await selectEnvironment(environment);
+    if (state.selected === environment && state.data) showDetail(workload, id);
+    return null;
+  }
+  try {
+    const result = await api("POST", "leases", {
+      workload, owner: OWNER, approved_victims: victims, placement_group,
+    }, { environment });
+    return `Started ${result.workload_id} on ${target}.`;
+  } catch (error) {
+    if (error.code === "eviction_not_approved") {
+      throw new Error(`The plan on ${target} changed. Nothing stopped. Check placement again.`);
+    }
+    if (!error.status || error.status >= 500) {
+      throw new Error(`Launch outcome unknown. Check ${target} for ${workload} before trying again.`);
+    }
+    throw error;
+  }
+}
+
 const actions = {
   async start(api, name) {
+    if (linked() && state.data.profiles.find((item) => item.name === name)?.placement_group) {
+      return place(api, name);
+    }
     const result = await startApproved(api, name);
     if (!result) return null;
     const stopped = result.evicted.length
@@ -1195,7 +1338,9 @@ function act(event) {
   if (!target) return;
   const { action, id, key } = target.dataset;
   perform(key, async (api) => {
+    const { session } = state;
     await refresh();
+    if (session !== state.session || unavailable() || readOnly()) return null;
     return actions[action](api, id);
   });
 }
@@ -1299,7 +1444,9 @@ $("about-close").addEventListener("click", () => $("about").close());
 for (const name of ["optimise", "drain"]) {
   $(name).addEventListener("click", () =>
     perform(name, async (api) => {
+      const { session } = state;
       await refresh();
+      if (session !== state.session || unavailable()) return null;
       return actions[name](api);
     }),
   );

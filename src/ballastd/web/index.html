@@ -48,6 +48,9 @@
       </div>
     </header>
 
+    <nav id="environments" aria-label="Environments" hidden></nav>
+    <section id="fleet" aria-label="All environments" hidden></section>
+
     <div id="notices" class="notices" role="log" aria-live="polite" aria-label="Messages"></div>
 
     <noscript><p class="empty">This page needs JavaScript to talk to the daemon.</p></noscript>
@@ -286,6 +289,13 @@
         </div>
       </section>
     </main>
+
+    <dialog id="placement" aria-labelledby="placement-title" data-look="primary">
+      <h2 id="placement-title"></h2>
+      <p class="soft">Choose a machine to review the plan. Nothing starts until you confirm.</p>
+      <div id="choices"></div>
+      <div class="dialog-actions"><button type="button" id="placement-cancel">Cancel</button></div>
+    </dialog>
 
     <dialog id="confirm" aria-labelledby="confirm-title">
       <h2 id="confirm-title"></h2>

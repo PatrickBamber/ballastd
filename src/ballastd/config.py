@@ -139,8 +139,13 @@ class DaemonConfig(StrictModel):
         names = [w.name for w in self.workloads]
         if len(set(names)) != len(names):
             raise ValueError("workload names must be unique")
+        groups = [w.placement_group for w in self.workloads if w.placement_group is not None]
+        if len(groups) != len(set(groups)):
+            raise ValueError("placement groups must be unique on each machine")
         known = set(self.topology.domain_ids)
         for w in self.workloads:
+            if w.placement_targets is not None and w.placement_group is None:
+                raise ValueError("placement_targets requires a placement_group")
             unknown = sorted(set(w.charges) - known)
             if unknown:
                 raise ValueError(f"workload {w.name!r} charges unknown domains {unknown}")
