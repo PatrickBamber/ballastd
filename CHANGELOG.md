@@ -21,7 +21,8 @@ the memory of idle workloads after you agree.
 
 ### Added
 
-- **Tray icon** (`ballast tray`), an optional extra: `ballastd[tray]`. Green is healthy, amber
+- **Tray icon** (`ballast tray`), an optional extra: `ballastd[tray]`. Green is healthy (on macOS white or
+  black, like the icons around it), amber
   means that a pool has less than 10% headroom, red that the daemon is down, not ready or
   refuses the token. The menu shows each pool's headroom, the workloads, the leases and the
   largest model loaded, and offers stop, evict and drain, each after a confirmation, and the

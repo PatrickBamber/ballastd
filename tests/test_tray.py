@@ -1269,14 +1269,21 @@ def test_macos_gets_every_pixel_of_the_icon_at_the_height_of_the_menu_bar(
         def setSize_(self, size: tuple[float, float]) -> None:  # noqa: N802
             self.size = size
 
+        def setTemplate_(self, template: bool) -> None:  # noqa: N802
+            self.template = template
+
     fake_module(monkeypatch, "AppKit", NSImage=SimpleNamespace(alloc=Image))
     icon = desktop._icon
     icon._status_bar = SimpleNamespace(thickness=lambda: 22.0)
     icon._status_item = SimpleNamespace(button=lambda: SimpleNamespace(setImage_=drawn.append))
-    icon.icon = desktop_module.load_icon(health)
+    changes: list[Callable[[], None]] = []
+    monkeypatch.setattr(desktop, "_on_main", changes.append)
+    desktop.show(health, "title", (), lambda _: None)
+    changes.pop()()
     icon._assert_image()
     (image,) = drawn
     assert image.size == (22.0, 22.0)
+    assert image.template is (health is Health.HEALTHY)
     pixels = PIL.Image.open(io.BytesIO(image.data))
     assert pixels.tobytes() == icon.icon.tobytes()
     assert pixels.size[0] >= 2 * 22

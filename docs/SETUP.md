@@ -209,7 +209,7 @@ the one that `BALLAST_URL` names. It needs a graphical session.
 
 | Icon | Meaning |
 | --- | --- |
-| Green | Healthy |
+| Green; on macOS white or black, like the other icons | Healthy |
 | Amber | A memory pool has less than 10% headroom, or was not measured |
 | Red | The daemon is down, not ready, or needs another token |
 

@@ -70,7 +70,8 @@ class _PystrayDesktop:
 
     def __init__(self, pystray: Any) -> None:
         self._pystray = pystray
-        self._icon = pystray.Icon(_NAME, load_icon(Health.DOWN), _TITLE)
+        self._health = Health.DOWN
+        self._icon = pystray.Icon(_NAME, load_icon(self._health), _TITLE)
 
     def run(self, on_ready: Callable[[], None]) -> None:
         def setup(icon: Any) -> None:
@@ -87,6 +88,7 @@ class _PystrayDesktop:
         on_action: Callable[[Action], None],
     ) -> None:
         def apply() -> None:
+            self._health = health
             self._icon.icon = load_icon(health)
             self._icon.title = _shorten(title, _TITLE_LIMIT)
             self._icon.menu = self._menu(menu, on_action)
@@ -225,13 +227,15 @@ class MacDesktop(_PystrayDesktop):
 
     def _draw(self) -> None:
         """pystray scales the picture to one pixel per point, which is blurry on a Retina
-        display. AppKit gets all of its pixels and scales them for each screen."""
+        display. AppKit gets all of its pixels and scales them for each screen. As a template
+        it is black or white, whichever suits the menu bar, like the icons around it."""
         picture = io.BytesIO()
         self._icon.icon.save(picture, "png")
         images = importlib.import_module("AppKit").NSImage
         image = images.alloc().initWithData_(picture.getvalue())
         side = self._icon._status_bar.thickness()
         image.setSize_((side, side))
+        image.setTemplate_(self._health is Health.HEALTHY)
         self._icon._status_item.button().setImage_(image)
 
     def _on_main(self, change: Callable[[], None]) -> None:
