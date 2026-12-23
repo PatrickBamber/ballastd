@@ -527,6 +527,11 @@ def test_a_closed_daemon_is_down_but_still_shows_figures(daemon: str) -> None:
     assert snapshot.status is not None
 
 
+def test_a_missing_token_is_not_called_a_wrong_one(daemon: str) -> None:
+    needed = Offline("ballastd needs a token")
+    assert session_for(daemon, None).snapshot() == Snapshot.offline(needed)
+
+
 def test_a_wrong_token_gives_an_offline_snapshot(daemon: str) -> None:
     wrong = "w" * 24
     snapshot = session_for(daemon, wrong).snapshot()

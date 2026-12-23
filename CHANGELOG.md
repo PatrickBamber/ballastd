@@ -96,6 +96,9 @@ the memory of idle workloads after you agree.
   it, `ballast tray` says so; use the dashboard at `/ui`.
 - **On Linux** the tray needs PyGObject and AppIndicator from the distribution, so its
   environment has to see the system's Python packages.
+- **Tested by hand** before this release: the daemon, dashboard and tray on Linux (DGX Spark), and the
+  dashboard and tray on macOS 27 (M2 Pro) with real clicks. On Windows 11 the tray's menu and dialogs
+  were tested from code, not yet with a mouse. Live figures were tested with vLLM, not with a real Ollama.
 
 ## [0.3.0] - 2026-12-23
 
