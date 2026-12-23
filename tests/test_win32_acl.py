@@ -5,11 +5,12 @@ from __future__ import annotations
 import ctypes
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from ballastd import hostos
+from ballastd import hostos, win32_acl
 from ballastd.envfile import EnvFileError, read_env_file
 from ballastd.win32 import Win32Error
 from ballastd.win32_acl import FileAccess, problem
@@ -60,6 +61,12 @@ def test_everything_else_is_refused(sddl: str, reason: str) -> None:
     assert reason in found
 
 
+def test_the_built_in_administrator_is_known_by_its_abbreviation() -> None:
+    sddl = "O:LAD:P(A;;FA;;;SY)(A;;FA;;;LA)"
+    assert problem(sddl, "S-1-5-21-1111111111-2222222222-3333333333-500") is None
+    assert problem(sddl, ME) is not None
+
+
 class FakeWindows:
     """Stands in for ``kernel32`` and ``advapi32``; counts what is not freed again."""
 
@@ -85,6 +92,8 @@ class FakeWindows:
             return 1
 
         def security(*arguments: Any) -> int:
+            handle, file_object, owner_and_dacl = arguments[:3]
+            assert (handle, file_object, owner_and_dacl) == (7, 1, 5)
             if not self.code:
                 self.held += 1
                 arguments[-1]._obj.value = 0x1234
@@ -113,6 +122,27 @@ def test_a_refused_question_is_an_error() -> None:
     with pytest.raises(Win32Error):
         FileAccess(load=lambda _name: windows).problem(7)
     assert windows.held == 0
+
+
+def test_the_handle_of_the_open_file_is_judged(monkeypatch: pytest.MonkeyPatch) -> None:
+    windows = FakeWindows(f"O:{ME}D:P(A;;FA;;;WD)")
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle={3: 7}.__getitem__))
+    monkeypatch.setattr(win32_acl, "FileAccess", lambda: FileAccess(load=lambda _name: windows))
+    assert hostos.windows_access_problem(3, "a test") == "is accessible to WD"
+
+
+@pytest.mark.parametrize("console", [True, False])
+def test_nul_is_not_a_keyboard_on_windows(monkeypatch: pytest.MonkeyPatch, console: bool) -> None:
+    def console_mode(handle: Any, _mode: Any) -> int:
+        assert handle.value == 7
+        return int(console)
+
+    kernel32 = SimpleNamespace(GetConsoleMode=console_mode)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda _name: kernel32, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True, fileno=lambda: 3))
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle={3: 7}.__getitem__))
+    assert hostos.at_keyboard() is console
 
 
 @pytest.fixture
