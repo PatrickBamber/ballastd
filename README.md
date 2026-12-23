@@ -198,6 +198,7 @@ Python. CI tests it against simulated Win32 calls on Linux.
   `Host` over TCP is refused too, so web pages can't drain or evict through your
   browser.
 - Web GUI at `http://127.0.0.1:7433/ui`, served by the daemon. See [Web GUI](#web-gui).
+- Tray or menu-bar icon: `ballast tray`, an optional extra. See [Tray icon](#tray-icon).
 - Client connection (first match wins). Endpoint: `--uds`/`--url`, then
   `BALLAST_UDS`/`BALLAST_URL`, then `[api]` `host`/`port` of
   `~/.config/ballastd/ballastd.toml` (`$XDG_CONFIG_HOME` respected; a wildcard
@@ -367,6 +368,21 @@ hosts, and it refreshes every 3 seconds while its tab is visible.
   `reservation_debt_bytes`; see [Headroom telemetry](#headroom-telemetry). Available
   memory is rounded down, so a figure never promises more than there is.
 
+## Tray icon
+
+`ballast tray` shows the daemon's health next to the clock: green is healthy, amber means
+that a pool has less than 10% headroom, red that the daemon is down, not ready or refuses the
+token. Its menu lists headroom, workloads, leases and the largest model loaded, opens the
+dashboard, and stops, evicts or drains after a confirmation.
+
+It is an optional extra, `ballastd[tray]`; the daemon doesn't need its dependencies. It is a
+client like any other, with the same endpoint and tokens as `ballast status`, and opens no
+port. `ballast tray autostart enable` starts it at login on Linux, macOS and Windows.
+[Install it](https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md#5-add-a-tray-icon).
+
+GNOME shows tray icons only with the AppIndicator extension, which Ubuntu includes. Without
+it, use the web GUI.
+
 ## Memory accounting
 
 ### How usage is measured
@@ -504,6 +520,7 @@ Source layout (`src/ballastd/`):
 | `orchestrator/` | Admission/eviction engine, planner, PSI guard, reaper, crash recovery |
 | `api/` | FastAPI server, scoped bearer auth, runtime wiring, strict schemas |
 | `web/` | Static files of the web GUI |
+| `tray/` | Tray icon, an optional extra that only uses the HTTP API |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio and streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and HTTP/Unix-socket client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config generation, `calibrate` |

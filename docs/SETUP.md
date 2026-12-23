@@ -193,14 +193,62 @@ Use a network that encrypts (a VPN such as WireGuard), or put a reverse proxy wi
 in front of the loopback address, with tokens set, and give clients its `https://` URL.
 Do not expose the port to the internet.
 
-## 5. Change or remove it
+## 5. Add a tray icon
+
+Optional. `ballast tray` shows the daemon's state next to the clock, on this machine or for
+the one that `BALLAST_URL` names. It needs a graphical session.
+
+| Icon | Meaning |
+| --- | --- |
+| Green, tick | Healthy |
+| Amber, exclamation mark | A memory pool has less than 10% headroom, or was not measured |
+| Red, cross | The daemon is down, not ready, or does not accept the token |
+
+The menu lists each pool's headroom, the largest model loaded, the workloads and the leases.
+Stop, evict and drain ask first. "Open dashboard" opens `/ui`.
+
+**Windows and macOS:** install the extra along with ballastd:
+
+```sh
+uv tool install "ballastd[tray] @ git+https://github.com/PatrickBamber/ballastd"
+```
+
+**Linux:** the icon needs PyGObject and AppIndicator, which come from the distribution, so
+the tray gets an environment of its own that sees the system's Python packages (3.11 or
+newer). On Debian and Ubuntu:
+
+```sh
+sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1
+python3 -m venv --system-site-packages ~/.local/share/ballast-tray
+~/.local/share/ballast-tray/bin/pip install \
+  "ballastd[tray] @ git+https://github.com/PatrickBamber/ballastd"
+~/.local/share/ballast-tray/bin/ballast tray
+```
+
+**GNOME** shows no tray icons by itself. Ubuntu comes with the extension that adds them; on
+other systems install
+[AppIndicator Support](https://extensions.gnome.org/extension/615/appindicator-support/).
+Without it `ballast tray` prints a warning, and the dashboard at `/ui` shows the same and more.
+
+To start it at every login, for your user only, run this with the same `ballast`:
+
+```sh
+ballast tray autostart enable    # or disable, status
+```
+
+The entry holds no address and no token. The tray finds both as `ballast status` does, so set
+`BALLAST_URL` and `BALLASTD_TOKEN`, if you need them, where your desktop session gets its
+environment, not only in a terminal. On Windows these are your user's environment variables.
+With only the read token the tray shows everything and may change nothing.
+
+## 6. Change or remove it
 
 - Address, port, pools, safety floors (`floor_bytes`), workloads and their limits are
   all in `ballastd.toml`. `ballast config check FILE` reports mistakes and unknown keys.
 - `state_dir` is relative to the config file unless it is absolute.
 - Upgrade: `uv tool upgrade ballastd`, then `ballast service install` with the same options
   as the first time (only the token file is remembered).
-- Remove: `ballast service uninstall --drain`, `uv tool uninstall ballastd`, and delete
+- Remove: `ballast tray autostart disable` if you use the tray, `ballast service uninstall --drain`, `uv tool uninstall ballastd`, and delete
   `~/.config/ballastd`.
 
 What is and isn't supported on each system is in the [README](../README.md). What

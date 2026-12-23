@@ -1832,6 +1832,110 @@ def mcp_config(
     click.echo(f"# add to: {snippet.where}", err=True)
 
 
+# -- tray ------------------------------------------------------------------------------
+
+
+@main.group(invoke_without_command=True)
+@_connection_options
+@click.option(
+    "--interval",
+    type=click.FloatRange(min=1.0, max=3600.0),
+    default=5.0,
+    show_default=True,
+    help="Seconds between two looks at the daemon.",
+)
+@click.pass_context
+def tray(
+    ctx: click.Context,
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    interval: float,
+) -> None:
+    """Show the daemon's health, workloads and leases in the tray or menu bar.
+
+    Needs the optional extra `ballastd[tray]`. Stop, evict and drain ask first. --timeout
+    limits these actions; reading the state is limited to 10 seconds.
+    """
+    if ctx.invoked_subcommand is not None:
+        given = [name for name in ctx.params if _is_given(ctx, name)]
+        if given:
+            _fail(
+                EXIT_INVALID,
+                "invalid_argument",
+                f"--{given[0]} is not remembered by `ballast tray {ctx.invoked_subcommand}`; "
+                "set BALLAST_URL or the default configuration instead",
+            )
+        return
+    from ballastd.tray.app import TrayApp  # noqa: PLC0415
+    from ballastd.tray.desktop import DesktopUnavailable, open_desktop  # noqa: PLC0415
+    from ballastd.tray.session import connect  # noqa: PLC0415
+
+    warned: set[str] = set()
+
+    def warn_once(message: str) -> None:
+        if message not in warned:
+            warned.add(message)
+            _warn(message)
+
+    dial = partial(connect, url=url, uds=uds, token=token, timeout=timeout, warn=warn_once)
+    try:
+        dial()
+        desktop = open_desktop(warn_once)
+    except ValueError as exc:
+        _fail(EXIT_INVALID, "invalid_argument", str(exc))
+    except DesktopUnavailable as exc:
+        _fail(EXIT_INVALID, "tray_unavailable", str(exc))
+    TrayApp(desktop, dial, interval_s=interval).run()
+
+
+def _is_given(ctx: click.Context, name: str) -> bool:
+    return ctx.get_parameter_source(name) is click.core.ParameterSource.COMMANDLINE
+
+
+@tray.group("autostart")
+def tray_autostart() -> None:
+    """Start the tray at login, for this user only."""
+
+
+def _autostart_result(as_json: bool, change: Callable[[Any], None]) -> None:
+    from ballastd.service import ServiceError  # noqa: PLC0415
+    from ballastd.tray.autostart import autostart  # noqa: PLC0415
+
+    try:
+        entry = autostart()
+        change(entry)
+        data = {"enabled": entry.is_enabled(), "location": entry.location}
+    except (OSError, ServiceError) as exc:
+        _fail(EXIT_INVALID, "autostart_failed", str(exc), as_json=as_json)
+    state = "enabled" if data["enabled"] else "disabled"
+    _emit(as_json, data, lambda: f"start at login: {state} ({data['location']})")
+
+
+@tray_autostart.command("enable")
+@json_option
+def tray_autostart_enable(as_json: bool) -> None:
+    """Start the tray at every login. Enabling it again updates the path."""
+    from ballastd.tray.autostart import tray_command  # noqa: PLC0415
+
+    _autostart_result(as_json, lambda entry: entry.enable(tray_command()))
+
+
+@tray_autostart.command("disable")
+@json_option
+def tray_autostart_disable(as_json: bool) -> None:
+    """Do not start the tray at login."""
+    _autostart_result(as_json, lambda entry: entry.disable())
+
+
+@tray_autostart.command("status")
+@json_option
+def tray_autostart_status(as_json: bool) -> None:
+    """Say whether the tray starts at login."""
+    _autostart_result(as_json, lambda _: None)
+
+
 # -- service ---------------------------------------------------------------------------
 
 
