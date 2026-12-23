@@ -1,5 +1,7 @@
 :root {
   color-scheme: dark;
+  --brand: #1fa7a0;
+  --brand-bright: #35c4bc;
   --page: #070b0f;
   --surface: #0e151b;
   --raised: #141e26;
@@ -13,9 +15,8 @@
   --held: #00a888;
   --floor: #5d6f7b;
   --depends: #a58bf5;
-  --accent: #6cb2ff;
-  --good: #2fbf5b;
-  --warning: #fbb315;
+  --good: #2ea043;
+  --warning: #e3a008;
   --serious: #f0883e;
   --critical: #e5484d;
   --critical-ink: #ff9a9a;
@@ -66,7 +67,7 @@ body::before {
   z-index: -1;
   background:
     radial-gradient(60rem 26rem at 12% -8rem, var(--mood), transparent 70%),
-    radial-gradient(50rem 24rem at 92% -10rem, var(--used), transparent 70%);
+    radial-gradient(50rem 24rem at 92% -10rem, var(--brand), transparent 70%);
   opacity: 0.13;
   transition: opacity var(--calm);
 }
@@ -109,7 +110,7 @@ h3 {
 }
 
 a {
-  color: var(--accent);
+  color: var(--brand);
 }
 
 button,
@@ -155,12 +156,13 @@ button:disabled {
 
 button.primary {
   border-color: transparent;
-  background: linear-gradient(180deg, #2a78d6, #1b5fb4);
-  color: #ffffff;
+  background: linear-gradient(180deg, var(--brand-bright), var(--brand));
+  color: var(--page);
+  font-weight: 600;
 }
 
 button.primary:hover:not(:disabled) {
-  background: linear-gradient(180deg, #3585e6, #2069c4);
+  background: var(--brand-bright);
 }
 
 button.danger:not(:disabled) {
@@ -199,7 +201,7 @@ button.busy .icon {
 }
 
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--brand);
   outline-offset: 2px;
 }
 
@@ -214,7 +216,7 @@ select {
 }
 
 input[type="checkbox"] {
-  accent-color: var(--used);
+  accent-color: var(--brand);
 }
 
 .topbar {
@@ -231,8 +233,44 @@ input[type="checkbox"] {
   backdrop-filter: blur(14px);
 }
 
-.logo {
-  display: block;
+.shapes {
+  position: absolute;
+  width: 0;
+  height: 0;
+}
+
+.mark {
+  width: 2.25rem;
+  height: 2rem;
+  fill: var(--brand);
+  transition: fill var(--calm);
+}
+
+body[data-health="amber"] #logo,
+body[data-health="red"] #logo {
+  fill: var(--mood);
+}
+
+.wordmark {
+  width: 7.25rem;
+  height: 1.4rem;
+  fill: var(--ink);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.brand .mark {
+  width: 4rem;
+  height: 3.5rem;
+}
+
+.brand .wordmark {
+  width: 11.75rem;
+  height: 2.25rem;
 }
 
 .controls {
@@ -955,8 +993,86 @@ tbody {
   margin: 0 auto;
 }
 
-.graph .layers {
-  min-width: 0;
+.chain {
+  position: relative;
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3) 0 var(--space-4);
+}
+
+.chain + .chain {
+  border-top: 1px solid var(--line);
+}
+
+.chain p,
+.chain-node {
+  position: relative;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--round-s);
+  background: var(--raised);
+  overflow-wrap: anywhere;
+}
+
+.chain-holder {
+  justify-self: start;
+  color: var(--ink-soft);
+}
+
+.chain-holder::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 1.25rem;
+  height: calc(var(--space-3) + 1px);
+  border-left: 2px solid var(--ink-soft);
+}
+
+.chain-node {
+  display: grid;
+}
+
+.chain-node strong {
+  font: 600 var(--text-s) var(--mono);
+}
+
+.chain[data-state="running"] .chain-node {
+  border-color: var(--good);
+}
+
+.chain[data-state="reserved"] .chain-node,
+.chain[data-state="starting"] .chain-node,
+.chain[data-state="stopping"] .chain-node {
+  border-color: var(--warning);
+}
+
+.chain[data-state="reservation"] .chain-node {
+  border-color: var(--held);
+}
+
+.chain ul {
+  display: grid;
+  gap: var(--space-2);
+  padding: 0;
+  list-style: none;
+}
+
+.chain li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.chain li::before {
+  content: "";
+  flex: none;
+  width: 1.5rem;
+  border-top: 4px solid var(--used);
+}
+
+.chain li.use-depends::before {
+  border-top: 2px dashed var(--depends);
 }
 
 .calm {
@@ -1483,7 +1599,27 @@ dialog .links {
   .swatch,
   .ring circle,
   .spark path,
-  .edge path {
+  .mark,
+  .line,
+  .chain li::before {
     forced-color-adjust: none;
+  }
+
+  .mark,
+  .wordmark,
+  .graph text,
+  .graph .node-detail,
+  .graph .column {
+    fill: CanvasText;
+  }
+
+  .node rect {
+    fill: Canvas;
+    stroke: CanvasText;
+  }
+
+  .edge path {
+    stroke: CanvasText;
+    stroke-opacity: 1;
   }
 }

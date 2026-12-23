@@ -27,8 +27,9 @@ Planned as 0.4.0.
 
 - **Dashboard** (`/ui`): a new design. Each pool shows what is free, with its recent course; a
   card per workload its state, share of memory and controls; a graph who holds what, takes it from
-  where and depends on what. Changes are animated, unless the system asks for reduced motion. Buttons say what they do, and a panel has the version, links and
-  settings. Still no build step and no library.
+  where and depends on what. Changes are animated, unless the system asks for reduced
+  motion. Buttons say what they do, and a panel has the version, links and settings. Still no
+  build step and no library.
 - `[workloads.metrics]` shows what a vLLM server (tokens/s, requests, KV cache) or Ollama (loaded
   models) reports. The host's CPU and network are shown on Linux. What is not measured is left out
   ([decision record](docs/decisions/0002-dashboard-metrics.md)).
@@ -41,8 +42,8 @@ Planned as 0.4.0.
 ### Changed
 
 - With a read token the dashboard's controls are off and say why, instead of failing when used.
-- The icons of the tray and the dashboard are the same files, `web/status-green.png`,
-  `status-amber.png` and `status-red.png`, instead of `icon.svg`.
+- ballastd has a logo, a sailboat with a ballast keel, on the dashboard and in the tray. The tray
+  and the browser tab show it in green, amber or red (`web/status-*.png`, instead of `icon.svg`).
 
 ### Fixed
 
