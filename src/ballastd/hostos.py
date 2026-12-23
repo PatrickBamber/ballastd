@@ -38,6 +38,7 @@ __all__ = [
     "PACKAGED_PROGRAM_PROBLEM",
     "PACKAGED_PYTHON_PROBLEM",
     "SERVICE_PLATFORMS",
+    "at_keyboard",
     "flock_exclusive",
     "flock_release",
     "geteuid",
@@ -54,6 +55,7 @@ __all__ = [
     "require_posix",
     "require_workload_host",
     "sync_directory",
+    "windows_access_problem",
 ]
 
 #: What still works on a host that cannot run the daemon.
@@ -125,6 +127,18 @@ def _msvcrt(feature: str) -> Any:
         raise PlatformUnsupportedError(
             f"{feature} is not supported on {sys.platform}: msvcrt is missing; {CLIENT_HINT}"
         ) from exc
+
+
+def at_keyboard() -> bool:
+    """Can somebody answer a prompt? On Windows ``isatty`` is true for ``NUL`` as well."""
+    if not sys.stdin.isatty():
+        return False
+    if not is_windows():
+        return True
+    ctypes: Any = importlib.import_module("ctypes")
+    handle = ctypes.c_void_p(_msvcrt("a prompt").get_osfhandle(sys.stdin.fileno()))
+    mode = ctypes.c_ulong()
+    return bool(ctypes.WinDLL("kernel32").GetConsoleMode(handle, ctypes.byref(mode)))
 
 
 def require_daemon_host(feature: str) -> None:
@@ -238,6 +252,15 @@ def open_private(path: Path, flags: int, feature: str, mode: int = 0o600) -> int
         os.close(fd)
         raise
     return fd
+
+
+def windows_access_problem(target: int | Path, feature: str) -> str | None:
+    """Why an open file or a path is not private to this user, by its Windows access list."""
+    acl: Any = importlib.import_module("ballastd.win32_acl")
+    found: str | None = acl.FileAccess().problem(
+        str(target) if isinstance(target, Path) else _msvcrt(feature).get_osfhandle(target)
+    )
+    return found
 
 
 def geteuid(feature: str) -> int:
