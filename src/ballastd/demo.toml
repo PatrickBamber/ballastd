@@ -1,0 +1,60 @@
+# The made-up machine of `ballast demo`. Nothing here is ever started or measured.
+state_dir = "state"
+
+[daemon]
+driver = "fake"
+sweep_interval_s = 1.0
+
+[topology]
+[[topology.pools]]
+id = "vram"
+kind = "vram"
+device = "gpu0"
+capacity_bytes = "24GiB"
+floor_bytes = "1GiB"
+
+[[topology.pools]]
+id = "ram"
+kind = "ram"
+capacity_bytes = "64GiB"
+floor_bytes = "4GiB"
+
+[[topology.domains]]
+id = "gpu0"
+kind = "device"
+pool = "vram"
+
+[[topology.domains]]
+id = "host"
+kind = "host"
+pool = "ram"
+
+[[workloads]]
+name = "llama-3.1-8b"
+charges = { gpu0 = "10GiB", host = "2GiB" }
+[workloads.launch]
+argv = ["/demo/llama"]
+
+[[workloads]]
+name = "whisper-large-v3"
+charges = { gpu0 = "3GiB", host = "1GiB" }
+[workloads.launch]
+argv = ["/demo/whisper"]
+
+[[workloads]]
+name = "document-index"
+charges = { host = "12GiB" }
+[workloads.launch]
+argv = ["/demo/index"]
+
+[[workloads]]
+name = "flux-schnell"
+charges = { gpu0 = "9GiB", host = "4GiB" }
+[workloads.launch]
+argv = ["/demo/flux"]
+
+[[workloads]]
+name = "qwen3-32b"
+charges = { gpu0 = "20GiB", host = "6GiB" }
+[workloads.launch]
+argv = ["/demo/qwen"]

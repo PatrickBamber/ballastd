@@ -39,6 +39,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -453,6 +454,45 @@ def serve(
         _fail(EXIT_UNAVAILABLE, "bind_failed", str(exc))
     if not ok:
         _fail(EXIT_UNAVAILABLE, "startup_failed", "see log above (state store or recovery)")
+
+
+# -- demo ------------------------------------------------------------------------------
+
+
+@main.command()
+@click.option(
+    "--port", type=click.IntRange(1, 65535), default=None, help="TCP port (default: 17433)."
+)
+def demo(port: int | None) -> None:
+    """Run a made-up machine to show the tray and the web GUI, until Ctrl+C.
+
+    Starts no programs, and is separate from the real daemon: loopback only, a port and a
+    temporary state directory of its own, no configuration, no tokens. See docs/DEMO.md.
+    """
+    from ballastd.api.runtime import ServerSettings  # noqa: PLC0415
+    from ballastd.api.server import create_app  # noqa: PLC0415
+    from ballastd.api.server import serve as run_server  # noqa: PLC0415
+    from ballastd.demo import DEMO_HOST, DEMO_PORT, demo_config, load_initial  # noqa: PLC0415
+
+    port = DEMO_PORT if port is None else port
+    url = f"http://{DEMO_HOST}:{port}"
+
+    def started(_: list[socket.socket]) -> None:
+        threading.Thread(target=load_initial, args=(url,), daemon=True).start()
+        click.echo(f"Demo running. Nothing in it is real. Ctrl+C ends it.\n  Web GUI: {url}/ui")
+        click.echo(f"  Tray:    ballast tray --url {url}")
+
+    configure_daemon_logging("error", audit=False)
+    with tempfile.TemporaryDirectory(prefix="ballastd-demo-", ignore_cleanup_errors=True) as work:
+        settings = ServerSettings(
+            config=demo_config(Path(work)), driver="fake", host=DEMO_HOST, port=port
+        )
+        try:
+            ok = run_server(create_app(settings), settings, log_level="error", on_started=started)
+        except OSError as exc:
+            _fail(EXIT_UNAVAILABLE, "bind_failed", str(exc))
+        if not ok:
+            _fail(EXIT_UNAVAILABLE, "startup_failed", "the demo did not start")
 
 
 # -- status / plan ---------------------------------------------------------------------

@@ -110,10 +110,11 @@ All must pass with zero warnings before committing. Verification runbook:
 - The tray is a client only: existing endpoints, tokens from `resolve_connection`, no listener. Only
   `tray/desktop.py` imports pystray/Pillow, on use; the core never depends on them. `Stop`/`Evict`/`Drain`
   reach `Session.perform` only after `Desktop.confirm`, on the session whose figures were shown; a drain is
-  refused if the leases or reservations differ from those shown. Its texts never quote an exception that
+  refused if the leases or reservations differ from those shown (looked up right before; the API has no
+  atomic check). Every menu is bound to its session: a click never reaches a daemon of a later refresh. Its texts never quote an exception that
   could hold a token, and the autostart entry holds no address or token. Dialog texts are arguments of
   `osascript`, never part of the script. macOS changes run on the main thread in the default
-  run-loop mode, so a menu never changes while it is open.
+  run-loop mode and Windows changes on the thread that owns the menu, so a menu never changes while it is open.
 - `approved_victims` is checked against the plan in the same synchronous step that begins
   the eviction; another victim means `eviction_not_approved` (409) and nothing is stopped.
 - The client reads tokens only from flags, env and the invoking user's own
