@@ -221,6 +221,18 @@ class MacDesktop(_PystrayDesktop):
         super().__init__(pystray)
         application = importlib.import_module("AppKit").NSApplication.sharedApplication()
         application.setActivationPolicy_(_ACCESSORY)
+        self._icon._assert_image = self._draw
+
+    def _draw(self) -> None:
+        """pystray scales the picture to one pixel per point, which is blurry on a Retina
+        display. AppKit gets all of its pixels and scales them for each screen."""
+        picture = io.BytesIO()
+        self._icon.icon.save(picture, "png")
+        images = importlib.import_module("AppKit").NSImage
+        image = images.alloc().initWithData_(picture.getvalue())
+        side = self._icon._status_bar.thickness()
+        image.setSize_((side, side))
+        self._icon._status_item.button().setImage_(image)
 
     def _on_main(self, change: Callable[[], None]) -> None:
         core = importlib.import_module("CoreFoundation")
