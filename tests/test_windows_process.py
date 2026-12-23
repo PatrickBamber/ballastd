@@ -117,6 +117,12 @@ def driver(host: FakeWindows, jobs: WindowsJobProbe) -> WindowsProcessDriver:
     return make_driver(host, jobs)
 
 
+@pytest.fixture
+def at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What is found outside the job is put into it by the same look, however new it is."""
+    monkeypatch.setattr("ballastd.probes.windows_scope._SETTLING", 0)
+
+
 def unpackaged() -> bool:
     """These tests run on simulated processes, whatever Python runs the tests."""
     return False
@@ -375,6 +381,7 @@ def test_a_packaged_python_is_refused_before_anything_starts(
     assert default.launch("w1", SPEC).pid in host.processes
 
 
+@pytest.mark.usefixtures("at_once")
 def test_descendants_created_outside_the_job_are_put_into_it(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
@@ -482,6 +489,7 @@ def test_a_grandchild_nobody_saw_start_still_counts(
     breached(driver, process)
 
 
+@pytest.mark.usefixtures("at_once")
 @pytest.mark.parametrize("step", ["AssignProcessToJobObject", "OpenProcess"])
 def test_a_breach_outlives_its_cause(
     host: FakeWindows, driver: WindowsProcessDriver, step: str, caplog: pytest.LogCaptureFixture
@@ -760,6 +768,59 @@ def test_a_child_whose_notification_is_lost_is_recognised_by_its_job(
     healthy(host, driver, process)
 
 
+def test_a_process_that_windows_may_still_be_creating_is_left_alone(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    """Put into our job too early, it would fail to start. Until then it counts as running."""
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid, escapes=True)
+    host.exit(process.pid)
+    inside = host.jobs[job_name(process.cgroup_path)].pids
+    for _ in range(4):
+        assert not driver.is_drained(process)
+        assert child.pid not in inside
+        host.go_on(490)
+    grandchild = host.fork(child.pid, escapes=True)
+    host.go_on(100)
+    assert not driver.is_drained(process)
+    assert child.pid in inside
+    assert grandchild.pid not in inside
+    host.go_on(2_016)
+    assert not driver.is_drained(process)
+    assert grandchild.pid in inside
+    healthy(host, driver, process)
+
+
+def test_a_process_that_is_to_end_anyway_is_put_into_the_job_at_once(
+    host: FakeWindows, driver: WindowsProcessDriver
+) -> None:
+    process = driver.launch("w1", SPEC)
+    children = [host.fork(process.pid, escapes=True)]
+    assert not driver.is_drained(process)
+    children.append(host.fork(process.pid, escapes=True))
+    healthy(host, driver, process)
+    assert [child.exit_code for child in children] == [1, 1]
+
+
+@pytest.mark.parametrize("ends", [False, True])
+def test_one_that_cannot_be_put_into_the_job_once_it_is_due_is_a_breach(
+    host: FakeWindows, driver: WindowsProcessDriver, ends: bool
+) -> None:
+    """If it ends before, what it started may have been missed."""
+    process = driver.launch("w1", SPEC)
+    child = host.fork(process.pid, escapes=True, unassignable=True)
+    assert not driver.is_drained(process)
+    assert driver.jobs._scopes[process.cgroup_path].breach is None
+    if ends:
+        host.exit(child.pid)
+    else:
+        host.go_on(2_016)
+    assert not driver.is_drained(process)
+    host.exit(process.pid)
+    breached(driver, process)
+
+
+@pytest.mark.usefixtures("at_once")
 @pytest.mark.parametrize("step", ["OpenProcess", "AssignProcessToJobObject"])
 def test_a_stray_that_ends_before_it_is_contained_is_a_breach(
     host: FakeWindows, driver: WindowsProcessDriver, step: str
@@ -942,6 +1003,7 @@ def test_an_escaped_child_of_a_process_that_just_left_the_job_is_not_a_release(
     assert child.exit_code is None
 
 
+@pytest.mark.usefixtures("at_once")
 def test_what_starts_after_the_list_was_taken_is_not_overlooked(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
@@ -1134,6 +1196,7 @@ def test_a_pid_reused_within_the_job_after_the_port_was_read_is_no_breach(
     healthy(host, driver, process)
 
 
+@pytest.mark.usefixtures("at_once")
 def test_an_escaped_child_with_the_pid_of_one_that_joined_is_put_into_the_job(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
@@ -1151,6 +1214,7 @@ def test_an_escaped_child_with_the_pid_of_one_that_joined_is_put_into_the_job(
     healthy(host, driver, process)
 
 
+@pytest.mark.usefixtures("at_once")
 @pytest.mark.parametrize("ends", [False, True])
 @pytest.mark.parametrize("step", ["OpenProcess", "AssignProcessToJobObject", "CloseHandle"])
 def test_a_transient_failure_to_contain_a_child_is_tried_again(
@@ -1309,6 +1373,7 @@ def test_what_a_known_stranger_starts_is_not_ours_either(
     assert (orphan.exit_code, started[0].exit_code) == (None, None)
 
 
+@pytest.mark.usefixtures("at_once")
 @pytest.mark.parametrize("ending", ["member", "stranger", "contained"])
 @pytest.mark.parametrize("recovers", [False, True])
 def test_a_handle_that_could_not_be_closed_is_closed_later(
@@ -1455,6 +1520,7 @@ def test_a_handle_nobody_owns_is_closed_as_soon_as_possible(host: FakeWindows) -
     assert not host.open_handles()
 
 
+@pytest.mark.usefixtures("at_once")
 @pytest.mark.parametrize("ends", [False, True])
 @pytest.mark.parametrize("step", ["OpenProcess", "AssignProcessToJobObject"])
 def test_nothing_is_concluded_before_the_port_has_no_more_to_tell(
@@ -2797,6 +2863,7 @@ def test_what_a_launcher_with_the_pid_of_a_listed_stranger_leaves_is_not_touched
     assert not driver.is_drained(process)
 
 
+@pytest.mark.usefixtures("at_once")
 @pytest.mark.parametrize("failing", ["list", "member", "stray"])
 @pytest.mark.parametrize("gone", [False, True])
 def test_looks_that_go_on_failing_do_not_hold_ever_more_processes(
@@ -2865,6 +2932,7 @@ def test_a_scope_is_not_breached_while_all_that_have_ended_are_still_held(
     healthy(host, driver, process)
 
 
+@pytest.mark.usefixtures("at_once")
 @pytest.mark.parametrize("failing", ["NtQuerySystemInformation", "AssignProcessToJobObject"])
 def test_a_scope_that_let_go_of_what_started_an_escaped_process_is_never_released(
     host: FakeWindows, driver: WindowsProcessDriver, monkeypatch: pytest.MonkeyPatch, failing: str
@@ -3365,6 +3433,7 @@ def test_a_process_put_into_the_job_is_not_that_of_a_ghost_for_an_unknown_parent
     assert child.exit_code is None
 
 
+@pytest.mark.usefixtures("at_once")
 @pytest.mark.parametrize("held", ["by the port", "by the list", "by the scope"])
 def test_that_a_process_ends_right_after_it_is_held_says_nothing_about_earlier_ones(
     host: FakeWindows, driver: WindowsProcessDriver, held: str
@@ -4042,6 +4111,7 @@ def test_a_backlog_makes_no_look_slower_than_the_one_before(
     healthy(host, driver, process)
 
 
+@pytest.mark.usefixtures("at_once")
 def test_a_backlog_is_not_copied_each_time_a_look_is_repeated(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
@@ -4249,6 +4319,7 @@ def test_a_burst_of_processes_between_two_looks_is_no_error(
     healthy(host, driver, process)
 
 
+@pytest.mark.usefixtures("at_once")
 def test_a_workload_that_never_lets_a_look_finish_is_an_error(
     host: FakeWindows, driver: WindowsProcessDriver
 ) -> None:
@@ -4268,6 +4339,10 @@ def test_a_workload_that_never_lets_a_look_finish_is_an_error(
 
 def identity(process: Any) -> win32.ProcessEntry:
     return win32.ProcessEntry(process.pid, process.parent, process.created)
+
+
+SETTLING = st.sampled_from([0, 200, 2_000])
+"""How long what is found outside the job is left alone; about 100 ms pass between two starts."""
 
 
 class Race:
@@ -4562,30 +4637,32 @@ STEP = st.tuples(
 
 
 @settings(max_examples=400, deadline=None)
-@given(steps=st.lists(STEP, min_size=5, max_size=30), kill=st.booleans())
+@given(steps=st.lists(STEP, min_size=5, max_size=30), kill=st.booleans(), settling=SETTLING)
 def test_no_interleaving_releases_a_running_scope_or_touches_a_stranger(
-    steps: list[tuple[int, str, int, bool]], kill: bool
+    steps: list[tuple[int, str, int, bool]], kill: bool, settling: int
 ) -> None:
-    race = Race(steps)
-    for _ in range(6):
-        state = race.look()
-        if state is ScopeState.RELEASED and not race.lost:
-            assert race.pick(race.ours, 0) is None
-        if kill:
-            with suppress(DriverError):
-                race.driver.kill(race.process)
-        if not (race.nudged and race.reused):
-            assert not any(race.inside(p) for p in race.untouchable())
-            assert all(p.exit_code in (None, 0) for p in race.untouchable())
-    breach = race.jobs._scopes[race.process.cgroup_path].breach
-    if not race.escaped and not race.reused and not race.unreported:
-        assert breach is None
-        for process in list(race.ours):
-            if process.exit_code is None:
-                race.host.exit(process.pid)
-        assert race.driver.is_drained(race.process)
-        race.driver.finalize(race.process)
-        assert not race.host.open_handles()
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr("ballastd.probes.windows_scope._SETTLING", settling)
+        race = Race(steps)
+        for _ in range(6):
+            state = race.look()
+            if state is ScopeState.RELEASED and not race.lost:
+                assert race.pick(race.ours, 0) is None
+            if kill:
+                with suppress(DriverError):
+                    race.driver.kill(race.process)
+            if not (race.nudged and race.reused):
+                assert not any(race.inside(p) for p in race.untouchable())
+                assert all(p.exit_code in (None, 0) for p in race.untouchable())
+        breach = race.jobs._scopes[race.process.cgroup_path].breach
+        if not race.escaped and not race.reused and not race.unreported:
+            assert breach is None
+            for process in list(race.ours):
+                if process.exit_code is None:
+                    race.host.exit(process.pid)
+            assert race.driver.is_drained(race.process)
+            race.driver.finalize(race.process)
+            assert not race.host.open_handles()
 
 
 FORGETFUL_STEP = st.tuples(
@@ -4616,13 +4693,16 @@ FORGETFUL_STEP = st.tuples(
 
 
 @settings(max_examples=400, deadline=None)
-@given(steps=st.lists(FORGETFUL_STEP, min_size=5, max_size=30), kill=st.booleans())
+@given(
+    steps=st.lists(FORGETFUL_STEP, min_size=5, max_size=30), kill=st.booleans(), settling=SETTLING
+)
 def test_no_interleaving_releases_a_running_scope_that_let_go_of_processes(
-    steps: list[tuple[int, str, int, bool]], kill: bool
+    steps: list[tuple[int, str, int, bool]], kill: bool, settling: int
 ) -> None:
     """Every look that fails lets go of all that have ended (see ``JobScope._shed``)."""
     with pytest.MonkeyPatch.context() as patched:
         patched.setattr("ballastd.probes.windows_scope._SPARE", -1)
+        patched.setattr("ballastd.probes.windows_scope._SETTLING", settling)
         race = Race(steps)
         for _ in range(6):
             if race.look() is ScopeState.RELEASED and not race.lost:
@@ -4674,27 +4754,31 @@ class FairRace(Race):
         ),
         min_size=5,
         max_size=40,
-    )
+    ),
+    settling=SETTLING,
 )
 def test_no_interleaving_breaches_a_scope_whose_processes_can_all_be_followed(
-    steps: list[tuple[int, str, int, bool]],
+    steps: list[tuple[int, str, int, bool]], settling: int
 ) -> None:
-    race = FairRace(steps)
-    for _ in range(6):
-        if race.look() is None:
-            race.host.meanwhile = race.before
-            with suppress(ProbeError):
-                race.jobs.read_scope_memory(race.process.cgroup_path)
-            race.host.fail.clear()
-    race.steps.clear()
-    for _ in range(2):
-        assert race.look() is ScopeState.POPULATED
-    assert race.jobs._scopes[race.process.cgroup_path].breach is None
-    assert all(race.inside(p) for p in race.ours if p.exit_code is None)
-    assert not any(race.inside(p) for p in race.strangers)
-    race.driver.kill(race.process)
-    assert race.driver.is_drained(race.process)
-    assert all(p.exit_code in (None, 0) for p in race.strangers)
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr("ballastd.probes.windows_scope._SETTLING", settling)
+        race = FairRace(steps)
+        for _ in range(6):
+            if race.look() is None:
+                race.host.meanwhile = race.before
+                with suppress(ProbeError):
+                    race.jobs.read_scope_memory(race.process.cgroup_path)
+                race.host.fail.clear()
+        race.steps.clear()
+        for _ in range(2):
+            race.host.go_on(settling)
+            assert race.look() is ScopeState.POPULATED
+        assert race.jobs._scopes[race.process.cgroup_path].breach is None
+        assert all(race.inside(p) for p in race.ours if p.exit_code is None)
+        assert not any(race.inside(p) for p in race.strangers)
+        race.driver.kill(race.process)
+        assert race.driver.is_drained(race.process)
+        assert all(p.exit_code in (None, 0) for p in race.strangers)
 
 
 @pytest.mark.parametrize("step", ["GetProcessTimes", "IsProcessInJob", "NtQueryInformationProcess"])
@@ -5099,6 +5183,17 @@ pathlib.Path(sys.argv[1]).write_text(f"{child.pid}\\n")
 time.sleep(120)
 """
 
+_STARTS = """
+import pathlib, subprocess, sys
+refused = 0
+for _ in range(20):
+    try:
+        subprocess.run([sys.argv[2], "-c", "import time; time.sleep(0.05)"], check=True)
+    except OSError:
+        refused += 1
+pathlib.Path(sys.argv[1]).write_text(f"{refused}\\n")
+"""
+
 _CRASH = """
 import os, subprocess, sys
 from ballastd.drivers.windows_process import WindowsProcessDriver
@@ -5164,6 +5259,26 @@ def _tree(driver: WindowsProcessDriver, tmp_path: Path) -> tuple[ProcessIdentity
 
     _until(inside, found)
     return process, driver.jobs.api.job_pids(job)
+
+
+@windows_only
+@contained
+def test_real_programs_of_the_store_start_while_they_are_looked_at(tmp_path: Path) -> None:
+    """Windows creates those outside the job. If they were put into it at once, some would fail."""
+    apps = Path(os.environ["LOCALAPPDATA"], "Microsoft", "WindowsApps")
+    found = sorted(apps.glob("PythonSoftwareFoundation.Python.3*/python.exe"))
+    if not found:
+        pytest.skip("needs the Microsoft Store's Python next to this one")
+    note = tmp_path / "refused"
+    driver = WindowsProcessDriver(WindowsJobProbe(), parent=f"/ballast-{uuid.uuid4().hex}")
+    argv = (sys.executable, "-c", _STARTS, str(note), str(found[-1]))
+    process = driver.launch("w1", LaunchSpec(argv=argv))
+    deadline = time.monotonic() + 60
+    while not (note.exists() and note.read_text().endswith("\n")):
+        assert time.monotonic() < deadline
+        assert not driver.is_drained(process) or note.exists()
+    assert note.read_text() == "0\n"
+    breached(driver, process)
 
 
 @windows_only
