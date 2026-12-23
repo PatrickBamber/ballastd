@@ -1,12 +1,13 @@
-# ballastd v0.4.0 scope
+# ballastd v0.5.0 scope
 
-This document fixes what v0.4.0 is and is not, so the project stays small
+This document fixes what v0.5.0 is and is not, so the project stays small
 enough to maintain and verify properly.
 
-## In scope for v0.4.0
+## In scope for v0.5.0
 
-- **Single host only.** One `ballastd` daemon per machine, managing that
-  machine's workloads.
+- **One daemon per machine**, managing that machine's workloads and nothing else.
+- **Linked machines** (`ballast link`, optional): one dashboard shows several daemons and
+  recommends where to start a workload. The user confirms, and the daemon there admits it.
 - **Platforms:**
   - Linux unified-memory (UMA) systems, where CPU and accelerators share one
     memory pool.
@@ -49,10 +50,11 @@ enough to maintain and verify properly.
 - **Strict configuration and API validation**: unknown fields are rejected.
 - **Declarative workload profiles** in configuration files.
 
-## Non-goals for v0.4.0
+## Non-goals for v0.5.0
 
-- Multi-node or cluster orchestration, scheduling across machines, or remote
-  placement.
+- Cluster orchestration: placing, moving or restarting workloads on another machine without
+  being asked, or routing model requests between machines.
+- A hosted service or account.
 - Reimplementing or wrapping inference engines (vLLM, llama.cpp, Ollama, etc.)
   beyond starting, stopping and observing them as processes.
 - Model downloading, conversion, quantization or benchmarking.

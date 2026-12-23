@@ -18,7 +18,7 @@ Requires Python 3.11+ on Linux.
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install -e ".[dev]"
+.venv/bin/pip install -e ".[dev,links]"
 ```
 
 ## Required checks
