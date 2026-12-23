@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import platform
-from collections.abc import Collection, Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -139,20 +139,23 @@ class BallastService:
             debt_bytes=None if entry is None else entry.debt,
         )
 
-    def _dependants(self, spec_names: Collection[str]) -> tuple[str, ...]:
-        """The active workloads that use one of these profiles (``depends_on``)."""
+    def _users(self) -> Mapping[str, tuple[str, ...]]:
+        """For each profile, the active workloads that use it (``depends_on``)."""
         orch = self.runtime.orchestrator
-        found = []
-        for entry in orch.ledger.entries():
+        specs = {name: spec for name, spec in orch.specs.items() if spec.depends_on}
+        found: dict[str, list[str]] = {}
+        for entry in orch.ledger.entries() if specs else ():
             record = orch.store.get_workload(entry.workload_id)
             if record is None or record.state not in CHARGED_STATES:
                 continue
-            spec = orch.specs.get(record.spec_name)
-            if spec is not None and not set(spec.depends_on).isdisjoint(spec_names):
-                found.append(record.workload_id)
-        return tuple(sorted(found))
+            for name in specs[record.spec_name].depends_on if record.spec_name in specs else ():
+                found.setdefault(name, []).append(record.workload_id)
+        return {name: tuple(sorted(users)) for name, users in found.items()}
 
-    def _summary(self, record: WorkloadRecord) -> WorkloadSummary:
+    def _summary(
+        self, record: WorkloadRecord, users: Mapping[str, tuple[str, ...]] | None = None
+    ) -> WorkloadSummary:
+        users = self._users() if users is None else users
         orch = self.runtime.orchestrator
         usage: dict[str, int] = {}
         if record.state in CHARGED_STATES:
@@ -172,9 +175,7 @@ class BallastService:
             readiness=orch.readiness_detail(record.workload_id)
             if record.state is WorkloadState.STARTING
             else None,
-            dependants=self._dependants({record.spec_name})
-            if record.state in CHARGED_STATES
-            else (),
+            dependants=users.get(record.spec_name, ()) if record.state in CHARGED_STATES else (),
         )
 
     async def _psi(self) -> PsiView:
@@ -247,10 +248,11 @@ class BallastService:
         st = orch.status()
         topology = orch.ledger.topology
         workloads = []
+        users = self._users()
         for entry in st.workloads:
             record = orch.store.get_workload(entry.workload_id)
             if record is not None and record.state in CHARGED_STATES:
-                workloads.append(self._summary(record))
+                workloads.append(self._summary(record, users))
         report = rt.recovery
         age = orch.sweep_age_s()
         swept_at = orch.last_sweep_at
@@ -342,10 +344,9 @@ class BallastService:
             observation_error = f"{type(exc).__name__}: {exc}"
         view = plan_view(workload, orch.plan(workload))
         records = (orch.store.get_workload(victim) for victim in view.victims)
-        used = self._dependants({r.spec_name for r in records if r is not None})
-        view = view.model_copy(
-            update={"dependants": tuple(w for w in used if w not in view.victims)}
-        )
+        users = self._users()
+        used = {w for r in records if r is not None for w in users.get(r.spec_name, ())}
+        view = view.model_copy(update={"dependants": tuple(sorted(used - set(view.victims)))})
         psi = await self._psi()
         # acquire would refuse in either case, so the plan must not claim it fits.
         blockers: list[str] = []
@@ -389,8 +390,9 @@ class BallastService:
 
     def workloads(self, *, include_finished: bool = False) -> tuple[WorkloadSummary, ...]:
         records = self.runtime.store.list_workloads()
+        users = self._users()
         return tuple(
-            self._summary(r)
+            self._summary(r, users)
             for r in sorted(records, key=lambda r: r.workload_id)
             if include_finished or r.state not in TERMINAL_STATES
         )

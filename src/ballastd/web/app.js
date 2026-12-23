@@ -1,5 +1,6 @@
+import { forget, icon, readAt, record, sparkline } from "./charts.js";
 import { duration, gib, gibAvailable, h, patch } from "./dom.js";
-import { activityFacts, badge, graph, workloadCards } from "./visual.js";
+import { activityTiles, badge, graph, rate, recordHost, workloadCards } from "./visual.js";
 
 const TOKEN_KEY = "ballastd.token";
 const OWNER = "web-ui";
@@ -12,6 +13,9 @@ const $ = (id) => document.getElementById(id);
 const state = {
   session: 0,
   issued: 0,
+  activityIssued: 0,
+  activityApplied: 0,
+  focus: null,
   applied: 0,
   locked: false,
   about: null,
@@ -92,6 +96,15 @@ function expiry(seconds) {
   return left > 0 ? `in ${duration(left)}` : "Expired";
 }
 
+const ICON_OF = {
+  start: "start",
+  stop: "stop",
+  evict: "evict",
+  renew: "renew",
+  release: "release",
+  "release-reservation": "release",
+};
+
 function button(action, id, label, { tone = "", disabled = false, title = null } = {}) {
   const key = `${action}:${id}`;
   const busy = state.pending.has(key);
@@ -99,14 +112,15 @@ function button(action, id, label, { tone = "", disabled = false, title = null }
     "button",
     {
       type: "button",
-      class: tone || null,
+      class: [tone, busy ? "busy" : ""].filter(Boolean).join(" ") || null,
       "data-key": key,
       "data-action": action,
       "data-id": id,
       disabled: disabled || busy || readOnly(),
       title: readOnly() ? READ_ONLY : title,
     },
-    busy ? "Working\u2026" : label,
+    icon(ICON_OF[action]),
+    h("span", null, busy ? "Working\u2026" : label),
   );
 }
 
@@ -152,10 +166,29 @@ function poolParts(pool) {
 function figure(label, bytes, hint, format = gib) {
   return h(
     "div",
-    null,
+    { title: hint },
     h("dt", null, label),
     h("dd", { class: bytes < 0 ? "negative" : null }, format(bytes)),
-    h("dd", { class: "hint" }, hint),
+  );
+}
+
+function poolHero(pool, free) {
+  const percent = pool.capacity_bytes ? (100 * pool.headroom_bytes) / pool.capacity_bytes : 0;
+  const [amount, unit] = free.text.split(" ");
+  return h(
+    "div",
+    { class: "hero", "data-low": percent < 10 ? "true" : null },
+    h(
+      "p",
+      { class: "hero-figure" },
+      h("strong", null, amount),
+      h("span", { class: "hero-unit" }, unit),
+      h("span", { class: "soft" }, `free to admit, ${Math.floor(percent)}% headroom`),
+    ),
+    sparkline(`pool:${pool.pool}`, {
+      label: `Headroom of ${pool.pool}`,
+      limit: pool.capacity_bytes,
+    }),
   );
 }
 
@@ -180,6 +213,7 @@ function poolCard(pool, status) {
         old && age != null ? " (out of date)" : "",
       ),
     ),
+    measured && poolHero(pool, parts.at(-1)),
     h(
       "dl",
       { class: "figures" },
@@ -450,6 +484,7 @@ function renderLogo(colour) {
   if ($("logo").getAttribute("src") === source) return;
   $("logo").setAttribute("src", source);
   $("logo").setAttribute("alt", HEALTH_TEXT[colour]);
+  $("page").dataset.health = colour;
   $("favicon").setAttribute("href", source);
 }
 
@@ -461,6 +496,8 @@ function connection() {
   return $("auto-refresh").checked ? ["live", `Live${age}`] : ["paused", `Paused${age}`];
 }
 
+const RETRY = "This page keeps trying.";
+
 function render() {
   const { data } = state;
   const [name, text] = connection();
@@ -468,6 +505,12 @@ function render() {
   if ($("connection").textContent !== text) $("connection").textContent = text;
   $("login").hidden = !state.locked;
   $("main").hidden = !data;
+  $("loading").hidden = Boolean(data || state.locked || state.offline);
+  $("unreachable").hidden = !state.offline || state.locked;
+  $("unreachable-title").textContent = data ? "Connection lost" : "The daemon does not answer";
+  $("unreachable-text").textContent = data
+    ? `Everything below is from ${duration(elapsed())} ago. ${RETRY}`
+    : `${explain(state.offline ?? new Error(""))} ${RETRY}`;
   $("main").classList.toggle("stale", state.offline != null);
   $("clear-token").hidden = sessionStorage.getItem(TOKEN_KEY) == null;
   if (!data) {
@@ -501,12 +544,13 @@ function render() {
   for (const part of $("pools").querySelectorAll("[data-share]")) {
     part.style.flexGrow = part.dataset.share;
   }
-  patch($("activity"), activityFacts(activity?.host));
+  patch($("activity"), activityTiles(activity?.host));
+  $("activity").hidden = $("activity").children.length === 0;
   patch($("cards"), workloadCards(status, profiles, activity, { startButton, activeButtons }));
   for (const fill of $("cards").querySelectorAll("[data-fill]")) {
     fill.style.width = `${fill.dataset.fill}%`;
   }
-  patch($("graph"), graph(status, profiles));
+  patch($("graph"), graph(status, profiles, state.focus));
   patch($("workloads"), workloadRows(data));
   patch(
     $("leases"),
@@ -525,9 +569,15 @@ function render() {
   $("reserve-submit").disabled = readOnly() || state.pending.has("reserve");
   $("reserve-submit").title = readOnly() ? READ_ONLY : "";
   const pools = status.pools.length > 1 ? "all pools" : "pool";
-  $("drain").textContent = state.pending.has("drain")
-    ? "Draining\u2026"
-    : `Drain ${pools} (stop new work)`;
+  const drain = state.pending.has("drain") ? "Draining\u2026" : `Drain ${pools} (stop new work)`;
+  patch($("drain"), [icon("drain"), h("span", null, drain)]);
+  for (const [name, found] of [
+    ["workloads", status.workloads],
+    ["leases", status.leases],
+    ["reservations", status.reservations],
+  ]) {
+    $(`${name}-count`).textContent = String(found.length);
+  }
   $("drain").disabled = readOnly() || state.pending.has("drain");
   $("drain").title = readOnly() ? READ_ONLY : DRAIN_TIP;
 }
@@ -547,6 +597,8 @@ function endSession({ locked, message = "" }) {
   state.locked = locked;
   state.about = null;
   state.activity = null;
+  state.focus = null;
+  forget();
   state.offline = null;
   state.data = null;
   sessionStorage.removeItem(TOKEN_KEY);
@@ -566,8 +618,16 @@ function rejectToken() {
 
 async function refreshActivity(api) {
   const { session } = state;
+  const issued = ++state.activityIssued;
   const activity = await api("GET", "activity").catch(() => null);
-  if (session === state.session) state.activity = activity;
+  if (session !== state.session || issued < state.activityApplied) return;
+  state.activityApplied = issued;
+  state.activity = activity;
+  if (!activity) return;
+  recordHost(activity.host, record);
+  for (const { workload_id: id, generated_tokens_per_s: tokens } of activity.workloads) {
+    record(`tokens:${id}`, tokens, (value) => `${rate(value)} tokens/s`);
+  }
 }
 
 async function refresh() {
@@ -600,8 +660,10 @@ async function refresh() {
     state.data = data;
     state.about = about;
     state.receivedAt = performance.now();
+    for (const pool of data.status.pools) {
+      record(`pool:${pool.pool}`, pool.headroom_bytes, (value) => `${gib(value)} headroom`);
+    }
   }
-  if (failure && !state.offline) notify("error", explain(failure));
   state.offline = failure;
   render();
 }
@@ -660,8 +722,7 @@ const findReservation = (id) =>
 const describe = (id) => {
   const workload = findWorkload(id);
   if (!workload) return id;
-  const users = workload.dependants;
-  return `${id}, held by ${workload.owner}${users.length ? `, used by ${users.join(", ")}` : ""}`;
+  return `${id}, held by ${workload.owner}`;
 };
 
 const DEPENDANTS = " Something else depends on it and may stop working:";
@@ -673,6 +734,8 @@ const dependants = (workload) => ({
     return user ? `${id}, held by ${user.owner}` : id;
   }),
 });
+
+const PLAN_USERS = "In use by, and not stopped:";
 
 async function approveStart(name, plan, changed) {
   const running = state.data?.status.workloads.some((w) => w.spec_name === name);
@@ -688,7 +751,10 @@ async function approveStart(name, plan, changed) {
   return confirmAction({
     title: `Start ${running ? "another " : ""}${name}?`,
     text: reasons.join(" "),
-    items: plan.victims.map(describe),
+    items: [
+      ...plan.victims.map(describe),
+      ...(plan.dependants?.length ? [`${PLAN_USERS} ${plan.dependants.join(", ")}`] : []),
+    ],
     action: plan.victims.length ? "Stop these and start" : "Start",
   });
 }
@@ -842,6 +908,40 @@ $("main").addEventListener("click", (event) => {
   const { action, id, key } = target.dataset;
   perform(key, (api) => actions[action](api, id));
 });
+
+$("retry").addEventListener("click", () => refresh());
+
+function focusOn(event) {
+  const id = event.target.closest("[data-node]")?.dataset.node ?? null;
+  if (id === state.focus) return;
+  state.focus = id;
+  render();
+}
+
+$("graph").addEventListener("pointerover", focusOn);
+$("graph").addEventListener("pointerleave", () => {
+  state.focus = null;
+  render();
+});
+
+const shareOf = (event, chart) => {
+  const box = chart.getBoundingClientRect();
+  return (event.clientX - box.left) / box.width;
+};
+
+function readout(event) {
+  const chart = event.target.closest("[data-history]");
+  const found = chart && readAt(chart, shareOf(event, chart));
+  $("readout").hidden = !found;
+  if (!found) return;
+  const box = chart.getBoundingClientRect();
+  $("readout").textContent = found.text;
+  $("readout").style.left = `${box.left + found.left * box.width}px`;
+  $("readout").style.top = `${box.top + found.top * box.height}px`;
+}
+
+$("main").addEventListener("pointermove", readout);
+$("main").addEventListener("pointerleave", () => ($("readout").hidden = true));
 
 $("about-open").addEventListener("click", () => $("about").showModal());
 $("about-close").addEventListener("click", () => $("about").close());

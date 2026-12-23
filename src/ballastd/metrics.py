@@ -33,6 +33,7 @@ _MAX_REPLY = 4 * 1024 * 1024
 _MAX_MODELS = 32
 _MAX_NAME = 120
 _OK_RE = re.compile(rb"HTTP/1\.[01] 200(?: |$)")
+_LENGTH_RE = re.compile(rb"(?i)\r\ncontent-length:[ \t]*([^\r\n]*)")
 _SAMPLE_RE = re.compile(r"(vllm:[a-z_]+)(?:\{.*\})? ([^ ]+)(?: [0-9]+)?")
 
 
@@ -110,6 +111,8 @@ def _get(url: str, path: str, deadline: float) -> bytes:
         raise ValueError("no HTTP 200")
     if b"\r\ntransfer-encoding:" in head.lower():
         raise ValueError("unexpected transfer encoding")
+    if any(int(length) != len(body) for length in _LENGTH_RE.findall(head)):
+        raise ValueError("the answer is cut short")
     return body
 
 
@@ -131,7 +134,8 @@ def _vllm(text: str) -> VllmReading:
             found.setdefault(match[1], []).append(value)
 
     def total(name: str) -> float | None:
-        return sum(found[name]) if name in found else None
+        amount = sum(found[name]) if name in found else None
+        return amount if amount is not None and math.isfinite(amount) else None
 
     fill = found.get("vllm:kv_cache_usage_perc") or found.get("vllm:gpu_cache_usage_perc")
     return VllmReading(
@@ -153,6 +157,7 @@ def _ollama(reply: object) -> OllamaReading:
 def _ollama_models(models: list[object]) -> Iterable[OllamaModel]:
     for model in models:
         if isinstance(model, dict) and isinstance(model.get("name"), str):
+            model["name"].encode("utf-8")
             yield OllamaModel(
                 name=model["name"][:_MAX_NAME],
                 bytes=_size(model.get("size")),
