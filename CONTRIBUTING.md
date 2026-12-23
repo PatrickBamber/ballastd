@@ -1,7 +1,7 @@
 # Contributing to ballastd
 
 Contributions should keep the codebase small, strictly typed, and backed by
-tests. See [SCOPE.md](SCOPE.md) for v0.2.0 boundaries and [AGENTS.md](AGENTS.md)
+tests. See [SCOPE.md](SCOPE.md) for v0.3.0 boundaries and [AGENTS.md](AGENTS.md)
 for invariants that must not be broken.
 
 ## Development setup

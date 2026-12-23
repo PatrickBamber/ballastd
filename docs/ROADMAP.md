@@ -1,7 +1,7 @@
 # Roadmap
 
-What comes after v0.2.0, ordered by dependency. There are no dates. What v0.2.0
-itself covers is fixed in [SCOPE.md](../SCOPE.md).
+What was planned after v0.2.0, ordered by dependency. There are no dates. What v0.3.0
+covers is fixed in [SCOPE.md](../SCOPE.md).
 
 A phase is done when its exit criteria pass on the hardware it names. Fixtures
 and simulated hosts keep CI honest, but they never count as hardware
@@ -31,7 +31,7 @@ These rules hold in every phase:
 
 ## Phase A: macOS workload management
 
-Implemented after v0.2.0. The `process` driver was verified on a MacBook Pro (M2 Pro)
+Implemented in v0.3.0. The `process` driver was verified on a MacBook Pro (M2 Pro)
 with macOS 27.2.1. The items below are the original plan; the README's macOS status
 describes what was built.
 
@@ -52,7 +52,7 @@ adopts or safely stops it; `ballast doctor` passes with the new driver.
 
 ## Phase B: Windows daemon and GPU probes
 
-Implemented after v0.2.0. The daemon was verified on Windows 11 with a discrete AMD
+Implemented in v0.3.0. The daemon was verified on Windows 11 with a discrete AMD
 GPU (RX 9070 XT) and standard Python; a discrete NVIDIA GPU is still pending. The
 `process` driver is refused on the Microsoft Store's (MSIX) Python. One item was built
 differently from the plan below: jobs use `KILL_ON_JOB_CLOSE`, so workloads end with the
@@ -76,7 +76,7 @@ daemon restart, and its measured VRAM matches a known allocation.
 
 ## Phase C: Linux AMD per-process VRAM
 
-Implemented after v0.2.0 and covered by fixtures; verification on a real Linux AMD host
+Implemented in v0.3.0 and covered by fixtures; verification on a real Linux AMD host
 is pending.
 
 - **Primary source:** DRM `fdinfo` (`drm-memory-vram`, `drm-memory-gtt`) of every
@@ -94,7 +94,7 @@ run on a Linux AMD host, including a check that ROCm compute allocations appear 
 
 ## Phase D: Local web GUI
 
-Implemented after v0.2.0, served at `/ui`.
+Implemented in v0.3.0, served at `/ui`.
 
 - A loopback HUD served by `ballastd`, showing status, each pool's headroom
   breakdown, workloads, leases and reservations.

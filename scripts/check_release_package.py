@@ -5,7 +5,8 @@ Stdlib only; needs ``uv`` and ``git`` on ``PATH``. Nothing is ever uploaded. The
 artifacts go to a temporary directory unless ``--out-dir`` keeps them.
 
 1. ``uv build`` makes the sdist, then the wheel from that sdist.
-2. The metadata of both is compared with ``pyproject.toml``.
+2. The metadata of both is compared with ``pyproject.toml`` and the version in
+   ``src/ballastd/__init__.py``, its only source.
 3. Their contents must include every tracked package file, ``LICENSE``, ``NOTICE``, ``README.md``
    and ``py.typed``, no file that git does not track (an untracked local file may hold
    credentials), no development or secret files, and pass the hygiene scan.
@@ -18,6 +19,7 @@ Exits 0 if everything holds, 1 if a check fails, 2 on usage or tool errors.
 from __future__ import annotations
 
 import argparse
+import ast
 import configparser
 import json
 import os
@@ -39,6 +41,7 @@ from check_hygiene import scan_text
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_ROOT = "src/ballastd/"
+VERSION_FILE = f"{PACKAGE_ROOT}__init__.py"
 MCP_CLIENTS = ("claude-code", "codex", "cursor", "generic")
 SDIST_REQUIRED = (
     "LICENSE",
@@ -113,6 +116,21 @@ def read_sdist(path: Path) -> dict[str, bytes]:
                 raise ToolError(f"unexpected sdist member {member.name!r}")
             files[rest] = handle.read()
     return files
+
+
+def read_project(root: Path) -> dict[str, Any]:
+    """The ``[project]`` table with the version that ``VERSION_FILE`` assigns."""
+    project: dict[str, Any] = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))["project"]
+    if "version" in project or project.get("dynamic") != ["version"]:
+        raise ToolError(f"pyproject.toml must leave the version, and only that, to {VERSION_FILE}")
+    versions = [
+        ast.literal_eval(node.value)
+        for node in ast.parse((root / VERSION_FILE).read_text("utf-8")).body
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "__version__"
+    ]
+    if len(versions) != 1:
+        raise ToolError(f"expected one __version__ in {VERSION_FILE}, found {len(versions)}")
+    return {**project, "version": versions[0]}
 
 
 def check_metadata(raw: bytes, project: Mapping[str, Any], label: str) -> list[str]:
@@ -254,7 +272,7 @@ def single_artifact(directory: Path, pattern: str) -> Path:
 
 def check_release(out_dir: Path, work: Path) -> list[str]:
     """Build into ``out_dir`` and run every check; returns the problems found."""
-    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text("utf-8"))["project"]
+    project = read_project(REPO_ROOT)
     tracked = git_tracked_names()
     package_files = [n.removeprefix("src/") for n in tracked if n.startswith(PACKAGE_ROOT)]
     run(["uv", "build", "--out-dir", str(out_dir)], cwd=REPO_ROOT)
