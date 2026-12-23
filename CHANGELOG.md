@@ -37,6 +37,10 @@ and agent plugins.
 - **AMD per-process memory on Linux** is tested with fixtures only, not yet on real
   hardware.
 - ballastd isn't on PyPI yet; [docs/SETUP.md](docs/SETUP.md) installs it from the repository.
+- **macOS and Windows** were last fully tested on a pre-release commit, four commits
+  before the 0.3.0 release commit. Those four commits change documentation, CI,
+  package metadata and tests, and remove unused code; none of them changes the
+  macOS or Windows code.
 
 ### Added
 

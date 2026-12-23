@@ -44,3 +44,9 @@ them are treated as security bugs:
   the scope is a Job Object instead of a cgroup, and links are rejected, but the
   owner and access rights of `state_dir` are not checked: keep it inside your
   user profile.
+
+## Repository security
+
+Secret scanning with push protection is enabled on this repository, so pushes that
+contain known secret formats are blocked. Dependabot security updates are enabled
+as well.
