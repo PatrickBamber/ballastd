@@ -61,6 +61,7 @@ async function send(token, method, path, body, { alsoAccept = null } = {}) {
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: "no-store",
+    redirect: "error",
     credentials: "omit",
     signal: method === "GET" ? AbortSignal.timeout(READ_TIMEOUT_MS) : undefined,
   }).catch(() => {
@@ -85,9 +86,11 @@ function openSession() {
   };
 }
 
+const CONTROL_HELP =
+  "Paste one token from BALLASTD_MUTATE_TOKEN, without the variable name or commas, from the daemon’s environment " +
+  "(usually ~/.config/ballastd/ballastd.env on that machine).";
 const READ_ONLY =
-  "Your token is read-only. To use the controls, press Clear Token and enter a control token " +
-  "(one with the mutate scope).";
+  "Your token is read-only. For a control token, open Settings → Unlock full control. " + CONTROL_HELP;
 
 const readOnly = () => state.about?.access === "read";
 
@@ -582,6 +585,9 @@ function render() {
   }
   $("main").classList.toggle("stale", state.offline != null);
   $("clear-token").hidden = sessionStorage.getItem(TOKEN_KEY) == null;
+  $("access-level").hidden = !data;
+  $("unlock-form").hidden = !readOnly();
+  $("machine").textContent = "";
   renderDetail();
   if (!data) {
     renderLogo(state.offline ? "red" : "amber");
@@ -619,6 +625,14 @@ function render() {
     ),
   );
   patch($("alerts"), found);
+  const capacities = status.pools.map((pool) => pool.capacity_bytes);
+  const memory = capacities.length && capacities.every(Number.isFinite)
+    ? " · " + gib(capacities.reduce((sum, bytes) => sum + bytes, 0)) + " total"
+    : "";
+  $("machine").textContent = status.display_name ? status.display_name + memory : "";
+  $("access-level").textContent = readOnly()
+    ? "Read only · Unlock full control"
+    : about.access === "open" ? "Full control · No token required" : "Full control";
   $("version").textContent = about?.version ?? status.version;
   $("example").hidden = about?.driver !== "fake";
   $("access").textContent = about ? ACCESS[about.access] : "";
@@ -808,6 +822,9 @@ async function refresh() {
       api("GET", "ready", undefined, { alsoAccept: 503 }),
       api("GET", "about"),
     ]);
+    if (!["open", "read", "control"].includes(found?.access)) {
+      throw new Error("Could not verify dashboard access. Refresh to try again.");
+    }
     data = { status, profiles, ready };
     about = found;
   } catch (error) {
@@ -838,9 +855,10 @@ async function poll() {
   setTimeout(poll, POLL_MS);
 }
 
-function confirmAction({ title, text, groups = [], action, look = "danger" }) {
+function confirmAction({ title, text, groups = [], action, look = "danger", metricsHelp = false }) {
   const dialog = $("confirm");
   if (dialog.open) return Promise.resolve(false);
+  $("metrics-help").hidden = !metricsHelp;
   $("confirm-title").textContent = title;
   $("confirm-text").textContent = text;
   const filled = groups.filter(({ items }) => items.length);
@@ -1097,10 +1115,16 @@ const actions = {
         .map(([pool, bytes]) => `${gib(bytes)} of ${pool}`)
         .join(" and ");
     const total = amounts(plan.frees);
+    const unknown = plan.kept.filter((item) => item.reason.startsWith("not known to be idle")).length;
+    const count = plan.kept.length;
+    const kept = count ? `${count} workload${count === 1 ? "" : "s"} kept` : "No workloads to optimise";
     const approved = await confirmAction({
-      title: evicted.length ? `Free ${total}?` : "Nothing to optimise",
+      title: evicted.length ? `Free ${total}?` : kept,
+      metricsHelp: unknown > 0,
       text: !evicted.length
-        ? "No workload can be evicted: each one is in use, not known to be idle, or protected."
+        ? unknown
+          ? `Use not known for ${unknown}. Add or check [workloads.metrics] on the daemon. Only proven idle workloads can be freed.`
+          : count ? "These workloads are in use or protected." : "No workloads were offered."
         : readOnly()
           ? `Nothing stops. ${READ_ONLY}`
           : "Each workload is checked again first. One that was used in the meantime is not touched.",
@@ -1233,6 +1257,42 @@ for (const name of ["about", "detail"]) {
     if (event.target === $(name)) $(name).close();
   });
 }
+$("unlock-help").textContent = CONTROL_HELP;
+$("access-level").addEventListener("click", () => {
+  $("about").showModal();
+  if (readOnly()) $("control-token").focus();
+});
+$("metrics-help").addEventListener("click", () => {
+  $("confirm").close();
+  $("about").showModal();
+  $("about").querySelector(".links a").focus();
+});
+let unlockAttempt = 0;
+$("about").addEventListener("close", () => {
+  unlockAttempt += 1;
+  $("control-token").value = "";
+  $("unlock-error").textContent = "";
+});
+$("unlock-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const candidate = $("control-token").value.trim();
+  $("control-token").value = "";
+  const attempt = ++unlockAttempt;
+  const session = state.session;
+  $("unlock-error").textContent = "Checking access…";
+  const valid = !candidate.includes(",") && /^[\x20-\x7e]{16,}$/.test(candidate);
+  const found = valid ? await send(candidate, "GET", "about").catch(() => null) : null;
+  if (session !== state.session || attempt !== unlockAttempt || !$("about").open) return;
+  if (found?.access !== "control") {
+    $("unlock-error").textContent =
+      (found?.access === "read" ? "That is a read-only token. " : "Could not verify full control. ") +
+      CONTROL_HELP;
+    return;
+  }
+  endSession({ locked: false });
+  sessionStorage.setItem(TOKEN_KEY, candidate);
+  refresh();
+});
 $("about-open").addEventListener("click", () => $("about").showModal());
 $("about-close").addEventListener("click", () => $("about").close());
 
@@ -1269,9 +1329,9 @@ $("confirm-cancel").addEventListener("click", () => $("confirm").close());
 $("login-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const token = $("token").value.trim();
-  if (!/^[\x20-\x7e]{16,}$/.test(token)) {
+  if (token.includes(",") || !/^[\x20-\x7e]{16,}$/.test(token)) {
     $("login-error").textContent =
-      "Tokens are at least 16 plain characters. Check what you pasted.";
+      "Paste one token of at least 16 plain characters, without commas.";
     return;
   }
   sessionStorage.setItem(TOKEN_KEY, token);

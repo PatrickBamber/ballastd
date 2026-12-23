@@ -163,7 +163,9 @@ class TestAuthConfig:
 # -- endpoints -------------------------------------------------------------------------
 
 
-def test_health_ready_status(tmp_path: Path) -> None:
+def test_health_ready_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("platform.node", lambda: "test-machine")
+
     async def scenario(c: AsgiClient) -> None:
         assert (await c.request("GET", "/health")).data["status"] == "ok"
         ready = await c.request("GET", "/ready")
@@ -185,6 +187,7 @@ def test_health_ready_status(tmp_path: Path) -> None:
         assert pool["observed_headroom_bytes"] == 64 * GIB  # nothing reserved: the same
         assert pool["admissible_bytes"] == 60 * GIB
         assert status["driver"] == "fake"
+        assert status["display_name"] == "test-machine"
         assert status["psi"] == {
             "enabled": False,
             "thrashing": None,
