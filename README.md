@@ -194,9 +194,10 @@ Python. CI tests it against simulated Win32 calls on Linux.
 - Local HTTP API on `127.0.0.1:7433` (optional Unix socket). Binding any other
   address requires scoped bearer tokens (`BALLASTD_READ_TOKEN`,
   `BALLASTD_MUTATE_TOKEN`). Every method but `GET`, `HEAD` and `OPTIONS` is refused
-  with 403 when its `Origin` isn't a loopback host. Without tokens a non-loopback
-  `Host` over TCP is refused too, so web pages can't drain or evict through your
-  browser.
+  with 403 when its `Origin` is a foreign web page. Pages from loopback hosts are not
+  foreign. With tokens, neither are the daemon's own address and
+  `allowed_origins`; the token is still required. Without tokens a non-loopback `Host`
+  over TCP is refused too, so web pages can't drain or evict through your browser.
 - Web GUI at `http://127.0.0.1:7433/ui`, served by the daemon. See [Web GUI](#web-gui).
 - Tray or menu-bar icon: `ballast tray`, an optional extra. See [Tray icon](#tray-icon).
 - Client connection (first match wins). Endpoint: `--uds`/`--url`, then
@@ -350,20 +351,46 @@ pools, workloads, leases and reservations, and to start, stop, renew, reserve an
 drain. The page is static and part of the package: it loads nothing from other
 hosts, and it refreshes every 3 seconds while its tab is visible.
 
+- **Overview** has a card per workload with its state (Running, Starting, Stopping,
+  Evicted, Failed), its memory and its controls. **Who uses what** draws who holds which
+  workload, which pool it takes memory from, and what it depends on.
+- **Live figures** are real or absent. CPU and network of the host are shown on Linux. A
+  workload shows what its model server reports, if you say where:
+
+  ```toml
+  [[workloads]]
+  name = "vllm"
+  depends_on = ["embeddings"]       # optional: a line in the graph, and a warning
+  [workloads.metrics]
+  kind = "vllm"                     # tokens/s, requests, KV cache; or "ollama": loaded models
+  url = "http://127.0.0.1:8000"     # loopback only, without /metrics
+  ```
+
+  `depends_on` is only information: nothing is started or stopped because of it, but the page
+  and the tray say what depends on a workload before they stop it.
+- **From another machine** it works at the daemon's address if tokens are set. Behind a
+  reverse proxy that changes the `Host` header, add the address in the browser's address bar:
+
+  ```toml
+  [api]
+  allowed_origins = ["https://ballast.example"]
+  ```
 - **Tokens.** Without bearer tokens the page works at once. With them it asks for
   one and keeps it in `sessionStorage`, so it is forgotten when you close the tab or
-  press **Clear Token**. A `read` token shows everything; an action then fails with a
-  message that it needs the `mutate` scope.
-- **Start** plans first. If other workloads would have to stop, it lists them and
+  press **Clear Token**. A `read` token shows everything, but its controls are off and
+  say why: they need a control token (`mutate` scope).
+- **Start workload** plans first. If other workloads would have to stop, it lists them and
   asks. Only the listed ones can be stopped (`approved_victims`): if others are needed
   by then, the daemon refuses and the page asks again. The lease is held by `web-ui`
   with the profile's own timers.
 - An action belongs to the token it was started with. After **Clear Token** or a new
   login its remaining steps are dropped, but a request already sent still completes.
-- **Stop** releases the workload's lease on behalf of its holder
-  (`DELETE /leases/{id}`). **Evict** stops it as the operator, whoever holds it
+- **Stop (graceful)** releases the workload's lease on behalf of its holder
+  (`DELETE /leases/{id}`). **Evict (free memory now)** stops it as the operator, whoever holds it
   (`POST /workloads/{id}/stop`), even if its profile is `evictable = false`. Both ask
-  first and wait for verified release, as do **Release** and **Drain**.
+  first and wait for verified release, as do **Release** and **Drain**, which empties every
+  pool. New work is refused until the drain is done.
+- **About & settings** has the version, the build, links and the refresh setting.
 - **Admission bound** is `admissible_bytes` and **Reservation debt (held)** is
   `reservation_debt_bytes`; see [Headroom telemetry](#headroom-telemetry). Available
   memory is rounded down, so a figure never promises more than there is.

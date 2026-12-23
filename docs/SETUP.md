@@ -147,8 +147,8 @@ From now on commands in this terminal that ask a daemon, such as `ballast drain`
 server. `ballast service`, `init` and `calibrate` are always about the machine you sit at.
 Use another terminal for the daemon there.
 
-This is also the way to use all of the web GUI remotely: the daemon refuses changes
-from web pages that were not opened on a loopback address.
+This is also the way to use the web GUI remotely if the server has no tokens: it then
+refuses changes from web pages that were not opened on a loopback address.
 
 ### From another machine, directly
 
@@ -175,6 +175,15 @@ from web pages that were not opened on a loopback address.
    ```
 
    Here, too, that terminal is for the server, except for `ballast service`.
+5. Or open `http://<address or name>:7433/ui` in a browser there. With a control token (`mutate`)
+   you can use all of it; with a read token you can look. If an action says
+   "origin not allowed", there is a proxy in between that changes the `Host` header: add the
+   address that your browser shows, without a path, and restart the daemon:
+
+   ```toml
+   [api]
+   allowed_origins = ["https://ballast.example"]
+   ```
 
 For an agent on the other machine, give the server's token a name of its own:
 
