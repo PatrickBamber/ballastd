@@ -82,4 +82,4 @@ POLICIES: Final[Mapping[PolicyName, OptimisePolicy]] = {
 
 
 def _span(seconds: float) -> str:
-    return f"{seconds / 60:.0f} min" if seconds >= 60 else f"{seconds:g} s"
+    return f"{seconds / 60:.0f} min" if seconds % 60 == 0 else f"{seconds:g} s"
