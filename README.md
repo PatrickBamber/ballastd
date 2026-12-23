@@ -371,6 +371,8 @@ hosts, and it refreshes every 3 seconds while its tab is visible.
   No key is sent, so a server that wants one for `/metrics` shows nothing.
   `depends_on` is only information: nothing is started or stopped because of it, but the page
   and the tray say what depends on a workload before they stop it.
+- **Optimise** shows which idle workloads could be evicted and what that frees, and evicts them
+  after you agree. See [Idle workloads](#idle-workloads). A read token shows the plan only.
 - **From another machine** it works at the daemon's address if tokens are set. Behind a
   reverse proxy that changes the `Host` header, add the address in the browser's address bar:
 
@@ -397,6 +399,41 @@ hosts, and it refreshes every 3 seconds while its tab is visible.
 - **Admission bound** is `admissible_bytes` and **Reservation debt (held)** is
   `reservation_debt_bytes`; see [Headroom telemetry](#headroom-telemetry). Available
   memory is rounded down, so a figure never promises more than there is.
+
+## Idle workloads
+
+`ballast optimise` frees the memory of workloads that nobody uses. It shows a plan and asks:
+
+```text
+$ ballast optimise
+evict chat-3f2a (held by team-a, idle for 47 min): frees 20.00GiB of unified
+keep  code-91bc: in use
+keep  tts-07de: not known to be idle: its server reports no requests and tokens
+Evict these now? [y/N]:
+```
+
+`--dry-run` only shows the plan, `--yes` does not ask. Right before a workload is stopped its
+server is asked again, and one that was used since the plan is skipped.
+
+A workload is offered only if you allow it, because its lease otherwise protects it:
+
+```toml
+[daemon]
+idle_after_s = 900                  # default: 15 minutes without a request
+
+[policies.chat]
+reclaim_idle = true                 # its lease does not protect it while it is idle
+idle_after_s = 1800                 # optional, for this workload
+
+[workloads.metrics]                 # in the workload "chat"; without it, its use is not known
+kind = "vllm"
+url = "http://127.0.0.1:8000"
+```
+
+Only vLLM reports enough to prove that nothing runs. Ollama and all others are "not known" and stay.
+Check that `url` is this workload's own server. The dashboard's cards say whether each workload is in
+use, and the tray's menu says when there is memory to free. How it works:
+[decision record](https://github.com/PatrickBamber/ballastd/blob/main/docs/decisions/0004-optimise.md).
 
 ## Tray icon
 

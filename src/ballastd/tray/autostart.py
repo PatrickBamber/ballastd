@@ -10,6 +10,7 @@ None of them holds an address or a token: the tray finds both at start, as every
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import os
 import plistlib
 import subprocess
@@ -19,6 +20,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
+from xml.parsers.expat import ExpatError
 
 from ballastd import hostos
 from ballastd.clientconf import user_config_dir
@@ -30,6 +32,7 @@ __all__ = [
     "LaunchAgent",
     "RunKey",
     "autostart",
+    "missing_modules",
     "tray_command",
 ]
 
@@ -52,6 +55,9 @@ class Autostart(Protocol):
 
     def is_enabled(self) -> bool: ...
 
+    def program(self) -> str | None:
+        """What the entry starts, if there is one that can be read."""
+
 
 def tray_command() -> tuple[str, ...]:
     """How to start the tray. On Windows without a console window."""
@@ -61,6 +67,11 @@ def tray_command() -> tuple[str, ...]:
     if not python.is_file():
         raise ServiceError(f"cannot find {python}", invalid=True)
     return (str(python), "-P", "-m", "ballastd", "tray")
+
+
+def missing_modules() -> list[str]:
+    """What the tray needs and this installation lacks."""
+    return [name for name in ("pystray", "PIL") if importlib.util.find_spec(name) is None]
 
 
 def _exec_argument(text: str) -> str:
@@ -75,6 +86,12 @@ def _exec_argument(text: str) -> str:
     return quoted.replace("\\", "\\\\")
 
 
+def _string_value(text: str) -> str:
+    if not text.isprintable():
+        raise ServiceError(f"control characters are not allowed: {text!r}", invalid=True)
+    return text.replace("\\", "\\\\")
+
+
 @dataclass(frozen=True, slots=True)
 class _GeneratedFile:
     path: Path
@@ -85,6 +102,9 @@ class _GeneratedFile:
 
     def is_enabled(self) -> bool:
         return self.path.is_file()
+
+    def _read(self) -> bytes:
+        return self.path.read_bytes() if self.is_enabled() else b""
 
     def _check_ours(self) -> None:
         if self.path.is_symlink() or (
@@ -110,11 +130,18 @@ class DesktopEntry(_GeneratedFile):
             "Type=Application",
             "Name=ballastd tray",
             f"Comment={_MARKER}",
+            f"TryExec={_string_value(command[0])}",
             f"Exec={' '.join(map(_exec_argument, command))}",
             "Terminal=false",
             "",
         )
         self._write("\n".join(lines).encode())
+
+    def program(self) -> str | None:
+        for line in self._read().decode(errors="replace").splitlines():
+            if line.startswith("TryExec="):
+                return line.removeprefix("TryExec=").replace("\\\\", "\\")
+        return None
 
 
 class LaunchAgent(_GeneratedFile):
@@ -128,6 +155,13 @@ class LaunchAgent(_GeneratedFile):
         }
         head, tag, rest = plistlib.dumps(plist).partition(b"<plist")
         self._write(head + f"<!-- {_MARKER} -->\n".encode() + tag + rest)
+
+    def program(self) -> str | None:
+        try:
+            arguments = plistlib.loads(self._read())["ProgramArguments"]
+        except (plistlib.InvalidFileException, ExpatError, LookupError, TypeError, ValueError):
+            return None
+        return arguments[0] if arguments and isinstance(arguments[0], str) else None
 
 
 class RunKey:
@@ -163,15 +197,22 @@ class RunKey:
             return True
         return False
 
-    def is_enabled(self) -> bool:
+    def _line(self) -> str | None:
         registry = self._winreg
         with (
             suppress(FileNotFoundError),
             registry.OpenKey(registry.HKEY_CURRENT_USER, RUN_KEY) as key,
         ):
-            registry.QueryValueEx(key, RUN_VALUE)
-            return True
-        return False
+            return str(registry.QueryValueEx(key, RUN_VALUE)[0])
+        return None
+
+    def is_enabled(self) -> bool:
+        return self._line() is not None
+
+    def program(self) -> str | None:
+        line = self._line() or ""
+        first = line[1:].split('"')[0] if line.startswith('"') else line.split(" ")[0]
+        return first or None
 
 
 def autostart() -> Autostart:

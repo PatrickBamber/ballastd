@@ -1,0 +1,333 @@
+"""``ballast optimise``, end to end against a loopback server that reports its use like vLLM."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from click.testing import CliRunner
+
+from ballastd.api.auth import AuthConfig
+from ballastd.api.runtime import ServerSettings
+from ballastd.api.server import create_app
+from ballastd.cli import main
+from ballastd.client import BallastClient
+from tests.asgi import AsgiClient, running
+from tests.test_dashboard_api import GIB, endings, parse, start, state, workload
+
+READ, MUTATE = "r" * 24, "m" * 24
+IDLE_AFTER = 0.3
+
+
+@dataclass
+class Server:
+    """A model server whose figures the test sets."""
+
+    url: str = ""
+    active: int = 0
+    tokens: int = 10
+    works: bool = True
+    before_answer: Callable[[], None] = field(default=lambda: None)
+
+    def metrics(self) -> bytes:
+        return (
+            f"vllm:num_requests_running {self.active}\nvllm:num_requests_waiting 0\n"
+            f"vllm:generation_tokens_total {self.tokens}\nvllm:prompt_tokens_total {self.tokens}\n"
+        ).encode()
+
+
+@pytest.fixture
+def servers() -> Iterator[Callable[[], Server]]:
+    listening: list[ThreadingHTTPServer] = []
+
+    def launch() -> Server:
+        server = Server()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                server.before_answer()
+                body = server.metrics()
+                self.send_response(200 if server.works else 401)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_: object) -> None:
+                pass
+
+        http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=http.serve_forever, args=(0.02,), daemon=True).start()
+        listening.append(http)
+        server.url = f"http://127.0.0.1:{http.server_address[1]}"
+        return server
+
+    yield launch
+    for http in listening:
+        http.shutdown()
+        http.server_close()
+
+
+def serve(
+    tmp_path: Path,
+    scenario: Callable[[AsgiClient], Awaitable[None]],
+    models: dict[str, Server],
+    *,
+    policy: dict[str, Any] | None = None,
+    auth: AuthConfig | None = None,
+    plain: tuple[str, ...] = (),
+) -> None:
+    specs = [
+        *(workload(n, 4, metrics={"kind": "vllm", "url": s.url}) for n, s in models.items()),
+        *(workload(name, 4) for name in plain),
+    ]
+    rules = {"reclaim_idle": True, "idle_after_s": IDLE_AFTER, **(policy or {})}
+    config = parse(tmp_path, *specs, policies={spec["name"]: rules for spec in specs})
+
+    async def run() -> None:
+        settings = ServerSettings(config=config, driver="fake", auth=auth or AuthConfig())
+        async with running(create_app(settings)) as client:
+            await scenario(client)
+
+    asyncio.run(run())
+
+
+async def until_idle(c: AsgiClient, *workload_ids: str, token: str | None = None) -> None:
+    for _ in range(100):
+        found = await c.request("GET", "/status", token=token)
+        idle = {w["workload_id"] for w in found.data["workloads"] if w["use"]["state"] == "idle"}
+        if idle >= set(workload_ids):
+            return
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"never idle: {found.data['workloads']}")
+
+
+async def ask(c: AsgiClient, path: str, body: object = None, token: str | None = None) -> Any:
+    reply = await c.request("POST", f"/optimise/{path}", body, token=token)
+    assert reply.status == 200, reply.data
+    return reply.data
+
+
+def test_an_idle_workload_is_planned_then_stopped_and_its_memory_is_free(
+    tmp_path: Path, servers: Callable[[], Server]
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        idle, _ = await start(c, "idle")
+        busy, _ = await start(c, "busy")
+        await until_idle(c, idle)
+        plan = await ask(c, "plan")
+        assert [r["workload_id"] for r in plan["reclaim"]] == [idle]
+        assert plan["frees"] == {"unified": 4 * GIB}
+        assert plan["reclaim"][0]["idle_s"] >= IDLE_AFTER
+        assert plan["kept"] == [{"workload_id": busy, "reason": "in use"}]
+        before = await state(c)
+        assert len(before["workloads"]) == 2
+        done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
+        assert done == {"stopped": [idle], "skipped": [], "failed": []}
+        after = await state(c)
+        assert [w["workload_id"] for w in after["workloads"]] == [busy]
+        gained = after["pools"][0]["headroom_bytes"] - before["pools"][0]["headroom_bytes"]
+        assert gained == 4 * GIB
+        assert (await endings(c))["idle"] == (idle, "evicted", "idle_reclaimed")
+
+    model = servers()
+    busy_model = servers()
+    busy_model.active = 1
+    serve(tmp_path, scenario, {"idle": model, "busy": busy_model})
+
+
+@pytest.mark.parametrize("change", ["running", "finished", "renewed", "silent"])
+def test_what_was_used_since_the_plan_is_skipped(
+    tmp_path: Path, servers: Callable[[], Server], change: str
+) -> None:
+    one, two = servers(), servers()
+
+    async def scenario(c: AsgiClient) -> None:
+        used, lease = await start(c, "used")
+        idle, _ = await start(c, "idle")
+        await until_idle(c, used, idle)
+        plan = await ask(c, "plan")
+        assert {r["workload_id"] for r in plan["reclaim"]} == {used, idle}
+        match change:
+            case "running":
+                one.active = 1
+            case "finished":
+                one.tokens += 1
+            case "silent":
+                one.works = False
+            case _:
+                renewed = await c.request("POST", f"/leases/{lease}/renew", {"owner": "used-owner"})
+                assert renewed.status == 200
+        done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
+        assert done["stopped"] == [idle]
+        reason = "not known to be idle: its server did not answer"
+        assert done["skipped"] == [
+            {"workload_id": used, "reason": reason if change == "silent" else "in use"}
+        ]
+        assert [w["state"] for w in (await state(c))["workloads"]] == ["running"]
+
+    serve(tmp_path, scenario, {"used": one, "idle": two})
+
+
+def test_the_answer_that_decides_is_asked_for_after_the_plan_is_applied(
+    tmp_path: Path, servers: Callable[[], Server]
+) -> None:
+    """The request arrives while its figures are being read, as late as can be seen."""
+    model = servers()
+
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "model")
+        await until_idle(c, wid)
+        plan = await ask(c, "plan")
+
+        def request_arrives() -> None:
+            model.active = 1
+
+        model.before_answer = request_arrives
+        done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
+        assert (done["stopped"], len(done["skipped"])) == ([], 1)
+
+    serve(tmp_path, scenario, {"model": model})
+
+
+@pytest.mark.parametrize(
+    ("policy", "reason"),
+    [
+        ({"reclaim_idle": False}, "idle, but its lease protects it (reclaim_idle is not set)"),
+        ({"evictable": False}, "idle, but pinned (evictable = false)"),
+    ],
+)
+def test_a_protected_workload_is_shown_as_idle_but_never_offered(
+    tmp_path: Path, servers: Callable[[], Server], policy: dict[str, Any], reason: str
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "model")
+        await until_idle(c, wid)
+        (shown,) = (await state(c))["workloads"]
+        assert (shown["use"]["reclaimable"], shown["use"]["reason"]) == (False, reason)
+        plan = await ask(c, "plan")
+        assert (plan["plan_id"], plan["reclaim"]) == (None, [])
+        assert plan["kept"] == [{"workload_id": wid, "reason": reason}]
+
+    serve(tmp_path, scenario, {"model": servers()}, policy=policy)
+
+
+def test_without_a_signal_a_workload_is_unknown_and_stays(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "plain")
+        await asyncio.sleep(2 * IDLE_AFTER)
+        (shown,) = (await state(c))["workloads"]
+        assert (shown["use"]["state"], shown["use"]["last_used_s"]) == ("unknown", None)
+        plan = await ask(c, "plan")
+        assert plan["plan_id"] is None
+        assert [k["workload_id"] for k in plan["kept"]] == [wid]
+
+    serve(tmp_path, scenario, {}, plain=("plain",))
+
+
+def test_a_plan_is_applied_once_and_not_to_a_successor(
+    tmp_path: Path, servers: Callable[[], Server]
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "model")
+        await until_idle(c, wid)
+        first, second = await ask(c, "plan"), await ask(c, "plan")
+        both = await asyncio.gather(
+            *(c.request("POST", "/optimise/apply", {"plan_id": first["plan_id"]}) for _ in "12")
+        )
+        assert sorted(reply.status for reply in both) == [200, 404]
+        successor, _ = await start(c, "model")
+        await until_idle(c, successor)
+        done = await ask(c, "apply", {"plan_id": second["plan_id"]})
+        assert done["stopped"] == []
+        assert [s["workload_id"] for s in done["skipped"]] == [wid]
+        assert [w["workload_id"] for w in (await state(c))["workloads"]] == [successor]
+        unknown = await c.request("POST", "/optimise/apply", {"plan_id": "opt-nothing"})
+        assert (unknown.status, unknown.data["error"]["code"]) == (404, "unknown_plan")
+
+    serve(tmp_path, scenario, {"model": servers()})
+
+
+def test_a_read_token_sees_the_plan_but_cannot_apply_it(
+    tmp_path: Path, servers: Callable[[], Server]
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        body = {"workload": "model", "owner": "somebody"}
+        started = await c.request("POST", "/leases", body, token=MUTATE)
+        await until_idle(c, started.data["workload_id"], token=READ)
+        plan = await ask(c, "plan", token=READ)
+        order = {"plan_id": plan["plan_id"]}
+        assert (await c.request("POST", "/optimise/plan")).status == 401
+        assert (await c.request("POST", "/optimise/apply", order, token=READ)).status == 403
+        assert (
+            await c.request("POST", "/optimise/apply", {**order, "x": 1}, token=MUTATE)
+        ).status == 422
+        assert len((await ask(c, "apply", order, token=MUTATE))["stopped"]) == 1
+
+    auth = AuthConfig(read_tokens=(READ.encode(),), mutate_tokens=(MUTATE.encode(),))
+    serve(tmp_path, scenario, {"model": servers()}, auth=auth)
+
+
+PLAN = {
+    "plan_id": "opt-1",
+    "reclaim": [
+        {
+            "workload_id": "model-1",
+            "owner": "team",
+            "idle_s": 1800.0,
+            "frees": {"vram": 20 * GIB},
+            "dependants": ["app-1"],
+        }
+    ],
+    "kept": [{"workload_id": "busy-1", "reason": "in use"}],
+    "frees": {"vram": 20 * GIB},
+    "expires_in_s": 300.0,
+}
+
+
+@pytest.mark.parametrize(
+    ("arguments", "answer", "applied", "code"),
+    [
+        ([], "y\n", True, 0),
+        ([], "n\n", False, 1),
+        ([], "", False, 1),
+        (["--yes"], "", True, 0),
+        (["--dry-run"], "y\n", False, 0),
+        (["--json"], "y\n", False, 0),
+        (["--json", "--yes"], "", True, 0),
+        (["--dry-run", "--yes"], "", False, 2),
+    ],
+)
+def test_the_command_applies_only_what_was_confirmed(
+    monkeypatch: pytest.MonkeyPatch, arguments: list[str], answer: str, *, applied: bool, code: int
+) -> None:
+    calls = []
+
+    def call(_: BallastClient, method: str, path: str, body: Any = None) -> Any:
+        calls.append((method, path, body))
+        done = {"stopped": ["model-1"], "skipped": [], "failed": []}
+        return PLAN if path == "/optimise/plan" else done
+
+    monkeypatch.setattr(BallastClient, "call", call)
+    url = ["--url", "http://127.0.0.1:9"]
+    result = CliRunner().invoke(main, ["optimise", *url, *arguments], input=answer)
+    assert result.exit_code == code, result.output
+    order = ("POST", "/optimise/apply", {"plan_id": "opt-1"})
+    assert (order in calls) is applied
+    if code == 2:
+        return
+    if "--json" in arguments:
+        shown = json.loads(result.output)
+        assert (shown["plan"], shown["result"] is not None) == (PLAN, applied)
+    else:
+        assert (
+            "evict model-1 (held by team, idle for 30 min): frees 20.00GiB of vram" in result.output
+        )
+        assert "used by: app-1" in result.output
+        assert "keep  busy-1: in use" in result.output

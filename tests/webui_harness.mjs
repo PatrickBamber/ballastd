@@ -49,6 +49,7 @@ class FakeElement extends FakeNode {
     this.style = {};
     this.value = "";
     this.checked = false;
+    this.disabled = false;
     this.open = false;
     this.returnValue = "";
     this.classList = { toggle() {} };
@@ -252,7 +253,11 @@ globalThis.fetch = async (path, { method, headers, body }) => {
     const found = views[path]();
     return reply(path === "ready" && !found.ready ? 503 : 200, found);
   }
-  const call = { path, token: headers.Authorization ?? null, body: JSON.parse(body) };
+  const call = {
+    path,
+    token: headers.Authorization ?? null,
+    body: body === undefined ? null : JSON.parse(body),
+  };
   if (scenario === "scripted") {
     world.calls.push({ method, ...call });
     return reply(...(replies.shift() ?? [200, {}]));
@@ -281,7 +286,9 @@ const press = async (key) => {
 };
 const dialog = () => ({
   open: $("confirm").open,
+  title: $("confirm-title").textContent,
   text: $("confirm-text").textContent,
+  action: $("confirm-ok").hidden ? null : $("confirm-ok").textContent,
   groups: $("confirm-items").children.map((group) => ({
     tone: group.getAttribute("data-tone"),
     heading: group.children[0].textContent,
@@ -333,6 +340,8 @@ const page = () => ({
   areas: Object.fromEntries(areas.map((id) => [id, serialise($(id))])),
   banner: { hidden: $("read-only").hidden, text: $("read-only").textContent },
   drain: control("drain"),
+  optimise: { ...control("optimise"), text: $("optimise").textContent },
+  unreachable: { hidden: $("unreachable").hidden, text: $("unreachable-text").textContent },
   reserve: control("reserve-submit"),
   logo: { health: $("page").dataset.health, label: $("logo").getAttribute("aria-label") },
   favicon: $("favicon").getAttribute("href"),
@@ -342,9 +351,33 @@ const refreshTwice = async () => {
   await answer("refresh");
   await answer("refresh");
 };
+let clock = 0;
+const now = performance.now.bind(performance);
+performance.now = () => now() + clock;
 const steps = {
   press,
   click: answer,
+  async statusBecomes(change) {
+    Object.assign((given.status ??= {}), change);
+  },
+  async poolBecomes(change) {
+    Object.assign((given.pool ??= {}), change);
+  },
+  async wait(seconds) {
+    clock += 1000 * seconds;
+  },
+  async autoRefresh(on) {
+    $("auto-refresh").checked = on;
+    $("auto-refresh").emit("change");
+    await settle();
+  },
+  async reserve({ gib, evict }) {
+    const fields = { pool: "unified", size: gib, minutes: 60, owner: "web-ui", label: "" };
+    for (const [name, value] of Object.entries(fields)) $(`reserve-${name}`).value = value;
+    $("reserve-evict").checked = evict;
+    $("reserve-form").emit("submit");
+    await settle();
+  },
   async offline() {
     world.offline = true;
     await refreshTwice();
@@ -456,5 +489,4 @@ const scenarios = {
 await import(pathToFileURL(script));
 await settle();
 const result = await scenarios[scenario]();
-console.log(JSON.stringify({ calls: world.calls, ...result }));
-process.exit(0);
+process.stdout.write(JSON.stringify({ calls: world.calls, ...result }), () => process.exit(0));

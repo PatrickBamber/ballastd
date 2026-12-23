@@ -473,9 +473,9 @@ def test_a_phone_gets_the_relations_of_the_graph_as_rows(
     assert not [e for e in elements(page, "graph") if e["tag"].upper() == "SVG"]
     assert keyed(page, "workload:model", "graph") == []
     (app,) = keyed(page, "workload:app-1", "graph")
-    for shown in ("app-owner", "app-1", "Running", "1.00 GiB of", "Depends on db-1"):
+    for shown in ("Held by app-owner", "app-1", "Running", "1.00 GiB of", "Depends on db-1"):
         assert shown in text(app)
-    assert "Depends on model" in text(app)
+    assert "Depends on model (not running)" in text(app)
 
 
 @pytest.mark.parametrize(
@@ -503,3 +503,221 @@ def test_a_ring_shows_use_only_when_all_of_it_is_measured(
     assert ring["attrs"]["title"].split("%")[0].endswith(f" {percent}")
     assert ("data-measured" in ring["attrs"]) == measured
     assert ring["attrs"]["title"].endswith("measured" if measured else "as declared")
+
+
+def test_a_pool_of_unknown_size_has_no_percentage(tmp_path: Path) -> None:
+    (page,) = show(
+        tmp_path,
+        profiles=[profile("db")],
+        pool={"capacity_bytes": None},
+        status={"workloads": [workload("db")]},
+    )["seen"]
+    (card,) = keyed(page, "card:db")
+    (ring,) = (e for e in walk(card) if e["attrs"].get("class") == "ring")
+    assert "%" not in text(ring) + ring["attrs"]["title"]
+    assert "not measured" in ring["attrs"]["title"]
+
+
+IDLE = {"state": "idle", "last_used_s": 1920.0, "reclaimable": True, "reason": None}
+BUSY = {"state": "in_use", "last_used_s": 2.0, "reclaimable": False, "reason": None}
+UNKNOWN = {
+    "state": "unknown",
+    "last_used_s": None,
+    "reclaimable": False,
+    "reason": "it reports no figures",
+}
+OPTIMISE_PLAN = {
+    "plan_id": "opt-1",
+    "expires_in_s": 300.0,
+    "reclaim": [
+        {
+            "workload_id": "db-1",
+            "owner": "db-owner",
+            "idle_s": 1920.0,
+            "frees": {"unified": 20 * GIB},
+            "dependants": ["app-1"],
+        }
+    ],
+    "frees": {"unified": 20 * GIB},
+    "kept": [{"workload_id": "app-1", "reason": "in use"}],
+}
+APPLIED: dict[str, Any] = {"stopped": ["db-1"], "skipped": [], "failed": []}
+
+
+def optimising(tmp_path: Path, access: str, plan: Any, *steps: Any, reply: Any = None) -> Any:
+    return show(
+        tmp_path,
+        about={"access": access},
+        profiles=[profile("db"), profile("app"), profile("other")],
+        status={
+            "workloads": [
+                workload("db", use=IDLE),
+                workload("app", use=BUSY),
+                workload("other", use=UNKNOWN),
+            ]
+        },
+        replies=[[200, plan], [200, reply or APPLIED]],
+        steps=[["click", "optimise"], *steps],
+    )
+
+
+def test_each_card_says_whether_it_is_used(tmp_path: Path) -> None:
+    page = optimising(tmp_path, "control", OPTIMISE_PLAN)["seen"][0]
+    uses = {e["attrs"]["data-use"]: e for e in elements(page, "cards") if "data-use" in e["attrs"]}
+    assert text(uses["idle"]) == "Idlelast used 32 min 0 s ago"
+    assert text(uses["in_use"]) == "In uselast used 2 s ago"
+    assert text(uses["unknown"]) == "Use not known"
+    assert uses["unknown"]["attrs"]["title"] == "it reports no figures"
+    assert page["optimise"]["text"] == "Optimise (1 idle)"
+
+
+@pytest.mark.parametrize("answer", ["confirm-ok", "confirm-cancel"])
+def test_optimise_shows_the_plan_and_applies_only_what_was_approved(
+    tmp_path: Path, answer: str
+) -> None:
+    result = optimising(tmp_path, "control", OPTIMISE_PLAN, ["click", answer])
+    _, asked, done = result["seen"]
+    assert asked["dialog"]["title"] == "Free 20.00 GiB of unified?"
+    assert asked["dialog"]["groups"] == [
+        {
+            "tone": "stop",
+            "heading": "Will be evicted (1)",
+            "items": [
+                ["db-1", "idle for 32 min 0 s, frees 20.00 GiB of unified, held by db-owner"]
+            ],
+        },
+        {
+            "tone": "keep",
+            "heading": "Keeps running, but may stop working (1)",
+            "items": [["app-1", "held by app-owner"]],
+        },
+        {"tone": "calm", "heading": "Not touched (1)", "items": [["app-1", "in use"]]},
+    ]
+    sent = [(call["path"], call["body"]) for call in result["calls"]]
+    order = ("optimise/apply", {"plan_id": "opt-1"})
+    assert sent == [("optimise/plan", None), *([order] if answer == "confirm-ok" else [])]
+    assert ("Evicted db-1." in text(done["areas"]["notices"])) == (answer == "confirm-ok")
+
+
+@pytest.mark.parametrize(
+    ("access", "plan", "title"),
+    [
+        ("read", OPTIMISE_PLAN, "Free 20.00 GiB of unified?"),
+        (
+            "control",
+            {**OPTIMISE_PLAN, "plan_id": None, "reclaim": [], "frees": {}},
+            "Nothing to optimise",
+        ),
+    ],
+)
+def test_a_plan_that_cannot_be_applied_is_only_shown(
+    tmp_path: Path, access: str, plan: Any, title: str
+) -> None:
+    result = optimising(tmp_path, access, plan, ["click", "confirm-cancel"])
+    before, asked, _ = result["seen"]
+    assert before["optimise"]["disabled"] is False
+    assert (asked["dialog"]["title"], asked["dialog"]["action"]) == (title, None)
+    assert [call["path"] for call in result["calls"]] == ["optimise/plan"]
+
+
+@pytest.mark.parametrize("outcome", ["skipped", "failed"])
+def test_optimise_says_what_it_did_not_free(tmp_path: Path, outcome: str) -> None:
+    kept: dict[str, Any] = {"stopped": [], "skipped": [], "failed": []}
+    kept[outcome] = [{"workload_id": "db-1", "reason": "because"}]
+    result = optimising(tmp_path, "control", OPTIMISE_PLAN, ["click", "confirm-ok"], reply=kept)
+    shown = text(result["seen"][-1]["areas"]["notices"])
+    assert "db-1: because" in shown
+    assert "Evicted" not in shown
+
+
+ENDED = [200, {"state": "stopped", "workload_id": "db-1"}]
+DRAINED = [200, {"ok": True, "stopped_workloads": ["db-1"], "released_reservations": []}]
+CONFIRMED = {
+    "drain": (["click", "drain"], DRAINED, [("POST", "drain")]),
+    "lease": (["press", "release:lease-db-1"], ENDED, [("DELETE", "leases/lease-db-1")]),
+    "reservation": (
+        ["press", "release-reservation:rsv-1"],
+        [200, {}],
+        [("DELETE", "reservations/rsv-1")],
+    ),
+    "reserve": (
+        ["reserve", {"gib": 1, "evict": True}],
+        [200, {"reservation": {"reservation_id": "rsv-2", "bytes": GIB}, "evicted": []}],
+        [("POST", "reservations")],
+    ),
+}
+
+
+@pytest.mark.parametrize("what", CONFIRMED)
+@pytest.mark.parametrize("answer", ["confirm-ok", "confirm-cancel"])
+def test_nothing_is_sent_before_the_dialog_is_approved(
+    tmp_path: Path, what: str, answer: str
+) -> None:
+    step, reply, calls = CONFIRMED[what]
+    given = {**busy_daemon("control"), "replies": [reply]}
+    asked_only = show(tmp_path, **given, steps=[step])
+    assert asked_only["seen"][-1]["dialog"]["open"]
+    assert asked_only["calls"] == []
+    result = show(tmp_path, **given, steps=[step, ["click", answer]])
+    sent = [(call["method"], call["path"]) for call in result["calls"]]
+    assert sent == (calls if answer == "confirm-ok" else [])
+
+
+def test_the_drain_dialog_lists_what_is_held_now(tmp_path: Path) -> None:
+    given = busy_daemon("control")
+    lease = {**given["status"]["leases"][0], "lease_id": "lease-new", "workload_id": "new-1"}
+    steps = [["statusBecomes", {"leases": [lease]}], ["click", "drain"]]
+    page = show(tmp_path, **given, steps=steps)["seen"][-1]
+    assert [group["items"] for group in page["dialog"]["groups"]] == [
+        [["new-1", "held by db-owner"]],
+        [["rsv-1", "1.00 GiB, held by me"]],
+    ]
+
+
+@pytest.mark.parametrize("change", ["leases", "reservations"])
+def test_a_drain_is_refused_if_something_changed_since_the_dialog(
+    tmp_path: Path, change: str
+) -> None:
+    steps = [["click", "drain"], ["statusBecomes", {change: []}], ["click", "confirm-ok"]]
+    result = show(tmp_path, **busy_daemon("control"), steps=steps)
+    assert result["calls"] == []
+    assert "Nothing was drained" in text(result["seen"][-1]["areas"]["notices"])
+
+
+def test_a_lost_connection_says_why_in_words_that_do_not_change(tmp_path: Path) -> None:
+    steps = [["offline", ""], ["wait", 60], ["click", "refresh"], ["autoRefresh", False]]
+    _, lost, _, later, paused = show(tmp_path, steps=steps)["seen"]
+    assert lost["unreachable"]["hidden"] is False
+    assert "did not answer" in lost["unreachable"]["text"]
+    assert "keeps trying" in lost["unreachable"]["text"]
+    assert later["unreachable"] == lost["unreachable"]
+    assert "keeps trying" not in paused["unreachable"]["text"]
+
+
+def lines(page: dict[str, Any]) -> list[str]:
+    found = [e for e in elements(page, "pools") if e["attrs"].get("class") == "spark-line"]
+    return [str(e["attrs"]["d"]) for e in found]
+
+
+@pytest.mark.parametrize("old", [{"sweep_stale": True}, {"last_sweep_error": "no answer"}])
+def test_figures_that_were_not_measured_again_make_no_history(
+    tmp_path: Path, old: dict[str, Any]
+) -> None:
+    given = {"steps": [["wait", 3], ["click", "refresh"]]}
+    (fresh,) = lines(show(tmp_path, **given)["seen"][-1])
+    assert fresh.count("L") >= 2
+    before, *_, after = show(tmp_path, steps=[["statusBecomes", old], *given["steps"]])["seen"]
+    assert lines(before)[0].count("L") == lines(after)[0].count("L")
+
+
+def test_a_gap_in_the_history_is_not_drawn_as_a_line(tmp_path: Path) -> None:
+    steps = [["wait", 60], ["click", "refresh"], ["click", "refresh"]]
+    before, *_, after = show(tmp_path, steps=steps)["seen"]
+    assert lines(before)[0].count("M") == 1
+    assert lines(after)[0].count("M") == 2
+
+
+def test_the_history_ends_with_the_session(tmp_path: Path) -> None:
+    before, after = show(tmp_path, steps=[["click", "clear-token"]])["seen"]
+    assert lines(before)
+    assert lines(after) == []

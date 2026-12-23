@@ -54,6 +54,7 @@ from ballastd.orchestrator import (
 )
 from ballastd.orchestrator.attribution import HostAttributor, ReservationAttributor
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
+from ballastd.orchestrator.optimise import IdlePolicy, Optimiser
 from ballastd.probes import (
     AllGpus,
     AmdGpuUsage,
@@ -233,6 +234,7 @@ class DaemonRuntime:
         self.settings = settings
         self._factory = components_factory
         self._orchestrator: Orchestrator | None = None
+        self._optimiser: Optimiser | None = None
         self._store: StateStore | None = None
         self._lock: StateDirLock | None = None
         self.components: Components | None = None
@@ -252,6 +254,12 @@ class DaemonRuntime:
         if self._orchestrator is None:
             raise RuntimeError("daemon runtime not started")
         return self._orchestrator
+
+    @property
+    def optimiser(self) -> Optimiser:
+        if self._optimiser is None:
+            raise RuntimeError("daemon runtime not started")
+        return self._optimiser
 
     @property
     def store(self) -> StateStore:
@@ -378,8 +386,18 @@ class DaemonRuntime:
                 action.outcome.value,
                 action.detail,
             )
+        idle_after = cfg.daemon.idle_after_s
+        self._optimiser = Optimiser(
+            orchestrator,
+            {
+                name: IdlePolicy(p.idle_after_s or idle_after, p.reclaim_idle, p.evictable)
+                for name, p in cfg.policies.items()
+            },
+            idle_after_s=idle_after,
+        )
         reaper = Reaper(orchestrator, components.liveness)
         self._tasks = [
+            asyncio.create_task(self._use_loop(self._optimiser), name="ballastd-use"),
             asyncio.create_task(self._sweep_loop(), name="ballastd-sweep"),
             asyncio.create_task(self._reap_loop(reaper), name="ballastd-reaper"),
         ]
@@ -398,6 +416,16 @@ class DaemonRuntime:
             except Exception:  # visible as the orchestrator's last_sweep_error, too
                 log.exception("probe sweep crashed")
             await self._sleep(interval)
+
+    async def _use_loop(self, optimiser: Optimiser) -> None:
+        while not self._stop.is_set():
+            try:
+                await optimiser.observe()
+            except BallastError as exc:
+                log.warning("reading the use of workloads failed: %s", exc)
+            except Exception:
+                log.exception("reading the use of workloads crashed")
+            await self._sleep(optimiser.interval_s)
 
     async def _reap_loop(self, reaper: Reaper) -> None:
         interval = self.config.daemon.reap_interval_s

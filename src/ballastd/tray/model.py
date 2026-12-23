@@ -21,6 +21,7 @@ __all__ = [
     "Reservation",
     "Snapshot",
     "Status",
+    "Use",
     "Workload",
 ]
 
@@ -55,6 +56,11 @@ class Pool(_Reply):
         return self.headroom_bytes * 100 // self.capacity_bytes
 
 
+class Use(_Reply):
+    state: str
+    reclaimable: bool = False
+
+
 class Workload(_Reply):
     workload_id: str
     spec_name: str
@@ -64,6 +70,7 @@ class Workload(_Reply):
     dependants: list[str] = []
     charges: dict[str, _Bytes]
     usage: dict[str, _Bytes | None] = {}
+    use: Use | None = None
 
     @property
     def bytes(self) -> int:
@@ -95,6 +102,12 @@ class Status(_Reply):
         """The running workload that takes the most memory."""
         running = [w for w in self.workloads if w.state == "running"]
         return max(running, key=lambda w: w.bytes, default=None)
+
+    @property
+    def reclaimable(self) -> list[Workload]:
+        """What ``ballast optimise`` may stop, the largest first."""
+        idle = [w for w in self.workloads if w.use is not None and w.use.reclaimable]
+        return sorted(idle, key=lambda w: w.bytes, reverse=True)
 
     @property
     def holders(self) -> frozenset[str]:

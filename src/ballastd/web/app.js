@@ -453,6 +453,9 @@ const DRAIN_TIP =
   "Stops every leased workload and releases every reservation, in every pool. New work is " +
   "refused until that is done, and accepted again afterwards.";
 
+const OPTIMISE_TIP =
+  "Shows which idle workloads could be evicted and what that frees. Nothing stops before you agree.";
+
 const ACCESS = {
   open: "No tokens configured",
   read: "Read-only token",
@@ -501,22 +504,33 @@ function connection() {
   return $("auto-refresh").checked ? ["live", "Live"] : ["paused", "Paused"];
 }
 
+function setText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
+}
+
 const RETRY = "This page keeps trying.";
+const NO_RETRY = "Auto-refresh is off, so press Try now.";
 
 function render() {
   const { data } = state;
   const [name, text] = connection();
   $("connection").dataset.state = name;
-  if ($("connection").textContent !== text) $("connection").textContent = text;
+  setText($("connection"), text);
   $("age").textContent = data && !state.locked ? `updated ${duration(elapsed())} ago` : "";
   $("login").hidden = !state.locked;
   $("main").hidden = !data;
   $("loading").hidden = Boolean(data || state.locked || state.offline);
   $("unreachable").hidden = !state.offline || state.locked;
-  $("unreachable-title").textContent = data ? "Connection lost" : "The daemon does not answer";
-  $("unreachable-text").textContent = data
-    ? `Everything below is from ${duration(elapsed())} ago. ${RETRY}`
-    : `${explain(state.offline ?? new Error(""))} ${RETRY}`;
+  if (state.offline) {
+    const title = data ? "Connection lost" : "The daemon does not answer";
+    const sentences = [
+      explain(state.offline),
+      data ? "Everything below is the last known state." : null,
+      $("auto-refresh").checked ? RETRY : NO_RETRY,
+    ];
+    setText($("unreachable-title"), title);
+    setText($("unreachable-text"), sentences.filter(Boolean).join(" "));
+  }
   $("main").classList.toggle("stale", state.offline != null);
   $("clear-token").hidden = sessionStorage.getItem(TOKEN_KEY) == null;
   if (!data) {
@@ -584,6 +598,13 @@ function render() {
   ]) {
     $(`${name}-count`).textContent = String(found.length);
   }
+  const idle = status.workloads.filter((workload) => workload.use?.reclaimable).length;
+  const waiting = idle ? `Optimise (${idle} idle)` : "Optimise";
+  const optimise = state.pending.has("optimise") ? "Working\u2026" : waiting;
+  patch($("optimise"), [icon("optimise"), h("span", null, optimise)]);
+  $("optimise").dataset.idle = String(idle);
+  $("optimise").setAttribute("aria-disabled", String(state.pending.has("optimise")));
+  $("optimise").title = OPTIMISE_TIP;
   $("drain").disabled = readOnly();
   $("drain").setAttribute("aria-disabled", String(state.pending.has("drain")));
   $("drain").title = readOnly() ? READ_ONLY : DRAIN_TIP;
@@ -670,7 +691,8 @@ async function refresh() {
     state.data = data;
     state.about = about;
     state.receivedAt = performance.now();
-    for (const pool of data.status.pools) {
+    const { pools, sweep_stale: stale, last_sweep_error: failed } = data.status;
+    for (const pool of stale || failed ? [] : pools) {
       record(`pool:${pool.pool}`, pool.headroom_bytes, (value) => `${gib(value)} headroom`);
     }
   }
@@ -711,7 +733,9 @@ function confirmAction({ title, text, groups = [], action }) {
     ),
   );
   $("confirm-items").hidden = filled.length === 0;
-  $("confirm-ok").textContent = action;
+  $("confirm-ok").textContent = action ?? "";
+  $("confirm-ok").hidden = action == null;
+  $("confirm-cancel").textContent = action == null ? "Close" : "Cancel";
   dialog.returnValue = "";
   dialog.showModal();
   $("confirm-cancel").focus();
@@ -748,6 +772,13 @@ const findWorkload = (id) => state.data?.status.workloads.find((w) => w.workload
 const findLease = (id) => state.data?.status.leases.find((lease) => lease.lease_id === id);
 const findReservation = (id) =>
   state.data?.status.reservations.find((r) => r.reservation_id === id);
+
+const holders = ({ leases, reservations }) =>
+  JSON.stringify(
+    [leases.map((l) => l.lease_id), reservations.map((r) => r.reservation_id)].map((ids) =>
+      ids.sort(),
+    ),
+  );
 
 const describe = (id) => {
   const workload = findWorkload(id);
@@ -906,6 +937,13 @@ const actions = {
       action: "Drain everything",
     });
     if (!approved) return null;
+    const now = await api("GET", "status");
+    if (holders(now) !== holders({ leases, reservations })) {
+      throw new Error(
+        "Nothing was drained: the leases or reservations changed after you were asked. " +
+          "Press Drain again to see the current ones.",
+      );
+    }
     const result = await api("POST", "drain", { close: false });
     if (!result.ok) {
       const failures = result.errors.map((e) => `${e.kind} ${e.id}: ${e.message}`);
@@ -915,6 +953,55 @@ const actions = {
       `Drained. Stopped ${result.stopped_workloads.length} workloads and released ` +
       `${result.released_reservations.length} reservations.`
     );
+  },
+
+  async optimise(api) {
+    const plan = await api("POST", "optimise/plan");
+    const evicted = plan.reclaim.map((found) => found.workload_id);
+    const affected = new Set(plan.reclaim.flatMap((found) => found.dependants));
+    for (const id of evicted) affected.delete(id);
+    const amounts = (frees) =>
+      Object.entries(frees)
+        .map(([pool, bytes]) => `${gib(bytes)} of ${pool}`)
+        .join(" and ");
+    const total = amounts(plan.frees);
+    const approved = await confirmAction({
+      title: evicted.length ? `Free ${total}?` : "Nothing to optimise",
+      text: !evicted.length
+        ? "No workload can be evicted: each one is in use, not known to be idle, or protected."
+        : readOnly()
+          ? `Nothing stops. ${READ_ONLY}`
+          : "Each workload is checked again first. One that was used in the meantime is not touched.",
+      groups: [
+        {
+          tone: "stop",
+          heading: "Will be evicted",
+          items: plan.reclaim.map((found) => ({
+            name: found.workload_id,
+            detail:
+              `idle for ${duration(found.idle_s)}, frees ${amounts(found.frees)}, ` +
+              `held by ${found.owner}`,
+          })),
+        },
+        dependants([...affected]),
+        {
+          tone: "calm",
+          heading: "Not touched",
+          items: plan.kept.map((kept) => ({ name: kept.workload_id, detail: kept.reason })),
+        },
+      ],
+      action: evicted.length && !readOnly() ? "Evict idle workloads" : null,
+    });
+    if (!approved) return null;
+    const result = await api("POST", "optimise/apply", { plan_id: plan.plan_id });
+    const lines = (found) => found.map((each) => `${each.workload_id}: ${each.reason}`);
+    if (result.failed.length) {
+      throw new Error(["Memory is still counted as taken:", ...lines(result.failed)].join("\n"));
+    }
+    return [
+      result.stopped.length ? `Evicted ${result.stopped.join(", ")}.` : "Nothing was evicted.",
+      ...(result.skipped.length ? ["Not touched:", ...lines(result.skipped)] : []),
+    ].join("\n");
   },
 
   async reserve(api, body) {
@@ -992,7 +1079,14 @@ $("main").addEventListener("pointerleave", () => ($("readout").hidden = true));
 $("about-open").addEventListener("click", () => $("about").showModal());
 $("about-close").addEventListener("click", () => $("about").close());
 
-$("drain").addEventListener("click", () => perform("drain", actions.drain));
+for (const name of ["optimise", "drain"]) {
+  $(name).addEventListener("click", () =>
+    perform(name, async (api) => {
+      await refresh();
+      return actions[name](api);
+    }),
+  );
+}
 
 $("reserve-form").addEventListener("submit", async (event) => {
   event.preventDefault();

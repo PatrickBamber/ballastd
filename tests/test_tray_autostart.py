@@ -6,7 +6,7 @@ import json
 import os
 import plistlib
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -303,6 +303,7 @@ def host(
         monkeypatch.setattr(sys, "executable", str(python))
         monkeypatch.setattr(RunKey, "enable", _unlimited_path(tmp_path, RunKey.enable))
     monkeypatch.setattr(module, "resolve_executable", lambda: Path(COMMAND[0]))
+    monkeypatch.setattr(module, "missing_modules", list)
     files = {
         "linux": tmp_path / "xdg" / "autostart" / "ballastd-tray.desktop",
         "macos": tmp_path / "home" / "Library" / "LaunchAgents" / "dev.ballastd.tray.plist",
@@ -339,10 +340,12 @@ def test_cli_enable_status_disable(host: tuple[str, str, Any]) -> None:
     assert b"tray" in written
     for secret in (SECRET, ADDRESS, "daemon.invalid", "--token", "--url"):
         assert secret.encode() not in written
-    assert json.loads(run("enable", "--json")) == {"enabled": True, "location": location}
-    assert json.loads(run("status", "--json")) == {"enabled": True, "location": location}
+    enabled = {"enabled": True, "location": location, "program_found": False}
+    assert json.loads(run("enable", "--json")) == enabled
+    assert json.loads(run("status", "--json")) == enabled
     assert run("disable") == f"start at login: disabled ({location})\n"
-    assert json.loads(run("disable", "--json")) == {"enabled": False, "location": location}
+    disabled = {"enabled": False, "location": location, "program_found": None}
+    assert json.loads(run("disable", "--json")) == disabled
 
 
 @pytest.mark.parametrize("args", [["enable"], ["disable"]])
@@ -352,6 +355,7 @@ def test_cli_reports_a_foreign_file(
     on_system(monkeypatch, "linux")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setattr(module, "resolve_executable", lambda: Path(COMMAND[0]))
+    monkeypatch.setattr(module, "missing_modules", list)
     path = tmp_path / "autostart" / "ballastd-tray.desktop"
     path.parent.mkdir()
     path.write_bytes(b"mine")
@@ -382,3 +386,58 @@ def test_connection_options_before_autostart_are_refused(
     assert f"{option[0]} is not remembered" in done.stderr
     assert SECRET not in done.output
     assert list(tmp_path.iterdir()) == []
+
+
+ODD = "/a b/100%/c\\d/ballast"
+
+
+@pytest.mark.parametrize("kind", ["linux", "macos", "windows"])
+@pytest.mark.parametrize("program", ["/plain/ballast", ODD])
+def test_an_entry_names_the_program_it_starts(
+    tmp_path: Path, registry: Registry, kind: str, program: str
+) -> None:
+    makers: dict[str, Callable[[], module.Autostart]] = {
+        "linux": lambda: DesktopEntry(tmp_path / "t.desktop"),
+        "macos": lambda: LaunchAgent(tmp_path / "a.plist"),
+        "windows": RunKey,
+    }
+    entry = makers[kind]()
+    assert entry.program() is None
+    entry.enable((program, "tray"))
+    assert entry.program() == program
+
+
+@pytest.mark.parametrize("content", [b"", b"junk", b"<plist/>", b"<plist><array/></plist>"])
+def test_an_unreadable_entry_names_no_program(tmp_path: Path, content: bytes) -> None:
+    path = tmp_path / "entry"
+    path.write_bytes(content)
+    entries: list[module.Autostart] = [DesktopEntry(path), LaunchAgent(path)]
+    assert [entry.program() for entry in entries] == [None, None]
+
+
+def test_status_says_when_the_program_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: tuple[str, str, Any]
+) -> None:
+    system, _, _ = host
+    if system == "windows":
+        pytest.skip("this fixture shortens the path that the registry gets")
+    program = tmp_path / "ballast"
+    program.touch()
+    monkeypatch.setattr(module, "resolve_executable", lambda: program)
+    runner = CliRunner()
+    assert runner.invoke(main, ["tray", "autostart", "enable"]).stderr == ""
+    program.unlink()
+    done = runner.invoke(main, ["tray", "autostart", "status"])
+    assert done.exit_code == 0
+    assert "enabled" in done.stdout
+    assert f"the entry starts {program}, which is not there" in done.stderr
+
+
+def test_enable_refuses_what_could_not_start(
+    monkeypatch: pytest.MonkeyPatch, host: tuple[str, str, Any]
+) -> None:
+    monkeypatch.setattr(module, "missing_modules", lambda: ["pystray"])
+    done = CliRunner().invoke(main, ["tray", "autostart", "enable", "--json"])
+    assert done.exit_code == EXIT_INVALID
+    assert "ballastd[tray]" in json.loads(done.stdout)["error"]["message"]
+    assert "disabled" in CliRunner().invoke(main, ["tray", "autostart", "status"]).stdout

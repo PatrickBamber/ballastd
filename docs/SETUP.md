@@ -209,12 +209,13 @@ the one that `BALLAST_URL` names. It needs a graphical session.
 
 | Icon | Meaning |
 | --- | --- |
-| Green, tick | Healthy |
-| Amber, exclamation mark | A memory pool has less than 10% headroom, or was not measured |
-| Red, cross | The daemon is down, not ready, or does not accept the token |
+| Green | Healthy |
+| Amber | A memory pool has less than 10% headroom, or was not measured |
+| Red | The daemon is down, not ready, or does not accept the token |
 
 The menu lists each pool's headroom, also as a bar, the largest model loaded, the workloads and the leases.
-Stop, evict and drain ask first. "Open dashboard" opens `/ui`.
+Stop, evict and drain ask first. If idle workloads could be stopped to free memory, a line says so
+and leads to the dashboard. "Open dashboard" opens `/ui`.
 
 **Windows and macOS:** install the extra along with ballastd:
 

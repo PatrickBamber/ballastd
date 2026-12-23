@@ -1638,7 +1638,7 @@ class Orchestrator:
             outcome: Outcome = "stopped"
             if event == "workload.failed" or failing:
                 outcome = "failed"
-            elif why in ("evicted", "operator_stop"):
+            elif why in ("evicted", "operator_stop", "idle_reclaimed"):
                 outcome = "evicted"
             self._endings[record.spec_name] = Ending(wid, outcome, why, self.now_ns())
 

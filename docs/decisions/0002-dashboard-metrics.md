@@ -27,8 +27,10 @@ does not report is left out. A rate needs two samples, so it is missing in the f
 seconds, after a long pause and after the server restarted, and never shown as 0. `ballast demo`
 shows none, as nothing real runs there.
 
-**Nothing is measured in the background.** `GET /activity` takes a sample when somebody
-looks, at most every 2 seconds, however many look. No admission decision uses it.
+**`GET /activity` takes a sample when somebody looks**, at most every 2 seconds, however many
+look. No admission decision uses it. Since `ballast optimise` ([0004](0004-optimise.md)) the daemon
+also reads each configured server in the background, every 1 to 15 seconds, as only that shows how
+long nobody used it. Those readings decide nothing but what `optimise` may offer.
 
 ## Limits
 

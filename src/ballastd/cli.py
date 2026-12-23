@@ -695,6 +695,81 @@ def plan(client: BallastClient, workload: str, as_json: bool) -> None:
         raise SystemExit(EXIT_FAILED)
 
 
+def _human_optimise_plan(plan: dict[str, Any]) -> str:
+    lines = []
+    for found in plan["reclaim"]:
+        frees = ", ".join(f"{_gib(b)} of {pool}" for pool, b in found["frees"].items())
+        lines.append(
+            f"evict {found['workload_id']} (held by {found['owner']}, idle for "
+            f"{_minutes(found['idle_s'])}): frees {frees or 'nothing'}"
+        )
+        if found["dependants"]:
+            lines.append(f"  used by: {', '.join(found['dependants'])}")
+    lines += [f"keep  {k['workload_id']}: {k['reason']}" for k in plan["kept"]]
+    if not plan["reclaim"]:
+        lines.append("nothing to optimise")
+    return "\n".join(lines)
+
+
+def _minutes(seconds: float) -> str:
+    return f"{seconds:.0f} s" if seconds < 120 else f"{seconds / 60:.0f} min"
+
+
+def _human_optimised(done: dict[str, Any]) -> str:
+    lines = [f"evicted {wid}: its memory is free" for wid in done["stopped"]]
+    lines += [f"skipped {s['workload_id']}: {s['reason']}" for s in done["skipped"]]
+    lines += [f"NOT RELEASED {f['workload_id']}: {f['reason']}" for f in done["failed"]]
+    return "\n".join(lines)
+
+
+@main.command()
+@_connection_options
+@click.option("--dry-run", is_flag=True, help="Only show the plan (a read token is enough).")
+@click.option("--yes", is_flag=True, help="Apply the plan without asking.")
+@json_option
+def optimise(
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    dry_run: bool,
+    yes: bool,
+    as_json: bool,
+) -> None:
+    """Free the memory of idle workloads: shows a plan, asks, then evicts.
+
+    Only workloads whose server reports no use for a while, and whose policy has
+    reclaim_idle = true, are in the plan. Each one is checked again right before it is
+    stopped, and skipped if it was used. With --json nothing is applied without --yes.
+    Exits 1 if memory could not be released.
+    """
+    if dry_run and yes:
+        _fail(
+            EXIT_INVALID,
+            "invalid_arguments",
+            "--dry-run and --yes exclude each other",
+            as_json=as_json,
+        )
+    client = _resolve_client(
+        "read" if dry_run else "mutate", url, uds, token, timeout, as_json=as_json
+    )
+    plan = _client_errors(as_json, lambda: client.call("POST", "/optimise/plan"))
+    if not as_json:
+        click.echo(_human_optimise_plan(plan))
+    if dry_run or plan["plan_id"] is None or (as_json and not yes):
+        if as_json:
+            _emit(as_json, {"plan": plan, "result": None}, str)
+        return
+    if not yes:
+        click.confirm("Evict these now?", abort=True)
+    done = _client_errors(
+        as_json, lambda: client.call("POST", "/optimise/apply", {"plan_id": plan["plan_id"]})
+    )
+    _emit(as_json, {"plan": plan, "result": done}, lambda: _human_optimised(done))
+    if done["failed"]:
+        raise SystemExit(EXIT_FAILED)
+
+
 # -- run / reserve (held lease or reservation around a command) ------------------------
 
 
@@ -1955,19 +2030,38 @@ def _autostart_result(as_json: bool, change: Callable[[Any], None]) -> None:
     try:
         entry = autostart()
         change(entry)
-        data = {"enabled": entry.is_enabled(), "location": entry.location}
+        enabled = entry.is_enabled()
+        program = entry.program() if enabled else None
+        works = program is not None and Path(program).is_file()
+        data = {
+            "enabled": enabled,
+            "location": entry.location,
+            "program_found": works if enabled else None,
+        }
     except (OSError, ServiceError) as exc:
         _fail(EXIT_INVALID, "autostart_failed", str(exc), as_json=as_json)
     state = "enabled" if data["enabled"] else "disabled"
     _emit(as_json, data, lambda: f"start at login: {state} ({data['location']})")
+    if enabled and not works:
+        _warn(
+            f"the entry starts {program or 'a program that cannot be read from it'}, which is "
+            "not there: run `ballast tray autostart enable` again"
+        )
 
 
 @tray_autostart.command("enable")
 @json_option
 def tray_autostart_enable(as_json: bool) -> None:
     """Start the tray at every login. Enabling it again updates the path."""
-    from ballastd.tray.autostart import tray_command  # noqa: PLC0415
+    from ballastd.tray.autostart import missing_modules, tray_command  # noqa: PLC0415
 
+    if missing := missing_modules():
+        _fail(
+            EXIT_INVALID,
+            "tray_unavailable",
+            f"the tray would not start, {' and '.join(missing)} missing: install `ballastd[tray]`",
+            as_json=as_json,
+        )
     _autostart_result(as_json, lambda entry: entry.enable(tray_command()))
 
 
