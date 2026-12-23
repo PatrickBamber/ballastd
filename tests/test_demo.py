@@ -22,7 +22,8 @@ import pytest
 
 from ballastd.cli import EXIT_UNAVAILABLE
 from ballastd.client import BallastClient, DaemonUnreachable
-from ballastd.demo import DEMO_HOST, DEMO_PORT, INITIAL, demo_config
+from ballastd.demo import DEMO_HOST, DEMO_PORT, INITIAL, demo_config, example_metrics
+from ballastd.metrics import VllmReading, read_metrics
 from ballastd.tray.model import Health
 from ballastd.tray.session import connect
 
@@ -40,6 +41,29 @@ def test_the_demo_configuration_is_made_up_and_stays_in_its_directory(tmp_path: 
     assert {name for name, _ in INITIAL} < names
     assert {"flux-schnell", "qwen3-32b"} <= names
     assert (DEMO_HOST, DEMO_PORT) == ("127.0.0.1", 17433)
+
+
+def test_every_demo_workload_says_what_it_is(tmp_path: Path) -> None:
+    assert all(spec.description for spec in demo_config(tmp_path).workloads)
+
+
+def test_the_example_model_reports_like_a_real_server(tmp_path: Path) -> None:
+    url = example_metrics()
+    assert url.startswith("http://127.0.0.1:")
+    (source,) = [w.metrics for w in demo_config(tmp_path, url).workloads if w.metrics]
+    assert (source.kind, source.url) == ("vllm", url)
+
+    def tokens() -> float:
+        reading = read_metrics(source, 5)
+        assert isinstance(reading, VllmReading)
+        assert reading.running == 1
+        assert reading.waiting == 0
+        assert reading.generated_tokens is not None
+        return reading.generated_tokens
+
+    before = tokens()
+    time.sleep(0.2)
+    assert tokens() > before
 
 
 @pytest.mark.skipif(not (ROOT / "docs" / "DEMO.md").is_file(), reason="docs/DEMO.md not written")

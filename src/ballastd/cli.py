@@ -472,7 +472,13 @@ def demo(port: int | None) -> None:
     from ballastd.api.runtime import ServerSettings  # noqa: PLC0415
     from ballastd.api.server import create_app  # noqa: PLC0415
     from ballastd.api.server import serve as run_server  # noqa: PLC0415
-    from ballastd.demo import DEMO_HOST, DEMO_PORT, demo_config, load_initial  # noqa: PLC0415
+    from ballastd.demo import (  # noqa: PLC0415
+        DEMO_HOST,
+        DEMO_PORT,
+        demo_config,
+        example_metrics,
+        load_initial,
+    )
 
     port = DEMO_PORT if port is None else port
     url = f"http://{DEMO_HOST}:{port}"
@@ -492,7 +498,10 @@ def demo(port: int | None) -> None:
     configure_daemon_logging("error", audit=False)
     with tempfile.TemporaryDirectory(prefix="ballastd-demo-", ignore_cleanup_errors=True) as work:
         settings = ServerSettings(
-            config=demo_config(Path(work)), driver="fake", host=DEMO_HOST, port=port
+            config=demo_config(Path(work), example_metrics()),
+            driver="fake",
+            host=DEMO_HOST,
+            port=port,
         )
         try:
             ok = run_server(create_app(settings), settings, log_level="error", on_started=started)
