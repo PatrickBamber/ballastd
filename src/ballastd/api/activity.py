@@ -23,6 +23,7 @@ from ballastd.metrics import (
     Reading,
     VllmReading,
     read_metrics,
+    tokens_since,
 )
 from ballastd.probes.activity import HostCounters, read_host_counters
 
@@ -95,9 +96,11 @@ def _compare(before: _Sample, now: _Sample) -> ActivityResponse:
     if not 0 < seconds < _STALE_S:
         before, seconds = _NOTHING, 1.0
 
-    def rate(was: float | None, current: float | None) -> float | None:
-        grown = _growth(was, current)
+    def per_second(grown: float | None) -> float | None:
         return None if grown is None else grown / seconds
+
+    def rate(was: float | None, current: float | None) -> float | None:
+        return per_second(_growth(was, current))
 
     ticks = _growth(before.host.cpu_total, now.host.cpu_total)
     idle = _growth(before.host.cpu_idle, now.host.cpu_idle)
@@ -118,8 +121,8 @@ def _compare(before: _Sample, now: _Sample) -> ActivityResponse:
             view = WorkloadActivityView(
                 workload_id=workload_id,
                 source="vllm",
-                generated_tokens_per_s=rate(was.generated_tokens, reading.generated_tokens),
-                prompt_tokens_per_s=rate(was.prompt_tokens, reading.prompt_tokens),
+                generated_tokens_per_s=per_second(tokens_since(was, reading, "generated")),
+                prompt_tokens_per_s=per_second(tokens_since(was, reading, "prompt")),
                 generated_tokens=reading.generated_tokens,
                 prompt_tokens=reading.prompt_tokens,
                 requests_running=reading.running,

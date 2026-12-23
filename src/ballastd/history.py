@@ -9,6 +9,8 @@ from collections import OrderedDict, deque
 from collections.abc import Container, Mapping
 from dataclasses import dataclass, field
 
+from ballastd.metrics import VllmReading, tokens_since
+
 __all__ = ["Event", "MemorySample", "RateSample", "Recorded", "WorkloadHistory"]
 
 _NS = 1_000_000_000
@@ -59,7 +61,7 @@ class _Track:
     memory: deque[MemorySample] = field(default_factory=lambda: deque(maxlen=SAMPLES))
     rates: deque[RateSample] = field(default_factory=lambda: deque(maxlen=SAMPLES))
     peak: dict[str, int] = field(default_factory=dict)
-    counted: tuple[int, float] | None = None
+    counted: tuple[int, VllmReading] | None = None
 
 
 class WorkloadHistory:
@@ -77,21 +79,22 @@ class WorkloadHistory:
         if not track.memory or now_ns - track.memory[-1].at_ns >= SAMPLE_EVERY_NS:
             track.memory.append(MemorySample(now_ns, dict(usage)))
 
-    def counted(self, workload_id: str, tokens: float | None, now_ns: int) -> None:
-        """The token counter of its server, ``None`` if it was not read. A rate needs two
-        readings in a row, not too far apart, of a counter that did not start again."""
+    def counted(self, workload_id: str, reading: VllmReading | None, now_ns: int) -> None:
+        """What its server reported, ``None`` if it was not read. A rate needs two readings in
+        a row, not too far apart, of counters that did not start again."""
         track = self._tracks.setdefault(workload_id, _Track())
         before = track.counted
-        if tokens is None:
+        if reading is None:
             track.counted = None
             return
         if before is not None:
             elapsed = now_ns - before[0]
-            if elapsed < _SHORTEST_NS and tokens >= before[1]:
+            tokens = tokens_since(before[1], reading, "generated")
+            if tokens is not None and elapsed < _SHORTEST_NS:
                 return
-            if elapsed <= _LONGEST_NS and tokens >= before[1]:
-                track.rates.append(RateSample(now_ns, (tokens - before[1]) * _NS / elapsed))
-        track.counted = (now_ns, tokens)
+            if tokens is not None and elapsed <= _LONGEST_NS:
+                track.rates.append(RateSample(now_ns, tokens * _NS / elapsed))
+        track.counted = (now_ns, reading)
 
     def happened(self, workload_id: str, name: str, reason: str | None, now_ns: int) -> None:
         events = self._events.setdefault(workload_id, deque(maxlen=EVENTS))

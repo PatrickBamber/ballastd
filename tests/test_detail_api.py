@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from ballastd.api.auth import AuthConfig
-from ballastd.api.runtime import DaemonRuntime, ServerSettings
+from ballastd.api.runtime import ServerSettings
 from ballastd.api.server import create_app
-from ballastd.history import WorkloadHistory
 from ballastd.masking import MASK
 from tests.asgi import AsgiClient, running
 from tests.test_dashboard_api import GIB, parse, start, workload
@@ -67,20 +66,27 @@ def test_the_detail_tells_what_happened_from_start_to_end(tmp_path: Path) -> Non
     serve(tmp_path, scenario, workload("db", 4))
 
 
-def test_each_sweep_leaves_what_it_measured() -> None:
-    entries = [
-        SimpleNamespace(workload_id="db", usage={"host": GIB}),
-        SimpleNamespace(workload_id="new", usage={}),
-    ]
-    history = WorkloadHistory()
-    history.used("gone", {"host": 1}, 0)
-    orchestrator: Any = SimpleNamespace(
-        ledger=SimpleNamespace(entries=lambda: entries), history=history, now_ns=lambda: 7
-    )
-    DaemonRuntime._remember_usage(orchestrator)
-    assert history.of("db").peak == {"host": GIB}
-    assert [sample.at_ns for sample in history.of("db").memory] == [7]
-    assert (history.of("new").memory, history.of("gone").memory) == ((), ())
+def test_every_sweep_counts_for_the_peak_not_only_the_periodic_one(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "db")
+        orchestrator = c.app.state.runtime.orchestrator
+        read = orchestrator._sweeper.read
+        amount = 9 * GIB
+
+        def reading(*given: Any) -> Any:
+            found = read(*given)
+            free = {pool: size - amount for pool, size in found.available.items()}
+            return replace(found, available=free, usage={wid: {"host": amount}})
+
+        orchestrator._sweeper.read = reading
+        await orchestrator.sweep()
+        amount = 2 * GIB
+        await orchestrator.sweep()
+        found = await detail(c, wid)
+        assert found["peak"] == {"host": 9 * GIB}
+        assert found["memory"][-1]["usage"] == {"host": 9 * GIB}
+
+    serve(tmp_path, scenario, workload("db", 4))
 
 
 def test_token_rates_come_from_the_server_of_the_workload(

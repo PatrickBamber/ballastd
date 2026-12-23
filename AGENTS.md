@@ -121,14 +121,15 @@ All must pass with zero warnings before committing. Verification runbook:
   use of a workload is read separately, in the background, for `optimise` only). What was
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
   loopback `http://` address, bounded in time and size, with a key only if `api_key_env` names a variable
-  (never one of ballastd's); without a usable key nothing is sent. An `argv` leaves the API only through `masked`.
+  (never one of ballastd's); without a usable key nothing is sent. Rates come from `tokens_since`: per series, none after a restart of the server. An `argv` leaves the API only through `masked`.
 - The GUI is static and has no privileges: only the exact `UI_PATHS` skip `AuthGate`, and
   its script uses the public API. Its colours, spacing and type
   sizes are the variables at the top of `style.css`; every animation stops with
   `prefers-reduced-motion`. Keep it free of inline script/style, external URLs (but links
   to this repository in the About panel) and markup built from data (`textContent` only). Tokens live in `sessionStorage` only.
   Every action uses the `api` of the session that started it (`openSession`), never a
-  later token, and sends the `approved_victims` the user saw.
+  later token, and sends the `approved_victims` the user saw. The drawer stays with the workload ID it was opened for and never
+  moves to a successor by itself.
 - The tray is a client only: existing endpoints, tokens from `resolve_connection`, no listener. Only
   `tray/desktop.py` imports pystray/Pillow, on use; the core never depends on them. `Stop`/`Evict`/`Drain`
   reach `Session.perform` only after `Desktop.confirm`, on the session whose figures were shown; a drain is

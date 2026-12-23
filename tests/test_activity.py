@@ -54,6 +54,12 @@ def look(monitor: ActivityMonitor, sources: Mapping[str, MetricsSource]) -> Acti
     return asyncio.run(monitor.view(sources))
 
 
+def counted(generated: float, prompt: float | None = None) -> VllmReading:
+    figures = {"generation": generated} | ({} if prompt is None else {"prompt": prompt})
+    counters = frozenset((f"vllm:{name}_tokens_total", "", v) for name, v in figures.items())
+    return VllmReading(generated_tokens=generated, prompt_tokens=prompt, counters=counters)
+
+
 def test_the_first_sample_has_no_rates() -> None:
     world, one = World(), source()
     world.host = HostCounters(1000, 800, 500, 600)
@@ -68,11 +74,11 @@ def test_the_first_sample_has_no_rates() -> None:
 def test_the_second_sample_has_rates_per_second() -> None:
     world, one = World(), source()
     monitor = world.monitor()
-    world.readings[one.url] = VllmReading(generated_tokens=100.0, prompt_tokens=50.0)
+    world.readings[one.url] = counted(100.0, 50.0)
     look(monitor, {"w": one})
     world.now = 5.0
     world.host = HostCounters(2000, 1550, 10_000, 5_000)
-    world.readings[one.url] = VllmReading(generated_tokens=600.0, prompt_tokens=50.0)
+    world.readings[one.url] = counted(600.0, 50.0)
     view = look(monitor, {"w": one})
     assert view.host == HostActivityView(
         cpu_percent=25.0, net_received_bytes_per_s=2000.0, net_sent_bytes_per_s=1000.0
@@ -85,39 +91,48 @@ def test_a_counter_that_started_again_has_no_rate() -> None:
     world, one = World(), source()
     monitor = world.monitor()
     world.host = HostCounters(1000, 800, 500, 500)
-    world.readings[one.url] = VllmReading(generated_tokens=100.0, prompt_tokens=100.0)
+    world.readings[one.url] = counted(100.0, 100.0)
     look(monitor, {"w": one})
     world.now = 4.0
     world.host = HostCounters(900, 700, 100, 900)
-    world.readings[one.url] = VllmReading(generated_tokens=4.0, prompt_tokens=108.0)
+    world.readings[one.url] = counted(4.0, 108.0)
     view = look(monitor, {"w": one})
     assert view.host == HostActivityView(net_sent_bytes_per_s=100.0)
     (shown,) = view.workloads
     assert (shown.generated_tokens_per_s, shown.prompt_tokens_per_s) == (None, 2.0)
 
 
-@pytest.mark.parametrize("pause", [20.0, 3600.0])
-def test_after_a_long_pause_there_are_no_rates(pause: float) -> None:
+def test_a_total_without_its_parts_has_no_rate() -> None:
     world, one = World(), source()
     monitor = world.monitor()
     world.readings[one.url] = VllmReading(generated_tokens=1.0)
     look(monitor, {"w": one})
+    world.now = 4.0
+    assert look(monitor, {"w": one}).workloads[0].generated_tokens_per_s is None
+
+
+@pytest.mark.parametrize("pause", [20.0, 3600.0])
+def test_after_a_long_pause_there_are_no_rates(pause: float) -> None:
+    world, one = World(), source()
+    monitor = world.monitor()
+    world.readings[one.url] = counted(1.0)
+    look(monitor, {"w": one})
     world.now = pause
     world.host = HostCounters(9000, 8000, 900, 900)
-    world.readings[one.url] = VllmReading(generated_tokens=900.0)
+    world.readings[one.url] = counted(900.0)
     view = look(monitor, {"w": one})
     assert view.host == UNKNOWN_HOST
     assert view.workloads[0].generated_tokens_per_s is None
     world.now = pause + 3
-    world.readings[one.url] = VllmReading(generated_tokens=930.0)
+    world.readings[one.url] = counted(930.0)
     assert look(monitor, {"w": one}).workloads[0].generated_tokens_per_s == 10.0
 
 
 def test_a_changed_address_gives_no_rate() -> None:
     world, old, new = World(), source(18000), source(18001)
     monitor = world.monitor()
-    world.readings[old.url] = VllmReading(generated_tokens=1.0)
-    world.readings[new.url] = VllmReading(generated_tokens=900.0)
+    world.readings[old.url] = counted(1.0)
+    world.readings[new.url] = counted(900.0)
     look(monitor, {"w": old})
     world.now = 3.0
     assert look(monitor, {"w": new}).workloads[0].generated_tokens_per_s is None

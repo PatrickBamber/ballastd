@@ -26,12 +26,16 @@
   --warning-ink: #f0b429;
   --text-xs: 0.75rem;
   --mood: var(--good);
+  --space-0: 0.125rem;
   --space-1: 0.25rem;
   --space-2: 0.5rem;
   --space-3: 0.75rem;
   --space-4: 1rem;
   --space-5: 1.5rem;
-  --space-6: 2.5rem;
+  --space-6: 2rem;
+  --space-7: 2.5rem;
+  --page-width: 120rem;
+  --page-edge: max(var(--space-5), calc((100vw - var(--page-width)) / 2 + var(--space-5)));
   --text-s: 0.8125rem;
   --text-m: 0.875rem;
   --text-l: 1rem;
@@ -130,9 +134,9 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.4375rem;
+  gap: var(--space-2);
   min-height: 2.125rem;
-  padding: 0.25rem 0.8125rem;
+  padding: var(--space-1) var(--space-3);
   border: 1px solid var(--line-strong);
   border-radius: var(--round-s);
   background: var(--raised);
@@ -237,7 +241,7 @@ input:not([type="checkbox"]),
 select {
   width: 100%;
   min-height: 2.25rem;
-  padding: 0.25rem 0.625rem;
+  padding: var(--space-1) var(--space-3);
   border: 1px solid var(--line-strong);
   border-radius: var(--round-s);
   background: var(--page);
@@ -255,7 +259,7 @@ input[type="checkbox"] {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2) var(--space-3);
-  padding: var(--space-2) max(var(--space-5), calc((100vw - 93rem) / 2));
+  padding: var(--space-2) var(--page-edge);
   border-bottom: 1px solid var(--line);
   background: rgb(20 27 38 / 0.88);
   backdrop-filter: blur(14px);
@@ -321,8 +325,8 @@ body[data-health="red"] #logo {
 
   display: inline-flex;
   align-items: center;
-  gap: 0.4375rem;
-  padding: 0.125rem 0.625rem 0.125rem 0.5rem;
+  gap: var(--space-2);
+  padding: var(--space-0) var(--space-3) var(--space-0) var(--space-2);
   border: 1px solid color-mix(in srgb, var(--tone) 45%, transparent);
   border-radius: var(--round-s);
   background: color-mix(in srgb, var(--tone) 13%, transparent);
@@ -394,10 +398,10 @@ body[data-health="red"] #logo {
 main,
 .loading {
   display: grid;
-  gap: 1.875rem;
-  max-width: 96rem;
+  gap: var(--space-6);
+  max-width: var(--page-width);
   margin: 0 auto;
-  padding: var(--space-5) var(--space-5) var(--space-6);
+  padding: var(--space-5) var(--space-5) var(--space-7);
 }
 
 main > * {
@@ -443,7 +447,7 @@ tbody {
 .pill {
   --tone: var(--brand-bright);
 
-  padding: 0.0625rem 0.5rem;
+  padding: var(--space-0) var(--space-2);
   border: 1px solid color-mix(in srgb, var(--tone) 40%, transparent);
   border-radius: var(--round-s);
   background: color-mix(in srgb, var(--tone) 12%, transparent);
@@ -554,7 +558,7 @@ tbody {
 .amount {
   display: flex;
   align-items: baseline;
-  gap: 0.375rem;
+  gap: var(--space-2);
   white-space: nowrap;
 }
 
@@ -573,7 +577,7 @@ tbody {
 .summary-main .amount .words {
   display: flex;
   align-items: center;
-  gap: 0.625rem;
+  gap: var(--space-3);
   font-size: 1.625rem;
   letter-spacing: -0.02em;
 }
@@ -584,7 +588,7 @@ tbody {
 }
 
 .beat {
-  margin-left: 0.375rem;
+  margin-left: var(--space-2);
   width: 0.625rem;
   height: 0.625rem;
   border-radius: 50%;
@@ -616,8 +620,8 @@ tbody {
 .dots {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.875rem;
-  padding-right: 0.375rem;
+  gap: var(--space-3);
+  padding-right: var(--space-2);
 }
 
 .dots i {
@@ -726,6 +730,13 @@ main > section {
 }
 
 .alert,
+#detail-notices {
+  position: sticky;
+  right: auto;
+  bottom: 0;
+  width: auto;
+}
+
 .notice {
   --tone: var(--warning);
 
@@ -774,7 +785,7 @@ main > section {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3) var(--space-4);
-  margin: var(--space-5) max(var(--space-5), calc((100vw - 93rem) / 2)) 0;
+  margin: var(--space-5) var(--page-edge) 0;
   padding: var(--space-4) var(--space-5);
   border: 1px solid color-mix(in srgb, var(--critical) 50%, transparent);
   border-radius: var(--round-l);
@@ -966,7 +977,7 @@ main > section {
 .readout {
   position: fixed;
   z-index: 5;
-  padding: 0.125rem 0.5rem;
+  padding: var(--space-0) var(--space-2);
   border: 1px solid var(--line-strong);
   border-radius: var(--round-s);
   background: var(--raised);
@@ -1009,7 +1020,7 @@ main > section {
 
 .bar {
   display: flex;
-  gap: 2px;
+  gap: var(--space-0);
   height: 1.75rem;
   border-radius: var(--round-s);
   overflow: hidden;
@@ -1053,7 +1064,7 @@ main > section {
 .legend li {
   display: flex;
   align-items: center;
-  gap: 0.4375rem;
+  gap: var(--space-2);
 }
 
 .swatch {
@@ -1085,7 +1096,7 @@ main > section {
 .tile-label {
   display: flex;
   align-items: center;
-  gap: 0.4375rem;
+  gap: var(--space-2);
   color: var(--ink-soft);
   font-size: var(--text-s);
 }
@@ -1259,7 +1270,7 @@ main > section {
 }
 
 .card button {
-  padding-inline: 0.5625rem;
+  padding-inline: var(--space-2);
   font-size: var(--text-s);
 }
 
@@ -1301,7 +1312,7 @@ main > section {
 
 .facts div {
   display: flex;
-  gap: 0.375rem;
+  gap: var(--space-2);
 }
 
 .facts dt {
@@ -1630,7 +1641,7 @@ details.panel[open] > :not(summary) {
 
 .count {
   min-width: 1.5rem;
-  padding: 0 0.4375rem;
+  padding: 0 var(--space-2);
   border-radius: 99px;
   background: var(--hover);
   font-size: var(--text-s);
@@ -1648,7 +1659,7 @@ table {
 
 th,
 td {
-  padding: 0.625rem var(--space-4);
+  padding: var(--space-3) var(--space-4);
   text-align: left;
   vertical-align: top;
 }
@@ -1742,7 +1753,7 @@ tbody tr:hover {
 
 .login form {
   display: grid;
-  gap: 0.375rem;
+  gap: var(--space-2);
 }
 
 .field-row {
@@ -1806,7 +1817,7 @@ dialog[data-look="primary"] {
 }
 
 #detail {
-  width: min(34rem, 100vw);
+  width: min(100vw, clamp(34rem, 46vw, 56rem));
 }
 
 dialog h2 {
@@ -1883,7 +1894,7 @@ dialog h2 {
 
 .about-facts {
   display: grid;
-  gap: 0.375rem;
+  gap: var(--space-2);
 }
 
 .about-facts dt {
@@ -1893,7 +1904,7 @@ dialog h2 {
 .links {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.375rem 1.25rem;
+  gap: var(--space-2) var(--space-4);
   list-style: none;
 }
 
@@ -1905,7 +1916,7 @@ dialog .links {
 
 .links a {
   display: block;
-  padding: 0.3125rem 0.625rem;
+  padding: var(--space-1) var(--space-3);
   border: 1px solid color-mix(in srgb, var(--brand) 45%, transparent);
   border-radius: var(--round-s);
   background: color-mix(in srgb, var(--brand) 10%, transparent);
@@ -1991,6 +2002,17 @@ button.opener:hover {
   min-width: 0;
 }
 
+.detail-parts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+  gap: var(--space-4);
+}
+
+.detail-parts > :last-child,
+.detail-parts > :nth-last-child(2):nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
 .detail-state {
   display: flex;
   flex-wrap: wrap;
@@ -2005,6 +2027,7 @@ button.opener:hover {
 
 .detail-part {
   display: grid;
+  align-content: start;
   gap: var(--space-3);
   padding: var(--space-4);
   border: 1px solid var(--line);

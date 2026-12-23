@@ -20,6 +20,13 @@ from ballastd.masking import MASK, masked
         (["-H", "use bearer s3cret now"], ["-H", f"use bearer {MASK} now"]),
         (['{"api_key": "s3cret", "n": 1}'], [f'{{"api_key": "{MASK}", "n": 1}}']),
         (["http://" + "me:s3cret" + "@host/x"], [f"http://{MASK}@host/x"]),
+        (["--api-key", "one", "two", "--port", "1"], ["--api-key", MASK, MASK, "--port", "1"]),
+        (["--hf-token", "--api-key", "s3cret"], ["--hf-token", "--api-key", MASK]),
+        (["--api-key=one", "two"], [f"--api-key={MASK}", MASK]),
+        (["--api-key", "-S3cret"], ["--api-key", MASK]),
+        (['{"api_key" : "a,b\\"c", "n": 1}'], [f'{{"api_key" : "{MASK}", "n": 1}}']),
+        (["{'token': 'a b'}"], [f"{{'token': '{MASK}'}}"]),
+        (["-e", "HF_TOKEN=a,b"], ["-e", f"HF_TOKEN={MASK}"]),
         (["http://host/?token=s3cret&n=1"], [f"http://host/?token={MASK}&n=1"]),
     ],
 )
@@ -45,7 +52,9 @@ def test_ordinary_arguments_are_shown_as_they_are() -> None:
     assert masked(argv) == argv
 
 
-@pytest.mark.parametrize("piece", ["a", "a-", "key", "key:", "://", "bearer ", "token= ", "'"])
+@pytest.mark.parametrize(
+    "piece", ["a", "a-", "key", "key:", "://", "bearer ", "token= ", "'", 'key="', "\\"]
+)
 def test_a_long_argument_costs_no_time(piece: str) -> None:
     began = time.process_time()
     masked([piece * 100_000])

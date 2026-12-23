@@ -37,7 +37,7 @@ long nobody used it. Those readings decide nothing but what `optimise` may offer
 `GET /workloads/{id}` gives what the daemon saw of one workload (`history.py`): a sample of its memory
 every 5 seconds and a token rate per reading, 360 of each at most; the highest memory of every sweep; the
 last 32 events. It is a ring buffer in memory: no table, no dependency, and it starts again with the
-daemon, which the drawer says. "Highest seen" is therefore not a peak for sizing `charges`; that
+daemon, which the drawer says. "Peak" is therefore not a peak for sizing `charges`; that
 needs the store ([0004](0004-optimise.md), proposed for 0.5).
 
 Each kind of model server is one entry in `metrics._PROVIDERS`: a path and a function from its answer to
@@ -50,7 +50,8 @@ that has a command. It is a safety net that knows names such as `--api-key` or `
 
 - vLLM's own `--api-key` leaves `/metrics` open, but a proxy or middleware in front may not. For that,
   `api_key_env` names a variable of the daemon's environment. The key goes to the configured loopback
-  address only and is never logged, shown or passed to a workload. Without a usable key nothing is asked.
+  address only and is never logged or shown. A workload gets it only if its own `docker_args` ask for that
+  variable (`-e NAME`). Without a usable key nothing is asked.
   ballastd's own tokens cannot be named. launchd has no file for such a variable
   (`serve --env-file` accepts only ballastd's tokens), so there it has to be set another way.
 - CPU and network only on Linux. macOS and Windows would need more native code or `psutil`;

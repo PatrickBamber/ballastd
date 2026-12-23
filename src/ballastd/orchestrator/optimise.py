@@ -161,8 +161,7 @@ class Optimiser:
             workload_id, reading, asked_at_ns=asked, answered_at_ns=self._orch.now_ns()
         )
         if isinstance(reading, VllmReading) or reading is None:
-            tokens = None if reading is None else reading.generated_tokens
-            self._orch.history.counted(workload_id, tokens, self._orch.now_ns())
+            self._orch.history.counted(workload_id, reading, self._orch.now_ns())
         return asked
 
     def use(self, workload_id: str) -> Use | None:

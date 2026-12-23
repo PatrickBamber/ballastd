@@ -30,7 +30,14 @@ from pydantic import StrictStr, field_validator
 from ballastd.readiness import check_loopback_url
 from ballastd.strict import StrictModel
 
-__all__ = ["MetricsSource", "OllamaModel", "OllamaReading", "VllmReading", "read_metrics"]
+__all__ = [
+    "MetricsSource",
+    "OllamaModel",
+    "OllamaReading",
+    "VllmReading",
+    "read_metrics",
+    "tokens_since",
+]
 
 _MAX_REPLY = 4 * 1024 * 1024
 _MAX_MODELS = 32
@@ -209,6 +216,32 @@ def _vllm(text: str) -> VllmReading:
             for labels, value in found.get(name, [])
         ),
     )
+
+
+def tokens_since(
+    before: VllmReading, now: VllmReading, kind: Literal["generated", "prompt"]
+) -> float | None:
+    """How many were counted in between; ``None`` if that is not certain. Compared for each
+    engine, as the total can grow although one of them started again."""
+    figure = _COUNTERS[0] if kind == "generated" else _COUNTERS[1]
+    totals = (
+        (before.generated_tokens, now.generated_tokens)
+        if kind == "generated"
+        else (before.prompt_tokens, now.prompt_tokens)
+    )
+    if None in totals:
+        return None
+
+    def series(reading: VllmReading, name: str) -> dict[str, float]:
+        return {labels: value for found, labels, value in reading.counters if found == name}
+
+    was, current = series(before, figure), series(now, figure)
+    if not was or was.keys() != current.keys():
+        return None
+    if series(before, _STARTED) != series(now, _STARTED):
+        return None
+    grown = [current[labels] - was[labels] for labels in was]
+    return None if any(each < 0 for each in grown) else sum(grown)
 
 
 def _sample(line: str) -> tuple[str, str, float] | None:

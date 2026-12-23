@@ -710,6 +710,9 @@ class Orchestrator:
             except (InvalidSweep, StaleObservation, TypeError, ValueError) as exc:
                 raise ProbeError(f"probe sweep rejected: {exc}") from exc
             self._unattributed = unattributed
+        self.history.keep_only({entry.workload_id for entry in self._ledger.entries()})
+        for workload_id, measured in usage.items():
+            self.history.used(workload_id, measured, observed_at)
         self._notify()
         return sweep
 

@@ -414,3 +414,13 @@ class TestScript:
 def test_gui_routes_stay_out_of_the_api_schema(tmp_path: Path) -> None:
     spec = create_app(ServerSettings(config=make_config(tmp_path), driver="fake")).openapi()
     assert not [path for path in spec["paths"] if path.startswith("/ui")]
+
+
+def test_spacing_comes_from_the_scale() -> None:
+    """Gaps, paddings and margins use ``--space-*``, so that the page keeps one rhythm."""
+    _, _, rules = web_text("style.css").partition("}\n")
+    found = re.findall(
+        r"(?m)^\s*(?:(?:row-|column-)?gap|padding[a-z-]*|margin[a-z-]*):[^;]*;", rules
+    )
+    assert len(found) > 100
+    assert [rule.strip() for rule in found if re.search(r"[0-9](?:rem|px|em)\b", rule)] == []
