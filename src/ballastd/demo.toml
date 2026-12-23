@@ -43,7 +43,7 @@ argv = ["/demo/whisper"]
 
 [[workloads]]
 name = "document-index"
-charges = { host = "12GiB" }
+charges = { host = "8GiB" }
 [workloads.launch]
 argv = ["/demo/index"]
 
