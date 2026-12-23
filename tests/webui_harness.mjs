@@ -203,6 +203,7 @@ const given = scenario === "scripted" ? JSON.parse(process.argv[4]) : {};
 const replies = given.replies ?? [];
 
 const views = {
+  environments: () => ({ environments: given.environments ?? [{id: "local", name: "Local", access: world.access}] }),
   about: () => ({
     version: "0",
     commit: null,

@@ -49,6 +49,7 @@ dependencies = [
     "starlette>=1.7",
     "uvicorn>=0.29",
     "click>=8.2",
+    "cryptography>=42",
 ]
 
 [project.optional-dependencies]
