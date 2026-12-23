@@ -278,6 +278,9 @@ class BallastService:
         age = orch.sweep_age_s()
         swept_at = orch.last_sweep_at
         return StatusResponse(
+            display_name=rt.settings.config.daemon.display_name
+            or platform.node()
+            or "Unnamed host",
             version=__version__,
             driver=rt.settings.driver,
             host_os=_host_os(),

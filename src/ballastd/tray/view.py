@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ballastd.tray.model import Lease, Pool, Snapshot, Status, Workload
+from ballastd.tray.model import Lease, Pool, Snapshot, Status, Workload, gib
 
 __all__ = [
     "SEPARATOR",
@@ -19,8 +19,6 @@ __all__ = [
     "confirmation",
     "gib",
 ]
-
-_GIB = 2**30
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,12 +81,6 @@ class Confirmation:
     title: str
     text: str
     button: str
-
-
-def gib(amount: int) -> str:
-    """Short on purpose: a menu that changes with every sweep is hard to use."""
-    value = amount / _GIB
-    return f"{value:.0f} GiB" if abs(value) >= 10 else f"{value:.1f} GiB"
 
 
 def _gauge(percent: int | None) -> str:

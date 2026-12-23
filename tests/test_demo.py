@@ -142,6 +142,8 @@ def test_a_demo_runs_and_leaves_nothing_behind(
     snapshot = session.snapshot()
     assert snapshot.health is Health.HEALTHY, snapshot.summary
     assert snapshot.status is not None
+    assert snapshot.status.display_name == "Demo machine"
+    assert "ballastd on Demo machine (88 GiB total)" in snapshot.summary
     held = {(w.spec_name, w.owner) for w in snapshot.status.workloads}
     assert held == set(INITIAL)
 
