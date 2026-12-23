@@ -20,6 +20,7 @@ ballast lease acquire W [--owner O] [--ttl S|never] [--idle-ttl S|never]   # sta
 ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # owner default: cli-<user>
 ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
+ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
 ballast service install|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd] [--dry-run]
 ballast service uninstall --drain [--force]   # POST /drain first; fails closed unless --force
 ```
@@ -40,6 +41,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
 | `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js`, `style.css`, `icon.svg` (no build step), read once at startup |
+| `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
@@ -105,6 +107,13 @@ All must pass with zero warnings before committing. Verification runbook:
   markup built from data (`textContent` only). Tokens live in `sessionStorage` only.
   Every action uses the `api` of the session that started it (`openSession`), never a
   later token, and sends the `approved_victims` the user saw.
+- The tray is a client only: existing endpoints, tokens from `resolve_connection`, no listener. Only
+  `tray/desktop.py` imports pystray/Pillow, on use; the core never depends on them. `Stop`/`Evict`/`Drain`
+  reach `Session.perform` only after `Desktop.confirm`, on the session whose figures were shown; a drain is
+  refused if the leases or reservations differ from those shown. Its texts never quote an exception that
+  could hold a token, and the autostart entry holds no address or token. Dialog texts are arguments of
+  `osascript`, never part of the script. macOS changes run on the main thread in the default
+  run-loop mode, so a menu never changes while it is open.
 - `approved_victims` is checked against the plan in the same synchronous step that begins
   the eviction; another victim means `eviction_not_approved` (409) and nothing is stopped.
 - The client reads tokens only from flags, env and the invoking user's own

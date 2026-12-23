@@ -24,6 +24,9 @@ them are treated as security bugs:
   with `hmac.compare_digest`, and `mutate` strictly implies `read`. Auth runs
   before request body parsing on all routes except `GET /health` and the static
   files of the web GUI (`/ui`, `/ui/assets/*`).
+- **Tray icon:** `ballast tray` only sends requests, with the tokens every client uses, and
+  listens on nothing. It never shows or logs a token, puts none in its start-at-login entry,
+  and stops, evicts or drains only after a confirmation.
 - **Web GUI:** its files are identical for every caller and never contain a token.
   They are sent with a Content-Security-Policy that allows only the daemon's own
   scripts and styles and forbids framing. The browser keeps the token in

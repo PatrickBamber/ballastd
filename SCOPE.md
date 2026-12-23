@@ -42,7 +42,8 @@ enough to maintain and verify properly.
   including single Docker containers (`driver = "docker"`).
 - **Interfaces:** `ballast` CLI (including standing leases with
   `ballast lease`), local HTTP API, an MCP server for agents, and a small web GUI
-  that the daemon serves at `/ui`.
+  that the daemon serves at `/ui`. An optional tray icon (`ballast tray`) is one more
+  client of that API.
 - **Strict configuration and API validation**: unknown fields are rejected.
 - **Declarative workload profiles** in configuration files.
 
