@@ -95,13 +95,16 @@ const CONTROL_HELP =
   "Paste one token from BALLASTD_MUTATE_TOKEN, without the variable name or commas, from the daemon’s environment " +
   "(usually ~/.config/ballastd/ballastd.env on that machine).";
 const READ_ONLY =
-  "Your token is read-only. For a control token, open Settings → Unlock full control. " + CONTROL_HELP;
+  "Your token is read-only. For a control token, open Settings → Unlock full control. " +
+  CONTROL_HELP;
 
 const linked = () => state.environments.length > 1;
 const machine = (id = state.selected) => label(state.environments, id);
 const readOnly = () => state.about?.access === "read";
-const accessHelp = () => state.selected === "local" ? READ_ONLY :
-  "Read-only access. Control needs both a dashboard control token and approval on the target.";
+const accessHelp = () =>
+  state.selected === "local"
+    ? READ_ONLY
+    : "Read-only access. Control needs both a dashboard control token and approval on the target.";
 const unavailable = () => Boolean(state.offline || state.data?.status.sweep_stale);
 
 const segment = (value) => encodeURIComponent(value);
@@ -524,6 +527,12 @@ const ACCESS = {
   control: "Control token",
 };
 
+const LINKED_ACCESS = {
+  open: "Linked, full control",
+  read: "Linked, read only",
+  control: "Linked, full control",
+};
+
 const facts = (pairs) =>
   pairs
     .filter(([, value]) => value != null)
@@ -606,10 +615,14 @@ function render() {
   }
   renderDetail();
   if (!data) {
-    const healthy = all && state.environments.every(({ id }) => {
-      const item = state.snapshots.get(id);
-      return item?.status && !item.failed && !item.status.sweep_stale && !item.status.last_sweep_error;
-    });
+    const healthy =
+      all &&
+      state.environments.every(({ id }) => {
+        const item = state.snapshots.get(id);
+        return (
+          item?.status && !item.failed && !item.status.sweep_stale && !item.status.last_sweep_error
+        );
+      });
     renderLogo(state.offline ? "red" : healthy ? "green" : "amber");
     for (const id of [
       "summary",
@@ -646,16 +659,29 @@ function render() {
   );
   patch($("alerts"), found);
   const capacities = status.pools.map((pool) => pool.capacity_bytes);
-  const memory = capacities.length && capacities.every(Number.isFinite)
-    ? " · " + gib(capacities.reduce((sum, bytes) => sum + bytes, 0)) + " total"
-    : "";
-  $("machine").textContent = linked() ? machine() + memory : status.display_name ? status.display_name + memory : "";
+  const memory =
+    capacities.length && capacities.every(Number.isFinite)
+      ? " · " + gib(capacities.reduce((sum, bytes) => sum + bytes, 0)) + " total"
+      : "";
+  $("machine").textContent = linked()
+    ? machine() + memory
+    : status.display_name
+      ? status.display_name + memory
+      : "";
   $("access-level").textContent = readOnly()
-    ? state.selected === "local" ? "Read only · Unlock full control" : "Read only · Linked machine"
-    : about.access === "open" ? "Full control · No token required" : "Full control";
+    ? state.selected === "local"
+      ? "Read only · Unlock full control"
+      : "Read only · Linked machine"
+    : about.access === "open"
+      ? "Full control · No token required"
+      : "Full control";
   $("version").textContent = about?.version ?? status.version;
   $("example").hidden = about?.driver !== "fake";
-  $("access").textContent = about ? ACCESS[about.access] : "";
+  $("access").textContent = about
+    ? state.selected === "local"
+      ? ACCESS[about.access]
+      : LINKED_ACCESS[about.access]
+    : "";
   patch(
     $("pools"),
     status.pools.map((pool) => poolCard(pool, status)),
@@ -667,7 +693,11 @@ function render() {
   $("activity-section").hidden = $("activity").children.length === 0;
   patch(
     $("cards"),
-    workloadCards(status, profiles, activity, { startButton, activeButtons: endButtons, machine: linked() ? machine() : null }),
+    workloadCards(status, profiles, activity, {
+      startButton,
+      activeButtons: endButtons,
+      machine: linked() ? machine() : null,
+    }),
   );
   widen($("cards"));
   patch($("graph"), graph(status, profiles, { focus: state.focus, compact: phone.matches }));
@@ -860,7 +890,8 @@ async function sample(api, environment, issued) {
   let result;
   try {
     const status = await api("GET", "status", undefined, { environment });
-    if (![status.pools, status.workloads, status.reservations].every(Array.isArray)) throw new Error();
+    if (![status.pools, status.workloads, status.reservations].every(Array.isArray))
+      throw new Error();
     result = { status, receivedAt: performance.now() };
   } catch {
     result = { ...prior, failed: true };
@@ -877,7 +908,9 @@ async function refresh() {
   let about = null;
   let failure = null;
   try {
-    const { environments } = await openSession()("GET", "environments", undefined, { environment: "local" });
+    const { environments } = await openSession()("GET", "environments", undefined, {
+      environment: "local",
+    });
     if (session !== state.session || issued < state.applied) return;
     state.applied = issued;
     state.environments = environments;
@@ -936,7 +969,15 @@ async function poll() {
   setTimeout(poll, POLL_MS);
 }
 
-function confirmAction({ title, text, groups = [], action, look = "danger", metricsHelp = false, environment = state.selected }) {
+function confirmAction({
+  title,
+  text,
+  groups = [],
+  action,
+  look = "danger",
+  metricsHelp = false,
+  environment = state.selected,
+}) {
   const dialog = $("confirm");
   if (dialog.open) return Promise.resolve(false);
   $("metrics-help").hidden = !metricsHelp;
@@ -1067,14 +1108,27 @@ $("placement-cancel").addEventListener("click", () => $("placement").close());
 
 async function place(api, name) {
   const { selected, environments, session } = state;
-  const { candidates } = await api("POST", "placement", {
-    environment: selected,
-    workload: name,
-  }, { environment: "local" });
+  const { candidates } = await api(
+    "POST",
+    "placement",
+    {
+      environment: selected,
+      workload: name,
+    },
+    { environment: "local" },
+  );
   const usable = candidates.filter((plan) =>
-    environments.some((item) => item.id === plan.environment && item.access !== "read"));
+    environments.some((item) => item.id === plan.environment && item.access !== "read"),
+  );
   if (!usable.length) throw new Error(`No reachable machine can run ${name} with your access.`);
-  const plan = await choose($("placement"), $("choices"), name, environments, usable);
+  const plan = await choose(
+    $("placement"),
+    $("choices"),
+    name,
+    environments,
+    usable,
+    state.snapshots,
+  );
   if (!plan || state.session !== session) return null;
   const { environment, workload, reuse_id: id, victims, placement_group } = plan;
   const target = label(environments, environment);
@@ -1082,14 +1136,21 @@ async function place(api, name) {
   const approved = await confirmAction({
     environment,
     title: plan.reuse ? `Use ${workload}?` : `Start ${workload}?`,
-    text: plan.reuse ? `Open ${id}. Its existing lease stays with its owner.` :
-      victims.length ? "These workloads have to stop to make room." : "Nothing has to stop to make room.",
+    text: plan.reuse
+      ? `Open ${id}. Its existing lease stays with its owner.`
+      : victims.length
+        ? "These workloads have to stop to make room."
+        : "Nothing has to stop to make room.",
     groups: [
       group("Will stop", "stop", victims),
       group("Keeps running, but may stop working", "keep", plan.dependants ?? []),
     ],
     look: victims.length ? "danger" : "primary",
-    action: plan.reuse ? "Open running workload" : victims.length ? "Stop these and start" : "Start",
+    action: plan.reuse
+      ? "Open running workload"
+      : victims.length
+        ? "Stop these and start"
+        : "Start",
   });
   if (!approved || state.session !== session || unavailable()) return null;
   if (plan.reuse) {
@@ -1103,16 +1164,26 @@ async function place(api, name) {
     return null;
   }
   try {
-    const result = await api("POST", "leases", {
-      workload, owner: OWNER, approved_victims: victims, placement_group,
-    }, { environment });
+    const result = await api(
+      "POST",
+      "leases",
+      {
+        workload,
+        owner: OWNER,
+        approved_victims: victims,
+        placement_group,
+      },
+      { environment },
+    );
     return `Started ${result.workload_id} on ${target}.`;
   } catch (error) {
     if (error.code === "eviction_not_approved") {
       throw new Error(`The plan on ${target} changed. Nothing stopped. Check placement again.`);
     }
     if (!error.status || error.status >= 500) {
-      throw new Error(`Launch outcome unknown. Check ${target} for ${workload} before trying again.`);
+      throw new Error(
+        `Launch outcome unknown. Check ${target} for ${workload} before trying again.`,
+      );
     }
     throw error;
   }
@@ -1258,16 +1329,22 @@ const actions = {
         .map(([pool, bytes]) => `${gib(bytes)} of ${pool}`)
         .join(" and ");
     const total = amounts(plan.frees);
-    const unknown = plan.kept.filter((item) => item.reason.startsWith("not known to be idle")).length;
+    const unknown = plan.kept.filter((item) =>
+      item.reason.startsWith("not known to be idle"),
+    ).length;
     const count = plan.kept.length;
-    const kept = count ? `${count} workload${count === 1 ? "" : "s"} kept` : "No workloads to optimise";
+    const kept = count
+      ? `${count} workload${count === 1 ? "" : "s"} kept`
+      : "No workloads to optimise";
     const approved = await confirmAction({
       title: evicted.length ? `Free ${total}?` : kept,
       metricsHelp: unknown > 0,
       text: !evicted.length
         ? unknown
           ? `Use not known for ${unknown}. Add or check [workloads.metrics] on the daemon. Only proven idle workloads can be freed.`
-          : count ? "These workloads are in use or protected." : "No workloads were offered."
+          : count
+            ? "These workloads are in use or protected."
+            : "No workloads were offered."
         : readOnly()
           ? `Nothing stops. ${READ_ONLY}`
           : "Each workload is checked again first. One that was used in the meantime is not touched.",
@@ -1430,8 +1507,9 @@ $("unlock-form").addEventListener("submit", async (event) => {
   if (session !== state.session || attempt !== unlockAttempt || !$("about").open) return;
   if (found?.access !== "control") {
     $("unlock-error").textContent =
-      (found?.access === "read" ? "That is a read-only token. " : "Could not verify full control. ") +
-      CONTROL_HELP;
+      (found?.access === "read"
+        ? "That is a read-only token. "
+        : "Could not verify full control. ") + CONTROL_HELP;
     return;
   }
   endSession({ locked: false });

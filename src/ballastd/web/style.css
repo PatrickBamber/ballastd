@@ -2446,6 +2446,22 @@ button.opener:hover {
   overflow-wrap: anywhere;
 }
 
+#environments button[data-health]::before {
+  content: "";
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: 50%;
+  background: var(--ink-soft);
+}
+
+#environments button[data-health="live"]::before {
+  background: var(--good-ink);
+}
+
+#environments button[data-health="warning"]::before {
+  background: var(--warning-ink);
+}
+
 #environments button:hover {
   color: var(--ink);
   background: var(--hover);
@@ -2474,7 +2490,11 @@ button.opener:hover {
   border-radius: var(--round-l);
   box-shadow: inset 3px 0 var(--signal);
   background:
-    radial-gradient(36rem 17rem at 0 0, color-mix(in srgb, var(--signal) 8%, transparent), transparent),
+    radial-gradient(
+      36rem 17rem at 0 0,
+      color-mix(in srgb, var(--signal) 8%, transparent),
+      transparent
+    ),
     var(--surface);
   animation: arrive var(--calm);
   transition: border-color var(--quick);
@@ -2575,7 +2595,32 @@ button.opener:hover {
   border-color: var(--brand-bright);
 }
 
-#choices button > span:not(.pill) {
+#choices button {
+  animation: arrive var(--calm) backwards;
+}
+
+#choices button:nth-child(2) {
+  animation-delay: 0.06s;
+}
+
+#choices button:nth-child(n + 3) {
+  animation-delay: 0.12s;
+}
+
+#choices button:has(> .ring) {
+  grid-template-columns: auto 1fr auto;
+  column-gap: var(--space-4);
+}
+
+#choices button > .ring {
+  grid-row: 1 / 5;
+}
+
+#choices button:has(> .ring) > span:not(.pill) {
+  grid-column: 2 / -1;
+}
+
+#choices button:not(:has(> .ring)) > span:not(.pill) {
   grid-column: 1 / -1;
 }
 
