@@ -209,9 +209,9 @@ the one that `BALLAST_URL` names. It needs a graphical session.
 
 | Icon | Meaning |
 | --- | --- |
-| Green | Healthy |
+| Green; on macOS white or black, like the other icons | Healthy |
 | Amber | A memory pool has less than 10% headroom, or was not measured |
-| Red | The daemon is down, not ready, or does not accept the token |
+| Red | The daemon is down, not ready, or needs another token |
 
 The menu lists each pool's headroom, also as a bar, the largest model loaded, the workloads and the leases.
 Stop, evict and drain ask first. If idle workloads could be stopped to free memory, a line says so
@@ -222,6 +222,9 @@ and leads to the dashboard. "Open dashboard" opens `/ui`.
 ```sh
 uv tool install "ballastd[tray] @ git+https://github.com/PatrickBamber/ballastd"
 ```
+
+If you don't see it, the menu bar or taskbar may be hiding it: look behind the arrow, and drag the
+icon out to keep it in view.
 
 **Linux:** the icon needs PyGObject and AppIndicator, which come from the distribution, so
 the tray gets an environment of its own that sees the system's Python packages (3.11 or

@@ -192,7 +192,11 @@ function poolLevel({ headroom_bytes: left, capacity_bytes: size }) {
   return left / size < 0.1 ? ["low", "Near limit"] : ["roomy", "Healthy"];
 }
 
+const taken = ({ capacity_bytes: size, headroom_bytes: left }) =>
+  size == null || left == null ? null : Math.max(0, size - left);
+
 function poolHero(pool, free) {
+  const usable = pool.capacity_bytes - pool.floor_bytes;
   const percent = pool.capacity_bytes ? (100 * pool.headroom_bytes) / pool.capacity_bytes : 0;
   const [amount, unit] = free.text.split(" ");
   return h(
@@ -210,10 +214,32 @@ function poolHero(pool, free) {
         `${gibAvailable(pool.headroom_bytes)} headroom, ${Math.floor(percent)}%`,
       ),
     ),
-    sparkline(`pool:${pool.pool}`, {
-      label: `Headroom of ${pool.pool}`,
-      limit: pool.capacity_bytes,
-    }),
+    h(
+      "div",
+      { class: "hero-chart" },
+      h(
+        "p",
+        { class: "chart-key" },
+        h(
+          "span",
+          {
+            class: "key-taken",
+            title: "Measured use, and what workloads and reservations may still take",
+          },
+          `In use or promised ${gib(taken(pool))}`,
+        ),
+        h(
+          "span",
+          { class: "key-limit", title: "The total without the safety floor" },
+          `Limit ${gib(usable)}`,
+        ),
+      ),
+      sparkline(`pool:${pool.pool}`, {
+        label: `Memory of ${pool.pool} in use or promised, limit ${gib(usable)}`,
+        limit: pool.capacity_bytes,
+        mark: usable,
+      }),
+    ),
   );
 }
 
@@ -799,7 +825,7 @@ async function refresh() {
     state.receivedAt = performance.now();
     const { pools, sweep_stale: stale, last_sweep_error: failed } = data.status;
     for (const pool of stale || failed ? [] : pools) {
-      record(`pool:${pool.pool}`, pool.headroom_bytes, (value) => `${gib(value)} headroom`);
+      record(`pool:${pool.pool}`, taken(pool), (value) => `${gib(value)} in use or promised`);
     }
   }
   state.offline = failure;

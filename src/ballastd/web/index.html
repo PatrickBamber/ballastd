@@ -101,6 +101,10 @@
 
       <section aria-labelledby="pools-title">
         <header class="section-head"><h2 id="pools-title">Memory pools</h2></header>
+        <p class="section-note">
+          The memory that all workloads share. ballastd starts a workload only if that stays below
+          the dashed line. The rest is a safety floor.
+        </p>
         <div id="pools" class="pools"></div>
       </section>
 
@@ -108,6 +112,10 @@
         <header class="section-head">
           <h2 id="overview-title">Workloads</h2>
         </header>
+        <p class="section-note">
+          The models and services that ballastd can start and stop for you. "Declared" is the memory
+          that the configuration sets aside for one.
+        </p>
         <div class="control-bar">
           <span id="access" class="label"></span>
           <button type="button" id="optimise" class="primary">Optimise</button>
@@ -126,6 +134,24 @@
             <li><span class="line line-depends"></span><span class="soft">Depends on</span></li>
           </ul>
         </header>
+        <dl class="glossary">
+          <div>
+            <dt>Held by</dt>
+            <dd>The app or person that asked for it, and has not given it back yet.</dd>
+          </div>
+          <div>
+            <dt>Workload</dt>
+            <dd>A model or service that ballastd started.</dd>
+          </div>
+          <div>
+            <dt>Reservation</dt>
+            <dd>Memory set aside for a program that ballastd did not start.</dd>
+          </div>
+          <div>
+            <dt>Memory pool</dt>
+            <dd>Where the memory comes from. A thicker line takes more of it.</dd>
+          </div>
+        </dl>
         <div class="panel table-wrap" tabindex="0" role="region" aria-labelledby="graph-title">
           <div id="graph" class="graph"></div>
         </div>

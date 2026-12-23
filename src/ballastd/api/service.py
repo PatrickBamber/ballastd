@@ -60,6 +60,7 @@ from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
 from ballastd.masking import masked
 from ballastd.orchestrator import EvictionPlan, WorkloadBusy
 from ballastd.orchestrator.optimise import Kept, metrics_sources
+from ballastd.probes.activity import read_host_counters
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.store import DB_FILENAME, WorkloadRecord
 from ballastd.usage import Idle, InUse, Unknown
@@ -106,7 +107,10 @@ class BallastService:
         self.runtime = runtime
         self._commit = build_commit()
         made_up = runtime.settings.driver == "fake"
-        self._activity = ActivityMonitor(read_host=None) if made_up else ActivityMonitor()
+        self._activity = ActivityMonitor(
+            read_host=None if made_up else read_host_counters,
+            read_source=runtime.settings.read_metrics,
+        )
 
     # -- helpers ---------------------------------------------------------------------
 
@@ -496,6 +500,7 @@ class BallastService:
             out.append(
                 ProfileView(
                     name=spec.name,
+                    description=spec.description,
                     driver=spec.driver,
                     charges=spec.charges,
                     argv=masked(spec.launch.argv),

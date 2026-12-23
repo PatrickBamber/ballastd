@@ -31,18 +31,24 @@ pool = "ram"
 
 [[workloads]]
 name = "llama-3.1-8b"
+description = "Language model that chats, writes and helps with code. Small and fast."
 charges = { gpu0 = "10GiB", host = "2GiB" }
 [workloads.launch]
 argv = ["/demo/llama"]
+[workloads.metrics]
+kind = "vllm"
+url = "http://127.0.0.1:8000" # Never asked: the demo gives its own figures.
 
 [[workloads]]
 name = "whisper-large-v3"
+description = "Speech recognition: turns spoken audio into text."
 charges = { gpu0 = "3GiB", host = "1GiB" }
 [workloads.launch]
 argv = ["/demo/whisper"]
 
 [[workloads]]
 name = "document-index"
+description = "Search over your documents, so that a model can answer from them."
 depends_on = ["llama-3.1-8b"]
 charges = { host = "8GiB" }
 [workloads.launch]
@@ -50,12 +56,14 @@ argv = ["/demo/index"]
 
 [[workloads]]
 name = "flux-schnell"
+description = "Image generator: draws a picture from a text description."
 charges = { gpu0 = "9GiB", host = "4GiB" }
 [workloads.launch]
 argv = ["/demo/flux"]
 
 [[workloads]]
 name = "qwen3-32b"
+description = "Large language model for harder questions. Slower, and needs much more memory."
 charges = { gpu0 = "20GiB", host = "6GiB" }
 [workloads.launch]
 argv = ["/demo/qwen"]

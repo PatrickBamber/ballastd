@@ -22,7 +22,7 @@ import socket
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Final, Literal
 from urllib.parse import urlsplit
 
 from pydantic import StrictStr, field_validator
@@ -31,6 +31,8 @@ from ballastd.readiness import check_loopback_url
 from ballastd.strict import StrictModel
 
 __all__ = [
+    "GENERATED",
+    "PROMPTED",
     "MetricsSource",
     "OllamaModel",
     "OllamaReading",
@@ -48,7 +50,9 @@ _KEY_RE = re.compile(r"[\x21-\x7e]+")
 _VARIABLE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _NAME_RE = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
 _TIME_RE = re.compile(r"-?[0-9]+")
-_COUNTERS = ("vllm:generation_tokens_total", "vllm:prompt_tokens_total")
+GENERATED: Final = "vllm:generation_tokens_total"
+PROMPTED: Final = "vllm:prompt_tokens_total"
+_COUNTERS = (GENERATED, PROMPTED)
 _REQUESTS = ("vllm:num_requests_running", "vllm:num_requests_waiting")
 _FILLS = ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc")
 _STARTED = "process_start_time_seconds"

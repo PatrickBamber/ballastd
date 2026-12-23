@@ -925,8 +925,64 @@ main > section {
   grid-column: 1 / -1;
 }
 
-.hero .spark {
-  flex: 1 1 8rem;
+.hero-chart {
+  flex: 1 1 12rem;
+}
+
+.hero-chart .spark {
+  height: 6rem;
+}
+
+.chart-key {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-1) var(--space-4);
+  margin-bottom: var(--space-1);
+  color: var(--ink-soft);
+  font-size: var(--text-s);
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-key span::before {
+  content: "";
+  display: inline-block;
+  width: 1.25rem;
+  margin-right: var(--space-2);
+  vertical-align: middle;
+  border-top: 2px solid var(--used);
+}
+
+.chart-key .key-limit::before {
+  border-top: 2px dashed var(--ink-soft);
+}
+
+.section-note {
+  max-width: 48rem;
+  margin-bottom: var(--space-4);
+  color: var(--ink-soft);
+  font-size: var(--text-m);
+}
+
+.what {
+  color: var(--ink);
+  font-size: var(--text-m);
+}
+
+.glossary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: var(--space-3) var(--space-5);
+  margin-bottom: var(--space-4);
+  font-size: var(--text-s);
+}
+
+.glossary dt {
+  font-weight: 600;
+}
+
+.glossary dd {
+  color: var(--ink-soft);
 }
 
 .spark {
@@ -965,6 +1021,12 @@ main > section {
   stroke: var(--used);
   stroke-width: 2;
   stroke-linejoin: round;
+}
+
+.spark .spark-mark {
+  stroke: var(--ink-soft);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 5;
 }
 
 .spark .spark-end {
@@ -2342,7 +2404,7 @@ button.opener:hover {
     left: 3rem;
   }
 
-  .hero .spark {
+  .hero-chart {
     flex-basis: 100%;
   }
 }

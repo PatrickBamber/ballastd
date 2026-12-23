@@ -176,6 +176,9 @@ function card(pools, key, profile, workload, ending, activity, buttons) {
       h("h3", null, opener(workload?.spec_name ?? profile.name)),
       badge(workload, ending),
     ),
+    profile?.description
+      ? h("p", { class: "what", "data-key": "what" }, profile.description)
+      : null,
     h(
       "div",
       { class: "card-size", "data-key": "size" },

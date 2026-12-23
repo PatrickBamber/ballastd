@@ -266,6 +266,9 @@ export function detailView(
   const live = workload && activity?.workloads.find((each) => each.workload_id === id);
   const leases = status.leases.filter((lease) => workload && lease.workload_id === id);
   return [
+    profile?.description
+      ? h("p", { class: "what", "data-key": "what" }, profile.description)
+      : null,
     lost ? h("p", { class: "alert", "data-level": "warning", "data-key": "lost" }, lost) : null,
     h(
       "div",
