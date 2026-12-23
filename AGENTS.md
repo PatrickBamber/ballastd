@@ -140,7 +140,10 @@ All must pass with zero warnings before committing. Verification runbook:
   an ASGI scope is set by `Environments.dispatch` only. No ballastd token crosses a link. The link listener is the one
   that may bind beyond loopback without tokens: mutual TLS takes their place, and a client without a certificate is
   heard only while an invitation is open. An invitation is sent only after the target's fingerprint matched, and never
-  logged or stored in clear. A peer's 401 never reaches the browser, which would end the user's session.
+  logged or stored in clear. The listener counts a connection before TLS begins (`Links.arriving`, per host and in
+  total) and moves it to `Links.known` only once its certificate has a grant. Calls out have slots per peer; a change
+  that finds none free is refused (`peer_busy`), never queued. A listener or links file that fails never stops the
+  daemon. Data of a peer passes `readable` before the GUI keeps it. A peer's 401 never reaches the browser, which would end the user's session.
 - `POST /placement` compares dry runs and never acquires; a start needs the user's choice and confirmation and goes to
   that daemon with `approved_victims` and `placement_group`. A lost answer is unknown, never a reason to try again or elsewhere.
 - The tray is a client only: existing endpoints, tokens from `resolve_connection`, no listener. Only

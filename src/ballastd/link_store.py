@@ -126,6 +126,7 @@ class Store:
                 output.flush()
                 os.fsync(output.fileno())
             path.replace(self.path)
+            hostos.sync_directory(self.directory)
 
     def key(self, identity: str) -> Path:
         path = self.directory / f"{identity}.pem"
@@ -188,6 +189,10 @@ class Store:
             identity = digest(der)
             if identity in state.grants or ssl.DER_cert_to_PEM_cert(der) != pem:
                 raise LinkError("invalid or duplicate identity")
+            x509 = _crypto("x509")
+            limits = x509.load_pem_x509_certificate(pem.encode()).extensions
+            if limits.get_extension_for_class(x509.BasicConstraints).value.ca:
+                raise LinkError("a dashboard's certificate may not issue others")
             probe = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             probe.load_verify_locations(cadata=pem)
             state.grants = {

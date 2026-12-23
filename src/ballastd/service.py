@@ -467,14 +467,7 @@ def write_atomic(path: Path, data: bytes, *, mode: int = 0o644) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
-    o_directory = getattr(os, "O_DIRECTORY", None)
-    if o_directory is None:  # Windows: directories cannot be opened for fsync
-        return
-    dir_fd = os.open(path.parent, os.O_RDONLY | o_directory)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+    hostos.sync_directory(path.parent)
 
 
 def is_generated(platform: Platform, path: Path) -> bool:

@@ -431,6 +431,15 @@ def _optimise_routes(app: FastAPI) -> None:
         return _json(await _service(request).optimise_apply(body.plan_id))
 
 
+def _open_links(directory: Path) -> Links | None:
+    """Linked machines are an extra: without them, this one is managed all the same."""
+    try:
+        return Links(directory)
+    except OSError as exc:
+        logging.getLogger(__name__).warning("linked machines are off: %s", exc)
+        return None
+
+
 def create_app(
     settings: ServerSettings,
     *,
@@ -441,7 +450,9 @@ def create_app(
     runtime = DaemonRuntime(settings, components_factory)
     service = BallastService(runtime)
     directory = settings.config.api.links_dir
-    links = Links(Path(directory)) if directory is not None else None
+    links = _open_links(Path(directory)) if directory is not None else None
+    if links:
+        runtime.on_shutdown.append(links.begin_shutdown)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:

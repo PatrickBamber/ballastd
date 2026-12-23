@@ -1,6 +1,6 @@
 import { forget, icon, readAt, record, sparkline } from "./charts.js";
 import { detailView, recordDetail, subject } from "./detail.js";
-import { choose, label, navigation } from "./environments.js";
+import { choose, label, navigation, readable } from "./environments.js";
 import { duration, gib, gibAvailable, h, patch } from "./dom.js";
 import {
   activityTiles,
@@ -579,6 +579,7 @@ function setText(element, text) {
   if (element.textContent !== text) element.textContent = text;
 }
 
+const UNREADABLE = "This machine gave an answer that cannot be shown. Is its ballastd up to date?";
 const RETRY = "This page keeps trying.";
 const NO_RETRY = "Auto-refresh is off, so press Try now.";
 
@@ -890,8 +891,7 @@ async function sample(api, environment, issued) {
   let result;
   try {
     const status = await api("GET", "status", undefined, { environment });
-    if (![status.pools, status.workloads, status.reservations].every(Array.isArray))
-      throw new Error();
+    if (!readable(status)) throw new Error();
     result = { status, receivedAt: performance.now() };
   } catch {
     result = { ...prior, failed: true };
@@ -938,6 +938,7 @@ async function refresh() {
     if (!["open", "read", "control"].includes(found?.access)) {
       throw new Error("Could not verify dashboard access. Refresh to try again.");
     }
+    if (!readable(status) || !Array.isArray(profiles)) throw new Error(UNREADABLE);
     data = { status, profiles, ready };
     about = found;
   } catch (error) {
@@ -960,13 +961,23 @@ async function refresh() {
     }
   }
   state.offline = failure;
-  render();
+  try {
+    render();
+  } catch {
+    state.data = null;
+    state.offline = new Error(UNREADABLE);
+    render();
+    return;
+  }
   if (data) refreshDetail(openSession());
 }
 
 async function poll() {
-  if ($("auto-refresh").checked && !document.hidden && !state.locked) await refresh();
-  setTimeout(poll, POLL_MS);
+  try {
+    if ($("auto-refresh").checked && !document.hidden && !state.locked) await refresh();
+  } finally {
+    setTimeout(poll, POLL_MS);
+  }
 }
 
 function confirmAction({
@@ -1175,12 +1186,16 @@ async function place(api, name) {
       },
       { environment },
     );
-    return `Started ${result.workload_id} on ${target}.`;
+    const started = `Started ${result.workload_id} on ${target}.`;
+    if (environment === selected || state.session !== session) return started;
+    await selectEnvironment(environment);
+    if (state.selected === environment) notify("ok", started);
+    return null;
   } catch (error) {
     if (error.code === "eviction_not_approved") {
       throw new Error(`The plan on ${target} changed. Nothing stopped. Check placement again.`);
     }
-    if (!error.status || error.status >= 500) {
+    if (error.code !== "peer_busy" && (!error.status || error.status >= 500)) {
       throw new Error(
         `Launch outcome unknown. Check ${target} for ${workload} before trying again.`,
       );
