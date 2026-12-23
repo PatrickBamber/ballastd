@@ -38,6 +38,7 @@ from ballastd.drivers.process import ProcessDriver
 from ballastd.drivers.protocol import Driver
 from ballastd.drivers.windows_process import WindowsProcessDriver
 from ballastd.errors import BallastError, ConfigError
+from ballastd.idlepolicy import POLICIES, IdleRules
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator import (
     Orchestrator,
@@ -54,7 +55,7 @@ from ballastd.orchestrator import (
 )
 from ballastd.orchestrator.attribution import HostAttributor, ReservationAttributor
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
-from ballastd.orchestrator.optimise import IdlePolicy, Optimiser
+from ballastd.orchestrator.optimise import Optimiser
 from ballastd.probes import (
     AllGpus,
     AmdGpuUsage,
@@ -390,10 +391,17 @@ class DaemonRuntime:
         self._optimiser = Optimiser(
             orchestrator,
             {
-                name: IdlePolicy(p.idle_after_s or idle_after, p.reclaim_idle, p.evictable)
+                name: IdleRules(
+                    idle_after_s=p.idle_after_s or idle_after,
+                    reclaim=p.reclaim_idle,
+                    evictable=p.evictable,
+                    recent_uses=p.recent_uses,
+                    recent_within_s=p.recent_within_s,
+                )
                 for name, p in cfg.policies.items()
             },
             idle_after_s=idle_after,
+            policy=POLICIES[cfg.daemon.optimise_policy],
         )
         reaper = Reaper(orchestrator, components.liveness)
         self._tasks = [

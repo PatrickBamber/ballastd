@@ -6,9 +6,10 @@ step that reads the answer, either begins the ordinary verified stop or skips th
 So a workload used since the plan is never stopped. What remains is a request that arrives
 after the server answered and before the signal: ballastd is not in the path of requests.
 
-A lease is a claim on the memory, so a workload is reclaimed only if its policy says that
-its lease does not protect it while it is idle (``reclaim_idle``), and never if it is pinned
-(``evictable = false``).
+An idle workload is offered although somebody holds its lease: memory that nothing uses helps
+nobody. Two things hold it back: it is pinned, with ``reclaim_idle = false`` or
+``evictable = false``, or the :class:`~ballastd.idlepolicy.OptimisePolicy`
+says so, by default because it was used several times lately.
 """
 
 from __future__ import annotations
@@ -22,6 +23,12 @@ from typing import Final
 
 from ballastd.audit import audit
 from ballastd.errors import UnknownPlan
+from ballastd.idlepolicy import (
+    IdleRules,
+    IdleWorkload,
+    OptimisePolicy,
+    RecentUse,
+)
 from ballastd.lease import Lease
 from ballastd.lifecycle import WorkloadState
 from ballastd.metrics import MetricsSource, Reading, VllmReading, read_metrics
@@ -33,7 +40,6 @@ from ballastd.usage import Idle, InUse, Unknown, Use, UseTracker
 __all__ = [
     "Applied",
     "Candidate",
-    "IdlePolicy",
     "Kept",
     "OptimisePlan",
     "Optimiser",
@@ -47,13 +53,6 @@ _TIMEOUT_S: Final = 1.5
 _NS: Final = 1_000_000_000
 
 Reader = Callable[[MetricsSource, float], Reading | None]
-
-
-@dataclass(frozen=True, slots=True)
-class IdlePolicy:
-    idle_after_s: float
-    reclaim: bool = False
-    evictable: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,18 +132,20 @@ class Optimiser:
     def __init__(
         self,
         orchestrator: Orchestrator,
-        policies: Mapping[str, IdlePolicy],
+        rules: Mapping[str, IdleRules],
         *,
         idle_after_s: float,
+        policy: OptimisePolicy | None = None,
         read: Reader = read_metrics,
     ) -> None:
         self._orch = orchestrator
-        self._policies = dict(policies)
-        self._default = IdlePolicy(idle_after_s)
+        self._rules = dict(rules)
+        self._default = IdleRules(idle_after_s)
+        self._policy = RecentUse() if policy is None else policy
         self._read = read
         self._tracker = UseTracker()
         self._plans: OrderedDict[str, _Stored] = OrderedDict()
-        shortest = min(p.idle_after_s for p in (*policies.values(), self._default))
+        shortest = min(p.idle_after_s for p in (*rules.values(), self._default))
         self.interval_s = max(0.1, min(15.0, shortest / 4))
         """Between two readings of each server."""
 
@@ -172,14 +173,17 @@ class Optimiser:
         lately = self._orch.now_ns() - round((3 * self.interval_s + _TIMEOUT_S) * _NS)
         return self._use(lease, read_since_ns=lately)
 
-    def protection(self, workload_id: str) -> str | None:
-        """Why it stays even when idle; ``None`` if ``apply`` may stop it then."""
-        policy = self._policy(workload_id)
-        if not policy.evictable:
+    def protection(self, workload_id: str, idle: Idle) -> str | None:
+        """Why it stays although it is idle; ``None`` if ``apply`` may stop it."""
+        name, rules = self._configured(workload_id)
+        if not rules.evictable:
             return "idle, but pinned (evictable = false)"
-        if not policy.reclaim:
-            return "idle, but its lease protects it (reclaim_idle is not set)"
-        return None
+        if not rules.reclaim:
+            return "idle, but pinned (reclaim_idle = false)"
+        uses = self._tracker.uses(workload_id)
+        found = IdleWorkload(name, rules, self._orch.now_ns(), idle.since_ns, uses)
+        reason = self._policy.keep(found)
+        return None if reason is None else f"idle, but {reason}"
 
     def plan(self) -> OptimisePlan:
         """Names what is idle now. Changes nothing but the list of plans that can be applied."""
@@ -287,18 +291,17 @@ class Optimiser:
     def _lease(self, workload_id: str) -> Lease | None:
         return self._orch.store.get_lease_by_workload(workload_id)
 
-    def _policy(self, workload_id: str) -> IdlePolicy:
+    def _configured(self, workload_id: str) -> tuple[str, IdleRules]:
         record = self._orch.store.get_workload(workload_id)
-        return (
-            self._default if record is None else self._policies.get(record.spec_name, self._default)
-        )
+        name = "" if record is None else record.spec_name
+        return name, self._rules.get(name, self._default)
 
     def _use(self, lease: Lease, *, read_since_ns: int) -> Use:
         used = lease.last_renewed_at_ns or lease.armed_at_ns or lease.created_at_ns
         return self._tracker.use(
             lease.workload_id,
             lease_used_ns=used,
-            idle_after_ns=round(self._policy(lease.workload_id).idle_after_s * _NS),
+            idle_after_ns=round(self._configured(lease.workload_id)[1].idle_after_s * _NS),
             read_since_ns=read_since_ns,
         )
 
@@ -309,7 +312,7 @@ class Optimiser:
             case Unknown(reason):
                 return f"not known to be idle: {reason}"
             case Idle():
-                return self.protection(workload_id)
+                return self.protection(workload_id, use)
 
     def _drop_expired(self, now_ns: int) -> None:
         for plan_id in [p for p, stored in self._plans.items() if stored.expires_at_ns <= now_ns]:
