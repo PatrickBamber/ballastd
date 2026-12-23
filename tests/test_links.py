@@ -590,9 +590,10 @@ def test_a_directory_that_cannot_be_used_leaves_the_daemon_running(tmp_path: Pat
     asyncio.run(scenario())
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="asyncio there loses a socket accepted while it closes"
+)
 def test_the_listener_closes_at_once_although_connections_have_just_arrived(tmp_path: Path) -> None:
-    """On Windows asyncio itself loses a socket accepted while closing, until the daemon ends."""
-
     async def scenario() -> None:
         for _ in range(20):
             pair = Pair(tmp_path)
@@ -605,8 +606,7 @@ def test_the_listener_closes_at_once_although_connections_have_just_arrived(tmp_
                 await pair.target.close()
             for found in await asyncio.gather(*burst, return_exceptions=True):
                 if isinstance(found, tuple):
-                    if sys.platform != "win32":
-                        assert await _refused(found[0])
+                    assert await _refused(found[0])
                     found[1].close()
 
     asyncio.run(scenario())
