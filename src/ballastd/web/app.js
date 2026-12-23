@@ -1,3 +1,6 @@
+import { duration, gib, gibAvailable, h, patch } from "./dom.js";
+import { activityFacts, badge, graph, workloadCards } from "./visual.js";
+
 const TOKEN_KEY = "ballastd.token";
 const OWNER = "web-ui";
 const POLL_MS = 3000;
@@ -11,7 +14,8 @@ const state = {
   issued: 0,
   applied: 0,
   locked: false,
-  readOnly: false,
+  about: null,
+  activity: null,
   offline: null,
   data: null,
   receivedAt: 0,
@@ -64,80 +68,20 @@ function openSession() {
   };
 }
 
+const READ_ONLY =
+  "Your token is read-only. To use the controls, press Clear Token and enter a control token " +
+  "(one with the mutate scope).";
+
+const readOnly = () => state.about?.access === "read";
+
 const segment = (value) => encodeURIComponent(value);
 
 function explain(error) {
-  if (error.lacksScope) {
-    return (
-      "Not allowed: your token is read-only. This action needs a token with the mutate scope. " +
-      "Press Clear Token and enter a mutate token."
-    );
+  if (error.lacksScope) return `Not allowed. ${READ_ONLY}`;
+  if (error.status === 403 && /^origin/.test(error.message)) {
+    return `Not allowed: ${error.message}\nThe origin of this page is ${location.origin}`;
   }
   return error.message;
-}
-
-function h(tag, props, ...children) {
-  const element = document.createElement(tag);
-  for (const [name, value] of Object.entries(props ?? {})) {
-    if (value === true) element.setAttribute(name, "");
-    else if (value !== false && value != null) element.setAttribute(name, value);
-  }
-  element.append(...children.flat().filter((child) => child != null && child !== false));
-  return element;
-}
-
-function sync(current, next) {
-  if (current.nodeType === Node.TEXT_NODE) {
-    if (current.nodeValue !== next.nodeValue) current.nodeValue = next.nodeValue;
-    return;
-  }
-  for (const { name } of [...current.attributes]) {
-    if (name !== "style" && !next.hasAttribute(name)) current.removeAttribute(name);
-  }
-  for (const { name, value } of next.attributes) {
-    if (current.getAttribute(name) !== value) current.setAttribute(name, value);
-  }
-  patch(current, [...next.childNodes]);
-}
-
-function patch(parent, children) {
-  const keyed = new Map();
-  for (const child of parent.children) {
-    if (child.dataset.key) keyed.set(child.dataset.key, child);
-  }
-  let cursor = parent.firstChild;
-  for (const next of children) {
-    const key = next.dataset?.key;
-    const match = key ? keyed.get(key) : cursor?.dataset?.key ? null : cursor;
-    if (match?.nodeName !== next.nodeName) {
-      parent.insertBefore(next, cursor);
-      continue;
-    }
-    if (match === cursor) cursor = cursor.nextSibling;
-    else parent.insertBefore(match, cursor);
-    sync(match, next);
-  }
-  while (cursor) {
-    const after = cursor.nextSibling;
-    cursor.remove();
-    cursor = after;
-  }
-}
-
-function gib(bytes, round = Math.round) {
-  if (bytes == null) return "unknown";
-  const hundredths = round((bytes * 100) / GIB);
-  const text = `${(Math.abs(hundredths) / 100).toFixed(2)} GiB`;
-  return hundredths < 0 ? `\u2212${text}` : text;
-}
-
-const gibAvailable = (bytes) => gib(bytes, Math.floor);
-
-function duration(seconds) {
-  const s = Math.max(0, Math.round(seconds));
-  if (s < 60) return `${s} s`;
-  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
-  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
 }
 
 const elapsed = () => (performance.now() - state.receivedAt) / 1000;
@@ -159,8 +103,8 @@ function button(action, id, label, { tone = "", disabled = false, title = null }
       "data-key": key,
       "data-action": action,
       "data-id": id,
-      disabled: disabled || busy,
-      title,
+      disabled: disabled || busy || readOnly(),
+      title: readOnly() ? READ_ONLY : title,
     },
     busy ? "Working\u2026" : label,
   );
@@ -247,12 +191,7 @@ function poolCard(pool, status) {
         gibAvailable,
       ),
       figure("Reservation debt (held)", pool.reservation_debt_bytes, "Reserved, not used yet"),
-      figure(
-        "Admission bound",
-        pool.admissible_bytes,
-        "Largest start that fits now",
-        gibAvailable,
-      ),
+      figure("Admission bound", pool.admissible_bytes, "Largest start that fits now", gibAvailable),
     ),
     measured &&
       h(
@@ -302,20 +241,44 @@ function memoryCell(charges, amounts, missing = "\u2013") {
   );
 }
 
-function idleRow(profile) {
+const START_TIP =
+  "Checks that it fits, then starts it. Asks first if something has to stop for it.";
+const STOP_TIP = "Releases its lease and gives it time to finish cleanly.";
+const EVICT_TIP =
+  "Stops it now to free its memory, whoever holds it. It still gets its configured grace period.";
+
+const startButton = (profile, label = "Start workload") =>
+  button("start", profile.name, label, { title: START_TIP });
+
+function activeButtons(workload, profile, first) {
+  const id = workload.workload_id;
+  const ending = workload.state === "stopping";
+  return [
+    first && profile ? startButton(profile, "Start another") : null,
+    button("stop", id, "Stop (graceful)", {
+      disabled: workload.lease_id == null || ending,
+      title: ending ? "It is already stopping." : STOP_TIP,
+    }),
+    button("evict", id, "Evict (free memory now)", {
+      tone: "danger",
+      disabled: ending,
+      title: ending ? "It is already stopping." : EVICT_TIP,
+    }),
+  ];
+}
+
+function idleRow(profile, ending) {
   return h(
     "tr",
     { "data-key": `profile:${profile.name}` },
     h("td", null, h("div", null, profile.name)),
-    h("td", null, h("span", { class: "state", "data-state": "idle" }, "Not running")),
+    h("td", null, badge(null, ending)),
     h("td", null, profile.driver),
     memoryCell(profile.charges, profile.charges),
     memoryCell(profile.charges, {}),
-    h("td", null, h("div", { class: "actions" }, button("start", profile.name, "Start"))),
+    h("td", null, h("div", { class: "actions" }, startButton(profile))),
   );
 }
-
-const capitalize = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
 function activeRow(workload, profile, first) {
   const id = workload.workload_id;
@@ -332,37 +295,22 @@ function activeRow(workload, profile, first) {
     h(
       "td",
       null,
-      h("span", { class: "state", "data-state": workload.state }, capitalize(workload.state)),
+      badge(workload),
       workload.readiness ? h("div", { class: "soft" }, workload.readiness) : null,
     ),
     h("td", null, profile?.driver ?? "Profile removed"),
     memoryCell(workload.charges, workload.charges),
     memoryCell(workload.charges, workload.usage, "Not measured"),
-    h(
-      "td",
-      null,
-      h(
-        "div",
-        { class: "actions" },
-        first && profile ? button("start", profile.name, "Start another") : null,
-        button("stop", id, "Stop", {
-          disabled: workload.lease_id == null,
-          title: "Release the lease and stop it normally",
-        }),
-        button("evict", id, "Evict", {
-          tone: "danger",
-          title: "Stop it as the operator, whoever holds it",
-        }),
-      ),
-    ),
+    h("td", null, h("div", { class: "actions" }, activeButtons(workload, profile, first))),
   );
 }
 
 function workloadRows({ status, profiles }) {
   const byName = new Map(profiles.map((profile) => [profile.name, profile]));
+  const endings = new Map(status.endings.map((ending) => [ending.spec_name, ending]));
   const rows = profiles.flatMap((profile) => {
     const active = status.workloads.filter((w) => w.spec_name === profile.name);
-    if (!active.length) return [idleRow(profile)];
+    if (!active.length) return [idleRow(profile, endings.get(profile.name))];
     return active.map((workload, index) => activeRow(workload, profile, index === 0));
   });
   const orphans = status.workloads.filter((w) => !byName.has(w.spec_name));
@@ -459,19 +407,50 @@ function alerts({ status, ready }) {
   return found;
 }
 
-function renderFacts(status) {
-  const token = sessionStorage.getItem(TOKEN_KEY);
-  const access = !token ? "No token used" : state.readOnly ? "Read-only token" : "Token set";
-  const facts = [
-    ["Version", status.version],
-    ["Host", status.host_os ?? "unknown"],
+const DRAIN_TIP =
+  "Stops every leased workload and releases every reservation, in every pool. New work is " +
+  "refused until that is done, and accepted again afterwards.";
+
+const ACCESS = {
+  open: "No tokens configured",
+  read: "Read-only token",
+  control: "Control token",
+};
+
+const facts = (pairs) =>
+  pairs
+    .filter(([, value]) => value != null)
+    .map(([name, value]) =>
+      h("div", { "data-key": name }, h("dt", null, name), h("dd", null, value)),
+    );
+
+function aboutFacts({ status }, about) {
+  return facts([
+    ["Version", about.version],
+    ["Build", about.commit],
+    ["Host", about.host_os],
     ["Memory", topologyName(status.pools)],
-    ["Driver", status.driver],
-    ["Access", access],
-  ];
-  return facts.map(([name, value]) =>
-    h("div", { "data-key": name }, h("dt", null, name), h("dd", null, value)),
+    ["Driver", about.driver],
+    ["Access", ACCESS[about.access]],
+  ]);
+}
+
+function health({ status, ready }) {
+  if (state.offline || !ready.ready) return "red";
+  const low = status.pools.some(
+    ({ headroom_bytes: left, capacity_bytes: size }) => left == null || !size || left / size < 0.1,
   );
+  return low ? "amber" : "green";
+}
+
+const HEALTH_TEXT = { green: "Healthy", amber: "Low on memory", red: "Not healthy" };
+
+function renderLogo(colour) {
+  const source = `ui/assets/status-${colour}.png`;
+  if ($("logo").getAttribute("src") === source) return;
+  $("logo").setAttribute("src", source);
+  $("logo").setAttribute("alt", HEALTH_TEXT[colour]);
+  $("favicon").setAttribute("href", source);
 }
 
 function connection() {
@@ -492,13 +471,28 @@ function render() {
   $("main").classList.toggle("stale", state.offline != null);
   $("clear-token").hidden = sessionStorage.getItem(TOKEN_KEY) == null;
   if (!data) {
-    for (const id of ["facts", "alerts", "pools", "workloads", "leases", "reservations"]) {
+    renderLogo(state.offline ? "red" : "amber");
+    for (const id of [
+      "alerts",
+      "pools",
+      "activity",
+      "cards",
+      "graph",
+      "workloads",
+      "leases",
+      "reservations",
+      "about-facts",
+    ]) {
       patch($(id), []);
     }
     return;
   }
-  const { status } = data;
-  patch($("facts"), renderFacts(status));
+  const { status, profiles } = data;
+  const { about, activity } = state;
+  renderLogo(health(data));
+  $("read-only").hidden = !readOnly();
+  $("read-only").textContent = READ_ONLY;
+  patch($("about-facts"), about ? aboutFacts(data, about) : []);
   patch($("alerts"), alerts(data));
   patch(
     $("pools"),
@@ -507,6 +501,12 @@ function render() {
   for (const part of $("pools").querySelectorAll("[data-share]")) {
     part.style.flexGrow = part.dataset.share;
   }
+  patch($("activity"), activityFacts(activity?.host));
+  patch($("cards"), workloadCards(status, profiles, activity, { startButton, activeButtons }));
+  for (const fill of $("cards").querySelectorAll("[data-fill]")) {
+    fill.style.width = `${fill.dataset.fill}%`;
+  }
+  patch($("graph"), graph(status, profiles));
   patch($("workloads"), workloadRows(data));
   patch(
     $("leases"),
@@ -522,8 +522,14 @@ function render() {
     $("reserve-pool"),
     status.pools.map(({ pool }) => h("option", { value: pool, "data-key": pool }, pool)),
   );
-  $("reserve-submit").disabled = state.pending.has("reserve");
-  $("drain").disabled = state.pending.has("drain");
+  $("reserve-submit").disabled = readOnly() || state.pending.has("reserve");
+  $("reserve-submit").title = readOnly() ? READ_ONLY : "";
+  const pools = status.pools.length > 1 ? "all pools" : "pool";
+  $("drain").textContent = state.pending.has("drain")
+    ? "Draining\u2026"
+    : `Drain ${pools} (stop new work)`;
+  $("drain").disabled = readOnly() || state.pending.has("drain");
+  $("drain").title = readOnly() ? READ_ONLY : DRAIN_TIP;
 }
 
 function notify(level, text) {
@@ -539,13 +545,15 @@ function endSession({ locked, message = "" }) {
   state.session += 1;
   state.pending = new Set();
   state.locked = locked;
-  state.readOnly = false;
+  state.about = null;
+  state.activity = null;
   state.offline = null;
   state.data = null;
   sessionStorage.removeItem(TOKEN_KEY);
   $("token").value = "";
   $("login-error").textContent = message;
   if ($("confirm").open) $("confirm").close();
+  if ($("about").open) $("about").close();
   $("notices").replaceChildren();
   render();
   if (locked) $("token").focus();
@@ -556,19 +564,29 @@ function rejectToken() {
   endSession({ locked: true, message: hadToken ? "The daemon did not accept this token." : "" });
 }
 
+async function refreshActivity(api) {
+  const { session } = state;
+  const activity = await api("GET", "activity").catch(() => null);
+  if (session === state.session) state.activity = activity;
+}
+
 async function refresh() {
   const { session } = state;
   const issued = ++state.issued;
   const api = openSession();
   let data = null;
+  let about = null;
   let failure = null;
   try {
-    const [status, profiles, ready] = await Promise.all([
+    refreshActivity(api);
+    const [status, profiles, ready, found] = await Promise.all([
       api("GET", "status"),
       api("GET", "profiles"),
       api("GET", "ready", undefined, { alsoAccept: 503 }),
+      state.about ?? api("GET", "about"),
     ]);
     data = { status, profiles, ready };
+    about = found;
   } catch (error) {
     failure = error;
   }
@@ -580,6 +598,7 @@ async function refresh() {
   }
   if (data) {
     state.data = data;
+    state.about = about;
     state.receivedAt = performance.now();
   }
   if (failure && !state.offline) notify("error", explain(failure));
@@ -622,7 +641,7 @@ async function perform(key, work) {
     if (session === state.session) {
       if (error.status === 401) rejectToken();
       else {
-        if (error.lacksScope) state.readOnly = true;
+        if (error.lacksScope) state.about = null;
         notify("error", explain(error));
       }
     }
@@ -640,8 +659,20 @@ const findReservation = (id) =>
 
 const describe = (id) => {
   const workload = findWorkload(id);
-  return workload ? `${id}, held by ${workload.owner}` : id;
+  if (!workload) return id;
+  const users = workload.dependants;
+  return `${id}, held by ${workload.owner}${users.length ? `, used by ${users.join(", ")}` : ""}`;
 };
+
+const DEPENDANTS = " Something else depends on it and may stop working:";
+
+const dependants = (workload) => ({
+  warning: workload.dependants.length ? DEPENDANTS : "",
+  items: workload.dependants.map((id) => {
+    const user = findWorkload(id);
+    return user ? `${id}, held by ${user.owner}` : id;
+  }),
+});
 
 async function approveStart(name, plan, changed) {
   const running = state.data?.status.workloads.some((w) => w.spec_name === name);
@@ -685,16 +716,20 @@ const actions = {
   async start(api, name) {
     const result = await startApproved(api, name);
     if (!result) return null;
-    const stopped = result.evicted.length ? ` Stopped to make room: ${result.evicted.join(", ")}.` : "";
+    const stopped = result.evicted.length
+      ? ` Stopped to make room: ${result.evicted.join(", ")}.`
+      : "";
     return `Started ${result.workload_id}. The lease is held by ${OWNER}.${stopped}`;
   },
 
   async stop(api, id) {
     const workload = findWorkload(id);
     if (!workload?.lease_id) return null;
+    const { warning, items } = dependants(workload);
     const approved = await confirmAction({
       title: `Stop ${workload.spec_name}?`,
-      text: `This releases the lease held by ${workload.owner} and stops ${id}.`,
+      text: `This releases the lease held by ${workload.owner} and stops ${id}.${warning}`,
+      items,
       action: "Stop workload",
     });
     if (!approved) return null;
@@ -709,11 +744,14 @@ const actions = {
     if (!workload) return null;
     const profile = state.data.profiles.find((p) => p.name === workload.spec_name);
     const pinned = profile?.evictable === false;
+    const { warning, items } = dependants(workload);
     const approved = await confirmAction({
       title: `Evict ${workload.spec_name}?`,
       text:
         `This stops ${id} as the operator. ${workload.owner} loses its lease without being asked.` +
-        (pinned ? " It is configured never to be evicted automatically." : ""),
+        (pinned ? " It is configured never to be evicted automatically." : "") +
+        warning,
+      items,
       action: "Evict workload",
     });
     if (!approved) return null;
@@ -731,9 +769,12 @@ const actions = {
   async release(api, id) {
     const lease = findLease(id);
     if (!lease) return null;
+    const workload = findWorkload(lease.workload_id);
+    const { warning, items } = workload ? dependants(workload) : { warning: "", items: [] };
     const approved = await confirmAction({
       title: "Release this lease?",
-      text: `${lease.owner} loses ${id}, and ${lease.workload_id} stops.`,
+      text: `${lease.owner} loses ${id}, and ${lease.workload_id} stops.${warning}`,
+      items,
       action: "Release and stop",
     });
     if (!approved) return null;
@@ -759,8 +800,10 @@ const actions = {
   async drain(api) {
     const { leases, reservations } = state.data.status;
     const approved = await confirmAction({
-      title: "Drain everything?",
-      text: "This stops every leased workload and releases every reservation, whoever holds them:",
+      title: `Drain ${state.data.status.pools.length > 1 ? "all pools" : "the pool"}?`,
+      text:
+        "This stops every leased workload and releases every reservation, whoever holds them. " +
+        "New work is refused until that is done:",
       items: [`Leases: ${leases.length}`, `Reservations: ${reservations.length}`],
       action: "Drain everything",
     });
@@ -800,6 +843,9 @@ $("main").addEventListener("click", (event) => {
   perform(key, (api) => actions[action](api, id));
 });
 
+$("about-open").addEventListener("click", () => $("about").showModal());
+$("about-close").addEventListener("click", () => $("about").close());
+
 $("drain").addEventListener("click", () => perform("drain", actions.drain));
 
 $("reserve-form").addEventListener("submit", async (event) => {
@@ -827,7 +873,8 @@ $("login-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const token = $("token").value.trim();
   if (!/^[\x20-\x7e]{16,}$/.test(token)) {
-    $("login-error").textContent = "Tokens are at least 16 plain characters. Check what you pasted.";
+    $("login-error").textContent =
+      "Tokens are at least 16 plain characters. Check what you pasted.";
     return;
   }
   sessionStorage.setItem(TOKEN_KEY, token);

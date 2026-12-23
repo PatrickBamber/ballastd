@@ -43,6 +43,7 @@ argv = ["/demo/whisper"]
 
 [[workloads]]
 name = "document-index"
+depends_on = ["llama-3.1-8b"]
 charges = { host = "8GiB" }
 [workloads.launch]
 argv = ["/demo/index"]

@@ -10,6 +10,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BeforeValidator, Field, StrictStr, field_validator, model_validator
 
 from ballastd.hostos import is_windows
+from ballastd.metrics import MetricsSource
 from ballastd.readiness import ReadinessProbe
 from ballastd.strict import (
     ByteCount,
@@ -191,6 +192,11 @@ class WorkloadSpec(StrictModel):
     """Optional HTTP/TCP probe (``[workloads.readiness]``): the workload stays
     ``starting`` until it passes, and fails at ``startup_timeout_s`` if it never does.
     Without one, a launched process that stays alive is ``running`` at once."""
+    depends_on: Annotated[tuple[Identifier, ...], BeforeValidator(require_sequence)] = ()
+    """Names of workloads this one uses. For people only: shown as a graph, and named in a
+    warning before one of them is stopped. Nothing is started, stopped or kept because of it."""
+    metrics: MetricsSource | None = None
+    """Optional: where the web GUI reads live figures (``[workloads.metrics]``)."""
 
     @model_validator(mode="before")
     @classmethod

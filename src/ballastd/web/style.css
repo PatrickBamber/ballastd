@@ -31,7 +31,11 @@ body {
   margin: 0;
   background: var(--page);
   color: var(--ink);
-  font: 0.875rem/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  font:
+    0.875rem/1.45 system-ui,
+    -apple-system,
+    "Segoe UI",
+    sans-serif;
 }
 
 h1,
@@ -45,7 +49,18 @@ ul {
 }
 
 h1 {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
   font: 600 1.0625rem/1.2 var(--mono);
+}
+
+.logo {
+  display: block;
+}
+
+a {
+  color: #84b9f3;
 }
 
 h2 {
@@ -181,8 +196,13 @@ input[type="checkbox"] {
   background: var(--warning);
 }
 
-.connection[data-state="offline"]::before {
+.connection[data-state="offline"]::before,
+.state[data-state="failed"]::before {
   background: var(--critical);
+}
+
+.state[data-state="evicted"]::before {
+  background: var(--promised);
 }
 
 .connection[data-state="offline"] {
@@ -202,6 +222,8 @@ main > * {
 }
 
 main.stale .pools,
+main.stale .cards,
+main.stale .graph,
 main.stale tbody {
   opacity: 0.55;
 }
@@ -216,6 +238,8 @@ main.stale tbody {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.375rem 1.5rem;
   min-height: 2.75rem;
   padding: 0.375rem 1rem;
   border-bottom: 1px solid var(--line);
@@ -237,6 +261,10 @@ main.stale tbody {
   border-radius: 4px;
   background: var(--raised);
   overflow-wrap: anywhere;
+}
+
+.alert[data-level="info"] {
+  border-color: var(--used);
 }
 
 .alert[data-level="critical"],
@@ -334,6 +362,7 @@ main.stale tbody {
 .segment {
   flex: 0 1 0;
   min-width: 2px;
+  transition: flex-grow 0.6s ease;
 }
 
 .part-used {
@@ -412,6 +441,273 @@ tbody tr {
   text-align: right;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 23rem), 1fr));
+  gap: 0.75rem;
+  padding: 1rem;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  padding: 0.875rem;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--floor);
+  border-radius: 6px;
+  background: var(--raised);
+  animation: arrive 0.4s ease;
+  transition:
+    border-color 0.4s ease,
+    opacity 0.4s ease;
+}
+
+.card[data-state="idle"],
+.card[data-state="stopped"],
+.card[data-state="evicted"] {
+  background: none;
+}
+
+.card[data-state="running"] {
+  border-left-color: var(--good);
+}
+
+.card[data-state="reserved"],
+.card[data-state="starting"] {
+  border-left-color: var(--warning);
+}
+
+.card[data-state="stopping"] {
+  border-left-color: var(--warning);
+  opacity: 0.7;
+}
+
+.card[data-state="evicted"] {
+  border-left-color: var(--promised);
+  animation: leave 0.6s ease;
+}
+
+.card[data-state="failed"] {
+  border-left-color: var(--critical);
+}
+
+.card[data-state="reserved"] .state::before,
+.card[data-state="starting"] .state::before,
+.card[data-state="stopping"] .state::before {
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.card h3 {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.card .actions {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  margin-top: auto;
+}
+
+.meters {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.meter {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 0.25rem;
+}
+
+.track {
+  grid-column: 1 / -1;
+  height: 0.5rem;
+  border-radius: 3px;
+  background: var(--page);
+  overflow: hidden;
+}
+
+.fill {
+  width: 0;
+  height: 100%;
+  background: var(--used);
+  transform-origin: left;
+  animation: grow 0.6s ease;
+  transition: width 0.6s ease;
+}
+
+.live dd {
+  font-variant-numeric: tabular-nums;
+}
+
+.graph {
+  padding: 0.75rem 1rem;
+}
+
+.graph svg {
+  display: block;
+  width: 100%;
+  min-width: 42rem;
+  max-width: 68rem;
+  margin: 0 auto;
+}
+
+.graph text {
+  fill: var(--ink);
+  font: 12px var(--mono);
+}
+
+.graph .node-detail,
+.graph .column {
+  fill: var(--ink-soft);
+  font:
+    11px system-ui,
+    -apple-system,
+    "Segoe UI",
+    sans-serif;
+}
+
+.node {
+  animation: appear 0.4s ease;
+}
+
+.node rect {
+  fill: var(--raised);
+  stroke: var(--line-strong);
+  transition: stroke 0.4s ease;
+}
+
+.node[data-state="running"] rect {
+  stroke: var(--good);
+}
+
+.node[data-state="reserved"] rect,
+.node[data-state="starting"] rect,
+.node[data-state="stopping"] rect {
+  stroke: var(--warning);
+}
+
+.node[data-state="reservation"] rect {
+  stroke: var(--held);
+}
+
+.node[data-state="idle"] rect {
+  stroke-dasharray: 4 3;
+}
+
+.edge {
+  fill: none;
+  animation: appear 0.6s ease;
+  transition: stroke-width 0.6s ease;
+}
+
+.edge-lease {
+  stroke: var(--ink-soft);
+}
+
+.edge-memory {
+  stroke: var(--used);
+  opacity: 0.75;
+}
+
+.edge-depends {
+  stroke: var(--promised);
+  stroke-dasharray: 5 3;
+}
+
+.arrow {
+  fill: var(--promised);
+}
+
+.line {
+  width: 1.25rem;
+  border-top: 2px solid var(--ink-soft);
+}
+
+.line-memory {
+  border-top: 4px solid var(--used);
+}
+
+.line-depends {
+  border-top: 2px dashed var(--promised);
+}
+
+.about-facts {
+  display: grid;
+  gap: 0.375rem;
+}
+
+.about-facts dt {
+  min-width: 5rem;
+}
+
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem 1.25rem;
+  list-style: none;
+}
+
+dialog .links {
+  padding: 0;
+}
+
+.settings {
+  display: grid;
+  gap: 0.5rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--line);
+}
+
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: translateY(0.5rem);
+  }
+}
+
+@keyframes leave {
+  from {
+    opacity: 0.4;
+    transform: scale(0.97);
+  }
+}
+
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 
 .actions-head {
@@ -524,9 +820,9 @@ dialog ul {
     grid-template-columns: 2fr 3fr;
   }
 
+  main > .alert,
   main > .alerts,
-  main > .panel:nth-of-type(1),
-  main > .panel:nth-of-type(2) {
+  main > .panel:not(:nth-last-of-type(-n + 2)) {
     grid-column: 1 / -1;
   }
 
