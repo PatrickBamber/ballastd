@@ -23,12 +23,19 @@ __all__ = [
     "Status",
     "Use",
     "Workload",
+    "gib",
 ]
 
 LOW_HEADROOM_PERCENT = 10
 
 _Bytes = Annotated[int, Field(ge=0, lt=2**63)]
 _SignedBytes = Annotated[int, Field(gt=-(2**63), lt=2**63)]
+
+
+def gib(amount: int) -> str:
+    """Short on purpose: a menu that changes with every sweep is hard to use."""
+    value = amount / 2**30
+    return f"{value:.0f} GiB" if abs(value) >= 10 else f"{value:.1f} GiB"
 
 
 class Health(StrEnum):
@@ -91,6 +98,7 @@ class Reservation(_Reply):
 
 
 class Status(_Reply):
+    display_name: str | None = None
     version: str
     pools: list[Pool]
     workloads: list[Workload]
@@ -156,6 +164,11 @@ class Snapshot:
     @staticmethod
     def _judge(status: Status, readiness: Readiness) -> tuple[Health, str]:
         name = f"ballastd {status.version}"
+        if status.display_name:
+            name = f"ballastd on {status.display_name}"
+            capacities = [p.capacity_bytes for p in status.pools if p.capacity_bytes is not None]
+            if capacities and len(capacities) == len(status.pools):
+                name += f" ({gib(sum(capacities))} total)"
         if not readiness.ready:
             failing = sorted(check for check, found in readiness.checks.items() if not found.ok)
             detail = f" ({', '.join(failing).replace('_', ' ')})" if failing else ""
