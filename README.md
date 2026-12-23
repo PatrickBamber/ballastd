@@ -358,6 +358,12 @@ hosts, and it refreshes every 3 seconds while its tab is visible.
 - **Workloads** has a card for each with its state (Running, Starting, Stopping, Evicted, Failed),
   its share of the pool and its controls. **Who uses what** draws who holds which workload,
   which pool it takes memory from, and what it depends on. The tables below have every detail.
+- **Details.** Click a workload's card or its box in the graph (or press Enter on it). A drawer shows
+  its reserved, current and highest memory with their course, whether it is in use, who holds it and
+  until when, how long it runs, what happened to it, its dependencies and its command, and what
+  its model server reports. A server without `[workloads.metrics]`, such as speech, has no such section.
+  The course and the events are kept in memory (half an hour, the last 32 events) and start again when
+  ballastd restarts. What looks like a secret in a command is shown as `[hidden]`.
 - **Live figures** are real or absent. CPU and network of the host are shown on Linux. A
   workload shows what its model server reports, if you say where:
 
@@ -370,7 +376,10 @@ hosts, and it refreshes every 3 seconds while its tab is visible.
   url = "http://127.0.0.1:8000"     # loopback only, without /metrics
   ```
 
-  No key is sent, so a server that wants one for `/metrics` shows nothing.
+  If the server asks for a key on `/metrics`, add `api_key_env = "VLLM_API_KEY"`, the name of a
+  variable in the daemon's environment. It is sent to that address only. Do not put it into
+  `ballastd.env`, which may hold nothing but ballastd's own tokens: with systemd, use a second
+  `EnvironmentFile=` in `systemctl --user edit ballastd`.
   `depends_on` is only information: nothing is started or stopped because of it, but the page
   and the tray say what depends on a workload before they stop it.
 - **Optimise** shows which idle workloads could be evicted and what that frees, and evicts them

@@ -111,6 +111,7 @@ from ballastd.errors import (
     UnknownLease,
     UnknownWorkload,
 )
+from ballastd.history import WorkloadHistory
 from ballastd.lease import (
     Lease,
     ProcessIdentity,
@@ -447,6 +448,8 @@ class Orchestrator:
         self._inconsistent: str | None = None
         self._end_reasons: dict[str, tuple[str | None, bool]] = {}
         self._endings: dict[str, Ending] = {}
+        self.history = WorkloadHistory()
+        """For people only: no decision reads it."""
 
     # -- read side (never waits) ------------------------------------------------------
 
@@ -554,6 +557,13 @@ class Orchestrator:
         record = self._store.get_workload(wid)
         if record is not None and fields.get("launched") is not False:
             self._note_ending(event, record, fields.get("reason"))
+        reason = fields.get("reason")
+        self.history.happened(
+            wid,
+            event.removeprefix("workload."),
+            None if reason is None else str(reason),
+            self.now_ns(),
+        )
         base: dict[str, AuditValue] = {"workload_id": wid}
         if record is not None:
             base |= {

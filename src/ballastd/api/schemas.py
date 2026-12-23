@@ -322,6 +322,42 @@ class WorkloadSummary(StrictModel):
     """Only while it runs."""
 
 
+Age = Annotated[float, Strict(), Field(ge=0)]
+
+
+class MemorySampleView(StrictModel):
+    age_s: Age
+    usage: FrozenMap[Identifier, ByteCount]
+
+
+class RateSampleView(StrictModel):
+    age_s: Age
+    tokens_per_s: Age
+    """Generated tokens, on average since the reading before."""
+
+
+class WorkloadEventView(StrictModel):
+    age_s: Age
+    event: StrictStr
+    """An audit event without its ``workload.``, such as ``ready`` or ``stopping``."""
+    reason: StrictStr | None = None
+
+
+class WorkloadDetail(StrictModel):
+    """``GET /workloads/{id}``: what ballastd saw of one workload since the daemon started.
+
+    Kept in memory only and bounded, for people. Samples and events are oldest first."""
+
+    workload: WorkloadSummary
+    running_for_s: Age | None = None
+    """Since it was ready. Only while it runs."""
+    peak: FrozenMap[Identifier, ByteCount]
+    """The most measured per memory domain; without what was not measured."""
+    memory: tuple[MemorySampleView, ...]
+    rates: tuple[RateSampleView, ...]
+    events: tuple[WorkloadEventView, ...]
+
+
 class EndingView(StrictModel):
     """How the last workload of a profile ended, since the daemon started."""
 
@@ -599,6 +635,9 @@ class WorkloadActivityView(StrictModel):
     source: Literal["vllm", "ollama"]
     generated_tokens_per_s: StrictFloat | None = None
     prompt_tokens_per_s: StrictFloat | None = None
+    generated_tokens: StrictFloat | None = None
+    """Since its server started."""
+    prompt_tokens: StrictFloat | None = None
     requests_running: StrictFloat | None = None
     requests_waiting: StrictFloat | None = None
     kv_cache_percent: StrictFloat | None = None
@@ -625,6 +664,7 @@ class ProfileView(StrictModel):
     driver: WorkloadDriver = "process"
     charges: FrozenMap[Identifier, ByteCount]
     argv: tuple[StrictStr, ...]
+    """The command. Values that look like secrets are replaced (:mod:`ballastd.masking`)."""
     startup_timeout_s: PositiveSeconds
     stop_grace_s: PositiveSeconds
     ttl_s: PositiveSeconds | None

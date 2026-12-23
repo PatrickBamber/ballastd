@@ -46,7 +46,7 @@ address but `127.0.0.1`.
 | --- | --- | --- |
 | 1 | Open the tray menu | **Green.** Headroom of two pools, three workloads, the largest model |
 | 2 | Open "Workloads" and "Leases" | Who holds what |
-| 3 | "Open dashboard" | The same in the browser: cards, and a graph in which `document-index` depends on `llama-3.1-8b` |
+| 3 | "Open dashboard" | The same in the browser: cards, and a graph in which `document-index` depends on `llama-3.1-8b`. Click a card for its details |
 | 4 | In the browser, "Start workload" on `flux-schnell` | **Amber**: 8% of `vram` left. The icon follows within 5 seconds |
 | 5 | In the tray, `flux-schnell`, "Evict…", then Cancel | Nothing happens without a confirmation |
 | 6 | The same, and confirm | Green again. Its card says "Evicted" |

@@ -1,4 +1,5 @@
 import { forget, icon, readAt, record, sparkline } from "./charts.js";
+import { detailView, recordDetail, subject } from "./detail.js";
 import { duration, gib, gibAvailable, h, patch } from "./dom.js";
 import {
   activityTiles,
@@ -32,6 +33,7 @@ const state = {
   about: null,
   activity: null,
   offline: null,
+  detail: null,
   data: null,
   receivedAt: 0,
   pending: new Set(),
@@ -554,6 +556,7 @@ function render() {
   }
   $("main").classList.toggle("stale", state.offline != null);
   $("clear-token").hidden = sessionStorage.getItem(TOKEN_KEY) == null;
+  renderDetail();
   if (!data) {
     renderLogo(state.offline ? "red" : "amber");
     for (const id of [
@@ -606,9 +609,7 @@ function render() {
     $("cards"),
     workloadCards(status, profiles, activity, { startButton, activeButtons: endButtons }),
   );
-  for (const fill of $("cards").querySelectorAll("[data-fill]")) {
-    fill.style.width = `${fill.dataset.fill}%`;
-  }
+  widen($("cards"));
   patch($("graph"), graph(status, profiles, { focus: state.focus, compact: phone.matches }));
   patch($("workloads"), workloadRows(data));
   patch(
@@ -649,6 +650,51 @@ function render() {
   $("drain").title = readOnly() ? READ_ONLY : DRAIN_TIP;
 }
 
+const widen = (area) => {
+  for (const fill of area.querySelectorAll("[data-fill]")) {
+    fill.style.width = `${fill.dataset.fill}%`;
+  }
+};
+
+function renderDetail() {
+  const { data, detail, activity } = state;
+  if (!data || !detail) return;
+  setText($("detail-title"), detail.name);
+  const view = detailView(data, detail, {
+    found: detail.found,
+    activity,
+    later: detail.found ? (performance.now() - detail.receivedAt) / 1000 : 0,
+    expiry: (lease) => expiry(lease.expires_in_s),
+    buttons: (workload, profile) =>
+      workload ? endButtons(workload) : profile ? [startButton(profile)] : [],
+    hint: readOnly() ? READ_ONLY : null,
+  });
+  patch($("detail-body"), view);
+  widen($("detail-body"));
+}
+
+async function refreshDetail(api) {
+  const { detail, data } = state;
+  const { id } = detail && data ? subject(data, detail) : {};
+  if (!id) return;
+  const found = await api("GET", `workloads/${segment(id)}`).catch(() => null);
+  if (!found || state.detail !== detail) return;
+  detail.found = found;
+  detail.receivedAt = performance.now();
+  recordDetail(found, detail.receivedAt);
+  renderDetail();
+}
+
+function openDetail(event) {
+  const target = event.target.closest("[data-open]");
+  if (!target || event.target.closest("[data-action]")) return;
+  state.detail = { name: target.dataset.open, id: target.dataset.workload ?? null, found: null };
+  $("detail-body").replaceChildren();
+  renderDetail();
+  $("detail").showModal();
+  refreshDetail(openSession());
+}
+
 function notify(level, text) {
   const dismiss = h("button", { type: "button" }, "Dismiss");
   const notice = h("div", { class: "notice", "data-level": level }, h("span", null, text), dismiss);
@@ -676,6 +722,8 @@ function endSession({ locked, message = "" }) {
   $("login-error").textContent = message;
   if ($("confirm").open) $("confirm").close();
   if ($("about").open) $("about").close();
+  state.detail = null;
+  if ($("detail").open) $("detail").close();
   $("notices").replaceChildren();
   render();
   if (locked) $("token").focus();
@@ -738,6 +786,7 @@ async function refresh() {
   }
   state.offline = failure;
   render();
+  if (data) refreshDetail(api);
 }
 
 async function poll() {
@@ -1073,15 +1122,30 @@ const actions = {
   },
 };
 
-$("main").addEventListener("click", (event) => {
-  const target = event.target.closest("button[data-action]");
+function act(event) {
+  const target = event.target.closest("[data-action]");
   if (!target) return;
   const { action, id, key } = target.dataset;
   perform(key, async (api) => {
     await refresh();
     return actions[action](api, id);
   });
+}
+
+$("main").addEventListener("click", act);
+$("detail").addEventListener("click", act);
+
+for (const area of ["cards", "graph"]) $(area).addEventListener("click", openDetail);
+$("graph").addEventListener("keydown", (event) => {
+  const onNode = event.target.getAttribute("role") === "button";
+  if (!onNode || !["Enter", " "].includes(event.key)) return;
+  event.preventDefault();
+  openDetail(event);
 });
+$("detail").addEventListener("close", () => {
+  if (!$("detail").open) state.detail = null;
+});
+$("detail-close").addEventListener("click", () => $("detail").close());
 
 $("retry").addEventListener("click", () => refresh());
 
@@ -1118,9 +1182,11 @@ $("main").addEventListener("pointermove", readout);
 $("main").addEventListener("pointerleave", () => ($("readout").hidden = true));
 
 patch($("about-open"), [icon("settings")]);
-$("about").addEventListener("click", (event) => {
-  if (event.target === $("about")) $("about").close();
-});
+for (const name of ["about", "detail"]) {
+  $(name).addEventListener("click", (event) => {
+    if (event.target === $(name)) $(name).close();
+  });
+}
 $("about-open").addEventListener("click", () => $("about").showModal());
 $("about-close").addEventListener("click", () => $("about").close());
 

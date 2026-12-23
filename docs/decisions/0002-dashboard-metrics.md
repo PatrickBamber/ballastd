@@ -22,7 +22,7 @@ where do the figures come from?
 
 **Figures are real or absent.** A model server is asked only if its workload has
 `[workloads.metrics]`, and only while it runs. The address has to be on a loopback host, as
-with readiness probes: no credentials, redirects or proxies, 1.5 seconds and 4 MiB at most. What it
+with readiness probes: no redirects or proxies, no credentials unless `api_key_env` is set, 1.5 seconds and 4 MiB at most. What it
 does not report is left out. A rate needs two samples, so it is missing in the first
 seconds, after a long pause and after the server restarted, and never shown as 0. `ballast demo`
 shows none, as nothing real runs there.
@@ -32,10 +32,27 @@ look. No admission decision uses it. Since `ballast optimise` ([0004](0004-optim
 also reads each configured server in the background, at least every 15 seconds, as only that shows how
 long nobody used it. Those readings decide nothing but what `optimise` may offer.
 
+## The drawer with details
+
+`GET /workloads/{id}` gives what the daemon saw of one workload (`history.py`): a sample of its memory
+every 5 seconds and a token rate per reading, 360 of each at most; the highest memory of every sweep; the
+last 32 events. It is a ring buffer in memory: no table, no dependency, and it starts again with the
+daemon, which the drawer says. "Highest seen" is therefore not a peak for sizing `charges`; that
+needs the store ([0004](0004-optimise.md), proposed for 0.5).
+
+Each kind of model server is one entry in `metrics._PROVIDERS`: a path and a function from its answer to
+a typed reading. A workload without one has no section in the drawer, not an empty one.
+
+`argv` can hold a secret although it should not. `masking.py` hides what looks like one in every answer
+that has a command. It is a safety net that knows names such as `--api-key` or `HF_TOKEN=`, no proof.
+
 ## Limits
 
-- ballastd sends no credentials, so a server that asks for a key on `/metrics` shows no figures.
-  vLLM's own `--api-key` leaves `/metrics` open; a proxy or middleware in front may not.
+- vLLM's own `--api-key` leaves `/metrics` open, but a proxy or middleware in front may not. For that,
+  `api_key_env` names a variable of the daemon's environment. The key goes to the configured loopback
+  address only and is never logged, shown or passed to a workload. Without a usable key nothing is asked.
+  ballastd's own tokens cannot be named. launchd has no file for such a variable
+  (`serve --env-file` accepts only ballastd's tokens), so there it has to be set another way.
 - CPU and network only on Linux. macOS and Windows would need more native code or `psutil`;
   the dashboard leaves them out there.
 - Ollama does not report tokens per second or waiting requests, so only the loaded models

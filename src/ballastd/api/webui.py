@@ -38,6 +38,7 @@ _ASSETS: Final = {
     "dom.js": "text/javascript",
     "charts.js": "text/javascript",
     "visual.js": "text/javascript",
+    "detail.js": "text/javascript",
     "style.css": "text/css",
     "status-green.png": "image/png",
     "status-amber.png": "image/png",

@@ -17,7 +17,13 @@ from ballastd.api.schemas import (
     LoadedModelView,
     WorkloadActivityView,
 )
-from ballastd.metrics import MetricsSource, OllamaReading, VllmReading, read_metrics
+from ballastd.metrics import (
+    MetricsSource,
+    OllamaReading,
+    Reading,
+    VllmReading,
+    read_metrics,
+)
 from ballastd.probes.activity import HostCounters, read_host_counters
 
 __all__ = ["ActivityMonitor"]
@@ -25,8 +31,6 @@ __all__ = ["ActivityMonitor"]
 _FRESH_S = 2.0
 _STALE_S = 20.0
 _TIMEOUT_S = 1.5
-
-Reading = VllmReading | OllamaReading
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +120,8 @@ def _compare(before: _Sample, now: _Sample) -> ActivityResponse:
                 source="vllm",
                 generated_tokens_per_s=rate(was.generated_tokens, reading.generated_tokens),
                 prompt_tokens_per_s=rate(was.prompt_tokens, reading.prompt_tokens),
+                generated_tokens=reading.generated_tokens,
+                prompt_tokens=reading.prompt_tokens,
                 requests_running=reading.running,
                 requests_waiting=reading.waiting,
                 kv_cache_percent=None if reading.kv_cache is None else 100 * reading.kv_cache,
