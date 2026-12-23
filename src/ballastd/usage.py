@@ -42,6 +42,9 @@ NO_SIGNAL = "its server reports no requests and tokens"
 NOT_READ = "its server did not answer"
 NOT_LATELY = "its last figures are too old"
 
+USES_KEPT = 100
+_APART_NS = 60 * 1_000_000_000
+
 
 @dataclass(frozen=True, slots=True)
 class _Track:
@@ -49,6 +52,9 @@ class _Track:
     read_at_ns: int
     counters: _Counters | None = None
     problem: str | None = None
+    uses_ns: tuple[int, ...] = ()
+    quiet: bool = False
+    """A reading without use came after the last of ``uses_ns``."""
 
 
 class UseTracker:
@@ -81,11 +87,19 @@ class UseTracker:
             return
         counters = (generated, prompted, reading.counters)
         known = before is not None and before.problem is None and before.counters == counters
-        used = running > 0 or waiting > 0 or not known
+        busy = running > 0 or waiting > 0
+        used = busy or not known
+        counts = busy or _grew(before, generated, prompted)
+        uses = () if before is None else before.uses_ns
+        if counts:
+            apart = before is None or before.quiet
+            uses = _with_use(uses, answered_at_ns, apart=apart)
         self._tracks[workload_id] = _Track(
             last_used_ns=answered_at_ns if used or before is None else before.last_used_ns,
             read_at_ns=asked_at_ns if before is None else max(asked_at_ns, before.read_at_ns),
             counters=counters,
+            uses_ns=uses,
+            quiet=not counts,
         )
 
     def _keep(
@@ -98,6 +112,13 @@ class UseTracker:
 
     def keep_only(self, workload_ids: Container[str]) -> None:
         self._tracks = {wid: t for wid, t in self._tracks.items() if wid in workload_ids}
+
+    def uses(self, workload_id: str) -> tuple[int, ...]:
+        """When each separate use of its server ended, oldest first, :data:`USES_KEPT` at most.
+        Requests less than a minute apart are one use, and so is a long one. Neither a restart
+        of the server nor the renewal of a lease is one: clients renew by themselves."""
+        track = self._tracks.get(workload_id)
+        return () if track is None else track.uses_ns
 
     def use(
         self,
@@ -118,3 +139,14 @@ class UseTracker:
             return Unknown(NOT_LATELY)
         last = max(track.last_used_ns, lease_used_ns)
         return Idle(last) if track.read_at_ns - last >= idle_after_ns else InUse(last)
+
+
+def _grew(before: _Track | None, generated: float, prompted: float) -> bool:
+    if before is None or before.counters is None:
+        return False
+    return generated > before.counters[0] or prompted > before.counters[1]
+
+
+def _with_use(uses: tuple[int, ...], at_ns: int, *, apart: bool) -> tuple[int, ...]:
+    same = bool(uses) and not (apart and at_ns - uses[-1] >= _APART_NS)
+    return (*(uses[:-1] if same else uses), at_ns)[-USES_KEPT:]
