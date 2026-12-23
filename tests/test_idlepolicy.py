@@ -32,6 +32,7 @@ def idle(*seconds_ago: int, **rules: float) -> IdleWorkload:
         (idle(3601, 2000, 1000), None),
         (idle(1000, recent_uses=1), "recently active: used once in the last 60 min"),
         (idle(9, 5, recent_uses=2, recent_within_s=30.0), "used 2 times in the last 30 s"),
+        (idle(80, recent_uses=1, recent_within_s=89.0), "used once in the last 89 s"),
         (idle(3000, 2000, 1000, recent_uses=0), None),
     ],
 )
@@ -60,7 +61,14 @@ def test_uses_are_counted_apart_only_after_a_quiet_minute() -> None:
     assert seen((0, BUSY)) == (0,)
     assert seen((0, QUIET), (15, more), (30, more)) == (15,), "over between two readings"
     assert seen(*((at, BUSY) for at in range(0, 600, 15))) == (585,), "one long request"
-    assert seen((0, BUSY), (59, BUSY), (119, BUSY), (300, BUSY)) == (59, 119, 300)
+    assert seen((0, BUSY), (30, QUIET), (59, BUSY), (90, QUIET), (119, BUSY)) == (59, 119)
+    assert seen((0, BUSY), (15, None), (75, BUSY), (150, BUSY)) == (150,), "never seen quiet"
+
+
+def test_a_server_that_started_again_was_not_used_by_that() -> None:
+    fresh = replace(QUIET, generated_tokens=0.0, prompt_tokens=0.0)
+    assert seen((0, QUIET), (100, fresh), (200, fresh)) == ()
+    assert seen((0, QUIET), (100, fresh), (200, QUIET)) == (200,)
 
 
 def test_a_reading_that_failed_is_no_use_and_forgets_none() -> None:
@@ -68,6 +76,6 @@ def test_a_reading_that_failed_is_no_use_and_forgets_none() -> None:
 
 
 def test_only_so_many_uses_are_kept() -> None:
-    steps = [(at * 100, BUSY) for at in range(USES_KEPT + 20)]
-    uses = seen(*steps)
+    steps = [((at * 100, BUSY), (at * 100 + 50, QUIET)) for at in range(USES_KEPT + 20)]
+    uses = seen(*(step for pair in steps for step in pair))
     assert (len(uses), uses[-1]) == (USES_KEPT, (USES_KEPT + 19) * 100)

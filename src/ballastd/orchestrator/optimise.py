@@ -141,7 +141,7 @@ class Optimiser:
         self._orch = orchestrator
         self._rules = dict(rules)
         self._default = IdleRules(idle_after_s)
-        self._policy = policy or RecentUse()
+        self._policy = RecentUse() if policy is None else policy
         self._read = read
         self._tracker = UseTracker()
         self._plans: OrderedDict[str, _Stored] = OrderedDict()
