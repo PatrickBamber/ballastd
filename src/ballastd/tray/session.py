@@ -21,6 +21,7 @@ _DENIED = frozenset({401, 403})
 _GONE = 404
 _UNCLEAR = 500
 _NOT_UNDERSTOOD = 422
+_TOO_OLD = "Nothing was drained: ballastd is older than this tray. Update it first"
 _CHANGED = "Nothing was drained: leases or reservations have changed"
 _PROFILES = TypeAdapter(list[Profile])
 
@@ -115,18 +116,18 @@ class Session:
             raise ActionFailed("The answer did not come from a known ballastd") from None
 
     def _drain(self, action: Drain) -> str:
-        """The daemon ends only what was shown. One before 0.4.0 does not know ``approved``."""
+        """The daemon ends only what was shown. One that cannot check that is not asked to drain."""
         if Status.model_validate(self._read("/status")).holders != action.holders:
             raise ActionFailed(_CHANGED)
-        order = {"close": False}
+        order = {"close": False, "approved": sorted(action.holders)}
         try:
-            found = self.actor.call("POST", "/drain", {**order, "approved": sorted(action.holders)})
+            found = self.actor.call("POST", "/drain", order)
         except ApiError as exc:
             if exc.code == "drain_not_approved":
                 raise ActionFailed(_CHANGED) from None
-            if exc.status != _NOT_UNDERSTOOD:
-                raise
-            found = self.actor.call("POST", "/drain", order)
+            if exc.status == _NOT_UNDERSTOOD:
+                raise ActionFailed(_TOO_OLD) from None
+            raise
         reply = _Drained.model_validate(found)
         if not reply.ok:
             raise ActionFailed(

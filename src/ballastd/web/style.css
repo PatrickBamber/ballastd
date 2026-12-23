@@ -546,11 +546,9 @@ tbody {
 }
 
 .summary-text {
-  overflow: hidden;
-  color: var(--ink-soft);
-  font: var(--text-xs) / 1.5 var(--mono);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: var(--text-m);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 .amount {
@@ -1251,15 +1249,6 @@ main > section {
   font-weight: 600;
   line-height: 1.2;
   text-align: center;
-}
-
-.ring small {
-  max-width: 2.75rem;
-  overflow: hidden;
-  color: var(--ink-soft);
-  font-size: 0.625rem;
-  font-weight: 400;
-  text-overflow: ellipsis;
 }
 
 .card .actions {
@@ -2048,6 +2037,50 @@ dialog .links {
 
   .pool {
     padding: var(--space-4);
+  }
+
+  #version,
+  .controls .age,
+  .summary .dots,
+  .summary .pill {
+    display: none;
+  }
+
+  .topbar .controls {
+    flex-basis: 100%;
+    flex-wrap: nowrap;
+    gap: var(--space-2);
+  }
+
+  .topbar .controls .connection {
+    margin-right: auto;
+  }
+
+  .summary {
+    grid-template-columns: 1fr 1fr;
+    gap: var(--space-2);
+  }
+
+  .summary-card {
+    gap: 0;
+    padding: var(--space-2) var(--space-3);
+  }
+
+  .summary-card[data-key="headroom"],
+  .summary-card[data-key="throughput"] {
+    grid-column: 1 / -1;
+  }
+
+  .summary-main .amount strong {
+    font-size: 1.5rem;
+  }
+
+  .summary-main .amount .words {
+    font-size: 1.125rem;
+  }
+
+  .summary-text {
+    font-size: var(--text-s);
   }
 
   .bubble::before {

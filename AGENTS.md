@@ -131,7 +131,7 @@ All must pass with zero warnings before committing. Verification runbook:
   `tray/desktop.py` imports pystray/Pillow, on use; the core never depends on them. `Stop`/`Evict`/`Drain`
   reach `Session.perform` only after `Desktop.confirm`, on the session whose figures were shown; a drain is
   refused if the leases or reservations differ from those shown (looked up right before, and `approved`
-  in `POST /drain`, which a daemon before 0.4.0 does not know). Every menu is bound to its session: a click never reaches a daemon of a later refresh. Its texts never quote an exception that
+  in `POST /drain`, which a daemon before 0.4.0 does not know: it is not asked to drain). Every menu is bound to its session: a click never reaches a daemon of a later refresh. Its texts never quote an exception that
   could hold a token, and the autostart entry holds no address or token. Dialog texts are arguments of
   `osascript`, never part of the script. macOS changes run on the main thread in the default
   run-loop mode and Windows changes on the thread that owns the menu, so a menu never changes while it is open.

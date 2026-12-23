@@ -752,9 +752,9 @@ def test_the_summary_adds_up_what_is_known(tmp_path: Path) -> None:
     )["seen"]
     shown = {name: text(keyed(page, name, "summary")[0]) for name in SUMMARY}
     assert "16.00" in shown["headroom"]
-    assert "25% free" in shown["headroom"]
-    assert "1 running" in shown["loaded"]
-    assert "1 starting" in shown["loaded"]
+    assert "25% left" in shown["headroom"]
+    assert "60.00 GiB free to admit" in shown["headroom"]
+    assert shown["loaded"].endswith("1running1 starting · 1 not running")
     assert "Healthy" in shown["health"]
     assert "48.5" in shown["throughput"]
     assert "3 requests running" in shown["throughput"]
@@ -778,3 +778,18 @@ def test_the_summary_counts_the_alerts(tmp_path: Path) -> None:
     (health,) = keyed(page, "health", "summary")
     assert "1 alert" in text(health)
     assert "recovering" in text(health)
+
+
+def test_no_name_in_the_graph_is_cut(tmp_path: Path) -> None:
+    long = "a-model-with-a-very-long-name-that-no-node-could-hold-in-one-line-x"
+    (page,) = show(
+        tmp_path,
+        profiles=[profile(long)],
+        status={"workloads": [workload(long, owner="o" * 63)]},
+    )["seen"]
+    for key, name in ((f"workload:{long}-1", f"{long}-1"), ("holder:" + "o" * 63, "o" * 63)):
+        (node,) = keyed(page, key, "graph")
+        lines = [text(e) for e in walk(node) if e["tag"].upper() == "TEXT"]
+        assert "".join(lines[:-1]) == name
+        assert max(map(len, lines)) <= 25
+    assert "\u2026" not in text(page["areas"]["graph"])
