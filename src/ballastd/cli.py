@@ -363,8 +363,8 @@ def _token_environ(env_file: Path | None, read_var: str, mutate_var: str) -> Map
     "--env-file",
     type=click.Path(path_type=Path),  # no Click stat(): envfile checks the open fd
     default=None,
-    help="Read the token variables from this KEY=VALUE file (POSIX; must be a regular "
-    "file owned by this user, mode 0600, not a symlink). Only the --read-token-env / "
+    help="Read the token variables from this KEY=VALUE file (must be a regular "
+    "file only this user can open: mode 0600, not a symlink). Only the --read-token-env / "
     "--mutate-token-env names are allowed; a variable set both here and in the "
     "environment is an error (no precedence). Values are never exported to workloads.",
 )

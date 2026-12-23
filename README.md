@@ -178,8 +178,12 @@ Python. CI tests it against simulated Win32 calls on Linux.
 - Workloads get a small set of Windows variables plus the profile's own `env`,
   never the daemon's tokens.
 - Not available: Docker workloads, the `demo` driver, `calibrate`, Unix sockets,
-  `serve --env-file`, `ballast service` and the PSI pressure guard. They are
+  `ballast service` and the PSI pressure guard. They are
   refused with a message, except the PSI guard, which stays off.
+- `serve --env-file` and the client read a token file only if nobody but your user, `SYSTEM` and the
+  administrators may open it. In your user profile that is the default.
+- To start the daemon at logon, make a Task Scheduler task that runs `ballast serve --config PATH
+  --env-file PATH` as your user. Workloads end with the task.
 - The daemon does not check the access rights of `state_dir`. Keep it inside
   your user profile.
 
@@ -448,6 +452,11 @@ ballast link connect 192.0.2.10 7434 --name "Workstation" --fingerprint <fingerp
 ballast link approve <fingerprint>            # look only
 ballast link approve <fingerprint> --control  # may also start, stop and drain
 ```
+
+If the port cannot be reached, a firewall probably blocks it: Windows does that for programs without a rule.
+Allow the port for that network only. With Tailscale you can instead listen on `127.0.0.1` and run `tailscale
+serve --bg --tcp 7434 tcp://127.0.0.1:7434`. Your whole tailnet then reaches the port, as far as its access rules
+allow, and all machines share the limit on new connections. Never use `tailscale funnel`, which is public.
 
 `ballast link list` shows who has access. `ballast link revoke` ends it at once, and `ballast link disconnect`
 forgets a machine on the dashboard's side. To change something there, you need a control token for the
