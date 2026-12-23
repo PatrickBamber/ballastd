@@ -383,11 +383,7 @@ def _token_environ(env_file: Path | None, read_var: str, mutate_var: str) -> Map
     help="One structured 'event=... key=value' line on stderr (journald) per admission, "
     "eviction, lease/reservation/workload transition and drain. Never contains tokens.",
 )
-@click.option(
-    "--links", type=click.Path(path_type=Path), help="Private directory managed by ballast link."
-)
 def serve(
-    links: Path | None,
     config_path: Path,
     host: str | None,
     port: int | None,
@@ -436,7 +432,7 @@ def serve(
             uds=socket_path,
             tcp=not no_tcp,
         )
-        app = create_app(settings, link_directory=links)
+        app = create_app(settings)
     except (ConfigError, PlatformUnsupportedError) as exc:
         _fail(EXIT_INVALID, exc.code, str(exc))
 

@@ -434,14 +434,14 @@ def _optimise_routes(app: FastAPI) -> None:
 def create_app(
     settings: ServerSettings,
     *,
-    link_directory: Path | None = None,
     components_factory: Callable[[DaemonConfig, DriverKind], Components] = build_components,
 ) -> FastAPI:
     """Build the app. Bind safety is enforced by :class:`ServerSettings` itself."""
     ensure_bind_allowed(settings.host if settings.tcp else "127.0.0.1", settings.auth)
     runtime = DaemonRuntime(settings, components_factory)
     service = BallastService(runtime)
-    links = Links(link_directory) if link_directory is not None else None
+    directory = settings.config.api.links_dir
+    links = Links(Path(directory)) if directory is not None else None
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
