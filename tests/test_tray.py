@@ -473,29 +473,31 @@ def test_drain_is_refused_when_holders_changed(daemon: str, requests_seen: Seen)
 
 
 @pytest.mark.parametrize(
-    ("status", "code", "ended"),
-    [(409, "drain_not_approved", False), (422, "invalid_request", True)],
+    ("status", "code", "said"),
+    [
+        (409, "drain_not_approved", "leases or reservations have changed"),
+        (422, "invalid_request", "Update it first"),
+    ],
 )
-def test_the_daemon_checks_the_drain_unless_it_is_too_old(
-    daemon: str, monkeypatch: pytest.MonkeyPatch, status: int, code: str, *, ended: bool
+def test_a_drain_that_the_daemon_does_not_check_is_not_sent_again(
+    daemon: str, monkeypatch: pytest.MonkeyPatch, status: int, code: str, said: str
 ) -> None:
     lease(daemon)
     action = offered(daemon, Drain)
     session = session_for(daemon)
-    call = BallastClient.call
+    call, sent = BallastClient.call, []
 
     def refusing(self: BallastClient, method: str, path: str, body: Any = None, **kw: Any) -> Any:
-        if path == "/drain" and "approved" in body:
+        if path == "/drain":
+            sent.append(body)
             raise ApiError(ApiResponse(status, {"error": {"code": code}}))
         return call(self, method, path, body, **kw)
 
     monkeypatch.setattr(BallastClient, "call", refusing)
-    if ended:
-        assert session.perform(action) == "Drained"
-    else:
-        with pytest.raises(ActionFailed, match="Nothing was drained"):
-            session.perform(action)
-    assert (figures(daemon).leases == []) is ended
+    with pytest.raises(ActionFailed, match=said):
+        session.perform(action)
+    assert sent == [{"close": False, "approved": sorted(action.holders)}]
+    assert len(figures(daemon).leases) == 1
 
 
 @pytest.mark.parametrize("kind", [Stop, Evict, Drain])

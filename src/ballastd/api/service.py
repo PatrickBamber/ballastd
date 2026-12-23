@@ -54,7 +54,7 @@ from ballastd.lease import Lease, TimerChoice, expires_at_ns
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
 from ballastd.orchestrator import EvictionPlan, WorkloadBusy
-from ballastd.orchestrator.optimise import PLAN_LIFETIME_S, Kept, metrics_sources
+from ballastd.orchestrator.optimise import Kept, metrics_sources
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.store import DB_FILENAME, WorkloadRecord
 from ballastd.usage import Idle, InUse, Unknown
@@ -377,7 +377,7 @@ class BallastService:
             )
         return OptimisePlanResponse(
             plan_id=plan.plan_id,
-            expires_in_s=PLAN_LIFETIME_S,
+            expires_in_s=plan.expires_in_s,
             reclaim=tuple(reclaim),
             frees=plan.frees,
             kept=_kept(plan.kept),
