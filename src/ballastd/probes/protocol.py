@@ -10,7 +10,6 @@ Protocol                Source                                          Impl.
 ``PressureProbe``       ``/proc/pressure/memory`` (PSI)                 M2
 ``RefaultProbe``        ``/proc/vmstat`` workingset/major faults        M2
 ``GpuMemoryProbe``      NVML (NVIDIA) or AMD sysfs (``mem_info_*``)     M2
-``DmemProbe``           cgroup v2 ``dmem.capacity`` discovery           M2
 ``WorkloadUsageProbe``  per-workload cgroup working set,                M2
                         ``memory.current - inactive_file``
 ``GpuProcessProbe``     NVML per-process device memory (dedicated       M2
@@ -48,8 +47,6 @@ from ballastd.topology import normalize_device
 
 __all__ = [
     "CgroupProbe",
-    "DmemProbe",
-    "DmemRegion",
     "GpuMemory",
     "GpuMemoryProbe",
     "GpuProcessMemory",
@@ -204,13 +201,6 @@ class ScopeMemory(StrictModel):
         return max(0, self.current_bytes - self.inactive_file_bytes)
 
 
-class DmemRegion(StrictModel):
-    """A cgroup v2 device-memory region, e.g. ``drm/0000:03:00.0/vram0``."""
-
-    name: SafeText
-    capacity_bytes: ByteCount
-
-
 class WorkloadUsage(StrictModel):
     """Memory attributed to one workload's cgroup, per memory domain, at one instant."""
 
@@ -245,13 +235,6 @@ class GpuMemoryProbe(Protocol):
 class GpuProcessProbe(Protocol):
     def read_gpu_process_memory(self) -> tuple[GpuProcessMemory, ...]:
         """Per-device, per-process device memory (one row per process per GPU)."""
-        ...
-
-
-@runtime_checkable
-class DmemProbe(Protocol):
-    def discover_dmem_regions(self) -> tuple[DmemRegion, ...]:
-        """Regions from ``dmem.capacity``; empty if the kernel lacks the dmem controller."""
         ...
 
 

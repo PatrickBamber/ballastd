@@ -171,15 +171,6 @@ class NvmlProbe:
                 rows.append(_process_row(index_of[gpu_uuid], count(pid), used))
             return tuple(rows)
 
-    def read_process_memory(self) -> dict[int, int]:
-        """Device memory per PID, summed across GPUs; an unknown figure raises."""
-        usage: dict[int, int] = {}
-        for row in self.read_gpu_process_memory():
-            if row.used_bytes is None:
-                raise ProbeError("compute memory unavailable")
-            usage[row.pid] = usage.get(row.pid, 0) + row.used_bytes
-        return usage
-
 
 def _shared(index: int, uuid: str | None, name: str | None) -> GpuMemory:
     return GpuMemory(

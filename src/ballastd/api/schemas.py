@@ -59,9 +59,7 @@ __all__ = [
     "DrainResponse",
     "DrainedLeaseView",
     "ErrorDetail",
-    "ErrorEnvelope",
     "ErrorResponse",
-    "HeadroomResponse",
     "LeaseView",
     "NoArguments",
     "OwnerRequest",
@@ -75,7 +73,6 @@ __all__ = [
     "RecoveryActionView",
     "ReleaseBody",
     "ReleaseRequest",
-    "RenewRequest",
     "ReservationAttributeBody",
     "ReservationOwnerBody",
     "ReservationReleaseArgs",
@@ -87,7 +84,6 @@ __all__ = [
     "StatusResponse",
     "StopRequest",
     "WorkloadSummary",
-    "WorkloadView",
 ]
 
 _State = Annotated[WorkloadState, Field(strict=False), BeforeValidator(enum_input)]
@@ -113,11 +109,6 @@ class AcquireRequest(StrictModel):
     """The only workload ids this request may evict, usually a plan's ``victims``. If
     others are needed by then, it is refused (``eviction_not_approved``) and nothing is
     stopped. Omitted: any the eviction policy allows."""
-
-
-class RenewRequest(StrictModel):
-    lease_id: Identifier
-    owner: Identifier
 
 
 class ReleaseRequest(StrictModel):
@@ -302,14 +293,6 @@ class WorkloadSummary(StrictModel):
     """While ``starting``: the last readiness probe result (e.g. ``HTTP 503``)."""
 
 
-class WorkloadView(StrictModel):
-    workload_id: Identifier
-    spec_name: Identifier
-    state: _State
-    charges: FrozenMap[Identifier, ByteCount]
-    usage: FrozenMap[Identifier, ByteCount]
-
-
 class PoolHeadroomView(StrictModel):
     pool: Identifier
     kind: Annotated[PoolKind, Field(strict=False), BeforeValidator(enum_input)]
@@ -357,10 +340,6 @@ class PoolHeadroomView(StrictModel):
             reservation_debt_bytes=ph.reservation_debt,
             unattributed_reserved_bytes=ph.unattributed,
         )
-
-
-class HeadroomResponse(StrictModel):
-    pools: Annotated[tuple[PoolHeadroomView, ...], BeforeValidator(require_sequence)]
 
 
 class PoolPlanView(StrictModel):
@@ -538,7 +517,3 @@ class ErrorResponse(StrictModel):
     code: NonEmptyStr
     message: StrictStr
     details: tuple[ErrorDetail, ...] = ()
-
-
-class ErrorEnvelope(StrictModel):
-    error: ErrorResponse

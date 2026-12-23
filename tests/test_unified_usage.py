@@ -462,8 +462,6 @@ def test_smi_process_row_without_a_figure_is_unknown_not_zero(spark: SparkHost) 
     pid = spark.set(DOCKER, gpu=None).pid
     (row,) = spark.nvml.read_gpu_process_memory()
     assert (row.pid, row.used_bytes) == (pid, None)
-    with pytest.raises(ProbeError):
-        spark.nvml.read_process_memory()
 
 
 # -- sweeps ----------------------------------------------------------------------------------
