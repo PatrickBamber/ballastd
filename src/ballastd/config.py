@@ -108,7 +108,7 @@ class WorkloadPolicyConfig(StrictModel):
     evictable: StrictBool = True
     reclaim_idle: StrictBool = True
     """``ballast optimise`` offers to stop it while it is idle, although somebody holds its
-    lease. ``false`` pins it: it stays however long it is idle."""
+    lease. ``false`` pins it: optimise leaves it, but an admission may still evict it."""
     idle_after_s: PositiveSeconds | None = None
     """Overrides ``daemon.idle_after_s``."""
 
