@@ -1,9 +1,9 @@
-# ballastd v0.2.0 scope
+# ballastd v0.3.0 scope
 
-This document fixes what v0.2.0 is and is not, so the project stays small
+This document fixes what v0.3.0 is and is not, so the project stays small
 enough to maintain and verify properly.
 
-## In scope for v0.2.0
+## In scope for v0.3.0
 
 - **Single host only.** One `ballastd` daemon per machine, managing that
   machine's workloads.
@@ -12,11 +12,11 @@ enough to maintain and verify properly.
     memory pool.
   - Linux discrete NVIDIA GPUs (VRAM pool + system RAM pool).
   - Linux discrete AMD GPUs (VRAM/GTT pools + system RAM pool).
-  - macOS on Apple Silicon unified memory (added after v0.2.0): native workloads
+  - macOS on Apple Silicon unified memory: native workloads
     in process groups, measured with `ps` and `vm_stat`. No containers, cgroups
     or PSI.
-  - Windows with discrete AMD, NVIDIA or Intel GPUs (VRAM pool + system RAM pool),
-    after v0.2.0: native processes in Job Objects, which end with the daemon.
+  - Windows with discrete AMD, NVIDIA or Intel GPUs (VRAM pool + system RAM pool):
+    native processes in Job Objects, which end with the daemon.
   - Any of the three as a client of a remote daemon (plus `init`, `doctor` and
     `mcp config`).
 - **Memory pool model** that represents both unified and split pools from the
@@ -28,8 +28,8 @@ enough to maintain and verify properly.
   `running` only once its probe passes.
 - **Unified-memory usage** as cgroup working set plus NVML per-process GPU memory,
   for native and Docker workloads (NVIDIA).
-- **AMD per-process usage** (Linux) from DRM fdinfo with an `amd-smi` fallback, after
-  v0.2.0. Verified with unit tests and fixtures only; real AMD hardware is pending.
+- **AMD per-process usage** (Linux) from DRM fdinfo with an `amd-smi` fallback.
+  Verified with unit tests and fixtures only; real AMD hardware is pending.
 - **Attributed reservations**: a reservation that names a cgroup or process holds
   only what that job doesn't use yet; any other is held in full.
 - **Headroom telemetry** that separates observed headroom, what reservations still
@@ -46,7 +46,7 @@ enough to maintain and verify properly.
 - **Strict configuration and API validation**: unknown fields are rejected.
 - **Declarative workload profiles** in configuration files.
 
-## Non-goals for v0.2.0
+## Non-goals for v0.3.0
 
 - Multi-node or cluster orchestration, scheduling across machines, or remote
   placement.

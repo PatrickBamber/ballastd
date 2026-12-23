@@ -6,6 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+ballastd now runs workloads on macOS and Windows as well as Linux, and has a web GUI
+and agent plugins.
+
+### Upgrading from 0.2.0
+
+- **Run `ballast service install` once after the upgrade**, before you ever use
+  `ballast service uninstall --drain`. It restarts the daemon. A daemon of 0.2.0 that is
+  still running can't confirm that it is the installed one, so the drain is refused and
+  nothing is uninstalled.
+- **If you use `serve --uds PATH`, delete the old socket file once**, with the daemon
+  stopped. 0.2.0 left it behind at every stop, and `serve` now refuses to start over a
+  socket that it can't prove to be its own.
+- The lowest accepted versions of FastAPI, Starlette and Click are higher (see Security).
+  An installer takes care of that by itself.
+
+### Known limits
+
+- **Microsoft Store Python (Windows)**: ballastd refuses to run workloads on it; use a
+  Python from python.org or uv. A workload that starts a Store program (such as the
+  Store's Python) can't contain it, because Windows keeps it out of the workload's job.
+  Such a workload stays charged until ballastd is restarted, even after it has ended.
+- **Windows** has no Docker workloads, Unix sockets, `--env-file`, `ballast service` or
+  PSI guard, and workloads end with the daemon. **macOS** has no Docker workloads, cgroup
+  targets, VRAM pools or PSI guard.
+- **AMD per-process memory on Linux** is tested with fixtures only, not yet on real
+  hardware.
+- ballastd isn't on PyPI yet; [docs/SETUP.md](docs/SETUP.md) installs it from the repository.
+
 ### Added
 
 - **Setup guide** ([docs/SETUP.md](docs/SETUP.md)): install from the repository, add
@@ -83,6 +113,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `ballast service uninstall --drain` drains only the daemon that the installed service
+  runs, whatever `BALLAST_URL` or `BALLAST_UDS` say, and gives it a token only after it
+  confirmed its process ID (new: `GET /health?pid=N`). It fails without draining if that
+  daemon can't be determined or doesn't answer.
+- The version is set in one place, `src/ballastd/__init__.py`. The package metadata,
+  `--version`, the API, the MCP server and generated service files all take it from there.
 - `ballast init` writes `driver = "process"` on macOS (was `fake`), and
   `init --detect` finds the Apple Silicon GPU. `doctor` accepts such a config and
   warns about docker workloads.
@@ -90,6 +126,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   file list, and `hatchling>=1.27`. The licence classifier is gone because the
   SPDX `license` field replaces it. README links are absolute, so they also work
   on a package index.
+
+### Removed
+
+- Code that nothing used: the `SystemdDriver` class (no configuration could select it),
+  the `is_ready` helper of the drivers, the listing of `dmem` regions, two memory readers,
+  and four API schema classes that no route returned. No command, route, MCP tool or
+  setting changes.
+
+### Security
+
+- Starlette, which ballastd imports directly, is now a declared dependency, and the lowest
+  accepted versions are `fastapi>=0.133`, `starlette>=1.7` and `click>=8.2`. The FastAPI
+  versions allowed before could bring in a Starlette with published vulnerabilities. The
+  test suite passes with the lowest accepted version of every runtime dependency.
+- Dependabot proposes updates of the Python packages and GitHub Actions every week, and
+  the workflows name each action by its commit.
 
 ## [0.2.0] - 2026-12-21
 

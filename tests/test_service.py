@@ -22,6 +22,7 @@ from click.testing import CliRunner
 from hypothesis import given
 from hypothesis import strategies as st
 
+from ballastd import __version__
 from ballastd import service as svc
 from ballastd.cli import EXIT_FAILED, EXIT_INVALID, main
 from ballastd.hostsetup import render_config
@@ -151,7 +152,7 @@ def test_user_unit_contents() -> None:
     text = render_systemd_unit(
         spec(env_file=Path("/home-less/x/ballastd.env"), host="127.0.0.1", port=7500)
     )
-    assert text.startswith(MARKER)
+    assert text.startswith(f"{MARKER} (ballastd {__version__}).")
     unit = parse_unit(text)
     assert "After" not in unit["Unit"]  # the user manager has no network-online.target
     service = unit["Service"]

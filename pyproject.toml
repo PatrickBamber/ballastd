@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ballastd"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Agent-first local AI resource manager: memory-pool aware admission, leases and startup gating for heavy local workloads."
 readme = "README.md"
 license = "MIT"
@@ -45,9 +45,10 @@ classifiers = [
 ]
 dependencies = [
     "pydantic>=2.7,<3",
-    "fastapi>=0.110",
+    "fastapi>=0.133",
+    "starlette>=1.7",
     "uvicorn>=0.29",
-    "click>=8.1",
+    "click>=8.2",
 ]
 
 [project.optional-dependencies]
@@ -69,6 +70,9 @@ Issues = "https://github.com/PatrickBamber/ballastd/issues"
 [project.scripts]
 ballast = "ballastd.cli:main"
 ballastd = "ballastd.cli:main"
+
+[tool.hatch.version]
+path = "src/ballastd/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ballastd"]
