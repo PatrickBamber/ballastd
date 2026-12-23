@@ -380,6 +380,9 @@ client like any other, with the same endpoint and tokens as `ballast status`, an
 port. `ballast tray autostart enable` starts it at login on Linux, macOS and Windows.
 [Install it](https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md#5-add-a-tray-icon).
 
+To try or record both without touching real workloads, run `ballast demo`
+([script](https://github.com/PatrickBamber/ballastd/blob/main/docs/DEMO.md)).
+
 GNOME shows tray icons only with the AppIndicator extension, which Ubuntu includes. Without
 it, use the web GUI.
 

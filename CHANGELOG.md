@@ -21,6 +21,9 @@ Planned as 0.4.0.
 - `ballast tray autostart enable|disable|status` starts it at login: an XDG autostart entry on
   Linux, a LaunchAgent on macOS, the user's `Run` registry key on Windows. None of them
   contains an address or a token.
+- `ballast demo` runs a made-up machine to show or record the tray and the web GUI: invented
+  workloads in two pools, no programs, no tokens, and nothing in common with the real daemon.
+  [docs/DEMO.md](docs/DEMO.md) is the script.
 
 ### Fixed
 

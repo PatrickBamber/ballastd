@@ -20,6 +20,7 @@ ballast lease acquire W [--owner O] [--ttl S|never] [--idle-ttl S|never]   # sta
 ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # owner default: cli-<user>
 ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
+ballast demo [--port N]   # made-up machine for recordings (docs/DEMO.md)
 ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
 ballast service install|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd] [--dry-run]
 ballast service uninstall --drain [--force]   # POST /drain first; fails closed unless --force
@@ -42,6 +43,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
 | `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js`, `style.css`, `icon.svg` (no build step), read once at startup |
 | `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
+| `demo.py`, `demo.toml` | `ballast demo`: `fake` driver, loopback, temporary state directory, no tokens or configuration; shows no path, user or host name |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
