@@ -427,14 +427,15 @@ def test_the_logo_follows_the_rules_of_the_tray(
     (page,) = show(tmp_path, pool=pool, ready=None if ready else NOT_READY)["seen"]
     tray = Snapshot.judge(tray_status(headroom, capacity), Readiness(ready=ready))
     assert _COLOURS[tray.health] == colour
-    assert page["logos"] == [colour]
+    assert page["logo"]["health"] == colour
+    assert page["logo"]["label"]
     assert page["favicon"] == f"ui/assets/status-{colour}.png"
 
 
 def test_the_logo_turns_red_when_the_daemon_stops_answering(tmp_path: Path) -> None:
     before, after = show(tmp_path, steps=[["offline", ""]])["seen"]
-    assert before["logos"] == ["green"]
-    assert after["logos"] == ["red"]
+    assert before["logo"] == {"health": "green", "label": "Healthy"}
+    assert after["logo"] == {"health": "red", "label": "Not healthy"}
 
 
 def test_the_graph_has_an_edge_per_dependency_and_names_a_missing_one(tmp_path: Path) -> None:
@@ -460,36 +461,45 @@ def test_the_graph_has_an_edge_per_dependency_and_names_a_missing_one(tmp_path: 
     assert "Not running" not in text(running)
 
 
-def test_a_phone_gets_the_same_graph_in_layers(
+def test_a_phone_gets_the_relations_of_the_graph_as_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    given: dict[str, Any] = {
-        "profiles": [profile("app", depends_on=["db"]), profile("db")],
-        "status": {"workloads": [workload("app"), workload("db")]},
-    }
-    drawn = {}
-    for phone in ("0", "1"):
-        monkeypatch.setenv("PHONE", phone)
-        (page,) = show(tmp_path, **given)["seen"]
-        drawn[phone] = {
-            e["attrs"]["data-key"] for e in elements(page, "graph") if e["tag"].upper() == "G"
-        }
-    (picture,) = keyed(page, "layers", "graph")
-    assert int(picture["attrs"]["viewBox"].split()[2]) < 390
-    assert drawn["0"] == drawn["1"] != set()
-
-
-def test_a_ring_tells_measured_from_declared_memory(tmp_path: Path) -> None:
+    monkeypatch.setenv("PHONE", "1")
     (page,) = show(
         tmp_path,
-        profiles=[profile("db"), profile("app")],
-        status={"workloads": [workload("db", usage={"host": GIB}), workload("app")]},
+        profiles=[profile("app", depends_on=["db", "model"]), profile("db"), profile("model")],
+        status={"workloads": [workload("app"), workload("db")]},
     )["seen"]
-    measured, declared = (
-        next(e for e in walk(keyed(page, f"card:{name}")[0]) if e["attrs"].get("class") == "ring")
-        for name in ("db", "app")
-    )
-    assert measured["attrs"]["data-measured"] == "true"
-    assert "as declared" not in measured["attrs"]["title"]
-    assert "data-measured" not in declared["attrs"]
-    assert declared["attrs"]["title"].endswith(", as declared")
+    assert not [e for e in elements(page, "graph") if e["tag"].upper() == "SVG"]
+    assert keyed(page, "workload:model", "graph") == []
+    (app,) = keyed(page, "workload:app-1", "graph")
+    for shown in ("app-owner", "app-1", "Running", "1.00 GiB of", "Depends on db-1"):
+        assert shown in text(app)
+    assert "Depends on model" in text(app)
+
+
+@pytest.mark.parametrize(
+    ("usage", "percent", "measured"),
+    [
+        ({"gpu0": 2 * GIB, "host": 0}, 3, True),
+        ({"gpu0": 0, "host": 0}, 0, True),
+        ({"gpu0": 2 * GIB}, 50, False),
+        ({}, 50, False),
+    ],
+)
+def test_a_ring_shows_use_only_when_all_of_it_is_measured(
+    tmp_path: Path, usage: dict[str, int], percent: int, *, measured: bool
+) -> None:
+    (page,) = show(
+        tmp_path,
+        profiles=[profile("db")],
+        pool={"domains": ["gpu0", "host"], "capacity_bytes": 64 * GIB},
+        status={
+            "workloads": [workload("db", charges={"gpu0": 24 * GIB, "host": 8 * GIB}, usage=usage)]
+        },
+    )["seen"]
+    (card,) = keyed(page, "card:db")
+    (ring,) = (e for e in walk(card) if e["attrs"].get("class") == "ring")
+    assert ring["attrs"]["title"].split("%")[0].endswith(f" {percent}")
+    assert ("data-measured" in ring["attrs"]) == measured
+    assert ring["attrs"]["title"].endswith("measured" if measured else "as declared")

@@ -1390,17 +1390,21 @@ def test_windows_changes_wait_until_no_click_is_handled(
     assert applied == ["second"]
 
 
-def test_the_three_icons_differ_in_colour_and_in_shape() -> None:
-    icons = [desktop_module.load_icon(health).convert("RGBA") for health in Health]
-    colours = {icon.getpixel((10, 32)) for icon in icons}
-    assert len(colours) == 3
-    white = (255, 255, 255, 255)
-    shapes = {
-        tuple(icon.getpixel((x, y)) == white for x in range(64) for y in range(64))
-        for icon in icons
+def test_the_icons_are_one_mark_in_three_colours_that_survives_16_pixels() -> None:
+    icons = {health: desktop_module.load_icon(health).convert("RGBA") for health in Health}
+    assert len({icon.getchannel("A").tobytes() for icon in icons.values()}) == 1
+    colours = {health: icon.getpixel((32, 36)) for health, icon in icons.items()}
+    assert colours == {
+        Health.HEALTHY: (0x2E, 0xA0, 0x43, 255),
+        Health.LOW: (0xE3, 0xA0, 0x08, 255),
+        Health.DOWN: (0xE5, 0x48, 0x4D, 255),
     }
-    assert len(shapes) == 3
-    assert all(any(shape) for shape in shapes)
+    small = icons[Health.HEALTHY].getchannel("A").reduce(4)
+    middle = [small.getpixel((8, y)) for y in range(16)]
+    assert middle[7:15] == [255] * 8
+    assert middle[6] == 0
+    beside_the_stem, bulb = small.getpixel((5, 11)), small.getpixel((5, 13))
+    assert (beside_the_stem, bulb) == (0, 255)
 
 
 def test_cli_runs_the_tray_and_warns_once(monkeypatch: pytest.MonkeyPatch) -> None:

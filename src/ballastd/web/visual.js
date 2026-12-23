@@ -93,25 +93,23 @@ function serverFacts(activity) {
 
 function poolShare(charges, workload, pools) {
   const shares = pools.map((pool) => {
-    const taken = pool.domains
-      .filter((domain) => domain in charges)
-      .reduce((sum, domain) => sum + Math.max(charges[domain], workload?.usage[domain] ?? 0), 0);
-    const measured = pool.domains.some((domain) => workload?.usage[domain] != null);
-    return {
-      pool: pool.pool,
-      measured,
-      share: pool.capacity_bytes ? taken / pool.capacity_bytes : 0,
-    };
+    const domains = pool.domains.filter((domain) => domain in charges);
+    const used = domains.map((domain) => workload?.usage[domain]);
+    const measured = domains.length > 0 && used.every((bytes) => bytes != null);
+    const bytes = measured ? used : domains.map((domain) => charges[domain]);
+    const taken = bytes.reduce((sum, each) => sum + each, 0);
+    const share = pool.capacity_bytes ? taken / pool.capacity_bytes : 0;
+    return { pool: pool.pool, charged: domains.length > 0, measured, share };
   });
-  const { pool, share, measured } = shares.reduce((a, b) => (b.share > a.share ? b : a));
+  const charged = shares.filter((found) => found.charged);
+  const { pool, share, measured } = (charged.length ? charged : shares).reduce((a, b) =>
+    b.share > a.share ? b : a,
+  );
   const percent = `${Math.round(100 * share)}%`;
-  const basis = measured ? "" : ", as declared";
-  return ring(share, {
-    text: percent,
-    of: pool,
-    measured,
-    title: `${workload ? "Takes" : "Would take"} ${percent} of ${pool}${basis}`,
-  });
+  const title = measured
+    ? `Uses ${percent} of ${pool}, measured`
+    : `${workload ? "Is promised" : "Would be promised"} ${percent} of ${pool}, as declared`;
+  return ring(share, { text: percent, of: pool, measured, title });
 }
 
 function card(pools, key, profile, workload, ending, activity, buttons) {
@@ -238,51 +236,7 @@ const FULL_WIDTH = COLUMN.pool + WIDTH;
 
 const shorten = (text, most) => (text.length > most ? `${text.slice(0, most - 1)}\u2026` : text);
 
-const HEADINGS = [
-  ["holder", "Held by"],
-  ["workload", "Workloads and reservations"],
-  ["pool", "Memory pools"],
-];
-
-const columns = {
-  width: FULL_WIDTH,
-  node: WIDTH,
-  letters: 26,
-  place: placeInColumns,
-  link: across,
-  depend: around,
-};
-
-const layers = {
-  width: 340,
-  node: 158,
-  letters: 20,
-  place: placeInLayers,
-  link: down,
-  depend: between,
-};
-
-function placeInLayers(nodes) {
-  const places = new Map();
-  const headings = [];
-  let top = 0;
-  for (const [kind, text] of HEADINGS) {
-    const found = nodes.filter((node) => node.kind === kind);
-    if (!found.length) continue;
-    headings.push([0, top + 14, text]);
-    const first = top + TOP;
-    const last = first + Math.floor((found.length - 1) / 2) * STEP;
-    found.forEach((node, index) => {
-      const x = (index % 2) * (layers.width - layers.node);
-      const y = first + Math.floor(index / 2) * STEP;
-      places.set(node.id, { ...node, x, y, first, last });
-    });
-    top = last + STEP + 12;
-  }
-  return { places, headings, height: top };
-}
-
-function placeInColumns(nodes) {
+function layout(nodes) {
   const counts = {};
   for (const { kind } of nodes) counts[kind] = (counts[kind] ?? 0) + 1;
   const rows = Math.max(1, ...Object.values(counts));
@@ -294,31 +248,7 @@ function placeInColumns(nodes) {
     const offset = ((rows - counts[node.kind]) * STEP) / 2;
     places.set(node.id, { ...node, x: COLUMN[node.kind], y: TOP + offset + index * STEP });
   }
-  const headings = HEADINGS.map(([kind, text]) => [COLUMN[kind], 14, text]);
-  return { places, headings, height: TOP + rows * STEP };
-}
-
-const inner = ({ x }, gap = 0) => (x ? x - gap : x + layers.node + gap);
-
-function down(from, to) {
-  const gutter = layers.width / 2;
-  const middle = ({ x }) => x + layers.node / 2;
-  const [y1, y2] = [from.y + HEIGHT / 2, to.y + HEIGHT / 2];
-  const [bottom, top] = [from.last + HEIGHT, to.first];
-  const [leaves, enters] = [from.y === from.last, to.y === to.first];
-  const [x1, x2] = [leaves ? middle(from) : gutter, enters ? middle(to) : gutter];
-  const half = (bottom + top) / 2;
-  const start = leaves
-    ? `M ${x1} ${bottom}`
-    : `M ${inner(from)} ${y1} Q ${gutter} ${y1}, ${gutter} ${y1 + 12} V ${bottom}`;
-  const end = enters ? "" : ` V ${y2 - 12} Q ${gutter} ${y2}, ${inner(to)} ${y2}`;
-  return `${start} C ${x1} ${half}, ${x2} ${half}, ${x2} ${top}${end}`;
-}
-
-function between(from, to) {
-  const gutter = layers.width / 2;
-  const [y1, y2] = [from.y + HEIGHT * 0.7, to.y + HEIGHT * 0.3];
-  return `M ${inner(from)} ${y1} C ${gutter} ${y1}, ${gutter} ${y2}, ${inner(to, 7)} ${y2}`;
+  return { places, height: TOP + rows * STEP };
 }
 
 function across(from, to) {
@@ -335,9 +265,9 @@ function around(from, to) {
   return `M ${x} ${y1} C ${reach} ${y1}, ${reach} ${y2}, ${x + 7} ${y2}`;
 }
 
-function edge([kind, fromId, toId, width, title], places, focus, shape) {
+function edge([kind, fromId, toId, width, title], places, focus) {
   const [from, to] = [places.get(fromId), places.get(toId)];
-  const d = kind === "depends" ? shape.depend(from, to) : shape.link(from, to);
+  const d = kind === "depends" ? around(from, to) : across(from, to);
   const flows = kind === "memory" && ["running", "reservation"].includes(from.state);
   return svg(
     "g",
@@ -356,7 +286,7 @@ function edge([kind, fromId, toId, width, title], places, focus, shape) {
   );
 }
 
-function drawNode({ id, kind, name, detail, state, x, y }, near, { node, letters }) {
+function drawNode({ id, kind, name, detail, state, x, y }, near) {
   return svg(
     "g",
     {
@@ -367,9 +297,9 @@ function drawNode({ id, kind, name, detail, state, x, y }, near, { node, letters
       "data-dim": near && !near.has(id) ? "true" : null,
     },
     svg("title", null, `${name}, ${detail}`),
-    svg("rect", { x, y, width: node, height: HEIGHT, rx: 5 }),
-    svg("text", { x: x + 10, y: y + 17 }, shorten(name, letters)),
-    svg("text", { class: "node-detail", x: x + 10, y: y + 32 }, shorten(detail, letters + 2)),
+    svg("rect", { x, y, width: WIDTH, height: HEIGHT, rx: 5 }),
+    svg("text", { x: x + 10, y: y + 17 }, shorten(name, 26)),
+    svg("text", { class: "node-detail", x: x + 10, y: y + 32 }, shorten(detail, 26)),
   );
 }
 
@@ -396,6 +326,7 @@ function relations(status, profiles) {
       `pool:${pool.pool}`,
       width,
       `${name} takes ${gib(bytes)} of ${pool.pool}`,
+      `${gib(bytes)} of ${pool.pool}`,
     ]);
   };
   const dependsOn = new Map(profiles.map((profile) => [profile.name, profile.depends_on]));
@@ -428,11 +359,46 @@ function relations(status, profiles) {
         : [add("workload", needed, "Not running", "idle")];
       for (const target of targets) {
         const title = `${workload.workload_id} depends on ${needed}`;
-        edges.push(["depends", `workload:${workload.workload_id}`, target, 1.5, title]);
+        edges.push([
+          "depends",
+          `workload:${workload.workload_id}`,
+          target,
+          1.5,
+          title,
+          `Depends on ${target.slice("workload:".length)}`,
+        ]);
       }
     }
   }
   return { nodes: [...nodes.values()], edges };
+}
+
+function chains(nodes, edges) {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  return nodes
+    .filter(({ kind, state }) => kind === "workload" && state !== "idle")
+    .map(({ id, name, detail, state }) => {
+      const holder = edges.find(([kind, , to]) => kind === "lease" && to === id);
+      const uses = edges.filter(([kind, from]) => kind !== "lease" && from === id);
+      return h(
+        "article",
+        { class: "chain", "data-key": id, "data-state": state },
+        h("p", { class: "chain-holder" }, byId.get(holder[1]).name),
+        h(
+          "div",
+          { class: "chain-node" },
+          h("strong", null, name),
+          h("span", { class: "soft" }, detail),
+        ),
+        h(
+          "ul",
+          null,
+          uses.map(([kind, from, to, , , label]) =>
+            h("li", { class: `use-${kind}`, "data-key": `${kind}:${from}>${to}` }, label),
+          ),
+        ),
+      );
+    });
 }
 
 export function graph(status, profiles, { focus = null, compact = false } = {}) {
@@ -440,19 +406,19 @@ export function graph(status, profiles, { focus = null, compact = false } = {}) 
     return [calm("All quiet", "Nothing is running or reserved. Start a workload to see it here.")];
   }
   const { nodes, edges } = relations(status, profiles);
-  const shape = compact ? layers : columns;
-  const { places, headings, height } = shape.place(nodes);
+  if (compact) return chains(nodes, edges);
+  const { places, height } = layout(nodes);
   const touching = edges.filter(([, from, to]) => focus === from || focus === to);
   const near = places.has(focus)
     ? new Set([focus, ...touching.flatMap(([, from, to]) => [from, to])])
     : null;
+  const heading = (x, text) => svg("text", { class: "column", x, y: 14, "data-key": text }, text);
   return [
     svg(
       "svg",
       {
-        "data-key": compact ? "layers" : "columns",
-        class: compact ? "layers" : null,
-        viewBox: `-2 0 ${shape.width + 4} ${height}`,
+        "data-key": "graph",
+        viewBox: `-2 0 ${FULL_WIDTH + 4} ${height}`,
         role: "img",
         "aria-label": edges.map(([, , , , title]) => title).join(". "),
       },
@@ -474,11 +440,11 @@ export function graph(status, profiles, { focus = null, compact = false } = {}) 
           svg("path", { class: "arrow", d: "M 0 0 L 8 4 L 0 8 z" }),
         ),
       ),
-      headings.map(([x, y, text]) =>
-        svg("text", { class: "column", x, y, "data-key": text }, text),
-      ),
-      edges.map((found) => edge(found, places, near && focus, shape)),
-      [...places.values()].map((node) => drawNode(node, near, shape)),
+      heading(COLUMN.holder, "Held by"),
+      heading(COLUMN.workload, "Workloads and reservations"),
+      heading(COLUMN.pool, "Memory pools"),
+      edges.map((found) => edge(found, places, near && focus)),
+      [...places.values()].map((node) => drawNode(node, near)),
     ),
   ];
 }

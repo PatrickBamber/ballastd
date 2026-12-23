@@ -490,8 +490,8 @@ const HEALTH_TEXT = { green: "Healthy", amber: "Low on memory", red: "Not health
 function renderLogo(colour) {
   if ($("page").dataset.health === colour) return;
   $("page").dataset.health = colour;
-  for (const name of Object.keys(HEALTH_TEXT)) $(`logo-${name}`).hidden = name !== colour;
-  $("favicon").setAttribute("href", $(`logo-${colour}`).getAttribute("src"));
+  $("logo").setAttribute("aria-label", HEALTH_TEXT[colour]);
+  $("favicon").setAttribute("href", `ui/assets/status-${colour}.png`);
 }
 
 function connection() {

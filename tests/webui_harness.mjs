@@ -160,9 +160,6 @@ globalThis.document = {
   addEventListener() {},
 };
 globalThis.matchMedia = () => ({ matches: process.env.PHONE === "1" });
-for (const colour of ["green", "amber", "red"]) {
-  $(`logo-${colour}`).setAttribute("src", `ui/assets/status-${colour}.png`);
-}
 globalThis.sessionStorage = {
   getItem: (key) => stored.get(key) ?? null,
   setItem: (key, value) => stored.set(key, value),
@@ -337,7 +334,7 @@ const page = () => ({
   banner: { hidden: $("read-only").hidden, text: $("read-only").textContent },
   drain: control("drain"),
   reserve: control("reserve-submit"),
-  logos: ["green", "amber", "red"].filter((colour) => !$(`logo-${colour}`).hidden),
+  logo: { health: $("page").dataset.health, label: $("logo").getAttribute("aria-label") },
   favicon: $("favicon").getAttribute("href"),
   dialog: dialog(),
 });
