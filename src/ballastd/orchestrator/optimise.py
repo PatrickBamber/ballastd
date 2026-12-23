@@ -6,9 +6,9 @@ step that reads the answer, either begins the ordinary verified stop or skips th
 So a workload used since the plan is never stopped. What remains is a request that arrives
 after the server answered and before the signal: ballastd is not in the path of requests.
 
-A lease is a claim on the memory, so a workload is reclaimed only if its policy says that
-its lease does not protect it while it is idle (``reclaim_idle``), and never if it is pinned
-(``evictable = false``).
+Every idle workload is offered, although somebody holds its lease: memory that nothing uses
+helps nobody. A workload is pinned, and never offered, with ``reclaim_idle = false`` or
+``evictable = false`` in its policy.
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ Reader = Callable[[MetricsSource, float], Reading | None]
 @dataclass(frozen=True, slots=True)
 class IdlePolicy:
     idle_after_s: float
-    reclaim: bool = False
+    reclaim: bool = True
     evictable: bool = True
 
 
@@ -178,7 +178,7 @@ class Optimiser:
         if not policy.evictable:
             return "idle, but pinned (evictable = false)"
         if not policy.reclaim:
-            return "idle, but its lease protects it (reclaim_idle is not set)"
+            return "idle, but pinned (reclaim_idle = false)"
         return None
 
     def plan(self) -> OptimisePlan:
