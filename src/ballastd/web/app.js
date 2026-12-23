@@ -8,6 +8,8 @@ const POLL_MS = 3000;
 const READ_TIMEOUT_MS = 10000;
 const GIB = 2 ** 30;
 
+const phone = matchMedia("(max-width: 40rem)");
+
 const $ = (id) => document.getElementById(id);
 
 const state = {
@@ -184,7 +186,12 @@ function poolHero(pool, free) {
       { class: "hero-figure" },
       h("strong", null, amount),
       h("span", { class: "hero-unit" }, unit),
-      h("span", { class: "soft" }, `free to admit, ${Math.floor(percent)}% headroom`),
+      h("span", null, "free to admit"),
+      h(
+        "span",
+        { class: "soft" },
+        `${gibAvailable(pool.headroom_bytes)} headroom, ${Math.floor(percent)}%`,
+      ),
     ),
     sparkline(`pool:${pool.pool}`, {
       label: `Headroom of ${pool.pool}`,
@@ -225,7 +232,7 @@ function poolCard(pool, status) {
         "Before reservations",
         gibAvailable,
       ),
-      figure("Reservation debt (held)", pool.reservation_debt_bytes, "Reserved, not used yet"),
+      figure("Reservation debt", pool.reservation_debt_bytes, "Held: reserved, not used yet"),
       figure("Admission bound", pool.admissible_bytes, "Largest start that fits now", gibAvailable),
     ),
     measured &&
@@ -481,12 +488,10 @@ function health({ status, ready }) {
 const HEALTH_TEXT = { green: "Healthy", amber: "Low on memory", red: "Not healthy" };
 
 function renderLogo(colour) {
-  const source = `ui/assets/status-${colour}.png`;
-  if ($("logo").getAttribute("src") === source) return;
-  $("logo").setAttribute("src", source);
-  $("logo").setAttribute("alt", HEALTH_TEXT[colour]);
+  if ($("page").dataset.health === colour) return;
   $("page").dataset.health = colour;
-  $("favicon").setAttribute("href", source);
+  for (const name of Object.keys(HEALTH_TEXT)) $(`logo-${name}`).hidden = name !== colour;
+  $("favicon").setAttribute("href", $(`logo-${colour}`).getAttribute("src"));
 }
 
 function connection() {
@@ -551,7 +556,7 @@ function render() {
   for (const fill of $("cards").querySelectorAll("[data-fill]")) {
     fill.style.width = `${fill.dataset.fill}%`;
   }
-  patch($("graph"), graph(status, profiles, state.focus));
+  patch($("graph"), graph(status, profiles, { focus: state.focus, compact: phone.matches }));
   patch($("workloads"), workloadRows(data));
   patch(
     $("leases"),
@@ -588,6 +593,9 @@ function notify(level, text) {
   const dismiss = h("button", { type: "button" }, "Dismiss");
   const notice = h("div", { class: "notice", "data-level": level }, h("span", null, text), dismiss);
   dismiss.addEventListener("click", () => notice.remove());
+  if (level === "ok") {
+    for (const old of [...$("notices").children]) if (old.dataset.level === "ok") old.remove();
+  }
   $("notices").append(notice);
   while ($("notices").children.length > 3) $("notices").firstChild.remove();
   if (level === "ok") setTimeout(() => notice.remove(), 6000);
@@ -675,13 +683,34 @@ async function poll() {
   setTimeout(poll, POLL_MS);
 }
 
-function confirmAction({ title, text, items = [], action }) {
+function confirmAction({ title, text, groups = [], action }) {
   const dialog = $("confirm");
   if (dialog.open) return Promise.resolve(false);
   $("confirm-title").textContent = title;
   $("confirm-text").textContent = text;
-  $("confirm-items").replaceChildren(...items.map((item) => h("li", null, item)));
-  $("confirm-items").hidden = items.length === 0;
+  const filled = groups.filter(({ items }) => items.length);
+  $("confirm-items").replaceChildren(
+    ...filled.map(({ tone, heading, items }) =>
+      h(
+        "section",
+        { class: "group", "data-tone": tone },
+        h("h3", null, `${heading} (${items.length})`),
+        h(
+          "ul",
+          null,
+          items.map(({ name, detail }) =>
+            h(
+              "li",
+              null,
+              h("strong", null, name),
+              detail ? h("span", { class: "soft" }, detail) : null,
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  $("confirm-items").hidden = filled.length === 0;
   $("confirm-ok").textContent = action;
   dialog.returnValue = "";
   dialog.showModal();
@@ -722,21 +751,16 @@ const findReservation = (id) =>
 
 const describe = (id) => {
   const workload = findWorkload(id);
-  if (!workload) return id;
-  return `${id}, held by ${workload.owner}`;
+  return { name: id, detail: workload ? `held by ${workload.owner}` : null };
 };
 
-const DEPENDANTS = " Something else depends on it and may stop working:";
+const stopping = (ids) => ({ tone: "stop", heading: "Will stop", items: ids.map(describe) });
 
-const dependants = (workload) => ({
-  warning: workload.dependants.length ? DEPENDANTS : "",
-  items: workload.dependants.map((id) => {
-    const user = findWorkload(id);
-    return user ? `${id}, held by ${user.owner}` : id;
-  }),
+const dependants = (ids) => ({
+  tone: "keep",
+  heading: "Keeps running, but may stop working",
+  items: ids.map(describe),
 });
-
-const PLAN_USERS = "Still using them afterwards:";
 
 async function approveStart(name, plan, changed) {
   const running = state.data?.status.workloads.some((w) => w.spec_name === name);
@@ -746,16 +770,13 @@ async function approveStart(name, plan, changed) {
   if (running) reasons.push(`A copy of ${name} is already running, and this starts another one.`);
   reasons.push(
     plan.victims.length
-      ? "There is not enough free memory. Starting it will first stop:"
+      ? "There is not enough free memory, so other work has to stop first."
       : "Nothing has to stop to make room.",
   );
   return confirmAction({
     title: `Start ${running ? "another " : ""}${name}?`,
     text: reasons.join(" "),
-    items: [
-      ...plan.victims.map(describe),
-      ...(plan.dependants?.length ? [`${PLAN_USERS} ${plan.dependants.join(", ")}`] : []),
-    ],
+    groups: [stopping(plan.victims), dependants(plan.dependants ?? [])],
     action: plan.victims.length ? "Stop these and start" : "Start",
   });
 }
@@ -786,17 +807,16 @@ const actions = {
     const stopped = result.evicted.length
       ? ` Stopped to make room: ${result.evicted.join(", ")}.`
       : "";
-    return `Started ${result.workload_id}. The lease is held by ${OWNER}.${stopped}`;
+    return `Started ${result.workload_id}.${stopped}`;
   },
 
   async stop(api, id) {
     const workload = findWorkload(id);
     if (!workload?.lease_id) return null;
-    const { warning, items } = dependants(workload);
     const approved = await confirmAction({
       title: `Stop ${workload.spec_name}?`,
-      text: `This releases the lease held by ${workload.owner} and stops ${id}.${warning}`,
-      items,
+      text: `This releases the lease held by ${workload.owner} and stops ${id}.`,
+      groups: [dependants(workload.dependants)],
       action: "Stop workload",
     });
     if (!approved) return null;
@@ -811,14 +831,12 @@ const actions = {
     if (!workload) return null;
     const profile = state.data.profiles.find((p) => p.name === workload.spec_name);
     const pinned = profile?.evictable === false;
-    const { warning, items } = dependants(workload);
     const approved = await confirmAction({
       title: `Evict ${workload.spec_name}?`,
       text:
         `This stops ${id} as the operator. ${workload.owner} loses its lease without being asked.` +
-        (pinned ? " It is configured never to be evicted automatically." : "") +
-        warning,
-      items,
+        (pinned ? " It is configured never to be evicted automatically." : ""),
+      groups: [dependants(workload.dependants)],
       action: "Evict workload",
     });
     if (!approved) return null;
@@ -837,11 +855,10 @@ const actions = {
     const lease = findLease(id);
     if (!lease) return null;
     const workload = findWorkload(lease.workload_id);
-    const { warning, items } = workload ? dependants(workload) : { warning: "", items: [] };
     const approved = await confirmAction({
       title: "Release this lease?",
-      text: `${lease.owner} loses ${id}, and ${lease.workload_id} stops.${warning}`,
-      items,
+      text: `${lease.owner} loses ${id}, and ${lease.workload_id} stops.`,
+      groups: [dependants(workload?.dependants ?? [])],
       action: "Release and stop",
     });
     if (!approved) return null;
@@ -870,8 +887,22 @@ const actions = {
       title: `Drain ${state.data.status.pools.length > 1 ? "all pools" : "the pool"}?`,
       text:
         "This stops every leased workload and releases every reservation, whoever holds them. " +
-        "New work is refused until that is done:",
-      items: [`Leases: ${leases.length}`, `Reservations: ${reservations.length}`],
+        "New work is refused until that is done.",
+      groups: [
+        {
+          tone: "stop",
+          heading: "Leases to release",
+          items: leases.map((l) => ({ name: l.workload_id, detail: `held by ${l.owner}` })),
+        },
+        {
+          tone: "stop",
+          heading: "Reservations to release",
+          items: reservations.map((r) => ({
+            name: r.reservation_id,
+            detail: `${gib(r.bytes)}, held by ${r.owner}`,
+          })),
+        },
+      ],
       action: "Drain everything",
     });
     if (!approved) return null;
@@ -893,8 +924,17 @@ const actions = {
         title: "Reserve and stop workloads if needed?",
         text:
           `If ${gib(body.bytes)} are not free, the daemon stops lower-priority workloads, ` +
-          `whoever holds them.${used.length ? " Some of them are in use by others:" : ""}`,
-        items: used.map((w) => `${w.workload_id}, used by ${w.dependants.join(", ")}`),
+          "whoever holds them.",
+        groups: [
+          {
+            tone: "keep",
+            heading: "In use by others",
+            items: used.map((w) => ({
+              name: w.workload_id,
+              detail: `used by ${w.dependants.join(", ")}`,
+            })),
+          },
+        ],
         action: "Reserve",
       });
       if (!approved) return null;

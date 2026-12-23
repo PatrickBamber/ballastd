@@ -22,7 +22,7 @@ export const icon = (name) =>
   );
 
 const KEEP_MS = 5 * 60 * 1000;
-const LEAST_MS = 60 * 1000;
+const LEAST_MS = 15 * 1000;
 const GAP_MS = 15 * 1000;
 const HEIGHT = 100;
 const WIDTH = 300;
@@ -54,7 +54,11 @@ function place(points, limit) {
 export function sparkline(name, { label, limit = null }) {
   const history = histories.get(name);
   if (!history || history.points.length < 2) {
-    return h("div", { class: "spark waiting", "data-key": `spark:${name}` });
+    return h(
+      "div",
+      { class: "spark waiting", "data-key": `spark:${name}` },
+      "Collecting history\u2026",
+    );
   }
   const runs = [];
   let before = null;
@@ -108,11 +112,18 @@ export function readAt(element, share) {
 const RADIUS = 26;
 const AROUND = 2 * Math.PI * RADIUS;
 
-export function ring(share, text, title) {
+export function ring(share, { text, of, measured, title }) {
   const drawn = Math.min(1, Math.max(0, share));
   return h(
     "div",
-    { class: "ring", "data-key": "ring", role: "img", "aria-label": title, title },
+    {
+      class: "ring",
+      "data-key": "ring",
+      "data-measured": measured ? "true" : null,
+      role: "img",
+      "aria-label": title,
+      title,
+    },
     svg(
       "svg",
       { viewBox: "0 0 64 64" },
@@ -126,6 +137,6 @@ export function ring(share, text, title) {
         "stroke-dashoffset": (AROUND * (1 - drawn)).toFixed(2),
       }),
     ),
-    h("span", null, text),
+    h("span", null, text, h("small", null, of)),
   );
 }
