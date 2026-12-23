@@ -27,7 +27,7 @@ from ballastd.api.runtime import ServerSettings
 from ballastd.api.server import create_app
 from ballastd.link_scope import operation
 from ballastd.link_store import Address
-from ballastd.links import LinkBusy, LinkError, Links, link
+from ballastd.links import LinkBusy, LinkError, Links, _host, link
 from tests.asgi import running
 from tests.test_api import MUTATE, READ, make_config
 
@@ -437,19 +437,21 @@ def test_connect_says_that_nothing_answered(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="needs a second loopback address")
-def test_a_host_that_only_connects_cannot_keep_dashboards_out(tmp_path: Path) -> None:
+@pytest.mark.parametrize("hosts", [1, 6])
+def test_hosts_that_only_connect_cannot_keep_dashboards_out(tmp_path: Path, hosts: int) -> None:
     async def scenario() -> None:
         async with _pair(tmp_path) as pair:
             _cli(pair.directory, "approve", await pair.pair())
             silent = [
                 await asyncio.open_connection(
-                    pair.address.host, pair.address.port, local_addr=("127.0.0.2", 0)
+                    pair.address.host, pair.address.port, local_addr=(f"127.0.0.{2 + n % hosts}", 0)
                 )
-                for _ in range(100)
+                for n in range(120)
             ]
             await asyncio.sleep(0.05)
-            assert len(pair.target.arriving) == 16
-            assert await pair.request() == 200
+            assert len(pair.target.arriving) == min(16 * hosts, 64)
+            for _ in range(10):
+                assert await pair.request() == 200
             for _, writer in silent:
                 writer.close()
 
@@ -473,10 +475,13 @@ def test_a_machine_that_hangs_holds_up_no_other_and_not_the_shutdown(tmp_path: P
 
             await slow.target.close()
             await slow.target.start(hang)
-            changes = [asyncio.create_task(slow.request("/leases", "POST")) for _ in range(8)]
+            burst = [asyncio.create_task(slow.request("/leases", "POST")) for _ in range(30)]
             async with asyncio.timeout(5):
                 while len(slow.calls) < 8:
                     await asyncio.sleep(0.01)
+            refused = [task for task in burst if task.done()]
+            assert [type(task.exception()) for task in refused] == [LinkBusy] * 22
+            changes = [task for task in burst if not task.done()]
             with pytest.raises(LinkBusy):
                 await slow.request("/leases", "POST")
             environments = Environments(FastAPI(), "One", slow.dashboard)
@@ -583,3 +588,45 @@ def test_a_directory_that_cannot_be_used_leaves_the_daemon_running(tmp_path: Pat
             assert [found["id"] for found in listed.data["environments"]] == ["local"]
 
     asyncio.run(scenario())
+
+
+def test_the_listener_closes_at_once_although_connections_have_just_arrived(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        for _ in range(20):
+            pair = Pair(tmp_path)
+            await pair.target.start(pair.dispatch)
+            address = (pair.address.host, pair.address.port)
+            burst = [asyncio.create_task(asyncio.open_connection(*address)) for _ in range(16)]
+            while not pair.target.arriving:
+                await asyncio.sleep(0)
+            async with asyncio.timeout(3):
+                await pair.target.close()
+            for found in await asyncio.gather(*burst, return_exceptions=True):
+                if isinstance(found, tuple):
+                    assert await _refused(found[0])
+                    found[1].close()
+
+    asyncio.run(scenario())
+
+
+def test_nothing_sent_before_tls_passes_for_something_sent_over_it(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with _pair(tmp_path) as pair:
+            await pair.invite()
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"x")
+            near, far = socket.socketpair()
+            _, writer = await asyncio.open_connection(sock=near)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            await pair.target._serve(reader, writer, context, pair.dispatch)
+            assert writer.transport.is_closing()
+            far.close()
+
+    asyncio.run(scenario())
+
+
+def test_addresses_of_one_network_count_as_one_host() -> None:
+    assert _host("2001:db8:1:2::1") == _host("2001:db8:1:2:ffff::9")
+    assert _host("2001:db8:1:2::1") != _host("2001:db8:1:3::1")
+    assert _host("::ffff:192.0.2.1") == _host("192.0.2.1")
+    assert _host("192.0.2.1") != _host("192.0.2.2")
