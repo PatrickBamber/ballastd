@@ -71,6 +71,8 @@ class Session:
             return Snapshot.offline(Offline("ballastd is not reachable"))
         except ApiError as exc:
             if exc.status in _DENIED:
+                if self.connections[0].token is None:
+                    return Snapshot.offline(Offline("ballastd needs a token"))
                 return Snapshot.offline(Offline("ballastd did not accept the token"))
             return Snapshot.offline(Offline(f"ballastd failed to answer (HTTP {exc.status})"))
         except ValidationError:
