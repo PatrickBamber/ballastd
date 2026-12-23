@@ -120,7 +120,9 @@ const USES = { in_use: "In use", idle: "Idle", unknown: "Use not known" };
 
 function useLine(use) {
   if (!use) return null;
-  const advice = use.reclaimable ? "Optimise can free its memory" : use.reason;
+  const advice = use.reclaimable
+    ? "Optimise can free its memory"
+    : use.reason?.replace(/^idle, but /, "");
   return h(
     "p",
     { class: "use", "data-use": use.state },
@@ -371,7 +373,9 @@ function throughputSummary(activity) {
   const { tokens, running, waiting } = throughput(activity);
   if (tokens == null) return null;
   const text = [
-    running == null ? null : `${running.toFixed(0)} requests running`,
+    running == null
+      ? null
+      : `${running.toFixed(0)} ${running === 1 ? "request" : "requests"} running`,
     waiting == null ? null : `${waiting.toFixed(0)} queued`,
   ];
   return figure(
