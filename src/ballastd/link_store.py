@@ -69,7 +69,7 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _check(info: os.stat_result, *, directory: bool = False) -> None:
+def _check(info: os.stat_result, place: int | Path, *, directory: bool = False) -> None:
     expected = stat.S_ISDIR if directory else stat.S_ISREG
     if (
         not expected(info.st_mode)
@@ -77,10 +77,16 @@ def _check(info: os.stat_result, *, directory: bool = False) -> None:
         or not hostos.owned_by_user(info, "links", writable=0o077)
     ):
         raise LinkError("links require a private directory and files owned by this user")
+    problem = hostos.windows_access_problem(place, "links") if hostos.is_windows() else None
+    if problem is not None:
+        raise LinkError(
+            f"the links directory or a file in it {problem}: it holds keys and must be accessible "
+            "only to your user, SYSTEM and Administrators"
+        )
 
 
 def _ensure_private_place(directory: Path) -> None:
-    """Windows has no mode bits: what keeps others out there is the user's own profile."""
+    """On Windows, ``links_dir`` belongs into the user's own profile."""
     if not hostos.is_windows():
         return
     profile = os.environ.get("USERPROFILE")
@@ -99,7 +105,7 @@ class Store:
     def __init__(self, directory: Path) -> None:
         _ensure_private_place(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _check(directory.lstat(), directory=True)
+        _check(directory.lstat(), directory, directory=True)
         self.directory = directory
         self.path = directory / "links.json"
 
@@ -109,14 +115,14 @@ class Store:
         except FileNotFoundError:
             return State()
         with os.fdopen(fd, "rb") as stream:
-            _check(os.fstat(fd))
+            _check(os.fstat(fd), fd)
             return State.model_validate_json(stream.read())
 
     @contextmanager
     def edit(self) -> Iterator[State]:
         fd = hostos.open_private(self.directory / "lock", os.O_RDWR | os.O_CREAT, "links")
         with os.fdopen(fd, "r+b"):
-            _check(os.fstat(fd))
+            _check(os.fstat(fd), fd)
             hostos.flock_exclusive(fd, "links")
             state = self.read()
             yield state
@@ -130,7 +136,7 @@ class Store:
 
     def key(self, identity: str) -> Path:
         path = self.directory / f"{identity}.pem"
-        _check(path.lstat())
+        _check(path.lstat(), path)
         return path
 
     def generate(self) -> tuple[str, str]:

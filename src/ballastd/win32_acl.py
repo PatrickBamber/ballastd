@@ -71,14 +71,12 @@ class FileAccess:
         self._advapi32 = load("advapi32")
         self._kernel32.LocalFree.restype = _HANDLE
         self._kernel32.LocalFree.argtypes = (_HANDLE,)
+        about: tuple[Any, ...] = (ctypes.c_int, _DWORD, _PVOID, _PVOID, _PVOID, _PVOID, _PVOID)
         prototypes: tuple[tuple[str, Any, tuple[Any, ...]], ...] = (
             ("GetTokenInformation", _BOOL, (_HANDLE, ctypes.c_int, _PVOID, _DWORD, _PVOID)),
             ("ConvertSidToStringSidW", _BOOL, (_PVOID, _PVOID)),
-            (
-                "GetSecurityInfo",
-                _DWORD,
-                (_HANDLE, ctypes.c_int, _DWORD, _PVOID, _PVOID, _PVOID, _PVOID, _PVOID),
-            ),
+            ("GetSecurityInfo", _DWORD, (_HANDLE, *about)),
+            ("GetNamedSecurityInfoW", _DWORD, (ctypes.c_wchar_p, *about)),
             (
                 "ConvertSecurityDescriptorToStringSecurityDescriptorW",
                 _BOOL,
@@ -119,11 +117,12 @@ class FileAccess:
         )
         return self._take_text(text)
 
-    def sddl(self, handle: int) -> str:
-        """Owner and access list of the file behind ``handle``."""
+    def sddl(self, target: int | str) -> str:
+        """Owner and access list of an open file (its handle) or of a path."""
         descriptor = ctypes.c_void_p()
-        code = self._advapi32.GetSecurityInfo(
-            handle,
+        call = "GetNamedSecurityInfoW" if isinstance(target, str) else "GetSecurityInfo"
+        code = getattr(self._advapi32, call)(
+            target,
             _SE_FILE_OBJECT,
             _OWNER_AND_DACL,
             None,
@@ -133,7 +132,7 @@ class FileAccess:
             ctypes.byref(descriptor),
         )
         if code:
-            raise Win32Error("GetSecurityInfo", code)
+            raise Win32Error(call, code)
         text = ctypes.c_void_p()
         try:
             self._check(
@@ -146,5 +145,5 @@ class FileAccess:
             self._kernel32.LocalFree(descriptor)
         return self._take_text(text)
 
-    def problem(self, handle: int) -> str | None:
-        return problem(self.sddl(handle), self.user())
+    def problem(self, target: int | str) -> str | None:
+        return problem(self.sddl(target), self.user())

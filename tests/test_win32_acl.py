@@ -92,8 +92,8 @@ class FakeWindows:
             return 1
 
         def security(*arguments: Any) -> int:
-            handle, file_object, owner_and_dacl = arguments[:3]
-            assert (handle, file_object, owner_and_dacl) == (7, 1, 5)
+            assert arguments[0] in (7, "links")
+            assert arguments[1:3] == (1, 5)
             if not self.code:
                 self.held += 1
                 arguments[-1]._obj.value = 0x1234
@@ -103,6 +103,7 @@ class FakeWindows:
         self.GetTokenInformation = token
         self.ConvertSidToStringSidW = lambda _sid, text: give(ME, text)
         self.GetSecurityInfo = security
+        self.GetNamedSecurityInfoW = security
         self.ConvertSecurityDescriptorToStringSecurityDescriptorW = lambda _d, _r, _i, text, _n: (
             give(self.sddl, text)
         )
@@ -113,6 +114,7 @@ def test_asks_windows_and_frees_what_it_was_given() -> None:
     access = FileAccess(load=lambda _name: windows, error=lambda: 5)
     assert access.user() == ME
     assert access.sddl(7) == PRIVATE
+    assert access.sddl("links") == PRIVATE
     assert access.problem(7) is None
     assert windows.held == 0
 
@@ -129,6 +131,7 @@ def test_the_handle_of_the_open_file_is_judged(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle={3: 7}.__getitem__))
     monkeypatch.setattr(win32_acl, "FileAccess", lambda: FileAccess(load=lambda _name: windows))
     assert hostos.windows_access_problem(3, "a test") == "is accessible to WD"
+    assert hostos.windows_access_problem(Path("links"), "a test") == "is accessible to WD"
 
 
 @pytest.mark.parametrize("console", [True, False])
