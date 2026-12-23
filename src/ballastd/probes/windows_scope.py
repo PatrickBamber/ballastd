@@ -33,7 +33,8 @@ workload started is left. It rests on four facts:
 4. Ask the job again, and read the port until it has no more to tell; if it always has,
    the look fails, keeping all it learned. One that ended meanwhile is a ghost until the
    *next* list, which is the first to show all it started. What remains of the descendants
-   of members and ghosts was started outside the job, and is put into it. Only a child of
+   of members and ghosts was started outside the job. It is held, and put into the job by a
+   later look, as Windows may still be creating it, and would fail to. Only a child of
    a *held* parent qualifies for that, and only after its own handle confirmed parent and
    creation time, so no reused PID leads to a stranger. One that has ended is taken for a
    process of the job only if its PID had been reported before its mark, and if there is a
@@ -125,6 +126,13 @@ _ROUNDS: Final = 16
 _BUDGET: Final = 100_000
 _SPARE: Final = 1_000
 """How many processes that have ended may stay held if one look after the other fails."""
+_SETTLING: Final = 2_000
+"""How long, in ms, a process is left alone after it was found outside the job.
+
+The programs that Windows starts outside every job get one of their own while they are being
+created. If ours came first, they would fail to start, with "access denied". That takes some
+20 ms, but can take longer on a busy computer.
+"""
 _RESOLUTION: Final = 350_000
 """How much, in 100 ns, the uptime and creation times can be off, each by a tick of 16 ms."""
 
@@ -169,6 +177,8 @@ class _Member:
     past: _Past
     trusted: bool = False
     """Whether it was ours when the previous list was taken, and so is all it started since."""
+    due: int | None = None
+    """If it was found outside the job, the uptime from which on it is to be put into it."""
 
 
 @dataclass(slots=True)
@@ -388,7 +398,7 @@ class JobScope:
     ``contained`` and ``empty`` are the findings of the last completed look. Every handle
     is that of a member, a sight, the job, the port, or in ``_dead``, or in
     ``_retired`` until it has been closed.
-    ``closing`` is set once the scope is being given up, for good.
+    ``ending`` is set once all of it is to end, and ``closing`` once it is given up, for good.
     """
 
     api: Kernel32
@@ -399,6 +409,7 @@ class JobScope:
     breach: str | None = None
     contained: bool = False
     empty: bool = False
+    ending: bool = False
     closing: bool = False
     _joined: _Backlog = field(default_factory=_Backlog)
     _ghosts: _Ghosts = field(default_factory=dict)
@@ -578,7 +589,11 @@ class JobScope:
             self._joined.gone(pid)
 
     def end(self) -> None:
-        """Terminate the job, and again as long as something had to be put into it."""
+        """Terminate the job, and again as long as something had to be put into it.
+
+        That is done at once from now on, as it does not matter if a process fails to start.
+        """
+        self.ending = True
         try:
             self.look()
         finally:
@@ -835,8 +850,7 @@ class JobScope:
                 continue
             for entry in ours:
                 self._resolve(listing, entry)
-            if self.breach is not None:
-                self._retry()
+            self._gather()
             self._read_port()
             if not self._joined:
                 break
@@ -1006,11 +1020,8 @@ class JobScope:
         return held is not None and held.entry == entry
 
     def _resolve(self, listing: _Listing, entry: ProcessEntry) -> None:
-        """See that a descendant is in the job, or breach the scope for what was found."""
+        """See that a descendant is held, or breach the scope for what was found."""
         if self._holds(entry) and not listing.outlived(entry, held=True):
-            member = self.members[entry.pid]
-            if not member.inside:
-                self._contain(entry.pid, member)
             return
         sight = listing.sights[entry]
         why = sight.verdict
@@ -1021,7 +1032,7 @@ class JobScope:
                 past = self._recall(entry.pid, _Past(), inside=inside)
                 member = self._keep(entry, sight, sight.handle, past, inside=inside)
                 if not inside:
-                    self._contain(entry.pid, member)
+                    member.due = self.api.uptime_ms() + _SETTLING
         elif why == _ENDED and listing.excuses(entry):
             return
         if why is not None:
@@ -1079,9 +1090,19 @@ class JobScope:
             return
         member.inside = self.contained = True
 
-    def _retry(self) -> None:
+    def _gather(self) -> None:
+        """Put the members found outside the job into it once they are due, or all are to end.
+
+        Until then they count as running. One that ends before that breaches the scope, as it
+        does if Windows forbids it. That is tried again each time.
+        """
+        uptime = self.api.uptime_ms()
         for pid, member in self.members.items():
-            if not member.inside and self.api.running(member.handle):
+            if member.inside or member.due is None:
+                continue
+            if not self.api.running(member.handle):
+                self._breach(pid, "it ended before it could be put into it")
+            elif self.ending or uptime >= member.due:
                 self._contain(pid, member)
 
     def _breach(self, pid: int, why: Win32Error | str) -> None:
