@@ -53,6 +53,10 @@ class ApiConfig(StrictModel):
     such as a reverse proxy that rewrites ``Host``. Needs bearer tokens, which every request
     still has to carry. The daemon's own address needs no entry."""
 
+    links_dir: SafeText | None = None
+    """Private directory of ``ballast link``: keys and grants of linked machines. ``None``: this
+    daemon neither shows other machines nor lets another one in."""
+
     @field_validator("allowed_origins")
     @classmethod
     def _exact_origins(cls, origins: tuple[str, ...]) -> tuple[str, ...]:
@@ -196,7 +200,7 @@ def load_config(path: Path) -> DaemonConfig:
 
     Raises :class:`~ballastd.errors.ConfigError` if the file cannot be read or
     decoded, and :class:`pydantic.ValidationError` if its content is invalid.
-    A relative ``state_dir`` is resolved against the config file's directory.
+    A relative ``state_dir`` or ``links_dir`` is resolved against the config file's directory.
     """
     try:
         with path.open("rb") as fh:
@@ -204,8 +208,9 @@ def load_config(path: Path) -> DaemonConfig:
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"cannot read config {path}: {exc}") from exc
     config = DaemonConfig.model_validate(data)
-    state_dir = Path(config.state_dir)
-    if state_dir.is_absolute():
-        return config
-    resolved = (path.parent.resolve() / state_dir).absolute()
-    return DaemonConfig.model_validate({**config.model_dump(), "state_dir": str(resolved)})
+    base = path.parent.resolve()
+    api = config.api.model_dump()
+    if config.api.links_dir is not None:
+        api["links_dir"] = str((base / config.api.links_dir).absolute())
+    state_dir = str((base / config.state_dir).absolute())
+    return DaemonConfig.model_validate({**config.model_dump(), "api": api, "state_dir": state_dir})

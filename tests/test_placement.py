@@ -92,9 +92,12 @@ def test_choose_existing_then_no_eviction_then_other_plans(tmp_path: Path) -> No
             assert started.status == 201
             again = await dashboard.request("POST", "/placement", _SOURCE)
             reuse, extra, other = again.data["candidates"]
-            assert reuse["reuse"] and reuse["reuse_id"] == started.data["workload_id"]
-            assert reuse["victims"] == [] and reuse["headroom_bytes"] == 40 * GIB
-            assert not extra["reuse"] and extra["headroom_bytes"] == 20 * GIB
+            assert reuse["reuse"]
+            assert reuse["reuse_id"] == started.data["workload_id"]
+            assert reuse["victims"] == []
+            assert reuse["headroom_bytes"] == 40 * GIB
+            assert not extra["reuse"]
+            assert extra["headroom_bytes"] == 20 * GIB
             assert second == other
             assert len((await remote.request("GET", "/leases")).data) == 1
 

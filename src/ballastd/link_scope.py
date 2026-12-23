@@ -3,13 +3,13 @@
 import re
 
 _READ = re.compile(
-    r"/(?:status|about|activity|profiles|leases|reservations|ready|workloads(?:/[\w.-]+)?)"
+    r"/(?:status|about|activity|profiles|leases|reservations|ready|workloads(?:/[a-z0-9._:-]+)?)"
 )
 _WRITE = re.compile(
-    r"/(?:leases|leases/[\w.-]+/renew|workloads/[\w.-]+/stop|optimise/apply|drain"
-    r"|reservations|reservations/[\w.-]+/renew)"
+    r"/(?:leases|leases/[a-z0-9._:-]+/renew|workloads/[a-z0-9._:-]+/stop|optimise/apply|drain"
+    r"|reservations|reservations/[a-z0-9._:-]+/renew)"
 )
-_DELETE = re.compile(r"/(?:reservations|leases)/[\w.-]+")
+_DELETE = re.compile(r"/(?:reservations|leases)/[a-z0-9._:-]+")
 
 
 def operation(method: str, path: str) -> str | None:

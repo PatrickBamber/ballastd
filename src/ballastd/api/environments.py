@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from collections.abc import Callable
@@ -19,8 +18,21 @@ if TYPE_CHECKING:
     from ballastd.links import Links
 
 
+MAX_BODY = 64 * 1024
+
+
 def _error(status: int, code: str, message: str) -> tuple[int, bytes]:
     return status, json.dumps({"error": {"code": code, "message": message}}).encode()
+
+
+async def _bounded(request: Request) -> bytes | None:
+    """The body, read only as far as a link would carry it."""
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_BODY:
+            return None
+    return body
 
 
 class Environments:
@@ -28,7 +40,6 @@ class Environments:
         self.app = app
         self.name = name
         self.links = links
-        self.slots = asyncio.Semaphore(12)
 
     def members(self) -> list[dict[str, str]]:
         peers = self.links.peers() if self.links else []
@@ -81,12 +92,14 @@ class Environments:
         if self.links is None or operation(method, path) is None:
             return _error(404, "unknown_operation", "Unknown linked operation")
         try:
-            async with asyncio.timeout(8 if operation(method, path) == "read" else 120), self.slots:
-                return await self.links.request(peer, method, path, body)
+            status, reply = await self.links.request(peer, method, path, body)
         except OSError:
             return _error(
                 503, "peer_unavailable", "Machine unavailable. Check its state before retrying."
             )
+        if not 200 <= status < 600 or status == 401:
+            return _error(502, "peer_failed", "The linked machine gave an answer of no use")
+        return status, reply
 
     def install(self, access_for: Callable[[Request], str]) -> None:
         @self.app.get("/environments")
@@ -108,9 +121,11 @@ class Environments:
             elif required == "control" and caller != "control":
                 status, payload = _error(403, "forbidden", "Control access required")
             else:
-                status, payload = await self.request(
-                    peer, request.method, path, await request.body()
-                )
+                body = await _bounded(request)
+                if body is None:
+                    status, payload = _error(413, "too_large", "The request is too large")
+                else:
+                    status, payload = await self.request(peer, request.method, path, body)
                 if path == "/about" and status == 200 and caller == "read":
                     return JSONResponse(dict(json.loads(payload), access="read"))
             return Response(payload, status_code=status, media_type="application/json")
