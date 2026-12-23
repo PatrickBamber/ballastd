@@ -37,7 +37,7 @@ async def _bounded(request: Request) -> bytes | None:
 def _read_only(about: bytes) -> tuple[int, bytes]:
     try:
         return 200, json.dumps(dict(json.loads(about), access="read")).encode()
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return _error(502, "peer_failed", "The linked machine gave an answer of no use")
 
 
