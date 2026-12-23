@@ -24,12 +24,22 @@ them are treated as security bugs:
   with `hmac.compare_digest`, and `mutate` strictly implies `read`. Auth runs
   before request body parsing on all routes except `GET /health` and the static
   files of the web GUI (`/ui`, `/ui/assets/*`).
+- **Metrics:** the daemon asks a model server for figures only at the configured `http://`
+  address on a loopback host, without credentials, redirects or proxies, and with limits on
+  time and size. `GET /about` and `GET /activity` need a token like every other route.
+- **Tray icon:** `ballast tray` only sends requests, with the tokens every client uses, and
+  listens on nothing. It never shows or logs a token, puts none in its start-at-login entry,
+  and stops, evicts or drains only after a confirmation.
 - **Web GUI:** its files are identical for every caller and never contain a token.
   They are sent with a Content-Security-Policy that allows only the daemon's own
   scripts and styles and forbids framing. The browser keeps the token in
   `sessionStorage` only.
 - **No state changes from web pages:** every method but `GET`, `HEAD` and `OPTIONS`
-  is refused (403) if its `Origin` is not a loopback host, with or without tokens.
+  is refused (403) if its `Origin` is a foreign page, with or without tokens. Loopback
+  hosts are not foreign. With tokens, neither is the address that the request itself
+  names in `Host`, nor an exact entry of `[api] allowed_origins`; a valid token is checked
+  before that and is always required, and a browser never adds it by itself. Without tokens
+  neither exception exists, and the daemon refuses to start with `allowed_origins`.
   Without tokens a non-loopback `Host` over TCP is refused as well (DNS
   rebinding). `GET` routes are read-only and are not checked: a daemon without
   tokens can be read by any local process, and by a page that rebinds its name.

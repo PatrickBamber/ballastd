@@ -147,8 +147,8 @@ From now on commands in this terminal that ask a daemon, such as `ballast drain`
 server. `ballast service`, `init` and `calibrate` are always about the machine you sit at.
 Use another terminal for the daemon there.
 
-This is also the way to use all of the web GUI remotely: the daemon refuses changes
-from web pages that were not opened on a loopback address.
+This is also the way to use the web GUI remotely if the server has no tokens: it then
+refuses changes from web pages that were not opened on a loopback address.
 
 ### From another machine, directly
 
@@ -175,6 +175,15 @@ from web pages that were not opened on a loopback address.
    ```
 
    Here, too, that terminal is for the server, except for `ballast service`.
+5. Or open `http://<address or name>:7433/ui` in a browser there. With a control token (`mutate`)
+   you can use all of it; with a read token you can look. If an action says
+   "origin not allowed", there is a proxy in between that changes the `Host` header: add the
+   address that your browser shows, without a path, and restart the daemon:
+
+   ```toml
+   [api]
+   allowed_origins = ["https://ballast.example"]
+   ```
 
 For an agent on the other machine, give the server's token a name of its own:
 
@@ -193,14 +202,63 @@ Use a network that encrypts (a VPN such as WireGuard), or put a reverse proxy wi
 in front of the loopback address, with tokens set, and give clients its `https://` URL.
 Do not expose the port to the internet.
 
-## 5. Change or remove it
+## 5. Add a tray icon
+
+Optional. `ballast tray` shows the daemon's state next to the clock, on this machine or for
+the one that `BALLAST_URL` names. It needs a graphical session.
+
+| Icon | Meaning |
+| --- | --- |
+| Green | Healthy |
+| Amber | A memory pool has less than 10% headroom, or was not measured |
+| Red | The daemon is down, not ready, or does not accept the token |
+
+The menu lists each pool's headroom, also as a bar, the largest model loaded, the workloads and the leases.
+Stop, evict and drain ask first. If idle workloads could be stopped to free memory, a line says so
+and leads to the dashboard. "Open dashboard" opens `/ui`.
+
+**Windows and macOS:** install the extra along with ballastd:
+
+```sh
+uv tool install "ballastd[tray] @ git+https://github.com/PatrickBamber/ballastd"
+```
+
+**Linux:** the icon needs PyGObject and AppIndicator, which come from the distribution, so
+the tray gets an environment of its own that sees the system's Python packages (3.11 or
+newer). On Debian and Ubuntu:
+
+```sh
+sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1
+python3 -m venv --system-site-packages ~/.local/share/ballast-tray
+~/.local/share/ballast-tray/bin/pip install \
+  "ballastd[tray] @ git+https://github.com/PatrickBamber/ballastd"
+~/.local/share/ballast-tray/bin/ballast tray
+```
+
+**GNOME** shows no tray icons by itself. Ubuntu comes with the extension that adds them; on
+other systems install
+[AppIndicator Support](https://extensions.gnome.org/extension/615/appindicator-support/).
+Without it `ballast tray` prints a warning, and the dashboard at `/ui` shows the same and more.
+
+To start it at every login, for your user only, run this with the same `ballast`:
+
+```sh
+ballast tray autostart enable    # or disable, status
+```
+
+The entry holds no address and no token. The tray finds both as `ballast status` does, so set
+`BALLAST_URL` and `BALLASTD_TOKEN`, if you need them, where your desktop session gets its
+environment, not only in a terminal. On Windows these are your user's environment variables.
+With only the read token the tray shows everything and may change nothing.
+
+## 6. Change or remove it
 
 - Address, port, pools, safety floors (`floor_bytes`), workloads and their limits are
   all in `ballastd.toml`. `ballast config check FILE` reports mistakes and unknown keys.
 - `state_dir` is relative to the config file unless it is absolute.
 - Upgrade: `uv tool upgrade ballastd`, then `ballast service install` with the same options
   as the first time (only the token file is remembered).
-- Remove: `ballast service uninstall --drain`, `uv tool uninstall ballastd`, and delete
+- Remove: `ballast tray autostart disable` if you use the tray, `ballast service uninstall --drain`, `uv tool uninstall ballastd`, and delete
   `~/.config/ballastd`.
 
 What is and isn't supported on each system is in the [README](../README.md). What

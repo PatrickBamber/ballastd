@@ -194,10 +194,12 @@ Python. CI tests it against simulated Win32 calls on Linux.
 - Local HTTP API on `127.0.0.1:7433` (optional Unix socket). Binding any other
   address requires scoped bearer tokens (`BALLASTD_READ_TOKEN`,
   `BALLASTD_MUTATE_TOKEN`). Every method but `GET`, `HEAD` and `OPTIONS` is refused
-  with 403 when its `Origin` isn't a loopback host. Without tokens a non-loopback
-  `Host` over TCP is refused too, so web pages can't drain or evict through your
-  browser.
+  with 403 when its `Origin` is a foreign web page. Pages from loopback hosts are not
+  foreign. With tokens, neither are the daemon's own address and
+  `allowed_origins`; the token is still required. Without tokens a non-loopback `Host`
+  over TCP is refused too, so web pages can't drain or evict through your browser.
 - Web GUI at `http://127.0.0.1:7433/ui`, served by the daemon. See [Web GUI](#web-gui).
+- Tray or menu-bar icon: `ballast tray`, an optional extra. See [Tray icon](#tray-icon).
 - Client connection (first match wins). Endpoint: `--uds`/`--url`, then
   `BALLAST_UDS`/`BALLAST_URL`, then `[api]` `host`/`port` of
   `~/.config/ballastd/ballastd.toml` (`$XDG_CONFIG_HOME` respected; a wildcard
@@ -349,23 +351,118 @@ pools, workloads, leases and reservations, and to start, stop, renew, reserve an
 drain. The page is static and part of the package: it loads nothing from other
 hosts, and it refreshes every 3 seconds while its tab is visible.
 
+- **On top** are the headroom of all pools together, how many workloads run, the health, and the tokens
+  per second if a server reports them.
+- **Memory pools** shows for each pool what is free, what takes the rest, and how that went since you
+  opened the page (up to 5 minutes, kept in the page only).
+- **Workloads** has a card for each with its state (Running, Starting, Stopping, Evicted, Failed),
+  its share of the pool and its controls. **Who uses what** draws who holds which workload,
+  which pool it takes memory from, and what it depends on. The tables below have every detail.
+- **Details.** Click a workload's card or its box in the graph (or press Enter on it). A drawer shows
+  its reserved, current and highest memory with their course, whether it is in use, who holds it and
+  until when, how long it runs, what happened to it, its dependencies and its command, and what
+  its model server reports. A server without `[workloads.metrics]`, such as speech, has no such section.
+  The course and the events are kept in memory (half an hour, the last 32 events) and start again when
+  ballastd restarts. What looks like a secret in a command is shown as `[hidden]`.
+- **Live figures** are real or absent. CPU and network of the host are shown on Linux. A
+  workload shows what its model server reports, if you say where:
+
+  ```toml
+  [[workloads]]
+  name = "vllm"
+  depends_on = ["embeddings"]       # optional: a line in the graph, and a warning
+  [workloads.metrics]
+  kind = "vllm"                     # tokens/s, requests, KV cache; or "ollama": loaded models
+  url = "http://127.0.0.1:8000"     # loopback only, without /metrics
+  ```
+
+  If the server asks for a key on `/metrics`, add `api_key_env = "VLLM_API_KEY"`, the name of a
+  variable in the daemon's environment. It is sent to that address only. Do not put it into
+  `ballastd.env`, which may hold nothing but ballastd's own tokens: with systemd, use a second
+  `EnvironmentFile=` in `systemctl --user edit ballastd`.
+  `depends_on` is only information: nothing is started or stopped because of it, but the page
+  and the tray say what depends on a workload before they stop it.
+- **Optimise** shows which idle workloads could be evicted and what that frees, and evicts them
+  after you agree. See [Idle workloads](#idle-workloads). A read token shows the plan only.
+- **From another machine** it works at the daemon's address if tokens are set. Behind a
+  reverse proxy that changes the `Host` header, add the address in the browser's address bar:
+
+  ```toml
+  [api]
+  allowed_origins = ["https://ballast.example"]
+  ```
 - **Tokens.** Without bearer tokens the page works at once. With them it asks for
   one and keeps it in `sessionStorage`, so it is forgotten when you close the tab or
-  press **Clear Token**. A `read` token shows everything; an action then fails with a
-  message that it needs the `mutate` scope.
-- **Start** plans first. If other workloads would have to stop, it lists them and
+  press **Clear Token**. A `read` token shows everything, but its controls are off and
+  say why: they need a control token (`mutate` scope).
+- **Start workload** plans first. If other workloads would have to stop, it lists them and
   asks. Only the listed ones can be stopped (`approved_victims`): if others are needed
   by then, the daemon refuses and the page asks again. The lease is held by `web-ui`
   with the profile's own timers.
 - An action belongs to the token it was started with. After **Clear Token** or a new
   login its remaining steps are dropped, but a request already sent still completes.
-- **Stop** releases the workload's lease on behalf of its holder
-  (`DELETE /leases/{id}`). **Evict** stops it as the operator, whoever holds it
+- **Stop (graceful)** releases the workload's lease on behalf of its holder
+  (`DELETE /leases/{id}`). **Evict (free memory now)** stops it as the operator, whoever holds it
   (`POST /workloads/{id}/stop`), even if its profile is `evictable = false`. Both ask
-  first and wait for verified release, as do **Release** and **Drain**.
+  first and wait for verified release, as do **Release** and **Drain**, which empties every
+  pool. New work is refused until the drain is done.
+- **About & settings** has the version, the build, links and the refresh setting.
 - **Admission bound** is `admissible_bytes` and **Reservation debt (held)** is
   `reservation_debt_bytes`; see [Headroom telemetry](#headroom-telemetry). Available
   memory is rounded down, so a figure never promises more than there is.
+
+## Idle workloads
+
+`ballast optimise` frees the memory of workloads that nobody uses. It shows a plan and asks:
+
+```text
+$ ballast optimise
+evict chat-3f2a (held by team-a, idle for 47 min): frees 20.00GiB of unified
+keep  code-91bc: in use
+keep  tts-07de: not known to be idle: its server reports no requests and tokens
+Evict these now? [y/N]:
+```
+
+`--dry-run` only shows the plan, `--yes` does not ask. Right before a workload is stopped its
+server is asked again, and one that was used since the plan is skipped.
+
+A workload is offered only if you allow it, because its lease otherwise protects it:
+
+```toml
+[policies.chat]
+reclaim_idle = true                 # its lease does not protect it while it is idle
+idle_after_s = 1800                 # default: `idle_after_s` in [daemon], 900 seconds
+
+[[workloads]]
+name = "chat"
+# ... charges, launch and so on
+[workloads.metrics]                 # right below its workload; without it, its use is not known
+kind = "vllm"
+url = "http://127.0.0.1:8000"
+```
+
+Only vLLM reports enough to prove that nothing runs. Ollama and all others are "not known" and stay.
+Check that `url` is this workload's own server. The dashboard's cards say whether each workload is in
+use, and the tray's menu says when there is memory to free. How it works:
+[decision record](https://github.com/PatrickBamber/ballastd/blob/main/docs/decisions/0004-optimise.md).
+
+## Tray icon
+
+`ballast tray` shows the daemon's health next to the clock: green is healthy, amber means
+that a pool has less than 10% headroom, red that the daemon is down, not ready or refuses the
+token. Its menu lists headroom, workloads, leases and the largest model loaded, opens the
+dashboard, and stops, evicts or drains after a confirmation.
+
+It is an optional extra, `ballastd[tray]`; the daemon doesn't need its dependencies. It is a
+client like any other, with the same endpoint and tokens as `ballast status`, and opens no
+port. `ballast tray autostart enable` starts it at login on Linux, macOS and Windows.
+[Install it](https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md#5-add-a-tray-icon).
+
+To try or record both without touching real workloads, run `ballast demo`
+([script](https://github.com/PatrickBamber/ballastd/blob/main/docs/DEMO.md)).
+
+GNOME shows tray icons only with the AppIndicator extension, which Ubuntu includes. Without
+it, use the web GUI.
 
 ## Memory accounting
 
@@ -504,6 +601,7 @@ Source layout (`src/ballastd/`):
 | `orchestrator/` | Admission/eviction engine, planner, PSI guard, reaper, crash recovery |
 | `api/` | FastAPI server, scoped bearer auth, runtime wiring, strict schemas |
 | `web/` | Static files of the web GUI |
+| `tray/` | Tray icon, an optional extra that only uses the HTTP API |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio and streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and HTTP/Unix-socket client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config generation, `calibrate` |

@@ -52,6 +52,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+tray = [
+    "pillow>=11",
+    "pystray>=0.19.5,<0.20",
+]
 dev = [
     "pytest>=8",
     "hypothesis>=6.100",

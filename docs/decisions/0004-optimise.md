@@ -1,0 +1,81 @@
+# 0004: Stopping idle workloads
+
+Status: accepted for 0.4.0, December 2026. The last two sections are proposals for 0.5.
+
+## Question
+
+A model that nobody uses still holds its memory. How does ballastd find out that nobody uses
+it, and what may it do about that?
+
+## Decision
+
+**Use is one of three states**, not a flag: in use, idle since a time, or not known. Only proof
+makes a workload idle:
+
+- Its server reports requests (running and waiting) and tokens, there are none, and the token
+  counters have not moved for `idle_after_s` (900 seconds by default). Today that is vLLM, through
+  `[workloads.metrics]`.
+- Its lease was not renewed in that time either.
+- The figures are recent and without a gap. The time counts up to the last answer, not up to now,
+  and starts again after an answer that was missing or could not be read in full.
+
+Everything else is not known, and stays. Ollama reports loaded models but no requests, so its
+workloads are never idle. So are those without `[workloads.metrics]`.
+
+**A lease protects its workload** unless the policy says otherwise. Every running workload has
+exactly one lease, so "idle and without a lease" would never be true. `reclaim_idle = true` in
+`[policies.<workload>]` says that the lease does not protect it while it is idle. It is off by
+default. `evictable = false` always wins.
+
+**Plan, then apply.** `POST /optimise/plan` names what would stop, what that frees and why
+the rest stays; it stops nothing, so a read token is enough. `POST /optimise/apply` takes the id of
+that plan, once, within 5 minutes; asking again prolongs nothing. It asks each server again, and reads the answer and begins the
+stop in one step that nothing can interrupt. What was used in between, or can't be proven idle
+any more, is skipped, also if it has been used and is idle again. The stop is the ordinary one, with verified release.
+
+`tests/test_usage.py` checks "what was used lately is never idle" with random histories. The TLA+ model
+was not extended: it has no notion of requests, and for the ledger this stop is an ordinary one.
+
+## Limits
+
+- ballastd is not in the path of requests. One that arrives after the server's answer and
+  before the stop signal is cut off, as with any stop. This is milliseconds, not minutes.
+- A wrong `url` in `[workloads.metrics]` that points to another vLLM server gives that one's figures.
+- After a restart of the daemon a workload counts as used at the moment of the first reading.
+- There is no MCP tool: an agent should release its own lease, not stop the work of others.
+
+## Not the same as `idle_ttl_s`
+
+`idle_ttl_s` ends a lease whose holder no longer renews it, automatically, whatever the server
+does. Optimise looks at the server and stops nothing without a confirmation.
+
+## Proposed for 0.5: automatic mode
+
+Off by default, per workload:
+
+```toml
+[policies.chat]
+reclaim_idle = "auto"
+idle_after_s = 1800
+```
+
+- It begins as a rehearsal: for some days the audit log only says what would have been stopped. A
+  second setting turns it on.
+- It uses the same plan and the same check, and at most one workload at a time.
+- Open: does it act on time alone, or only when a pool is low? Proposed: only when low, as loading
+  a model again costs minutes and free memory by itself earns nothing.
+
+## Proposed for 0.5: does the declared memory fit?
+
+Compare `charges` with what was measured, for each workload:
+
+| Shown | When |
+| --- | --- |
+| Fits | The highest measured use is 80 to 100% of the declared memory |
+| Too large | It stayed below 80% through enough hours of real use |
+| Too small | It was above the declared memory |
+| Not known | Too little history, or not measured |
+
+It needs a history of peaks in the store, which 0.4.0 does not have. For vLLM the KV cache matters
+too: it allocates its cache at the start, so the memory looks fully used while `kv_cache_percent`
+shows that a smaller one would do. The advice is a sentence, never a change of the configuration.

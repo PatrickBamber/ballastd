@@ -1,0 +1,161 @@
+"""The tray's requests to the daemon, with the endpoint and tokens every client uses."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+
+from ballastd.client import ApiError, BallastClient, DaemonUnreachable, quote_segment
+from ballastd.clientconf import Connection, resolve_connection
+from ballastd.tray.model import Offline, Profile, Readiness, Snapshot, Status
+from ballastd.tray.view import Destructive, Drain, Evict, Stop
+
+__all__ = ["ActionFailed", "Session", "connect", "dashboard_url"]
+
+READ_TIMEOUT_S = 10.0
+_DENIED = frozenset({401, 403})
+_GONE = 404
+_UNCLEAR = 500
+_NOT_UNDERSTOOD = 422
+_TOO_OLD = "Nothing was drained: ballastd is older than this tray. Update it first"
+_CHANGED = "Nothing was drained: leases or reservations have changed"
+_PROFILES = TypeAdapter(list[Profile])
+
+
+class _Ended(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    state: str
+
+
+class _Drained(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    ok: bool
+    errors: list[Any]
+
+
+class ActionFailed(Exception):
+    """An action did not succeed. The text is shown to the user."""
+
+
+def dashboard_url(connection: Connection) -> str | None:
+    """``/ui`` of the daemon, without credentials; ``None`` for a Unix socket."""
+    if connection.uds is not None:
+        return None
+    parts = urlsplit(connection.url)
+    netloc = parts.netloc.rpartition("@")[2]
+    return urlunsplit((parts.scheme, netloc, f"{parts.path.rstrip('/')}/ui", "", ""))
+
+
+@dataclass(frozen=True, slots=True)
+class Session:
+    """One endpoint and its tokens. An action uses the session whose figures the user saw.
+
+    Two of them are equal if they reach the same daemon with the same tokens.
+    """
+
+    connections: tuple[Connection, Connection] = field(repr=False)
+    reader: BallastClient = field(compare=False)
+    actor: BallastClient = field(compare=False)
+    dashboard: str | None
+
+    def snapshot(self) -> Snapshot:
+        try:
+            return self._snapshot()
+        except DaemonUnreachable:
+            return Snapshot.offline(Offline("ballastd is not reachable"))
+        except ApiError as exc:
+            if exc.status in _DENIED:
+                return Snapshot.offline(Offline("ballastd did not accept the token"))
+            return Snapshot.offline(Offline(f"ballastd failed to answer (HTTP {exc.status})"))
+        except ValidationError:
+            return Snapshot.offline(Offline("The answer did not come from a known ballastd"))
+
+    def _snapshot(self) -> Snapshot:
+        self.reader.without_token().call("GET", "/health", timeout=READ_TIMEOUT_S)
+        status = Status.model_validate(self._read("/status"))
+        ready = self.reader.request("GET", "/ready", timeout=READ_TIMEOUT_S)
+        if ready.status not in (200, 503):
+            raise ApiError(ready)
+        profiles = _PROFILES.validate_python(self._read("/profiles"))
+        return Snapshot.judge(status, Readiness.model_validate(ready.data), profiles)
+
+    def _read(self, path: str) -> Any:
+        return self.reader.call("GET", path, timeout=READ_TIMEOUT_S)
+
+    def perform(self, action: Destructive) -> str:
+        """Do what the user confirmed and say how it ended, or raise :class:`ActionFailed`."""
+        try:
+            match action:
+                case Stop():
+                    path = f"/leases/{quote_segment(action.lease_id)}"
+                    reply = self.actor.call("DELETE", path, {"owner": action.owner})
+                    return _ended(action.workload_id, reply)
+                case Evict():
+                    path = f"/workloads/{quote_segment(action.workload_id)}/stop"
+                    return _ended(action.workload_id, self.actor.call("POST", path, {"wait": True}))
+                case Drain():
+                    return self._drain(action)
+        except DaemonUnreachable:
+            raise ActionFailed("ballastd did not answer. Check what is still running.") from None
+        except ApiError as exc:
+            if exc.status in _DENIED:
+                raise ActionFailed("Not allowed: this needs a token that may change") from None
+            if exc.status == _GONE:
+                raise ActionFailed("Nothing was changed: it is no longer there") from None
+            if exc.status >= _UNCLEAR:
+                text = f"It failed (HTTP {exc.status}). Check what is still running."
+                raise ActionFailed(text) from None
+            raise ActionFailed(f"ballastd refused (HTTP {exc.status})") from None
+        except ValidationError:
+            raise ActionFailed("The answer did not come from a known ballastd") from None
+
+    def _drain(self, action: Drain) -> str:
+        """The daemon ends only what was shown. One that cannot check that is not asked to drain."""
+        if Status.model_validate(self._read("/status")).holders != action.holders:
+            raise ActionFailed(_CHANGED)
+        order = {"close": False, "approved": sorted(action.holders)}
+        try:
+            found = self.actor.call("POST", "/drain", order)
+        except ApiError as exc:
+            if exc.code == "drain_not_approved":
+                raise ActionFailed(_CHANGED) from None
+            if exc.status == _NOT_UNDERSTOOD:
+                raise ActionFailed(_TOO_OLD) from None
+            raise
+        reply = _Drained.model_validate(found)
+        if not reply.ok:
+            raise ActionFailed(
+                f"The drain did not finish: {len(reply.errors)} could not be released"
+            )
+        return "Drained"
+
+
+def _ended(workload_id: str, reply: object) -> str:
+    return f"{workload_id} is {_Ended.model_validate(reply).state}"
+
+
+def connect(
+    *,
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    warn: Callable[[str], None],
+) -> Session:
+    """Resolve endpoint and tokens as the CLI does; ``ValueError`` if they cannot be used."""
+    read = resolve_connection("read", url=url, uds=uds, token=token, warn=warn)
+    mutate = resolve_connection("mutate", url=url, uds=uds, token=token, warn=warn)
+    if (read.url, read.uds) != (mutate.url, mutate.uds):
+        raise ValueError("the configuration changed while it was read")
+    return Session(
+        connections=(read, mutate),
+        reader=BallastClient(read.url, uds=read.uds, token=read.token, timeout=timeout),
+        actor=BallastClient(mutate.url, uds=mutate.uds, token=mutate.token, timeout=timeout),
+        dashboard=dashboard_url(read),
+    )

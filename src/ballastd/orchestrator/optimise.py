@@ -1,0 +1,316 @@
+"""``ballast optimise``: give back the memory of workloads that nothing uses.
+
+A plan names the workloads that are :class:`~ballastd.usage.Idle` and may be reclaimed. It
+stops nothing. Applying it asks the server of each one again and, in the same synchronous
+step that reads the answer, either begins the ordinary verified stop or skips the workload.
+So a workload used since the plan is never stopped. What remains is a request that arrives
+after the server answered and before the signal: ballastd is not in the path of requests.
+
+A lease is a claim on the memory, so a workload is reclaimed only if its policy says that
+its lease does not protect it while it is idle (``reclaim_idle``), and never if it is pinned
+(``evictable = false``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Final
+
+from ballastd.audit import audit
+from ballastd.errors import UnknownPlan
+from ballastd.lease import Lease
+from ballastd.lifecycle import WorkloadState
+from ballastd.metrics import MetricsSource, Reading, VllmReading, read_metrics
+from ballastd.orchestrator.engine import Orchestrator
+from ballastd.orchestrator.planner import release_gain
+from ballastd.topology import PoolId
+from ballastd.usage import Idle, InUse, Unknown, Use, UseTracker
+
+__all__ = [
+    "Applied",
+    "Candidate",
+    "IdlePolicy",
+    "Kept",
+    "OptimisePlan",
+    "Optimiser",
+    "metrics_sources",
+]
+
+PLAN_LIFETIME_S: Final = 300.0
+_PLANS: Final = 32
+_TIMEOUT_S: Final = 1.5
+
+_NS: Final = 1_000_000_000
+
+Reader = Callable[[MetricsSource, float], Reading | None]
+
+
+@dataclass(frozen=True, slots=True)
+class IdlePolicy:
+    idle_after_s: float
+    reclaim: bool = False
+    evictable: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class Candidate:
+    """An idle workload that the plan would stop."""
+
+    workload_id: str
+    lease_id: str
+    since_ns: int
+    """When it was last used. Another time when the plan is applied means use since then."""
+    idle_s: float
+    frees: Mapping[PoolId, int]
+
+    @property
+    def identity(self) -> tuple[str, str, int]:
+        return self.workload_id, self.lease_id, self.since_ns
+
+
+@dataclass(frozen=True, slots=True)
+class Kept:
+    """A running workload that stays, and why."""
+
+    workload_id: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class OptimisePlan:
+    plan_id: str | None
+    """``None`` if there is nothing to stop."""
+    candidates: tuple[Candidate, ...]
+    kept: tuple[Kept, ...]
+    expires_in_s: float = 0.0
+
+    @property
+    def frees(self) -> Mapping[PoolId, int]:
+        total: dict[PoolId, int] = {}
+        for candidate in self.candidates:
+            for pool, amount in candidate.frees.items():
+                total[pool] = total.get(pool, 0) + amount
+        return total
+
+
+@dataclass(frozen=True, slots=True)
+class Applied:
+    stopped: tuple[str, ...] = ()
+    skipped: tuple[Kept, ...] = ()
+    failed: tuple[Kept, ...] = ()
+    """Told to stop, but the release of the memory is not proven yet."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Stored:
+    plan: OptimisePlan
+    expires_at_ns: int
+
+
+@dataclass(slots=True)
+class _Stop:
+    candidate: Candidate
+    task: asyncio.Task[bool] | None = None
+    skipped: str | None = field(default=None)
+
+
+def metrics_sources(orchestrator: Orchestrator) -> dict[str, MetricsSource]:
+    """Where each running workload, by id, reports its figures."""
+    sources = {}
+    for entry in orchestrator.ledger.entries():
+        record = orchestrator.store.get_workload(entry.workload_id)
+        spec = None if record is None else orchestrator.specs.get(record.spec_name)
+        if entry.state is WorkloadState.RUNNING and spec is not None and spec.metrics:
+            sources[entry.workload_id] = spec.metrics
+    return sources
+
+
+class Optimiser:
+    def __init__(
+        self,
+        orchestrator: Orchestrator,
+        policies: Mapping[str, IdlePolicy],
+        *,
+        idle_after_s: float,
+        read: Reader = read_metrics,
+    ) -> None:
+        self._orch = orchestrator
+        self._policies = dict(policies)
+        self._default = IdlePolicy(idle_after_s)
+        self._read = read
+        self._tracker = UseTracker()
+        self._plans: OrderedDict[str, _Stored] = OrderedDict()
+        shortest = min(p.idle_after_s for p in (*policies.values(), self._default))
+        self.interval_s = max(0.1, min(15.0, shortest / 4))
+        """Between two readings of each server."""
+
+    async def observe(self) -> None:
+        """Read every server once."""
+        sources = metrics_sources(self._orch)
+        self._tracker.keep_only(sources)
+        await asyncio.gather(*(self._observe(wid, source) for wid, source in sources.items()))
+
+    async def _observe(self, workload_id: str, source: MetricsSource) -> int:
+        asked = self._orch.now_ns()
+        reading = await asyncio.to_thread(self._read, source, _TIMEOUT_S)
+        self._tracker.observe(
+            workload_id, reading, asked_at_ns=asked, answered_at_ns=self._orch.now_ns()
+        )
+        if isinstance(reading, VllmReading) or reading is None:
+            self._orch.history.counted(workload_id, reading, self._orch.now_ns())
+        return asked
+
+    def use(self, workload_id: str) -> Use | None:
+        """``None`` unless it is running."""
+        lease = self._running(workload_id)
+        if lease is None:
+            return None
+        lately = self._orch.now_ns() - round((3 * self.interval_s + _TIMEOUT_S) * _NS)
+        return self._use(lease, read_since_ns=lately)
+
+    def protection(self, workload_id: str) -> str | None:
+        """Why it stays even when idle; ``None`` if ``apply`` may stop it then."""
+        policy = self._policy(workload_id)
+        if not policy.evictable:
+            return "idle, but pinned (evictable = false)"
+        if not policy.reclaim:
+            return "idle, but its lease protects it (reclaim_idle is not set)"
+        return None
+
+    def plan(self) -> OptimisePlan:
+        """Names what is idle now. Changes nothing but the list of plans that can be applied."""
+        now = self._orch.now_ns()
+        candidates, kept = [], []
+        for entry in self._orch.ledger.entries():
+            wid = entry.workload_id
+            lease, use = self._running(wid), self.use(wid)
+            if lease is None or use is None:
+                continue
+            refusal = self._refusal(wid, use)
+            if refusal is not None or not isinstance(use, Idle):
+                kept.append(Kept(wid, refusal or "in use"))
+                continue
+            topology = self._orch.ledger.topology
+            gains = {p: release_gain(topology, entry, p) for p in topology.pool_ids}
+            frees = {p: gain for p, gain in gains.items() if gain}
+            idle_s = max(0, now - use.since_ns) / _NS
+            candidates.append(Candidate(wid, lease.lease_id, use.since_ns, idle_s, frees))
+        self._drop_expired(now)
+        plan_id, expires_at = self._ticket(candidates, now) if candidates else (None, now)
+        left = (expires_at - now) / _NS
+        plan = OptimisePlan(plan_id, tuple(candidates), tuple(kept), left)
+        if plan_id is not None:
+            self._plans[plan_id] = _Stored(plan, expires_at)
+            while len(self._plans) > _PLANS:
+                self._plans.popitem(last=False)
+        return plan
+
+    def _ticket(self, candidates: list[Candidate], now_ns: int) -> tuple[str, int]:
+        """Id and end of the plan. While half of its time is left the same proposal keeps both,
+        so that asking often pushes out nobody's plan and prolongs none."""
+        lifetime = round(PLAN_LIFETIME_S * _NS)
+        proposal = [c.identity for c in candidates]
+        for plan_id, stored in self._plans.items():
+            same = [c.identity for c in stored.plan.candidates] == proposal
+            if same and stored.expires_at_ns - now_ns >= lifetime / 2:
+                return plan_id, stored.expires_at_ns
+        return f"opt-{secrets.token_hex(8)}", now_ns + lifetime
+
+    async def apply(self, plan_id: str) -> Applied:
+        """Stop what the plan names and is still idle. A plan can be applied once."""
+        self._drop_expired(self._orch.now_ns())
+        stored = self._plans.pop(plan_id, None)
+        if stored is None:
+            raise UnknownPlan(
+                f"{plan_id} is not a current plan: it expired, was applied, or the daemon restarted"
+            )
+        stops = await asyncio.gather(*(self._stop(c, plan_id) for c in stored.plan.candidates))
+        begun = [(s.candidate.workload_id, s.task) for s in stops if s.task is not None]
+        done = await asyncio.gather(*(asyncio.shield(task) for _, task in begun))
+        results = [(wid, ok) for (wid, _), ok in zip(begun, done, strict=True)]
+        unverified = self._orch.status().unverified
+        return Applied(
+            stopped=tuple(wid for wid, ok in results if ok),
+            skipped=tuple(
+                Kept(s.candidate.workload_id, s.skipped) for s in stops if s.skipped is not None
+            ),
+            failed=tuple(
+                Kept(wid, unverified.get(wid, "release could not be verified"))
+                for wid, ok in results
+                if not ok
+            ),
+        )
+
+    async def _stop(self, candidate: Candidate, plan_id: str) -> _Stop:
+        wid = candidate.workload_id
+        source = metrics_sources(self._orch).get(wid)
+        asked = None if source is None else await self._observe(wid, source)
+        refusal = self._still_refused(candidate, asked)
+        task = (
+            None
+            if refusal
+            else self._orch.begin_reap(wid, WorkloadState.STOPPED, reason="idle_reclaimed")
+        )
+        if task is None:
+            return _Stop(candidate, skipped=refusal or "it is starting or stopping")
+        audit(
+            "optimise.reclaim",
+            plan_id=plan_id,
+            workload_id=wid,
+            lease_id=candidate.lease_id,
+            planned_idle_s=candidate.idle_s,
+        )
+        return _Stop(candidate, task)
+
+    def _still_refused(self, candidate: Candidate, asked_at_ns: int | None) -> str | None:
+        """Synchronous with the stop that follows, so nothing changes in between."""
+        lease = self._running(candidate.workload_id)
+        if lease is None or lease.lease_id != candidate.lease_id or asked_at_ns is None:
+            return "it is no longer running"
+        if self._orch.closing or self._orch.status().draining:
+            return "the daemon is draining or stopping"
+        use = self._use(lease, read_since_ns=asked_at_ns)
+        if isinstance(use, Idle) and use.since_ns != candidate.since_ns:
+            return "used since the plan"
+        return self._refusal(candidate.workload_id, use)
+
+    def _running(self, workload_id: str) -> Lease | None:
+        record = self._orch.store.get_workload(workload_id)
+        if record is None or record.state is not WorkloadState.RUNNING:
+            return None
+        return None if self._orch.is_busy(workload_id) else self._lease(workload_id)
+
+    def _lease(self, workload_id: str) -> Lease | None:
+        return self._orch.store.get_lease_by_workload(workload_id)
+
+    def _policy(self, workload_id: str) -> IdlePolicy:
+        record = self._orch.store.get_workload(workload_id)
+        return (
+            self._default if record is None else self._policies.get(record.spec_name, self._default)
+        )
+
+    def _use(self, lease: Lease, *, read_since_ns: int) -> Use:
+        used = lease.last_renewed_at_ns or lease.armed_at_ns or lease.created_at_ns
+        return self._tracker.use(
+            lease.workload_id,
+            lease_used_ns=used,
+            idle_after_ns=round(self._policy(lease.workload_id).idle_after_s * _NS),
+            read_since_ns=read_since_ns,
+        )
+
+    def _refusal(self, workload_id: str, use: Use) -> str | None:
+        match use:
+            case InUse():
+                return "in use"
+            case Unknown(reason):
+                return f"not known to be idle: {reason}"
+            case Idle():
+                return self.protection(workload_id)
+
+    def _drop_expired(self, now_ns: int) -> None:
+        for plan_id in [p for p, stored in self._plans.items() if stored.expires_at_ns <= now_ns]:
+            del self._plans[plan_id]

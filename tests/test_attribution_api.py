@@ -224,6 +224,8 @@ MUTATING = [
     ("POST", "/reservations/x/attribution", {"owner": "o", "pid": 1}),
     ("DELETE", "/reservations/x", {"owner": "o"}),
     ("POST", "/plan", {"workload": "small"}),
+    ("POST", "/optimise/plan", {}),
+    ("POST", "/optimise/apply", {"plan_id": "opt-x"}),
     ("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}),
 ]
 
@@ -304,8 +306,9 @@ def test_authentication_is_checked_first(tmp_path: Path) -> None:
 def test_browser_refusal_reasons() -> None:
     assert browser_refusal(None, None, auth_enabled=False, over_tcp=True) is None
     why = browser_refusal(None, "evil.example", auth_enabled=False, over_tcp=True)
-    assert why == "host not allowed"
-    assert browser_refusal(None, "[::1", auth_enabled=False, over_tcp=True) == "host not allowed"
+    assert why is not None
+    assert why.startswith("host not allowed: ")
+    assert browser_refusal(None, "[::1", auth_enabled=False, over_tcp=True) == why
 
 
 # -- sweep telemetry -----------------------------------------------------------------------------

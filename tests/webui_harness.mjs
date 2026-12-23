@@ -49,6 +49,7 @@ class FakeElement extends FakeNode {
     this.style = {};
     this.value = "";
     this.checked = false;
+    this.disabled = false;
     this.open = false;
     this.returnValue = "";
     this.classList = { toggle() {} };
@@ -116,8 +117,12 @@ class FakeElement extends FakeNode {
     return this.descendants().filter((element) => element.hasAttribute(name));
   }
 
-  closest() {
-    return this.hasAttribute("data-action") ? this : null;
+  closest(selector) {
+    const name = selector.slice(1, -1);
+    for (let element = this; element; element = element.parent) {
+      if (element.hasAttribute(name)) return element;
+    }
+    return null;
   }
 
   focus() {}
@@ -126,10 +131,10 @@ class FakeElement extends FakeNode {
     this.listeners.push({ type, listener, once });
   }
 
-  emit(type, target = this) {
+  emit(type, target = this, more = {}) {
     const matching = this.listeners.filter((entry) => entry.type === type);
     this.listeners = this.listeners.filter((entry) => !(entry.type === type && entry.once));
-    for (const { listener } of matching) listener({ target, preventDefault() {} });
+    for (const { listener } of matching) listener({ target, preventDefault() {}, ...more });
   }
 
   showModal() {
@@ -156,8 +161,10 @@ globalThis.document = {
   hidden: false,
   getElementById: $,
   createElement: (tag) => new FakeElement(tag),
+  createElementNS: (_, tag) => new FakeElement(tag),
   addEventListener() {},
 };
+globalThis.matchMedia = () => ({ matches: process.env.PHONE === "1" });
 globalThis.sessionStorage = {
   getItem: (key) => stored.get(key) ?? null,
   setItem: (key, value) => stored.set(key, value),
@@ -171,7 +178,10 @@ const world = {
   dialogs: [],
   plans: [],
   leases: [],
+  access: "control",
+  activity: { host: {}, workloads: [] },
   pool: {
+    domains: ["host"],
     pool: "unified",
     kind: "unified",
     capacity_bytes: 64 * GIB,
@@ -187,7 +197,21 @@ const world = {
   },
 };
 
+globalThis.location = { origin: "http://127.0.0.1:7433" };
+
+const given = scenario === "scripted" ? JSON.parse(process.argv[4]) : {};
+const replies = given.replies ?? [];
+
 const views = {
+  about: () => ({
+    version: "0",
+    commit: null,
+    driver: "fake",
+    host_os: "Test",
+    access: world.access,
+    ...given.about,
+  }),
+  activity: () => world.activity,
   status: () => ({
     version: "0",
     driver: "fake",
@@ -196,17 +220,28 @@ const views = {
     workloads: [],
     leases: [],
     reservations: [],
+    endings: [],
     unverified: {},
     inconsistent: null,
     psi: { thrashing: null },
     last_sweep_age_s: 0,
     last_sweep_error: null,
     sweep_stale: false,
+    ...given.status,
+    pools: [{ ...world.pool, ...given.pool }],
   }),
-  profiles: () => [
-    { name: "big", driver: "process", charges: { host: 45 * GIB }, evictable: true, active: [] },
-  ],
-  ready: () => ({ ready: true, checks: {} }),
+  profiles: () =>
+    given.profiles ?? [
+      {
+        name: "big",
+        driver: "process",
+        charges: { host: 45 * GIB },
+        evictable: true,
+        active: [],
+        depends_on: [],
+      },
+    ],
+  ready: () => given.ready ?? { ready: true, checks: {} },
 };
 
 const reply = (status, body) => ({
@@ -216,8 +251,25 @@ const reply = (status, body) => ({
 });
 
 globalThis.fetch = async (path, { method, headers, body }) => {
-  if (method === "GET") return reply(200, views[path]());
-  const call = { path, token: headers.Authorization ?? null, body: JSON.parse(body) };
+  if (world.offline) throw new TypeError("offline");
+  if (method === "GET") {
+    if (path === "activity" && world.activityFails) return reply(500, {});
+    if (path.startsWith("workloads/")) {
+      const detail = given.details?.[decodeURIComponent(path.slice("workloads/".length))];
+      return detail ? reply(200, detail) : reply(404, { error: { code: "unknown_workload" } });
+    }
+    const found = views[path]();
+    return reply(path === "ready" && !found.ready ? 503 : 200, found);
+  }
+  const call = {
+    path,
+    token: headers.Authorization ?? null,
+    body: body === undefined ? null : JSON.parse(body),
+  };
+  if (scenario === "scripted") {
+    world.calls.push({ method, ...call });
+    return reply(...(replies.shift() ?? [200, {}]));
+  }
   world.calls.push(call);
   const queue = { plan: world.plans, leases: world.leases }[path];
   return queue.shift()(call);
@@ -242,16 +294,22 @@ const press = async (key) => {
 };
 const dialog = () => ({
   open: $("confirm").open,
+  title: $("confirm-title").textContent,
   text: $("confirm-text").textContent,
-  items: $("confirm-items").children.map((item) => item.textContent),
+  action: $("confirm-ok").hidden ? null : $("confirm-ok").textContent,
+  groups: $("confirm-items").children.map((group) => ({
+    tone: group.getAttribute("data-tone"),
+    heading: group.children[0].textContent,
+    items: group.children[1].children.map((item) => item.children.map((part) => part.textContent)),
+  })),
 });
 const answer = async (id) => {
   $(id).emit("click");
   await settle();
 };
 $("main").pressable = (key) =>
-  $("workloads")
-    .descendants()
+  ["workloads", "cards", "leases", "reservations"]
+    .flatMap((id) => $(id).descendants())
     .find((element) => element.dataset.key === key);
 
 const plan = (...victims) => reply(200, { feasible: true, victims, summary: "" });
@@ -265,7 +323,118 @@ const deferred = () => {
   return { promise, resolve };
 };
 
+const serialise = (node) =>
+  node.nodeType === 3
+    ? node.nodeValue
+    : {
+        tag: node.nodeName,
+        attrs: Object.fromEntries(node.values),
+        children: node.childNodes.map(serialise),
+      };
+const control = (id) => ({ disabled: $(id).disabled, title: $(id).title });
+const areas = [
+  "detail-body",
+  "detail-notices",
+  "about-facts",
+  "activity",
+  "alerts",
+  "cards",
+  "graph",
+  "leases",
+  "notices",
+  "pools",
+  "reservations",
+  "summary",
+  "workloads",
+];
+const page = () => ({
+  areas: Object.fromEntries(areas.map((id) => [id, serialise($(id))])),
+  banner: { hidden: $("read-only").hidden, text: $("read-only").textContent },
+  drain: control("drain"),
+  optimise: { ...control("optimise"), text: $("optimise").textContent },
+  unreachable: { hidden: $("unreachable").hidden, text: $("unreachable-text").textContent },
+  reserve: control("reserve-submit"),
+  logo: { health: $("page").dataset.health, label: $("logo").getAttribute("aria-label") },
+  favicon: $("favicon").getAttribute("href"),
+  dialog: dialog(),
+  detail: { open: $("detail").open, title: $("detail-title").textContent },
+});
+const refreshTwice = async () => {
+  await answer("refresh");
+  await answer("refresh");
+};
+let clock = 0;
+const now = performance.now.bind(performance);
+performance.now = () => now() + clock;
+const steps = {
+  press,
+  click: answer,
+  async open([area, key, how = "click"]) {
+    const card = $(area)
+      .descendants()
+      .find((element) => element.dataset.key === key);
+    const target = card.descendants().find((element) => element.dataset.key === "open") ?? card;
+    $(area).emit(how, target, { key: "Enter" });
+    await settle();
+  },
+  async pressIn([area, key]) {
+    const target = $(area)
+      .descendants()
+      .find((element) => element.dataset.key === key);
+    $(area === "detail-body" ? "detail" : "main").emit("click", target);
+    await settle();
+  },
+  async detailsBecome(change) {
+    given.details = change;
+    await answer("refresh");
+  },
+  async backdrop(id) {
+    $(id).emit("click");
+    await settle();
+  },
+  async statusBecomes(change) {
+    Object.assign((given.status ??= {}), change);
+  },
+  async poolBecomes(change) {
+    Object.assign((given.pool ??= {}), change);
+  },
+  async wait(seconds) {
+    clock += 1000 * seconds;
+  },
+  async autoRefresh(on) {
+    $("auto-refresh").checked = on;
+    $("auto-refresh").emit("change");
+    await settle();
+  },
+  async reserve({ gib, evict }) {
+    const fields = { pool: "unified", size: gib, minutes: 60, owner: "web-ui", label: "" };
+    for (const [name, value] of Object.entries(fields)) $(`reserve-${name}`).value = value;
+    $("reserve-evict").checked = evict;
+    $("reserve-form").emit("submit");
+    await settle();
+  },
+  async offline() {
+    world.offline = true;
+    await refreshTwice();
+  },
+  async activityFails() {
+    world.activityFails = true;
+    await refreshTwice();
+  },
+};
+
 const scenarios = {
+  async scripted() {
+    world.activity = given.activity ?? world.activity;
+    await refreshTwice();
+    const seen = [page()];
+    for (const [step, argument] of given.steps ?? []) {
+      await steps[step](argument);
+      seen.push(page());
+    }
+    return { seen };
+  },
+
   async token_switch_during_plan(late) {
     const slow = deferred();
     world.plans.push(() => slow.promise);
@@ -355,5 +524,4 @@ const scenarios = {
 await import(pathToFileURL(script));
 await settle();
 const result = await scenarios[scenario]();
-console.log(JSON.stringify({ calls: world.calls, ...result }));
-process.exit(0);
+process.stdout.write(JSON.stringify({ calls: world.calls, ...result }), () => process.exit(0));

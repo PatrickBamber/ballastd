@@ -39,6 +39,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -455,6 +456,52 @@ def serve(
         _fail(EXIT_UNAVAILABLE, "startup_failed", "see log above (state store or recovery)")
 
 
+# -- demo ------------------------------------------------------------------------------
+
+
+@main.command()
+@click.option(
+    "--port", type=click.IntRange(1, 65535), default=None, help="TCP port (default: 17433)."
+)
+def demo(port: int | None) -> None:
+    """Run a made-up machine to show the tray and the web GUI, until Ctrl+C.
+
+    Starts no programs, and is separate from the real daemon: loopback only, a port and a
+    temporary state directory of its own, no configuration, no tokens. See docs/DEMO.md.
+    """
+    from ballastd.api.runtime import ServerSettings  # noqa: PLC0415
+    from ballastd.api.server import create_app  # noqa: PLC0415
+    from ballastd.api.server import serve as run_server  # noqa: PLC0415
+    from ballastd.demo import DEMO_HOST, DEMO_PORT, demo_config, load_initial  # noqa: PLC0415
+
+    port = DEMO_PORT if port is None else port
+    url = f"http://{DEMO_HOST}:{port}"
+
+    def started(_: list[socket.socket]) -> None:
+        threading.Thread(target=load_initial, args=(url,), daemon=True).start()
+        click.echo(f"Demo running. Nothing in it is real. Ctrl+C ends it.\n  Web GUI: {url}/ui")
+        click.echo(f"  Tray:    ballast tray --url {url}")
+
+    def finish(*_: object) -> None:
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGINT, finish)
+    signal.signal(signal.SIGTERM, finish)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, lambda *_: signal.raise_signal(signal.SIGTERM))
+    configure_daemon_logging("error", audit=False)
+    with tempfile.TemporaryDirectory(prefix="ballastd-demo-", ignore_cleanup_errors=True) as work:
+        settings = ServerSettings(
+            config=demo_config(Path(work)), driver="fake", host=DEMO_HOST, port=port
+        )
+        try:
+            ok = run_server(create_app(settings), settings, log_level="error", on_started=started)
+        except OSError as exc:
+            _fail(EXIT_UNAVAILABLE, "bind_failed", str(exc))
+        if not ok:
+            _fail(EXIT_UNAVAILABLE, "startup_failed", "the demo did not start")
+
+
 # -- status / plan ---------------------------------------------------------------------
 
 
@@ -637,12 +684,100 @@ def plan(client: BallastClient, workload: str, as_json: bool) -> None:
                 f"headroom={_gib(p['headroom_bytes'])} recovered={_gib(p['recovered_bytes'])} "
                 f"{'ok' if p['satisfied'] else 'SHORT'}"
             )
+        if data.get("dependants"):
+            lines.append(f"  used by: {', '.join(data['dependants'])} (depends_on a victim)")
         if data.get("thrashing"):
             lines.append(f"  thrash guard would refuse: {data.get('thrash_reason')}")
         return "\n".join(lines)
 
     _emit(as_json, data, human)
     if not data["feasible"] or data.get("thrashing"):
+        raise SystemExit(EXIT_FAILED)
+
+
+def _human_optimise_plan(plan: dict[str, Any]) -> str:
+    lines = []
+    for found in plan["reclaim"]:
+        frees = ", ".join(f"{_gib(b)} of {pool}" for pool, b in found["frees"].items())
+        lines.append(
+            f"evict {found['workload_id']} (held by {found['owner']}, idle for "
+            f"{_minutes(found['idle_s'])}): frees {frees or 'nothing'}"
+        )
+        if found["dependants"]:
+            lines.append(f"  used by: {', '.join(found['dependants'])}")
+    lines += [f"keep  {k['workload_id']}: {k['reason']}" for k in plan["kept"]]
+    if not plan["reclaim"]:
+        lines.append("nothing to optimise")
+    return "\n".join(lines)
+
+
+def _minutes(seconds: float) -> str:
+    return f"{seconds:.0f} s" if seconds < 120 else f"{seconds / 60:.0f} min"
+
+
+def _human_optimised(done: dict[str, Any]) -> str:
+    lines = [f"evicted {wid}: its memory is free" for wid in done["stopped"]]
+    lines += [f"skipped {s['workload_id']}: {s['reason']}" for s in done["skipped"]]
+    lines += [f"NOT RELEASED {f['workload_id']}: {f['reason']}" for f in done["failed"]]
+    return "\n".join(lines)
+
+
+def _optimise_plan(client: BallastClient, as_json: bool) -> Any:
+    try:
+        return client.call("POST", "/optimise/plan")
+    except ApiError as exc:
+        if exc.code != "not_found":
+            raise
+        _fail(EXIT_REFUSED, "not_supported", "this daemon is older than 0.4.0", as_json=as_json)
+
+
+@main.command()
+@_connection_options
+@click.option("--dry-run", is_flag=True, help="Only show the plan (a read token is enough).")
+@click.option("--yes", is_flag=True, help="Apply the plan without asking.")
+@json_option
+def optimise(
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    dry_run: bool,
+    yes: bool,
+    as_json: bool,
+) -> None:
+    """Free the memory of idle workloads: shows a plan, asks, then evicts.
+
+    Only workloads whose server reports no use for a while, and whose policy has
+    reclaim_idle = true, are in the plan. Each one is checked again right before it is
+    stopped, and skipped if it was used. With --json nothing is applied without --yes.
+    Exits 1 if memory could not be released.
+    """
+    if dry_run and yes:
+        _fail(
+            EXIT_INVALID,
+            "invalid_arguments",
+            "--dry-run and --yes exclude each other",
+            as_json=as_json,
+        )
+    client = _resolve_client(
+        "read" if dry_run else "mutate", url, uds, token, timeout, as_json=as_json
+    )
+    plan = _client_errors(as_json, lambda: _optimise_plan(client, as_json))
+    if not as_json:
+        click.echo(_human_optimise_plan(plan))
+    if dry_run or plan["plan_id"] is None or (as_json and not yes):
+        if as_json:
+            _emit(as_json, {"plan": plan, "result": None}, str)
+        return
+    if not yes:
+        if sys.stdin is None:
+            _fail(EXIT_INVALID, "no_terminal", "cannot ask here: use --yes or --dry-run")
+        click.confirm("Evict these now?", abort=True)
+    done = _client_errors(
+        as_json, lambda: client.call("POST", "/optimise/apply", {"plan_id": plan["plan_id"]})
+    )
+    _emit(as_json, {"plan": plan, "result": done}, lambda: _human_optimised(done))
+    if done["failed"]:
         raise SystemExit(EXIT_FAILED)
 
 
@@ -1830,6 +1965,132 @@ def mcp_config(
         return
     click.echo(snippet.content, nl=False)
     click.echo(f"# add to: {snippet.where}", err=True)
+
+
+# -- tray ------------------------------------------------------------------------------
+
+
+@main.group(invoke_without_command=True)
+@_connection_options
+@click.option(
+    "--interval",
+    type=click.FloatRange(min=1.0, max=3600.0),
+    default=5.0,
+    show_default=True,
+    help="Seconds between two looks at the daemon.",
+)
+@click.pass_context
+def tray(
+    ctx: click.Context,
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    interval: float,
+) -> None:
+    """Show the daemon's health, workloads and leases in the tray or menu bar.
+
+    Needs the optional extra `ballastd[tray]`. Stop, evict and drain ask first. --timeout
+    limits these actions; reading the state is limited to 10 seconds.
+    """
+    if ctx.invoked_subcommand is not None:
+        given = [name for name in ctx.params if _is_given(ctx, name)]
+        if given:
+            _fail(
+                EXIT_INVALID,
+                "invalid_argument",
+                f"--{given[0]} is not remembered by `ballast tray {ctx.invoked_subcommand}`; "
+                "set BALLAST_URL or the default configuration instead",
+            )
+        return
+    from ballastd.tray.app import TrayApp  # noqa: PLC0415
+    from ballastd.tray.desktop import DesktopUnavailable, open_desktop  # noqa: PLC0415
+    from ballastd.tray.session import connect  # noqa: PLC0415
+
+    warned: set[str] = set()
+
+    def warn_once(message: str) -> None:
+        if message not in warned:
+            warned.add(message)
+            _warn(message)
+
+    dial = partial(connect, url=url, uds=uds, token=token, timeout=timeout, warn=warn_once)
+    try:
+        dial()
+        desktop = open_desktop(warn_once)
+    except ValueError as exc:
+        _fail(EXIT_INVALID, "invalid_argument", str(exc))
+    except DesktopUnavailable as exc:
+        _fail(EXIT_INVALID, "tray_unavailable", str(exc))
+    TrayApp(desktop, dial, interval_s=interval).run()
+
+
+def _is_given(ctx: click.Context, name: str) -> bool:
+    return ctx.get_parameter_source(name) is click.core.ParameterSource.COMMANDLINE
+
+
+@tray.group("autostart")
+def tray_autostart() -> None:
+    """Start the tray at login, for this user only."""
+
+
+def _autostart_result(as_json: bool, change: Callable[[Any], None]) -> None:
+    from ballastd.service import ServiceError  # noqa: PLC0415
+    from ballastd.tray.autostart import autostart  # noqa: PLC0415
+
+    try:
+        entry = autostart()
+        change(entry)
+        enabled = entry.is_enabled()
+        program = entry.program() if enabled else None
+        works = program is not None and Path(program).is_file()
+        ours = entry.is_ours()
+        data = {
+            "enabled": enabled,
+            "location": entry.location,
+            "program_found": works if enabled else None,
+        }
+    except (OSError, ServiceError) as exc:
+        _fail(EXIT_INVALID, "autostart_failed", str(exc), as_json=as_json)
+    state = "enabled" if data["enabled"] else "disabled"
+    _emit(as_json, data, lambda: f"start at login: {state} ({data['location']})")
+    if enabled and not ours:
+        _warn(f"{data['location']} was not made by ballast")
+    elif enabled and not works:
+        _warn(
+            f"the entry starts {program or 'a program that cannot be read from it'}, which is "
+            "not there: run `ballast tray autostart enable` again"
+        )
+
+
+@tray_autostart.command("enable")
+@json_option
+def tray_autostart_enable(as_json: bool) -> None:
+    """Start the tray at every login. Enabling it again updates the path."""
+    from ballastd.tray.autostart import missing_modules, tray_command  # noqa: PLC0415
+
+    if missing := missing_modules():
+        _fail(
+            EXIT_INVALID,
+            "tray_unavailable",
+            f"the tray would not start, {' and '.join(missing)} missing: install `ballastd[tray]`",
+            as_json=as_json,
+        )
+    _autostart_result(as_json, lambda entry: entry.enable(tray_command()))
+
+
+@tray_autostart.command("disable")
+@json_option
+def tray_autostart_disable(as_json: bool) -> None:
+    """Do not start the tray at login."""
+    _autostart_result(as_json, lambda entry: entry.disable())
+
+
+@tray_autostart.command("status")
+@json_option
+def tray_autostart_status(as_json: bool) -> None:
+    """Say whether the tray starts at login."""
+    _autostart_result(as_json, lambda _: None)
 
 
 # -- service ---------------------------------------------------------------------------

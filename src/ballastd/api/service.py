@@ -10,45 +10,69 @@ from __future__ import annotations
 
 import asyncio
 import platform
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ballastd import __version__
+from ballastd.api.activity import ActivityMonitor
+from ballastd.api.auth import Scope
 from ballastd.api.runtime import DaemonRuntime
 from ballastd.api.schemas import (
+    AboutResponse,
     AcquireResponse,
+    ActivityResponse,
     CheckView,
     DrainedLeaseView,
     DrainErrorView,
     DrainResponse,
+    EndingView,
+    KeptView,
     LeaseView,
+    MemorySampleView,
+    OptimiseApplyResponse,
+    OptimisePlanResponse,
     PlanResponse,
     PoolHeadroomView,
     PoolPlanView,
     ProfileView,
     PsiView,
+    RateSampleView,
     ReadyResponse,
+    ReclaimView,
     RecoveryActionView,
     ReservationAttributeBody,
     ReservationView,
     ReserveRequest,
     ReserveResponse,
     StatusResponse,
+    UseView,
+    WorkloadDetail,
+    WorkloadEventView,
     WorkloadSummary,
 )
+from ballastd.buildinfo import build_commit
 from ballastd.errors import BallastError, UnknownReservation, UnknownWorkload
 from ballastd.lease import Lease, TimerChoice, expires_at_ns
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
+from ballastd.masking import masked
 from ballastd.orchestrator import EvictionPlan, WorkloadBusy
+from ballastd.orchestrator.optimise import Kept, metrics_sources
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.store import DB_FILENAME, WorkloadRecord
+from ballastd.usage import Idle, InUse, Unknown
 
 __all__ = ["BallastService"]
 
 _NS = 1_000_000_000
+
+Access = Literal["open", "read", "control"]
+
+
+def _host_os() -> str:
+    return f"{platform.system()} {platform.release()} ({platform.machine()})"
 
 
 def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
@@ -73,9 +97,16 @@ def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
     )
 
 
+def _kept(found: Iterable[Kept]) -> tuple[KeptView, ...]:
+    return tuple(KeptView(workload_id=k.workload_id, reason=k.reason) for k in found)
+
+
 class BallastService:
     def __init__(self, runtime: DaemonRuntime) -> None:
         self.runtime = runtime
+        self._commit = build_commit()
+        made_up = runtime.settings.driver == "fake"
+        self._activity = ActivityMonitor(read_host=None) if made_up else ActivityMonitor()
 
     # -- helpers ---------------------------------------------------------------------
 
@@ -124,7 +155,23 @@ class BallastService:
             debt_bytes=None if entry is None else entry.debt,
         )
 
-    def _summary(self, record: WorkloadRecord) -> WorkloadSummary:
+    def _users(self) -> Mapping[str, tuple[str, ...]]:
+        """For each profile, the active workloads that use it (``depends_on``)."""
+        orch = self.runtime.orchestrator
+        specs = {name: spec for name, spec in orch.specs.items() if spec.depends_on}
+        found: dict[str, list[str]] = {}
+        for entry in orch.ledger.entries() if specs else ():
+            record = orch.store.get_workload(entry.workload_id)
+            if record is None or record.state not in CHARGED_STATES:
+                continue
+            for name in specs[record.spec_name].depends_on if record.spec_name in specs else ():
+                found.setdefault(name, []).append(record.workload_id)
+        return {name: tuple(sorted(users)) for name, users in found.items()}
+
+    def _summary(
+        self, record: WorkloadRecord, users: Mapping[str, tuple[str, ...]] | None = None
+    ) -> WorkloadSummary:
+        users = self._users() if users is None else users
         orch = self.runtime.orchestrator
         usage: dict[str, int] = {}
         if record.state in CHARGED_STATES:
@@ -144,6 +191,8 @@ class BallastService:
             readiness=orch.readiness_detail(record.workload_id)
             if record.state is WorkloadState.STARTING
             else None,
+            dependants=users.get(record.spec_name, ()) if record.state in CHARGED_STATES else (),
+            use=self._use_view(record.workload_id),
         )
 
     async def _psi(self) -> PsiView:
@@ -216,21 +265,36 @@ class BallastService:
         st = orch.status()
         topology = orch.ledger.topology
         workloads = []
+        users = self._users()
         for entry in st.workloads:
             record = orch.store.get_workload(entry.workload_id)
             if record is not None and record.state in CHARGED_STATES:
-                workloads.append(self._summary(record))
+                workloads.append(self._summary(record, users))
         report = rt.recovery
         age = orch.sweep_age_s()
         swept_at = orch.last_sweep_at
         return StatusResponse(
             version=__version__,
             driver=rt.settings.driver,
-            host_os=f"{platform.system()} {platform.release()} ({platform.machine()})",
+            host_os=_host_os(),
+            endings=tuple(
+                EndingView(
+                    spec_name=name,
+                    workload_id=e.workload_id,
+                    outcome=e.outcome,
+                    reason=e.reason,
+                    age_s=max(0, orch.now_ns() - e.at_ns) / _NS,
+                )
+                for name, e in sorted(orch.endings.items())
+            ),
             boot_id=orch.boot_id,
             generation=st.generation,
             pools=tuple(
-                PoolHeadroomView.from_ledger(st.headroom[p], topology.pool(p).kind)
+                PoolHeadroomView.from_ledger(
+                    st.headroom[p],
+                    topology.pool(p).kind,
+                    tuple(d.id for d in topology.domains if d.pool == p),
+                )
                 for p in topology.pool_ids
             ),
             workloads=tuple(sorted(workloads, key=lambda w: w.workload_id)),
@@ -262,6 +326,74 @@ class BallastService:
             ),
         )
 
+    def about(self, scopes: frozenset[Scope] | None) -> AboutResponse:
+        """``scopes``: of the caller, ``None`` if no tokens are configured."""
+        if scopes is None:
+            access: Access = "open"
+        else:
+            access = "control" if Scope.MUTATE in scopes else "read"
+        return AboutResponse(
+            version=__version__,
+            commit=self._commit,
+            driver=self.runtime.settings.driver,
+            host_os=_host_os(),
+            access=access,
+        )
+
+    async def activity(self) -> ActivityResponse:
+        return await self._activity.view(metrics_sources(self.runtime.orchestrator))
+
+    def _use_view(self, workload_id: str) -> UseView | None:
+        optimiser = self.runtime.optimiser
+        now = self.runtime.orchestrator.now_ns()
+        match optimiser.use(workload_id):
+            case InUse(last):
+                return UseView(state="in_use", last_used_s=max(0, now - last) / _NS)
+            case Idle(since):
+                protection = optimiser.protection(workload_id)
+                return UseView(
+                    state="idle",
+                    last_used_s=max(0, now - since) / _NS,
+                    reclaimable=protection is None,
+                    reason=protection,
+                )
+            case Unknown(reason):
+                return UseView(state="unknown", reason=reason)
+            case None:
+                return None
+
+    def optimise_plan(self) -> OptimisePlanResponse:
+        """Which idle workloads could be stopped, and what that frees."""
+        store, users = self.runtime.orchestrator.store, self._users()
+        plan = self.runtime.optimiser.plan()
+        reclaim = []
+        for found in plan.candidates:
+            record = store.get_workload(found.workload_id)
+            if record is None:
+                continue
+            reclaim.append(
+                ReclaimView(
+                    workload_id=found.workload_id,
+                    owner=record.owner,
+                    idle_s=found.idle_s,
+                    frees=found.frees,
+                    dependants=users.get(record.spec_name, ()),
+                )
+            )
+        return OptimisePlanResponse(
+            plan_id=plan.plan_id,
+            expires_in_s=plan.expires_in_s,
+            reclaim=tuple(reclaim),
+            frees=plan.frees,
+            kept=_kept(plan.kept),
+        )
+
+    async def optimise_apply(self, plan_id: str) -> OptimiseApplyResponse:
+        done = await self.runtime.optimiser.apply(plan_id)
+        return OptimiseApplyResponse(
+            stopped=done.stopped, skipped=_kept(done.skipped), failed=_kept(done.failed)
+        )
+
     async def plan(self, workload: str) -> PlanResponse:
         """Dry run. Takes a fresh observation (no workload or lease changes)."""
         orch = self.runtime.orchestrator
@@ -272,6 +404,10 @@ class BallastService:
         except BallastError as exc:
             observation_error = f"{type(exc).__name__}: {exc}"
         view = plan_view(workload, orch.plan(workload))
+        records = (orch.store.get_workload(victim) for victim in view.victims)
+        users = self._users()
+        used = {w for r in records if r is not None for w in users.get(r.spec_name, ())}
+        view = view.model_copy(update={"dependants": tuple(sorted(used - set(view.victims)))})
         psi = await self._psi()
         # acquire would refuse in either case, so the plan must not claim it fits.
         blockers: list[str] = []
@@ -315,10 +451,37 @@ class BallastService:
 
     def workloads(self, *, include_finished: bool = False) -> tuple[WorkloadSummary, ...]:
         records = self.runtime.store.list_workloads()
+        users = self._users()
         return tuple(
-            self._summary(r)
+            self._summary(r, users)
             for r in sorted(records, key=lambda r: r.workload_id)
             if include_finished or r.state not in TERMINAL_STATES
+        )
+
+    def workload(self, workload_id: str) -> WorkloadDetail:
+        """Also of one that ended, as long as the store knows it; its samples are gone then."""
+        orch = self.runtime.orchestrator
+        record = orch.store.get_workload(workload_id)
+        if record is None:
+            raise UnknownWorkload(workload_id)
+        now, seen = orch.now_ns(), orch.history.of(workload_id)
+
+        def age(at_ns: int) -> float:
+            return max(0, now - at_ns) / _NS
+
+        running = record.state is WorkloadState.RUNNING
+        return WorkloadDetail(
+            workload=self._summary(record),
+            running_for_s=age(record.updated_at_ns) if running else None,
+            peak=seen.peak,
+            memory=tuple(MemorySampleView(age_s=age(s.at_ns), usage=s.usage) for s in seen.memory),
+            rates=tuple(
+                RateSampleView(age_s=age(s.at_ns), tokens_per_s=s.tokens_per_s) for s in seen.rates
+            ),
+            events=tuple(
+                WorkloadEventView(age_s=age(e.at_ns), event=e.name, reason=e.reason)
+                for e in seen.events
+            ),
         )
 
     def profiles(self) -> tuple[ProfileView, ...]:
@@ -335,7 +498,7 @@ class BallastService:
                     name=spec.name,
                     driver=spec.driver,
                     charges=spec.charges,
-                    argv=spec.launch.argv,
+                    argv=masked(spec.launch.argv),
                     startup_timeout_s=spec.startup_timeout_s,
                     stop_grace_s=spec.stop_grace_s,
                     ttl_s=spec.ttl_s,
@@ -343,6 +506,7 @@ class BallastService:
                     priority=0 if policy is None else policy.priority,
                     evictable=True if policy is None else policy.evictable,
                     active=tuple(sorted(active.get(spec.name, ()))),
+                    depends_on=spec.depends_on,
                     readiness=spec.readiness,
                     acquire_timeout_s=self.runtime.orchestrator.acquire_budget_s(spec.name),
                 )
@@ -445,9 +609,11 @@ class BallastService:
         orch = self.runtime.orchestrator
         return self._reservation_view(orch.release_reservation(reservation_id, owner))
 
-    async def drain(self, *, close: bool = False) -> DrainResponse:
+    async def drain(
+        self, *, close: bool = False, approved: Collection[str] | None = None
+    ) -> DrainResponse:
         """Release every reservation and stop every leased workload (verified)."""
-        report = await self.runtime.orchestrator.drain_all(close=close)
+        report = await self.runtime.orchestrator.drain_all(close=close, approved=approved)
         return DrainResponse(
             ok=report.ok,
             released_leases=tuple(
