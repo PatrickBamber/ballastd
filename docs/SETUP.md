@@ -198,7 +198,8 @@ Do not expose the port to the internet.
 - Address, port, pools, safety floors (`floor_bytes`), workloads and their limits are
   all in `ballastd.toml`. `ballast config check FILE` reports mistakes and unknown keys.
 - `state_dir` is relative to the config file unless it is absolute.
-- Upgrade: `uv tool upgrade ballastd`, then `ballast service install`.
+- Upgrade: `uv tool upgrade ballastd`, then `ballast service install` with the same options
+  as the first time (only the token file is remembered).
 - Remove: `ballast service uninstall --drain`, `uv tool uninstall ballastd`, and delete
   `~/.config/ballastd`.
 

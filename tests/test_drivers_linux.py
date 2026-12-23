@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from ballastd.drivers import DockerDriver, Driver, ExitStatus, ProcessDriver
+from ballastd.drivers.common import validate_argv
 from ballastd.errors import DriverError, ProbeError
 from ballastd.lease import ProcessIdentity
 from ballastd.probes import CgroupV2Probe
@@ -149,6 +150,12 @@ def test_reuse(probe: Mock) -> None:
     with pytest.raises(DriverError):
         DockerDriver("job", runner=runner, probe=probe).kill(PROCESS)
     assert runner.call_count == 1
+
+
+@pytest.mark.parametrize("argv", [(), ("",), ("x\0",), ("x", 1), ["x"]])
+def test_invalid_argv_is_refused(argv: object) -> None:
+    with pytest.raises(DriverError):
+        validate_argv(argv)  # type: ignore[arg-type]
 
 
 def test_unreadable_process_is_an_error_not_dead(probe: Mock) -> None:
