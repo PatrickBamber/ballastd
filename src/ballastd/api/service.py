@@ -30,6 +30,7 @@ from ballastd.api.schemas import (
     EndingView,
     KeptView,
     LeaseView,
+    MemorySampleView,
     OptimiseApplyResponse,
     OptimisePlanResponse,
     PlanResponse,
@@ -37,6 +38,7 @@ from ballastd.api.schemas import (
     PoolPlanView,
     ProfileView,
     PsiView,
+    RateSampleView,
     ReadyResponse,
     ReclaimView,
     RecoveryActionView,
@@ -46,6 +48,8 @@ from ballastd.api.schemas import (
     ReserveResponse,
     StatusResponse,
     UseView,
+    WorkloadDetail,
+    WorkloadEventView,
     WorkloadSummary,
 )
 from ballastd.buildinfo import build_commit
@@ -53,6 +57,7 @@ from ballastd.errors import BallastError, UnknownReservation, UnknownWorkload
 from ballastd.lease import Lease, TimerChoice, expires_at_ns
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
+from ballastd.masking import masked
 from ballastd.orchestrator import EvictionPlan, WorkloadBusy
 from ballastd.orchestrator.optimise import Kept, metrics_sources
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
@@ -453,6 +458,32 @@ class BallastService:
             if include_finished or r.state not in TERMINAL_STATES
         )
 
+    def workload(self, workload_id: str) -> WorkloadDetail:
+        """Also of one that ended, as long as the store knows it; its samples are gone then."""
+        orch = self.runtime.orchestrator
+        record = orch.store.get_workload(workload_id)
+        if record is None:
+            raise UnknownWorkload(workload_id)
+        now, seen = orch.now_ns(), orch.history.of(workload_id)
+
+        def age(at_ns: int) -> float:
+            return max(0, now - at_ns) / _NS
+
+        running = record.state is WorkloadState.RUNNING
+        return WorkloadDetail(
+            workload=self._summary(record),
+            running_for_s=age(record.updated_at_ns) if running else None,
+            peak=seen.peak,
+            memory=tuple(MemorySampleView(age_s=age(s.at_ns), usage=s.usage) for s in seen.memory),
+            rates=tuple(
+                RateSampleView(age_s=age(s.at_ns), tokens_per_s=s.tokens_per_s) for s in seen.rates
+            ),
+            events=tuple(
+                WorkloadEventView(age_s=age(e.at_ns), event=e.name, reason=e.reason)
+                for e in seen.events
+            ),
+        )
+
     def profiles(self) -> tuple[ProfileView, ...]:
         cfg = self.runtime.config
         active: dict[str, list[str]] = {}
@@ -467,7 +498,7 @@ class BallastService:
                     name=spec.name,
                     driver=spec.driver,
                     charges=spec.charges,
-                    argv=spec.launch.argv,
+                    argv=masked(spec.launch.argv),
                     startup_timeout_s=spec.startup_timeout_s,
                     stop_grace_s=spec.stop_grace_s,
                     ttl_s=spec.ttl_s,

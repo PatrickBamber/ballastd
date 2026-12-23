@@ -269,7 +269,15 @@
       </div>
     </dialog>
 
-    <dialog id="about" aria-labelledby="about-title">
+    <dialog id="detail" class="drawer" aria-labelledby="detail-title">
+      <header class="detail-head">
+        <h2 id="detail-title"></h2>
+        <button type="button" id="detail-close">Close</button>
+      </header>
+      <div id="detail-body" class="detail-body"></div>
+    </dialog>
+
+    <dialog id="about" class="drawer" aria-labelledby="about-title">
       <div class="brand">
         <svg class="mark" aria-hidden="true"><use href="#mark" /></svg>
         <svg class="wordmark" aria-hidden="true"><use href="#wordmark" /></svg>

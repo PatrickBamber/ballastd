@@ -117,8 +117,12 @@ class FakeElement extends FakeNode {
     return this.descendants().filter((element) => element.hasAttribute(name));
   }
 
-  closest() {
-    return this.hasAttribute("data-action") ? this : null;
+  closest(selector) {
+    const name = selector.slice(1, -1);
+    for (let element = this; element; element = element.parent) {
+      if (element.hasAttribute(name)) return element;
+    }
+    return null;
   }
 
   focus() {}
@@ -127,10 +131,10 @@ class FakeElement extends FakeNode {
     this.listeners.push({ type, listener, once });
   }
 
-  emit(type, target = this) {
+  emit(type, target = this, more = {}) {
     const matching = this.listeners.filter((entry) => entry.type === type);
     this.listeners = this.listeners.filter((entry) => !(entry.type === type && entry.once));
-    for (const { listener } of matching) listener({ target, preventDefault() {} });
+    for (const { listener } of matching) listener({ target, preventDefault() {}, ...more });
   }
 
   showModal() {
@@ -250,6 +254,10 @@ globalThis.fetch = async (path, { method, headers, body }) => {
   if (world.offline) throw new TypeError("offline");
   if (method === "GET") {
     if (path === "activity" && world.activityFails) return reply(500, {});
+    if (path.startsWith("workloads/")) {
+      const detail = given.details?.[decodeURIComponent(path.slice("workloads/".length))];
+      return detail ? reply(200, detail) : reply(404, { error: { code: "unknown_workload" } });
+    }
     const found = views[path]();
     return reply(path === "ready" && !found.ready ? 503 : 200, found);
   }
@@ -325,6 +333,7 @@ const serialise = (node) =>
       };
 const control = (id) => ({ disabled: $(id).disabled, title: $(id).title });
 const areas = [
+  "detail-body",
   "about-facts",
   "activity",
   "alerts",
@@ -347,6 +356,7 @@ const page = () => ({
   logo: { health: $("page").dataset.health, label: $("logo").getAttribute("aria-label") },
   favicon: $("favicon").getAttribute("href"),
   dialog: dialog(),
+  detail: { open: $("detail").open, title: $("detail-title").textContent },
 });
 const refreshTwice = async () => {
   await answer("refresh");
@@ -358,6 +368,25 @@ performance.now = () => now() + clock;
 const steps = {
   press,
   click: answer,
+  async open([area, key, how = "click"]) {
+    const card = $(area)
+      .descendants()
+      .find((element) => element.dataset.key === key);
+    const target = card.descendants().find((element) => element.dataset.key === "open") ?? card;
+    $(area).emit(how, target, { key: "Enter" });
+    await settle();
+  },
+  async pressIn([area, key]) {
+    const target = $(area)
+      .descendants()
+      .find((element) => element.dataset.key === key);
+    $(area === "detail-body" ? "detail" : "main").emit("click", target);
+    await settle();
+  },
+  async backdrop(id) {
+    $(id).emit("click");
+    await settle();
+  },
   async statusBecomes(change) {
     Object.assign((given.status ??= {}), change);
   },

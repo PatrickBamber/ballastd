@@ -1782,7 +1782,7 @@ dialog[data-look="primary"] {
     0 32px 80px rgb(0 0 0 / 0.6);
 }
 
-#about {
+.drawer {
   position: fixed;
   inset: 0 0 0 auto;
   width: min(23rem, 100vw);
@@ -1795,14 +1795,18 @@ dialog[data-look="primary"] {
   overflow-y: auto;
 }
 
-#about[open] {
+.drawer[open] {
   align-content: start;
   gap: var(--space-4);
   animation: slide 0.3s ease;
 }
 
-#about::backdrop {
+.drawer::backdrop {
   background: rgb(5 8 13 / 0.4);
+}
+
+#detail {
+  width: min(34rem, 100vw);
 }
 
 dialog h2 {
@@ -1919,6 +1923,234 @@ dialog .links {
   gap: var(--space-2);
   padding-top: var(--space-3);
   border-top: 1px solid var(--line);
+}
+
+.card[data-open],
+.chain[data-open],
+.node[data-open] {
+  cursor: pointer;
+}
+
+.card[data-open]:hover {
+  border-color: var(--line-strong);
+}
+
+.card button.opener,
+.chain button.opener {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+button.opener:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.node:focus-visible {
+  outline: none;
+}
+
+.node:focus-visible .shape-of {
+  stroke: var(--ink);
+  stroke-width: 2.5;
+}
+
+.detail-head {
+  position: sticky;
+  top: calc(-1 * var(--space-5));
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin: calc(-1 * var(--space-5));
+  margin-bottom: 0;
+  padding: var(--space-4) var(--space-5);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.detail-head h2 {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.detail-body {
+  display: grid;
+  gap: var(--space-4);
+  font-variant-numeric: tabular-nums;
+}
+
+.detail-body > * {
+  min-width: 0;
+}
+
+.detail-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.detail-body .actions {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+}
+
+.detail-part {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--round-m);
+  background: var(--raised);
+  animation: arrive 0.4s ease;
+}
+
+.detail-part > * {
+  min-width: 0;
+}
+
+.detail-part h3 {
+  font-size: var(--text-m);
+}
+
+.detail-part h4 {
+  color: var(--ink-soft);
+  font: 500 var(--text-s) var(--mono);
+}
+
+.detail-memory h4 {
+  order: -2;
+}
+
+.detail-memory {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.detail-part .figures {
+  grid-template-columns: repeat(3, 1fr);
+  order: -1;
+  padding: 0;
+  border: 0;
+}
+
+.detail-part .spark {
+  cursor: auto;
+}
+
+.detail-facts {
+  display: grid;
+  gap: var(--space-1);
+  font-size: var(--text-s);
+}
+
+.detail-facts div {
+  display: grid;
+  grid-template-columns: 9rem 1fr;
+  gap: var(--space-3);
+}
+
+.detail-facts dt {
+  color: var(--ink-soft);
+}
+
+.detail-facts dd {
+  overflow-wrap: anywhere;
+}
+
+.note {
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
+}
+
+.detail-list,
+.timeline {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-s);
+}
+
+.detail-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-3);
+  overflow-wrap: anywhere;
+}
+
+.timeline li {
+  --tone: var(--floor);
+
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 var(--space-3);
+  padding-left: var(--space-4);
+}
+
+.timeline li::before {
+  content: "";
+  position: absolute;
+  top: 0.375rem;
+  left: 0;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--tone);
+}
+
+.timeline li::after {
+  content: "";
+  position: absolute;
+  top: 1rem;
+  bottom: -0.75rem;
+  left: 0.21875rem;
+  width: 1px;
+  background: var(--line-strong);
+}
+
+.timeline li:last-child::after {
+  display: none;
+}
+
+.timeline .why {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+
+.timeline [data-event="ready"] {
+  --tone: var(--good);
+}
+
+.timeline [data-event="starting"],
+.timeline [data-event="stopping"] {
+  --tone: var(--warning);
+}
+
+.timeline [data-event="failed"],
+.timeline [data-event="start_failed"] {
+  --tone: var(--critical);
+}
+
+.detail-part pre {
+  margin: 0;
+  padding: var(--space-3);
+  border-radius: var(--round-s);
+  background: var(--page);
+  font: var(--text-xs) / 1.6 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 @keyframes arrive {

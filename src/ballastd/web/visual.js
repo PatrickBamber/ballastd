@@ -30,8 +30,10 @@ export function badge(workload, ending = null) {
   return h("span", { class: "state", "data-state": ending.outcome }, capitalize(ending.outcome));
 }
 
-function endingText(ending) {
-  const reason = ending.reason ? `: ${REASONS[ending.reason] ?? ending.reason}` : "";
+export const reasonText = (reason) => REASONS[reason] ?? reason;
+
+export function endingText(ending) {
+  const reason = ending.reason ? `: ${reasonText(ending.reason)}` : "";
   return `${duration(ending.age_s)} ago${reason}`;
 }
 
@@ -118,7 +120,7 @@ function poolShare(charges, workload, pools) {
 
 const USES = { in_use: "In use", idle: "Idle", unknown: "Use not known" };
 
-function useLine(use) {
+export function useLine(use) {
   if (!use) return null;
   const advice = use.reclaimable
     ? "Optimise can free its memory"
@@ -147,11 +149,14 @@ function amount(charges, workload) {
   );
 }
 
-const sources = (charges, pools) =>
+export const sources = (charges, pools) =>
   pools
     .filter((pool) => pool.domains.some((domain) => domain in charges))
     .map(({ pool }) => pool)
     .join(" and ");
+
+const opener = (text) =>
+  h("button", { type: "button", class: "opener", title: "Show details", "data-key": "open" }, text);
 
 function card(pools, key, profile, workload, ending, activity, buttons) {
   const charges = (workload ?? profile).charges;
@@ -162,11 +167,13 @@ function card(pools, key, profile, workload, ending, activity, buttons) {
       class: "card",
       "data-key": key,
       "data-state": workload?.state ?? ending?.outcome ?? "idle",
+      "data-open": workload?.spec_name ?? profile.name,
+      "data-workload": workload?.workload_id,
     },
     h(
       "header",
       { class: "card-head", "data-key": "head" },
-      h("h3", null, workload?.spec_name ?? profile.name),
+      h("h3", null, opener(workload?.spec_name ?? profile.name)),
       badge(workload, ending),
     ),
     h(
@@ -509,7 +516,7 @@ function edge([kind, fromId, toId, width, title], places, focus, port) {
 const hexagon = (x, y, tall) =>
   `M ${x + 10} ${y} H ${x + WIDTH - 10} L ${x + WIDTH} ${y + tall / 2} L ${x + WIDTH - 10} ${y + tall} H ${x + 10} L ${x} ${y + tall / 2} Z`;
 
-function drawNode({ id, kind, name, lines, detail, state, x, y, tall }, near) {
+function drawNode({ id, kind, name, spec, lines, detail, state, x, y, tall }, near) {
   return svg(
     "g",
     {
@@ -518,6 +525,13 @@ function drawNode({ id, kind, name, lines, detail, state, x, y, tall }, near) {
       "data-node": id,
       "data-state": state ?? null,
       "data-dim": near && !near.has(id) ? "true" : null,
+      "data-open": spec,
+      "data-workload": spec && spec !== name ? name : null,
+      ...(spec && {
+        role: "button",
+        tabindex: 0,
+        "aria-label": `${name}, ${detail}. Show details`,
+      }),
     },
     svg("title", null, `${name}, ${detail}`),
     kind === "pool"
@@ -535,9 +549,9 @@ const nodeDetail = ({ state, use }) =>
 function relations(status, profiles) {
   const nodes = new Map();
   const edges = [];
-  const add = (kind, name, detail, state) => {
+  const add = (kind, name, detail, state, spec) => {
     const id = `${kind}:${name}`;
-    if (!nodes.has(id)) nodes.set(id, { id, kind, name, detail, state });
+    if (!nodes.has(id)) nodes.set(id, { id, kind, name, detail, state, spec });
     return id;
   };
   const poolOf = new Map();
@@ -562,7 +576,7 @@ function relations(status, profiles) {
   const dependsOn = new Map(profiles.map((profile) => [profile.name, profile.depends_on]));
   for (const workload of status.workloads) {
     const name = workload.workload_id;
-    const id = add("workload", name, nodeDetail(workload), workload.state);
+    const id = add("workload", name, nodeDetail(workload), workload.state, workload.spec_name);
     const holder = add("holder", workload.owner, "Holder");
     edges.push(["lease", holder, id, 1.5, `${workload.owner} holds the lease of ${name}`]);
     const perPool = new Map();
@@ -586,7 +600,7 @@ function relations(status, profiles) {
       const running = status.workloads.filter((found) => found.spec_name === needed);
       const targets = running.length
         ? running.map((found) => `workload:${found.workload_id}`)
-        : [add("workload", needed, "Not running", "idle")];
+        : [add("workload", needed, "Not running", "idle", needed)];
       for (const target of targets) {
         const title = `${workload.workload_id} depends on ${needed}`;
         edges.push([
@@ -607,17 +621,23 @@ function chains(nodes, edges) {
   const byId = new Map(nodes.map((node) => [node.id, node]));
   return nodes
     .filter(({ kind, state }) => kind === "workload" && state !== "idle")
-    .map(({ id, name, detail, state }) => {
+    .map(({ id, name, spec, detail, state }) => {
       const holder = edges.find(([kind, , to]) => kind === "lease" && to === id);
       const uses = edges.filter(([kind, from]) => kind !== "lease" && from === id);
       return h(
         "article",
-        { class: "chain", "data-key": id, "data-state": state },
+        {
+          class: "chain",
+          "data-key": id,
+          "data-state": state,
+          "data-open": spec,
+          "data-workload": spec && name,
+        },
         h("p", { class: "chain-holder" }, `Held by ${byId.get(holder[1]).name}`),
         h(
           "div",
           { class: "chain-node" },
-          h("strong", null, name),
+          h("strong", null, spec ? opener(name) : name),
           h("span", { class: "soft" }, detail),
         ),
         h(
@@ -650,7 +670,7 @@ export function graph(status, profiles, { focus = null, compact = false } = {}) 
       {
         "data-key": "graph",
         viewBox: `-2 0 ${FULL_WIDTH + 4} ${height}`,
-        role: "img",
+        role: "group",
         "aria-label": edges.map(([, , , , title]) => title).join(". "),
       },
       svg(
