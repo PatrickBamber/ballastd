@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-`ballastd` is alpha software (`0.3.0`). Security fixes target the `main` branch
+`ballastd` is alpha software (`0.4.0`). Security fixes target the `main` branch
 only.
 
 ## Reporting a vulnerability

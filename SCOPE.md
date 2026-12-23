@@ -1,9 +1,9 @@
-# ballastd v0.3.0 scope
+# ballastd v0.4.0 scope
 
-This document fixes what v0.3.0 is and is not, so the project stays small
+This document fixes what v0.4.0 is and is not, so the project stays small
 enough to maintain and verify properly.
 
-## In scope for v0.3.0
+## In scope for v0.4.0
 
 - **Single host only.** One `ballastd` daemon per machine, managing that
   machine's workloads.
@@ -44,10 +44,12 @@ enough to maintain and verify properly.
   `ballast lease`), local HTTP API, an MCP server for agents, and a small web GUI
   that the daemon serves at `/ui`. An optional tray icon (`ballast tray`) is one more
   client of that API.
+- **Freeing idle memory** (`ballast optimise`): workloads that their own server proves to be
+  idle are offered in a plan and stopped only after a confirmation.
 - **Strict configuration and API validation**: unknown fields are rejected.
 - **Declarative workload profiles** in configuration files.
 
-## Non-goals for v0.3.0
+## Non-goals for v0.4.0
 
 - Multi-node or cluster orchestration, scheduling across machines, or remote
   placement.
