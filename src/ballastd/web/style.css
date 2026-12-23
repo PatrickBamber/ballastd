@@ -106,7 +106,7 @@ button.primary {
   color: #ffffff;
 }
 
-button.danger {
+button.danger:not(:disabled) {
   border-color: var(--critical);
   color: var(--critical-ink);
 }

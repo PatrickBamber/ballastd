@@ -366,6 +366,7 @@ hosts, and it refreshes every 3 seconds while its tab is visible.
   url = "http://127.0.0.1:8000"     # loopback only, without /metrics
   ```
 
+  No key is sent, so a server that wants one for `/metrics` shows nothing.
   `depends_on` is only information: nothing is started or stopped because of it, but the page
   and the tray say what depends on a workload before they stop it.
 - **From another machine** it works at the daemon's address if tokens are set. Behind a
