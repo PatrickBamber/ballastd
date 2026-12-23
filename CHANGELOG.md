@@ -47,8 +47,8 @@ the memory of idle workloads after you agree.
   ([decision record](docs/decisions/0002-dashboard-metrics.md)).
 - **What things are**: `description` in a workload says in a sentence what it is, and the dashboard shows
   it on the card and in the drawer. Short texts explain pools, workloads, holders and reservations. The
-  chart of a pool shows the memory taken below a dashed line, the limit up to which ballastd starts
-  something.
+  chart of a pool shows the memory in use or promised, and as a dashed line the limit up to which
+  ballastd starts something.
 - **Details of a workload** in a drawer on the dashboard: memory now, its highest and its course, use, leases,
   running time, recent events, dependencies, command, and what a vLLM server reports (tokens per second and
   in total, requests, KV cache). New: `GET /workloads/{id}`. The history is in memory only.

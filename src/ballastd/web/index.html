@@ -102,8 +102,8 @@
       <section aria-labelledby="pools-title">
         <header class="section-head"><h2 id="pools-title">Memory pools</h2></header>
         <p class="section-note">
-          The memory that all workloads share. The dashed line is the limit: ballastd starts nothing
-          that would go above it, and keeps the rest free as a safety floor.
+          The memory that all workloads share. ballastd starts a workload only if that stays below
+          the dashed line. The rest is a safety floor.
         </p>
         <div id="pools" class="pools"></div>
       </section>
@@ -114,7 +114,7 @@
         </header>
         <p class="section-note">
           The models and services that ballastd can start and stop for you. "Declared" is the memory
-          that one may need at most, as set in the configuration.
+          that the configuration sets aside for one.
         </p>
         <div class="control-bar">
           <span id="access" class="label"></span>
@@ -145,7 +145,7 @@
           </div>
           <div>
             <dt>Reservation</dt>
-            <dd>Memory kept free for a program that ballastd does not start itself.</dd>
+            <dd>Memory set aside for a program that ballastd did not start.</dd>
           </div>
           <div>
             <dt>Memory pool</dt>

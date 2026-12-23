@@ -16,7 +16,13 @@ from ballastd.api.runtime import ServerSettings
 from ballastd.api.schemas import ActivityResponse, HostActivityView, LoadedModelView
 from ballastd.api.server import create_app
 from ballastd.config import DaemonConfig
-from ballastd.metrics import MetricsSource, OllamaModel, OllamaReading, VllmReading
+from ballastd.metrics import (
+    MetricsSource,
+    OllamaModel,
+    OllamaReading,
+    VllmReading,
+    read_metrics,
+)
 from ballastd.probes.activity import HostCounters, read_host_counters
 from tests.asgi import AsgiClient, running
 from tests.test_api import make_config
@@ -280,7 +286,7 @@ def test_the_daemon_shows_running_workloads_and_no_made_up_host_figures(
     now = [1000.0]
 
     def monitor(**kwargs: Any) -> ActivityMonitor:
-        assert kwargs == {"read_host": None}
+        assert kwargs == {"read_host": None, "read_source": read_metrics}
         return ActivityMonitor(read_host=None, clock=lambda: now[0])
 
     monkeypatch.setattr(service, "ActivityMonitor", monitor)

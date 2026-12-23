@@ -47,10 +47,12 @@ export function replay(name, points, format, gap) {
 
 export const forget = () => histories.clear();
 
+const topOf = (points, limit) => Math.max(limit ?? 0, ...points.map(({ value }) => value));
+
 function place(points, limit) {
   const last = points.at(-1).at;
   const span = Math.max(LEAST_MS, last - points[0].at);
-  const top = limit ?? Math.max(...points.map(({ value }) => value));
+  const top = topOf(points, limit);
   return points.map(({ at, value }) => ({
     at,
     value,
@@ -101,7 +103,7 @@ export function sparkline(name, { label, limit = null, mark = null }) {
         ? null
         : svg("path", {
             class: "spark-mark",
-            d: `M 0 ${level(mark / limit).toFixed(1)} H ${WIDTH}`,
+            d: `M 0 ${level(mark / topOf(history.points, limit)).toFixed(1)} H ${WIDTH}`,
           }),
       svg("path", { class: "spark-line", d: line }),
       svg("path", { class: "spark-end", d: `M ${before.x.toFixed(1)} ${before.y.toFixed(1)} h 0` }),

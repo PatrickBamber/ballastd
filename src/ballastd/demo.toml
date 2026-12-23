@@ -35,6 +35,9 @@ description = "Language model that chats, writes and helps with code. Small and 
 charges = { gpu0 = "10GiB", host = "2GiB" }
 [workloads.launch]
 argv = ["/demo/llama"]
+[workloads.metrics]
+kind = "vllm"
+url = "http://127.0.0.1:8000" # Never asked: the demo gives its own figures.
 
 [[workloads]]
 name = "whisper-large-v3"

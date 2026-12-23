@@ -220,7 +220,14 @@ function poolHero(pool, free) {
       h(
         "p",
         { class: "chart-key" },
-        h("span", { class: "key-taken" }, `Taken ${gib(taken(pool))}`),
+        h(
+          "span",
+          {
+            class: "key-taken",
+            title: "Measured use, and what workloads and reservations may still take",
+          },
+          `In use or promised ${gib(taken(pool))}`,
+        ),
         h(
           "span",
           { class: "key-limit", title: "The total without the safety floor" },
@@ -228,7 +235,7 @@ function poolHero(pool, free) {
         ),
       ),
       sparkline(`pool:${pool.pool}`, {
-        label: `Memory taken in ${pool.pool}, limit ${gib(usable)}`,
+        label: `Memory of ${pool.pool} in use or promised, limit ${gib(usable)}`,
         limit: pool.capacity_bytes,
         mark: usable,
       }),
@@ -818,7 +825,7 @@ async function refresh() {
     state.receivedAt = performance.now();
     const { pools, sweep_stale: stale, last_sweep_error: failed } = data.status;
     for (const pool of stale || failed ? [] : pools) {
-      record(`pool:${pool.pool}`, taken(pool), (value) => `${gib(value)} taken`);
+      record(`pool:${pool.pool}`, taken(pool), (value) => `${gib(value)} in use or promised`);
     }
   }
   state.offline = failure;
