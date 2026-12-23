@@ -16,7 +16,7 @@ import ballastd.drivers.protocol as drivers
 import ballastd.probes.protocol as probes
 import ballastd.store.sqlite as store
 from ballastd import config, lease, topology, workload
-from ballastd.api.schemas import AcquireRequest, ErrorResponse, PoolHeadroomView, ReleaseRequest
+from ballastd.api.schemas import AcquireRequest, CheckView, PoolHeadroomView, ReleaseRequest
 from ballastd.config import DaemonConfig
 from ballastd.strict import MAX_BYTES, StrictModel
 from ballastd.workload import LaunchSpec, WorkloadSpec
@@ -222,9 +222,9 @@ class TestIdentifiers:
 class TestNoBytesCoercion:
     """Gemini #8: bytes never silently become strings or enum members."""
 
-    def test_error_message_rejects_bytes(self) -> None:
+    def test_text_rejects_bytes(self) -> None:
         with pytest.raises(ValidationError):
-            ErrorResponse.model_validate({"code": "e", "message": b"hi"})
+            CheckView.model_validate({"ok": True, "detail": b"hi"})
 
     def test_enum_rejects_bytes(self) -> None:
         with pytest.raises(ValidationError):

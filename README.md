@@ -106,7 +106,8 @@ Service details:
   leased workload with verified release. If the drain fails, nothing is
   uninstalled unless you pass `--force`. It asks only the daemon that
   this service runs, whatever `BALLAST_URL` says. That one must have been
-  started since the last upgrade (`ballast service install` restarts it).
+  started since the last upgrade (`ballast service install`, with the options you
+  installed it with, restarts it).
 - `install` keeps the unit's `--host`/`--port` consistent with the config's
   `[api]`: a flag equal to the config's value is dropped, and one that differs
   is kept with a note, because local `ballast` clients read the config to find
