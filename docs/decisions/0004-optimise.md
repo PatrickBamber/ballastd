@@ -22,10 +22,15 @@ makes a workload idle:
 Everything else is not known, and stays. Ollama reports loaded models but no requests, so its
 workloads are never idle. So are those without `[workloads.metrics]`.
 
-**A lease protects its workload** unless the policy says otherwise. Every running workload has
-exactly one lease, so "idle and without a lease" would never be true. `reclaim_idle = true` in
-`[policies.<workload>]` says that the lease does not protect it while it is idle. It is off by
-default. `evictable = false` always wins.
+**Every idle workload is offered by default**, although somebody holds its lease. Every running
+workload has exactly one lease, so "idle and without a lease" would never be true, and memory that
+nothing uses helps nobody. What keeps this safe is not a setting: use has to be disproved, a person
+confirms the plan, and each server is asked again before the stop. An earlier draft asked for
+`reclaim_idle = true` for each workload; then the usual answer would have been an empty plan.
+
+`reclaim_idle = false` in `[policies.<workload>]` **pins** a workload that has to stay loaded, for
+example because loading it takes long. The plan says so and leaves it out, and the drawer shows
+"Pinned". `evictable = false` pins it too, against every eviction.
 
 **Plan, then apply.** `POST /optimise/plan` names what would stop, what that frees and why
 the rest stays; it stops nothing, so a read token is enough. `POST /optimise/apply` takes the id of

@@ -40,8 +40,9 @@ Planned as 0.4.0.
 - `[workloads.metrics] api_key_env` names a variable with the key of a model server that asks for one.
 - **`ballast optimise`** and **Optimise** on the dashboard free the memory of idle workloads. A plan
   first says what would stop and what that frees; nothing stops before you agree, and what was used
-  in the meantime is skipped. A workload is idle only if its server proves it (vLLM today), and is
-  offered only with `reclaim_idle = true` in its policy. Cards show "In use", "Idle" or "Use not
+  in the meantime is skipped. A workload is idle only if its server proves it (vLLM today). By
+  default every idle workload is offered, also one with a lease; `reclaim_idle = false` in its policy
+  pins it, which the plan and the drawer say. Cards show "In use", "Idle" or "Use not
   known", and the tray says when there is memory to free. New: `POST /optimise/plan`,
   `POST /optimise/apply`, `[daemon] idle_after_s`, `[policies.X] reclaim_idle` and `idle_after_s`, and `use` per workload in `GET /status`
   ([decision record](docs/decisions/0004-optimise.md)).

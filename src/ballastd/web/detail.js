@@ -218,6 +218,19 @@ function eventPart(found, later, failed) {
   );
 }
 
+const pinned = (profile) => profile?.evictable === false || profile?.reclaim_idle === false;
+
+function pinBadge(profile) {
+  if (!pinned(profile)) return null;
+  const setting = profile.evictable === false ? "evictable" : "reclaim_idle";
+  const title = `Optimise never stops it (${setting} = false)`;
+  return h(
+    "span",
+    { class: "state", "data-state": "pinned", "data-key": "pinned", title },
+    "Pinned",
+  );
+}
+
 function profilePart(profile) {
   if (!profile) return null;
   const limits = [
@@ -231,7 +244,8 @@ function profilePart(profile) {
       ["Name", profile.name],
       ["Runs as", profile.driver === "docker" ? "Container" : "Process"],
       ["Priority", profile.priority == null ? null : String(profile.priority)],
-      ["Evictable", profile.evictable ? "Yes" : "No, pinned"],
+      ["Evictable", profile.evictable ? "Yes" : "No"],
+      ["Optimise", pinned(profile) ? "Never stops it" : null],
       ["Lease limits", limits.length ? limits.join(", ") : null],
     ]),
     profile.argv?.length ? h("pre", { "data-key": "command" }, profile.argv.join(" ")) : null,
@@ -257,6 +271,7 @@ export function detailView(
       "div",
       { class: "detail-state", "data-key": "state" },
       badge(workload, ending),
+      pinBadge(profile),
       useLine(workload?.use),
     ),
     h(

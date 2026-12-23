@@ -747,8 +747,8 @@ def optimise(
 ) -> None:
     """Free the memory of idle workloads: shows a plan, asks, then evicts.
 
-    Only workloads whose server reports no use for a while, and whose policy has
-    reclaim_idle = true, are in the plan. Each one is checked again right before it is
+    Every workload whose server reports no use for a while is in the plan, unless its
+    policy pins it (reclaim_idle = false). Each one is checked again right before it is
     stopped, and skipped if it was used. With --json nothing is applied without --yes.
     Exits 1 if memory could not be released.
     """

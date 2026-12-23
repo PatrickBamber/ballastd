@@ -115,8 +115,8 @@ All must pass with zero warnings before committing. Verification runbook:
 - A workload is `Idle` only if its server's own figures prove it up to the last reading; no signal, an old or
   a failed reading is `Unknown`, never `Idle`, and after a gap the time starts again. A metric with one
   line that cannot be read is unknown as a whole; counters are compared per series, not as totals. `Optimiser.apply` asks again and begins the stop in the same
-  synchronous step that judges the answer; it takes a plan once, and only `reclaim_idle` profiles that
-  are not pinned. Planning stops nothing and is open to read tokens.
+  synchronous step that judges the answer; it takes a plan once, and never a profile
+  that is pinned (`reclaim_idle = false` or `evictable = false`; every other one is offered by default). Planning stops nothing and is open to read tokens.
 - Figures for people (`GET /activity`, `GET /workloads/{id}`, `Orchestrator.history`, `endings`, `depends_on`/`dependants`) never enter a decision (the
   use of a workload is read separately, in the background, for `optimise` only). What was
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
