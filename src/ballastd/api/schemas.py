@@ -46,7 +46,7 @@ from ballastd.strict import (
     require_sequence,
 )
 from ballastd.topology import PoolKind
-from ballastd.workload import WorkloadDriver
+from ballastd.workload import TargetFingerprint, WorkloadDriver
 
 __all__ = [
     "AboutResponse",
@@ -107,6 +107,7 @@ class AcquireRequest(StrictModel):
     owner: Identifier
     ttl_s: TimerRequest = None
     idle_ttl_s: TimerRequest = None
+    placement_group: Identifier | None = None
     approved_victims: (
         Annotated[tuple[Identifier, ...], BeforeValidator(require_sequence)] | None
     ) = None
@@ -433,7 +434,15 @@ class PoolPlanView(StrictModel):
     satisfied: StrictBool
 
 
+class ReusableInstance(StrictModel):
+    workload_id: Identifier
+    limiting_pool: Identifier
+    headroom_bytes: SignedBytes
+
+
 class PlanResponse(StrictModel):
+    placement_group: Identifier | None = None
+    reusable: ReusableInstance | None = None
     workload: Identifier
     feasible: StrictBool
     needs_eviction: StrictBool
@@ -661,6 +670,8 @@ class AcquireResponse(StrictModel):
 
 
 class ProfileView(StrictModel):
+    placement_group: Identifier | None = None
+    placement_targets: tuple[TargetFingerprint, ...] | None = None
     name: Identifier
     description: StrictStr | None = None
     driver: WorkloadDriver = "process"
