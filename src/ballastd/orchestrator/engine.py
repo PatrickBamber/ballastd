@@ -90,7 +90,7 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Literal, TypeVar
@@ -111,6 +111,7 @@ from ballastd.errors import (
     UnknownLease,
     UnknownWorkload,
 )
+from ballastd.history import WorkloadHistory
 from ballastd.lease import (
     Lease,
     ProcessIdentity,
@@ -131,6 +132,7 @@ from ballastd.orchestrator.attribution import (
 from ballastd.orchestrator.errors import (
     AdmissionTimeout,
     Draining,
+    DrainNotApproved,
     EvictionFailed,
     EvictionNotApproved,
     InsufficientMemory,
@@ -258,6 +260,19 @@ class DrainReport:
     @property
     def ok(self) -> bool:
         return not self.errors
+
+
+Outcome = Literal["stopped", "evicted", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class Ending:
+    """How a workload ended. In memory only, and only the last one per profile."""
+
+    workload_id: str
+    outcome: Outcome
+    reason: str | None
+    at_ns: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,6 +446,10 @@ class Orchestrator:
         self._sweep_lock = asyncio.Lock()
         self._in_critical = False
         self._inconsistent: str | None = None
+        self._end_reasons: dict[str, tuple[str | None, bool]] = {}
+        self._endings: dict[str, Ending] = {}
+        self.history = WorkloadHistory()
+        """For people only: no decision reads it."""
 
     # -- read side (never waits) ------------------------------------------------------
 
@@ -536,6 +555,15 @@ class Orchestrator:
     def _audit_workload(self, event: AuditEvent, wid: str, **fields: AuditValue) -> None:
         """A workload lifecycle audit line with its spec, owner and per-pool charge."""
         record = self._store.get_workload(wid)
+        if record is not None and fields.get("launched") is not False:
+            self._note_ending(event, record, fields.get("reason"))
+        reason = fields.get("reason")
+        self.history.happened(
+            wid,
+            event.removeprefix("workload."),
+            None if reason is None else str(reason),
+            self.now_ns(),
+        )
         base: dict[str, AuditValue] = {"workload_id": wid}
         if record is not None:
             base |= {
@@ -682,6 +710,9 @@ class Orchestrator:
             except (InvalidSweep, StaleObservation, TypeError, ValueError) as exc:
                 raise ProbeError(f"probe sweep rejected: {exc}") from exc
             self._unattributed = unattributed
+        self.history.keep_only({entry.workload_id for entry in self._ledger.entries()})
+        for workload_id, measured in usage.items():
+            self.history.used(workload_id, measured, observed_at)
         self._notify()
         return sweep
 
@@ -1272,7 +1303,9 @@ class Orchestrator:
 
     # -- drain -------------------------------------------------------------------------------
 
-    async def drain_all(self, *, close: bool = False) -> DrainReport:
+    async def drain_all(
+        self, *, close: bool = False, approved: Collection[str] | None = None
+    ) -> DrainReport:
         """Release every reservation and stop every leased workload (operator teardown).
 
         New leases and reservations are refused while it runs. With ``close``
@@ -1283,6 +1316,9 @@ class Orchestrator:
         ``admission_timeout_s`` to settle. Every stop goes through the
         verified-release path; anything that could not be released is
         reported in :attr:`DrainReport.errors` (and keeps its charge).
+
+        ``approved``: the lease and reservation ids that may end. If anything else is held
+        once no more can be admitted, nothing ends (:class:`DrainNotApproved`).
         """
         self._require_consistent()
         self._draining += 1
@@ -1290,6 +1326,9 @@ class Orchestrator:
         try:
             audit("drain.begin", close=close)
             await self._settle_admissions()
+            if approved is not None and (others := self._holders() - set(approved)):
+                audit("drain.end", ok=False, close=close, closed=self._closing, errors=1)
+                raise DrainNotApproved(others)
             errors: list[DrainFailure] = []
             reservations = self._drain_reservations(errors)
             leases, stopped = await self._drain_leases(errors)
@@ -1310,6 +1349,11 @@ class Orchestrator:
         finally:
             self._draining -= 1
             self._notify()
+
+    def _holders(self) -> set[str]:
+        """The id of everything that a drain ends."""
+        leases = {lease.lease_id for lease in self._store.list_leases()}
+        return leases | {r.reservation_id for r in self._store.list_reservations()}
 
     async def _settle_admissions(self) -> None:
         loop = asyncio.get_running_loop()
@@ -1605,6 +1649,30 @@ class Orchestrator:
             if loop.time() >= deadline:
                 return False
             await asyncio.sleep(self.config.poll_interval_s)
+
+    def _note_ending(self, event: AuditEvent, record: WorkloadRecord, reason: AuditValue) -> None:
+        """A stop that is retried ends as ``STOPPED``, so what began it is kept until then."""
+        wid = record.workload_id
+        why, failing = self._end_reasons.get(wid, (None if reason is None else str(reason), False))
+        if event == "workload.start_failed":
+            self._end_reasons[wid] = (why, failing)
+        elif event == "workload.stopping":
+            began = str(reason)
+            failing = began == "start_failed" or began.startswith("orphan_")
+            self._end_reasons[wid] = (why, failing)
+        elif event in ("workload.stopped", "workload.failed"):
+            self._end_reasons.pop(wid, None)
+            outcome: Outcome = "stopped"
+            if event == "workload.failed" or failing:
+                outcome = "failed"
+            elif why in ("evicted", "operator_stop", "idle_reclaimed"):
+                outcome = "evicted"
+            self._endings[record.spec_name] = Ending(wid, outcome, why, self.now_ns())
+
+    @property
+    def endings(self) -> Mapping[str, Ending]:
+        """The last :class:`Ending` of each profile that had one since the daemon started."""
+        return dict(self._endings)
 
     async def _abort_unbound(self, wid: str, process: ProcessIdentity) -> None:
         with suppress(BallastError):

@@ -30,9 +30,16 @@ from tests.test_api import MUTATE, READ, make_config
 ASSETS = {
     "app.js": "text/javascript",
     "style.css": "text/css",
-    "icon.svg": "image/svg+xml",
+    "dom.js": "text/javascript",
+    "charts.js": "text/javascript",
+    "detail.js": "text/javascript",
+    "visual.js": "text/javascript",
+    "status-green.png": "image/png",
+    "status-amber.png": "image/png",
+    "status-red.png": "image/png",
 }
 PAGES = ("/ui", *(f"/ui/assets/{name}" for name in ASSETS))
+SCRIPTS = ("dom.js", "charts.js", "visual.js", "detail.js", "app.js")
 HARNESS = Path(__file__).with_name("webui_harness.mjs")
 NODE = shutil.which("node")
 TOKENS = AuthConfig.from_tokens(read=[READ], mutate=[MUTATE])
@@ -62,11 +69,16 @@ class PageScan(HTMLParser):
         super().__init__()
         self.references: list[str] = []
         self.inline: list[str] = []
+        self.links: list[dict[str, str | None]] = []
         self._open: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._open = tag
+        if tag == "a":
+            self.links.append(dict(attrs))
         for name, value in attrs:
+            if tag == "a":
+                continue
             if name in {"src", "href", "action"}:
                 self.references.append(value or "")
             if name == "style" or name.startswith("on"):
@@ -112,16 +124,27 @@ def test_page_is_self_contained_and_has_nothing_the_policy_blocks(tmp_path: Path
         scan = PageScan()
         scan.feed(page.text)
         assert scan.inline == []
-        targets = {str(page.url.join(reference).path) for reference in scan.references}
-        assert targets == {f"/ui/assets/{name}" for name in ASSETS}
+        targets = {
+            str(page.url.join(reference).path)
+            for reference in scan.references
+            if reference[0] != "#"
+        }
+        by_script = {*SCRIPTS[:-1], "status-green.png", "status-red.png"}
+        assert targets == {f"/ui/assets/{name}" for name in ASSETS.keys() - by_script}
+        for link in scan.links:
+            assert (link["href"] or "").startswith("https://github.com/PatrickBamber/ballastd")
+            assert link["rel"] == "noopener noreferrer"
+            assert not [name for name in link if name == "style" or name.startswith("on")]
         assert all("//" not in reference for reference in scan.references)
         assert all(client.get(target).status_code == 200 for target in targets)
-    for name in ("app.js", "style.css"):
-        assert re.search(r"https?://|@import|url\(", web_text(name)) is None
+    for name in (*SCRIPTS, "style.css"):
+        text = web_text(name).replace('"http://www.w3.org/2000/svg"', "")
+        text = text.replace("`url(#arrow-${kind})`", "")
+        assert re.search(r"https?://|@import|url\(", text) is None
 
 
 def test_script_keeps_the_token_in_session_storage_and_never_builds_markup() -> None:
-    script = web_text("app.js")
+    script = "".join(map(web_text, SCRIPTS))
     assert "sessionStorage" in script
     for forbidden in (
         "localStorage",
@@ -303,7 +326,8 @@ def test_gui_sources_have_no_inline_comments() -> None:
     for source in (inspect.getsource(webui), inspect.getsource(install_gates)):
         tokens = tokenize.generate_tokens(io.StringIO(source).readline)
         assert [t.string for t in tokens if t.type == tokenize.COMMENT] == []
-    assert re.search(r"/\*|(^|\s)//", web_text("app.js"), re.MULTILINE) is None
+    for name in SCRIPTS:
+        assert re.search(r"/\*|(^|\s)//", web_text(name), re.MULTILINE) is None
     assert "/*" not in web_text("style.css")
     assert "<!--" not in web_text("index.html")
 
@@ -311,8 +335,10 @@ def test_gui_sources_have_no_inline_comments() -> None:
 def run_script(tmp_path: Path, scenario: str, *args: str) -> dict[str, Any]:
     """Run the shipped ``app.js`` in Node against a stub page and a scripted daemon."""
     assert NODE is not None
-    script = tmp_path / "app.mjs"
-    script.write_text(web_text("app.js"), "utf-8")
+    (tmp_path / "package.json").write_text('{"type": "module"}', "utf-8")
+    for name in SCRIPTS:
+        (tmp_path / name).write_text(web_text(name), "utf-8")
+    script = tmp_path / "app.js"
     done = subprocess.run(
         [NODE, str(HARNESS), str(script), scenario, *args],
         capture_output=True,
@@ -324,6 +350,10 @@ def run_script(tmp_path: Path, scenario: str, *args: str) -> dict[str, Any]:
     result = json.loads(done.stdout)
     assert isinstance(result, dict)
     return result
+
+
+def names(dialog: dict[str, Any]) -> list[str]:
+    return [item[0] for group in dialog["groups"] for item in group["items"]]
 
 
 @pytest.mark.skipif(NODE is None, reason="needs Node.js to run the GUI script")
@@ -347,7 +377,7 @@ class TestScript:
         self, tmp_path: Path
     ) -> None:
         result = run_script(tmp_path, "token_switch_during_plan")
-        assert (result["button"], result["pending"]) == ("Start", "Start")
+        assert (result["button"], result["pending"]) == ("Start workload", "Start workload")
 
     def test_uninterrupted_start_approves_no_eviction(self, tmp_path: Path) -> None:
         result = run_script(tmp_path, "uninterrupted_start")
@@ -360,9 +390,9 @@ class TestScript:
     def test_changed_victims_are_confirmed_again(self, tmp_path: Path) -> None:
         result = run_script(tmp_path, "victims_appear_after_plan")
         assert result["first"]["open"]
-        assert result["first"]["items"] == ["small-1"]
+        assert names(result["first"]) == ["small-1"]
         assert result["second"]["open"]
-        assert result["second"]["items"] == ["small-2"]
+        assert names(result["second"]) == ["small-2"]
         approvals = [
             c["body"]["approved_victims"] for c in result["calls"] if c["path"] == "leases"
         ]
@@ -384,3 +414,13 @@ class TestScript:
 def test_gui_routes_stay_out_of_the_api_schema(tmp_path: Path) -> None:
     spec = create_app(ServerSettings(config=make_config(tmp_path), driver="fake")).openapi()
     assert not [path for path in spec["paths"] if path.startswith("/ui")]
+
+
+def test_spacing_comes_from_the_scale() -> None:
+    """Gaps, paddings and margins use ``--space-*``, so that the page keeps one rhythm."""
+    _, _, rules = web_text("style.css").partition("}\n")
+    found = re.findall(
+        r"(?m)^\s*(?:(?:row-|column-)?gap|padding[a-z-]*|margin[a-z-]*):[^;]*;", rules
+    )
+    assert len(found) > 100
+    assert [rule.strip() for rule in found if re.search(r"[0-9](?:rem|px|em)\b", rule)] == []

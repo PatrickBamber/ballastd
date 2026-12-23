@@ -20,6 +20,9 @@ ballast lease acquire W [--owner O] [--ttl S|never] [--idle-ttl S|never]   # sta
 ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # owner default: cli-<user>
 ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
+ballast optimise [--dry-run] [--yes]   # plan, ask, evict idle workloads
+ballast demo [--port N]   # made-up machine for recordings (docs/DEMO.md)
+ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
 ballast service install|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd] [--dry-run]
 ballast service uninstall --drain [--force]   # POST /drain first; fails closed unless --force
 ```
@@ -39,7 +42,13 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
-| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js`, `style.css`, `icon.svg` (no build step), read once at startup |
+| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
+| `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
+| `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
+| `usage.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure), and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
+| `buildinfo.py` | Commit of an installation from git (PEP 610), for `GET /about` |
+| `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
+| `demo.py`, `demo.toml` | `ballast demo`: `fake` driver, loopback, temporary state directory, no tokens or configuration; shows no path, user or host name |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
@@ -98,15 +107,41 @@ All must pass with zero warnings before committing. Verification runbook:
 - `last_sweep_error`/`sweep_age_s` live on the orchestrator and describe every sweep.
 - `ballast run|reserve` do slow work in `_prepare`, before anything is held; the
   "still held?" check stays directly before `Popen`.
-- Every method but GET/HEAD/OPTIONS passes `BrowserGate` (after auth): non-loopback `Origin` ->
-  403; without tokens over TCP also a non-loopback `Host`. GET routes must not change state.
+- Every method but GET/HEAD/OPTIONS passes `BrowserGate` (after auth): a foreign `Origin` ->
+  403; without tokens over TCP also a non-loopback `Host`. Not foreign: loopback hosts, and only with
+  tokens an `Origin` whose host and port equal `Host` (without tokens that proves nothing: DNS rebinding; the
+  scheme is not compared, a TLS proxy changes it) or in
+  `[api] allowed_origins` (exact; refused at startup without tokens). GET routes must not change state.
+- A workload is `Idle` only if its server's own figures prove it up to the last reading; no signal, an old or
+  a failed reading is `Unknown`, never `Idle`, and after a gap the time starts again. A metric with one
+  line that cannot be read is unknown as a whole; counters are compared per series, not as totals. `Optimiser.apply` asks again and begins the stop in the same
+  synchronous step that judges the answer; it takes a plan once, and only `reclaim_idle` profiles that
+  are not pinned. Planning stops nothing and is open to read tokens.
+- Figures for people (`GET /activity`, `GET /workloads/{id}`, `Orchestrator.history`, `endings`, `depends_on`/`dependants`) never enter a decision (the
+  use of a workload is read separately, in the background, for `optimise` only). What was
+  not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
+  loopback `http://` address, bounded in time and size, with a key only if `api_key_env` names a variable
+  (never one of ballastd's); without a usable key nothing is sent. Rates come from `tokens_since`: per series, none after a restart of the server. An `argv` leaves the API only through `masked`.
 - The GUI is static and has no privileges: only the exact `UI_PATHS` skip `AuthGate`, and
-  its script uses the public API. Keep it free of inline script/style, external URLs and
-  markup built from data (`textContent` only). Tokens live in `sessionStorage` only.
+  its script uses the public API. Its colours, spacing and type
+  sizes are the variables at the top of `style.css`; every animation stops with
+  `prefers-reduced-motion`. Keep it free of inline script/style, external URLs (but links
+  to this repository in the About panel) and markup built from data (`textContent` only). Tokens live in `sessionStorage` only.
   Every action uses the `api` of the session that started it (`openSession`), never a
-  later token, and sends the `approved_victims` the user saw.
+  later token, and sends the `approved_victims` the user saw. The drawer stays with the workload ID it was opened for and never
+  moves to a successor by itself.
+- The tray is a client only: existing endpoints, tokens from `resolve_connection`, no listener. Only
+  `tray/desktop.py` imports pystray/Pillow, on use; the core never depends on them. `Stop`/`Evict`/`Drain`
+  reach `Session.perform` only after `Desktop.confirm`, on the session whose figures were shown; a drain is
+  refused if the leases or reservations differ from those shown (looked up right before, and `approved`
+  in `POST /drain`, which a daemon before 0.4.0 does not know: it is not asked to drain). Every menu is bound to its session: a click never reaches a daemon of a later refresh. Its texts never quote an exception that
+  could hold a token, and the autostart entry holds no address or token. Dialog texts are arguments of
+  `osascript`, never part of the script. macOS changes run on the main thread in the default
+  run-loop mode and Windows changes on the thread that owns the menu, so a menu never changes while it is open.
 - `approved_victims` is checked against the plan in the same synchronous step that begins
   the eviction; another victim means `eviction_not_approved` (409) and nothing is stopped.
+- `drain_all(approved=...)` compares the ids after the admissions under way have settled and new ones are
+  refused, in the same synchronous step that begins to release.
 - The client reads tokens only from flags, env and the invoking user's own
   `ballastd.env` via `envfile.read_env_file` (fail-closed checks); warnings never contain
   token values or unknown key names. The env file's tokens go only to the daemon its
@@ -225,10 +260,10 @@ All must pass with zero warnings before committing. Verification runbook:
 ## HTTP API
 
 `GET /health` (open) · `GET /ui`, `GET /ui/assets/{name}` (open, static) · `GET /ready` · `GET /status` · `GET /doctor` ·
-`POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
-`DELETE /leases/{id}` · `GET /workloads` · `POST /workloads/{id}/stop` ·
+`GET /about` · `GET /activity` · `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
+`DELETE /leases/{id}` · `GET /workloads` · `GET /workloads/{id}` · `POST /workloads/{id}/stop` ·
 `GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
-`POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
+`POST /optimise/plan` · `POST /optimise/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools
