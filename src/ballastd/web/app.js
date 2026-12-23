@@ -1,6 +1,15 @@
 import { forget, icon, readAt, record, sparkline } from "./charts.js";
 import { duration, gib, gibAvailable, h, patch } from "./dom.js";
-import { activityTiles, badge, graph, rate, recordHost, workloadCards } from "./visual.js";
+import {
+  activityTiles,
+  badge,
+  graph,
+  rate,
+  recordHost,
+  summary,
+  throughput,
+  workloadCards,
+} from "./visual.js";
 
 const TOKEN_KEY = "ballastd.token";
 const OWNER = "web-ui";
@@ -122,7 +131,7 @@ function button(action, id, label, { tone = "", disabled = false, title = null }
       "aria-disabled": busy ? "true" : null,
       title: readOnly() ? READ_ONLY : title,
     },
-    icon(ICON_OF[action]),
+    icon(readOnly() ? "lock" : ICON_OF[action]),
     h("span", null, busy ? "Working\u2026" : label),
   );
 }
@@ -175,6 +184,12 @@ function figure(label, bytes, hint, format = gib) {
   );
 }
 
+function poolLevel({ headroom_bytes: left, capacity_bytes: size }) {
+  if (left == null || !size) return ["unknown", "Not measured"];
+  if (left < 0) return ["over", "Overcommitted"];
+  return left / size < 0.1 ? ["low", "Near limit"] : ["roomy", "Healthy"];
+}
+
 function poolHero(pool, free) {
   const percent = pool.capacity_bytes ? (100 * pool.headroom_bytes) / pool.capacity_bytes : 0;
   const [amount, unit] = free.text.split(" ");
@@ -205,15 +220,17 @@ function poolCard(pool, status) {
   const age = status.last_sweep_age_s;
   const old = status.sweep_stale || status.last_sweep_error != null;
   const parts = measured ? poolParts(pool) : [];
-  const summary = parts.map(({ label, text }) => `${label} ${text}`).join(", ");
+  const spoken = parts.map(({ label, text }) => `${label} ${text}`).join(", ");
+  const [level, word] = poolLevel(pool);
   return h(
     "article",
-    { class: "pool", "data-key": pool.pool },
+    { class: "pool", "data-key": pool.pool, "data-level": level },
     h(
       "div",
       { class: "pool-head" },
       h("h3", null, pool.pool),
       h("span", { class: "soft" }, POOL_KINDS[pool.kind] ?? pool.kind),
+      h("span", { class: "state", "data-state": level }, word),
       h(
         "span",
         { class: old ? "age old" : "age soft" },
@@ -238,7 +255,7 @@ function poolCard(pool, status) {
     measured &&
       h(
         "div",
-        { class: "bar", role: "img", "aria-label": summary },
+        { class: "bar", role: "img", "aria-label": spoken },
         parts
           .filter(({ bytes }) => bytes > 0)
           .map(({ name, label, bytes, text }) =>
@@ -292,17 +309,21 @@ const EVICT_TIP =
 const startButton = (profile, label = "Start workload") =>
   button("start", profile.name, label, { title: START_TIP });
 
-function activeButtons(workload, profile, first) {
+const activeButtons = (workload, profile, first) => [
+  first && profile ? startButton(profile, "Start another") : null,
+  ...endButtons(workload),
+];
+
+function endButtons(workload) {
   const id = workload.workload_id;
   const ending = workload.state === "stopping";
   return [
-    first && profile ? startButton(profile, "Start another") : null,
     button("stop", id, "Stop (graceful)", {
       disabled: workload.lease_id == null || ending,
       title: ending ? "It is already stopping." : STOP_TIP,
     }),
     button("evict", id, "Evict (free memory now)", {
-      tone: "danger",
+      tone: "caution",
       disabled: ending,
       title: ending ? "It is already stopping." : EVICT_TIP,
     }),
@@ -536,6 +557,7 @@ function render() {
   if (!data) {
     renderLogo(state.offline ? "red" : "amber");
     for (const id of [
+      "summary",
       "alerts",
       "pools",
       "activity",
@@ -556,7 +578,21 @@ function render() {
   $("read-only").hidden = !readOnly();
   $("read-only").textContent = READ_ONLY;
   patch($("about-facts"), about ? aboutFacts(data, about) : []);
-  patch($("alerts"), alerts(data));
+  const found = alerts(data);
+  patch(
+    $("summary"),
+    summary(
+      status,
+      profiles,
+      activity,
+      health(data),
+      found.map((each) => each.textContent),
+    ),
+  );
+  patch($("alerts"), found);
+  $("version").textContent = about?.version ?? status.version;
+  $("example").hidden = about?.driver !== "fake";
+  $("access").textContent = about ? ACCESS[about.access] : "";
   patch(
     $("pools"),
     status.pools.map((pool) => poolCard(pool, status)),
@@ -565,8 +601,11 @@ function render() {
     part.style.flexGrow = part.dataset.share;
   }
   patch($("activity"), activityTiles(activity?.host));
-  $("activity").hidden = $("activity").children.length === 0;
-  patch($("cards"), workloadCards(status, profiles, activity, { startButton, activeButtons }));
+  $("activity-section").hidden = $("activity").children.length === 0;
+  patch(
+    $("cards"),
+    workloadCards(status, profiles, activity, { startButton, activeButtons: endButtons }),
+  );
   for (const fill of $("cards").querySelectorAll("[data-fill]")) {
     fill.style.width = `${fill.dataset.fill}%`;
   }
@@ -590,7 +629,7 @@ function render() {
   $("reserve-submit").title = readOnly() ? READ_ONLY : "";
   const pools = status.pools.length > 1 ? "all pools" : "pool";
   const drain = state.pending.has("drain") ? "Draining\u2026" : `Drain ${pools} (stop new work)`;
-  patch($("drain"), [icon("drain"), h("span", null, drain)]);
+  patch($("drain"), [icon(readOnly() ? "lock" : "drain"), h("span", null, drain)]);
   for (const [name, found] of [
     ["workloads", status.workloads],
     ["leases", status.leases],
@@ -656,6 +695,7 @@ async function refreshActivity(api) {
   state.activity = activity;
   if (!activity) return;
   recordHost(activity.host, record);
+  record("total:tokens", throughput(activity).tokens, (value) => `${rate(value)} tokens/s`);
   for (const { workload_id: id, generated_tokens_per_s: tokens } of activity.workloads) {
     record(`tokens:${id}`, tokens, (value) => `${rate(value)} tokens/s`);
   }
@@ -705,7 +745,7 @@ async function poll() {
   setTimeout(poll, POLL_MS);
 }
 
-function confirmAction({ title, text, groups = [], action }) {
+function confirmAction({ title, text, groups = [], action, look = "danger" }) {
   const dialog = $("confirm");
   if (dialog.open) return Promise.resolve(false);
   $("confirm-title").textContent = title;
@@ -720,12 +760,13 @@ function confirmAction({ title, text, groups = [], action }) {
         h(
           "ul",
           null,
-          items.map(({ name, detail }) =>
+          items.map(({ name, detail, gain }) =>
             h(
               "li",
               null,
               h("strong", null, name),
               detail ? h("span", { class: "soft" }, detail) : null,
+              gain ? h("span", { class: "pill" }, gain) : null,
             ),
           ),
         ),
@@ -735,6 +776,8 @@ function confirmAction({ title, text, groups = [], action }) {
   $("confirm-items").hidden = filled.length === 0;
   $("confirm-ok").textContent = action ?? "";
   $("confirm-ok").hidden = action == null;
+  $("confirm-ok").setAttribute("class", look);
+  dialog.dataset.look = look;
   $("confirm-cancel").textContent = action == null ? "Close" : "Cancel";
   dialog.returnValue = "";
   dialog.showModal();
@@ -772,13 +815,6 @@ const findWorkload = (id) => state.data?.status.workloads.find((w) => w.workload
 const findLease = (id) => state.data?.status.leases.find((lease) => lease.lease_id === id);
 const findReservation = (id) =>
   state.data?.status.reservations.find((r) => r.reservation_id === id);
-
-const holders = ({ leases, reservations }) =>
-  JSON.stringify(
-    [leases.map((l) => l.lease_id), reservations.map((r) => r.reservation_id)].map((ids) =>
-      ids.sort(),
-    ),
-  );
 
 const describe = (id) => {
   const workload = findWorkload(id);
@@ -914,7 +950,7 @@ const actions = {
 
   async drain(api) {
     const { leases, reservations } = state.data.status;
-    const approved = await confirmAction({
+    const agreed = await confirmAction({
       title: `Drain ${state.data.status.pools.length > 1 ? "all pools" : "the pool"}?`,
       text:
         "This stops every leased workload and releases every reservation, whoever holds them. " +
@@ -936,15 +972,18 @@ const actions = {
       ],
       action: "Drain everything",
     });
-    if (!approved) return null;
-    const now = await api("GET", "status");
-    if (holders(now) !== holders({ leases, reservations })) {
+    if (!agreed) return null;
+    const approved = [
+      ...leases.map((l) => l.lease_id),
+      ...reservations.map((r) => r.reservation_id),
+    ];
+    const result = await api("POST", "drain", { close: false, approved }).catch((error) => {
+      if (error.code !== "drain_not_approved") throw error;
       throw new Error(
-        "Nothing was drained: the leases or reservations changed after you were asked. " +
-          "Press Drain again to see the current ones.",
+        "Nothing was drained: there are new leases or reservations since you were asked. " +
+          "Press Drain again to see them.",
       );
-    }
-    const result = await api("POST", "drain", { close: false });
+    });
     if (!result.ok) {
       const failures = result.errors.map((e) => `${e.kind} ${e.id}: ${e.message}`);
       throw new Error(["The drain did not finish:", ...failures].join("\n"));
@@ -978,9 +1017,8 @@ const actions = {
           heading: "Will be evicted",
           items: plan.reclaim.map((found) => ({
             name: found.workload_id,
-            detail:
-              `idle for ${duration(found.idle_s)}, frees ${amounts(found.frees)}, ` +
-              `held by ${found.owner}`,
+            detail: `idle for ${duration(found.idle_s)}, held by ${found.owner}`,
+            gain: `frees ${amounts(found.frees)}`,
           })),
         },
         dependants([...affected]),
@@ -991,17 +1029,20 @@ const actions = {
         },
       ],
       action: evicted.length && !readOnly() ? "Evict idle workloads" : null,
+      look: "primary",
     });
     if (!approved) return null;
     const result = await api("POST", "optimise/apply", { plan_id: plan.plan_id });
     const lines = (found) => found.map((each) => `${each.workload_id}: ${each.reason}`);
-    if (result.failed.length) {
-      throw new Error(["Memory is still counted as taken:", ...lines(result.failed)].join("\n"));
-    }
-    return [
-      result.stopped.length ? `Evicted ${result.stopped.join(", ")}.` : "Nothing was evicted.",
+    const outcome = [
+      result.stopped.length ? `Evicted ${result.stopped.join(", ")}.` : null,
       ...(result.skipped.length ? ["Not touched:", ...lines(result.skipped)] : []),
-    ].join("\n");
+    ].filter(Boolean);
+    if (result.failed.length) {
+      const left = ["Told to stop, but the memory still counts as taken:", ...lines(result.failed)];
+      throw new Error([...left, ...outcome].join("\n"));
+    }
+    return outcome.join("\n");
   },
 
   async reserve(api, body) {
@@ -1076,6 +1117,10 @@ function readout(event) {
 $("main").addEventListener("pointermove", readout);
 $("main").addEventListener("pointerleave", () => ($("readout").hidden = true));
 
+patch($("about-open"), [icon("settings")]);
+$("about").addEventListener("click", (event) => {
+  if (event.target === $("about")) $("about").close();
+});
 $("about-open").addEventListener("click", () => $("about").showModal());
 $("about-close").addEventListener("click", () => $("about").close());
 

@@ -90,7 +90,7 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Literal, TypeVar
@@ -131,6 +131,7 @@ from ballastd.orchestrator.attribution import (
 from ballastd.orchestrator.errors import (
     AdmissionTimeout,
     Draining,
+    DrainNotApproved,
     EvictionFailed,
     EvictionNotApproved,
     InsufficientMemory,
@@ -1289,7 +1290,9 @@ class Orchestrator:
 
     # -- drain -------------------------------------------------------------------------------
 
-    async def drain_all(self, *, close: bool = False) -> DrainReport:
+    async def drain_all(
+        self, *, close: bool = False, approved: Collection[str] | None = None
+    ) -> DrainReport:
         """Release every reservation and stop every leased workload (operator teardown).
 
         New leases and reservations are refused while it runs. With ``close``
@@ -1300,6 +1303,9 @@ class Orchestrator:
         ``admission_timeout_s`` to settle. Every stop goes through the
         verified-release path; anything that could not be released is
         reported in :attr:`DrainReport.errors` (and keeps its charge).
+
+        ``approved``: the lease and reservation ids that may end. If anything else is held
+        once no more can be admitted, nothing ends (:class:`DrainNotApproved`).
         """
         self._require_consistent()
         self._draining += 1
@@ -1307,6 +1313,9 @@ class Orchestrator:
         try:
             audit("drain.begin", close=close)
             await self._settle_admissions()
+            if approved is not None and (others := self._holders() - set(approved)):
+                audit("drain.end", ok=False, close=close, closed=self._closing, errors=1)
+                raise DrainNotApproved(others)
             errors: list[DrainFailure] = []
             reservations = self._drain_reservations(errors)
             leases, stopped = await self._drain_leases(errors)
@@ -1327,6 +1336,11 @@ class Orchestrator:
         finally:
             self._draining -= 1
             self._notify()
+
+    def _holders(self) -> set[str]:
+        """The id of everything that a drain ends."""
+        leases = {lease.lease_id for lease in self._store.list_leases()}
+        return leases | {r.reservation_id for r in self._store.list_reservations()}
 
     async def _settle_admissions(self) -> None:
         loop = asyncio.get_running_loop()

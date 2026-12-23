@@ -351,7 +351,9 @@ pools, workloads, leases and reservations, and to start, stop, renew, reserve an
 drain. The page is static and part of the package: it loads nothing from other
 hosts, and it refreshes every 3 seconds while its tab is visible.
 
-- **Memory** shows for each pool what is free, what takes the rest, and how that went since you
+- **On top** are the headroom of all pools together, how many workloads run, the health, and the tokens
+  per second if a server reports them.
+- **Memory pools** shows for each pool what is free, what takes the rest, and how that went since you
   opened the page (up to 5 minutes, kept in the page only).
 - **Workloads** has a card for each with its state (Running, Starting, Stopping, Evicted, Failed),
   its share of the pool and its controls. **Who uses what** draws who holds which workload,
@@ -418,14 +420,14 @@ server is asked again, and one that was used since the plan is skipped.
 A workload is offered only if you allow it, because its lease otherwise protects it:
 
 ```toml
-[daemon]
-idle_after_s = 900                  # default: 15 minutes without a request
-
 [policies.chat]
 reclaim_idle = true                 # its lease does not protect it while it is idle
-idle_after_s = 1800                 # optional, for this workload
+idle_after_s = 1800                 # default: `idle_after_s` in [daemon], 900 seconds
 
-[workloads.metrics]                 # in the workload "chat"; without it, its use is not known
+[[workloads]]
+name = "chat"
+# ... charges, launch and so on
+[workloads.metrics]                 # right below its workload; without it, its use is not known
 kind = "vllm"
 url = "http://127.0.0.1:8000"
 ```

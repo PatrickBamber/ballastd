@@ -1,5 +1,5 @@
-import { icon, ring, sparkline } from "./charts.js";
-import { capitalize, duration, gib, h, svg } from "./dom.js";
+import { gauge, icon, ring, sparkline } from "./charts.js";
+import { capitalize, duration, gib, gibAvailable, h, svg } from "./dom.js";
 
 const BADGES = {
   reserved: "Starting",
@@ -120,14 +120,28 @@ const USES = { in_use: "In use", idle: "Idle", unknown: "Use not known" };
 
 function useLine(use) {
   if (!use) return null;
-  const advice = use.reclaimable ? "Optimise can free its memory." : use.reason;
+  const advice = use.reclaimable ? "Optimise can free its memory" : use.reason;
   return h(
     "p",
-    { class: "use", "data-key": "use", "data-use": use.state, title: advice },
+    { class: "use", "data-use": use.state },
     h("span", { class: "state", "data-state": use.state }, USES[use.state]),
     use.last_used_s == null
       ? null
       : h("span", { class: "soft" }, `last used ${duration(use.last_used_s)} ago`),
+    advice ? h("span", { class: "soft why" }, advice) : null,
+  );
+}
+
+function amount(charges, workload) {
+  const total = (figures) => Object.values(figures).reduce((sum, each) => sum + each, 0);
+  const used = Object.keys(charges).map((domain) => workload?.usage[domain]);
+  const measured = used.length > 0 && used.every((bytes) => bytes != null);
+  const [value, unit] = gib(measured ? total(used) : total(charges)).split(" ");
+  return h(
+    "p",
+    { class: "amount" },
+    h("strong", null, value),
+    h("span", { class: "soft" }, `${unit} ${measured ? "in use" : "declared"}`),
   );
 }
 
@@ -144,13 +158,14 @@ function card(pools, key, profile, workload, ending, activity, buttons) {
     h(
       "header",
       { class: "card-head", "data-key": "head" },
+      h("h3", null, workload?.spec_name ?? profile.name),
+      badge(workload, ending),
+    ),
+    h(
+      "div",
+      { class: "card-size", "data-key": "size" },
       poolShare(charges, workload, pools),
-      h(
-        "div",
-        { class: "card-name" },
-        h("h3", null, workload?.spec_name ?? profile.name),
-        badge(workload, ending),
-      ),
+      h("div", null, amount(charges, workload), useLine(workload?.use)),
     ),
     h(
       "p",
@@ -160,7 +175,6 @@ function card(pools, key, profile, workload, ending, activity, buttons) {
       !workload && ending ? `, ended ${endingText(ending)}` : "",
       workload?.readiness ? `, ${workload.readiness}` : "",
     ),
-    useLine(workload?.use),
     h(
       "div",
       { class: "meters", "data-key": "meters" },
@@ -247,6 +261,138 @@ export function calm(title, text) {
   );
 }
 
+const figure = (name, label, tone, pill, big, side, text) =>
+  h(
+    "article",
+    { class: "summary-card", "data-key": name, "data-tone": tone },
+    h(
+      "header",
+      null,
+      h("h2", { class: "label" }, label),
+      pill == null ? null : h("span", { class: "pill" }, pill),
+    ),
+    h("div", { class: "summary-main" }, h("p", { class: "amount" }, big), side),
+    h("p", { class: "summary-text", title: text }, text),
+  );
+
+const HEALTH = {
+  green: ["Healthy", "good"],
+  amber: ["Low on memory", "warning"],
+  red: ["Not healthy", "critical"],
+};
+
+function headroomSummary(pools) {
+  const known = pools.filter((pool) => pool.headroom_bytes != null && pool.capacity_bytes);
+  const total = (name) => known.reduce((sum, pool) => sum + pool[name], 0);
+  const count = `${pools.length} ${pools.length === 1 ? "pool" : "pools"}`;
+  if (!known.length) {
+    const big = h("strong", null, "Unknown");
+    return figure(
+      "headroom",
+      "Memory headroom",
+      "warning",
+      null,
+      big,
+      null,
+      `${count}, not measured`,
+    );
+  }
+  const share = total("headroom_bytes") / total("capacity_bytes");
+  const [value, unit] = gibAvailable(total("headroom_bytes")).split(" ");
+  const missing = pools.length - known.length;
+  return figure(
+    "headroom",
+    "Memory headroom",
+    share < 0.1 ? "warning" : "brand",
+    `${Math.floor(100 * share)}% free`,
+    [h("strong", null, value), h("span", { class: "soft" }, `${unit} free`)],
+    gauge(share),
+    `of ${gib(total("capacity_bytes"))} in ${count}` + (missing ? `, ${missing} not measured` : ""),
+  );
+}
+
+function workloadSummary({ workloads, endings }, profiles) {
+  const states = workloads.map((workload) =>
+    (BADGES[workload.state] ?? workload.state).toLowerCase(),
+  );
+  const active = new Set(workloads.map((workload) => workload.spec_name));
+  states.push(...endings.filter((e) => !active.has(e.spec_name)).map((e) => e.outcome));
+  const counts = new Map();
+  for (const state of states) counts.set(state, (counts.get(state) ?? 0) + 1);
+  const running = counts.get("running") ?? 0;
+  const text = [...counts].map(([state, count]) => `${count} ${state}`).join(" \u00b7 ");
+  return figure(
+    "loaded",
+    "Loaded workloads",
+    "good",
+    `${profiles.length} configured`,
+    [h("strong", null, String(running)), h("span", { class: "soft" }, "running")],
+    h(
+      "div",
+      { class: "dots", "aria-hidden": "true" },
+      workloads.map((w) =>
+        h("i", { "data-state": w.use?.state === "idle" ? "idle" : w.state, title: w.spec_name }),
+      ),
+    ),
+    text || "Nothing was started yet",
+  );
+}
+
+function healthSummary(colour, alerts, { pools }) {
+  const [name, tone] = HEALTH[colour];
+  const low = pools.filter(
+    (p) => p.headroom_bytes == null || p.headroom_bytes / p.capacity_bytes < 0.1,
+  );
+  const text =
+    alerts[0] ??
+    (low.length
+      ? `Little or unknown headroom: ${low.map((p) => p.pool).join(", ")}`
+      : "Every pool has room");
+  const pill = alerts.length
+    ? `${alerts.length} ${alerts.length === 1 ? "alert" : "alerts"}`
+    : null;
+  const big = h("strong", { class: "words" }, h("i", { class: "beat" }), name);
+  return figure("health", "Overall health", tone, pill, big, null, text);
+}
+
+export function throughput(activity) {
+  const sum = (name) => {
+    const found = (activity?.workloads ?? []).map((each) => each[name]).filter((v) => v != null);
+    return found.length ? found.reduce((a, b) => a + b, 0) : null;
+  };
+  return {
+    tokens: sum("generated_tokens_per_s"),
+    running: sum("requests_running"),
+    waiting: sum("requests_waiting"),
+  };
+}
+
+function throughputSummary(activity) {
+  const { tokens, running, waiting } = throughput(activity);
+  if (tokens == null) return null;
+  const text = [
+    running == null ? null : `${running.toFixed(0)} requests running`,
+    waiting == null ? null : `${waiting.toFixed(0)} queued`,
+  ];
+  return figure(
+    "throughput",
+    "Live throughput",
+    "brand",
+    null,
+    [h("strong", null, rate(tokens)), h("span", { class: "soft" }, "tokens/s")],
+    sparkline("total:tokens", { label: "Tokens per second, all workloads" }),
+    text.filter(Boolean).join(" \u00b7 "),
+  );
+}
+
+export const summary = (status, profiles, activity, colour, alerts) =>
+  [
+    headroomSummary(status.pools),
+    workloadSummary(status, profiles),
+    healthSummary(colour, alerts, status),
+    throughputSummary(activity),
+  ].filter(Boolean);
+
 const COLUMN = { holder: 0, workload: 345, pool: 690 };
 const WIDTH = 210;
 const HEIGHT = 40;
@@ -273,7 +419,7 @@ function layout(nodes) {
 
 function across(from, to) {
   const [x1, y1] = [from.x + WIDTH, from.y + HEIGHT / 2];
-  const [x2, y2] = [to.x, to.y + HEIGHT / 2];
+  const [x2, y2] = [to.x - 7, to.y + HEIGHT / 2];
   const middle = (x1 + x2) / 2;
   return `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${x2} ${y2}`;
 }
@@ -288,7 +434,7 @@ function around(from, to) {
 function edge([kind, fromId, toId, width, title], places, focus) {
   const [from, to] = [places.get(fromId), places.get(toId)];
   const d = kind === "depends" ? around(from, to) : across(from, to);
-  const flows = kind === "memory" && ["running", "reservation"].includes(from.state);
+  const flows = kind !== "memory" || ["running", "reservation"].includes(from.state);
   return svg(
     "g",
     {
@@ -300,11 +446,14 @@ function edge([kind, fromId, toId, width, title], places, focus) {
     svg("path", {
       d,
       "stroke-width": width,
-      "marker-end": kind === "depends" ? "url(#arrow)" : null,
+      "marker-end": `url(#arrow-${kind})`,
     }),
     flows ? svg("path", { class: "flow", d }) : null,
   );
 }
+
+const hexagon = (x, y) =>
+  `M ${x + 10} ${y} H ${x + WIDTH - 10} L ${x + WIDTH} ${y + HEIGHT / 2} L ${x + WIDTH - 10} ${y + HEIGHT} H ${x + 10} L ${x} ${y + HEIGHT / 2} Z`;
 
 function drawNode({ id, kind, name, detail, state, x, y }, near) {
   return svg(
@@ -317,11 +466,17 @@ function drawNode({ id, kind, name, detail, state, x, y }, near) {
       "data-dim": near && !near.has(id) ? "true" : null,
     },
     svg("title", null, `${name}, ${detail}`),
-    svg("rect", { x, y, width: WIDTH, height: HEIGHT, rx: 5 }),
-    svg("text", { x: x + 10, y: y + 17 }, shorten(name, 26)),
-    svg("text", { class: "node-detail", x: x + 10, y: y + 32 }, shorten(detail, 26)),
+    kind === "pool"
+      ? svg("path", { class: "shape-of", d: hexagon(x, y) })
+      : svg("rect", { class: "shape-of", x, y, width: WIDTH, height: HEIGHT, rx: 6 }),
+    svg("circle", { class: "node-dot", cx: x + WIDTH - 14, cy: y + 13, r: 3 }),
+    svg("text", { x: x + 14, y: y + 17 }, shorten(name, 23)),
+    svg("text", { class: "node-detail", x: x + 14, y: y + 32 }, shorten(detail, 26)),
   );
 }
+
+const nodeDetail = ({ state, use }) =>
+  (BADGES[state] ?? state) + (use?.state === "idle" ? `, idle ${duration(use.last_used_s)}` : "");
 
 function relations(status, profiles) {
   const nodes = new Map();
@@ -335,11 +490,12 @@ function relations(status, profiles) {
   for (const pool of status.pools) {
     const left =
       pool.headroom_bytes == null ? "not measured" : `${gib(pool.headroom_bytes)} headroom`;
-    add("pool", pool.pool, left);
+    const low = pool.headroom_bytes == null || pool.headroom_bytes / pool.capacity_bytes < 0.1;
+    add("pool", pool.pool, left, low ? "low" : "roomy");
     for (const domain of pool.domains) poolOf.set(domain, pool);
   }
   const memory = (from, pool, bytes, name) => {
-    const width = 1.5 + (pool.capacity_bytes ? (12 * bytes) / pool.capacity_bytes : 0);
+    const width = 1.5 + (pool.capacity_bytes ? (6 * bytes) / pool.capacity_bytes : 0);
     edges.push([
       "memory",
       from,
@@ -352,7 +508,7 @@ function relations(status, profiles) {
   const dependsOn = new Map(profiles.map((profile) => [profile.name, profile.depends_on]));
   for (const workload of status.workloads) {
     const name = workload.workload_id;
-    const id = add("workload", name, BADGES[workload.state] ?? workload.state, workload.state);
+    const id = add("workload", name, nodeDetail(workload), workload.state);
     const holder = add("holder", workload.owner, "Holder");
     edges.push(["lease", holder, id, 1.5, `${workload.owner} holds the lease of ${name}`]);
     const perPool = new Map();
@@ -445,19 +601,21 @@ export function graph(status, profiles, { focus = null, compact = false } = {}) 
       svg(
         "defs",
         { "data-key": "defs" },
-        svg(
-          "marker",
-          {
-            id: "arrow",
-            viewBox: "0 0 8 8",
-            refX: 1,
-            refY: 4,
-            markerWidth: 8,
-            markerHeight: 8,
-            markerUnits: "userSpaceOnUse",
-            orient: "auto",
-          },
-          svg("path", { class: "arrow", d: "M 0 0 L 8 4 L 0 8 z" }),
+        ["lease", "memory", "depends"].map((kind) =>
+          svg(
+            "marker",
+            {
+              id: `arrow-${kind}`,
+              viewBox: "0 0 8 8",
+              refX: 1,
+              refY: 4,
+              markerWidth: 8,
+              markerHeight: 8,
+              markerUnits: "userSpaceOnUse",
+              orient: "auto",
+            },
+            svg("path", { class: `arrow arrow-${kind}`, d: "M 0 0 L 8 4 L 0 8 z" }),
+          ),
         ),
       ),
       heading(COLUMN.holder, "Held by"),

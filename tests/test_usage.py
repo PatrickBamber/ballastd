@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 
 import pytest
 from hypothesis import given
@@ -38,7 +39,7 @@ def test_idle_needs_the_whole_time_without_use_since_it_was_first_seen() -> None
     "change",
     [{"running": 1.0}, {"waiting": 2.0}, {"generated_tokens": 6.0}, {"prompt_tokens": 8.0}],
 )
-def test_every_signal_of_use_starts_the_time_again(change: dict[str, float]) -> None:
+def test_every_signal_of_use_starts_the_time_again(change: dict[str, Any]) -> None:
     tracker = UseTracker()
     see(tracker, QUIET, 0, 0)
     see(tracker, replace(QUIET, **change), 500, 510)
@@ -118,3 +119,19 @@ def test_what_was_used_lately_is_never_idle(steps: list[tuple[int, str]], readin
             assert ran == 0
             assert read_at - max(use_at_reading, lease) >= IDLE_AFTER
             assert found.since_ns >= max(use_at_reading, lease)
+
+
+@pytest.mark.parametrize("gap", [None, replace(QUIET, running=1.0, generated_tokens=None)])
+def test_after_a_gap_the_time_starts_again(gap: VllmReading | None) -> None:
+    tracker = UseTracker()
+    see(tracker, QUIET, 0, 0)
+    see(tracker, gap, 400, 400)
+    see(tracker, QUIET, 500, 500)
+    assert use(tracker) == InUse(500)
+
+
+def test_equal_totals_with_other_counters_are_use() -> None:
+    tracker = UseTracker()
+    see(tracker, QUIET, 0, 0)
+    see(tracker, replace(QUIET, counters=frozenset({("t", "e=1", 5.0)})), 500, 500)
+    assert use(tracker) == InUse(500)

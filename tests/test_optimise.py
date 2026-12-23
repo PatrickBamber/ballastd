@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
@@ -18,7 +20,8 @@ from ballastd.api.auth import AuthConfig
 from ballastd.api.runtime import ServerSettings
 from ballastd.api.server import create_app
 from ballastd.cli import main
-from ballastd.client import BallastClient
+from ballastd.client import ApiError, ApiResponse, BallastClient
+from ballastd.orchestrator import Orchestrator
 from tests.asgi import AsgiClient, running
 from tests.test_dashboard_api import GIB, endings, parse, start, state, workload
 
@@ -80,6 +83,7 @@ def serve(
     models: dict[str, Server],
     *,
     policy: dict[str, Any] | None = None,
+    policies: dict[str, Any] | None = None,
     auth: AuthConfig | None = None,
     plain: tuple[str, ...] = (),
 ) -> None:
@@ -88,7 +92,12 @@ def serve(
         *(workload(name, 4) for name in plain),
     ]
     rules = {"reclaim_idle": True, "idle_after_s": IDLE_AFTER, **(policy or {})}
-    config = parse(tmp_path, *specs, policies={spec["name"]: rules for spec in specs})
+    config = parse(
+        tmp_path,
+        *specs,
+        policies={spec["name"]: rules for spec in specs} if policies is None else policies,
+        daemon={"idle_after_s": IDLE_AFTER},
+    )
 
     async def run() -> None:
         settings = ServerSettings(config=config, driver="fake", auth=auth or AuthConfig())
@@ -104,7 +113,7 @@ async def until_idle(c: AsgiClient, *workload_ids: str, token: str | None = None
         idle = {w["workload_id"] for w in found.data["workloads"] if w["use"]["state"] == "idle"}
         if idle >= set(workload_ids):
             return
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.05)
     raise AssertionError(f"never idle: {found.data['workloads']}")
 
 
@@ -175,6 +184,21 @@ def test_what_was_used_since_the_plan_is_skipped(
     serve(tmp_path, scenario, {"used": one, "idle": two})
 
 
+def test_a_workload_used_since_the_plan_stays_even_if_it_is_idle_again(
+    tmp_path: Path, servers: Callable[[], Server]
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        wid, lease = await start(c, "model")
+        await until_idle(c, wid)
+        plan = await ask(c, "plan")
+        await c.request("POST", f"/leases/{lease}/renew", {"owner": "model-owner"})
+        await asyncio.sleep(IDLE_AFTER + 0.05)
+        done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
+        assert done["skipped"] == [{"workload_id": wid, "reason": "used since the plan"}]
+
+    serve(tmp_path, scenario, {"model": servers()})
+
+
 def test_the_answer_that_decides_is_asked_for_after_the_plan_is_applied(
     tmp_path: Path, servers: Callable[[], Server]
 ) -> None:
@@ -237,16 +261,21 @@ def test_a_plan_is_applied_once_and_not_to_a_successor(
     async def scenario(c: AsgiClient) -> None:
         wid, _ = await start(c, "model")
         await until_idle(c, wid)
-        first, second = await ask(c, "plan"), await ask(c, "plan")
+        first = await ask(c, "plan")
+        assert (await ask(c, "plan"))["plan_id"] == first["plan_id"]
         both = await asyncio.gather(
             *(c.request("POST", "/optimise/apply", {"plan_id": first["plan_id"]}) for _ in "12")
         )
         assert sorted(reply.status for reply in both) == [200, 404]
+        second, lease = await start(c, "model")
+        await until_idle(c, second)
+        plan = await ask(c, "plan")
+        await c.request("DELETE", f"/leases/{lease}", {"owner": "model-owner"})
         successor, _ = await start(c, "model")
         await until_idle(c, successor)
-        done = await ask(c, "apply", {"plan_id": second["plan_id"]})
+        done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
         assert done["stopped"] == []
-        assert [s["workload_id"] for s in done["skipped"]] == [wid]
+        assert [s["workload_id"] for s in done["skipped"]] == [second]
         assert [w["workload_id"] for w in (await state(c))["workloads"]] == [successor]
         unknown = await c.request("POST", "/optimise/apply", {"plan_id": "opt-nothing"})
         assert (unknown.status, unknown.data["error"]["code"]) == (404, "unknown_plan")
@@ -274,6 +303,61 @@ def test_a_read_token_sees_the_plan_but_cannot_apply_it(
     serve(tmp_path, scenario, {"model": servers()}, auth=auth)
 
 
+@pytest.mark.parametrize("policies", [{}, {"model": {"evictable": True}}])
+def test_a_lease_protects_its_workload_unless_the_policy_says_otherwise(
+    tmp_path: Path, servers: Callable[[], Server], policies: dict[str, Any]
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "model")
+        await until_idle(c, wid)
+        plan = await ask(c, "plan")
+        assert (plan["plan_id"], len(plan["kept"])) == (None, 1)
+
+    serve(tmp_path, scenario, {"model": servers()}, policies=policies)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (("closing", property(lambda _: True)), "the daemon is draining or stopping"),
+        (("is_busy", lambda *_: True), "it is no longer running"),
+    ],
+)
+def test_nothing_is_stopped_while_the_daemon_ends_or_the_workload_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    servers: Callable[[], Server],
+    change: tuple[str, object],
+    reason: str,
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "model")
+        await until_idle(c, wid)
+        plan = await ask(c, "plan")
+        with monkeypatch.context() as patched:
+            patched.setattr(Orchestrator, *change)
+            done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
+        assert done["skipped"] == [{"workload_id": wid, "reason": reason}]
+
+    serve(tmp_path, scenario, {"model": servers()})
+
+
+def test_an_old_plan_cannot_be_applied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, servers: Callable[[], Server]
+) -> None:
+    monkeypatch.setattr("ballastd.orchestrator.optimise.PLAN_LIFETIME_S", 0.05)
+
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "model")
+        await until_idle(c, wid)
+        order = {"plan_id": (await ask(c, "plan"))["plan_id"]}
+        await asyncio.sleep(0.1)
+        assert (await c.request("POST", "/optimise/apply", order)).status == 404
+        assert len((await state(c))["workloads"]) == 1
+
+    serve(tmp_path, scenario, {"model": servers()})
+
+
 PLAN = {
     "plan_id": "opt-1",
     "reclaim": [
@@ -297,6 +381,7 @@ PLAN = {
         ([], "y\n", True, 0),
         ([], "n\n", False, 1),
         ([], "", False, 1),
+        ([], "\n", False, 1),
         (["--yes"], "", True, 0),
         (["--dry-run"], "y\n", False, 0),
         (["--json"], "y\n", False, 0),
@@ -331,3 +416,63 @@ def test_the_command_applies_only_what_was_confirmed(
         )
         assert "used by: app-1" in result.output
         assert "keep  busy-1: in use" in result.output
+
+
+URL = ["--url", "http://127.0.0.1:9"]
+
+
+def test_a_release_that_failed_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    done = {
+        "stopped": [],
+        "skipped": [],
+        "failed": [{"workload_id": "model-1", "reason": "unproven"}],
+    }
+    monkeypatch.setattr(
+        BallastClient, "call", lambda *args: PLAN if args[2] == "/optimise/plan" else done
+    )
+    result = CliRunner().invoke(main, ["optimise", *URL, "--yes"])
+    assert result.exit_code == 1
+    assert "NOT RELEASED model-1: unproven" in result.output
+
+
+def test_an_older_daemon_is_named_as_the_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    def call(*_: object) -> Any:
+        raise ApiError(ApiResponse(404, {"error": {"code": "not_found", "message": "Not Found"}}))
+
+    monkeypatch.setattr(BallastClient, "call", call)
+    result = CliRunner().invoke(main, ["optimise", *URL])
+    assert result.exit_code == 4
+    assert "older than 0.4.0" in result.output
+
+
+@pytest.mark.parametrize(("arguments", "used"), [(["--dry-run"], READ), ([], MUTATE)])
+def test_a_dry_run_needs_only_the_read_token(
+    monkeypatch: pytest.MonkeyPatch, arguments: list[str], used: str
+) -> None:
+    monkeypatch.setenv("BALLASTD_READ_TOKEN", READ)
+    monkeypatch.setenv("BALLASTD_MUTATE_TOKEN", MUTATE)
+    seen = []
+
+    def call(client: BallastClient, *_: object) -> Any:
+        seen.append(client._token)
+        return {**PLAN, "plan_id": None, "reclaim": []}
+
+    monkeypatch.setattr(BallastClient, "call", call)
+    result = CliRunner().invoke(main, ["optimise", *URL, *arguments])
+    assert (result.exit_code, seen) == (0, [used])
+    assert used not in result.output
+
+
+def test_without_standard_input_it_names_the_options() -> None:
+    code = (
+        "import sys; sys.stdin = None\n"
+        "from ballastd.client import BallastClient\n"
+        "from ballastd.cli import main\n"
+        f"BallastClient.call = lambda *_: {PLAN!r}\n"
+        f"main(['optimise', *{URL!r}])\n"
+    )
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 2
+    assert "--yes" in done.stderr

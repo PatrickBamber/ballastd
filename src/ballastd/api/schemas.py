@@ -272,6 +272,9 @@ class DrainBody(DrainRequest):
 
     expected_pid: Annotated[StrictInt, Field(ge=1)] | None = None
     """Do nothing unless this is the process ID of the daemon."""
+    approved: tuple[Identifier, ...] | None = None
+    """The lease and reservation ids that may end. If anything else is held by then, nothing
+    ends (``drain_not_approved``). Omitted: everything may end."""
 
 
 # -- responses -------------------------------------------------------------------

@@ -388,6 +388,10 @@ def test_connection_options_before_autostart_are_refused(
     assert list(tmp_path.iterdir()) == []
 
 
+DAMAGED = [
+    *(plistlib.dumps({"ProgramArguments": value}) for value in (42, {"a": "b"}, "/x", [], [1])),
+    b"<plist><date>junk</date></plist>",
+]
 ODD = "/a b/100%/c\\d/ballast"
 
 
@@ -407,7 +411,9 @@ def test_an_entry_names_the_program_it_starts(
     assert entry.program() == program
 
 
-@pytest.mark.parametrize("content", [b"", b"junk", b"<plist/>", b"<plist><array/></plist>"])
+@pytest.mark.parametrize(
+    "content", [b"", b"junk", b"<plist/>", b"<plist><array/></plist>", *DAMAGED]
+)
 def test_an_unreadable_entry_names_no_program(tmp_path: Path, content: bytes) -> None:
     path = tmp_path / "entry"
     path.write_bytes(content)
@@ -441,3 +447,16 @@ def test_enable_refuses_what_could_not_start(
     assert done.exit_code == EXIT_INVALID
     assert "ballastd[tray]" in json.loads(done.stdout)["error"]["message"]
     assert "disabled" in CliRunner().invoke(main, ["tray", "autostart", "status"]).stdout
+
+
+def test_status_says_that_a_file_is_not_ours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    on_system(monkeypatch, "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    path = tmp_path / "autostart" / "ballastd-tray.desktop"
+    path.parent.mkdir()
+    path.write_bytes(b"mine")
+    done = CliRunner().invoke(main, ["tray", "autostart", "status"])
+    assert "was not made by ballast" in done.stderr
+    assert "autostart enable" not in done.stderr

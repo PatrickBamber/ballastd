@@ -25,7 +25,8 @@ Planned as 0.4.0.
   workloads in two pools, no programs, no tokens, and nothing in common with the real daemon.
   [docs/DEMO.md](docs/DEMO.md) is the script.
 
-- **Dashboard** (`/ui`): a new design. Each pool shows what is free, with its recent course; a
+- **Dashboard** (`/ui`): a new design. A strip on top has the headroom of all pools, what is loaded,
+  the health and the tokens per second. Each pool shows what is free, with its recent course; a
   card per workload its state, share of memory and controls; a graph who holds what, takes it from
   where and depends on what. Changes are animated, unless the system asks for reduced
   motion. Buttons say what they do, and a panel has the version, links and settings. Still no
@@ -38,11 +39,13 @@ Planned as 0.4.0.
   in the meantime is skipped. A workload is idle only if its server proves it (vLLM today), and is
   offered only with `reclaim_idle = true` in its policy. Cards show "In use", "Idle" or "Use not
   known", and the tray says when there is memory to free. New: `POST /optimise/plan`,
-  `POST /optimise/apply`, `[daemon] idle_after_s`, and `use` per workload in `GET /status`
+  `POST /optimise/apply`, `[daemon] idle_after_s`, `[policies.X] reclaim_idle` and `idle_after_s`, and `use` per workload in `GET /status`
   ([decision record](docs/decisions/0004-optimise.md)).
 - `depends_on` in a workload says which others it uses. The graph shows it, and plans, the
   dashboard and the tray name what depends on a workload before it is stopped. It changes no decision.
 - `[api] allowed_origins` for a reverse proxy that changes the `Host` header. It needs tokens.
+- `POST /drain` accepts `approved`, the lease and reservation ids that may end. If anything else is
+  held by then, nothing ends (`drain_not_approved`). The dashboard and the tray send what they showed.
 - `GET /about` and `GET /activity`; `GET /status` has `endings`, and `dependants` and `domains`
   per workload and pool.
 
