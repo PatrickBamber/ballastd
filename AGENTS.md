@@ -189,7 +189,9 @@ All must pass with zero warnings before committing. Verification runbook:
   parent was ours when the previous list was taken (`JobScope._trusted`), or it has been ours from its start
   (`JobScope._natives`; not a stranger that was put into the job, whose earlier children are nobody's) and the child is younger by more than the clock was set back since
   (`_Clock`, measured against the uptime; creation times can be as coarse as the system clock). Creation times are never compared for
-  anything else that a list or a mark can order; what ran before the workload is known from a list, not by age. A child outside the job that may not be assigned (error 5),
+  anything else that a list or a mark can order; what ran before the workload is known from a list, not by age. One found outside is held at once, but
+  put into the job only `_SETTLING` ms later, or as soon as the scope is to end (`JobScope._gather`): Windows is still creating it at first, and
+  its start fails if our job comes before its own. A child outside the job that may not be assigned (error 5),
   ended first or has an unprovable parent (also one of the same age) breaches the scope for good: it
   stays `POPULATED` and is never removed, without failing sweeps. A failed call alone never breaches;
   the process list of a failed look is judged again before a new one is taken. PIDs that joined
