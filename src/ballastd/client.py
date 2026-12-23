@@ -73,6 +73,15 @@ class _UnixConnection(HTTPConnection):
         self.sock = sock
 
 
+def _fits_header(token: str) -> bool:
+    """Checked up front: the error of ``http.client`` for such a token quotes it."""
+    try:
+        token.encode("latin-1")
+    except UnicodeEncodeError:
+        return False
+    return token.isprintable()
+
+
 def quote_segment(value: str) -> str:
     return quote(value, safe="")
 
@@ -92,6 +101,8 @@ class BallastClient:
             raise ValueError("the Unix socket path must not be empty")
         if uds is not None and not hasattr(socket, "AF_UNIX"):
             raise ValueError("Unix domain sockets are not supported on this platform; use --url")
+        if token is not None and not _fits_header(token):
+            raise ValueError("the bearer token has characters that an HTTP header cannot carry")
         parts = urlsplit(url)
         if uds is None:
             if parts.scheme not in ("http", "https") or not parts.hostname:

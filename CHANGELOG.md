@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Planned as 0.4.0.
+
+### Added
+
+- **Tray icon** (`ballast tray`), an optional extra: `ballastd[tray]`. Green is healthy, amber
+  means that a pool has less than 10% headroom, red that the daemon is down, not ready or
+  refuses the token. The menu shows each pool's headroom, the workloads, the leases and the
+  largest model loaded, and offers stop, evict and drain, each after a confirmation, and the
+  dashboard (`/ui`). It is a client of the existing HTTP API with the endpoint and tokens
+  that `ballast` uses, and listens on nothing. The daemon and its dependencies are unchanged.
+  See [docs/SETUP.md](docs/SETUP.md#5-add-a-tray-icon) and the
+  [decision record](docs/decisions/0001-tray-stack.md).
+- `ballast tray autostart enable|disable|status` starts it at login: an XDG autostart entry on
+  Linux, a LaunchAgent on macOS, the user's `Run` registry key on Windows. None of them
+  contains an address or a token.
+
+### Fixed
+
+- A client token with a character that an HTTP header cannot carry, such as a line break, is
+  refused without being shown. The error of Python's HTTP library quoted it.
+
+### Known limits
+
+- **GNOME** shows tray icons only with the AppIndicator extension (Ubuntu ships it). Without
+  it, `ballast tray` says so; use the dashboard at `/ui`.
+- **On Linux** the tray needs PyGObject and AppIndicator from the distribution, so its
+  environment has to see the system's Python packages.
+
 ## [0.3.0] - 2026-12-23
 
 ballastd now runs workloads on macOS and Windows as well as Linux, and has a web GUI
