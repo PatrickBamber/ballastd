@@ -13,12 +13,30 @@
     <header class="topbar">
       <h1>
         <img
-          id="logo"
+          id="logo-green"
           class="logo"
-          src="ui/assets/status-amber.png"
-          alt=""
+          src="ui/assets/status-green.png"
+          alt="Healthy"
           width="28"
           height="28"
+          hidden
+        />
+        <img
+          id="logo-amber"
+          class="logo"
+          src="ui/assets/status-amber.png"
+          alt="Low on memory"
+          width="28"
+          height="28"
+        />
+        <img
+          id="logo-red"
+          class="logo"
+          src="ui/assets/status-red.png"
+          alt="Not healthy"
+          width="28"
+          height="28"
+          hidden
         />
         ballastd
       </h1>
@@ -65,8 +83,17 @@
     </section>
 
     <div id="loading" class="loading" role="status" aria-label="Loading">
-      <div class="shape"></div>
-      <div class="shape"></div>
+      <div class="pool">
+        <span class="shape shape-title"></span>
+        <span class="shape shape-figure"></span>
+        <span class="shape shape-bar"></span>
+        <span class="shape shape-legend"></span>
+      </div>
+      <div class="cards">
+        <div class="card"><span class="shape shape-card"></span></div>
+        <div class="card"><span class="shape shape-card"></span></div>
+        <div class="card"><span class="shape shape-card"></span></div>
+      </div>
     </div>
 
     <div id="readout" class="readout" aria-hidden="true" hidden></div>
@@ -220,7 +247,7 @@
     <dialog id="confirm" aria-labelledby="confirm-title">
       <h2 id="confirm-title"></h2>
       <p id="confirm-text"></p>
-      <ul id="confirm-items"></ul>
+      <div id="confirm-items" class="groups"></div>
       <div class="dialog-actions">
         <button type="button" id="confirm-cancel">Cancel</button>
         <button type="button" id="confirm-ok" class="danger"></button>
