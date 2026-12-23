@@ -31,6 +31,8 @@ looks, at most every 2 seconds, however many look. No admission decision uses it
 
 ## Limits
 
+- ballastd sends no credentials, so a server that asks for a key on `/metrics` shows no figures.
+  vLLM's own `--api-key` leaves `/metrics` open; a proxy or middleware in front may not.
 - CPU and network only on Linux. macOS and Windows would need more native code or `psutil`;
   the dashboard leaves them out there.
 - Ollama does not report tokens per second or waiting requests, so only the loaded models
