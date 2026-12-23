@@ -89,6 +89,13 @@ class TrayApp:
                 log.warning("cannot update the tray: %s", type(exc).__name__)
             self._wake.wait(self._interval_s)
 
+    def _redraw(self) -> None:
+        """Draw during an action, which must go on even if the desktop cannot draw."""
+        try:
+            self._render()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("cannot update the tray: %s", type(exc).__name__)
+
     def refresh(self) -> None:
         """Read the daemon once. Endpoint and tokens are resolved again each time."""
         session = None
@@ -151,7 +158,7 @@ class TrayApp:
                 self._busy = False
                 self._note = note
                 self._note_until = time.monotonic() + _NOTE_S
-            self._render()
+            self._redraw()
             self._wake.set()
         if note is not None:
             self._desktop.notify(note)
@@ -159,4 +166,4 @@ class TrayApp:
     def _set_note(self, note: str) -> None:
         with self._lock:
             self._note = note
-        self._render()
+        self._redraw()

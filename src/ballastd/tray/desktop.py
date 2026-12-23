@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import ctypes
 import importlib
+import io
 import subprocess
 import threading
 import webbrowser
 from collections.abc import Callable
+from importlib.resources import files
 from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, Any
 
@@ -27,14 +29,13 @@ if TYPE_CHECKING:
 
     from ballastd.tray.app import Desktop
 
-__all__ = ["DesktopUnavailable", "draw_icon", "open_desktop"]
+__all__ = ["DesktopUnavailable", "load_icon", "open_desktop"]
 
 _NAME = "ballast-tray"
 _TITLE = "ballastd"
 _TITLE_LIMIT = 127
 _NOTICE_LIMIT = 255
-_COLOURS = {Health.HEALTHY: "#1a9850", Health.LOW: "#f5a300", Health.DOWN: "#d73027"}
-_SIZE = 64
+_COLOURS = {Health.HEALTHY: "green", Health.LOW: "amber", Health.DOWN: "red"}
 
 _LINUX_HELP = (
     "no tray support for Python found. Install the system packages of PyGObject and "
@@ -51,23 +52,13 @@ class DesktopUnavailable(Exception):
     """This session cannot show a tray icon. The text says what to do."""
 
 
-def draw_icon(health: Health) -> Image:
-    """A coloured disc with a sign of its own, so that colour is not the only signal."""
-    from PIL import Image, ImageDraw  # noqa: PLC0415
+def load_icon(health: Health) -> Image:
+    """The picture that the web GUI shows too: ``web/status-*.png``, to be replaced at will."""
+    from PIL import Image  # noqa: PLC0415
 
-    image = Image.new("RGBA", (_SIZE, _SIZE))
-    draw = ImageDraw.Draw(image)
-    draw.ellipse((2, 2, _SIZE - 3, _SIZE - 3), fill=_COLOURS[health])
-    match health:
-        case Health.HEALTHY:
-            draw.line((18, 33, 28, 43, 46, 22), fill="white", width=7, joint="curve")
-        case Health.LOW:
-            draw.line((32, 15, 32, 37), fill="white", width=8)
-            draw.ellipse((28, 43, 36, 51), fill="white")
-        case Health.DOWN:
-            draw.line((21, 21, 43, 43), fill="white", width=8)
-            draw.line((43, 21, 21, 43), fill="white", width=8)
-    return image
+    name = f"status-{_COLOURS[health]}.png"
+    data = files("ballastd").joinpath("web", name).read_bytes()
+    return Image.open(io.BytesIO(data)).convert("RGBA")
 
 
 def _shorten(text: str, limit: int) -> str:
@@ -79,7 +70,7 @@ class _PystrayDesktop:
 
     def __init__(self, pystray: Any) -> None:
         self._pystray = pystray
-        self._icon = pystray.Icon(_NAME, draw_icon(Health.DOWN), _TITLE)
+        self._icon = pystray.Icon(_NAME, load_icon(Health.DOWN), _TITLE)
 
     def run(self, on_ready: Callable[[], None]) -> None:
         def setup(icon: Any) -> None:
@@ -96,7 +87,7 @@ class _PystrayDesktop:
         on_action: Callable[[Action], None],
     ) -> None:
         def apply() -> None:
-            self._icon.icon = draw_icon(health)
+            self._icon.icon = load_icon(health)
             self._icon.title = _shorten(title, _TITLE_LIMIT)
             self._icon.menu = self._menu(menu, on_action)
 

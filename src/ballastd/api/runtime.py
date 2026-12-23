@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ballastd import hostos
-from ballastd.api.auth import AuthConfig, ensure_bind_allowed
+from ballastd.api.auth import AuthConfig, ensure_bind_allowed, ensure_origins_allowed
 from ballastd.config import DEFAULT_PORT, DaemonConfig, DriverKind, concrete_cgroup_parent
 from ballastd.drivers.dispatch import DispatchDriver
 from ballastd.drivers.docker import DockerDriver, container_id_of
@@ -221,6 +221,7 @@ class ServerSettings:
     def __post_init__(self) -> None:
         if self.tcp:
             ensure_bind_allowed(self.host, self.auth)
+        ensure_origins_allowed(self.config.api.origins, self.auth)
 
 
 class DaemonRuntime:

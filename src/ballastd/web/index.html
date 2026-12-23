@@ -1,23 +1,32 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="dark">
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
     <title>ballastd</title>
-    <link rel="icon" type="image/svg+xml" href="ui/assets/icon.svg">
-    <link rel="stylesheet" href="ui/assets/style.css">
+    <link rel="icon" id="favicon" type="image/png" href="ui/assets/status-amber.png" />
+    <link rel="stylesheet" href="ui/assets/style.css" />
     <script type="module" src="ui/assets/app.js"></script>
   </head>
   <body>
     <header class="topbar">
-      <h1>ballastd</h1>
-      <dl id="facts" class="facts"></dl>
+      <h1>
+        <img
+          id="logo"
+          class="logo"
+          src="ui/assets/status-amber.png"
+          alt=""
+          width="28"
+          height="28"
+        />
+        ballastd
+      </h1>
       <div class="controls">
         <p id="connection" class="connection" data-state="connecting" role="status">Connecting</p>
-        <label class="toggle"><input type="checkbox" id="auto-refresh" checked> Auto-refresh</label>
         <button type="button" id="refresh">Refresh</button>
         <button type="button" id="clear-token" hidden>Clear Token</button>
+        <button type="button" id="about-open">About &amp; settings</button>
       </div>
     </header>
 
@@ -29,13 +38,13 @@
       <h2 id="login-title">Bearer token required</h2>
       <p>
         This daemon only answers requests that carry a token. A <strong>read</strong> token shows
-        everything on this page. A <strong>mutate</strong> token can also start, stop, reserve
-        and drain.
+        everything on this page. A control token (<strong>mutate</strong> scope) can also start,
+        stop, reserve and drain.
       </p>
       <form id="login-form" autocomplete="off">
         <label for="token">Token</label>
         <div class="field-row">
-          <input type="password" id="token" autocomplete="off" spellcheck="false" required>
+          <input type="password" id="token" autocomplete="off" spellcheck="false" required />
           <button type="submit" class="primary">Connect</button>
         </div>
         <p id="login-error" class="field-error" role="alert"></p>
@@ -46,6 +55,7 @@
     </section>
 
     <main id="main" hidden>
+      <p id="read-only" class="alert" data-level="info" hidden></p>
       <div id="alerts" class="alerts"></div>
 
       <section class="panel" aria-labelledby="pools-title">
@@ -53,8 +63,31 @@
         <div id="pools" class="pools"></div>
       </section>
 
+      <section class="panel" aria-labelledby="overview-title">
+        <header class="panel-head">
+          <h2 id="overview-title">Overview</h2>
+          <dl id="activity" class="facts"></dl>
+          <button type="button" id="drain" class="danger">Drain pool (stop new work)</button>
+        </header>
+        <div id="cards" class="cards"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="graph-title">
+        <header class="panel-head">
+          <h2 id="graph-title">Who uses what</h2>
+          <ul class="legend">
+            <li><span class="line line-lease"></span><span class="soft">Holds a lease</span></li>
+            <li><span class="line line-memory"></span><span class="soft">Takes memory</span></li>
+            <li><span class="line line-depends"></span><span class="soft">Depends on</span></li>
+          </ul>
+        </header>
+        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="graph-title">
+          <div id="graph" class="graph"></div>
+        </div>
+      </section>
+
       <section class="panel" aria-labelledby="workloads-title">
-        <header class="panel-head"><h2 id="workloads-title">Workloads</h2></header>
+        <header class="panel-head"><h2 id="workloads-title">All workloads</h2></header>
         <div class="table-wrap" tabindex="0" role="region" aria-labelledby="workloads-title">
           <table>
             <thead>
@@ -93,7 +126,6 @@
       <section class="panel" aria-labelledby="reservations-title">
         <header class="panel-head">
           <h2 id="reservations-title">Reservations</h2>
-          <button type="button" id="drain" class="danger">Drain</button>
         </header>
         <div class="table-wrap" tabindex="0" role="region" aria-labelledby="reservations-title">
           <table>
@@ -114,30 +146,46 @@
         <form id="reserve-form" class="reserve" autocomplete="off" aria-labelledby="reserve-title">
           <h3 id="reserve-title">New reservation</h3>
           <div class="fields">
-            <label>Pool <select id="reserve-pool" required></select></label>
+            <label
+              >Pool
+              <select id="reserve-pool" required></select
+            ></label>
             <label>
               Size (GiB)
-              <input type="number" id="reserve-size" min="0.01" step="any" required>
+              <input type="number" id="reserve-size" min="0.01" step="any" required />
             </label>
             <label>
               Lasts (minutes)
-              <input type="number" id="reserve-minutes" min="1" max="1440" step="any" value="60"
-                required>
+              <input
+                type="number"
+                id="reserve-minutes"
+                min="1"
+                max="1440"
+                step="any"
+                value="60"
+                required
+              />
             </label>
             <label>
               Held by
-              <input type="text" id="reserve-owner" value="web-ui" maxlength="63"
+              <input
+                type="text"
+                id="reserve-owner"
+                value="web-ui"
+                maxlength="63"
                 pattern="[a-z0-9][a-z0-9._:\-]*"
-                title="Lowercase letters, digits, dot, underscore, colon and dash" required>
+                title="Lowercase letters, digits, dot, underscore, colon and dash"
+                required
+              />
             </label>
             <label>
               What it is for (optional)
-              <input type="text" id="reserve-label" maxlength="200">
+              <input type="text" id="reserve-label" maxlength="200" />
             </label>
             <button type="submit" id="reserve-submit" class="primary">Reserve</button>
           </div>
           <label class="toggle">
-            <input type="checkbox" id="reserve-evict">
+            <input type="checkbox" id="reserve-evict" />
             Stop lower-priority workloads if there is not enough room
           </label>
         </form>
@@ -151,6 +199,64 @@
       <div class="dialog-actions">
         <button type="button" id="confirm-cancel">Cancel</button>
         <button type="button" id="confirm-ok" class="danger"></button>
+      </div>
+    </dialog>
+
+    <dialog id="about" aria-labelledby="about-title">
+      <h2 id="about-title">About ballastd</h2>
+      <p>Decides which local AI workload gets the memory of this machine, and when.</p>
+      <dl id="about-facts" class="facts about-facts"></dl>
+      <ul class="links">
+        <li>
+          <a
+            href="https://github.com/PatrickBamber/ballastd"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Source code</a
+          >
+        </li>
+        <li>
+          <a
+            href="https://github.com/PatrickBamber/ballastd#readme"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Documentation</a
+          >
+        </li>
+        <li>
+          <a
+            href="https://github.com/PatrickBamber/ballastd/blob/main/CHANGELOG.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Changes</a
+          >
+        </li>
+        <li>
+          <a
+            href="https://github.com/PatrickBamber/ballastd/issues"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Report a problem</a
+          >
+        </li>
+        <li>
+          <a
+            href="https://github.com/PatrickBamber/ballastd/blob/main/LICENSE"
+            target="_blank"
+            rel="noopener noreferrer"
+            >MIT License</a
+          >
+        </li>
+      </ul>
+      <p class="soft">Built by Patrick Bamber</p>
+      <section class="settings" aria-labelledby="settings-title">
+        <h3 id="settings-title">Settings</h3>
+        <label class="toggle"
+          ><input type="checkbox" id="auto-refresh" checked /> Auto-refresh</label
+        >
+      </section>
+      <div class="dialog-actions">
+        <button type="button" id="about-close">Close</button>
       </div>
     </dialog>
   </body>

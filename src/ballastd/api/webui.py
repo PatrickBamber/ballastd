@@ -35,8 +35,12 @@ _HEADERS: Final = {
 _PAGE: Final = "index.html"
 _ASSETS: Final = {
     "app.js": "text/javascript",
+    "dom.js": "text/javascript",
+    "visual.js": "text/javascript",
     "style.css": "text/css",
-    "icon.svg": "image/svg+xml",
+    "status-green.png": "image/png",
+    "status-amber.png": "image/png",
+    "status-red.png": "image/png",
 }
 
 UI_PATHS: Final = frozenset({"/ui", "/ui/", *(f"/ui/assets/{name}" for name in _ASSETS)})

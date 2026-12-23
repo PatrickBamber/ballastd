@@ -50,6 +50,7 @@ from starlette.types import Scope as AsgiScope
 from ballastd import __version__, hostos
 from ballastd.api.auth import (
     AuthConfig,
+    Origin,
     Scope,
     bearer_token,
     browser_refusal,
@@ -222,7 +223,14 @@ def _require(scope: Scope) -> Callable[[Request], Awaitable[None]]:
     async def dependency(request: Request) -> None:
         scopes = resolve_scopes(_auth(request), request.headers.get("authorization"))
         if scopes is not None and scope not in scopes:
-            raise ApiError(403, "forbidden", f"this endpoint requires the {scope.value!r} scope")
+            hint = (
+                ": this token is read-only. Use a control token (mutate scope) instead"
+                if scope is Scope.MUTATE
+                else ""
+            )
+            raise ApiError(
+                403, "forbidden", f"this endpoint requires the {scope.value!r} scope{hint}"
+            )
 
     return dependency
 
@@ -271,9 +279,12 @@ class BrowserGate:
     It guards by method, not by route, so a new mutating route cannot forget it.
     """
 
-    def __init__(self, app: ASGIApp, auth: AuthConfig) -> None:
+    def __init__(
+        self, app: ASGIApp, auth: AuthConfig, allowed_origins: frozenset[Origin] = frozenset()
+    ) -> None:
         self.app = app
         self.auth = auth
+        self.allowed_origins = allowed_origins
 
     async def __call__(self, scope: AsgiScope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and scope["method"] not in _SAFE_METHODS:
@@ -284,6 +295,7 @@ class BrowserGate:
                 headers.get("host"),
                 auth_enabled=self.auth.enabled,
                 over_tcp=server is None or server[1] is not None,  # (path, None): Unix socket
+                allowed_origins=self.allowed_origins,
             )
             if why is not None:
                 await JSONResponse(error_body("forbidden", why), status_code=403)(
@@ -294,13 +306,17 @@ class BrowserGate:
 
 
 def install_gates(
-    app: FastAPI, auth: AuthConfig, *, open_paths: frozenset[str] = OPEN_PATHS
+    app: FastAPI,
+    auth: AuthConfig,
+    *,
+    open_paths: frozenset[str] = OPEN_PATHS,
+    allowed_origins: frozenset[Origin] = frozenset(),
 ) -> None:
     """Authentication first (401), then the browser check (403), then the routes.
 
     Starlette runs the middleware added last first.
     """
-    app.add_middleware(BrowserGate, auth=auth)
+    app.add_middleware(BrowserGate, auth=auth, allowed_origins=allowed_origins)
     app.add_middleware(AuthGate, auth=auth, open_paths=open_paths)
 
 
@@ -403,9 +419,14 @@ def create_app(
     app.state.auth = settings.auth
     app.state.runtime = runtime
     app.state.service = service
-    install_gates(app, settings.auth, open_paths=OPEN_PATHS | UI_PATHS)
+    install_gates(
+        app,
+        settings.auth,
+        open_paths=OPEN_PATHS | UI_PATHS,
+        allowed_origins=settings.config.api.origins,
+    )
     install_error_handlers(app)
-    install_ui(app)
+    _install_gui(app, settings.auth)
     mcp = McpServer(_local_backend(service))
 
     @app.exception_handler(RequestValidationError)
@@ -535,6 +556,20 @@ def create_app(
         return await mcp_endpoint(request, mcp, settings.auth)
 
     return app
+
+
+def _install_gui(app: FastAPI, auth: AuthConfig) -> None:
+    """The web GUI and the reads that only it needs."""
+    install_ui(app)
+
+    @app.get("/about")
+    async def about(_: Read, request: Request) -> JSONResponse:
+        scopes = resolve_scopes(auth, request.headers.get("authorization"))
+        return _json(_service(request).about(scopes))
+
+    @app.get("/activity")
+    async def activity(_: Read, request: Request) -> JSONResponse:
+        return _json(await _service(request).activity())
 
 
 def _local_backend(service: BallastService) -> Any:
