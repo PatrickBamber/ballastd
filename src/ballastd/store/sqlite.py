@@ -143,7 +143,6 @@ _SELECT_LEASES = (
     " start_time_ticks, cgroup_path, armed_at_ns, last_renewed_at_ns, revision"
     " FROM leases ORDER BY lease_id"
 )
-_PROCESS_FIELDS = ("boot_id", "pid", "start_time_ticks", "cgroup_path")
 _RESERVATION_FIELDS = (
     "reservation_id",
     "pool_id",
