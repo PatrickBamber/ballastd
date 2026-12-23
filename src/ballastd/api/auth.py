@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+import re
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -140,6 +141,7 @@ def ensure_origins_allowed(origins: Collection[Origin], auth: AuthConfig) -> Non
         )
 
 
+_NAME_RE = re.compile(r"[a-z0-9_]([a-z0-9._-]*[a-z0-9_.])?")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
@@ -162,13 +164,27 @@ class Origin:
         default = _DEFAULT_PORTS.get(parts.scheme)
         if default is None or not parts.hostname or "@" in parts.netloc:
             return None
+        if not _is_host(parts.hostname) or parts.netloc.endswith(":") or port == 0:
+            return None
         if text.lower() != f"{parts.scheme}://{parts.netloc}".lower() or not text.isascii():
             return None
         return cls(parts.scheme, parts.hostname, default if port is None else port)
 
     def serves(self, host: str | None) -> bool:
-        """Is ``host``, a ``Host`` header, the address this origin was loaded from?"""
+        """Is ``host``, a ``Host`` header, the address this origin was loaded from?
+
+        The scheme is not compared: behind a proxy with TLS, the page has ``https`` and the
+        daemon sees ``http``.
+        """
         return host is not None and Origin.parse(f"{self.scheme}://{host}") == self
+
+
+def _is_host(name: str) -> bool:
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return _NAME_RE.fullmatch(name) is not None
+    return True
 
 
 def _hostname(host: str) -> str | None:

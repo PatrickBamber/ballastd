@@ -444,7 +444,7 @@ class Orchestrator:
         self._sweep_lock = asyncio.Lock()
         self._in_critical = False
         self._inconsistent: str | None = None
-        self._end_reasons: dict[str, str] = {}
+        self._end_reasons: dict[str, tuple[str | None, bool]] = {}
         self._endings: dict[str, Ending] = {}
 
     # -- read side (never waits) ------------------------------------------------------
@@ -1624,13 +1624,19 @@ class Orchestrator:
             await asyncio.sleep(self.config.poll_interval_s)
 
     def _note_ending(self, event: AuditEvent, record: WorkloadRecord, reason: AuditValue) -> None:
+        """A stop that is retried ends as ``STOPPED``, so what began it is kept until then."""
         wid = record.workload_id
-        if event in ("workload.stopping", "workload.start_failed"):
-            self._end_reasons.setdefault(wid, str(reason))
+        why, failing = self._end_reasons.get(wid, (None if reason is None else str(reason), False))
+        if event == "workload.start_failed":
+            self._end_reasons[wid] = (why, failing)
+        elif event == "workload.stopping":
+            began = str(reason)
+            failing = began == "start_failed" or began.startswith("orphan_")
+            self._end_reasons[wid] = (why, failing)
         elif event in ("workload.stopped", "workload.failed"):
-            why = self._end_reasons.pop(wid, None if reason is None else str(reason))
+            self._end_reasons.pop(wid, None)
             outcome: Outcome = "stopped"
-            if event == "workload.failed":
+            if event == "workload.failed" or failing:
                 outcome = "failed"
             elif why in ("evicted", "operator_stop"):
                 outcome = "evicted"
