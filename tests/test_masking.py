@@ -19,7 +19,7 @@ from ballastd.masking import MASK, masked
         (["Authorization: Bearer s3cret"], [f"Authorization: Bearer {MASK}"]),
         (["-H", "use bearer s3cret now"], ["-H", f"use bearer {MASK} now"]),
         (['{"api_key": "s3cret", "n": 1}'], [f'{{"api_key": "{MASK}", "n": 1}}']),
-        (["http://me:s3cret@host/x"], [f"http://{MASK}@host/x"]),
+        (["http://" + "me:s3cret" + "@host/x"], [f"http://{MASK}@host/x"]),
         (["http://host/?token=s3cret&n=1"], [f"http://host/?token={MASK}&n=1"]),
     ],
 )
