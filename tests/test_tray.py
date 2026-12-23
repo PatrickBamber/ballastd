@@ -7,6 +7,7 @@ CoreFoundation, ``user32`` and ``osascript`` are fakes; no icon or dialog is eve
 from __future__ import annotations
 
 import ctypes
+import io
 import json
 import logging
 import socket
@@ -21,6 +22,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
+import PIL.Image
 import pytest
 import uvicorn
 from click.testing import CliRunner
@@ -1247,6 +1249,34 @@ def test_linux_warns_if_no_program_shows_tray_icons(
     assert warnings == ([desktop_module.NO_HOST] if warned else [])
 
 
+@pytest.mark.parametrize("health", list(Health))
+def test_macos_gets_every_pixel_of_the_icon_at_the_height_of_the_menu_bar(
+    monkeypatch: pytest.MonkeyPatch, health: Health
+) -> None:
+    desktop = opened(monkeypatch, "macos")
+    drawn: list[Any] = []
+
+    class Image:
+        def initWithData_(self, data: bytes) -> Image:  # noqa: N802
+            self.data = data
+            return self
+
+        def setSize_(self, size: tuple[float, float]) -> None:  # noqa: N802
+            self.size = size
+
+    fake_module(monkeypatch, "AppKit", NSImage=SimpleNamespace(alloc=Image))
+    icon = desktop._icon
+    icon._status_bar = SimpleNamespace(thickness=lambda: 22.0)
+    icon._status_item = SimpleNamespace(button=lambda: SimpleNamespace(setImage_=drawn.append))
+    icon.icon = desktop_module.load_icon(health)
+    icon._assert_image()
+    (image,) = drawn
+    assert image.size == (22.0, 22.0)
+    pixels = PIL.Image.open(io.BytesIO(image.data))
+    assert pixels.tobytes() == icon.icon.tobytes()
+    assert pixels.size[0] >= 2 * 22
+
+
 @pytest.mark.parametrize(("answer", "agreed"), [(1, True), (0, False), (-4, False)])
 def test_linux_dialog_has_no_as_default(
     monkeypatch: pytest.MonkeyPatch, answer: int, agreed: bool
@@ -1483,8 +1513,8 @@ def test_cli_runs_the_tray_and_warns_once(monkeypatch: pytest.MonkeyPatch) -> No
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        done = CliRunner().invoke(main, ["tray", "--url", url, "--interval", "60"])
-        finish()
+    done = CliRunner().invoke(main, ["tray", "--url", url, "--interval", "60"])
+    finish()
     assert done.exit_code == 0, done.output
     assert done.stderr.count("same") == 1
     assert desktop.shown[-1][1] == "ballastd is not reachable"
