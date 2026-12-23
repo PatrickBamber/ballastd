@@ -199,6 +199,8 @@ Python. CI tests it against simulated Win32 calls on Linux.
   `allowed_origins`; the token is still required. Without tokens a non-loopback `Host`
   over TCP is refused too, so web pages can't drain or evict through your browser.
 - Web GUI at `http://127.0.0.1:7433/ui`, served by the daemon. See [Web GUI](#web-gui).
+- Links to the daemons of other machines: `ballast link`, an optional extra. See
+  [Several machines](#several-machines).
 - Tray or menu-bar icon: `ballast tray`, an optional extra. See [Tray icon](#tray-icon).
 - Client connection (first match wins). Endpoint: `--uds`/`--url`, then
   `BALLAST_UDS`/`BALLAST_URL`, then `[api]` `host`/`port` of
@@ -418,6 +420,52 @@ hosts, and it refreshes every 3 seconds while its tab is visible.
 - **Admission bound** is `admissible_bytes` and **Reservation debt (held)** is
   `reservation_debt_bytes`; see [Headroom telemetry](#headroom-telemetry). Available
   memory is rounded down, so a figure never promises more than there is.
+
+## Several machines
+
+One dashboard can show your other machines too: an **All** page with the memory and workloads of each, and a
+tab per machine with the usual controls. Each machine keeps its own daemon, which alone decides what runs
+there. If one does not answer, its last figures stay with a warning and its controls are off.
+
+It needs the extra `ballastd[links]` and, on each machine, a private directory in `ballastd.toml`:
+
+```toml
+[api]
+links_dir = "links"
+```
+
+Restart both daemons, then pair them. A link has one direction, so for the other way round pair again.
+
+```sh
+# On the machine to be shown. Use its own LAN or VPN address, then restart ballastd once.
+ballast link listen 192.0.2.10 7434
+ballast link invite                 # prints its fingerprint, and an invitation for 5 minutes
+
+# On the machine with the dashboard. It asks for the invitation.
+ballast link connect 192.0.2.10 7434 --name "Workstation" --fingerprint <fingerprint>
+
+# Back on the first machine: compare the fingerprint that connect printed, then approve.
+ballast link approve <fingerprint>            # look only
+ballast link approve <fingerprint> --control  # may also start, stop and drain
+```
+
+`ballast link list` shows who has access. `ballast link revoke` ends it at once, and `ballast link disconnect`
+forgets a machine on the dashboard's side. To change something there, you need a control token for the
+dashboard *and* a link with `--control`. No token of ballastd ever goes to another machine.
+
+**Where should it run?** Give the same `placement_group` to profiles that do the same job on different
+machines. When you start one, the dashboard compares the machines: what is running already, what would have
+to stop, and how much memory stays free. It recommends one, and you choose and confirm.
+
+```toml
+[[workloads]]
+name = "chat"
+placement_group = "chat-8b"
+# placement_targets = ["<fingerprint>"]   # optional: only these other machines. [] = never elsewhere
+```
+
+Nothing is moved or placed automatically.
+[How it works](https://github.com/PatrickBamber/ballastd/blob/main/docs/decisions/0008-linked-environments.md).
 
 ## Idle workloads
 

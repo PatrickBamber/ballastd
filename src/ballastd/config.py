@@ -209,8 +209,10 @@ def load_config(path: Path) -> DaemonConfig:
         raise ConfigError(f"cannot read config {path}: {exc}") from exc
     config = DaemonConfig.model_validate(data)
     base = path.parent.resolve()
-    api = config.api.model_dump()
+    given = config.model_dump(exclude_unset=True)
+    api = given.get("api", {})
     if config.api.links_dir is not None:
         api["links_dir"] = str((base / config.api.links_dir).absolute())
     state_dir = str((base / config.state_dir).absolute())
-    return DaemonConfig.model_validate({**config.model_dump(), "api": api, "state_dir": state_dir})
+    paths = {"state_dir": state_dir, **({"api": api} if api else {})}
+    return DaemonConfig.model_validate({**given, **paths})
