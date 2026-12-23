@@ -81,6 +81,15 @@ class Pair:
         return status
 
 
+async def _refused(reader: asyncio.StreamReader) -> bool:
+    """Ended without an answer: by a reset on macOS, by an empty read on Linux."""
+    async with asyncio.timeout(3):
+        try:
+            return not await reader.read()
+        except ConnectionError:
+            return True
+
+
 @asynccontextmanager
 async def _pair(base: Path) -> AsyncIterator[Pair]:
     pair = Pair(base)
@@ -169,10 +178,8 @@ def test_revocation_also_ends_a_connection_that_is_already_open(tmp_path: Path) 
             _cli(pair.directory, "revoke", identity)
             message = b'{"method":"GET","path":"/status","body":""}'
             writer.write(len(message).to_bytes(4, "big") + message)
-            await writer.drain()
-            assert not await reader.read()
+            assert await _refused(reader)
             writer.close()
-            await writer.wait_closed()
             with pytest.raises(LinkError):
                 await pair.request()
             assert not pair.calls
@@ -208,8 +215,7 @@ def test_nobody_without_a_key_is_heard_unless_there_is_an_invitation(tmp_path: P
             reader, writer = await asyncio.open_connection(
                 pair.address.host, pair.address.port, ssl=context
             )
-            async with asyncio.timeout(2):
-                assert not await reader.read()
+            assert await _refused(reader)
             writer.close()
 
     asyncio.run(scenario())
