@@ -1,13 +1,10 @@
-"""Shared argv execution, containment checks and readiness."""
+"""Shared argv execution and containment checks."""
 
 import math
 import re
-import socket
 import subprocess
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
-from urllib.parse import urlsplit
 
 from ballastd.drivers.protocol import ExitStatus
 from ballastd.errors import DriverError, ProbeError
@@ -89,7 +86,7 @@ class Runtime:
             return self.probe.is_drained(process.cgroup_path)
 
     def _terminal_drained(self, process: ProcessIdentity) -> bool:
-        # Only after positive terminal state from the service manager. A failed
+        # Only after positive terminal state from docker. A failed
         # read of membership or events in an existing scope remains an error.
         with operation("terminal scope inspection"):
             return self.probe.scope_removed(process.cgroup_path) or self.probe.is_drained(
@@ -98,36 +95,3 @@ class Runtime:
 
     def exit_status(self, process: ProcessIdentity) -> ExitStatus | None:
         return None
-
-    def is_ready(
-        self,
-        process: ProcessIdentity,
-        *,
-        http: str | None = None,
-        tcp: tuple[str, int] | None = None,
-        command: tuple[str, ...] | None = None,
-    ) -> bool:
-        if not self.is_alive(process):
-            return False
-        try:
-            if command is not None:
-                validate_argv(command)
-                self.run(*command)
-            if tcp is not None:
-                with socket.create_connection(tcp, timeout=self.timeout):
-                    pass
-            if http is not None:
-                url = urlsplit(http)
-                if url.scheme not in ("http", "https") or not url.hostname:
-                    raise DriverError("invalid readiness URL")
-                cls = HTTPSConnection if url.scheme == "https" else HTTPConnection
-                conn = cls(url.hostname, url.port, timeout=self.timeout)
-                try:
-                    conn.request("GET", (url.path or "/") + ("?" + url.query if url.query else ""))
-                    if not 200 <= conn.getresponse().status < 300:
-                        return False
-                finally:
-                    conn.close()
-        except (DriverError, OSError, ValueError, HTTPException):
-            return False
-        return self.is_alive(process)

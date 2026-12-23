@@ -1,4 +1,3 @@
-import os
 import subprocess
 from pathlib import Path
 from unittest.mock import Mock
@@ -70,8 +69,7 @@ def test_bad_proc(proc: Path, file: str, method: str) -> None:
 def test_cgroup(proc: Path, tmp_path: Path) -> None:
     p = CgroupV2Probe(tmp_path, proc)
     put(tmp_path / "cgroup.controllers", "memory dmem")
-    put(tmp_path / "dmem.capacity", "drm/device/vram0 123")
-    assert p.discover_dmem_regions()[0].capacity_bytes == 123
+    assert p.has_dmem
     put(tmp_path / "job/memory.current", "400")
     put(tmp_path / "job/cgroup.procs", "19")
     put(tmp_path / "job/cgroup.events", "populated 0")
@@ -89,7 +87,6 @@ def test_cgroup(proc: Path, tmp_path: Path) -> None:
     put(proc / "19/cgroup", "0::/job")
     process = p.identity(19)
     assert process.start_time_ticks == 73
-    assert p.read_rss(19) == 3 * os.sysconf("SC_PAGE_SIZE")
     put(proc / "19/stat", "19 (b) S " + "0 " * 18 + "74 0 3")
     assert not p.is_alive(process)
     (proc / "19/stat").unlink()
@@ -139,7 +136,8 @@ def test_smi() -> None:
         runner.return_value,
         subprocess.CompletedProcess([], 0, "GPU-a, 4, 10\nGPU-a, 4, 2"),
     ]
-    assert p.read_process_memory() == {4: 12 * 1024**2}
+    rows = p.read_gpu_process_memory()
+    assert [(r.pid, r.used_bytes) for r in rows] == [(4, 10 * 1024**2), (4, 2 * 1024**2)]
     runner.side_effect = None
     runner.return_value.returncode = 9
     assert p.read_gpu_memory() == ()
@@ -157,7 +155,7 @@ def test_native(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(__import__("sys").modules, "pynvml", api)
     p = NvmlProbe()
     assert p.read_gpu_memory()[0].vram_used == 60
-    assert p.read_process_memory() == {5: 60}
+    assert [(r.pid, r.used_bytes) for r in p.read_gpu_process_memory()] == [(5, 60)]
     assert api.nvmlShutdown.call_count == 2
 
 

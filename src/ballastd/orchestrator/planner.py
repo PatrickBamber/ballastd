@@ -92,11 +92,6 @@ class PoolPlan:
     def satisfied(self) -> bool:
         return self.projected is not None and self.projected >= self.required
 
-    @property
-    def shortfall(self) -> int | None:
-        projected = self.projected
-        return None if projected is None else max(0, self.required - projected)
-
 
 @dataclass(frozen=True, slots=True)
 class EvictionPlan:

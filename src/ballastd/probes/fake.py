@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 
 from ballastd.errors import ScopeGone
 from ballastd.probes.protocol import (
-    DmemRegion,
     GpuMemory,
     GpuProcessMemory,
     MemInfo,
@@ -37,7 +36,6 @@ class FakeProbe:
         )
     )
     gpus: tuple[GpuMemory, ...] = ()
-    dmem: tuple[DmemRegion, ...] = ()
     workload_usage: dict[str, dict[str, int]] = field(default_factory=dict)
     """Per-workload per-domain usage; a workload absent here has no cgroup."""
     populated: dict[str, bool] = field(default_factory=dict)
@@ -83,9 +81,6 @@ class FakeProbe:
         if self.read_start_time(pid) != start_time_ticks:
             raise ScopeGone(f"process {pid} no longer exists")
         return self.process_usage.get(pid, 0)
-
-    def discover_dmem_regions(self) -> tuple[DmemRegion, ...]:
-        return self.dmem
 
     def read_workload_usage(self, workload_id: str, cgroup_path: str) -> WorkloadUsage:
         if workload_id not in self.workload_usage:

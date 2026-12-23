@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from ballastd.drivers import DockerDriver, Driver, ExitStatus, ProcessDriver, SystemdDriver
+from ballastd.drivers import DockerDriver, Driver, ExitStatus, ProcessDriver
 from ballastd.errors import DriverError, ProbeError
 from ballastd.lease import ProcessIdentity
 from ballastd.probes import CgroupV2Probe
@@ -18,12 +18,6 @@ PROCESS = ProcessIdentity(
     cgroup_path="/ballast/job-abc",
 )
 SPEC = LaunchSpec(argv=("image", "arg; echo hi"))
-UNIT = """LoadState=loaded
-ActiveState=active
-MainPID=20
-ControlGroup=/ballast/job-abc
-SubState=running
-ExecMainStartTimestamp=timestamp"""
 CONTAINER = '{"Pid":20,"Status":"running","ExitCode":0,"OOMKilled":false}'
 
 
@@ -42,35 +36,6 @@ def probe() -> Mock:
 
 def result(output: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess([], 0, output)
-
-
-@pytest.mark.parametrize("user", [True, False])
-def test_systemd(probe: Mock, *, user: bool) -> None:
-    runner = Mock(
-        side_effect=[
-            result(),
-            result(UNIT),
-            result("active"),
-            result(UNIT),
-            result(),
-            result(UNIT),
-            result(),
-        ]
-    )
-    d = SystemdDriver("job.service", user=user, probe=probe, runner=runner)
-    assert isinstance(d, Driver)
-    assert d.launch("job", SPEC) == PROCESS
-    d.request_stop(PROCESS)
-    d.kill(PROCESS)
-    calls = [c.args[0] for c in runner.call_args_list]
-    assert ("--user" in calls[0]) == user
-    assert "stop" in calls[4]
-    assert "--signal=SIGKILL" in calls[6]
-    runner.side_effect = None
-    runner.return_value = result(UNIT.replace("=active", "=inactive").replace("PID=20", "PID=0"))
-    assert not d.is_drained(PROCESS)
-    probe.is_drained.return_value = True
-    assert d.is_drained(PROCESS)
 
 
 def info_result() -> subprocess.CompletedProcess[str]:
@@ -124,7 +89,6 @@ def test_docker(probe: Mock, *, existing: bool) -> None:
     assert runner.call_args.args[0] == ["docker", "rm", "job"]
 
 
-@pytest.mark.parametrize("cls", [SystemdDriver, DockerDriver])
 @pytest.mark.parametrize(
     "fault",
     [
@@ -134,12 +98,10 @@ def test_docker(probe: Mock, *, existing: bool) -> None:
         result("malformed"),
     ],
 )
-def test_unknown_never_drained(
-    probe: Mock, cls: type[SystemdDriver] | type[DockerDriver], fault: object
-) -> None:
+def test_unknown_never_drained(probe: Mock, fault: object) -> None:
     runner = Mock(side_effect=[fault])
     probe.is_drained.return_value = True
-    d = cls("job", runner=runner, probe=probe)
+    d = DockerDriver("job", runner=runner, probe=probe)
     with pytest.raises(DriverError):
         d.is_drained(PROCESS)
     probe.is_drained.assert_not_called()
@@ -149,33 +111,6 @@ def test_unknown_never_drained(
 def test_bad_targets(bad: str) -> None:
     with pytest.raises(DriverError):
         DockerDriver(bad)
-    with pytest.raises(DriverError):
-        SystemdDriver(bad)
-
-
-@pytest.mark.linux
-def test_readiness(probe: Mock) -> None:
-    runner = Mock(return_value=result())
-    d = ProcessDriver(probe=probe, runner=runner, timeout=2)
-    assert d.is_ready(PROCESS, command=("check", "arg; test"))
-    assert runner.call_args.args[0] == ["check", "arg; test"]
-    assert runner.call_args.kwargs["timeout"] == 2
-    assert not d.is_ready(PROCESS, command=("x\0",))
-    assert not d.is_ready(PROCESS, command=())
-    with (
-        patch("ballastd.drivers.common.HTTPConnection") as conn,
-        patch("socket.create_connection") as tcp,
-    ):
-        conn.return_value.getresponse.return_value.status = 204
-        assert d.is_ready(PROCESS, http="http://localhost/health", tcp=("localhost", 80))
-        tcp.assert_called_once_with(("localhost", 80), timeout=2)
-        conn.return_value.getresponse.return_value.status = 503
-        assert not d.is_ready(PROCESS, http="http://localhost/health")
-    probe.is_alive.return_value = False
-    assert not d.is_ready(PROCESS)
-    probe.is_alive.side_effect = ProbeError()
-    with pytest.raises(DriverError):
-        d.is_alive(PROCESS)
 
 
 @pytest.mark.linux
@@ -214,6 +149,12 @@ def test_reuse(probe: Mock) -> None:
     with pytest.raises(DriverError):
         DockerDriver("job", runner=runner, probe=probe).kill(PROCESS)
     assert runner.call_count == 1
+
+
+def test_unreadable_process_is_an_error_not_dead(probe: Mock) -> None:
+    probe.is_alive.side_effect = ProbeError()
+    with pytest.raises(DriverError):
+        DockerDriver("job", probe=probe, runner=Mock()).is_alive(PROCESS)
 
 
 def test_removed_scope_requires_terminal_state(probe: Mock) -> None:

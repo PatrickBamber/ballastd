@@ -35,7 +35,7 @@ from typing import TypeVar
 from ballastd.errors import ProbeError, ScopeGone
 from ballastd.lease import ProcessIdentity, validate_cgroup_path
 from ballastd.probes.linux_uma import LinuxUMAProbe, count, reading
-from ballastd.probes.protocol import DmemRegion, ScopeMemory, ScopeState, WorkloadUsage
+from ballastd.probes.protocol import ScopeMemory, ScopeState, WorkloadUsage
 
 #: ``memory.stat`` counters of user pages that dropping clean caches cannot
 #: free; each must be present (fail closed). ``file`` is deliberately absent:
@@ -328,31 +328,17 @@ class CgroupV2Probe:
                 self.available and "dmem" in (self.root / "cgroup.controllers").read_text().split()
             )
 
-    def discover_dmem_regions(self) -> tuple[DmemRegion, ...]:
-        if not self.has_dmem:
-            return ()
-        with reading("dmem.capacity"):
-            rows = (self.root / "dmem.capacity").read_text().splitlines()
-            regions = []
-            for row in rows:
-                name, size = row.split()
-                regions.append(DmemRegion(name=name, capacity_bytes=count(size)))
-            return tuple(regions)
-
     @staticmethod
-    def _parse_stat(pid: int, raw: bytes) -> tuple[str, int, int]:
+    def _parse_stat(pid: int, raw: bytes) -> tuple[str, int]:
         prefix, sep, tail = raw.rpartition(b") ")
         if pid <= 0 or not sep or not prefix.startswith(f"{pid} (".encode()):
             raise ProbeError("invalid stat")
         fields = tail.decode("ascii").split()
-        return fields[0], count(fields[19]), count(fields[21]) * os.sysconf("SC_PAGE_SIZE")
+        return fields[0], count(fields[19])
 
-    def _stat(self, pid: int) -> tuple[str, int, int]:
+    def _stat(self, pid: int) -> tuple[str, int]:
         with reading("process stat"):
             return self._parse_stat(pid, (self.proc.root / str(int(pid)) / "stat").read_bytes())
-
-    def read_rss(self, pid: int) -> int:
-        return self._stat(pid)[2]
 
     def read_process_usage(self, pid: int, start_time_ticks: int) -> int:
         """``Pss_Anon`` of one process instance: its share of the anonymous memory it maps.
@@ -384,7 +370,7 @@ class CgroupV2Probe:
             raise
 
     def _require_instance(self, proc: int, pid: int, ticks: int, gone: ScopeGone) -> None:
-        state, started, _ = self._parse_stat(pid, _read_at(proc, "stat"))
+        state, started = self._parse_stat(pid, _read_at(proc, "stat"))
         if started != ticks or state in ("Z", "X", "x"):
             raise gone
 
@@ -424,7 +410,7 @@ class CgroupV2Probe:
         if self.proc.read_boot_id() != process.boot_id:
             return False
         try:
-            state, ticks, _ = self._stat(process.pid)
+            state, ticks = self._stat(process.pid)
         except ProbeError as exc:
             if isinstance(exc.__cause__, FileNotFoundError):
                 return False

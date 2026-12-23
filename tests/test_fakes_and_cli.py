@@ -18,7 +18,6 @@ from ballastd.lifecycle import WorkloadState
 from ballastd.probes.fake import FakeProbe
 from ballastd.probes.protocol import (
     CgroupProbe,
-    DmemProbe,
     GpuMemory,
     GpuMemoryProbe,
     MemInfo,
@@ -79,7 +78,6 @@ class TestFakes:
             PressureProbe,
             RefaultProbe,
             GpuMemoryProbe,
-            DmemProbe,
             WorkloadUsageProbe,
             CgroupProbe,
         ):

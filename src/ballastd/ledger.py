@@ -369,10 +369,6 @@ class ChargeLedger:
     def credits(self) -> tuple[ReleaseCredit, ...]:
         return self._credits
 
-    def observation(self, pool_id: PoolId) -> PoolObservation | None:
-        self._topology.pool(pool_id)
-        return self._observations.get(pool_id)
-
     def pools_of(self, workload_id: str) -> frozenset[PoolId]:
         return frozenset(self._topology.pool_of(d) for d in self.entry(workload_id).charges)
 

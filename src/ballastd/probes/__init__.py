@@ -12,8 +12,6 @@ from ballastd.probes.nvml import NvmlProbe
 from ballastd.probes.process_group import ProcessGroupProbe
 from ballastd.probes.protocol import (
     CgroupProbe,
-    DmemProbe,
-    DmemRegion,
     GpuMemory,
     GpuMemoryProbe,
     GpuProcessMemory,
@@ -44,8 +42,6 @@ __all__ = [
     "AppleGpuProbe",
     "CgroupProbe",
     "CgroupV2Probe",
-    "DmemProbe",
-    "DmemRegion",
     "DrmFdinfoProbe",
     "GpuMemory",
     "GpuMemoryProbe",
