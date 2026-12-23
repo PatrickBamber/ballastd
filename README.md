@@ -457,7 +457,7 @@ use, and the tray's menu says when there is memory to free. How it works:
 
 ## Tray icon
 
-`ballast tray` shows the daemon's health next to the clock: green is healthy, amber means
+`ballast tray` shows the daemon's health next to the clock: green is healthy (on macOS white or black, like the other icons), amber means
 that a pool has less than 10% headroom, red that the daemon is down, not ready or refuses the
 token. Its menu lists headroom, workloads, leases and the largest model loaded, opens the
 dashboard, and stops, evicts or drains after a confirmation.
