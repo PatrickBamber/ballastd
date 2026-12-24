@@ -596,3 +596,112 @@ def test_without_standard_input_it_names_the_options() -> None:
     )
     assert done.returncode == 2
     assert "--yes" in done.stderr
+
+
+def test_auto_mode_is_strict_and_requires_control(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        path = "/optimise/auto"
+        body = {"mode": "balanced"}
+        assert (await c.request("POST", path, body, token=READ)).status == 403
+        for invalid in ({"mode": "always"}, {**body, "extra": True}):
+            assert (await c.request("POST", path, invalid, token=MUTATE)).status == 422
+        assert await ask(c, "auto", body, token=MUTATE) == body
+        assert (await c.request("GET", "/status", token=READ)).data["auto_optimise"] == "balanced"
+
+    serve(
+        tmp_path,
+        scenario,
+        {},
+        auth=AuthConfig(read_tokens=(READ.encode(),), mutate_tokens=(MUTATE.encode(),)),
+        plain=("plain",),
+    )
+
+
+def test_auto_only_reclaims_under_sustained_pressure(
+    tmp_path: Path, servers: Callable[[], Server], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        first, _ = await start(c, "one")
+        second, _ = await start(c, "two")
+        await until_idle(c, first, second)
+        assert (await state(c))["auto_optimise"] == "off"
+        await ask(c, "auto", {"mode": "balanced"})
+        response = await c.request(
+            "POST", "/reservations", {"owner": "test", "bytes": 43 * GIB, "ttl_s": 60}
+        )
+        assert response.status == 201
+        opt = c.app.state.runtime.optimiser
+        await opt.automatic()
+        assert len((await state(c))["workloads"]) == 2
+        await ask(c, "auto", {"mode": "aggressive"})
+        opt.sample_pressure()
+        await opt.automatic()
+        assert len((await state(c))["workloads"]) == 2
+        monkeypatch.setattr(
+            "ballastd.orchestrator.optimise._PRESSURE_S", {"aggressive": 0, "balanced": 0}
+        )
+        opt.sample_pressure()
+        await opt.automatic()
+        opt.sample_pressure()
+        await opt.automatic()
+        after = await state(c)
+        assert len(after["workloads"]) == 1
+        assert "verified" in after["auto_history"][0]
+        await ask(c, "auto", {"mode": "off"})
+        await opt.automatic()
+        assert len((await state(c))["workloads"]) == 1
+
+    serve(tmp_path, scenario, {"one": servers(), "two": servers()})
+
+
+@pytest.mark.parametrize("change", ["active", "unknown", "disabled", "recovered"])
+def test_auto_checks_activity_and_pressure_again(
+    tmp_path: Path, servers: Callable[[], Server], monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    model = servers()
+
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "model")
+        await until_idle(c, wid)
+        res = await c.request(
+            "POST", "/reservations", {"owner": "test", "bytes": 52 * GIB, "ttl_s": 60}
+        )
+        assert res.status == 201
+        opt = c.app.state.runtime.optimiser
+        opt.set_auto("balanced")
+        monkeypatch.setattr("ballastd.orchestrator.optimise._PRESSURE_S", {"balanced": 0})
+        opt.sample_pressure()
+        original = opt._observe
+        called = False
+
+        async def observe(*args: Any) -> int:
+            nonlocal called
+            called = True
+            if change == "active":
+                model.active = 1
+            if change == "unknown":
+                model.works = False
+            if change == "disabled":
+                opt.set_auto("off")
+                opt.set_auto("balanced")
+            if change == "recovered":
+                rid = res.data["reservation"]["reservation_id"]
+                assert (
+                    await c.request("DELETE", f"/reservations/{rid}", {"owner": "test"})
+                ).status == 200
+            return int(await original(*args))
+
+        monkeypatch.setattr(opt, "_observe", observe)
+        await opt.automatic()
+        assert called
+        assert (await state(c))["workloads"][0]["workload_id"] == wid
+
+    serve(tmp_path, scenario, {"model": model})
+
+
+def test_auto_honours_disabled_policy(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        assert (await c.request("POST", "/optimise/auto", {"mode": "balanced"})).status == 409
+        assert (await state(c))["auto_optimise"] == "off"
+
+    serve(tmp_path, scenario, {}, plain=("plain",), optimise_policy="off")

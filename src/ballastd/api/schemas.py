@@ -25,7 +25,7 @@ from ballastd.lease import BootId, CgroupPath, Pid, TimerRequest
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator.advice import AdviceKind, Level
-from ballastd.orchestrator.optimise import KeptCode
+from ballastd.orchestrator.optimise import AutoMode, KeptCode
 from ballastd.readiness import ReadinessProbe
 from ballastd.reservation import (
     DEFAULT_RESERVATION_TTL_S,
@@ -257,6 +257,10 @@ class ReservationReleaseArgs(ReservationOwnerBody):
     reservation_id: Identifier
 
 
+class AutoOptimiseRequest(StrictModel):
+    mode: AutoMode
+
+
 class OptimiseApplyRequest(StrictModel):
     """Body of ``POST /optimise/apply``: a plan that the caller has seen and approves."""
 
@@ -324,6 +328,10 @@ class MemorySplitView(StrictModel):
 
 
 class WorkloadSummary(StrictModel):
+    outstanding_bytes: ByteCount | None = None
+    """Sum of outstanding charges, calculated per domain by the ledger."""
+    pool_peak_bytes: FrozenMap[Identifier, ByteCount] = Field(default_factory=dict)
+    """Maximum sampled simultaneous usage in each pool since observation began."""
     workload_id: Identifier
     spec_name: Identifier
     owner: Identifier
@@ -497,6 +505,8 @@ class PlanResponse(StrictModel):
     thrash_reason: StrictStr | None = None
     observation_error: StrictStr | None = None
     """Set if a fresh probe sweep failed; the plan then uses the last observation."""
+    startup_warning: StrictStr | None = None
+    """Why its own server may refuse to start although the plan fits."""
 
 
 class ReclaimView(StrictModel):
@@ -634,6 +644,8 @@ class ReadyResponse(StrictModel):
 
 
 class StatusResponse(StrictModel):
+    auto_optimise: AutoMode = "off"
+    auto_history: tuple[StrictStr, ...] = ()
     display_name: StrictStr
     version: StrictStr
     driver: StrictStr

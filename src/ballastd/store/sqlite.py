@@ -102,6 +102,7 @@ START_TIMES_KEPT = 5
 
 __all__ = [
     "START_TIMES_KEPT",
+    "CacheUse",
     "StateStore",
     "WorkloadRecord",
     "check_db_file",
@@ -184,6 +185,22 @@ class _StartTime(StrictModel):
     spec_name: Identifier
     seq: Annotated[int, Field(strict=True, ge=0)]
     elapsed_ns: TimestampNs
+
+
+_Count = Annotated[int, Field(strict=True, ge=0, lt=2**63)]
+_Size = Annotated[int, Field(strict=True, gt=0, lt=2**63)]
+
+
+class CacheUse(StrictModel):
+    """What was seen of the KV cache of a profile while it had this size."""
+
+    spec_name: Identifier
+    reserved_bytes: _Size
+    conversation_bytes: _Size
+    """What one conversation of the greatest length takes."""
+    peak_bytes: _Count = 0
+    watched_ns: _Count = 0
+    busy_readings: _Count = 0
 
 
 class WorkloadRecord(StrictModel):
@@ -648,6 +665,26 @@ class StateStore:
             )
             return tuple(row[0] for row in rows.fetchall())
 
+    def keep_cache_use(self, use: CacheUse) -> None:
+        """Replace what is known of the KV cache of a profile."""
+        with self.transaction(), _wrapped(f"keeping the cache use of {use.spec_name}"):
+            self._live().execute(
+                "INSERT OR REPLACE INTO cache_use (spec_name, reserved_bytes, conversation_bytes,"
+                " peak_bytes, watched_ns, busy_readings) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    use.spec_name,
+                    use.reserved_bytes,
+                    use.conversation_bytes,
+                    use.peak_bytes,
+                    use.watched_ns,
+                    use.busy_readings,
+                ),
+            )
+
+    def cache_use(self, spec_name: str) -> CacheUse | None:
+        with _wrapped(f"reading the cache use of {spec_name}"):
+            return next(iter(_read_cache_use(self._live(), spec_name)), None)
+
     # -- leases --------------------------------------------------------------------------
 
     def get_lease(self, lease_id: str) -> Lease | None:
@@ -935,6 +972,21 @@ def validate_contents(conn: sqlite3.Connection, path: Path) -> None:
             raise StateStoreCorrupt(f"{record.state.value} workload {wid} still holds a lease")
     _read_reservations(conn)  # every row must be a valid reservation
     _read_start_times(conn)
+    _read_cache_use(conn)
+
+
+def _read_cache_use(conn: sqlite3.Connection, spec_name: str | None = None) -> list[CacheUse]:
+    """Every row must be valid."""
+    fields = tuple(CacheUse.model_fields)
+    rows = conn.execute(
+        "SELECT spec_name, reserved_bytes, conversation_bytes, peak_bytes, watched_ns,"
+        " busy_readings FROM cache_use WHERE ? IS NULL OR spec_name = ?",
+        (spec_name, spec_name),
+    ).fetchall()
+    try:
+        return [CacheUse(**dict(zip(fields, row, strict=True))) for row in rows]
+    except ValidationError as exc:
+        raise StateStoreCorrupt(f"invalid cache use: {exc}") from exc
 
 
 def _read_start_times(conn: sqlite3.Connection) -> None:

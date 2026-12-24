@@ -158,8 +158,23 @@ signalled.
   reservation is *attributed* to it: only what CMD does not use yet stays held, so its memory
   is not counted twice. `--no-scope` (or `BALLAST_SCOPE=0`) turns this off.
 - For a job that already runs, use `--cgroup PATH` (Linux) or `--pid PID` (that one process,
-  without its children; the daemon's user must be able to read it). A container started by
-  CMD runs in Docker's cgroup, so `ballast reserve … -- docker run …` needs `--cgroup`.
+  without its children; the daemon's user must be able to read it).
+- On Linux, Docker starts containers outside the launcher's scope. By default,
+  `ballast reserve 24GiB -- docker run --rm IMAGE` measures the container automatically.
+  A private PATH entry captures the first `docker run` or `docker container run` at
+  startup (including inside a script) using Docker's `--cidfile`. The CLI verifies the
+  full ID against the local init process's cgroup. It never guesses from names or
+  other containers on the machine. Keep the command running for the life of the job.
+  A detached launch by itself releases the reservation when the CLI exits.
+- For a delayed launch (more than 250 ms after scope detection), an absolute Docker
+  path, or a command that supplies its own ID file, use
+  `ballast reserve 24GiB --docker-container bench -- docker run --rm --name bench IMAGE`
+  or replace the Docker command with a script that creates that named container and
+  waits for it to finish. Choose an unused name. The CLI checks Docker before launch,
+  then waits up to 60 seconds for the local container and verifies its full ID against
+  the init process's cgroup. Only that container counts toward the reservation.
+  A failed match leaves the full amount held. A replacement container needs a new
+  reservation. Labels are for display and never select a container.
 - Without a target, or when it cannot be measured, the reservation is `unattributed` and held
   in full. See [Reservations and headroom](#reservations-and-headroom).
 - HTTP: `GET|POST /reservations` (optional `cgroup` or `pid`, plus `boot_id`),
@@ -397,6 +412,38 @@ kind = "vllm"
 url = "http://127.0.0.1:8000"
 ```
 
+The local dashboard's **Auto Optimise** control works even with the browser closed.
+It starts **Off** after each daemon restart. With control access, select **Balanced**
+to act after 45 seconds below 10% room for new work, or **Aggressive** after 15 seconds
+below 20%. The percentage is of pool capacity, after outstanding promises and the
+safety floor. Both respect the same idle time, recent use and pins as manual Optimise.
+An active lease alone does not protect a workload. A stop cannot be undone by selecting Off.
+
+The daemon chooses one idle workload that helps the affected pool, preferring the smallest
+sufficient release. It checks activity and pressure again, verifies release and waits at
+least two minutes between stops. A failed or stale sweep, a start or an unverified stop
+prevents reclamation. No eligible workload means the target may stay unmet.
+`POST /optimise/auto` accepts `{"mode":"balanced"}`, `"aggressive"` or `"off"` as the mode.
+`GET /status` includes `auto_optimise` and the latest ten outcomes in `auto_history`.
+
+The dashboard shows measured usage, the largest sampled usage in each pool since
+monitoring began and what the ledger still holds. A sampled peak can miss short spikes.
+A vLLM launch can independently require a fraction of total device memory to be free
+at startup (`--gpu-memory-utilization`). The configured fraction and KV cache size
+are settings. Neither should be added to measured usage. Check a cold start and
+representative peak traffic with `ballast calibrate --cgroup PATH` before changing charges.
+
+**The KV cache.** vLLM takes its whole cache at the start. ballastd keeps the highest use it read for each profile, also
+over restarts. After 24 hours of readings, 100 of them with a request, Optimise suggests a smaller size if at least 1 GiB can be
+saved: twice the highest use, at least one and a quarter conversations of full length, and at least the blocks that some
+models need for `--max-num-seqs` requests (256 unless the command sets it). This needs
+`--kv-cache-memory-bytes` in the command. Readings are samples, so a short peak can be missed. Nothing is changed for you.
+
+**A failed start.** The last output of a container is kept in `failed-starts/<profile>.log` of the state directory. Only you
+can read it, as it may hold secrets.
+
+**The start.** `ballast plan` and the dashboard warn if less memory will be free than `--gpu-memory-utilization` asks for.
+
 Only vLLM reports enough to prove that nothing runs. Ollama and all others are "not known"
 and stay. Check that `url` is this workload's own server. More:
 [decision record](decisions/0004-optimise.md).
@@ -410,7 +457,7 @@ Setup is in [SETUP.md](SETUP.md#8-link-your-machines). Design: decision records
 - A link has one direction. `ballast link share-back` adds the way back without a second
   invitation; see [two-way links](#two-way-links-and-introductions).
 - Keys and grants are in `links_dir`, by default `links` next to `ballastd.toml`, readable by
-  you only. `links = false` under `[api]` turns linking off. The demo never links.
+  you only. `links = false` under `[api]` turns linking off. The demo links only to machines that it makes up.
 - The link listener is the one listener that may leave loopback without tokens: mutual TLS
   takes their place. It hears an unapproved client only while an invitation is open or an
   introduction is approved.

@@ -1,0 +1,57 @@
+# The machines that `ballast demo` links to its own. Nothing here is ever started or measured.
+[[machines]]
+leases = [["llama-3.3-70b", "research-agent"], ["embedding-server", "search-service"]]
+
+[machines.config]
+state_dir = "state"
+[machines.config.daemon]
+display_name = "Studio workstation"
+driver = "fake"
+sweep_interval_s = 1.0
+[machines.config.topology]
+pools = [
+  { id = "unified", kind = "unified", capacity_bytes = "128GiB", floor_bytes = "6GiB" },
+]
+domains = [
+  { id = "gpu0", kind = "device", pool = "unified" },
+  { id = "host", kind = "host", pool = "unified" },
+]
+[[machines.config.workloads]]
+name = "llama-3.3-70b"
+description = "Large language model for research and long documents."
+charges = { gpu0 = "44GiB", host = "4GiB" }
+launch = { argv = ["/demo/llama-large", "--kv-cache-memory-bytes", "8G"] }
+[[machines.config.workloads]]
+name = "embedding-server"
+description = "Turns text into numbers, so that a search finds what is similar."
+charges = { gpu0 = "3GiB", host = "1GiB" }
+launch = { argv = ["/demo/embeddings"] }
+[[machines.config.workloads]]
+name = "qwen3-32b"
+placement_group = "large-model"
+description = "Large language model for harder questions. Slower, and needs much more memory."
+charges = { gpu0 = "20GiB", host = "6GiB" }
+launch = { argv = ["/demo/qwen"] }
+
+[[machines]]
+leases = [["whisper-small", "meeting-notes"]]
+
+[machines.config]
+state_dir = "state"
+[machines.config.daemon]
+display_name = "Travel laptop"
+driver = "fake"
+sweep_interval_s = 1.0
+[machines.config.topology]
+pools = [
+  { id = "unified", kind = "unified", capacity_bytes = "32GiB", floor_bytes = "4GiB" },
+]
+domains = [
+  { id = "gpu0", kind = "device", pool = "unified" },
+  { id = "host", kind = "host", pool = "unified" },
+]
+[[machines.config.workloads]]
+name = "whisper-small"
+description = "Speech recognition for short recordings."
+charges = { gpu0 = "2GiB", host = "1GiB" }
+launch = { argv = ["/demo/whisper-small"] }

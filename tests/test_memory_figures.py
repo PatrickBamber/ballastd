@@ -152,7 +152,7 @@ def test_what_is_said_about_a_pool() -> None:
     assert [a.kind for a in kinds] == ["over", "floor", "cache"]
     assert kinds[0].reason == (
         "3 GiB too little memory: 10 GiB is still promised to workloads, but only 7 GiB is "
-        "free. Other programs use 93 GiB"
+        "free. 93 GiB is unattributed"
     )
     assert [a.bytes for a in kinds] == [3 * GIB, 6 * GIB, 2 * GIB]
     assert advise([AdvisedPool(pool(50), "roomy", cache=GIB - 1)], []) == ()
@@ -311,3 +311,20 @@ def test_optimise_shows_the_level_and_the_advice() -> None:
         "note  Short and clear",
     ]
     assert _human_optimise_plan({"reclaim": [], "kept": []}) == "nothing to optimise"
+
+
+def test_overcommit_advice_separates_outstanding_reservations() -> None:
+    ph = PoolHeadroom(
+        "unified",
+        6 * GIB,
+        19 * GIB,
+        0,
+        10 * GIB,
+        reserved=24 * GIB,
+        capacity=122 * GIB,
+        attributed=24 * GIB,
+        reserved_in_use=GIB,
+    )
+    reason = advise([AdvisedPool(ph, "over")], [])[0].reason
+    assert "10 GiB is still promised to workloads" in reason
+    assert "23 GiB is held by reservations" in reason

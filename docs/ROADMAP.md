@@ -1,6 +1,6 @@
 # Roadmap
 
-What was planned after v0.2.0, ordered by dependency. There are no dates. What v0.5.3
+What was planned after v0.2.0, ordered by dependency. There are no dates. What v0.6.0
 covers is fixed in [SCOPE.md](../SCOPE.md).
 
 A phase is done when its exit criteria pass on the hardware it names. Fixtures

@@ -1,4 +1,4 @@
-"""``ballast demo``: a made-up machine that is separate from anything real.
+"""``ballast demo``: made-up machines that are separate from anything real.
 
 The daemon is a real ``ballast demo`` subprocess on a free loopback port, with its temporary
 directory under ``tmp_path``.
@@ -147,6 +147,30 @@ def test_a_demo_runs_and_leaves_nothing_behind(
     held = {(w.spec_name, w.owner) for w in snapshot.status.workloads}
     assert held == set(INITIAL)
 
+    environments = client.call("GET", "/environments")["environments"]
+    assert [m["name"] for m in environments] == [
+        "Demo machine",
+        "Studio workstation",
+        "Travel laptop",
+    ]
+    assert [m["direction"] for m in environments] == ["self", "both", "both"]
+    assert {m["state"] for m in environments} == {"online"}
+    for member in environments[1:]:
+        there = client.call("GET", f"/environments/{member['fingerprint']}/status")
+        assert there["workloads"], there
+        assert there["display_name"] == member["name"]
+
+    (pool,) = [p for p in client.call("GET", "/status")["pools"] if p["pool"] == "vram"]
+    assert pool["workload_used_bytes"] > 0
+    warned = client.call("POST", "/plan", {"workload": "gemma-3-12b"})["startup_warning"]
+    assert "--gpu-memory-utilization" in warned
+
+    def advised() -> bool:
+        advice = client.call("POST", "/optimise/plan", {})["advice"]
+        return "kv_cache" in {a["kind"] for a in advice}
+
+    wait_for(advised, process)
+
     assert client.call("POST", "/plan", {"workload": "qwen3-32b"})["victims"]
     client.call("POST", "/leases", {"workload": "flux-schnell", "owner": "artist"})
     assert session.snapshot().health is Health.LOW
@@ -161,7 +185,7 @@ def test_a_demo_runs_and_leaves_nothing_behind(
     wait_for(lambda: (speed() or 0) > 0, process)
 
     seen = ""
-    for path in ("/status", "/profiles", "/ready", "/ui"):
+    for path in ("/status", "/profiles", "/ready", "/ui", "/environments", "/fleet/suggestions"):
         with urlopen(url + path, timeout=10) as reply:  # noqa: S310
             seen += reply.read().decode()
     process.send_signal(ending)

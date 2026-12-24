@@ -325,7 +325,7 @@ def test_cli_state_check_json(tmp_path: Path) -> None:
     db = tmp_path / DB_FILENAME
     StateStore.create(db).close()
     ok = CliRunner().invoke(main, ["state", "check", str(db), "--json"])
-    assert json.loads(ok.output)["schema_version"] == 5
+    assert json.loads(ok.output)["schema_version"] == 6
     db.write_bytes(b"garbage")
     bad = CliRunner().invoke(main, ["state", "check", str(db), "--json"])
     assert bad.exit_code == EXIT_INVALID

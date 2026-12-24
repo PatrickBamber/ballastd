@@ -19,8 +19,8 @@ Rules:
   uninitialised (``user_version = 0``), future or unknown versions raise a
   :class:`~ballastd.errors.StateStoreError`.
 
-To add schema v6: v5 is already frozen here (``_V5_STATEMENTS``; a test pins
-it to the live schema while ``SCHEMA_VERSION == 5``). Put the new statements in
+To add schema v7: v6 is already frozen here (``_V6_STATEMENTS``; a test pins
+it to the live schema while ``SCHEMA_VERSION == 6``). Put the new statements in
 :mod:`ballastd.store.schema`, bump ``SCHEMA_VERSION`` and append
 ``Migration(5, 6, ...)`` to :data:`MIGRATIONS`, with its DDL written literally
 in the step (never derived from the live schema).
@@ -222,13 +222,30 @@ _V5_START_TIMES = """
 _V5_STATEMENTS: tuple[str, ...] = (*_V4_STATEMENTS, _V5_START_TIMES)
 """Schema v5 exactly as released (v4 + times of successful starts). Never edit."""
 
+_V6_CACHE_USE = """
+    CREATE TABLE cache_use (
+        spec_name           TEXT    PRIMARY KEY NOT NULL,
+        reserved_bytes      INTEGER NOT NULL CHECK (reserved_bytes > 0),
+        conversation_bytes  INTEGER NOT NULL CHECK (conversation_bytes > 0),
+        peak_bytes          INTEGER NOT NULL CHECK (
+                                peak_bytes >= 0 AND peak_bytes <= reserved_bytes),
+        watched_ns          INTEGER NOT NULL CHECK (watched_ns >= 0),
+        busy_readings       INTEGER NOT NULL CHECK (busy_readings >= 0)
+    ) STRICT
+    """
+"""The ``cache_use`` table exactly as schema v6 released it. Never edit."""
+
+_V6_STATEMENTS: tuple[str, ...] = (*_V5_STATEMENTS, _V6_CACHE_USE)
+"""Schema v6 exactly as released (v5 + use of the KV cache). Never edit."""
+
 #: The exact schema statements of every version this build can read or produce.
-#: (When v6 lands, keep 5 -> ``_V5_STATEMENTS`` and add ``6: SCHEMA_STATEMENTS``.)
+#: (When v7 lands, keep 6 -> ``_V6_STATEMENTS`` and add ``7: SCHEMA_STATEMENTS``.)
 SCHEMA_SNAPSHOTS: Mapping[int, tuple[str, ...]] = {
     1: _V1_STATEMENTS,
     2: _V2_STATEMENTS,
     3: _V3_STATEMENTS,
     4: _V4_STATEMENTS,
+    5: _V5_STATEMENTS,
     SCHEMA_VERSION: SCHEMA_STATEMENTS,
 }
 
@@ -333,12 +350,18 @@ def _v4_to_v5(conn: sqlite3.Connection) -> None:
     conn.execute(_V5_START_TIMES)
 
 
+def _v5_to_v6(conn: sqlite3.Connection) -> None:
+    """v5 -> v6: add the (empty) ``cache_use`` table; existing rows are untouched."""
+    conn.execute(_V6_CACHE_USE)
+
+
 #: Every known step, in order. Append only.
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 2, "owners on workloads, armed leases with revisions", _v1_to_v2),
     Migration(2, 3, "memory reservations", _v2_to_v3),
     Migration(3, 4, "reservation attribution targets", _v3_to_v4),
     Migration(4, 5, "times of successful starts", _v4_to_v5),
+    Migration(5, 6, "use of the KV cache", _v5_to_v6),
 )
 
 

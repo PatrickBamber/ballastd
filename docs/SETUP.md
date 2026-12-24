@@ -23,7 +23,7 @@ no root or administrator, and no open port.
 On Windows `~` is `%USERPROFILE%`. If `$XDG_CONFIG_HOME` is set, the files are in
 `$XDG_CONFIG_HOME/ballastd` instead. Keep them out of version control.
 
-Just looking? `ballast demo` runs a made-up machine with no configuration.
+Just looking? `ballast demo` runs made-up machines with no configuration.
 
 ## 1. Install
 

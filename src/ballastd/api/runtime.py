@@ -26,9 +26,10 @@ import os
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
-from ballastd import hostos
+from ballastd import failedoutput, hostos
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed, ensure_origins_allowed
 from ballastd.config import DEFAULT_PORT, DaemonConfig, DriverKind, concrete_cgroup_parent
 from ballastd.drivers.dispatch import DispatchDriver
@@ -379,6 +380,7 @@ class DaemonRuntime:
             self._release_lock()
             raise
         self._store = store
+        orchestrator.keep_output = partial(failedoutput.keep, Path(self.config.state_dir))
         self._orchestrator = orchestrator
         self.recovery = report
         for rid, why in report.dropped_reservations:
@@ -408,10 +410,12 @@ class DaemonRuntime:
             idle_after_s=idle_after,
             policy=POLICIES[cfg.daemon.optimise_policy],
             read=self.settings.read_metrics,
+            max_age_s=self.sweep_max_age_s,
         )
         reaper = Reaper(orchestrator, components.liveness)
         self._tasks = [
             asyncio.create_task(self._use_loop(self._optimiser), name="ballastd-use"),
+            asyncio.create_task(self._auto_loop(), name="ballastd-auto"),
             asyncio.create_task(self._sweep_loop(), name="ballastd-sweep"),
             asyncio.create_task(self._reap_loop(reaper), name="ballastd-reaper"),
         ]
@@ -429,7 +433,19 @@ class DaemonRuntime:
                 log.warning("probe sweep failed: %s", exc)
             except Exception:  # visible as the orchestrator's last_sweep_error, too
                 log.exception("probe sweep crashed")
+            try:
+                self.optimiser.sample_pressure()
+            except Exception:
+                log.exception("automatic pressure sampling failed")
             await self._sleep(interval)
+
+    async def _auto_loop(self) -> None:
+        while not self._stop.is_set():
+            await self._sleep(max(1.0, self.config.daemon.sweep_interval_s))
+            try:
+                await self.optimiser.automatic()
+            except Exception:
+                log.exception("automatic optimisation failed")
 
     async def _use_loop(self, optimiser: Optimiser) -> None:
         while not self._stop.is_set():

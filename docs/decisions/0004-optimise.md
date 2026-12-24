@@ -67,7 +67,13 @@ was not extended: it has no notion of requests, and for the ledger this stop is 
 `idle_ttl_s` ends a lease whose holder no longer renews it, automatically, whatever the server
 does. Optimise looks at the server and stops nothing without a confirmation.
 
-## Proposed for 0.5: automatic mode
+## Automatic mode
+
+Built in 0.5.3 for the whole daemon, as a choice in the dashboard: Off, Balanced or Aggressive. It acts only when room for new
+work stays low, as proposed below, and is off after each restart of the daemon. The rehearsal and the setting per workload were
+not built. What follows is the first proposal.
+
+## First proposal of an automatic mode
 
 Off by default, per workload:
 

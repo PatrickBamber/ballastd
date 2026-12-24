@@ -482,6 +482,7 @@ class Links:
                     offer="pending" if share_back else "none",
                     offer_access=share_back,
                     asked=share_back is not None,
+                    named_here=True,
                 )
                 if old is not None:
                     peer.routes = _routes(peer, old.routes)
@@ -1074,8 +1075,11 @@ class Links:
                         certificate=offer.certificate,
                         introduced_by=grant.introduced_by,
                     )
-                elif made:
-                    old, peer.identity = peer.identity, made
+                else:
+                    if made:
+                        old, peer.identity = peer.identity, made
+                    if not peer.named_here:
+                        peer.name = offer.name.strip() or peer.name
                 peer.access = offer.access
                 peer.routes = _routes(peer, offer.addresses)
                 peer.offer, peer.offer_access, peer.renew = "done", None, False
@@ -1581,6 +1585,14 @@ def _configured() -> Path:
     return found
 
 
+def _own_name(directory: Path | None) -> str:
+    """What the daemon of these links calls itself: ``display_name``, else the host name."""
+    path = (directory.parent if directory else user_config_dir()) / CONFIG_FILENAME
+    with suppress(BallastError, ValueError):
+        return load_config(path).daemon.display_name or platform.node()
+    return platform.node()
+
+
 def _with_links(command: Callable[Concatenate[Links, P], None]) -> Callable[P, None]:
     """Open the directory only when the command runs, so that `--help` needs none."""
 
@@ -1720,7 +1732,7 @@ def disconnect(links: Links, fingerprint: str) -> None:
 def share_back(links: Links, fingerprint: str, control: bool, address: str | None) -> None:
     """Let a machine that this one sees see this one too."""
     listening = links.store.read().listener is not None
-    links.name = links.name or platform.node()
+    links.name = links.name or _own_name(click.get_current_context().obj)
     where = Address(host=address, port=DEFAULT_LINK_PORT) if address else None
     access: Access = "control" if control else "read"
     result = asyncio.run(links.share_back(fingerprint, access, where))

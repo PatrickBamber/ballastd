@@ -1,4 +1,4 @@
-"""SQLite schema for ``ballastd.db`` (schema version 5).
+"""SQLite schema for ``ballastd.db`` (schema version 6).
 
 Bump :data:`SCHEMA_VERSION` for any change and add an explicit migration; an
 unknown version is never opened. On open, the stored schema must match these
@@ -27,7 +27,7 @@ DB_FILENAME = "ballastd.db"
 #: ``PRAGMA application_id``: ASCII "BLST". Distinguishes our files from other SQLite DBs.
 APPLICATION_ID = 0x424C5354
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _STATES = ", ".join(f"'{s.value}'" for s in WorkloadState)
 
@@ -103,6 +103,17 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         seq         INTEGER NOT NULL CHECK (seq >= 0),
         elapsed_ns  INTEGER NOT NULL CHECK (elapsed_ns >= 0),
         PRIMARY KEY (spec_name, seq)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE cache_use (
+        spec_name           TEXT    PRIMARY KEY NOT NULL,
+        reserved_bytes      INTEGER NOT NULL CHECK (reserved_bytes > 0),
+        conversation_bytes  INTEGER NOT NULL CHECK (conversation_bytes > 0),
+        peak_bytes          INTEGER NOT NULL CHECK (
+                                peak_bytes >= 0 AND peak_bytes <= reserved_bytes),
+        watched_ns          INTEGER NOT NULL CHECK (watched_ns >= 0),
+        busy_readings       INTEGER NOT NULL CHECK (busy_readings >= 0)
     ) STRICT
     """,
 )

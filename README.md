@@ -4,7 +4,7 @@
 decides which model, speech service or other heavy program gets your computer's memory,
 and when. It works on one computer, and one dashboard can show all of yours.
 
-Version **0.5.3, alpha**. Apache-2.0. Interfaces may still change between minor versions.
+Version **0.6.0, alpha**. Apache-2.0. Interfaces may still change between minor versions.
 
 ![The ballastd dashboard: memory pools and running workloads](https://raw.githubusercontent.com/PatrickBamber/ballastd/main/docs/images/dashboard.png)
 
@@ -33,7 +33,7 @@ The daemon is `ballastd`, the command is `ballast`.
 | Eviction | Makes room by stopping lower-priority workloads, never ones marked `evictable = false` |
 | Reservations | `ballast reserve 12GiB -- ./render.sh` holds memory for work ballastd did not start |
 | Dry run | `ballast plan NAME` says what would happen, and changes nothing |
-| Optimise | Offers to stop vLLM workloads that nobody uses |
+| Optimise | Offers to stop vLLM workloads that nobody uses, or does it itself if you turn that on. Names a KV cache that is too big |
 | Dashboard | Web page served by the daemon at `/ui` |
 | Linked machines | One dashboard for several computers, directly and encrypted, without an account |
 | Tray icon | Health and controls next to the clock |
@@ -53,7 +53,7 @@ uv tool install "ballastd[links,tray] @ git+https://github.com/PatrickBamber/bal
 ballast demo
 ```
 
-Open `http://127.0.0.1:17433/ui`. This is a made-up machine: it starts no programs,
+Open `http://127.0.0.1:17433/ui`. These are three made-up machines: the demo starts no programs,
 measures nothing and needs no hardware, configuration or token. It does not touch a real
 daemon. Press Ctrl+C to end it.
 

@@ -12,7 +12,9 @@ systemd-run that failed later could not be told from a CMD that failed.
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Callable
@@ -22,7 +24,7 @@ from ballastd import hostos
 from ballastd.delegation import parse_proc_cgroup
 from ballastd.errors import ConfigError
 
-__all__ = ["new_unit", "scope_prefix", "wait_for_scope"]
+__all__ = ["docker_path", "new_unit", "scope_prefix", "wait_for_scope"]
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
@@ -84,3 +86,38 @@ def wait_for_scope(
             return group
         time.sleep(0.01)
     return None
+
+
+_DOCKER_PROXY = """
+import os
+import sys
+
+root = os.path.dirname(__file__)
+args = sys.argv[1:]
+if args[:1] == ["run"] or args[:2] == ["container", "run"]:
+    if not any(arg == "--cidfile" or arg.startswith("--cidfile=") for arg in args):
+        try:
+            os.mkdir(os.path.join(root, "started"))
+        except OSError:
+            pass
+        else:
+            at = 1 if args[0] == "run" else 2
+            args[at:at] = ["--cidfile", os.path.join(root, "cid")]
+os.execv(docker, ["docker", *args])
+"""
+
+
+def docker_path(directory: Path, docker: str) -> str | None:
+    """Intercept only the child's Docker CLI. Never query a host-wide container list."""
+    proxy = directory / "docker"
+    interpreter = sys.executable
+    if any(c.isspace() for c in interpreter) or len(interpreter.encode()) > 240:
+        return None
+    proxy.write_text(
+        f"#!{interpreter} -I\ndocker = {str(Path(docker).absolute())!r}\n" + _DOCKER_PROXY,
+        encoding="utf-8",
+    )
+    proxy.chmod(0o700)
+    if not os.access(proxy, os.X_OK):
+        return None
+    return os.pathsep.join((str(directory), os.environ.get("PATH", os.defpath)))
