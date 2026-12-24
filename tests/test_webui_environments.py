@@ -136,7 +136,7 @@ def test_a_lost_machine_keeps_its_last_figures_and_says_so(tmp_path: Path) -> No
 def test_a_machine_that_never_answered_has_no_figures(tmp_path: Path) -> None:
     (page,) = show(tmp_path, **fleet(peers={MAC: {"offline": True}}))["seen"]
     mac = text(page["areas"]["fleet"]["children"][1])
-    assert "No data available" in mac
+    assert "Mac does not answer" in mac
     assert "GiB" not in mac
 
 

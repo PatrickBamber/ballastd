@@ -6,8 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Version 0.5.2.
+
 ### Added
 
+- **Machines in the dashboard** (Settings): add a machine, share this one, compare keys, approve, limit, revoke
+  and pair again, with a table of all links and their state. The tray and the dashboard of a machine both tell when
+  a dashboard asks for access.
+- **Why a machine is offline**, in words and with what to do: ballastd is not running, the machine cannot be
+  reached, its approval is missing or was revoked, or its identity changed.
+- **The daemon comes back by itself.** `ballast service` now works on Windows (a scheduled task without a window),
+  and restarts the daemon whenever it ends, on every system. New: `ballast service start` and `stop`.
+- The tray shows when the daemon of its own computer is down, and offers **Start**.
+- **Open dashboard signs the browser in** if the daemon uses tokens: the page and the tray show the same six
+  digits, and you confirm. No token is in the address, a log or the clipboard. The menu names the computer that it
+  opens.
+- **An introduction** for a new browser: five short pictures of the memory budget, workloads and reservations,
+  Optimise, linked machines with recommendations, and tokens. Skip it, or open it again in Settings.
+- `ballast service install --create-tokens` makes the token file with two random tokens and never shows them.
+- [docs/REFERENCE.md](docs/REFERENCE.md) has what the README no longer goes into.
 - **Linked machines** (`ballast link`, optional extra `ballastd[links]`): one dashboard with an overview of
   all machines and a tab for each. Pairing takes a single-use invitation and a fingerprint compared on both
   sides; each link has a key of its own, only looks unless the target approves control, and can be revoked at
@@ -17,6 +34,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   daemon admits it.
 
 ### Changed
+
+- Links work without a setting. They are kept in `links` next to the configuration; `[api] links = false` switches
+  them off, and `links_dir` still moves them. Nothing listens before you share a machine.
+- The sign-in page says which computer it belongs to, and where that one keeps its tokens.
+- An installed service gets the restarts once you run `ballast service install` again.
 
 - The dashboard shows current access and lets a read-only user unlock full control
   in Settings without clearing a working token first.
@@ -28,6 +50,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Windows: `serve --env-file` works, and the client and tray read the tokens of the local daemon from
   `ballastd.env`, if only your user, `SYSTEM` and the administrators can open that file.
+- macOS: `ballast service install` over a running service waits until launchd has let the old one go. It could
+  fail and leave the daemon stopped.
 - Windows: links are refused if other accounts can open `links_dir` or a key in it.
 - Windows: `ballast link connect` no longer waits for a prompt when its input is `NUL`.
 

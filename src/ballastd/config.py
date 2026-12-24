@@ -54,8 +54,10 @@ class ApiConfig(StrictModel):
     still has to carry. The daemon's own address needs no entry."""
 
     links_dir: SafeText | None = None
-    """Private directory of ``ballast link``: keys and grants of linked machines. ``None``: this
-    daemon neither shows other machines nor lets another one in."""
+    """Private directory for the keys and grants of linked machines. Default: ``links`` next to
+    the configuration file, made when the first machine is linked."""
+    links: Annotated[bool, Strict()] = True
+    """``false``: this daemon neither shows other machines nor lets another one in."""
 
     @field_validator("allowed_origins")
     @classmethod
@@ -193,6 +195,13 @@ def windows_problem(config: DaemonConfig, driver: DriverKind) -> str | None:
     if driver == "process" and containers:
         return f"workload(s) {', '.join(containers)}: driver = 'docker' needs a Linux host"
     return None
+
+
+def links_directory(config: DaemonConfig, path: Path) -> Path | None:
+    """Where the links of the daemon with this configuration file are, unless it has none."""
+    if not config.api.links:
+        return None
+    return Path(config.api.links_dir or path.parent.resolve() / "links")
 
 
 def load_config(path: Path) -> DaemonConfig:

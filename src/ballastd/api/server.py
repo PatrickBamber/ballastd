@@ -34,7 +34,7 @@ import socket
 import stat
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -58,6 +58,7 @@ from ballastd.api.auth import (
     ensure_bind_allowed,
 )
 from ballastd.api.environments import Environments
+from ballastd.api.machines import register_machines
 from ballastd.api.placement import register_placement
 from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings, build_components
 from ballastd.api.schemas import (
@@ -75,6 +76,7 @@ from ballastd.api.schemas import (
     StopRequest,
 )
 from ballastd.api.service import BallastService
+from ballastd.api.signin import OPEN_SIGN_IN_PATHS, SignInRefused, SignIns, register_sign_in
 from ballastd.api.webui import UI_PATHS, install_ui
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.errors import (
@@ -169,6 +171,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (StartFailed, 502),
     (DriverError, 502),
     (ConfigError, 400),
+    (SignInRefused, 409),
     (LeaseError, 409),
     (ReservationError, 409),
     (LedgerError, 409),
@@ -431,10 +434,10 @@ def _optimise_routes(app: FastAPI) -> None:
         return _json(await _service(request).optimise_apply(body.plan_id))
 
 
-def _open_links(directory: Path) -> Links | None:
+def _open_links(directory: Path, name: str) -> Links | None:
     """Linked machines are an extra: without them, this one is managed all the same."""
     try:
-        return Links(directory)
+        return Links(directory, name)
     except OSError as exc:
         logging.getLogger(__name__).warning("linked machines are off: %s", exc)
         return None
@@ -449,8 +452,12 @@ def create_app(
     ensure_bind_allowed(settings.host if settings.tcp else "127.0.0.1", settings.auth)
     runtime = DaemonRuntime(settings, components_factory)
     service = BallastService(runtime)
-    directory = settings.config.api.links_dir
-    links = _open_links(Path(directory)) if directory is not None else None
+    name = settings.config.daemon.display_name or platform.node() or "Local"
+    api = settings.config.api
+    directory = settings.links_dir or (Path(api.links_dir) if api.links_dir and api.links else None)
+    links = _open_links(directory, name) if directory is not None else None
+    signins = SignIns()
+    auth = replace(settings.auth, sessions=signins)
     if links:
         runtime.on_shutdown.append(links.begin_shutdown)
 
@@ -475,23 +482,29 @@ def create_app(
         docs_url=None,
         redoc_url=None,
     )
-    environments = Environments(
-        app, settings.config.daemon.display_name or platform.node() or "Local", links
-    )
+    environments = Environments(app, name, links)
     environments.install(_access)
     register_placement(app, environments.members, environments.request)
-    app.state.auth = settings.auth
+    register_machines(
+        app,
+        links,
+        _require(Scope.MUTATE),
+        linking=settings.config.api.links,
+        guarded=auth.enabled,
+    )
+    register_sign_in(app, auth, signins)
+    app.state.auth = auth
     app.state.runtime = runtime
     app.state.service = service
     install_gates(
         app,
-        settings.auth,
-        open_paths=OPEN_PATHS | UI_PATHS,
+        auth,
+        open_paths=OPEN_PATHS | UI_PATHS | OPEN_SIGN_IN_PATHS,
         allowed_origins=settings.config.api.origins,
     )
     install_error_handlers(app)
     _install_extras(app)
-    _install_routes(app, service, settings.auth)
+    _install_routes(app, service, auth)
     return app
 
 

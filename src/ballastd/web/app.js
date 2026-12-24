@@ -1,6 +1,10 @@
 import { forget, icon, readAt, record, sparkline } from "./charts.js";
 import { detailView, recordDetail, subject } from "./detail.js";
 import { choose, label, navigation, readable } from "./environments.js";
+import { accessName, machinesSection, trouble } from "./machines.js";
+import { pairing } from "./pairing.js";
+import { signIn, takeSignIn } from "./signin.js";
+import { introduction } from "./tour.js";
 import { duration, gib, gibAvailable, h, patch } from "./dom.js";
 import {
   activityTiles,
@@ -14,6 +18,7 @@ import {
 } from "./visual.js";
 
 const TOKEN_KEY = "ballastd.token";
+const SIGNED_IN_KEY = "ballastd.signed-in";
 const OWNER = "web-ui";
 const POLL_MS = 3000;
 const READ_TIMEOUT_MS = 10000;
@@ -27,6 +32,8 @@ const state = {
   session: 0,
   selected: null,
   environments: [],
+  links: null,
+  signing: null,
   snapshots: new Map(),
   issued: 0,
   activityIssued: 0,
@@ -46,10 +53,12 @@ const state = {
 class RequestFailed extends Error {
   constructor(status, body) {
     const error = body?.error ?? {};
-    const details = (error.details ?? []).map((d) => `${d.loc.join(".")}: ${d.msg}`);
+    const given = error.details ?? [];
+    const details = given.filter((d) => d.loc).map((d) => `${d.loc.join(".")}: ${d.msg}`);
     super([error.message ?? `HTTP ${status}`, ...details].join("\n"));
     this.status = status;
     this.code = error.code ?? null;
+    this.reason = given[0]?.reason ?? null;
     this.lacksScope = status === 403 && /scope/.test(error.message ?? "");
   }
 }
@@ -106,6 +115,11 @@ const accessHelp = () =>
     ? READ_ONLY
     : "Read-only access. Control needs both a dashboard control token and approval on the target.";
 const unavailable = () => Boolean(state.offline || state.data?.status.sweep_stale);
+
+const mayLink = () => {
+  const local = state.environments.find(({ id }) => id === "local");
+  return local != null && local.access !== "read";
+};
 
 const segment = (value) => encodeURIComponent(value);
 
@@ -569,6 +583,7 @@ function renderLogo(colour) {
 }
 
 function connection() {
+  if (state.signing != null) return ["connecting", "Signing in"];
   if (state.locked) return ["locked", "Token needed"];
   if (state.offline) return ["offline", "Offline"];
   if (!state.data && state.selected !== "all") return ["connecting", "Connecting"];
@@ -580,28 +595,44 @@ function setText(element, text) {
 }
 
 const UNREADABLE = "This machine gave an answer that cannot be shown. Is its ballastd up to date?";
+const LOCAL_DOWN =
+  "On the computer that runs it, open the ballastd tray and choose Start, or run: ballast service start.";
 const RETRY = "This page keeps trying.";
 const NO_RETRY = "Auto-refresh is off, so press Try now.";
 
 function render() {
   const { data } = state;
   const all = state.selected === "all";
-  navigation($("environments"), $("fleet"), state.environments, state.selected, state.snapshots);
+  const add = Boolean(state.links?.enabled && mayLink());
+  navigation(
+    $("environments"),
+    $("fleet"),
+    state.environments,
+    state.selected,
+    state.snapshots,
+    add,
+  );
+  renderMachines();
   const [name, text] = connection();
   $("connection").dataset.state = name;
   setText($("connection"), text);
   $("age").textContent = data && !state.locked ? `updated ${duration(elapsed())} ago` : "";
-  $("login").hidden = !state.locked;
+  $("login").hidden = !state.locked || state.signing != null;
+  $("signing").hidden = state.signing == null;
   $("main").hidden = !data;
   $("loading").hidden = Boolean(all || data || state.locked || state.offline);
   $("unreachable").hidden = !state.offline || state.locked;
   if (state.offline) {
-    const title = data ? "Connection lost" : "The daemon does not answer";
+    const { reason, status } = state.offline;
+    const known = reason && linked() ? trouble(reason, machine()) : null;
+    const title = known?.title ?? (data ? "Connection lost" : "The daemon does not answer");
     const sentences = [
-      explain(state.offline),
+      known?.todo ?? explain(state.offline),
+      known || status ? null : LOCAL_DOWN,
       data ? "Everything below is the last known state." : null,
       $("auto-refresh").checked ? RETRY : NO_RETRY,
     ];
+    $("fix").hidden = !known;
     setText($("unreachable-title"), title);
     setText($("unreachable-text"), sentences.filter(Boolean).join(" "));
   }
@@ -609,7 +640,7 @@ function render() {
   $("clear-token").hidden = sessionStorage.getItem(TOKEN_KEY) == null;
   $("access-level").hidden = !data;
   $("unlock-form").hidden = !readOnly();
-  $("machine").textContent = all ? "All environments" : linked() ? machine() : "";
+  $("machine").textContent = all ? "All machines" : linked() ? machine() : "";
   if (!data) {
     $("version").textContent = "";
     $("example").hidden = true;
@@ -748,6 +779,45 @@ const widen = (area) => {
   }
 };
 
+function renderMachines() {
+  const pending = mayLink() ? (state.links?.dashboards ?? []).filter((item) => !item.access) : [];
+  patch(
+    $("requests"),
+    pending.map(({ fingerprint, name }) =>
+      h(
+        "article",
+        { class: "request-line", "data-key": fingerprint },
+        h("span", { class: "request-dot", "aria-hidden": "true" }),
+        h("p", null, h("strong", null, name || "A dashboard"), " asks to see this machine."),
+        h("code", { class: "soft" }, `${fingerprint.slice(0, 4)} ${fingerprint.slice(4, 8)} …`),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "primary",
+            "data-machine": "review",
+            "data-id": fingerprint,
+          },
+          "Compare keys",
+        ),
+      ),
+    ),
+  );
+  if (!$("about").open) return;
+  patch($("machines"), machinesSection(state.links, mayLink() ? "control" : "read"));
+}
+
+async function refreshLinks() {
+  if (!mayLink()) return;
+  const { session } = state;
+  const found = await openSession()("GET", "links", undefined, { environment: "local" }).catch(
+    () => null,
+  );
+  if (session !== state.session || !found) return;
+  state.links = found;
+  render();
+}
+
 function renderDetail() {
   const { data, detail, activity } = state;
   if (!data || !detail) return;
@@ -812,7 +882,8 @@ function notify(level, text) {
   const dismiss = h("button", { type: "button" }, "Dismiss");
   const notice = h("div", { class: "notice", "data-level": level }, h("span", null, text), dismiss);
   dismiss.addEventListener("click", () => notice.remove());
-  const area = $($("detail").open ? "detail-notices" : "notices");
+  const place = ["detail", "about"].find((id) => $(id).open);
+  const area = $(place ? `${place}-notices` : "notices");
   if (level === "ok") {
     for (const old of [...area.children]) if (old.dataset.level === "ok") old.remove();
   }
@@ -821,13 +892,25 @@ function notify(level, text) {
   if (level === "ok") setTimeout(() => notice.remove(), 6000);
 }
 
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+const whichDaemon = () =>
+  LOOPBACK.has(location.hostname)
+    ? `${location.host} always means the computer you are using now. So this is the ballastd of this computer, and it has its own token, different from your other machines.`
+    : `This is the ballastd at ${location.host}. It has its own token, different from your other machines.`;
+
 function endSession({ locked, message = "", selected = null }) {
   state.selected = selected;
   if (selected == null) {
     state.environments = [];
     state.snapshots.clear();
     sessionStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(SIGNED_IN_KEY);
+    state.links = null;
   }
+  state.signing = null;
+  pair.close();
+  tour.close();
   if ($("placement").open) $("placement").close();
   $("choices").replaceChildren();
   $("readout").hidden = true;
@@ -842,19 +925,26 @@ function endSession({ locked, message = "", selected = null }) {
   state.data = null;
   $("token").value = "";
   $("login-error").textContent = message;
+  $("login-where").textContent = whichDaemon();
   if ($("confirm").open) $("confirm").close();
   if ($("about").open) $("about").close();
   state.detail = null;
   if ($("detail").open) $("detail").close();
   $("notices").replaceChildren();
   $("detail-notices").replaceChildren();
+  $("about-notices").replaceChildren();
   render();
   if (locked) $("token").focus();
 }
 
 function rejectToken() {
-  const hadToken = sessionStorage.getItem(TOKEN_KEY) != null;
-  endSession({ locked: true, message: hadToken ? "The daemon did not accept this token." : "" });
+  const message =
+    sessionStorage.getItem(SIGNED_IN_KEY) != null
+      ? "Your sign-in has ended: it lasts 12 hours, or until ballastd restarts. Open the dashboard from the tray again."
+      : sessionStorage.getItem(TOKEN_KEY) != null
+        ? "This ballastd did not accept the token. Each machine has its own."
+        : "";
+  endSession({ locked: true, message });
 }
 
 async function refreshActivity(api) {
@@ -893,8 +983,8 @@ async function sample(api, environment, issued) {
     const status = await api("GET", "status", undefined, { environment });
     if (!readable(status)) throw new Error();
     result = { status, receivedAt: performance.now() };
-  } catch {
-    result = { ...prior, failed: true };
+  } catch (error) {
+    result = { ...prior, failed: true, reason: error.reason };
   }
   if (session !== state.session || issued !== state.applied) return;
   state.snapshots.set(environment, result);
@@ -918,9 +1008,11 @@ async function refresh() {
       if (!environments.some((item) => item.id === id)) state.snapshots.delete(id);
     }
     state.selected ??= linked() ? "all" : "local";
+    refreshLinks();
     if (state.selected === "all" && linked()) {
       state.offline = null;
       render();
+      welcome();
       await Promise.all(environments.map(({ id }) => sample(openSession(), id, issued)));
       return;
     }
@@ -929,6 +1021,11 @@ async function refresh() {
     }
     const api = openSession();
     refreshActivity(api);
+    if ($("about").open) {
+      for (const { id } of environments) {
+        if (id !== state.selected) sample(openSession(), id, issued);
+      }
+    }
     const [status, profiles, ready, found] = await Promise.all([
       api("GET", "status"),
       api("GET", "profiles"),
@@ -969,7 +1066,10 @@ async function refresh() {
     render();
     return;
   }
-  if (data) refreshDetail(openSession());
+  if (data) {
+    welcome();
+    refreshDetail(openSession());
+  }
 }
 
 async function poll() {
@@ -1430,6 +1530,115 @@ const actions = {
   },
 };
 
+const pair = pairing({
+  call: (method, path, body) => openSession()(method, path, body, { environment: "local" }),
+  open: (id) => {
+    tour.close();
+    selectEnvironment(id);
+  },
+  notify,
+  changed: () => !state.locked && refresh(),
+});
+
+const tour = introduction(() => ({
+  links: mayLink() ? state.links : null,
+  machines: state.environments.length,
+  open: state.about?.access === "open" || state.links?.may_share === false,
+}));
+$("tour-open").addEventListener("click", tour.open);
+
+const DIALOGS = ["tour", "pairing", "about", "detail", "confirm", "placement"];
+const welcome = () => {
+  if (!DIALOGS.some((id) => $(id).open)) tour.offer();
+};
+
+const dashboardOf = (id) => {
+  const found = state.links?.dashboards.find((item) => item.fingerprint === id);
+  return found?.name || `dashboard ${id.slice(0, 8)}`;
+};
+
+async function allow(call, id, access) {
+  const known = state.links?.dashboards.find((item) => item.fingerprint === id)?.access;
+  const name = dashboardOf(id);
+  const agreed =
+    access !== "control" ||
+    !known ||
+    (await confirmAction({
+      environment: "local",
+      title: `Give ${name} full control?`,
+      text: "It can then start, stop and evict workloads on this machine.",
+      action: "Allow full control",
+      look: "primary",
+    }));
+  if (!agreed) return null;
+  await call("POST", `links/dashboards/${id}/approve`, { access });
+  return `${name} now has ${accessName(access)}${known ? "" : " of this machine"}.`;
+}
+
+const linkActions = {
+  "allow-read": (call, id) => allow(call, id, "read"),
+  "allow-control": (call, id) => allow(call, id, "control"),
+
+  async refuse(call, id) {
+    await call("POST", `links/dashboards/${id}/refuse`);
+    return "Refused. That dashboard cannot see this machine.";
+  },
+
+  async revoke(call, id) {
+    const name = dashboardOf(id);
+    const agreed = await confirmAction({
+      environment: "local",
+      title: `Revoke the access of ${name}?`,
+      text: "It can no longer see or control this machine. To let it in again, you need a new invitation.",
+      action: "Revoke access",
+    });
+    if (!agreed) return null;
+    await call("DELETE", `links/dashboards/${id}`);
+    return `${name} can no longer see this machine.`;
+  },
+
+  async disconnect(call, id) {
+    const name = machine(id);
+    const agreed = await confirmAction({
+      environment: "local",
+      title: `Remove ${name} from this dashboard?`,
+      text: `Nothing stops on ${name}. To see it here again, you need a new invitation from it.`,
+      action: "Remove machine",
+    });
+    if (!agreed) return null;
+    await call("DELETE", `links/targets/${id}`);
+    return `Removed ${name}.`;
+  },
+};
+
+async function machineAction(event) {
+  const target = event.target.closest("[data-machine]");
+  if (!target) return;
+  const { machine: action, id } = target.dataset;
+  if (action === "machines") return openSettings();
+  if (action === "add") return pair.add();
+  if (action === "pair-again") return pair.add({ name: machine(id), fingerprint: id });
+  if (action === "share") return state.links && pair.share(state.links);
+  if (action === "review") {
+    const found = state.links?.dashboards.find((item) => item.fingerprint === id);
+    return found && pair.review(found);
+  }
+  const { session } = state;
+  const api = openSession();
+  const call = (method, path, body) => api(method, path, body, { environment: "local" });
+  try {
+    const message = await linkActions[action](call, id);
+    if (message) notify("ok", message);
+  } catch (error) {
+    if (session === state.session) notify("error", explain(error));
+  }
+  if (session === state.session) refresh();
+}
+
+for (const id of ["requests", "environments", "fleet", "machines", "tour-body", "unreachable"]) {
+  $(id).addEventListener("click", machineAction);
+}
+
 function act(event) {
   const target = event.target.closest("[data-action]");
   if (!target) return;
@@ -1501,16 +1710,17 @@ for (const name of ["about", "detail"]) {
 }
 $("unlock-help").textContent = CONTROL_HELP;
 $("access-level").addEventListener("click", () => {
-  $("about").showModal();
+  openSettings();
   if (readOnly()) $("control-token").focus();
 });
 $("metrics-help").addEventListener("click", () => {
   $("confirm").close();
-  $("about").showModal();
+  openSettings();
   $("about").querySelector(".links a").focus();
 });
 let unlockAttempt = 0;
 $("about").addEventListener("close", () => {
+  $("notices").append(...$("about-notices").children);
   unlockAttempt += 1;
   $("control-token").value = "";
   $("unlock-error").textContent = "";
@@ -1536,7 +1746,12 @@ $("unlock-form").addEventListener("submit", async (event) => {
   sessionStorage.setItem(TOKEN_KEY, candidate);
   refresh();
 });
-$("about-open").addEventListener("click", () => $("about").showModal());
+const openSettings = () => {
+  if (!$("about").open) $("about").showModal();
+  render();
+  if (!state.locked) refresh();
+};
+$("about-open").addEventListener("click", openSettings);
 $("about-close").addEventListener("click", () => $("about").close());
 
 for (const name of ["optimise", "drain"]) {
@@ -1589,6 +1804,9 @@ $("login-form").addEventListener("submit", (event) => {
 });
 
 $("clear-token").addEventListener("click", () => {
+  if (sessionStorage.getItem(SIGNED_IN_KEY) != null) {
+    send(sessionStorage.getItem(TOKEN_KEY), "POST", "sign-in/end").catch(() => null);
+  }
   endSession({ locked: false });
   refresh();
 });
@@ -1605,6 +1823,33 @@ $("auto-refresh").addEventListener("change", (event) => {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && $("auto-refresh").checked && !state.locked) refresh();
 });
+
+async function startSigningIn(id) {
+  endSession({ locked: true });
+  const { session } = state;
+  state.signing = "";
+  render();
+  try {
+    const token = await signIn(
+      id,
+      send,
+      (number) => setText($("signing-number"), number),
+      () => session === state.session,
+    );
+    if (session !== state.session) return;
+    endSession({ locked: false });
+    sessionStorage.setItem(TOKEN_KEY, token);
+    sessionStorage.setItem(SIGNED_IN_KEY, "1");
+    refresh();
+  } catch (error) {
+    if (session === state.session) endSession({ locked: true, message: error.message });
+  }
+}
+
+$("signing-cancel").addEventListener("click", () => endSession({ locked: true }));
+
+const requested = takeSignIn();
+if (requested) startSigningIn(requested);
 
 setInterval(render, 1000);
 poll();

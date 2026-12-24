@@ -1,12 +1,12 @@
 # 0008: Linked environments
 
-Status: accepted December 2026, with placement recommendations from the start.
+Status: accepted December 2026, with placement recommendations from the start. Pairing in the dashboard since 0.5.2.
 
 ## One dashboard, independent machines
 
 An environment is one daemon. Open the dashboard on any machine configured to aggregate
 its peers. **All** shows a row per machine with its last successful refresh, access level,
-memory pools, workloads and reservations. Tabs such as **DGX Spark**, **Sovereign** and
+memory pools, workloads and reservations. Tabs such as **DGX Spark**, **Gaming PC** and
 **Mac** open the usual single-machine controls. The local tab works even if every peer is down.
 
 Every card, drawer and confirmation names the machine. For example, a confirmation says
@@ -76,7 +76,24 @@ workloads and routing individual model requests.
 | Keys and certificates | `cryptography`, only with the extra `ballastd[links]` | Running `openssl`, or a dependency for everybody |
 | Trust | Pinned SHA-256 fingerprints of self-signed certificates, a new key per link | A private certificate authority, which one leaked key would open completely |
 | State | `links.json` and one key file per link in `links_dir`, written atomically under a lock | The state database, which the daemon holds while the command has to change it |
-| Pairing | The command line on both machines | The browser, which would then handle the invitation |
+| Pairing | The dashboard or the command line, on either machine | The command line only, as in 0.5.0: nobody found it |
+
+An invitation is one line of text that holds the address, the target's fingerprint, a single-use code and the
+name, so that nobody types a fingerprint. Whoever has it can ask for access within five minutes, but not get in:
+the target's user compares the dashboard's fingerprint and approves it, in the dashboard, the tray or on the
+command line. The browser shows the invitation once and keeps it nowhere. It is never part of an address or a log
+line. Approving, inviting and connecting need full control of the machine they happen on, and none of them
+crosses a link.
+
+Links are kept next to the configuration unless `links_dir` says otherwise, and `links = false` switches them
+off. Nothing listens before a machine is shared for the first time.
+
+A machine that does not answer is told apart by what went wrong: the port refuses (ballastd is not running),
+nothing answers (unreachable), too slow, not approved yet, approval revoked, or another identity. The dashboard
+says so in words, with what to do.
+
+In the dashboard, inviting and approving need a configured token. Without one every local program has the API and
+could open the machine to others. `ballast link` works without, as it needs the user's own files.
 
 The listener is an exception to the rule that ballastd never listens beyond loopback without bearer tokens:
 its mutual TLS takes their place. The dashboard forwards only the operations in `link_scope.py`, which the

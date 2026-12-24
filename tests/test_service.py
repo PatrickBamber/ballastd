@@ -22,7 +22,7 @@ from click.testing import CliRunner
 from hypothesis import given
 from hypothesis import strategies as st
 
-from ballastd import __version__
+from ballastd import __version__, envfile
 from ballastd import service as svc
 from ballastd.cli import EXIT_FAILED, EXIT_INVALID, main
 from ballastd.hostsetup import render_config
@@ -42,6 +42,9 @@ EXE = Path("/opt/ballast/bin/ballast")
 CONFIG = Path("/etc/ballastd/ballastd.toml")
 
 
+GONE = ["launchctl", "print", "gui/501/dev.ballastd.daemon"]
+
+
 class FakeRunner:
     def __init__(self, responses: dict[str, CommandResult] | None = None) -> None:
         self.calls: list[list[str]] = []
@@ -52,7 +55,7 @@ class FakeRunner:
         for key, result in self.responses.items():
             if key in " ".join(argv):
                 return result
-        return CommandResult(0, "", "")
+        return CommandResult(113 if argv[:2] == GONE[:2] else 0, "", "")
 
 
 def spec(
@@ -160,7 +163,7 @@ def test_user_unit_contents() -> None:
     assert service["Delegate"] == "yes"
     assert service["DelegateSubgroup"] == "supervisor"
     assert service["KillMode"] == "process"
-    assert service["Restart"] == "on-failure"
+    assert service["Restart"] == "always"
     assert service["RestartSec"] == "3"
     assert service["EnvironmentFile"] == "-/home-less/x/ballastd.env"
     assert service["NoNewPrivileges"] == "yes"
@@ -263,7 +266,7 @@ def test_launchd_plist_contents(tmp_path: Path) -> None:
         "7500",
     ]
     assert plist["RunAtLoad"] is True
-    assert plist["KeepAlive"] == {"SuccessfulExit": False}
+    assert plist["KeepAlive"] is True
     assert plist["AbandonProcessGroup"] is True
     assert svc.PLIST_MARKER in data
     assert plist["StandardOutPath"] == str(tmp_path / "logs/ballastd.out.log")
@@ -288,7 +291,7 @@ def test_launchd_plist_is_injection_safe() -> None:
 def test_launchd_disabled_does_not_run_at_load() -> None:
     plist = plistlib.loads(render_launchd_plist(spec("launchd", enable=False)))
     assert plist["RunAtLoad"] is False
-    assert "KeepAlive" not in plist  # SuccessfulExit would imply RunAtLoad
+    assert "KeepAlive" not in plist  # it would imply RunAtLoad
 
 
 @given(st.text(st.characters(blacklist_categories=("Cc", "Cs")), min_size=1))
@@ -305,8 +308,10 @@ def test_resolve_platform() -> None:
     assert svc.resolve_platform("auto", "linux") == "systemd"
     assert svc.resolve_platform("auto", "darwin") == "launchd"
     assert svc.resolve_platform("launchd", "linux") == "launchd"
+    assert svc.resolve_platform("auto", "win32") == "taskscheduler"
+    assert svc.resolve_platform("taskscheduler", "linux") == "taskscheduler"
     with pytest.raises(ServiceError):
-        svc.resolve_platform("auto", "win32")
+        svc.resolve_platform("auto", "freebsd14")
     with pytest.raises(ServiceError):
         svc.resolve_platform("upstart", "linux")
     assert svc.native_platform("freebsd14") is None
@@ -551,7 +556,8 @@ def test_uninstall_refuses_foreign_and_launchd(tmp_path: Path) -> None:
     plist.write_bytes(render_launchd_plist(spec("launchd")))
     runner = FakeRunner()
     svc.uninstall("launchd", "system", plist, runner=runner, euid=0, system="darwin")
-    assert runner.calls == [["launchctl", "bootout", "system/dev.ballastd.daemon"]]
+    target = "system/dev.ballastd.daemon"
+    assert runner.calls == [["launchctl", "bootout", target], ["launchctl", "print", target]]
     assert not plist.exists()
 
 
@@ -701,6 +707,70 @@ def test_cli_service_install_writes_and_registers(home: Path, runner: FakeRunner
     assert removed.exit_code == 0, removed.output
     assert "removed" in removed.output
     assert not unit.exists()
+
+
+@pytest.mark.usefixtures("simulated_linux")
+def test_install_can_make_the_tokens_without_showing_them(home: Path, runner: FakeRunner) -> None:
+    _config(home)
+    path = home / ".config/ballastd/ballastd.env"
+    install = ["service", "install", "--platform", "systemd", "--executable", str(EXE),
+               "--create-tokens", "--json"]  # fmt: skip
+    planned = CliRunner().invoke(main, [*install, "--dry-run"])
+    assert planned.exit_code == 0, planned.output
+    assert f"would make {path}" in planned.output
+    assert not path.exists()
+
+    first = CliRunner().invoke(main, install)
+    assert first.exit_code == 0, first.output
+    made = envfile.read_env_file(path, envfile.TOKEN_ENV_DEFAULTS)
+    assert set(made) == envfile.TOKEN_ENV_DEFAULTS
+    assert len({*made.values()}) == 2
+    assert all(len(token) == 64 for token in made.values())
+    assert not any(token in first.output for token in made.values())
+    unit = home / ".config/systemd/user/ballastd.service"
+    assert parse_unit(unit.read_text())["Service"]["EnvironmentFile"] == str(path)
+    assert not any(token in unit.read_text() for token in made.values())
+
+    again = CliRunner().invoke(main, install)
+    assert again.exit_code == 0, again.output
+    assert "kept the token file" in again.output
+    assert envfile.read_env_file(path, envfile.TOKEN_ENV_DEFAULTS) == made
+
+
+@pytest.mark.usefixtures("simulated_linux")
+def test_a_token_file_without_tokens_is_not_taken_for_one(home: Path, runner: FakeRunner) -> None:
+    _config(home)
+    path = home / ".config/ballastd/ballastd.env"
+    path.write_text("# nothing here\n")
+    path.chmod(0o600)
+    result = CliRunner().invoke(
+        main,
+        ["service", "install", "--platform", "systemd", "--executable", str(EXE),
+         "--create-tokens"],
+    )  # fmt: skip
+    assert result.exit_code == EXIT_FAILED
+    assert "holds no token" in result.output
+    assert runner.calls == []
+
+
+def test_a_failed_write_leaves_no_token_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(_fd: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", full)
+    path = tmp_path / "ballastd.env"
+    with pytest.raises(OSError, match="No space"):
+        envfile.create_env_file(path)
+    assert not path.exists()
+
+
+def test_a_token_file_is_never_made_through_a_link(tmp_path: Path) -> None:
+    elsewhere, path = tmp_path / "elsewhere", tmp_path / "ballastd.env"
+    path.symlink_to(elsewhere)
+    assert not envfile.create_env_file(path)
+    assert not elsewhere.exists()
 
 
 @pytest.mark.usefixtures("simulated_linux")
@@ -1147,6 +1217,7 @@ def test_install_launchd_bootout_failure_and_disabled_start(tmp_path: Path) -> N
     target = "gui/501/dev.ballastd.daemon"
     assert runner.calls == [
         ["launchctl", "bootout", target],
+        GONE,
         ["launchctl", "bootstrap", "gui/501", str(plist)],
         ["launchctl", "kickstart", target],
     ]
@@ -1173,3 +1244,68 @@ def test_status_surfaces_service_manager_errors(tmp_path: Path) -> None:
         runner=FakeRunner({"print": CommandResult(1, "", "boom")}),
     )
     assert odd.state["error"] == "boom"
+
+
+@pytest.mark.parametrize(
+    ("platform", "started", "stopped"),
+    [
+        (
+            "systemd",
+            [["systemctl", "--user", "start", "ballastd.service"]],
+            [["systemctl", "--user", "stop", "ballastd.service"]],
+        ),
+        (
+            "launchd",
+            [["launchctl", "kickstart", "gui/501/dev.ballastd.daemon"]],
+            [["launchctl", "bootout", "gui/501/dev.ballastd.daemon"], GONE],
+        ),
+    ],
+)
+def test_start_and_stop(
+    tmp_path: Path, platform: svc.Platform, started: list[list[str]], stopped: list[list[str]]
+) -> None:
+    unit = tmp_path / "unit"
+    for switch in (svc.start, svc.stop):
+        with pytest.raises(ServiceError, match="service install"):
+            switch(platform, "user", unit, runner=FakeRunner(), uid=501)
+    unit.write_bytes(svc.render(spec(platform)))
+    for switch, expected in ((svc.start, started), (svc.stop, stopped)):
+        runner = FakeRunner()
+        switch(platform, "user", unit, runner=runner, uid=501)
+        assert runner.calls == expected
+
+
+def test_an_update_waits_until_launchd_has_let_the_old_job_go(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(svc, "_BOOTOUT_POLL_S", 0.001)
+    calls: list[str] = []
+
+    def lingering(argv: Sequence[str]) -> CommandResult:
+        calls.append(argv[1])
+        gone = argv[1] == "print" and calls.count("print") > 3
+        return CommandResult(113 if gone else 0)
+
+    plist = tmp_path / "p.plist"
+    svc.install(spec("launchd"), plist, runner=lingering, euid=501, uid=501, system="darwin")
+    assert calls == ["enable", "bootout", *["print"] * 4, "bootstrap"]
+    monkeypatch.setattr(svc, "_BOOTOUT_S", 0.0)
+    calls.clear()
+    stuck = FakeRunner({"print": CommandResult(0)})
+    with pytest.raises(ServiceError, match="still stopping"):
+        svc.install(spec("launchd"), plist, runner=stuck, euid=501, uid=501, system="darwin")
+    assert "bootstrap" not in [argv[1] for argv in stuck.calls]
+
+
+def test_start_loads_a_stopped_launchd_job_again(tmp_path: Path) -> None:
+    unit = tmp_path / "unit"
+    unit.write_bytes(svc.render(spec("launchd")))
+    calls: list[list[str]] = []
+
+    def not_loaded_at_first(argv: Sequence[str]) -> CommandResult:
+        calls.append(list(argv))
+        return CommandResult(113 if len(calls) == 1 else 0)
+
+    svc.start("launchd", "user", unit, runner=not_loaded_at_first, uid=501)
+    assert [c[1] for c in calls] == ["kickstart", "bootstrap", "kickstart"]
+    assert calls[1][2:] == ["gui/501", str(unit)]

@@ -42,26 +42,64 @@
           type="button"
           id="about-open"
           class="square"
-          aria-label="About &amp; settings"
-          title="About &amp; settings"
+          aria-label="Settings"
+          title="Settings and machines"
         ></button>
       </div>
     </header>
 
-    <nav id="environments" aria-label="Environments" hidden></nav>
-    <section id="fleet" aria-label="All environments" hidden></section>
+    <section
+      id="requests"
+      class="requests"
+      aria-live="polite"
+      aria-label="Access requests"
+    ></section>
+
+    <nav id="environments" aria-label="Machines" hidden></nav>
+    <section id="fleet" aria-label="All machines" hidden></section>
 
     <div id="notices" class="notices" role="log" aria-live="polite" aria-label="Messages"></div>
 
     <noscript><p class="empty">This page needs JavaScript to talk to the daemon.</p></noscript>
 
-    <section id="login" class="panel login" aria-labelledby="login-title" hidden>
-      <h2 id="login-title">Bearer token required</h2>
+    <section id="signing" class="panel login signing" aria-labelledby="signing-title" hidden>
+      <h2 id="signing-title">Is this the number in the tray?</h2>
+      <p id="signing-number" class="signing-number" role="status" aria-live="polite"></p>
       <p>
-        This daemon only answers requests that carry a token. A <strong>read</strong> token shows
-        everything on this page. A control token (<strong>mutate</strong> scope) can also start,
-        stop, reserve and drain.
+        The ballastd tray on this computer asks you to compare. Choose
+        <strong>Sign in</strong> there (on Windows: <strong>OK</strong>) only if both numbers are
+        the same.
       </p>
+      <p class="soft">
+        No question to see? Look behind this window, or open the dashboard from the tray again.
+      </p>
+      <p class="waiting-line"><i></i>Waiting for your answer in the tray</p>
+      <div class="dialog-actions">
+        <button type="button" id="signing-cancel">Use a token instead</button>
+      </div>
+    </section>
+
+    <section id="login" class="panel login" aria-labelledby="login-title" hidden>
+      <h2 id="login-title">Sign in</h2>
+      <p id="login-where"></p>
+      <ol class="ways">
+        <li>
+          <strong>From the tray</strong>
+          <span class="soft"
+            >On the computer that runs this ballastd, click the tray icon and choose Open dashboard.
+            No token to find or type. No icon? Run <code>ballast tray</code> there.</span
+          >
+        </li>
+        <li>
+          <strong>Or with a token</strong>
+          <span class="soft"
+            >On that same computer, open the file
+            <code>~/.config/ballastd/ballastd.env</code> (<code>~</code> is your user folder). Copy
+            what follows <code>BALLASTD_MUTATE_TOKEN=</code> for full control, or
+            <code>BALLASTD_READ_TOKEN=</code> to look only.</span
+          >
+        </li>
+      </ol>
       <form id="login-form" autocomplete="off">
         <label for="token">Token</label>
         <div class="field-row">
@@ -81,7 +119,10 @@
         <h2 id="unreachable-title"></h2>
         <p id="unreachable-text" class="soft"></p>
       </div>
-      <button type="button" id="retry">Try now</button>
+      <div class="actions">
+        <button type="button" id="fix" data-machine="machines" hidden>Machine settings</button>
+        <button type="button" id="retry">Try now</button>
+      </div>
     </section>
 
     <div id="loading" class="loading" role="status" aria-label="Loading">
@@ -323,9 +364,33 @@
       ></div>
     </dialog>
 
-    <dialog id="about" class="drawer" aria-labelledby="about-title">
-      <section class="settings" aria-labelledby="settings-title">
-        <h3 id="settings-title">Settings</h3>
+    <dialog id="about" class="drawer" aria-labelledby="settings-title">
+      <header class="detail-head">
+        <h2 id="settings-title">Settings</h2>
+        <button type="button" id="about-close">Close</button>
+      </header>
+      <div
+        id="about-notices"
+        class="notices"
+        role="log"
+        aria-live="polite"
+        aria-label="Messages"
+      ></div>
+      <section class="settings" aria-labelledby="machines-title">
+        <h3 id="machines-title">Machines</h3>
+        <div id="machines" class="machines"></div>
+        <p class="soft">
+          Install ballastd on the other computer first:
+          <a
+            href="https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            >setup guide</a
+          >.
+        </p>
+      </section>
+      <section class="settings" aria-labelledby="page-title">
+        <h3 id="page-title">This page</h3>
         <form id="unlock-form" class="unlock" hidden>
           <label for="control-token">Unlock full control</label>
           <p id="unlock-help" class="soft"></p>
@@ -343,69 +408,93 @@
         <label class="toggle"
           ><input type="checkbox" id="auto-refresh" checked /> Auto-refresh</label
         >
+        <div class="actions start">
+          <button type="button" id="tour-open">Show the introduction</button>
+        </div>
       </section>
-      <div class="brand">
-        <svg class="mark" aria-hidden="true"><use href="#mark" /></svg>
-        <svg class="wordmark" aria-hidden="true"><use href="#wordmark" /></svg>
-      </div>
-      <h2 id="about-title">About ballastd</h2>
-      <p>Decides which local AI workload gets the memory of this machine, and when.</p>
-      <dl id="about-facts" class="facts about-facts"></dl>
-      <ul class="links">
-        <li>
-          <a
-            href="https://github.com/PatrickBamber/ballastd#idle-workloads"
-            target="_blank"
-            rel="noopener noreferrer"
-            >Metrics setup for Optimise</a
-          >
-        </li>
-        <li>
-          <a
-            href="https://github.com/PatrickBamber/ballastd"
-            target="_blank"
-            rel="noopener noreferrer"
-            >Source code</a
-          >
-        </li>
-        <li>
-          <a
-            href="https://github.com/PatrickBamber/ballastd#readme"
-            target="_blank"
-            rel="noopener noreferrer"
-            >Documentation</a
-          >
-        </li>
-        <li>
-          <a
-            href="https://github.com/PatrickBamber/ballastd/blob/main/CHANGELOG.md"
-            target="_blank"
-            rel="noopener noreferrer"
-            >Changes</a
-          >
-        </li>
-        <li>
-          <a
-            href="https://github.com/PatrickBamber/ballastd/issues"
-            target="_blank"
-            rel="noopener noreferrer"
-            >Report a problem</a
-          >
-        </li>
-        <li>
-          <a
-            href="https://github.com/PatrickBamber/ballastd/blob/main/LICENSE"
-            target="_blank"
-            rel="noopener noreferrer"
-            >Apache License 2.0</a
-          >
-        </li>
-      </ul>
-      <p class="soft">Built by Patrick Bamber</p>
+      <section class="settings" aria-labelledby="about-title">
+        <h3 id="about-title">About ballastd</h3>
+        <div class="brand">
+          <svg class="mark" aria-hidden="true"><use href="#mark" /></svg>
+          <svg class="wordmark" aria-hidden="true"><use href="#wordmark" /></svg>
+        </div>
+        <p>Decides which local AI workload gets the memory of this machine, and when.</p>
+        <dl id="about-facts" class="facts about-facts"></dl>
+        <ul class="links">
+          <li>
+            <a
+              href="https://github.com/PatrickBamber/ballastd#idle-workloads"
+              target="_blank"
+              rel="noopener noreferrer"
+              >Metrics setup for Optimise</a
+            >
+          </li>
+          <li>
+            <a
+              href="https://github.com/PatrickBamber/ballastd"
+              target="_blank"
+              rel="noopener noreferrer"
+              >Source code</a
+            >
+          </li>
+          <li>
+            <a
+              href="https://github.com/PatrickBamber/ballastd#readme"
+              target="_blank"
+              rel="noopener noreferrer"
+              >Documentation</a
+            >
+          </li>
+          <li>
+            <a
+              href="https://github.com/PatrickBamber/ballastd/blob/main/CHANGELOG.md"
+              target="_blank"
+              rel="noopener noreferrer"
+              >Changes</a
+            >
+          </li>
+          <li>
+            <a
+              href="https://github.com/PatrickBamber/ballastd/issues"
+              target="_blank"
+              rel="noopener noreferrer"
+              >Report a problem</a
+            >
+          </li>
+          <li>
+            <a
+              href="https://github.com/PatrickBamber/ballastd/blob/main/LICENSE"
+              target="_blank"
+              rel="noopener noreferrer"
+              >Apache License 2.0</a
+            >
+          </li>
+        </ul>
+        <p class="soft">Built by Patrick Bamber</p>
+      </section>
+    </dialog>
 
+    <dialog id="tour" aria-labelledby="tour-title" aria-describedby="tour-body" data-look="primary">
+      <header class="pairing-head">
+        <h2 id="tour-title" aria-live="polite"></h2>
+        <span id="tour-count" class="pill quiet"></span>
+      </header>
+      <ol id="tour-steps" class="steps" aria-hidden="true"></ol>
+      <div id="tour-body" class="wizard" aria-live="polite"></div>
       <div class="dialog-actions">
-        <button type="button" id="about-close">Close</button>
+        <button type="button" id="tour-skip">Skip</button>
+        <button type="button" id="tour-back">Back</button>
+        <button type="button" id="tour-next" class="primary">Next</button>
       </div>
+    </dialog>
+
+    <dialog id="pairing" aria-labelledby="pairing-title" data-look="primary">
+      <header class="pairing-head">
+        <h2 id="pairing-title" tabindex="-1"></h2>
+        <button type="button" id="pairing-close" class="square" aria-label="Close">×</button>
+      </header>
+      <ol id="pairing-steps" class="steps"></ol>
+      <div id="pairing-body" class="wizard"></div>
     </dialog>
   </body>
 </html>

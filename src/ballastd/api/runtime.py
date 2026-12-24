@@ -221,6 +221,8 @@ class ServerSettings:
     uds: Path | None = None
     tcp: bool = True
     read_metrics: Reader = read_metrics
+    links_dir: Path | None = None
+    """Where linked machines are kept (:func:`ballastd.config.links_directory`)."""
 
     def __post_init__(self) -> None:
         if self.tcp:

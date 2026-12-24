@@ -7,14 +7,14 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from ballastd.client import ApiError, BallastClient, DaemonUnreachable, quote_segment
 from ballastd.clientconf import Connection, resolve_connection
 from ballastd.tray.model import Offline, Profile, Readiness, Snapshot, Status
 from ballastd.tray.view import Destructive, Drain, Evict, Stop
 
-__all__ = ["ActionFailed", "Session", "connect", "dashboard_url"]
+__all__ = ["ActionFailed", "Session", "SignIn", "connect", "dashboard_url", "session_for"]
 
 READ_TIMEOUT_S = 10.0
 _DENIED = frozenset({401, 403})
@@ -37,6 +37,37 @@ class _Drained(BaseModel):
 
     ok: bool
     errors: list[Any]
+
+
+class _Begun(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    id: str = Field(pattern="^[A-Za-z0-9_-]{16,64}$")
+
+
+class _Claimed(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    number: str | None = Field(pattern="^[0-9]{6}$")
+
+
+@dataclass(frozen=True, slots=True)
+class SignIn:
+    """A browser page that waits to be signed in. Its ID is no secret and proves nothing."""
+
+    client: BallastClient = field(repr=False)
+    key: str
+
+    def number(self) -> str | None:
+        """What the page shows, once there is one."""
+        found = self.client.call("GET", f"/sign-in/{self.key}", timeout=READ_TIMEOUT_S)
+        return _Claimed.model_validate(found).number
+
+    def approve(self, number: str) -> None:
+        self.client.call("POST", f"/sign-in/{self.key}/approve", {"number": number})
+
+    def refuse(self) -> None:
+        self.client.call("DELETE", f"/sign-in/{self.key}")
 
 
 class ActionFailed(Exception):
@@ -89,6 +120,17 @@ class Session:
 
     def _read(self, path: str) -> Any:
         return self.reader.call("GET", path, timeout=READ_TIMEOUT_S)
+
+    def begin_sign_in(self) -> SignIn | None:
+        """``None`` if there is no token to sign in with, or the daemon knows no such thing."""
+        client = self.actor if self.connections[1].token is not None else self.reader
+        if not any(connection.token for connection in self.connections):
+            return None
+        try:
+            begun = _Begun.model_validate(client.call("POST", "/sign-in", {}))
+        except (ApiError, DaemonUnreachable, ValidationError):
+            return None
+        return SignIn(client, begun.id)
 
     def perform(self, action: Destructive) -> str:
         """Do what the user confirmed and say how it ended, or raise :class:`ActionFailed`."""
@@ -155,6 +197,10 @@ def connect(
     mutate = resolve_connection("mutate", url=url, uds=uds, token=token, warn=warn)
     if (read.url, read.uds) != (mutate.url, mutate.uds):
         raise ValueError("the configuration changed while it was read")
+    return session_for(read, mutate, timeout=timeout)
+
+
+def session_for(read: Connection, mutate: Connection, *, timeout: float) -> Session:
     return Session(
         connections=(read, mutate),
         reader=BallastClient(read.url, uds=read.uds, token=read.token, timeout=timeout),

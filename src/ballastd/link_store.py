@@ -6,10 +6,12 @@ import hashlib
 import hmac
 import importlib
 import os
+import re
 import secrets
 import ssl
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -23,6 +25,12 @@ from ballastd import hostos
 
 Fingerprint = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
 Access = Literal["read", "control"]
+
+
+_LONGEST_NAME = 64
+_PATIENCE_S = 1.0
+_BUSY = "another change of the links is under way: try again"
+_RANDOM_NAME = re.compile("[0-9a-f]{32}")
 
 
 class LinkError(OSError):
@@ -101,13 +109,31 @@ def _crypto(name: str) -> Any:
         raise LinkError("linking machines needs the extra ballastd[links]") from None
 
 
+def owner_of(certificate: str) -> str:
+    """The name that the maker of a certificate gave it. Anybody can take any name: it only
+    helps to tell requests apart, and the fingerprint decides. Empty if there is none."""
+    try:
+        x509 = _crypto("x509")
+        found = x509.load_pem_x509_certificate(certificate.encode()).subject
+        name = str(found.get_attributes_for_oid(x509.NameOID.COMMON_NAME)[0].value)
+    except (LinkError, ValueError, LookupError):
+        return ""
+    return name[:_LONGEST_NAME] if name.isprintable() and not _RANDOM_NAME.fullmatch(name) else ""
+
+
 class Store:
     def __init__(self, directory: Path) -> None:
         _ensure_private_place(directory)
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _check(directory.lstat(), directory, directory=True)
         self.directory = directory
+        if directory.exists():
+            _check(directory.lstat(), directory, directory=True)
         self.path = directory / "links.json"
+        self._editing = threading.Lock()
+
+    def _ensure_directory(self) -> None:
+        """Made on the first change, so that who links nothing has no directory for it."""
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _check(self.directory.lstat(), self.directory, directory=True)
 
     def read(self) -> State:
         try:
@@ -120,10 +146,30 @@ class Store:
 
     @contextmanager
     def edit(self) -> Iterator[State]:
+        """Change the links. Waits a moment for another change, here or of ``ballast link``."""
+        self._ensure_directory()
+        if not self._editing.acquire(timeout=_PATIENCE_S):
+            raise LinkError(_BUSY)
+        try:
+            with self._edit_alone() as state:
+                yield state
+        finally:
+            self._editing.release()
+
+    @contextmanager
+    def _edit_alone(self) -> Iterator[State]:
         fd = hostos.open_private(self.directory / "lock", os.O_RDWR | os.O_CREAT, "links")
         with os.fdopen(fd, "r+b"):
             _check(os.fstat(fd), fd)
-            hostos.flock_exclusive(fd, "links")
+            deadline = time.monotonic() + _PATIENCE_S
+            while True:
+                try:
+                    hostos.flock_exclusive(fd, "links")
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise LinkError(_BUSY) from None
+                time.sleep(0.02)
             state = self.read()
             yield state
             with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as output:
@@ -143,14 +189,19 @@ class Store:
         """Delete a key, also one that is no longer private and so may not be used."""
         (self.directory / f"{identity}.pem").unlink(missing_ok=True)
 
-    def generate(self) -> tuple[str, str]:
+    def generate(self, owner: str = "") -> tuple[str, str]:
+        """A key, and a certificate that carries ``owner``'s name if it has one."""
+        self._ensure_directory()
         x509 = _crypto("x509")
         hashes = _crypto("hazmat.primitives.hashes")
         serialization = _crypto("hazmat.primitives.serialization")
         ec = _crypto("hazmat.primitives.asymmetric.ec")
 
         private = ec.generate_private_key(ec.SECP256R1())
-        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, secrets.token_hex(16))])
+        common = owner[:_LONGEST_NAME] if owner.isprintable() else ""
+        name = x509.Name(
+            [x509.NameAttribute(x509.NameOID.COMMON_NAME, common.strip() or secrets.token_hex(16))]
+        )
         now = datetime.now(UTC)
         cert = (
             x509.CertificateBuilder()
