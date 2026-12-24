@@ -176,3 +176,37 @@ AMD GPU yet.** To verify it on one (Linux 5.19 or later, `driver = "process"`, a
 | GTT | the same with pinned host memory (`hipHostMalloc`) in the RAM pool | usage about the pinned size, not twice that |
 | Fallback | run CMD as another user | a warning that AMD usage is incomplete, unless `amd-smi` can see the process; the charge stays held and sweeps keep succeeding |
 | `amd-smi` format | `amd-smi process --json; amd-smi list --json` | `process_list[].process_info.memory_usage.{vram_mem,gtt_mem}` as `{"value", "unit"}`; `gpu` and `bdf` |
+
+## 9. Linked machines and sign-in
+
+Needs the extra `ballastd[links]` (in a checkout: `.venv/bin/pip install -e ".[dev,links]"`).
+The automated tests are `tests/test_links.py`, `tests/test_machines_api.py` and
+`tests/test_signin.py`; the service, supervisor and Windows task are covered by
+`tests/test_service.py`, `tests/test_supervisor.py` and `tests/test_windows_task.py`.
+
+Two scratch daemons on loopback, which never launch anything:
+
+```sh
+TWO=$(mktemp -d)
+for m in a b; do ballast init --detect --driver fake -o "$TWO/$m/ballastd.toml"; done
+unset BALLAST_URL BALLAST_UDS BALLAST_TOKEN BALLASTD_TOKEN BALLASTD_READ_TOKEN BALLASTD_MUTATE_TOKEN
+ballast serve --config "$TWO/a/ballastd.toml" --fake --port 17451 &
+ballast serve --config "$TWO/b/ballastd.toml" --fake --port 17452 &
+```
+
+| Behavior | How | Expected |
+| --- | --- | --- |
+| Share | On `:17452/ui`, Settings > Machines > Share this machine, address `127.0.0.1`, port `17460` | An invitation and a key; no restart needed |
+| Add | On `:17451/ui`, Settings > Machines > Add a machine, paste, name it | "Waiting for approval", and the same dashboard key on both |
+| Approve | On `:17452/ui`, allow viewing, then full control | `:17451` shows a tab for the machine; with viewing only, its controls are off |
+| Offline | Stop daemon `b` | The machine shows as not running, keeps its last figures, controls off |
+| Revoke | Restart `b`, revoke the dashboard there | "Access revoked" on `a` |
+| Command line | `ballast link --directory "$TWO/b/links" listen 127.0.0.1 17460`, restart `b`, `invite`; then `ballast link --directory "$TWO/a/links" connect 127.0.0.1 17460 --name b --fingerprint <fp>` with the short code, `ballast link --directory "$TWO/b/links" approve <fp>` | `ballast link --directory "$TWO/a/links" list` shows the target |
+
+With tokens, check the tray sign-in by hand: "Open dashboard" shows the same six-digit number in
+the page and in the tray; Cancel signs nothing in; the address bar never holds a token.
+
+`ballast service print --platform systemd|launchd|taskscheduler` renders each definition
+without installing it. None contains a token.
+
+Then `kill %1 %2; rm -rf "$TWO"`.

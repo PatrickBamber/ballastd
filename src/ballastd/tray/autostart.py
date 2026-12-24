@@ -14,7 +14,6 @@ import importlib.util
 import os
 import plistlib
 import subprocess
-import sys
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -24,7 +23,12 @@ from xml.parsers.expat import ExpatError
 
 from ballastd import hostos
 from ballastd.clientconf import user_config_dir
-from ballastd.service import ServiceError, resolve_executable, write_atomic
+from ballastd.service import (
+    ServiceError,
+    resolve_executable,
+    resolve_windowless_python,
+    write_atomic,
+)
 
 __all__ = [
     "Autostart",
@@ -66,10 +70,7 @@ def tray_command() -> tuple[str, ...]:
     """How to start the tray. On Windows without a console window."""
     if not hostos.is_windows():
         return (str(resolve_executable()), "tray")
-    python = Path(sys.executable).with_name("pythonw.exe")
-    if not python.is_file():
-        raise ServiceError(f"cannot find {python}", invalid=True)
-    return (str(python), "-P", "-m", "ballastd", "tray")
+    return (str(resolve_windowless_python()), "-P", "-m", "ballastd", "tray")
 
 
 def missing_modules() -> list[str]:

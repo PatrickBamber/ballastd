@@ -1,45 +1,121 @@
 # Setting up ballastd
 
-One machine, one daemon. The defaults work without editing anything: the daemon
-listens only on this machine, needs no account, no root and no open port. Everything
-about your network and security is your choice, and is made in two small files.
+One daemon per computer. By default it listens only on that computer and needs no account,
+no root or administrator, and no open port.
+
+1. [Install](#1-install) for your machine: [Windows AMD](#windows-with-an-amd-card),
+   [Windows NVIDIA](#windows-with-an-nvidia-card), [Mac](#mac-apple-silicon),
+   [DGX Spark](#nvidia-dgx-spark), [other Linux](#other-linux)
+2. [Tell it what you run](#2-tell-it-what-you-run)
+3. [Connect an agent](#3-connect-an-agent)
+4. [Tokens and access](#4-choose-who-can-reach-it)
+5. [Tray icon](#5-add-a-tray-icon)
+6. [Change or remove it](#6-change-or-remove-it)
+7. [Keep it running](#7-keep-it-running)
+8. [Link your machines](#8-link-your-machines)
 
 | File | What it holds |
 | --- | --- |
 | `~/.config/ballastd/ballastd.toml` | Memory pools, workloads, address and port. No secrets |
-| `~/.config/ballastd/ballastd.env` | Bearer tokens, only if you want them (mode 0600) |
+| `~/.config/ballastd/ballastd.env` | Tokens, only if you want them |
+| `~/.config/ballastd/links/` | Keys of linked machines, made by ballastd |
 
-If `$XDG_CONFIG_HOME` is set, both are in `$XDG_CONFIG_HOME/ballastd` instead, also
-wherever this guide says `~/.config/ballastd`. Keep them out of version control.
+On Windows `~` is `%USERPROFILE%`. If `$XDG_CONFIG_HOME` is set, the files are in
+`$XDG_CONFIG_HOME/ballastd` instead. Keep them out of version control.
 
-## 1. Install and start
+Just looking? `ballast demo` runs a made-up machine with no configuration.
 
-You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/) (or `pipx`, with
-`pipx install` instead of `uv tool install`). ballastd is not on PyPI yet, so install
-it from the repository:
+## 1. Install
+
+You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/). ballastd is not on PyPI
+yet, so it is installed from the repository:
 
 ```sh
-uv tool install git+https://github.com/PatrickBamber/ballastd
+uv tool install "ballastd[links,tray] @ git+https://github.com/PatrickBamber/ballastd"
+```
+
+`links` lets you link machines and `tray` adds the icon next to the clock. Leave out what you
+do not want. If `ballast` is not found afterwards, run `uv tool update-shell` and open a new
+terminal.
+
+`ballast init --detect` only reads your hardware and writes a configuration that fits it.
+`ballast doctor` changes nothing and says what is missing.
+
+### Windows with an AMD card
+
+Daemon and GPU verified on Windows 11 with a Radeon RX 9070 XT.
+
+1. Use a Python from python.org or one that uv installs. **Not the Microsoft Store's**:
+   ballastd refuses to run workloads on it. `uv python install 3.12` gets one, and
+   `uv tool install --python 3.12 "ballastd[links,tray] @ git+https://github.com/PatrickBamber/ballastd"`
+   uses it. Git must be installed.
+2. In PowerShell:
+
+   ```powershell
+   ballast init --detect -o "$HOME\.config\ballastd\ballastd.toml"
+   ballast doctor --config "$HOME\.config\ballastd\ballastd.toml"
+   ballast service install
+   ballast status
+   ```
+
+3. Open `http://127.0.0.1:7433/ui`.
+
+Your card gets its own pool, `gpu0-vram`, next to `ram`. Workloads end when the daemon stops.
+`ballast service` for Windows is new in 0.5.2; if it does not work for you, run
+`ballast serve --config "$HOME\.config\ballastd\ballastd.toml"` in a window instead.
+
+### Windows with an NVIDIA card
+
+The same steps as for AMD. Windows reads the card's memory through the registry and
+performance counters. **This has not been verified on NVIDIA hardware**: it is tested in CI
+only. Compare `ballast status` with Task Manager before you rely on it.
+
+### Mac (Apple Silicon)
+
+Verified on a MacBook Pro (M2 Pro).
+
+```sh
+ballast init --detect -o "$HOME/.config/ballastd/ballastd.toml"
+ballast doctor --config "$HOME/.config/ballastd/ballastd.toml"
+ballast service install
+ballast status
+```
+
+CPU and GPU share one pool, `unified`. Metal memory that does not show as resident memory
+stays charged, so keep a generous `floor_bytes`. See
+[macOS in the reference](REFERENCE.md#macos).
+
+### NVIDIA DGX Spark
+
+Verified on a GB10. The same four commands as for the Mac. CPU and GPU share one pool,
+`unified`, and ballastd adds each process's GPU memory to what it uses.
+
+- Check that `nvidia-smi` works for your user.
+- To run models in containers, your user needs access to the Docker socket, and each such
+  workload sets `driver = "docker"`. Pull the image first. See
+  [container workloads](REFERENCE.md#container-workloads).
+- On a machine without a desktop session, run `loginctl enable-linger $USER` so that the
+  service stays after you log out.
+
+### Other Linux
+
+Needs cgroup v2 and systemd (user session).
+
+```sh
 config="${XDG_CONFIG_HOME:-$HOME/.config}/ballastd/ballastd.toml"
 ballast init --detect -o "$config"
 ballast doctor --config "$config"
+ballast service install
+ballast status
 ```
 
-`init --detect` only reads your hardware and writes a config that fits it. `doctor`
-changes nothing and says what is missing, if anything.
+A graphics card gets its own pool, such as `gpu0-vram`, next to `ram`. On a discrete NVIDIA
+card support is tested in CI only. **AMD on Linux has never run on real hardware**: it is
+tested with synthetic fixtures only. Check the figures of `ballast status` against what your
+GPU tools say, and see [the checklist](verify-ballastd.md#8-amd-gpus-pending-hardware-verification).
 
-Then start it:
-
-| System | Command |
-| --- | --- |
-| Linux, macOS | `ballast service install` (add `--dry-run` to see what it would do) |
-| Windows | `ballast serve --config "$HOME\.config\ballastd\ballastd.toml"` |
-| Just trying it | Add `--fake` to `ballast serve`: nothing is ever launched |
-
-On Windows write `"$HOME\.config\ballastd\ballastd.toml"` for `"$config"` in the first
-commands, and use a Python from python.org or uv, not the Microsoft Store's.
-
-Check it with `ballast status`, or open `http://127.0.0.1:7433/ui`.
+To try anything without launching programs, set `driver = "fake"` or use
+`ballast serve --config FILE --fake`.
 
 ## 2. Tell it what you run
 
@@ -53,14 +129,22 @@ charges = { host = "8GiB" }
 argv = ["/usr/bin/my-server", "--port", "8080"]
 ```
 
-`charges` names the memory domains the program uses. They are the `[[topology.domains]]` in
-your file, which `init --detect` wrote. `host`, the machine's own memory, is always there. A
-GPU has one of its own, such as `gpu0` or `gpu1`: look up its `id` in your file, and for a
-program that needs 8 GiB on it and 2 GiB of the machine's write
-`charges = { gpu0 = "8GiB", host = "2GiB" }`.
-Then run `ballast config check ~/.config/ballastd/ballastd.toml`, restart the daemon
-(`ballast service install` again does that), and try `ballast plan my-model`: it says
-what would happen without doing it.
+`argv` is a list, never a shell line. `charges` names memory domains, the
+`[[topology.domains]]` in your file. `host`, the computer's own memory, is always there. A GPU
+has one of its own, such as `gpu0`. For a program that needs 8 GiB on it and 2 GiB of the
+computer's, write `charges = { gpu0 = "8GiB", host = "2GiB" }`.
+
+On Windows name the program itself, not a `.bat` or `.cmd` file.
+
+Then check the file, restart the daemon and ask what would happen:
+
+```sh
+ballast config check ~/.config/ballastd/ballastd.toml
+ballast service install      # restarts it with the new file
+ballast plan my-model        # changes nothing
+```
+
+On Windows a restart ends the workloads that run.
 
 ## 3. Connect an agent
 
@@ -89,49 +173,65 @@ An agent that should only look needs no more than the `BALLASTD_READ_TOKEN`.
 | You want | Do this |
 | --- | --- |
 | Only this machine (default) | Nothing |
-| Only this machine, but not every local program | Set tokens (below) |
-| Your other machines, simplest | Leave the default and use an SSH tunnel (below) |
-| Your other machines, directly | Tokens, and `host` under `[api]` (below) |
+| Only this machine, but not every local program | Set tokens |
+| One dashboard for several machines | [Link them](#8-link-your-machines). No tokens needed for the link |
+| The command line or an agent from another machine | An SSH tunnel, or tokens and `host` under `[api]` |
 
 ### Tokens
 
-There are two scopes. `read` shows the state; `mutate` can also start, stop, reserve
-and drain. On Linux and macOS:
+There are two scopes. `BALLASTD_READ_TOKEN` shows the state. `BALLASTD_MUTATE_TOKEN` can also
+start, stop, reserve and drain. This makes one of each **without printing them**, and restarts the
+service with them. It is the same on Linux, macOS and Windows:
 
 ```sh
-(
-  cd "${XDG_CONFIG_HOME:-$HOME/.config}/ballastd" &&
-    see=$(openssl rand -hex 32) && change=$(openssl rand -hex 32) &&
-    new=$(mktemp ./ballastd.env.XXXXXX) &&
-    printf 'BALLASTD_READ_TOKEN=%s\nBALLASTD_MUTATE_TOKEN=%s\n' "$see" "$change" > "$new" &&
-    [ ! -d ballastd.env ] && mv -f "$new" ballastd.env &&
-    ballast service install --env-file "$PWD/ballastd.env"
-)
+ballast service install --create-tokens
 ```
 
-Then check that `curl -i http://127.0.0.1:7433/status` answers `401`, and that `ballast
-status` works in a new terminal, without settings for another machine. It takes the tokens
-from that file by itself, so the daemon uses them, too.
-On Windows, write the file into your user profile and start `ballast serve --env-file PATH`.
+They are in `ballastd.env` next to `ballastd.toml`: `~/.config/ballastd/ballastd.env`, on Windows
+`%USERPROFILE%\.config\ballastd\ballastd.env`. Each computer has its own. A file that is there
+already stays as it is. ballastd reads it only if nobody but you may open it (on Windows also
+`SYSTEM` and the administrators). If it refuses the file on Windows, remove the access of others:
 
-To replace a token, change the file and run `ballast service install` again, which keeps
-using the file that was named last. Several tokens, separated by commas, are accepted for
-each scope, so you can give each client its own and withdraw it.
+```powershell
+icacls "$HOME\.config\ballastd" /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+```
+
+Then check that `status` needs a token, and that `ballast status` still works in a new
+terminal (it reads the file itself):
+
+```sh
+curl -i http://127.0.0.1:7433/status     # answers 401
+ballast status
+```
+
+**To rotate**, delete `ballastd.env` and run the same command again: it makes two new tokens and
+restarts the daemon.
+Then give the new ones to other clients and agents. Browsers that were signed in have to sign
+in again. To change over without a gap, write two comma-separated tokens for a scope, run
+`ballast service install`, move clients, then remove the old one.
+
+### Sign a browser in from the tray
+
+With tokens, do not copy them into the browser. Choose **Open dashboard** in the tray menu. The
+page opens and shows a six-digit number. The tray asks you about the same number. If both match,
+confirm. If they differ, or the page shows none, cancel and open it again from the tray.
+
+Nothing secret goes into the address. The browser gets the same rights as the tray, for up to
+12 hours or until the daemon restarts. You have two minutes to confirm.
+
+You can also paste a token by hand. In a read-only page, use **Settings > Unlock full control**.
 
 ### From another machine, through a tunnel
 
-Nothing changes on the daemon's side. It works with any network you already have. On
-your side use a port of its own, so that the server is not mistaken for a daemon on the
-machine you sit at:
+Nothing changes on the daemon's side. On your side use a port of its own, so that the server is
+not mistaken for a daemon on the machine you sit at:
 
 ```sh
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:17433:127.0.0.1:7433 you@your-server
 ```
 
-If that ends at once because the port is taken, pick another one. Do not go on without it,
-or whatever has the port gets your token.
-
-Then, in another terminal:
+If that ends at once because the port is taken, pick another one. Do not go on without it, or
+whatever has the port gets your token. Then, in another terminal:
 
 ```sh
 unset BALLAST_UDS BALLAST_TOKEN BALLASTD_TOKEN BALLASTD_READ_TOKEN BALLASTD_MUTATE_TOKEN
@@ -141,21 +241,18 @@ ballast status
 ```
 
 `http://127.0.0.1:17433/ui` shows the server, too. With `BALLAST_URL` set, `ballast` never
-sends the tokens in your own `ballastd.env`, and the first line makes it forget those of
-another daemon that this terminal may know.
-From now on commands in this terminal that ask a daemon, such as `ballast drain`, ask the
-server. `ballast service`, `init` and `calibrate` are always about the machine you sit at.
-Use another terminal for the daemon there.
+sends the tokens in your own `ballastd.env`, and the first line makes it forget those of another
+daemon. From now on commands in this terminal that ask a daemon ask the server. `ballast
+service`, `init` and `calibrate` are always about the machine you sit at.
 
-This is also the way to use the web GUI remotely if the server has no tokens: it then
-refuses changes from web pages that were not opened on a loopback address.
+This is also the way to use the web GUI remotely if the server has no tokens: it then refuses
+changes from pages that were not opened on a loopback address.
 
 ### From another machine, directly
 
-1. Set tokens first. Without them the daemon refuses to start on any address but
-   loopback.
-2. In `ballastd.toml`, set the address to listen on. Prefer that of one interface, such
-   as your VPN's, to `0.0.0.0`, which means all of them:
+1. Set tokens first. Without them the daemon refuses to start on any address but loopback.
+2. In `ballastd.toml`, set the address to listen on. Prefer one interface, such as your VPN's,
+   to `0.0.0.0`, which means all of them:
 
    ```toml
    [api]
@@ -163,72 +260,53 @@ refuses changes from web pages that were not opened on a loopback address.
    port = 7433
    ```
 
-3. Run `ballast service install` again, and allow the port in your firewall, only for
-   the network that needs it. ballastd never changes firewall, VPN or SSH settings.
-4. On the other machine:
-
-   ```sh
-   unset BALLAST_UDS BALLAST_TOKEN BALLASTD_TOKEN BALLASTD_READ_TOKEN BALLASTD_MUTATE_TOKEN
-   export BALLAST_URL=http://<address or name>:7433
-   export BALLASTD_TOKEN=<one of the tokens>
-   ballast status
-   ```
-
-   Here, too, that terminal is for the server, except for `ballast service`.
-5. Or open `http://<address or name>:7433/ui` in a browser there. With a control token (`mutate`)
-   you can use all of it; with a read token you can look. If an action says
-   "origin not allowed", there is a proxy in between that changes the `Host` header: add the
-   address that your browser shows, without a path, and restart the daemon:
+3. Run `ballast service install` again, and allow the port in your firewall, only for the
+   network that needs it. ballastd never changes firewall, VPN or SSH settings.
+4. On the other machine, set `BALLAST_URL=http://<address or name>:7433` and `BALLASTD_TOKEN`
+   as above, after the `unset` line, or open `http://<address or name>:7433/ui`. If an action
+   says "origin not allowed", a proxy changes the `Host` header: add the address your browser
+   shows, without a path, and restart the daemon:
 
    ```toml
    [api]
    allowed_origins = ["https://ballast.example"]
    ```
 
-For an agent on the other machine, give the server's token a name of its own:
+For an agent on the other machine:
 
 ```sh
 ballast mcp config --client claude-code --transport streamable-http \
   --url http://<address or name>:7433 --token-env SERVER_BALLASTD_TOKEN
 ```
 
-Set `SERVER_BALLASTD_TOKEN` in the environment the agent starts in. This entry connects
-straight to the server and sends that variable only, never a `BALLASTD_TOKEN` which the
-agent may have for a daemon on its own machine. Through a tunnel the address is
-`http://127.0.0.1:17433`.
-
-ballastd speaks plain HTTP, so a token can be read by whoever can read the traffic.
-Use a network that encrypts (a VPN such as WireGuard), or put a reverse proxy with TLS
-in front of the loopback address, with tokens set, and give clients its `https://` URL.
-Do not expose the port to the internet.
+ballastd speaks plain HTTP, so a token can be read by whoever can read the traffic. Use a
+network that encrypts (a VPN such as WireGuard), or a reverse proxy with TLS in front of the
+loopback address. Do not expose the port to the internet.
 
 ## 5. Add a tray icon
 
-Optional. `ballast tray` shows the daemon's state next to the clock, on this machine or for
-the one that `BALLAST_URL` names. It needs a graphical session.
+Optional. `ballast tray` shows the daemon's state next to the clock, on this machine or for the
+one that `BALLAST_URL` names. It needs a graphical session.
 
 | Icon | Meaning |
 | --- | --- |
 | Green; on macOS white or black, like the other icons | Healthy |
-| Amber | A memory pool has less than 10% headroom, or was not measured |
-| Red | The daemon is down, not ready, or needs another token |
+| Amber | A memory pool has less than 10% headroom or was not measured, or this computer's daemon is not running |
+| Red | The daemon it shows is down, not ready, or needs another token |
 
-The menu lists each pool's headroom, also as a bar, the largest model loaded, the workloads and the leases.
-Stop, evict and drain ask first. If idle workloads could be stopped to free memory, a line says so
-and leads to the dashboard. "Open dashboard" opens `/ui`.
+The menu lists each pool's headroom, the largest model loaded, workloads and leases. Stop, evict
+and drain ask first. It also:
 
-**Windows and macOS:** install the extra along with ballastd:
+- opens the dashboard and signs the browser in,
+- shows requests of dashboards that ask to link with this computer,
+- offers **Start ballastd on this computer** when the local daemon is down and was installed with
+  `ballast service install`.
 
-```sh
-uv tool install "ballastd[tray] @ git+https://github.com/PatrickBamber/ballastd"
-```
+**Windows and macOS:** the `tray` extra in step 1 is all you need. If you do not see the icon,
+look behind the arrow in the taskbar or menu bar.
 
-If you don't see it, the menu bar or taskbar may be hiding it: look behind the arrow, and drag the
-icon out to keep it in view.
-
-**Linux:** the icon needs PyGObject and AppIndicator, which come from the distribution, so
-the tray gets an environment of its own that sees the system's Python packages (3.11 or
-newer). On Debian and Ubuntu:
+**Linux:** the icon needs PyGObject and AppIndicator from the distribution, so give the tray an
+environment that sees the system's Python packages (3.11 or newer). On Debian and Ubuntu:
 
 ```sh
 sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1
@@ -241,28 +319,163 @@ python3 -m venv --system-site-packages ~/.local/share/ballast-tray
 **GNOME** shows no tray icons by itself. Ubuntu comes with the extension that adds them; on
 other systems install
 [AppIndicator Support](https://extensions.gnome.org/extension/615/appindicator-support/).
-Without it `ballast tray` prints a warning, and the dashboard at `/ui` shows the same and more.
+Without it the dashboard at `/ui` shows the same and more.
 
-To start it at every login, for your user only, run this with the same `ballast`:
+To start it at every login, with the same `ballast`:
 
 ```sh
 ballast tray autostart enable    # or disable, status
 ```
 
-The entry holds no address and no token. The tray finds both as `ballast status` does, so set
-`BALLAST_URL` and `BALLASTD_TOKEN`, if you need them, where your desktop session gets its
-environment, not only in a terminal. On Windows these are your user's environment variables.
-With only the read token the tray shows everything and may change nothing.
+The entry holds no address and no token. The tray finds both as `ballast status` does.
 
 ## 6. Change or remove it
 
-- Address, port, pools, safety floors (`floor_bytes`), workloads and their limits are
-  all in `ballastd.toml`. `ballast config check FILE` reports mistakes and unknown keys.
+- Address, port, pools, safety floors (`floor_bytes`), workloads and limits are all in
+  `ballastd.toml`. `ballast config check FILE` reports mistakes and unknown keys.
 - `state_dir` is relative to the config file unless it is absolute.
-- Upgrade: `uv tool upgrade ballastd`, then `ballast service install` with the same options
-  as the first time (only the token file is remembered).
-- Remove: `ballast tray autostart disable` if you use the tray, `ballast service uninstall --drain`, `uv tool uninstall ballastd`, and delete
+- Upgrade: `uv tool upgrade ballastd`, then `ballast service install` with the same options as
+  the first time (only the token file is remembered). On Windows run `ballast service stop`
+  first. That ends running workloads.
+- Remove, Linux and macOS: `ballast tray autostart disable`,
+  `ballast service uninstall --drain`, `uv tool uninstall ballastd`, then delete
   `~/.config/ballastd`.
+- Remove, Windows: `ballast tray autostart disable`, `ballast drain --close`,
+  `ballast service uninstall`, `uv tool uninstall ballastd`, then delete
+  `%USERPROFILE%\.config\ballastd`.
 
-What is and isn't supported on each system is in the [README](../README.md). What
-ballastd guarantees about security is in [SECURITY.md](../SECURITY.md).
+## 7. Keep it running
+
+`ballast service install` starts the daemon at login and brings it back if it stops.
+
+| System | How | Comes back | Logs |
+| --- | --- | --- | --- |
+| Linux | systemd user unit | `Restart=always` | `journalctl --user -u ballastd` |
+| macOS | launchd LaunchAgent | `KeepAlive` | `~/Library/Logs/ballastd/ballastd.out.log`, `ballastd.err.log` |
+| Windows | Task Scheduler task `ballastd`, with a supervisor | At logon, checked every minute | `%USERPROFILE%\AppData\Local\ballastd\ballastd.log` |
+
+```sh
+ballast service status    # exits 0 only when it runs
+ballast service stop      # until `start`, or your next login (Windows: until `start`)
+ballast service start
+```
+
+`--dry-run` or `ballast service print` show what would be installed. On Linux and macOS a stop
+leaves workloads running and the next start takes them over. On Windows they end with the
+daemon.
+
+If the daemon is down, the tray offers **Start ballastd on this computer**. Without a service it
+says to run `ballast service install`.
+
+More in the [reference](REFERENCE.md#running-as-a-service).
+
+## 8. Link your machines
+
+One dashboard can show your other computers. Each keeps its own daemon, which alone decides what
+runs there. Both need the `links` extra and a running daemon.
+
+One computer is **shown**, the other has the **dashboard**. A link goes one way. For the other
+way round, link again in that direction. You do not need to edit any file.
+
+### In the dashboard
+
+1. On the computer to be seen, open its dashboard. **Settings > Machines > Share this
+   machine**. Choose the address the other computer can reach (a Tailscale address is listed
+   first) and the port (7435). **Create invitation** and copy it. It works once, for 5 minutes,
+   and is private: send it only to yourself.
+2. On the computer with the dashboard: **Settings > Machines > Add a machine**. Paste the
+   invitation, give it a name, and **Connect**.
+3. Compare the **key** shown on both. Approve on the first computer: in its dashboard, or in its
+   tray menu. Choose **viewing** or **full control**. Approval must happen within 5 minutes.
+
+Sharing and approving need a token to be set on that computer (`ballast service install
+--create-tokens`) and full control of it. Without a token any program there could let others in. The
+command line works without one.
+
+If the port cannot be reached, a firewall probably blocks it. Windows does that for programs
+without a rule. Allow the port for that network only.
+
+### With Tailscale
+
+Tailscale works as is: choose the Tailscale address when you share the machine.
+
+If you would rather have the daemon listen on loopback and let `tailscale serve` pass the port
+on, do this on the computer to be seen:
+
+```sh
+ballast link listen 127.0.0.1 7435
+ballast service stop
+ballast service start
+tailscale serve --bg --tcp 7435 tcp://127.0.0.1:7435
+```
+
+Then share it in the dashboard (or with `ballast link invite --address NAME`) and give the
+computer's Tailscale name or address, not `127.0.0.1`. Your whole tailnet then reaches the port,
+as far as its access rules allow, and all machines share the limit on new connections. Never use
+`tailscale funnel`, which is public.
+
+### Without a screen: the command line
+
+On the computer to be seen:
+
+```sh
+ballast link listen 192.0.2.10 7435   # its own LAN or VPN address
+ballast service stop                  # restart so that it listens
+ballast service start
+ballast link invite                   # prints the fingerprint and two forms of the invitation
+```
+
+The long text (`ballast-link-...`) is for **Add a machine** in a dashboard. If the dashboard
+computer has no screen either, run this there with the short code:
+
+```sh
+ballast link connect 192.0.2.10 7435 --name studio --fingerprint <fingerprint>
+# It asks for the invitation: type the short code, or pipe it in.
+```
+
+It prints the dashboard's fingerprint. Compare it on the first computer and approve:
+
+```sh
+ballast link pending
+ballast link approve <fingerprint>             # viewing
+ballast link approve <fingerprint> --control   # also start, stop and drain
+```
+
+On Windows, stopping the service ends running workloads.
+
+`ballast link` reads `links_dir` from the default `ballastd.toml`. If your daemon uses another
+configuration, pass `ballast link --directory DIR ...`.
+
+### When a machine shows as offline
+
+| Shown | Meaning | What to do |
+| --- | --- | --- |
+| Not running | Something answered at the address, but ballastd did not | On that machine: the tray's **Start**, or `ballast service start` |
+| Can't be reached | Nothing answered | Check that it is on, on the same network or VPN, and that its firewall lets the link port in. A new address needs a new pairing |
+| Too slow | It did not answer in time | It may be busy or on a poor connection. The page keeps trying |
+| Access revoked | That machine no longer lets this dashboard in | Its approval was revoked or expired. Pair again |
+| Identity changed | Another ballastd answers at that address | It was set up again, or the address belongs to another machine. Pair again only if you know why |
+| Waiting for approval | The request is not approved yet | Approve it there, within 5 minutes |
+| Link broken | The link does not work for another reason | Pair again. If that fails, read this machine's ballastd log |
+
+While a machine is offline its last figures stay with a warning and its controls are off. If a
+change is under way and the answer is lost, the outcome is shown as unknown; check on that
+machine before you try again.
+
+### Manage links
+
+In **Settings > Machines** you can remove a machine from the dashboard, or revoke or limit a
+dashboard on the machine it sees. From the command line:
+
+```sh
+ballast link list
+ballast link revoke <fingerprint>       # on the shown machine, at once
+ballast link disconnect <fingerprint>   # on the dashboard's machine
+```
+
+No ballastd token goes to another machine. What a linked dashboard may do is the lesser of your
+own token and the grant.
+
+To switch linking off, set `links = false` under `[api]`.
+
+What ballastd guarantees about security is in [SECURITY.md](../SECURITY.md).

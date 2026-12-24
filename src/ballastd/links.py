@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import ipaddress
 import logging
-import socket
+import re
 import ssl
 import sys
 import time
@@ -23,12 +24,32 @@ from pydantic import Field
 from ballastd import hostos
 from ballastd.audit import AUDIT_LOGGER, audit
 from ballastd.clientconf import CONFIG_FILENAME, user_config_dir
-from ballastd.config import load_config
+from ballastd.config import links_directory, load_config
 from ballastd.errors import BallastError
 from ballastd.link_scope import operation
-from ballastd.link_store import Access, Address, LinkError, Listener, Peer, Store, Strict, digest
+from ballastd.link_store import (
+    Access,
+    Address,
+    Fingerprint,
+    LinkError,
+    Listener,
+    Peer,
+    Store,
+    Strict,
+    digest,
+)
 
-__all__ = ["CONTROL_TIMEOUT_S", "READ_TIMEOUT_S", "LinkBusy", "LinkError", "Links", "link"]
+__all__ = [
+    "CONTROL_TIMEOUT_S",
+    "READ_TIMEOUT_S",
+    "Invitation",
+    "LinkBusy",
+    "LinkDown",
+    "LinkError",
+    "Links",
+    "Trouble",
+    "link",
+]
 
 _log = logging.getLogger(__name__)
 
@@ -39,6 +60,8 @@ CONTROL_TIMEOUT_S = 1800.0
 """A start ends only when the model is ready, which its own daemon bounds."""
 _CONNECT_S = 5.0
 _REJECTED = "invitation rejected: used or expired, so issue a new one"
+_INVITATION = "ballast-link-"
+_PENDING_S = 300.0
 _RETRY_S = 15.0
 _PER_PEER = 8
 _ARRIVING = 64
@@ -62,6 +85,40 @@ def _host(address: str) -> str:
 
 class LinkBusy(LinkError):
     """Nothing was sent, as too many changes on that machine are still under way."""
+
+
+Trouble = Literal["not_running", "unreachable", "slow", "refused", "changed", "waiting", "failed"]
+
+
+class LinkDown(LinkError):
+    """The other machine could not be asked. ``reason`` says why, as far as that shows here."""
+
+    def __init__(self, reason: Trouble, message: str = "linked environment unavailable") -> None:
+        super().__init__(message)
+        self.reason: Trouble = reason
+
+
+class Invitation(Address):
+    """All that a dashboard needs to ask for a link, as one text to copy. Private: it holds
+    the code. The fingerprint in it is what the target is checked against."""
+
+    fingerprint: Fingerprint
+    code: str = Field(min_length=1, max_length=128)
+    name: str = Field(default="", max_length=80)
+
+    def text(self) -> str:
+        data = self.model_dump_json().encode()
+        return f"{_INVITATION}{base64.urlsafe_b64encode(data).decode().rstrip('=')}"
+
+    @classmethod
+    def parse(cls, text: str) -> Invitation:
+        found = re.fullmatch(rf"{_INVITATION}([A-Za-z0-9_-]{{1,1400}})", "".join(text.split()))
+        try:
+            if found is None:
+                raise ValueError
+            return cls.model_validate_json(base64.urlsafe_b64decode(found[1] + "==="))
+        except ValueError:
+            raise LinkError("this is not an invitation, or a part of it is missing") from None
 
 
 class _Enroll(Strict):
@@ -103,29 +160,63 @@ async def _close(writer: asyncio.StreamWriter) -> None:
             await writer.wait_closed()
 
 
+async def _open(
+    address: Address, context: ssl.SSLContext
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """One that takes the connection and drops it before TLS, as a proxy does whose service is
+    down, counts as not running."""
+    try:
+        return await asyncio.open_connection(
+            address.host, address.port, ssl=context, ssl_handshake_timeout=_CONNECT_S
+        )
+    except ssl.SSLCertVerificationError as exc:
+        raise LinkDown("changed", "target fingerprint does not match") from exc
+    except (EOFError, ConnectionError, ssl.SSLError) as exc:
+        raise LinkDown("not_running") from exc
+    except OSError as exc:
+        raise LinkDown("unreachable") from exc
+
+
+async def _answer(reader: asyncio.StreamReader) -> _Reply:
+    """A target ends the connection without a word if it does not know the certificate."""
+    try:
+        return _Reply.model_validate_json(await _read(reader, _MAX_REPLY))
+    except (EOFError, ConnectionError, ssl.SSLError) as exc:
+        raise LinkDown("refused") from exc
+
+
 async def _exchange(
     address: Address, fingerprint: str, context: ssl.SSLContext, message: Strict, timeout: float
 ) -> tuple[_Reply, str]:
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     async with asyncio.timeout(timeout):
-        async with asyncio.timeout(_CONNECT_S):
-            reader, writer = await asyncio.open_connection(
-                address.host, address.port, ssl=context, ssl_handshake_timeout=_CONNECT_S
-            )
+        try:
+            async with asyncio.timeout(_CONNECT_S):
+                reader, writer = await _open(address, context)
+        except TimeoutError as exc:
+            raise LinkDown("unreachable") from exc
         try:
             der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
             if not der or not hmac.compare_digest(digest(der), fingerprint):
-                raise LinkError("target fingerprint does not match")
+                raise LinkDown("changed", "target fingerprint does not match")
             await _write(writer, message, _MAX_REQUEST)
-            reply = _Reply.model_validate_json(await _read(reader, _MAX_REPLY))
-            return reply, ssl.DER_cert_to_PEM_cert(der)
+            return await _answer(reader), ssl.DER_cert_to_PEM_cert(der)
         finally:
             await _close(writer)
 
 
 class Links:
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, name: str = "") -> None:
         self.store = Store(directory)
+        self.name = name
+        """What this machine calls itself to others."""
+        self.handler: Handler | None = None
+        self.trouble: dict[str, Trouble | None] = {}
+        """How the last call to each machine ended; nothing before the first."""
+        self.waiting: dict[str, float] = {}
+        """Machines that have to approve this one, and until when they can."""
+        self.heard: dict[str, float] = {}
+        """When each dashboard last asked for something."""
         self.server: asyncio.Server | None = None
         self.retry: asyncio.Task[None] | None = None
         self.arriving: dict[asyncio.Task[None], str] = {}
@@ -150,13 +241,17 @@ class Links:
             for key, peer in self.store.read().peers.items()
         ]
 
-    async def connect(self, address: Address, fingerprint: str, name: str, code: str) -> str:
+    async def connect(
+        self, address: Address, fingerprint: str, name: str, code: str, *, replace: bool = False
+    ) -> str:
+        """Ask the target for a link. ``replace``: give up the present one once it is there."""
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-        if fingerprint in self.store.read().peers:
+        if not replace and fingerprint in self.store.read().peers:
             raise LinkError("disconnect the existing target first")
-        identity, pem = self.store.generate()
+        identity, pem = self.store.generate(self.name)
+        old: Peer | None = None
         try:
             reply, certificate = await _exchange(
                 address, fingerprint, context, _Enroll(invite=code, certificate=pem), 10
@@ -164,7 +259,8 @@ class Links:
             if reply.status != 202:
                 raise LinkError(_REJECTED)
             with self.store.edit() as state:
-                if fingerprint in state.peers:
+                old = state.peers.get(fingerprint)
+                if old is not None and not replace:
                     raise LinkError("target already linked")
                 state.peers[fingerprint] = Peer(
                     host=address.host,
@@ -176,7 +272,66 @@ class Links:
         except BaseException:
             self.store.forget_key(identity)
             raise
+        if old is not None:
+            self.store.forget_key(old.identity)
+        self.waiting[fingerprint] = time.time() + _PENDING_S
+        self.trouble[fingerprint] = "waiting"
+        audit("link.pair", peer=fingerprint, result="requested")
         return identity
+
+    def listen(self, address: Address) -> str:
+        """Set where dashboards connect. :meth:`reopen` or a restart applies it."""
+        with self.store.edit() as state:
+            identity = (
+                state.listener.identity if state.listener else self.store.generate(self.name)[0]
+            )
+            state.listener = Listener(host=address.host, port=address.port, identity=identity)
+        return identity
+
+    def invite(self, address: Address) -> Invitation:
+        """``address`` is where the other machine reaches this one."""
+        fingerprint, code = self.store.invite()
+        return Invitation(
+            host=address.host,
+            port=address.port,
+            fingerprint=fingerprint,
+            code=code,
+            name=self.name,
+        )
+
+    def approve(self, fingerprint: str, access: Access) -> None:
+        with self.store.edit() as state:
+            grant = state.grants.get(fingerprint)
+            if not grant or (not grant.access and time.time() >= grant.expires):
+                raise LinkError("no matching dashboard or approval window expired")
+            grant.access = access
+        audit("link.pair", peer=fingerprint, result=access)
+
+    def refuse(self, fingerprint: str) -> None:
+        """Turn a request down. One that was approved in the meantime stays approved."""
+        with self.store.edit() as state:
+            grant = state.grants.get(fingerprint)
+            if grant is None or grant.access:
+                raise LinkError("this dashboard is not waiting for an answer any more")
+            del state.grants[fingerprint]
+        audit("link.pair", peer=fingerprint, result="refused")
+
+    def revoke(self, fingerprint: str) -> None:
+        with self.store.edit() as state:
+            if not state.grants.pop(fingerprint, None):
+                raise LinkError("unknown dashboard")
+        self.heard.pop(fingerprint, None)
+        audit("link.pair", peer=fingerprint, result="revoked")
+
+    def disconnect(self, fingerprint: str) -> None:
+        with self.store.edit() as state:
+            peer = state.peers.pop(fingerprint, None)
+            if not peer:
+                raise LinkError("unknown target")
+        self.store.forget_key(peer.identity)
+        self.trouble.pop(fingerprint, None)
+        self.waiting.pop(fingerprint, None)
+        audit("link.pair", peer=fingerprint, result="disconnected")
 
     async def request(self, peer_id: str, method: str, path: str, body: bytes) -> tuple[int, bytes]:
         scope = operation(method, path)
@@ -206,6 +361,8 @@ class Links:
             if call.cancelled():
                 raise LinkError("shutting down")
             reply = call.result()
+            self.trouble[peer_id] = None
+            self.waiting.pop(peer_id, None)
             if reply.access != peer.access:
                 with suppress(OSError, ValueError), self.store.edit() as state:
                     if state.peers.get(peer_id) == peer:
@@ -214,7 +371,17 @@ class Links:
         except LinkBusy:
             raise
         except (OSError, ValueError, EOFError, OverflowError) as exc:
-            raise LinkError("linked environment unavailable") from exc
+            raise self._down(peer_id, exc) from exc
+
+    def _down(self, peer_id: str, exc: Exception) -> LinkDown:
+        reason: Trouble = "slow" if isinstance(exc, TimeoutError) else "failed"
+        if isinstance(exc, LinkDown):
+            reason = exc.reason
+        if reason == "refused" and time.time() < self.waiting.get(peer_id, 0):
+            reason = "waiting"
+        if peer_id in self.store.read().peers:
+            self.trouble[peer_id] = reason
+        return LinkDown(reason)
 
     async def _send(self, peer_id: str, peer: Peer, scope: str, request: _Request) -> _Reply:
         limit = READ_TIMEOUT_S if scope == "read" else CONTROL_TIMEOUT_S
@@ -235,8 +402,17 @@ class Links:
 
     async def start(self, handler: Handler) -> None:
         """Listen for dashboards. A listener that cannot start is tried again, and stops nothing."""
+        self.handler = handler
         if not await self._listen(handler):
             self.retry = asyncio.create_task(self._keep_trying(handler))
+
+    async def reopen(self) -> bool:
+        """Listen where the state says now. ``False`` if that failed; it is tried again."""
+        if self.handler is None or self.stopping:
+            return False
+        await self.close()
+        await self.start(self.handler)
+        return self.server is not None
 
     async def _keep_trying(self, handler: Handler) -> None:
         while True:
@@ -246,14 +422,14 @@ class Links:
 
     async def _listen(self, handler: Handler) -> bool:
         try:
-            await self._open(handler)
+            await self._bind(handler)
         except (OSError, ValueError) as exc:
             reason = str(exc) if isinstance(exc, OSError) else type(exc).__name__
             _log.warning("no other machine can connect here, trying again: %s", reason)
             return False
         return True
 
-    async def _open(self, handler: Handler) -> None:
+    async def _bind(self, handler: Handler) -> None:
         state = self.store.read()
         if not state.listener:
             return
@@ -300,6 +476,7 @@ class Links:
     async def close(self) -> None:
         if self.retry:
             self.retry.cancel()
+            self.retry = None
         if self.server:
             server, self.server = self.server, None
             server.close()
@@ -370,6 +547,7 @@ class Links:
         if not scope or (scope == "control" and grant.access != "control"):
             audit("link.request", peer=identity, result="forbidden")
             return _Reply(status=403, body='{"error":{"code":"forbidden"}}', access=grant.access)
+        self.heard[identity] = time.time()
         origin = {"peer": identity, "method": request.method, "path": request.path}
         if scope == "control":
             audit("link.request", **origin, result="begun")
@@ -416,14 +594,12 @@ def link(ctx: click.Context, directory: Path | None) -> None:
 def _configured() -> Path:
     path = user_config_dir() / CONFIG_FILENAME
     try:
-        found = load_config(path).api.links_dir
+        found = links_directory(load_config(path), path)
     except (BallastError, ValueError):
         raise click.UsageError(f"cannot read {path}: use --directory") from None
     if found is None:
-        raise click.UsageError(
-            f'add links_dir = "links" to [api] in {path} and restart ballastd, or use --directory'
-        )
-    return Path(found)
+        raise click.UsageError(f"{path} says links = false in [api]: use --directory")
+    return found
 
 
 def _with_links(command: Callable[Concatenate[Links, P], None]) -> Callable[P, None]:
@@ -443,19 +619,21 @@ def _with_links(command: Callable[Concatenate[Links, P], None]) -> Callable[P, N
 @_with_links
 def listen(links: Links, host: str, port: int) -> None:
     """Configure the target's dedicated TLS listener. Restart serve to apply."""
-    with links.store.edit() as state:
-        identity = state.listener.identity if state.listener else links.store.generate()[0]
-        state.listener = Listener(host=host, port=port, identity=identity)
-    click.echo(f"Target fingerprint: {identity}")
+    click.echo(f"Target fingerprint: {links.listen(Address(host=host, port=port))}")
 
 
 @link.command()
+@click.option("--address", help="Where the other machine reaches this one, if not as set here.")
 @_with_links
-def invite(links: Links) -> None:
+def invite(links: Links, address: str | None) -> None:
     """Issue a single-use invitation, replacing any unused one."""
-    identity, code = links.store.invite()
-    click.echo(f"Target fingerprint: {identity}")
-    click.echo(f"Invitation (private, expires in 5 minutes): {code}")
+    listener = links.store.read().listener
+    if listener is None:
+        raise LinkError("configure a link listener first")
+    invitation = links.invite(Address(host=address or listener.host, port=listener.port))
+    click.echo(f"Target fingerprint: {invitation.fingerprint}")
+    click.echo(f"To paste under Machines in a dashboard (private): {invitation.text()}")
+    click.echo(f"Invitation (private, expires in 5 minutes): {invitation.code}")
 
 
 def _invitation() -> str:
@@ -466,6 +644,16 @@ def _invitation() -> str:
     if not code:
         raise click.UsageError("no invitation: type it when asked, or pipe it in")
     return code
+
+
+def why_not_connected(exc: Exception, address: Address) -> str:
+    reason = exc.reason if isinstance(exc, LinkDown) else "refused"
+    if reason in ("not_running", "unreachable"):
+        return (
+            f"Nothing answered at {address.host} port {address.port}. Check that ballastd is "
+            "running there and that both computers are on the same network or VPN."
+        )
+    return str(exc) if reason == "changed" else _REJECTED
 
 
 def _fingerprint(value: str) -> str:
@@ -489,13 +677,8 @@ def connect(links: Links, host: str, port: int, name: str, fingerprint: str) -> 
     links.store.read()
     try:
         identity = asyncio.run(links.connect(address, fingerprint, name, code))
-    except (ConnectionRefusedError, TimeoutError, socket.gaierror):
-        raise LinkError(
-            f"nothing answered at {host} port {port}: is ballastd running there, and was it "
-            "restarted after `ballast link listen`?"
-        ) from None
-    except (EOFError, ConnectionError, ssl.SSLError):
-        raise LinkError(_REJECTED) from None
+    except (LinkDown, TimeoutError, EOFError) as exc:
+        raise LinkError(why_not_connected(exc, address)) from None
     click.echo(f"Dashboard fingerprint: {identity}")
     click.echo("Compare this fingerprint on the target before approving within 5 minutes.")
 
@@ -515,13 +698,9 @@ def pending(links: Links) -> None:
 @_with_links
 def approve(links: Links, fingerprint: str, control: bool) -> None:
     """Grant access after comparing the full dashboard fingerprint out of band."""
-    with links.store.edit() as state:
-        grant = state.grants.get(fingerprint)
-        if not grant or (not grant.access and time.time() >= grant.expires):
-            raise LinkError("no matching dashboard or approval window expired")
-        grant.access = "control" if control else "read"
-    audit("link.pair", peer=fingerprint, result=grant.access)
-    click.echo(f"Granted {grant.access} access to {fingerprint}")
+    access: Access = "control" if control else "read"
+    links.approve(fingerprint, access)
+    click.echo(f"Granted {access} access to {fingerprint}")
 
 
 @link.command("list")
@@ -541,10 +720,7 @@ def list_links(links: Links) -> None:
 @_with_links
 def revoke(links: Links, fingerprint: str) -> None:
     """Revoke a dashboard fingerprint on the target, including pending requests."""
-    with links.store.edit() as state:
-        if not state.grants.pop(fingerprint, None):
-            raise LinkError("unknown dashboard")
-    audit("link.pair", peer=fingerprint, result="revoked")
+    links.revoke(fingerprint)
     click.echo(f"Revoked {fingerprint}")
 
 
@@ -553,10 +729,5 @@ def revoke(links: Links, fingerprint: str) -> None:
 @_with_links
 def disconnect(links: Links, fingerprint: str) -> None:
     """Forget a target and delete this dashboard's private key for it."""
-    with links.store.edit() as state:
-        peer = state.peers.pop(fingerprint, None)
-        if not peer:
-            raise LinkError("unknown target")
-    links.store.forget_key(peer.identity)
-    audit("link.pair", peer=fingerprint, result="disconnected")
+    links.disconnect(fingerprint)
     click.echo(f"Disconnected {fingerprint}")

@@ -14,6 +14,8 @@ __all__ = [
     "Check",
     "Health",
     "Lease",
+    "LinkRequest",
+    "Local",
     "Offline",
     "Pool",
     "Profile",
@@ -144,6 +146,27 @@ class Offline:
     """Why there are no figures. Never holds text that could contain a token."""
 
     reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class LinkRequest:
+    """A dashboard that wants to see this computer. Its name is only what it calls itself."""
+
+    fingerprint: str
+    name: str
+    allowable: bool = True
+    """Not if the daemon has no token: it then lets nobody in."""
+
+
+@dataclass(frozen=True, slots=True)
+class Local:
+    """The daemon of the computer the tray runs on."""
+
+    running: bool
+    startable: bool
+    requests: tuple[LinkRequest, ...] = ()
+    dashboard: str | None = None
+    """Only if the tray shows another daemon."""
 
 
 @dataclass(frozen=True, slots=True)

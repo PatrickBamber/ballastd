@@ -4,7 +4,11 @@
 starts no programs and measures nothing: the names and sizes are invented. It cannot reach
 your real daemon or its workloads. It has a port of its own (17433, on this machine only), a
 temporary state directory that is deleted at the end, no tokens, and it reads no
-configuration. It works on Linux, macOS and Windows.
+configuration. It works on Linux, macOS and Windows. Open `http://127.0.0.1:17433/ui`.
+
+The demo never links machines, so Settings > Machines shows that linking is not available
+there. To show linked machines, use two daemons with the `fake` driver, as in the
+[verification runbook](verify-ballastd.md#9-linked-machines-and-sign-in).
 
 | Pool | Size | From the start | To add |
 | --- | --- | --- | --- |
@@ -39,6 +43,9 @@ configuration. It works on Linux, macOS and Windows.
 `Linux 6.8.0 (x86_64)`. The tokens per second of `llama-3.1-8b` are invented, too, and CPU and
 network are not shown. Neither it nor the tray shows a computer name, user name, path, token or any
 address but `127.0.0.1`.
+
+A browser that opens the page for the first time gets the introduction: five short pictures. It
+makes a good opening. Show it again with **Settings > Show the introduction**.
 
 ## What to show
 

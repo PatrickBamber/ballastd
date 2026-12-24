@@ -230,17 +230,37 @@ MUTATING = [
     ("POST", f"/environments/{'a' * 64}/drain", {}),
     ("DELETE", f"/environments/{'a' * 64}/leases", {"owner": "o"}),
     ("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+    ("POST", "/sign-in", {}),
+    ("POST", "/sign-in/claim", {}),
+    ("POST", "/sign-in/redeem", {}),
+    ("POST", "/sign-in/end", {}),
+    ("POST", "/sign-in/x/approve", {"number": "000000"}),
+    ("DELETE", "/sign-in/x", {}),
+    ("POST", "/links/invitation", {"host": "127.0.0.1", "port": 1}),
+    ("DELETE", "/links/invitation", {}),
+    ("POST", "/links/targets", {"invitation": "x", "name": "x"}),
+    ("DELETE", f"/links/targets/{'a' * 64}", {}),
+    ("POST", f"/links/dashboards/{'a' * 64}/approve", {"access": "read"}),
+    ("POST", f"/links/dashboards/{'a' * 64}/refuse", {}),
+    ("DELETE", f"/links/dashboards/{'a' * 64}", {}),
 ]
 
 
 def test_the_list_above_is_complete(tmp_path: Path) -> None:
-    app = create_app(ServerSettings(config=make_config(tmp_path), driver="fake"))
+    settings = ServerSettings(
+        config=make_config(tmp_path), driver="fake", links_dir=tmp_path / "links"
+    )
+    app = create_app(settings)
     routes = {
         (method, getattr(route, "path", ""))
         for route in app.routes
         for method in getattr(route, "methods", None) or ()
-        if method not in {"GET", "HEAD", "OPTIONS"}
+    } | {
+        (method.upper(), path)
+        for path, methods in app.openapi()["paths"].items()  # also those of included routers
+        for method in methods
     }
+    routes = {(m, p) for m, p in routes if m not in {"GET", "HEAD", "OPTIONS"}}
 
     def matches(path: str, template: str) -> bool:
         a, b = path.split("/"), template.split("/")

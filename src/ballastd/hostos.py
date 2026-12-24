@@ -64,7 +64,7 @@ CLIENT_HINT = (
     "or macOS with --url (or BALLAST_URL)"
 )
 #: Hosts ``ballast service`` can manage.
-SERVICE_PLATFORMS = "Linux (systemd) and macOS (launchd)"
+SERVICE_PLATFORMS = "Linux (systemd), macOS (launchd) and Windows (Task Scheduler)"
 
 PACKAGED_PYTHON_PROBLEM = (
     "the 'process' driver cannot run on the Python of the Microsoft Store: Windows creates the "
