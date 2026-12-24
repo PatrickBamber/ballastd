@@ -1,0 +1,526 @@
+# Reference
+
+Details behind the [README](../README.md). Step-by-step instructions are in
+[SETUP.md](SETUP.md). Run `ballast COMMAND --help` for every option.
+
+- [What it does](#what-it-does)
+- [Command line, HTTP API and MCP](#command-line-http-api-and-mcp)
+- [Finding the daemon and its token](#finding-the-daemon-and-its-token)
+- [Running as a service](#running-as-a-service)
+- [Token file](#token-file)
+- [Reservations and drain](#reservations-and-drain)
+- [Container workloads](#container-workloads)
+- [Readiness](#readiness)
+- [Audit log and state](#audit-log-and-state)
+- [macOS](#macos)
+- [Windows](#windows)
+- [Web GUI](#web-gui)
+- [Idle workloads](#idle-workloads)
+- [Linked machines](#linked-machines)
+- [Memory accounting](#memory-accounting)
+- [Development](#development)
+
+## What it does
+
+- **Models memory pools explicitly.** Unified-memory systems (CPU and accelerators share one
+  pool: Linux and Apple Silicon) and discrete NVIDIA or AMD GPUs with separate VRAM and RAM
+  pools.
+- **Keeps a charge ledger.** Every admitted workload is charged its declared memory until its
+  observed use catches up, so a recently started workload is never forgotten. See
+  [How usage is measured](#how-usage-is-measured).
+- **Leases workloads to owners.** Leases are bound to processes or cgroups and released
+  safely on exit, failure or daemon restart.
+- **Gates startup per memory domain.** A workload starts only once eviction has actually
+  freed the memory it needs.
+- **Guards against thrashing.** On Linux, memory pressure (PSI) and refault signals can block
+  new admissions before the kernel kills something.
+
+## Command line, HTTP API and MCP
+
+- **CLI** `ballast` (also installed as `ballastd`): `serve`, `demo`, `status`, `plan`, `run`,
+  `lease acquire|renew|release|list`, `reserve`, `reservations`, `drain`, `optimise`,
+  `init --detect`, `doctor`, `calibrate`, `config check`, `state check`,
+  `service install|uninstall|start|stop|status|print`, `link`, `tray`, `mcp`, `mcp config`.
+  Most commands accept `--json`.
+- **HTTP API** on `127.0.0.1:7433`, with an optional Unix socket (not on Windows). Binding any
+  other address requires bearer tokens. Every method but `GET`, `HEAD` and `OPTIONS` is
+  refused with 403 when its `Origin` is a foreign web page. Pages from loopback hosts are not
+  foreign. With tokens, neither are the daemon's own address and `allowed_origins`; the token
+  is still required. Without tokens a non-loopback `Host` over TCP is refused too.
+- **MCP**: `ballast mcp --transport stdio` (a proxy to the daemon), or streamable HTTP served
+  by the daemon at `/mcp`. Tools: `get_status`, `plan_workload`, `acquire_lease`,
+  `release_lease`, `doctor`, `list_reservations`, `reserve_memory`, `renew_reservation`,
+  `release_reservation`, `drain`. `ballast mcp config --client claude-code|codex|cursor|generic
+  [--transport stdio|streamable-http]` prints a client entry. It refers to `BALLASTD_TOKEN`
+  (change with `--token-env`) and never contains the secret.
+
+```sh
+ballast serve --config ballastd.toml          # foreground, instead of the service
+ballast run my-model -- ./my-agent --task x   # lease held for the command's lifetime
+ballast lease acquire my-model --ttl never    # standing lease; waits until ready
+ballast lease list && ballast lease release lease-…   # owner defaults to cli-<user>
+ballast reserve 12GiB -- ./render.sh          # memory held for an unmanaged command
+ballast drain                                  # release everything (verified)
+```
+
+The authenticated `GET /doctor` endpoint and MCP `doctor` tool inspect the daemon's host.
+`ballast doctor` checks the host you run it on.
+
+## Finding the daemon and its token
+
+The first match wins.
+
+| | Order |
+| --- | --- |
+| Address | `--uds`/`--url`, then `BALLAST_UDS`/`BALLAST_URL`, then `[api]` `host`/`port` of `~/.config/ballastd/ballastd.toml` (`$XDG_CONFIG_HOME` respected; a wildcard bind maps to loopback), then `http://127.0.0.1:7433` |
+| Token | `--token`, then `BALLAST_TOKEN`/`BALLASTD_TOKEN`, then `BALLASTD_READ_TOKEN` or `BALLASTD_MUTATE_TOKEN` (read commands try read first; changing commands use mutate), then the same names in `~/.config/ballastd/ballastd.env` |
+
+The token file is used only when the address is that local daemon (from its `ballastd.toml`
+or the default). An explicit `--url`, `--uds`, `BALLAST_URL` or `BALLAST_UDS` never receives
+its tokens. `ballast mcp` resolves the same way; `--token-env` wins when set, and if you name
+your own variable and it is empty, an explicit address gets no other variable's token. The
+file is read with the same checks as `serve --env-file`. An insecure file is ignored with a
+warning. No token value is ever printed.
+
+## Running as a service
+
+`ballast service install` writes one definition and starts it.
+
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Manager | systemd user unit | launchd LaunchAgent | Task Scheduler task `ballastd` |
+| Definition | `~/.config/systemd/user/ballastd.service` | `~/Library/LaunchAgents/dev.ballastd.daemon.plist` | `~/.config/ballastd/ballastd.task.xml` |
+| Comes back | `Restart=always` | `KeepAlive` | The task starts at logon and looks every minute; a supervisor restarts the daemon after 2 seconds, then up to 60 |
+| Log | `journalctl --user -u ballastd` | `~/Library/Logs/ballastd/ballastd.out.log` and `ballastd.err.log` | `%USERPROFILE%\AppData\Local\ballastd\ballastd.log`, rotated at 5 MiB to `ballastd.log.1` |
+| Workloads when the daemon stops | Keep running, adopted at the next start | Keep running | End with the daemon |
+
+- `--dry-run` and `ballast service print` show what would be written, without writing.
+  `install` does not overwrite a unit or task that `ballast` did not make unless you pass
+  `--force`.
+- `ballast service start|stop|status` control it. `status` exits 1 if it is not running.
+  `stop` lasts until `start` or your next login, except on Windows, where the task stays off
+  until `start`.
+- `--scope user` (default) needs no root. `--scope system` (Linux and macOS only) writes a
+  system service and must run as root.
+- **Linux.** To keep a user service after you log out, run `loginctl enable-linger $USER`;
+  `install` prints this hint. With `cgroup_parent = "auto"` (which `init --detect` sets when
+  systemd user delegation is available), the unit's `Delegate=yes` and
+  `DelegateSubgroup=supervisor` let the daemon run in `<unit cgroup>/supervisor` and create
+  workload scopes in `<unit cgroup>/workloads` without root. `DelegateSubgroup=` needs
+  systemd 254; older versions ignore it and the daemon moves itself, if it is alone in its
+  cgroup. If `auto` cannot be resolved, `serve` exits 2 before it binds. `ballast doctor`
+  checks this.
+- **Windows.** The task runs as your user and needs no administrator. It starts the daemon
+  with `pythonw.exe`, so there is no window. `--host` and `--port` are not accepted: set them
+  under `[api]`. `uninstall --drain` is not supported: run `ballast drain --close`, then
+  `ballast service uninstall`.
+- **Uninstall.** `uninstall` removes only what `ballast` made. On Linux and macOS workloads
+  keep running unless you use `uninstall --drain`, which first calls the running daemon's
+  `POST /drain`. If the drain fails, nothing is removed unless you pass `--force`. It asks
+  only the daemon that this service runs, whatever `BALLAST_URL` says.
+- `install` drops a `--host`/`--port` that equals the config's value, and keeps one that
+  differs with a note, because local clients read the config to find the daemon.
+
+## Token file
+
+Tokens go in `~/.config/ballastd/ballastd.env` (on Windows
+`%USERPROFILE%\.config\ballastd\ballastd.env`), for example `BALLASTD_MUTATE_TOKEN=...`.
+Another file can be named with `--env-file`. The service then does not start without it, and
+installing again keeps it. Tokens are never written into a unit, plist or task. Linux uses
+`EnvironmentFile=`; macOS and Windows pass `serve --env-file PATH`, and `install` checks the
+file, its tokens and bind safety first.
+
+`serve --env-file` accepts a regular file (not a symlink) of at most 64 KiB, owned by the
+daemon's user with mode 0600 or stricter. On Windows only you, `SYSTEM` and the
+administrators may be able to open it. Syntax: `KEY=VALUE` lines, blank lines and `#`
+comments, an optional `export ` prefix and one optional pair of matching quotes; no escapes,
+no `$` expansion, no whitespace in values. Only `BALLASTD_READ_TOKEN` and
+`BALLASTD_MUTATE_TOKEN` (or the names given by `--read-token-env`/`--mutate-token-env`) are
+allowed, each once. A variable set both in the environment and in the file is an error.
+Values are never passed to workloads or logged.
+
+Each token is at least 16 characters. Several, separated by commas, are accepted per scope.
+`mutate` includes `read`.
+
+## Reservations and drain
+
+`ballast reserve 12GiB [--pool P] [--ttl S] [--label L] [--no-evict] -- CMD...` holds memory
+while CMD runs, for work ballastd does not launch. `BALLAST_RESERVATION_ID` is exported to
+CMD, the reservation is renewed in the background (every TTL/3 by default) and released on
+exit or SIGINT/SIGTERM. CMD's exit status is forwarded. Without CMD it is held until
+signalled.
+
+- A reservation counts against headroom for plans, leases and other reservations. It can
+  evict lower-priority evictable workloads (verified), never `evictable = false` ones or the
+  safety floor.
+- It survives daemon restarts and expires after its TTL unless renewed.
+- On Linux with a systemd user manager, CMD runs in its own transient scope and the
+  reservation is *attributed* to it: only what CMD does not use yet stays held, so its memory
+  is not counted twice. `--no-scope` (or `BALLAST_SCOPE=0`) turns this off.
+- For a job that already runs, use `--cgroup PATH` (Linux) or `--pid PID` (that one process,
+  without its children; the daemon's user must be able to read it). A container started by
+  CMD runs in Docker's cgroup, so `ballast reserve … -- docker run …` needs `--cgroup`.
+- Without a target, or when it cannot be measured, the reservation is `unattributed` and held
+  in full. See [Reservations and headroom](#reservations-and-headroom).
+- HTTP: `GET|POST /reservations` (optional `cgroup` or `pid`, plus `boot_id`),
+  `POST /reservations/{id}/attribution`, `POST /reservations/{id}/renew`,
+  `DELETE /reservations/{id}`.
+
+`ballast drain [--close]` (`POST /drain`) releases all reservations and stops all leased
+workloads with verified release. It reports anything it could not release and exits 1.
+`--close` keeps refusing new work (and `/ready` says so) until restart, but only after a
+clean drain. Over HTTP, a daemon whose process ID is not the `expected_pid` in the body
+refuses, and `GET /health?pid=N` tells whether `N` is its process ID (`pid_matches`).
+
+## Container workloads
+
+Linux only. Under the `process` driver a workload may set `driver = "docker"`. Its
+`launch.argv` is `[image, *command]` and `launch.docker_args` holds `docker run` options.
+ballastd runs it as `ballastd-<workload id>`, labelled `ballastd.workload_id`, measures it by
+the container's own cgroup plus unified-memory GPU allocations, stops it with the image's
+stop signal, kills it after `stop_grace_s`, and removes it once release is verified.
+`docker_args` may not set `--name`, `-d`/`--detach`, `--rm`, `--restart`, `--cgroup-parent`,
+`--label-file` or `ballastd.*` labels. The daemon's user needs access to the Docker socket.
+Pull images first: `docker run`, including a pull, is limited to 15 minutes.
+
+```toml
+[[workloads]]
+name = "vllm"
+driver = "docker"
+charges = { host = "38GiB" }
+[workloads.launch]
+argv = ["vllm/vllm-openai:latest", "--model", "/models/m"]
+docker_args = ["--gpus", "all", "--ipc=host", "-p", "127.0.0.1:8000:8000", "-v", "/models:/models:ro"]
+```
+
+## Readiness
+
+A workload with `[workloads.readiness]` stays `starting` (holding its full charge and the
+pool's startup slot; `ballast status` shows the last probe result) until the probe passes. If
+the process exits or `startup_timeout_s` passes first, it is stopped with verified release
+and the request fails (HTTP 502 `start_failed`, CLI exit 6). Probes are a loopback `http://`
+GET (2xx by default, `status_min`/`status_max`) or a TCP connect, never a command.
+`POST /leases` answers only once the workload runs; `lease acquire` and `run` wait as long as
+the profile allows unless you pass `--timeout`. A daemon restart during a slow start keeps
+probing.
+
+```toml
+[[workloads]]
+name = "vllm"
+startup_timeout_s = 600
+[workloads.readiness]
+kind = "http"                      # or: kind = "tcp", port = 8000
+url = "http://127.0.0.1:8000/v1/models"
+interval_s = 2.0                   # defaults: 2.0 / 2.0, status 200..299
+timeout_s = 2.0
+```
+
+## Audit log and state
+
+`ballast serve` writes one INFO line per decision to stderr, for example
+`ballastd.audit event=workload.ready workload_id=vllm-3f2a spec=vllm owner=cli-me
+charge=unified:40802189312 elapsed_s=174.8`. Events cover `lease.*`, `reservation.*`,
+`eviction`, `workload.*`, `drain.*` and linked machines (`link.*`). `reservation.*` lines
+also carry `attribution` and the pool's figures. Tokens are never logged.
+`--no-audit-log` turns it off.
+
+The daemon holds an exclusive lock in `state_dir`. Keep its `launch-context` file with the
+database. Recovery uses the recorded driver and cgroup parent to find workloads interrupted
+during launch, so drain leases before you change either.
+
+## macOS
+
+The daemon launches, measures and stops native workloads with `driver = "process"`, which
+`ballast init --detect` sets. Apple Silicon is one pool shared by CPU and GPU. It differs
+from Linux:
+
+- **Containment** is a process group, not a cgroup. A stop sends SIGTERM, then SIGKILL after
+  the grace period, and is reported only once no member is left. A process that starts its own
+  session or group (`setsid`, `setpgid`) leaves the workload: it is neither measured nor
+  stopped.
+- **Usage** is the resident memory of the group's largest process, not the sum, because
+  forked processes share pages. The rest of the charge stays held, as does Metal memory
+  missing from resident memory. A workload of many processes is held close to its full
+  charge.
+- **Availability** is estimated from `vm_stat`, so keep a generous `floor_bytes`.
+- **Orphans after a restart:** if a main process exits while the daemon is down and leaves
+  children, macOS cannot prove the group is still the workload's. The daemon warns, never
+  signals it, and holds the charge until the group is gone. Stop such processes yourself.
+- No PSI thrash guard, no `--cgroup`, no Docker workloads, no `demo` driver and no
+  `calibrate`. With several `--pid` reservations only the largest process is credited.
+  (`ballast demo` itself works on macOS.)
+
+`driver = "fake"` admits and tracks leases without launching anything. Verified on real
+hardware: the launchd service and the `process` driver on a MacBook Pro (M2 Pro) with macOS
+27.2.1. CI covers the macOS code with canned `sysctl`/`vm_stat` output.
+
+## Windows
+
+The daemon runs natively with the `process` driver. It was verified on Windows 11 with an
+AMD Radeon RX 9070 XT on standard Python. NVIDIA and Intel cards, and the Task Scheduler
+service, are tested in CI against simulated Windows calls.
+
+- Every workload runs in its own Job Object, assigned before its first instruction. A stop
+  sends Ctrl+Break, then ends the job with all descendants after the grace period.
+- **Use a Python from python.org or uv, not the Microsoft Store's.** Windows creates the
+  children of the Store's Python outside Job Objects, so they could not be contained.
+  `ballast serve` refuses the `process` driver there and `ballast doctor` fails. Client
+  commands and the `fake` driver work.
+- Use such a Python for workloads too. A packaged program cannot be a workload itself. If a
+  workload starts one, ballastd looks for it and puts it into the job. If Windows refuses, or
+  the child or its parent ends before it can be identified, the daemon logs an error and
+  keeps the workload counted as running, with its memory charged, until ballastd restarts.
+  End what is left yourself before you restart. A child that starts a process and ends between
+  two sweeps is not noticed.
+- **Workloads end when the daemon exits**, also when it crashes.
+- RAM comes from `GlobalMemoryStatusEx`. VRAM of AMD, NVIDIA and Intel cards comes from the
+  registry and performance counters, in total and per process. Integrated GPUs get no VRAM
+  pool. If the use of two cards cannot be told apart, nothing is admitted.
+- Commands are argument lists, so `.bat` and `.cmd` files are refused. Name the real program.
+- Workloads get a small set of Windows variables plus the profile's `env`, never the tokens.
+- Not available: Docker workloads, the `demo` driver, `calibrate`, Unix sockets and the PSI
+  guard.
+- The daemon does not check who may write `state_dir`, `ballastd.toml` or its own program
+  files. Keep them where no other account can write.
+- Some tools give other accounts access to a whole user profile. Then the token file and
+  `links_dir` are refused. Lock the configuration directory in PowerShell:
+
+  ```powershell
+  icacls "$HOME\.config\ballastd" /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+  ```
+
+  That protects this directory only, not the program files.
+
+## Web GUI
+
+Open `http://127.0.0.1:7433/ui` (or the daemon's address plus `/ui`). The page is static and
+part of the package: it loads nothing from other hosts, and refreshes every 3 seconds while
+its tab is visible.
+
+- The header names the daemon and its total capacity. Set `display_name = "studio"` under
+  `[daemon]` to override the hostname. Anyone with status access can see it.
+- **Top:** headroom of all pools, running workloads, health, and tokens per second if a
+  server reports them.
+- **Memory pools:** free memory, what takes the rest, and how that went since you opened the
+  page (up to 5 minutes, kept in the page only).
+- **Workloads:** a card each, with state, share of the pool and controls. **Who uses what**
+  draws owners, workloads, pools and dependencies.
+- **Details:** click a card (or press Enter). A drawer shows reserved, current and highest
+  memory, use, owner, run time, events, dependencies, command and server figures. History is
+  kept in memory (half an hour, 32 events) and starts again when ballastd restarts. What looks
+  like a secret in a command is shown as `[hidden]`.
+- **Live figures** are real or absent. Host CPU and network are shown on Linux. A workload
+  shows what its model server reports, if you say where:
+
+  ```toml
+  [[workloads]]
+  name = "vllm"
+  description = "Chat model for the coding agent"   # optional: shown on its card
+  depends_on = ["embeddings"]       # optional: a line in the graph, and a warning
+  [workloads.metrics]
+  kind = "vllm"                     # tokens/s, requests, KV cache; or "ollama": loaded models
+  url = "http://127.0.0.1:8000"     # loopback only, without /metrics
+  ```
+
+  If the server wants a key on `/metrics`, add `api_key_env = "VLLM_API_KEY"`, a variable in
+  the daemon's environment. It is sent to that address only. Do not put it into
+  `ballastd.env`, which may hold only ballastd's tokens: with systemd, add a second
+  `EnvironmentFile=` with `systemctl --user edit ballastd`. `depends_on` is information only.
+- **From another machine** it works at the daemon's address if tokens are set. Behind a
+  reverse proxy that changes the `Host` header, add the address in your browser:
+
+  ```toml
+  [api]
+  allowed_origins = ["https://ballast.example"]
+  ```
+- **Tokens.** Without tokens the page works at once. With them it asks for one and keeps it in
+  `sessionStorage`, so it is forgotten when you close the tab or press **Clear Token**. A read
+  token shows everything, with controls off. Click **Read only** or use **Settings > Unlock
+  full control** and paste one token from `BALLASTD_MUTATE_TOKEN`.
+- **Signing in from the tray.** "Open dashboard" opens the page with a one-time sign-in ID.
+  The page shows a six-digit number and the tray shows the same one. Confirm in the tray. The
+  browser then has the tray's rights for up to 12 hours, or until the daemon restarts. The ID
+  is not a secret; no token goes into the address. It needs a tray that has a token.
+- **Start workload** plans first and lists what would have to stop. Only those can be stopped
+  (`approved_victims`): if others are needed by then, the daemon refuses and the page asks
+  again. The lease is held by `web-ui`.
+- An action belongs to the token it was started with. A request already sent still completes.
+- **Stop (graceful)** releases the lease for its holder. **Evict (free memory now)** stops it
+  as the operator, whoever holds it, even with `evictable = false`. Both ask first, as do
+  **Release** and **Drain**.
+- **About & settings** has the version, build, links, refresh setting and Machines.
+- **Admission bound** is `admissible_bytes` and **Reservation debt (held)** is
+  `reservation_debt_bytes`; see [Headroom telemetry](#headroom-telemetry). Free memory is
+  rounded down.
+
+## Idle workloads
+
+`ballast optimise` frees the memory of workloads that nobody uses. It shows a plan and asks:
+
+```text
+$ ballast optimise
+evict chat-3f2a (held by team-a, idle for 47 min): frees 20.00GiB of unified
+keep  code-91bc: in use
+keep  tts-07de: not known to be idle: its server reports no requests and tokens
+Evict these now? [y/N]:
+```
+
+`--dry-run` only shows the plan, `--yes` does not ask. Right before a workload is stopped its
+server is asked again, and one that was used since the plan is skipped.
+
+An idle workload is offered even if somebody holds its lease. Two kinds stay:
+
+- **Recently active:** used at least 3 times within the last hour.
+- **Pinned** with `reclaim_idle = false`. It may still be evicted to make room for another
+  workload; `evictable = false` prevents both.
+
+`optimise_policy = "off"` in `[daemon]` turns Optimise off.
+
+```toml
+[policies.chat]
+reclaim_idle = false                # pinned: never offered. Default: true
+idle_after_s = 1800                 # default: `idle_after_s` in [daemon], 900 seconds
+recent_uses = 3                     # this many uses ...
+recent_within_s = 3600              # ... within this time: recently active. 0 uses: never
+
+[[workloads]]
+name = "chat"
+# ... charges, launch and so on
+[workloads.metrics]                 # right below its workload; without it, its use is not known
+kind = "vllm"
+url = "http://127.0.0.1:8000"
+```
+
+Only vLLM reports enough to prove that nothing runs. Ollama and all others are "not known"
+and stay. Check that `url` is this workload's own server. More:
+[decision record](decisions/0004-optimise.md).
+
+## Linked machines
+
+Setup is in [SETUP.md](SETUP.md#8-link-your-machines). Design:
+[decision record](decisions/0008-linked-environments.md).
+
+- Needs the extra `ballastd[links]` on both machines.
+- A link has one direction. For the other way round, pair again.
+- Keys and grants are in `links_dir`, by default `links` next to `ballastd.toml`, readable by
+  you only. `links = false` under `[api]` turns linking off. The demo never links.
+- The link listener is the one listener that may leave loopback without tokens: mutual TLS
+  takes their place. It hears an unapproved client only while an invitation is open.
+- A linked dashboard can do only a fixed list of operations. What it may do is the lesser of
+  its own token and the grant on the target, which is checked on every request. No ballastd
+  token goes to another machine, and a link does not reach further than one machine.
+- Revoking applies to every later request. A change already begun runs to its end.
+- If a reply to a change is lost, the dashboard says the outcome is unknown and does not try
+  again.
+- **Where should it run?** Give the same `placement_group` to profiles that do the same job on
+  different machines. Before a start, the dashboard compares them: a copy already running,
+  what would have to stop, and how much memory stays free. It recommends one, and you choose
+  and confirm. Nothing is moved or placed automatically.
+
+  ```toml
+  [[workloads]]
+  name = "chat"
+  placement_group = "chat-8b"
+  # placement_targets = ["<fingerprint>"]   # optional: only these other machines. [] = never elsewhere
+  ```
+
+## Memory accounting
+
+### How usage is measured
+
+This table is for Linux. See [macOS](#macos) and [Windows](#windows) for theirs.
+
+| Memory | Source |
+| --- | --- |
+| Host memory of a workload | Its cgroup's working set, `max(0, memory.current - inactive_file)`. Shared memory (`shmem`, `/dev/shm`, CUDA IPC) counts as used. If `memory.stat` cannot be read, all of `memory.current` counts |
+| GPU memory on unified-memory NVIDIA GPUs (GB10) | NVML's per-process figure for every process in the workload's cgroup, added to the working set. `cudaMalloc` takes system RAM there but charges it to no cgroup |
+| VRAM of discrete NVIDIA GPUs | NVML's per-process figure, in the GPU's own pool |
+| VRAM of AMD GPUs | DRM fdinfo (`/proc/<pid>/fdinfo`, Linux 5.19 or later) of every process in the cgroup. Each DRM client counts once. `amd-smi process --json` is the fallback |
+| GTT of AMD GPUs | The same sources, in the host pool. GTT may include pinned memory the cgroup is already charged for, so the larger of GTT and working set counts, never their sum |
+
+Docker containers and native processes are measured the same way. What cannot be measured is
+never assumed to be free: if NVML is missing or reports `[N/A]` on a unified-memory host, the
+daemon warns and keeps that part of the charge held. On a discrete NVIDIA GPU the sweep fails
+instead.
+
+### AMD GPUs
+
+> **Not yet verified on hardware.** Per-process attribution on Linux AMD GPUs (DRM fdinfo and
+> the `amd-smi` fallback) is tested only with unit tests and synthetic fixtures. It still
+> awaits a real Linux AMD host
+> ([checklist](verify-ballastd.md#8-amd-gpus-pending-hardware-verification)).
+
+AMD memory that cannot be measured never fails a sweep. The daemon warns and that part of the
+charge stays held:
+
+- Reading fdinfo needs ptrace access, usually the same user. Containers running as root are
+  typically unreadable to a user-level daemon.
+- `amd-smi` runs as the daemon's user, so it often cannot read them either. It also adds up
+  duplicated descriptors. Its figures are capped at what the card has in use beyond what
+  fdinfo accounts for, and within one workload only the largest counts. If it is missing,
+  fails, takes over 3 s or does not know the processes, it is not tried again for 60 s.
+- Buffers shared between DRM clients are not credited on kernels that report them
+  (`drm-shared-vram`). Figures that add up to more than the card has in use are dropped.
+
+A sweep cannot read everything at one instant. GPU memory on a unified-memory host therefore
+counts only as far as a process held it both before and after host memory was read, and
+available memory is the lower of a reading before and one after.
+
+*Active* page cache counts as used. A workload that rereads its model files may look larger
+than its own memory. That can only lower headroom.
+
+`ballast calibrate --cgroup PATH` (Linux) samples the same figure and recommends a charge from
+its peak. Run it under the workload's heaviest load. AMD VRAM and GTT are not part of its
+recommendation.
+
+### Headroom telemetry
+
+Each pool in `GET /status` and `ballast status --json` reports:
+
+| Field | Meaning |
+| --- | --- |
+| `capacity_bytes` | Physical size of the pool |
+| `observed_available_bytes` | Free memory at the last sweep |
+| `debt_bytes` | What running workloads were charged but do not use yet |
+| `observed_headroom_bytes` | `observed_available + release_credit - debt`: what is left before reservations. Telemetry only |
+| `reserved_bytes` | Nominal size of all active reservations |
+| `reservation_debt_bytes` | The part of `reserved_bytes` still held |
+| `unattributed_reserved_bytes` | The part of `reserved_bytes` whose use cannot be measured |
+| `headroom_bytes` | `observed_headroom - reservation_debt`: what every admission decision uses |
+| `admissible_bytes` | `headroom - floor`: the largest new charge that fits without eviction |
+
+`GET /status` also reports `last_sweep_at`, `last_sweep_age_s`, `last_sweep_error` and
+`sweep_stale`. When the last sweep failed or is too old, `ballast status` prints
+`SWEEP FAILING` or `SWEEP STALE`; the figures are then those of the last good sweep.
+
+### Reservations and headroom
+
+An attributed reservation holds `max(0, reserved - usage)`, measured on every sweep. For
+`--pid`, usage is the process's proportional share of its anonymous memory (`Pss_Anon`) plus
+its GPU memory. When a 12 GiB reservation's job has allocated 10 GiB, 2 GiB stay held.
+
+An unattributed reservation is held in full, so memory its job allocates is counted twice.
+This is deliberate: assuming the job had finished allocating could admit work that runs the
+machine out of memory. `ballast status` then adds `observed_headroom=` and a note.
+
+A target can be named once and must not overlap a workload or another reservation. If an
+overlap appears later, or the target cannot be read, the reservation is held in full. A target
+is one particular cgroup (by inode) or process (by start time).
+
+## Development
+
+Python 3.11 or later.
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+
+.venv/bin/pytest                 # unit, property and real-daemon end-to-end tests
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
+.venv/bin/mypy                   # strict
+python3 scripts/check_release_package.py   # build, inspect and test-install (needs uv)
+```
+
+Set `HYPOTHESIS_PROFILE=ci` for a longer property-test run. The source layout is in
+[AGENTS.md](../AGENTS.md#layout-srcballastd).

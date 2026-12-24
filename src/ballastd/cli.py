@@ -60,7 +60,13 @@ from ballastd.client import (
     quote_segment,
 )
 from ballastd.clientconf import Role, resolve_connection, without_other_daemon
-from ballastd.config import DaemonConfig, DriverKind, load_config, windows_problem
+from ballastd.config import (
+    DaemonConfig,
+    DriverKind,
+    links_directory,
+    load_config,
+    windows_problem,
+)
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
 from ballastd.hostsetup import detected_config, render_config
@@ -431,6 +437,7 @@ def serve(
             port=cfg.api.port if port is None else port,
             uds=socket_path,
             tcp=not no_tcp,
+            links_dir=links_directory(cfg, config_path),
         )
         app = create_app(settings)
     except (ConfigError, PlatformUnsupportedError) as exc:
@@ -2020,6 +2027,7 @@ def tray(
         return
     from ballastd.tray.app import TrayApp  # noqa: PLC0415
     from ballastd.tray.desktop import DesktopUnavailable, open_desktop  # noqa: PLC0415
+    from ballastd.tray.local import find_local  # noqa: PLC0415
     from ballastd.tray.session import connect  # noqa: PLC0415
 
     warned: set[str] = set()
@@ -2037,7 +2045,9 @@ def tray(
         _fail(EXIT_INVALID, "invalid_argument", str(exc))
     except DesktopUnavailable as exc:
         _fail(EXIT_INVALID, "tray_unavailable", str(exc))
-    TrayApp(desktop, dial, interval_s=interval).run()
+    named = url is not None or uds is not None
+    here = (lambda: None) if named else find_local
+    TrayApp(desktop, dial, find_local=here, interval_s=interval).run()
 
 
 def _is_given(ctx: click.Context, name: str) -> bool:
@@ -2121,24 +2131,11 @@ _SCOPE = click.option(
 _PLATFORM = click.option(
     "--platform",
     "platform_name",
-    type=click.Choice(["auto", "systemd", "launchd"]),
+    type=click.Choice(["auto", "systemd", "launchd", "taskscheduler"]),
     default="auto",
     show_default=True,
-    help="Service manager (auto: systemd on Linux, launchd on macOS).",
+    help="Service manager (auto: systemd, launchd or, on Windows, taskscheduler).",
 )
-
-
-def _require_service_host(as_json: bool = False) -> None:
-    """`ballast service` manages systemd/launchd; say so plainly on Windows."""
-    if hostos.is_windows():
-        _fail(
-            EXIT_INVALID,
-            "platform_unsupported",
-            f"`ballast service` manages {hostos.SERVICE_PLATFORMS} services; local service "
-            "management is not supported on Windows. Run the daemon on a Linux host and use "
-            "this one as a client: point ballast at it with --url (or BALLAST_URL)",
-            as_json=as_json,
-        )
 
 
 def _service_fail(exc: Exception, as_json: bool) -> NoReturn:
@@ -2206,6 +2203,7 @@ def _service_spec(
         has_dot_components,
         installed_env_file,
         resolve_executable,
+        resolve_windowless_python,
         service_paths,
     )
     from ballastd.service import resolve_platform as pick  # noqa: PLC0415
@@ -2225,10 +2223,11 @@ def _service_spec(
         tokens = installed
     elif platform == "systemd" or not _is_missing(paths.env_file):
         tokens = TokenFile(paths.env_file, required=False)
+    program = resolve_executable if platform != "taskscheduler" else resolve_windowless_python
     spec = ServiceSpec(
         platform=platform,
         scope=scope,  # type: ignore[arg-type]
-        executable=resolve_executable(executable),
+        executable=program(executable),
         config=config,
         env_file=tokens.path if tokens else None,
         env_file_required=tokens is not None and tokens.required,
@@ -2308,7 +2307,10 @@ def _service_options(func: _F) -> _F:
 
 @main.group()
 def service() -> None:
-    """Run the daemon as a systemd (Linux) or launchd (macOS) service."""
+    """Run the daemon as a service that comes back by itself.
+
+    systemd on Linux, launchd on macOS, the Task Scheduler on Windows.
+    """
 
 
 @service.command("print")
@@ -2325,7 +2327,6 @@ def service_print(
     """Print the unit file / plist that `install` would write (touches nothing)."""
     from ballastd.service import ServiceError, render  # noqa: PLC0415
 
-    _require_service_host()
     try:
         spec, _ = _service_spec(platform_name, scope, config_path, host, port, executable, env_file)
         if spec.config.is_file():
@@ -2335,7 +2336,30 @@ def service_print(
         data = render(spec)
     except (ServiceError, PlatformUnsupportedError) as exc:
         _service_fail(exc, False)
-    click.echo(data.decode("utf-8"), nl=False)
+    click.echo(data.decode("utf-16" if spec.platform == "taskscheduler" else "utf-8"), nl=False)
+
+
+def _with_tokens(spec: Any, path: Path, *, dry_run: bool) -> tuple[Any, str]:
+    """The service with a token file, which is made if there is none. No token is shown."""
+    import dataclasses  # noqa: PLC0415
+
+    from ballastd.envfile import (  # noqa: PLC0415
+        TOKEN_ENV_DEFAULTS,
+        EnvFileError,
+        create_env_file,
+        read_env_file,
+    )
+
+    if dry_run:
+        found = not _is_missing(path)
+        note = f"would keep the token file {path}" if found else f"would make {path}"
+    elif create_env_file(path):
+        note = f"made two tokens in {path}: keep that file private"
+    elif not read_env_file(path, TOKEN_ENV_DEFAULTS):
+        raise EnvFileError(f"{path} is there already but holds no token: delete it and try again")
+    else:
+        note = f"kept the token file that was there: {path}"
+    return dataclasses.replace(spec, env_file=path, env_file_required=True), note
 
 
 @service.command("install")
@@ -2344,6 +2368,11 @@ def service_print(
 @click.option("--start/--no-start", default=True, show_default=True, help="(Re)start it now.")
 @click.option("--dry-run", is_flag=True, help="Show what would be written and run; change nothing.")
 @click.option("--force", is_flag=True, help="Replace a unit file not generated by ballast.")
+@click.option(
+    "--create-tokens",
+    is_flag=True,
+    help="First make the token file with two random tokens, unless there is one. Never shown.",
+)
 @json_option
 def service_install(
     scope: str,
@@ -2357,6 +2386,7 @@ def service_install(
     start: bool,
     dry_run: bool,
     force: bool,
+    create_tokens: bool,
     as_json: bool,
 ) -> None:
     """Install (or update) and start the ballastd service.
@@ -2368,7 +2398,6 @@ def service_install(
 
     from ballastd import service as svc  # noqa: PLC0415
 
-    _require_service_host(as_json)
     try:
         spec, paths = _service_spec(
             platform_name, scope, config_path, host, port, executable, env_file, enable=enable
@@ -2394,6 +2423,12 @@ def service_install(
             f"{spec.config} does not exist; create it with: ballast init --detect -o {spec.config}",
             as_json=as_json,
         )
+    if create_tokens:
+        try:
+            spec, note = _with_tokens(spec, spec.env_file or paths.env_file, dry_run=dry_run)
+        except (BallastError, OSError) as exc:
+            _service_fail(exc, as_json)
+        notes.append(note)
     try:
         user_name: str | None = getpass.getuser()
     except (KeyError, OSError):
@@ -2487,7 +2522,6 @@ def service_uninstall(
     """
     from ballastd import service as svc  # noqa: PLC0415
 
-    _require_service_host(as_json)
     drained: dict[str, Any] | None = None
     notes: list[str] = []
     try:
@@ -2497,6 +2531,11 @@ def service_uninstall(
             notes.append("would drain the daemon first (POST /drain) and stop on failure")
         elif drain_first and not (path.exists() or path.is_symlink()):
             notes.append("not installed: nothing to drain")
+        elif drain_first and platform == "taskscheduler":
+            raise svc.ServiceError(
+                "on Windows run `ballast drain --close` first, then uninstall without --drain",
+                invalid=True,
+            )
         elif drain_first:
             svc.uninstall_preflight(platform, scope, path)  # type: ignore[arg-type]
             pid: int | None = None
@@ -2549,7 +2588,6 @@ def service_status(scope: str, platform_name: str, as_json: bool) -> None:
     """Is the service installed and running? Exits 1 if not running."""
     from ballastd import service as svc  # noqa: PLC0415
 
-    _require_service_host(as_json)
     try:
         platform = svc.resolve_platform(platform_name)
         path = svc.service_paths(platform, scope).unit  # type: ignore[arg-type]
@@ -2559,6 +2597,51 @@ def service_status(scope: str, platform_name: str, as_json: bool) -> None:
     _emit(as_json, report.to_json(), lambda: _human_service(report.to_json()))
     if not report.state.get("running"):
         raise SystemExit(EXIT_FAILED)
+
+
+def _switch_service(change: str, scope: str, platform_name: str, as_json: bool) -> None:
+    from ballastd import service as svc  # noqa: PLC0415
+
+    try:
+        platform = svc.resolve_platform(platform_name)
+        path = svc.service_paths(platform, scope).unit  # type: ignore[arg-type]
+        report = getattr(svc, change)(platform, scope, path, runner=svc.run_command)
+    except (svc.ServiceError, PlatformUnsupportedError, OSError) as exc:
+        _service_fail(exc, as_json)
+    _emit(as_json, report.to_json(), lambda: _human_service(report.to_json()))
+
+
+@service.command("start")
+@_SCOPE
+@_PLATFORM
+@json_option
+def service_start(scope: str, platform_name: str, as_json: bool) -> None:
+    """Start the installed service."""
+    _switch_service("start", scope, platform_name, as_json)
+
+
+@service.command("stop")
+@_SCOPE
+@_PLATFORM
+@json_option
+def service_stop(scope: str, platform_name: str, as_json: bool) -> None:
+    """Stop the installed service. `service start` brings it back.
+
+    Workloads keep running, except on Windows, where they end with the daemon.
+    """
+    _switch_service("stop", scope, platform_name, as_json)
+
+
+@main.command(hidden=True)
+@click.option("--config", "config_path", type=click.Path(path_type=Path), required=True)
+@click.option("--log-dir", type=click.Path(path_type=Path), required=True)
+@click.option("--env-file", type=click.Path(path_type=Path), default=None)
+def supervise(config_path: Path, log_dir: Path, env_file: Path | None) -> None:
+    """Run `ballast serve` and start it again whenever it ends (for `ballast service`)."""
+    from ballastd.supervisor import serve_command  # noqa: PLC0415
+    from ballastd.supervisor import supervise as keep_running  # noqa: PLC0415
+
+    keep_running(serve_command(config_path, env_file), log_dir)
 
 
 # -- offline checks --------------------------------------------------------------------

@@ -36,6 +36,10 @@ _PAGE: Final = "index.html"
 _ASSETS: Final = {
     "app.js": "text/javascript",
     "environments.js": "text/javascript",
+    "machines.js": "text/javascript",
+    "pairing.js": "text/javascript",
+    "signin.js": "text/javascript",
+    "tour.js": "text/javascript",
     "dom.js": "text/javascript",
     "charts.js": "text/javascript",
     "visual.js": "text/javascript",

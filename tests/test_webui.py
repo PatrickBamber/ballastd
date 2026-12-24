@@ -30,6 +30,10 @@ from tests.test_api import MUTATE, READ, make_config
 ASSETS = {
     "app.js": "text/javascript",
     "environments.js": "text/javascript",
+    "machines.js": "text/javascript",
+    "pairing.js": "text/javascript",
+    "signin.js": "text/javascript",
+    "tour.js": "text/javascript",
     "style.css": "text/css",
     "dom.js": "text/javascript",
     "charts.js": "text/javascript",
@@ -40,7 +44,18 @@ ASSETS = {
     "status-red.png": "image/png",
 }
 PAGES = ("/ui", *(f"/ui/assets/{name}" for name in ASSETS))
-SCRIPTS = ("dom.js", "charts.js", "visual.js", "detail.js", "environments.js", "app.js")
+SCRIPTS = (
+    "dom.js",
+    "charts.js",
+    "visual.js",
+    "detail.js",
+    "machines.js",
+    "pairing.js",
+    "signin.js",
+    "tour.js",
+    "environments.js",
+    "app.js",
+)
 HARNESS = Path(__file__).with_name("webui_harness.mjs")
 NODE = shutil.which("node")
 TOKENS = AuthConfig.from_tokens(read=[READ], mutate=[MUTATE])
@@ -145,7 +160,12 @@ def test_page_is_self_contained_and_has_nothing_the_policy_blocks(tmp_path: Path
 
 
 def test_script_keeps_the_token_in_session_storage_and_never_builds_markup() -> None:
-    script = "".join(map(web_text, SCRIPTS))
+    tour = web_text("tour.js")
+    assert re.findall(r"localStorage\.\w+\([^)]*\)", tour) == [
+        "localStorage.getItem(SEEN_KEY)",
+        'localStorage.setItem(SEEN_KEY, "1")',
+    ]
+    script = "".join(map(web_text, SCRIPTS)).replace(tour, tour.replace("localStorage", ""))
     assert "sessionStorage" in script
     for forbidden in (
         "localStorage",

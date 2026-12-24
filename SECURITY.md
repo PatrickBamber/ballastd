@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-`ballastd` is alpha software (`0.4.0`). Security fixes target the `main` branch
+`ballastd` is alpha software (`0.5.2`). Security fixes target the `main` branch
 only.
 
 ## Reporting a vulnerability
@@ -22,13 +22,13 @@ them are treated as security bugs:
   configured bearer tokens is refused at startup (`ensure_bind_allowed`, exit 2).
 - **Scoped bearer tokens:** tokens must be at least 16 characters, are compared
   with `hmac.compare_digest`, and `mutate` strictly implies `read`. Auth runs
-  before request body parsing on all routes except `GET /health` and the static
-  files of the web GUI (`/ui`, `/ui/assets/*`).
+  before request body parsing on all routes except `GET /health`, the static
+  files of the web GUI (`/ui`, `/ui/assets/*`) and two steps of a sign-in (below).
 - **Metrics:** the daemon asks a model server for figures only at the configured `http://`
   address on a loopback host, without credentials, redirects or proxies, and with limits on
   time and size. `GET /about` and `GET /activity` need a token like every other route.
-- **Linked machines** (off unless `[api] links_dir` is set and `ballast link listen` was run): a
-  separate TLS 1.3 listener that speaks nothing but the link protocol. It hears a client without an
+- **Linked machines** (nothing listens before you share a machine in its dashboard or run
+  `ballast link listen`; `[api] links = false` switches all of it off): a separate TLS 1.3 listener that speaks nothing but the link protocol. It hears a client without an
   approved certificate only while an invitation is open, for at most 8 KiB and 5 seconds, and
   then only to redeem it. Every request is checked against the grant on disk and a fixed list of
   operations. The keys are files of the user only (on Windows: inside the user's profile). Connections that
@@ -36,6 +36,8 @@ them are treated as security bugs:
   dashboards. When all is full, the host with the most connections gives way. A flood from many addresses could still
   delay a dashboard, so listen on a LAN or VPN address, not on the
   internet. What to know before you grant control:
+  - Without a token any local program has the API, so inviting and approving in the dashboard need one to be set.
+    `ballast link` works without, as it needs the user's own files.
   - A dashboard machine that is taken over can use the links it has. On one without tokens, every local
     process can use them too, just as it can change that machine's own workloads.
   - A linked machine describes itself, so it could claim room or a running copy to be recommended. You
@@ -43,7 +45,12 @@ them are treated as security bugs:
   - Revoking ends access for every later request. A change that has begun runs to its end.
 - **Tray icon:** `ballast tray` only sends requests, with the tokens every client uses, and
   listens on nothing. It never shows or logs a token, puts none in its start-at-login entry,
-  and stops, evicts or drains only after a confirmation.
+  and stops, evicts or drains only after a confirmation. The same goes for letting a dashboard in.
+- **Signing a browser in from the tray:** the address of the page holds a random ID, never a token. The
+  first page that claims the ID gets a number, and gets in only if the user agrees that the tray shows the
+  same one. Its session has no more rights than the tray, is kept in memory as a hash, ends after 12 hours
+  or with the daemon, and cannot sign in others. `POST /sign-in/claim` and `/sign-in/redeem` need no token,
+  as the page has none yet; they read at most 1 KiB.
 - **Web GUI:** its files are identical for every caller and never contain a token.
   They are sent with a Content-Security-Policy that allows only the daemon's own
   scripts and styles and forbids framing. The browser keeps the token in

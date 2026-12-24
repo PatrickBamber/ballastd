@@ -86,7 +86,7 @@ cd formal
 scratch=$(mktemp -d)
 jar="$scratch/tla2tools.jar"
 curl -fLsS https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$jar"
-echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $jar" | sha256sum -c - || exit 1
+echo "146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89  $jar" | sha256sum -c - || exit 1
 check_ledger() {
   java -Xmx1g -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 \
     -metadir "$scratch/states" -noGenerateSpecTE -config "$1" BallastdLedger

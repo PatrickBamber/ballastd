@@ -18,8 +18,9 @@ import hmac
 import ipaddress
 import re
 from collections.abc import Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Protocol
 from urllib.parse import urlsplit
 
 from ballastd.errors import ConfigError
@@ -29,6 +30,7 @@ __all__ = [
     "AuthConfig",
     "Origin",
     "Scope",
+    "Sessions",
     "bearer_token",
     "browser_refusal",
     "ensure_bind_allowed",
@@ -44,6 +46,12 @@ class Scope(StrEnum):
     MUTATE = "mutate"
 
 
+class Sessions(Protocol):
+    """Browsers that a client with a token has signed in."""
+
+    def scopes_for(self, token: str) -> frozenset[Scope] | None: ...
+
+
 def _check_token(token: str) -> bytes:
     if len(token) < MIN_TOKEN_LENGTH or token != token.strip() or not token.isprintable():
         raise ConfigError(
@@ -57,6 +65,7 @@ def _check_token(token: str) -> bytes:
 class AuthConfig:
     read_tokens: tuple[bytes, ...] = ()
     mutate_tokens: tuple[bytes, ...] = ()
+    sessions: Sessions | None = field(default=None, compare=False, repr=False)
 
     @classmethod
     def from_tokens(cls, *, read: Iterable[str] = (), mutate: Iterable[str] = ()) -> AuthConfig:
@@ -86,6 +95,13 @@ class AuthConfig:
         return bool(self.read_tokens or self.mutate_tokens)
 
     def scopes_for(self, token: str | None) -> frozenset[Scope] | None:
+        """Scopes granted to ``token``, a configured one or that of a signed-in browser."""
+        scopes = self.configured_scopes(token)
+        if scopes is None and token is not None and self.sessions is not None:
+            return self.sessions.scopes_for(token)
+        return scopes
+
+    def configured_scopes(self, token: str | None) -> frozenset[Scope] | None:
         """Scopes granted to ``token``; ``None`` if it matches no configured token."""
         if token is None:
             return None
