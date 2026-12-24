@@ -7,7 +7,7 @@ artifacts go to a temporary directory unless ``--out-dir`` keeps them.
 1. ``uv build`` makes the sdist, then the wheel from that sdist.
 2. The metadata of both is compared with ``pyproject.toml`` and the version in
    ``src/ballastd/__init__.py``, its only source.
-3. Their contents must include every tracked package file, ``LICENSE``, ``README.md``
+3. Their contents must include every tracked package file, ``LICENSE``, ``NOTICE``, ``README.md``
    and ``py.typed``, no file that git does not track (an untracked local file may hold
    credentials), no development or secret files, and pass the hygiene scan.
 4. The wheel is installed into a new virtual environment outside the checkout, where
@@ -43,7 +43,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_ROOT = "src/ballastd/"
 VERSION_FILE = f"{PACKAGE_ROOT}__init__.py"
 MCP_CLIENTS = ("claude-code", "codex", "cursor", "generic")
-SDIST_REQUIRED = ("LICENSE", "README.md", "PKG-INFO", "pyproject.toml", "src/ballastd/py.typed")
+SDIST_REQUIRED = (
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "PKG-INFO",
+    "pyproject.toml",
+    "src/ballastd/py.typed",
+)
 
 _FORBIDDEN_DIRS = frozenset(
     {
@@ -188,8 +195,9 @@ def check_wheel(
         problems.append(f"wheel: {info}/METADATA is missing")
     else:
         problems += check_metadata(metadata, project, "wheel")
-    if not files.get(f"{info}/licenses/LICENSE"):
-        problems.append("wheel: LICENSE is missing")
+    for name in ("LICENSE", "NOTICE"):
+        if not files.get(f"{info}/licenses/{name}"):
+            problems.append(f"wheel: {name} is missing")
     if "ballastd/py.typed" not in files:
         problems.append("wheel: ballastd/py.typed is missing")
     packaged = {name for name in files if not name.startswith(f"{info}/")}

@@ -9,7 +9,7 @@
   },
   "homepage": "https://github.com/PatrickBamber/ballastd",
   "repository": "https://github.com/PatrickBamber/ballastd",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "keywords": ["memory", "gpu", "vram", "unified-memory", "local-ai", "resource-manager", "mcp"],
   "icon": "./.claude-plugin/icon.png",
   "network": {

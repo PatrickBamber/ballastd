@@ -18,7 +18,13 @@ from ballastd import __version__
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 PACKAGE_FILES = ["ballastd/__init__.py", "ballastd/py.typed"]
-TRACKED = ["LICENSE", "README.md", "pyproject.toml", *(f"src/{name}" for name in PACKAGE_FILES)]
+TRACKED = [
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "pyproject.toml",
+    *(f"src/{name}" for name in PACKAGE_FILES),
+]
 INFO = f"ballastd-{__version__}.dist-info"
 
 
@@ -63,7 +69,8 @@ def wheel_files() -> dict[str, bytes]:
     return {
         **dict.fromkeys(PACKAGE_FILES, b""),
         f"{INFO}/METADATA": metadata(),
-        f"{INFO}/licenses/LICENSE": b"MIT License\n",
+        f"{INFO}/licenses/LICENSE": (ROOT / "LICENSE").read_bytes(),
+        f"{INFO}/licenses/NOTICE": (ROOT / "NOTICE").read_bytes(),
         f"{INFO}/entry_points.txt": f"[console_scripts]\n{scripts}".encode(),
     }
 
@@ -75,7 +82,8 @@ def sdist_files() -> dict[str, bytes]:
 
 def test_project_metadata_is_ready_for_an_index() -> None:
     assert PROJECT["version"] == __version__
-    assert PROJECT["license"] == "MIT"
+    assert PROJECT["license"] == "Apache-2.0"
+    assert PROJECT["license-files"] == ["LICENSE", "NOTICE"]
     assert not [c for c in PROJECT["classifiers"] if c.startswith("License ::")]
     assert PROJECT["readme"] == "README.md"
     assert {"Homepage", "Repository", "Documentation", "Changelog", "Issues"} == set(
@@ -115,6 +123,7 @@ def test_complete_artifacts_pass() -> None:
         "ballastd/__init__.py",
         f"{INFO}/METADATA",
         f"{INFO}/licenses/LICENSE",
+        f"{INFO}/licenses/NOTICE",
         f"{INFO}/entry_points.txt",
     ],
 )
@@ -124,7 +133,9 @@ def test_wheel_reports_a_missing_file(missing: str) -> None:
     assert release.check_wheel(files, PROJECT, PACKAGE_FILES)
 
 
-@pytest.mark.parametrize("missing", ["LICENSE", "README.md", "PKG-INFO", "src/ballastd/py.typed"])
+@pytest.mark.parametrize(
+    "missing", ["LICENSE", "NOTICE", "README.md", "PKG-INFO", "src/ballastd/py.typed"]
+)
 def test_sdist_reports_a_missing_file(missing: str) -> None:
     files = sdist_files()
     del files[missing]
@@ -182,10 +193,13 @@ def test_unexpected_wheel_file_is_rejected() -> None:
     ("old", "new"),
     [
         (f"Version: {__version__}", "Version: 9.9.9"),
-        ("License-Expression: MIT", "License-Expression: Apache-2.0"),
+        ("License-Expression: Apache-2.0", "License-Expression: MIT"),
         ("Keywords: ", "Keywords: extra,"),
         ("Description-Content-Type: text/markdown", "Description-Content-Type: text/plain"),
-        ("Requires-Python: ", "Classifier: License :: OSI Approved :: MIT License\nX-Other: "),
+        (
+            "Requires-Python: ",
+            "Classifier: License :: OSI Approved :: Apache Software License\nX-Other: ",
+        ),
     ],
 )
 def test_metadata_differences_are_reported(old: str, new: str) -> None:

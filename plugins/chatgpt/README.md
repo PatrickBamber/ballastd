@@ -20,4 +20,4 @@ therefore reads the address and token of a local daemon from
 
 Installation, remote daemons and Secure MCP Tunnel:
 [docs/PLUGINS.md](https://github.com/PatrickBamber/ballastd/blob/main/docs/PLUGINS.md).
-License: MIT.
+License: Apache-2.0.

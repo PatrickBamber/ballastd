@@ -2,7 +2,7 @@
 
 ballastd: single-host daemon that admits, leases, evicts and verifies release
 of memory-heavy local AI workloads across unified (UMA) and split (VRAM + RAM)
-memory pools. CLI: `ballast`. Python ≥ 3.11, MIT.
+memory pools. CLI: `ballast`. Python ≥ 3.11, Apache-2.0.
 
 ## Commands
 

@@ -28,4 +28,4 @@ The plugin sets `BALLAST_URL` and `BALLAST_UDS` itself, so those two have no
 effect here when you set them in your shell. No token is stored in the plugin.
 
 Installation: [docs/PLUGINS.md](https://github.com/PatrickBamber/ballastd/blob/main/docs/PLUGINS.md).
-License: MIT.
+License: Apache-2.0.

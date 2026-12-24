@@ -111,7 +111,7 @@ def test_manifest_identity_matches_the_package(manifest: Path) -> None:
     assert data["name"] == "ballastd"
     assert _PLUGIN_NAME.fullmatch(data["name"])
     assert data["version"] == __version__
-    assert data["license"] == "MIT"
+    assert data["license"] == "Apache-2.0"
     assert data["repository"] == "https://github.com/PatrickBamber/ballastd"
     assert data["description"]
     assert data["author"]["name"]
