@@ -22,7 +22,7 @@ any bound, other boot       reaped (FAILED; STOPPING -> STOPPED): the process
                             cannot have survived a reboot.
 RUNNING, alive              adopted.
 STARTING, lease expired     stopped (STOPPED, ``lease.expire`` audited): never resumed.
-STARTING, alive, probe      kept STARTING (full charge, startup slot) and its
+STARTING, alive, probe      kept STARTING (its charge, startup slot) and its
                             ``[workloads.readiness]`` probe resumes in the
                             background for the rest of ``startup_timeout_s``
                             (:meth:`Orchestrator.resume_start`): serving is not
@@ -416,7 +416,7 @@ async def _reconcile(
             wid, process, orchestrator.config.recovery_ready_timeout_s
         )
         if ready:
-            orchestrator.mark_running(wid)
+            orchestrator.mark_running(wid, timed=False)
             return RecoveryAction(wid, state, RecoveryOutcome.ADOPTED, _S.RUNNING, why)
         detail = why
     else:

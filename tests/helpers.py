@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from ballastd.ledger import ChargeLedger, ProbeSweep
-from ballastd.lifecycle import CHARGED_STATES, FULL_CHARGE_STATES, LAUNCHED_STATES, WorkloadState
+from ballastd.lifecycle import CHARGED_STATES, LAUNCHED_STATES, WorkloadState
 from ballastd.topology import Topology
 
 GIB = 2**30
@@ -86,7 +86,7 @@ def oracle_debt(topology: Topology, workloads: Sequence[WorkloadFixture]) -> dic
         if w.state not in CHARGED_STATES:
             continue
         for domain_id, charge in w.charges.items():
-            if w.state in FULL_CHARGE_STATES:
+            if w.state is WorkloadState.RESERVED:
                 owed = charge
             else:
                 owed = max(0, charge - w.usage.get(domain_id, 0))

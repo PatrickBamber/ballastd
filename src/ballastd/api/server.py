@@ -58,6 +58,7 @@ from ballastd.api.auth import (
     ensure_bind_allowed,
 )
 from ballastd.api.environments import Environments
+from ballastd.api.fleet import register_fleet
 from ballastd.api.machines import register_machines
 from ballastd.api.placement import register_placement
 from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings, build_components
@@ -485,6 +486,7 @@ def create_app(
     environments = Environments(app, name, links)
     environments.install(_access)
     register_placement(app, environments.members, environments.request)
+    register_fleet(app, environments.members, environments.request, _require(Scope.READ))
     register_machines(
         app,
         links,

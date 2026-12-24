@@ -46,11 +46,41 @@ class TestHeadroomEquation:
         )
         assert ledger.pool_headroom("unified").headroom == 60 * GIB
 
-    @pytest.mark.parametrize("state", [S.RESERVED, S.STARTING])
-    def test_reserved_and_starting_hold_full_charge(self, state: WorkloadState) -> None:
-        usage = {"gpu0": 39 * GIB} if state is S.STARTING else {}
-        ledger = _uma(80 * GIB, WorkloadFixture("llm", state, {"gpu0": 40 * GIB}, usage))
+    def test_reserved_holds_full_charge(self) -> None:
+        ledger = _uma(80 * GIB, WorkloadFixture("llm", S.RESERVED, {"gpu0": 40 * GIB}))
         assert ledger.pool_headroom("unified").debt == 40 * GIB
+
+    @pytest.mark.parametrize(("used", "owed"), [(0, 40), (39, 1), (40, 0), (50, 0)])
+    def test_starting_owes_what_it_does_not_use_yet(self, used: int, owed: int) -> None:
+        usage = {"gpu0": used * GIB} if used else {}
+        ledger = _uma(60 * GIB, WorkloadFixture("llm", S.STARTING, {"gpu0": 40 * GIB}, usage))
+        ph = ledger.pool_headroom("unified")
+        assert (ph.debt, ph.settling, ph.workload_used) == (owed * GIB, owed * GIB, used * GIB)
+        assert ph.headroom == (60 - owed) * GIB
+
+    def test_an_unmeasured_domain_of_a_starting_workload_stays_owed(self) -> None:
+        charges = {"host": 8 * GIB, "gpu0": 32 * GIB}
+        ledger = _uma(80 * GIB, WorkloadFixture("llm", S.STARTING, charges, {"host": 6 * GIB}))
+        assert ledger.pool_headroom("unified").debt == 34 * GIB
+
+    def test_starting_again_forgets_what_was_measured(self) -> None:
+        ledger = _uma(80 * GIB, WorkloadFixture("llm", S.RESERVED, {"gpu0": 40 * GIB}))
+        ledger.begin_start("llm")
+        ph = ledger.pool_headroom("unified")
+        assert (ph.debt, ph.settling) == (40 * GIB, 40 * GIB)
+
+    def test_what_others_use_is_the_rest_of_the_pool(self) -> None:
+        ledger = _uma(
+            60 * GIB, WorkloadFixture("llm", S.RUNNING, {"gpu0": 40 * GIB}, {"gpu0": 30 * GIB})
+        )
+        ledger.restore_reservation("r", "unified", 4 * GIB, attributed=True)
+        ledger.apply_sweep(
+            ProbeSweep(3, 20, {"unified": 60 * GIB}, {"llm": {"gpu0": 30 * GIB}}, {"r": 6 * GIB})
+        )
+        ph = ledger.pool_headroom("unified")
+        assert (ph.workload_used, ph.reservation_used) == (30 * GIB, 6 * GIB)
+        assert ph.other_used == (128 - 60 - 30 - 6) * GIB
+        assert ledger.headroom()["unified"].reserved_in_use == 4 * GIB
 
     def test_stopping_workload_keeps_its_charge(self) -> None:
         ledger = _uma(

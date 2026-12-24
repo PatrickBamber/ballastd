@@ -97,7 +97,11 @@ from ballastd.strict import (
     enum_input,
 )
 
+START_TIMES_KEPT = 5
+"""How many times of successful starts are kept per profile."""
+
 __all__ = [
+    "START_TIMES_KEPT",
     "StateStore",
     "WorkloadRecord",
     "check_db_file",
@@ -174,6 +178,12 @@ _SELECT_RESERVATIONS = (
     " target_cgroup, target_inode, target_pid, target_start"
     " FROM reservations ORDER BY created_at_ns, reservation_id"
 )
+
+
+class _StartTime(StrictModel):
+    spec_name: Identifier
+    seq: Annotated[int, Field(strict=True, ge=0)]
+    elapsed_ns: TimestampNs
 
 
 class WorkloadRecord(StrictModel):
@@ -611,6 +621,33 @@ class StateStore:
                 self._live().execute("DELETE FROM leases WHERE workload_id = ?", (workload_id,))
             return self._set_state(current, final_state, now_ns)
 
+    def add_start_time(self, spec_name: str, elapsed_ns: int) -> None:
+        """Keep how long a successful start of a profile took, and only the last few."""
+        with self.transaction(), _wrapped(f"keeping a start time of {spec_name}"):
+            conn = self._live()
+            row = conn.execute(
+                "SELECT MAX(seq) FROM start_times WHERE spec_name = ?", (spec_name,)
+            ).fetchone()
+            seq = 0 if row[0] is None else row[0] + 1
+            start = _StartTime(spec_name=spec_name, seq=seq, elapsed_ns=elapsed_ns)
+            conn.execute(
+                "INSERT INTO start_times (spec_name, seq, elapsed_ns) VALUES (?, ?, ?)",
+                (start.spec_name, start.seq, start.elapsed_ns),
+            )
+            conn.execute(
+                "DELETE FROM start_times WHERE spec_name = ? AND seq <= ?",
+                (spec_name, seq - START_TIMES_KEPT),
+            )
+
+    def start_times(self, spec_name: str) -> tuple[int, ...]:
+        """Nanoseconds of the last successful starts of a profile, oldest first."""
+        with _wrapped(f"reading start times of {spec_name}"):
+            rows = self._live().execute(
+                "SELECT elapsed_ns FROM start_times WHERE spec_name = ? ORDER BY seq",
+                (spec_name,),
+            )
+            return tuple(row[0] for row in rows.fetchall())
+
     # -- leases --------------------------------------------------------------------------
 
     def get_lease(self, lease_id: str) -> Lease | None:
@@ -897,6 +934,18 @@ def validate_contents(conn: sqlite3.Connection, path: Path) -> None:
         elif lease is not None:
             raise StateStoreCorrupt(f"{record.state.value} workload {wid} still holds a lease")
     _read_reservations(conn)  # every row must be a valid reservation
+    _read_start_times(conn)
+
+
+def _read_start_times(conn: sqlite3.Connection) -> None:
+    """Every row must be a valid start time."""
+    for spec_name, seq, elapsed_ns in conn.execute(
+        "SELECT spec_name, seq, elapsed_ns FROM start_times"
+    ).fetchall():
+        try:
+            _StartTime(spec_name=spec_name, seq=seq, elapsed_ns=elapsed_ns)
+        except ValidationError as exc:
+            raise StateStoreCorrupt(f"invalid start time of {spec_name!r}: {exc}") from exc
 
 
 def _read_reservations(conn: sqlite3.Connection) -> tuple[Reservation, ...]:

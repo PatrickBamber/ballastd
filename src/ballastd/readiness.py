@@ -1,7 +1,7 @@
 """Declarative workload readiness probes (``[workloads.readiness]``).
 
-A workload with a probe stays ``STARTING`` (holding its full charge and the
-pool's startup slot) after its process launched, until the probe passes; only
+A workload with a probe stays ``STARTING`` (holding what of its charge it does
+not use yet, and the pool's startup slot) after its process launched, until the probe passes; only
 then is it ``RUNNING`` (formal ``FinishStart``). If the process exits or
 ``startup_timeout_s`` elapses first, the start fails through the usual
 verified-release rollback and the last probe result is the reported reason.

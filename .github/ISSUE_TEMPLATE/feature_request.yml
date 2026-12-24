@@ -1,0 +1,41 @@
+name: Feature request
+description: Something ballastd should do, or do better.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [SCOPE.md](https://github.com/PatrickBamber/ballastd/blob/main/SCOPE.md) says what ballastd is and is not.
+        This issue is public, so please leave out private data.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The situation, and what is in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should happen instead?
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part?
+      multiple: true
+      options:
+        - Dashboard
+        - Linked machines
+        - Memory accounting
+        - Optimise and recommendations
+        - Tray
+        - Command line or API
+        - MCP or plugins
+        - Platforms and installation
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else?
+      description: Your machines, a sketch, or other tools that do this well.

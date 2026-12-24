@@ -529,3 +529,31 @@ def test_reopen_rejects_bound_reservation(tmp_path: Path) -> None:
         conn.commit()
     with pytest.raises(StateStoreCorrupt):
         StateStore.open(path)
+
+
+class TestStartTimes:
+    def test_only_the_last_few_of_each_profile_are_kept(self, tmp_path: Path) -> None:
+        path = tmp_path / DB_FILENAME
+        with StateStore.create(path) as store:
+            assert store.start_times("llm") == ()
+            for seconds in range(1, 8):
+                store.add_start_time("llm", seconds * NS)
+            store.add_start_time("embed", 0)
+        with StateStore.open(path) as store:
+            assert store.start_times("llm") == tuple(n * NS for n in range(3, 8))
+            assert store.start_times("embed") == (0,)
+
+    def test_a_time_below_zero_is_refused(self, tmp_path: Path) -> None:
+        with StateStore.create(tmp_path / DB_FILENAME) as store:
+            with pytest.raises(ValueError, match="greater than or equal to 0"):
+                store.add_start_time("llm", -1)
+            assert store.start_times("llm") == ()
+
+    def test_a_row_that_was_changed_by_hand_fails_the_store_closed(self, tmp_path: Path) -> None:
+        path = tmp_path / DB_FILENAME
+        StateStore.create(path).close()
+        conn = sqlite3.connect(path)
+        with contextlib.closing(conn), conn:
+            conn.execute("INSERT INTO start_times VALUES ('not a name!', 0, 1)")
+        with pytest.raises(StateStoreCorrupt):
+            StateStore.open(path)

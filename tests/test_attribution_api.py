@@ -243,6 +243,12 @@ MUTATING = [
     ("POST", f"/links/dashboards/{'a' * 64}/approve", {"access": "read"}),
     ("POST", f"/links/dashboards/{'a' * 64}/refuse", {}),
     ("DELETE", f"/links/dashboards/{'a' * 64}", {}),
+    ("POST", f"/links/targets/{'a' * 64}/share-back", {"access": "read"}),
+    ("DELETE", f"/links/machines/{'a' * 64}", {}),
+    ("POST", "/links/preferences", {"machine": "local", "preference": "normal"}),
+    ("POST", "/links/introductions", {"a": "a" * 64, "b": "b" * 64}),
+    ("POST", f"/links/proposals/p-{'a' * 16}/approve", {}),
+    ("POST", f"/links/proposals/p-{'a' * 16}/refuse", {}),
 ]
 
 

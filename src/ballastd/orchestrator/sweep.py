@@ -50,7 +50,7 @@ from ballastd.topology import (
     normalize_device,
 )
 
-__all__ = ["ProbeSweepSource", "SweepReading", "SweepSource"]
+__all__ = ["MemorySplit", "ProbeSweepSource", "SweepReading", "SweepSource"]
 
 _NO_HOLDS: Mapping[str, AttributedHold] = FrozenDict()
 
@@ -63,6 +63,26 @@ def _empty_held() -> Mapping[str, int]:
     return FrozenDict()
 
 
+def _empty_split() -> Mapping[str, MemorySplit]:
+    return FrozenDict()
+
+
+def _empty_cache() -> Mapping[PoolId, int]:
+    return FrozenDict()
+
+
+@dataclass(frozen=True, slots=True)
+class MemorySplit:
+    """Where a workload's measured memory is, for people only (``None``: not known)."""
+
+    gpu_bytes: int | None = None
+    """What the GPU driver reports for its processes."""
+    host_bytes: int | None = None
+    """The working set of its cgroup."""
+    mapped_file_bytes: int = 0
+    """File pages it has mapped, which are not part of its usage."""
+
+
 @dataclass(frozen=True, slots=True)
 class SweepReading:
     available: Mapping[PoolId, int]
@@ -70,6 +90,15 @@ class SweepReading:
     held: Mapping[str, int] = field(default_factory=_empty_held)
     """Bytes each attributed reservation's target uses in the reservation's pool.
     One that could not be measured is absent (its reservation is held in full)."""
+    split: Mapping[str, MemorySplit] = field(default_factory=_empty_split)
+    """Per workload, for people only."""
+    problem: str | None = None
+    """Why unified-memory GPU usage may be missing from ``usage`` (``None``: complete)."""
+    cache: Mapping[PoolId, int] = field(default_factory=_empty_cache)
+    """File cache that is part of a pool's ``available``, for people only."""
+    file_pages_in_usage: bool = False
+    """``usage`` may include file pages that are available as well (macOS: ``ps`` cannot tell
+    them apart), so it may not pay for what a workload that is loading still owes."""
 
 
 @runtime_checkable
@@ -124,9 +153,8 @@ class ProbeSweepSource:
     """Default sweep source over the M1 probe protocols.
 
     * RAM / unified pools: ``MemAvailable`` (capped at the pool's capacity).
-      *Active* page cache is counted there and in a scope's working set by the
-      kernel; what workloads use is therefore never reported as available as
-      well, whatever ``MemAvailable`` says.
+      What workloads use is never reported as available as well, whatever
+      ``MemAvailable`` says.
     * VRAM pools: the GPU whose ``vendor:index``, UUID or PCI bus id matches the
       pool's device selector; ``vram_total - reserved - used`` (capped).
     * Either is the lower of a reading before and one after usage was measured, so
@@ -205,19 +233,23 @@ class ProbeSweepSource:
         workloads: Mapping[str, ProcessIdentity | None],
         holds: Mapping[str, AttributedHold] = _NO_HOLDS,
     ) -> SweepReading:
-        before, devices = self._observe()
+        before, devices, cached = self._observe()
         scopes = {w: p.cgroup_path for w, p in workloads.items() if p is not None}
         shared = SharedGpuReading()
+        mapped: dict[str, int] = {}
         if self._shared_gpus is not None and self._host_pool is not None and (scopes or holds):
             shared, (usage, held) = self._shared_gpus.around(
-                lambda: self._host_usage(workloads, holds, scopes, devices)
+                lambda: self._host_usage(workloads, holds, scopes, devices, mapped)
             )
         else:
-            usage, held = self._host_usage(workloads, holds, scopes, devices)
-        self._add_shared_usage(scopes, holds, shared, usage, held)
-        self._add_device_usage(scopes, holds, devices, usage, held)
+            usage, held = self._host_usage(workloads, holds, scopes, devices, mapped)
+        host = {w: sum(used.values()) for w, used in usage.items() if used}
+        gpu = self._gpu_figures(scopes, shared, devices)
+        self._add_shared_usage(scopes, holds, shared, usage, held, gpu=gpu)
+        self._add_device_usage(scopes, holds, devices, usage, held, gpu=gpu)
         amd = self._read_amd(scopes, holds, devices, held)
-        after, devices_after = self._observe()
+        self._add_amd_split(amd, scopes, gpu)
+        after, devices_after, cached_after = self._observe()
         available = {pool: min(free, after[pool]) for pool, free in before.items()}
         in_use = {
             pool: max(gpu.vram_used, devices_after[pool].vram_used)
@@ -231,12 +263,30 @@ class ProbeSweepSource:
             unused = max(0, capacity - self._used_by_workloads(usage, pool))
             available[pool] = min(available[pool], unused)
         confirmed = {rid: n for rid, n in held.items() if self._is_current(holds[rid])}
-        return SweepReading(available, usage, confirmed)
+        cache = {}
+        if self._host_pool is not None and cached is not None and cached_after is not None:
+            cache[self._host_pool] = min(cached, cached_after, available[self._host_pool])
+        split = {w: MemorySplit(gpu.get(w), host.get(w), mapped.get(w, 0)) for w in workloads}
+        return SweepReading(
+            available,
+            usage,
+            confirmed,
+            split,
+            shared.problem,
+            cache,
+            file_pages_in_usage=self._targets_share_pages,
+        )
 
-    def _observe(self) -> tuple[dict[PoolId, int], dict[PoolId, GpuMemory]]:
-        """What every pool has available now, and the GPU behind each VRAM pool."""
+    def _observe(
+        self,
+    ) -> tuple[dict[PoolId, int], dict[PoolId, GpuMemory], int | None]:
+        """What every pool has available now, the GPU behind each VRAM pool, and the
+        file cache."""
         gpus = self._gpus.read_gpu_memory() if self._gpus is not None else ()
-        host = 0 if self._host_pool is None else self._meminfo.read_meminfo().mem_available
+        host, cache = 0, None
+        if self._host_pool is not None:
+            meminfo = self._meminfo.read_meminfo()
+            host, cache = meminfo.mem_available, meminfo.file_cache
         available: dict[PoolId, int] = {}
         devices: dict[PoolId, GpuMemory] = {}
         for pool in self._topology.pools:
@@ -245,7 +295,23 @@ class ProbeSweepSource:
                 devices[pool.id] = gpu = self._match(pool, gpus)
                 free = gpu.vram_available
             available[pool.id] = min(free, pool.capacity_bytes)
-        return available, devices
+        return available, devices, cache
+
+    def _gpu_figures(
+        self,
+        scopes: Mapping[str, str],
+        shared: SharedGpuReading,
+        devices: Mapping[PoolId, GpuMemory],
+    ) -> dict[str, int]:
+        """Zero for every bound workload, if its GPU memory can be told at all."""
+        if shared.problem is not None:
+            return {}
+        told = (
+            shared.present
+            or (self._has_gtt and self._amd_gpus is not None)
+            or any(self._has_process_telemetry(g.vendor) for g in devices.values())
+        )
+        return dict.fromkeys(scopes, 0) if told else {}
 
     def _host_usage(
         self,
@@ -253,6 +319,7 @@ class ProbeSweepSource:
         holds: Mapping[str, AttributedHold],
         scopes: Mapping[str, str],
         devices: Mapping[PoolId, GpuMemory],
+        mapped: dict[str, int],
     ) -> tuple[dict[str, dict[DomainId, int]], dict[str, int]]:
         """Host memory of every workload and of every hold that can be measured now."""
         usage: dict[str, dict[DomainId, int]] = {}
@@ -265,6 +332,7 @@ class ProbeSweepSource:
             except ScopeGone:
                 continue
             usage[workload_id].update(reading.usage)
+            mapped[workload_id] = reading.mapped_file_bytes
         return usage, self._held(scopes, holds, devices)
 
     def _is_current(self, hold: AttributedHold) -> bool:
@@ -300,11 +368,15 @@ class ProbeSweepSource:
         shared: SharedGpuReading,
         usage: dict[str, dict[DomainId, int]],
         held: dict[str, int],
+        *,
+        gpu: dict[str, int],
     ) -> None:
         """Give each process's unified-memory GPU use to one owner at most."""
         for process in shared.processes:
             owner = _owner(process.group, scopes)
             if owner is not None:
+                if owner in gpu:
+                    gpu[owner] += process.used_bytes
                 domain = self._shared_domain(process.gpu)
                 if domain is not None:
                     usage[owner][domain] = usage[owner].get(domain, 0) + process.used_bytes
@@ -370,6 +442,8 @@ class ProbeSweepSource:
         devices: Mapping[PoolId, GpuMemory],
         usage: dict[str, dict[DomainId, int]],
         held: dict[str, int],
+        *,
+        gpu: dict[str, int],
     ) -> None:
         if self._gpu_processes is None or self._cgroup_of is None:
             return
@@ -396,6 +470,8 @@ class ProbeSweepSource:
                 if rid is not None:
                     held[rid] += row.used_bytes
                 continue  # otherwise not ours: already reflected in the pool's availability
+            if owner in gpu:
+                gpu[owner] += row.used_bytes
             if pool_id not in self._device_domain:
                 continue
             domain = self._device_domain[pool_id]
@@ -417,6 +493,24 @@ class ProbeSweepSource:
             [*scopes.values(), *(t.cgroup_path for t in targets if isinstance(t, CgroupTarget))],
             [t.pid for t in targets if isinstance(t, PidTarget)],
         )
+
+    def _add_amd_split(
+        self, reading: AmdGpuReading, scopes: Mapping[str, str], gpu: dict[str, int]
+    ) -> None:
+        """VRAM and GTT each owner provably holds; unknown if a process of it is."""
+        figures: dict[str, tuple[list[tuple[int, bool]], list[tuple[int, bool]]]] = {}
+        for process in reading.processes:
+            owner = _owner(process.group, scopes)
+            if owner is not None:
+                vram, gtt = figures.setdefault(owner, ([], []))
+                vram.append((process.vram_bytes, process.exact))
+                gtt.append((process.gtt_bytes, process.exact))
+        for owner, (vram, gtt) in figures.items():
+            if owner in gpu:
+                gpu[owner] += credited(vram) + credited(gtt)
+        for group in reading.unmeasured.values():
+            if (owner := _owner(group, scopes)) is not None:
+                gpu.pop(owner, None)
 
     def _add_amd_usage(
         self,

@@ -2,7 +2,7 @@
 
 > Agent-first local AI resource manager for one Linux, macOS or Windows host. Admits, leases, evicts and verifies release of memory-heavy workloads (models, speech services) across unified-memory and discrete-GPU pools, so agents can start and switch workloads without OOM kills or thrashing.
 
-Interfaces: `ballast` CLI (also installed as `ballastd`), loopback HTTP API (default http://127.0.0.1:7433, optional Unix socket), a web GUI for people at `/ui`, an optional tray icon (`ballast tray`, extra `ballastd[tray]`), links to other machines (`ballast link` or Settings > Machines in the GUI, extra `ballastd[links]`), and an MCP server (stdio via `ballast mcp`, streamable HTTP at `/mcp`). Requests with unknown fields are rejected (HTTP 422). Non-loopback binds require bearer tokens (`read` / `mutate` scopes); the link listener uses mutual TLS instead. `ballast demo` runs a made-up machine with no hardware, configuration or tokens (http://127.0.0.1:17433/ui). Version 0.5.2 (alpha), Apache-2.0.
+Interfaces: `ballast` CLI (also installed as `ballastd`), loopback HTTP API (default http://127.0.0.1:7433, optional Unix socket), a web GUI for people at `/ui`, an optional tray icon (`ballast tray`, extra `ballastd[tray]`), links to other machines (`ballast link` or Settings > Machines in the GUI, extra `ballastd[links]`), and an MCP server (stdio via `ballast mcp`, streamable HTTP at `/mcp`). Requests with unknown fields are rejected (HTTP 422). Non-loopback binds require bearer tokens (`read` / `mutate` scopes); the link listener uses mutual TLS instead. `ballast demo` runs a made-up machine with no hardware, configuration or tokens (http://127.0.0.1:17433/ui). Version 0.5.3 (alpha), Apache-2.0.
 
 ## Install (Linux with cgroup v2, macOS or Windows; Python 3.11+)
 
@@ -35,6 +35,6 @@ The CLI finds a local daemon without flags: `[api]` of `~/.config/ballastd/balla
 - [docs/REFERENCE.md](docs/REFERENCE.md): memory accounting, platform notes, configuration, CLI and API details
 - [docs/PLUGINS.md](docs/PLUGINS.md): Claude Code, Codex and ChatGPT plugins (local installation)
 - [docs/verify-ballastd.md](docs/verify-ballastd.md): behavior-first E2E verification runbook
-- [SCOPE.md](SCOPE.md): v0.5.2 scope and non-goals
+- [SCOPE.md](SCOPE.md): v0.5.3 scope and non-goals
 - [README.md](README.md): overview
 - [formal/README.md](formal/README.md): TLA+ model of the charge ledger and recovery

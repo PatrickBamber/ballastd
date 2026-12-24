@@ -1,0 +1,71 @@
+name: Bug report
+description: Something does not work, or a figure looks wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Please leave out tokens, invitations, IP addresses, user names and
+        private paths. Report security problems [privately](https://github.com/PatrickBamber/ballastd/security/advisories/new).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: And what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can it be reproduced?
+      placeholder: |
+        1. Start …
+        2. Open …
+        3. See …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: From Settings > About ballastd, or `ballast --version`.
+      placeholder: "0.5.3"
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Linux
+        - Linux on DGX Spark
+        - macOS
+        - Windows
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part?
+      multiple: true
+      options:
+        - Dashboard
+        - Linked machines
+        - Memory figures
+        - Starting or stopping a workload
+        - Optimise
+        - Tray
+        - Command line
+        - MCP or plugins
+        - Installation or service
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and model servers
+      placeholder: "128 GB unified memory, one vLLM in Docker"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or log
+      description: "`ballast status`, `ballast doctor`, or the lines around the time it happened. Check them for private data first."
+      render: text

@@ -374,8 +374,9 @@ More in the [reference](REFERENCE.md#running-as-a-service).
 One dashboard can show your other computers. Each keeps its own daemon, which alone decides what
 runs there. Both need the `links` extra and a running daemon.
 
-One computer is **shown**, the other has the **dashboard**. A link goes one way. For the other
-way round, link again in that direction. You do not need to edit any file.
+One computer is **shown**, the other has the **dashboard**. A link goes one way; once it is
+there, [the way back](#see-each-other) needs no second invitation. You do not need to edit any
+file.
 
 ### In the dashboard
 
@@ -394,6 +395,26 @@ command line works without one.
 
 If the port cannot be reached, a firewall probably blocks it. Windows does that for programs
 without a rule. Allow the port for that network only.
+
+### See each other
+
+On the computer with the dashboard, let the other one see it too. In its dashboard under
+**Settings > Machines**, or with:
+
+```sh
+ballast link share-back <fingerprint> --control --address <this computer's address>
+```
+
+`<fingerprint>` is the other computer's (`ballast link list`). `--control` also lets it change
+this one; leave it out for viewing. `--address` is needed once, if this computer does not listen
+yet; restart ballastd after that. If you may change the other computer, it accepts at once. If you
+may only view it, somebody there has to accept (`ballast link proposals`, then
+`ballast link accept <id>`), and you run the command again.
+
+With three or more computers, one that is linked both ways, with full control, to two others can
+introduce them: `ballast link introduce <fingerprint> <fingerprint>`. Each of the two then shows
+the other's name and fingerprint. Compare it, and approve on each (`ballast link proposals`,
+`ballast link accept <id> [--control]`). Nothing is linked before both have.
 
 ### With Tailscale
 
@@ -451,7 +472,7 @@ configuration, pass `ballast link --directory DIR ...`.
 | Shown | Meaning | What to do |
 | --- | --- | --- |
 | Not running | Something answered at the address, but ballastd did not | On that machine: the tray's **Start**, or `ballast service start` |
-| Can't be reached | Nothing answered | Check that it is on, on the same network or VPN, and that its firewall lets the link port in. A new address needs a new pairing |
+| Can't be reached | Nothing answered | Check that it is on, on the same network or VPN, and that its firewall lets the link port in. If its address changed, share back again from there, or pair again |
 | Too slow | It did not answer in time | It may be busy or on a poor connection. The page keeps trying |
 | Access revoked | That machine no longer lets this dashboard in | Its approval was revoked or expired. Pair again |
 | Identity changed | Another ballastd answers at that address | It was set up again, or the address belongs to another machine. Pair again only if you know why |
@@ -469,8 +490,9 @@ dashboard on the machine it sees. From the command line:
 
 ```sh
 ballast link list
-ballast link revoke <fingerprint>       # on the shown machine, at once
-ballast link disconnect <fingerprint>   # on the dashboard's machine
+ballast link unlink <fingerprint>       # both directions, and tell the other machine
+ballast link revoke <fingerprint>       # on the shown machine, at once: take access back only
+ballast link disconnect <fingerprint>   # on the dashboard's machine: stop seeing that one only
 ```
 
 No ballastd token goes to another machine. What a linked dashboard may do is the lesser of your

@@ -17,6 +17,7 @@ _Environment = Literal["local"] | TargetFingerprint
 _Request = Callable[[str, str, str, bytes], Awaitable[tuple[int, bytes]]]
 _Profiles = TypeAdapter(tuple[ProfileView, ...])
 _DEADLINE_S = 5.0
+_PREFERENCE = {"prefer": 0, "normal": 1, "less": 2, "manual": 3}
 
 
 class PlacementRequest(StrictModel):
@@ -32,9 +33,24 @@ class Candidate(PlacementRequest):
     headroom_bytes: int
     victims: tuple[Identifier, ...] = ()
     dependants: tuple[Identifier, ...] = ()
+    preference: str = "normal"
+    """What the user of this dashboard says about the machine."""
+    recommended: bool = True
+    """``False`` for a machine that is for choosing by hand only."""
 
-    def rank(self) -> tuple[bool, int, int, str]:
-        return (not self.reuse, len(self.victims), -self.headroom_bytes, self.environment)
+    def rank(self) -> tuple[bool, bool, int, int, int, str]:
+        return (
+            not self.recommended,
+            not self.reuse,
+            len(self.victims),
+            _PREFERENCE.get(self.preference, 1),
+            -self.headroom_bytes,
+            self.environment,
+        )
+
+    def preferred(self, preference: str) -> Candidate:
+        update = {"preference": preference, "recommended": preference != "manual"}
+        return self.model_copy(update=update)
 
 
 class PlacementResponse(StrictModel):
@@ -92,7 +108,7 @@ async def _profiles(request: _Request, environment: str) -> tuple[ProfileView, .
     return _Profiles.validate_json(data) if status == 200 else ()
 
 
-async def _compare(
+async def compare_target(
     request: _Request,
     environment: _Environment,
     source: ProfileView,
@@ -153,7 +169,8 @@ def register_placement(
                 if allowed is not None and target.get("fingerprint", key) not in allowed:
                     return []
             async with slots:
-                return await _compare(request, key, source, original=original)
+                found = await compare_target(request, key, source, original=original)
+            return [c.preferred(target.get("preference", "normal")) for c in found]
 
         results = await asyncio.gather(*(compare(k, v) for k, v in available.items()))
         ranked = sorted((c for group in results for c in group), key=Candidate.rank)

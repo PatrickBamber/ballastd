@@ -191,6 +191,9 @@ def test_a_link_to_a_token_file_is_refused(
 ) -> None:
     answer(monkeypatch, None)
     link = token_file.with_name("link.env")
-    link.symlink_to(token_file)
+    try:
+        link.symlink_to(token_file)
+    except OSError:
+        pytest.skip("this user may not make symbolic links")
     with pytest.raises(EnvFileError, match="symbolic link"):
         read_env_file(link, {"BALLASTD_READ_TOKEN"})

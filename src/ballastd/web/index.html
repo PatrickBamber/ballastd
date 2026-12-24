@@ -3,10 +3,12 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <title>ballastd</title>
     <link rel="icon" id="favicon" type="image/png" href="ui/assets/status-amber.png" />
     <link rel="stylesheet" href="ui/assets/style.css" />
+    <link rel="stylesheet" href="ui/assets/memory.css" />
+    <link rel="stylesheet" href="ui/assets/fleet.css" />
     <script type="module" src="ui/assets/app.js"></script>
   </head>
   <body id="page">
@@ -56,6 +58,12 @@
     ></section>
 
     <nav id="environments" aria-label="Machines" hidden></nav>
+    <section id="suggestions" class="suggestions" aria-label="Suggested actions" hidden></section>
+    <div id="fleet-bar" class="fleet-bar" hidden></div>
+    <div id="fleet-stage" class="fleet-stage" hidden>
+      <section id="fleet-map" aria-label="Map of machines"></section>
+      <aside id="machine-panel" class="machine-panel" aria-labelledby="panel-name" hidden></aside>
+    </div>
     <section id="fleet" aria-label="All machines" hidden></section>
 
     <div id="notices" class="notices" role="log" aria-live="polite" aria-label="Messages"></div>
@@ -148,8 +156,8 @@
       <section aria-labelledby="pools-title">
         <header class="section-head"><h2 id="pools-title">Memory pools</h2></header>
         <p class="section-note">
-          The memory that all workloads share. ballastd starts a workload only if that stays below
-          the dashed line. The rest is a safety floor.
+          What takes the memory now, and what is left for new work. Point at a part to see what it
+          is.
         </p>
         <div id="pools" class="pools"></div>
       </section>
@@ -338,11 +346,18 @@
       <div class="dialog-actions"><button type="button" id="placement-cancel">Cancel</button></div>
     </dialog>
 
+    <dialog id="sheet" class="sheet" aria-labelledby="panel-name">
+      <div id="sheet-body" class="machine-panel"></div>
+    </dialog>
+
     <dialog id="confirm" aria-labelledby="confirm-title">
       <h2 id="confirm-title"></h2>
+      <div id="confirm-lead"></div>
       <p id="confirm-text"></p>
-      <button type="button" id="metrics-help" hidden>Metrics setup for Optimise</button>
       <div id="confirm-items" class="groups"></div>
+      <div id="confirm-more"></div>
+      <button type="button" id="metrics-help" hidden>Metrics setup for Optimise</button>
+      <div id="fleet-suggestions" hidden></div>
       <div class="dialog-actions">
         <button type="button" id="confirm-cancel">Cancel</button>
         <button type="button" id="confirm-ok" class="danger"></button>
@@ -455,10 +470,18 @@
           </li>
           <li>
             <a
-              href="https://github.com/PatrickBamber/ballastd/issues"
+              href="https://github.com/PatrickBamber/ballastd/issues/new?template=bug_report.yml"
               target="_blank"
               rel="noopener noreferrer"
               >Report a problem</a
+            >
+          </li>
+          <li>
+            <a
+              href="https://github.com/PatrickBamber/ballastd/issues/new?template=feature_request.yml"
+              target="_blank"
+              rel="noopener noreferrer"
+              >Suggest a feature</a
             >
           </li>
           <li>
