@@ -1161,6 +1161,8 @@ def default_renew_interval(ttl_s: float) -> float:
 
 #: How long ``ballast reserve`` waits for the daemon to accept its command's cgroup.
 ATTRIBUTE_TIMEOUT_S = 15.0
+CONTAINER_WAIT_S = 60.0
+"""After this a reservation says that its container is not there yet, and goes on looking."""
 
 
 def _local_boot_id() -> str | None:
@@ -1296,7 +1298,7 @@ class _ReservationSession(_HeldSession):
             return False
         else:
             return False
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + CONTAINER_WAIT_S
         while child.poll() is None and not self.stop_holding.is_set():
             try:
                 fd = os.open(directory / "cid", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -1310,13 +1312,13 @@ class _ReservationSession(_HeldSession):
                 self._wait_for_container(child, DockerDriver(cid.decode(), timeout=3))
                 return True
             if time.monotonic() >= deadline:
-                self._unattributed("Docker did not report a container ID")
-                return True
+                self._unattributed("Docker has not started a container yet, still looking")
+                deadline = math.inf
             self.stop_holding.wait(0.05)
         return True
 
     def _wait_for_container(self, child: subprocess.Popen[bytes], docker: DockerDriver) -> None:
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + CONTAINER_WAIT_S
         while child.poll() is None and not self.stop_holding.is_set():
             try:
                 group = docker.reservation_scope()
@@ -1327,8 +1329,8 @@ class _ReservationSession(_HeldSession):
                 self._attribute(child, group)
                 return
             if time.monotonic() >= deadline:
-                self._unattributed("container did not start within 60 seconds")
-                return
+                self._unattributed("the container has not started yet, still looking")
+                deadline = math.inf
             self.stop_holding.wait(0.5)
 
     def _attribute(self, child: subprocess.Popen[bytes], group: str) -> None:

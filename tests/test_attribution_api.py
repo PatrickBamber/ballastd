@@ -757,10 +757,12 @@ def test_existing_container_refused_before_reserving(
 
 
 @linux_only
-@pytest.mark.parametrize("nested", [True, False])
+@pytest.mark.parametrize(("nested", "slow"), [(True, False), (False, False), (False, True)])
 def test_reserve_discovers_docker_id_from_its_own_launch(
-    stub: Stub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool
+    stub: Stub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool, slow: bool
 ) -> None:
+    if slow:
+        monkeypatch.setattr(cli_module, "CONTAINER_WAIT_S", 0.0)
     _fake_systemd_run(tmp_path, monkeypatch, EXEC)
     monkeypatch.setattr(cli_module, "wait_for_scope", lambda *_: JOB)
     monkeypatch.setattr(cli_module, "_local_boot_id", lambda: BOOT)
@@ -772,6 +774,7 @@ def test_reserve_discovers_docker_id_from_its_own_launch(
 case "$1" in
 run)
     if [ "$2" = --cidfile ]; then
+        sleep {0.4 if slow else 0}
         echo {cid} > "$3"
         shift 2
     fi
@@ -790,5 +793,6 @@ esac
     result = CliRunner().invoke(main, ["reserve", "12GiB", "--url", stub.url, "--", *command])
     assert result.exit_code == 0, result.output
     (sent,) = [b for _, p, _, b in stub.seen if p.endswith("/attribution")]
+    assert ("still looking" in result.stderr) or not slow
     assert sent["cgroup"] == group
     assert sent["boot_id"] == BOOT

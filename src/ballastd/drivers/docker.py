@@ -305,7 +305,9 @@ class DockerDriver(Runtime):
 
     def output(self, _: ProcessIdentity) -> str | None:
         """The end of the container's log. ``docker rm`` deletes it for good."""
-        result = self.call("docker", "logs", "--tail", str(_LINES_KEPT), self.container)
+        result = self.call(
+            "docker", "logs", "--tail", str(_LINES_KEPT), self.container, errors="replace"
+        )
         return result.stdout + result.stderr if result.returncode == 0 else None
 
     def finalize(self, process: ProcessIdentity) -> None:

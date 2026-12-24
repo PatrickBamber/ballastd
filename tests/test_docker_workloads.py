@@ -608,6 +608,15 @@ def test_docker_stop_grace_and_finalize(host: DockerHost, grace: float, seconds:
         d.stop(process, -1)
 
 
+def test_output_that_is_not_text_is_kept_all_the_same() -> None:
+    def prints(_: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        code = r"import sys; sys.stdout.buffer.write(b'the \xff reason')"
+        return subprocess.run([sys.executable, "-c", code], **kw)  # noqa: PLW1510, S603
+
+    d = DockerDriver("ballastd-w", probe=cast(CgroupV2Probe, Mock()), runner=prints)
+    assert d.output(Mock()) == "the \ufffd reason"
+
+
 def test_request_stop_uses_the_image_stop_signal(host: DockerHost) -> None:
     d = docker(host, "ballastd-w")
     process = d.launch("w", docker_spec("w", GIB).launch)

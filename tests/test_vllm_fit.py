@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from ballastd.api.schemas import PlanResponse
 from ballastd.errors import StateStoreCorrupt
 from ballastd.failedoutput import keep
 from ballastd.lease import ProcessIdentity
@@ -255,6 +256,21 @@ def test_a_failed_start_keeps_what_was_printed(
         kept = tmp_path / "failed-starts" / "llm.log"
         assert "exceeds the blocks" in kept.read_text()
         assert os.name == "nt" or kept.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize("warning", [None, "not enough is free"])
+def test_a_plan_names_the_warning_only_if_there_is_one(warning: str | None) -> None:
+    plan = PlanResponse(
+        workload="llm",
+        feasible=True,
+        needs_eviction=False,
+        victims=(),
+        reasons=(),
+        pools=(),
+        summary="",
+        startup_warning=warning,
+    )
+    assert plan.model_dump(mode="json").get("startup_warning", "absent") == (warning or "absent")
 
 
 def test_only_the_end_of_the_last_output_is_kept(tmp_path: Path) -> None:

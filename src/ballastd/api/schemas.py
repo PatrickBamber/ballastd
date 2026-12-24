@@ -7,16 +7,18 @@ having the field silently ignored.
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     BeforeValidator,
     Field,
+    SerializerFunctionWrapHandler,
     StrictBool,
     StrictFloat,
     StrictInt,
     StrictStr,
     StringConstraints,
+    model_serializer,
     model_validator,
 )
 from pydantic.types import Strict
@@ -506,7 +508,15 @@ class PlanResponse(StrictModel):
     observation_error: StrictStr | None = None
     """Set if a fresh probe sweep failed; the plan then uses the last observation."""
     startup_warning: StrictStr | None = None
-    """Why its own server may refuse to start although the plan fits."""
+    """Why its own server may refuse to start although the plan fits. Left out if there is
+    nothing to say: a linked dashboard before 0.6.0 refuses a plan with a field it does not know."""
+
+    @model_serializer(mode="wrap")
+    def _without_empty_warning(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.startup_warning is None:
+            data.pop("startup_warning", None)
+        return data
 
 
 class ReclaimView(StrictModel):
