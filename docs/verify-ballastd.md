@@ -199,6 +199,8 @@ ballast serve --config "$TWO/b/ballastd.toml" --fake --port 17452 &
 | Share | On `:17452/ui`, Settings > Machines > Share this machine, address `127.0.0.1`, port `17460` | An invitation and a key; no restart needed |
 | Add | On `:17451/ui`, Settings > Machines > Add a machine, paste, name it | "Waiting for approval", and the same dashboard key on both |
 | Approve | On `:17452/ui`, allow viewing, then full control | `:17451` shows a tab for the machine; with viewing only, its controls are off |
+| Two ways | On `:17451/ui`, open the map, **Make it two-way**, then add the offer on `:17452/ui` | A line with both directions; each dashboard shows the other machine |
+| Unlink | **Unlink** on one of them, then pair again | Both directions end at once, on both sides |
 | Offline | Stop daemon `b` | The machine shows as not running, keeps its last figures, controls off |
 | Revoke | Restart `b`, revoke the dashboard there | "Access revoked" on `a` |
 | Command line | `ballast link --directory "$TWO/b/links" listen 127.0.0.1 17460`, restart `b`, `invite`; then `ballast link --directory "$TWO/a/links" connect 127.0.0.1 17460 --name b --fingerprint <fp>` with the short code, `ballast link --directory "$TWO/b/links" approve <fp>` | `ballast link --directory "$TWO/a/links" list` shows the target |

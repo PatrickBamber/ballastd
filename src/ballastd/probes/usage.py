@@ -6,7 +6,7 @@ cgroup: ``memory.current`` of the allocating scope does not move. NVML does
 report them per process. The two figures are disjoint, so what a scope really
 uses is their sum::
 
-    usage(scope) = max(0, memory.current - inactive_file)
+    usage(scope) = max(0, memory.current - inactive_file - active_file)
                  + sum(NVML used memory of every process in the scope)
 
 :class:`SharedGpuUsage` supplies the second term for workloads, reservations and
@@ -26,6 +26,7 @@ fdinfo (:mod:`ballastd.probes.drm_fdinfo`) with ``amd-smi`` as a fallback.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TypeVar
@@ -49,6 +50,10 @@ __all__ = [
 ]
 
 log = logging.getLogger("ballastd")
+
+_RETRY_WITHIN_S = 2.0
+"""A driver that failed is asked once more, if the first try failed within this time.
+One that timed out is not: a second wait would make the sweep too old."""
 
 #: ``pid -> cgroup path`` of a live process, or ``None`` if it no longer exists.
 CgroupOf = Callable[[int], str | None]
@@ -77,6 +82,8 @@ class SharedGpuReading:
     processes: tuple[SharedGpuProcess, ...] = ()
     problem: str | None = None
     """Why some memory may be missing (``None``: every process was accounted for)."""
+    present: bool = False
+    """This host has a unified-memory GPU whose processes were asked for."""
 
     def in_scope(self, scope: str) -> tuple[SharedGpuProcess, ...]:
         return tuple(p for p in self.processes if in_scope(p.group, scope))
@@ -92,24 +99,38 @@ class SharedGpuReading:
             for p in self.processes
         )
         return SharedGpuReading(
-            tuple(p for p in kept if p.used_bytes), self.problem or other.problem
+            tuple(p for p in kept if p.used_bytes),
+            self.problem or other.problem,
+            self.present or other.present,
         )
 
 
 class SharedGpuUsage:
     def __init__(
-        self, gpus: GpuMemoryProbe, processes: GpuProcessProbe, cgroup_of: CgroupOf
+        self,
+        gpus: GpuMemoryProbe,
+        processes: GpuProcessProbe,
+        cgroup_of: CgroupOf,
+        *,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._gpus = gpus
         self._processes = processes
         self._cgroup_of = cgroup_of
+        self._clock = clock
         self._inventory: tuple[GpuMemory, ...] | None = None
         self._last_problem: str | None = None
 
     def read(self) -> SharedGpuReading:
         """Every live process on a unified-memory GPU, with its cgroup. Never raises."""
+        started = self._clock()
         try:
-            reading = self._read()
+            try:
+                reading = self._read()
+            except ProbeError:
+                if self._clock() - started > _RETRY_WITHIN_S:
+                    raise
+                reading = self._read()
         except ProbeError as exc:
             reading = SharedGpuReading(problem=str(exc))
         if reading.problem != self._last_problem:
@@ -161,7 +182,7 @@ class SharedGpuUsage:
                 continue
             if group is not None:
                 rows.append(SharedGpuProcess(row.pid, group, gpu, row.used_bytes))
-        return SharedGpuReading(tuple(rows), problem)
+        return SharedGpuReading(tuple(rows), problem, present=True)
 
 
 @dataclass(frozen=True, slots=True)

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -204,12 +205,18 @@ def test_a_definition_that_ballast_did_not_write_is_left_alone(tmp_path: Path) -
     assert definition.read_text() == "<Task/>"
 
 
-def test_install_refuses_what_the_daemon_would_refuse(tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
+def test_install_refuses_a_token_file_that_others_can_read(tmp_path: Path) -> None:
     env_file = token_file(tmp_path / "ballastd.env")
     env_file.chmod(0o644)
     runner = no_task()
     with pytest.raises(ServiceError):
         install(task_spec(tmp_path, env_file=env_file), tmp_path / "t.xml", runner)
+    assert runner.calls == []
+
+
+def test_install_refuses_an_open_address_without_tokens(tmp_path: Path) -> None:
+    runner = no_task()
     with pytest.raises(ServiceError, match="refusing to bind"):
         install(task_spec(tmp_path), tmp_path / "t.xml", runner, bind_host="0.0.0.0")
     assert runner.calls == []
@@ -262,7 +269,8 @@ def test_a_task_that_cannot_be_deleted_keeps_its_definition(tmp_path: Path) -> N
 def test_status_tells_registered_from_running(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
+    for variable in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(variable, str(tmp_path))
     definition = tmp_path / "ballastd.task.xml"
     absent = svc.status("taskscheduler", "user", definition, runner=no_task())
     assert absent.state == {
@@ -285,7 +293,8 @@ def test_status_tells_registered_from_running(
 
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setenv("HOME", str(tmp_path))
+    for variable in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(variable, str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
     config = tmp_path / ".config/ballastd/ballastd.toml"
     config.parent.mkdir(parents=True)
@@ -298,7 +307,9 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> FakeRunner:
     fake = no_task()
     monkeypatch.setattr(svc, "run_command", fake)
     monkeypatch.setattr("sys.platform", "win32")
-    monkeypatch.setattr(svc, "resolve_windowless_python", lambda explicit: Path("/py/pythonw.exe"))
+    monkeypatch.setattr(
+        svc, "resolve_windowless_python", lambda explicit: Path.cwd() / "pythonw.exe"
+    )
     monkeypatch.setattr(svc, "_windows_user", lambda: "S-1-5-21-1")
     monkeypatch.setattr(svc, "_check_auth", lambda *args: None)
     return fake

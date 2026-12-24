@@ -11,10 +11,11 @@ Targets == <<"resident", "resident">>
 \* wal is the durable request table. The live lease index is volatile.
 \* hold is one memory reservation for a job the daemon does not launch: "flat"
 \* while nothing says which memory is the job's, "scoped" once it is attributed.
+\* used is what a launched request's process has allocated and a sweep measured.
 VARIABLES pool, wal, live, daemon, pressure, victim, credit, timers, unsafe,
-          hold, holdPool, holdUse
+          hold, holdPool, holdUse, used
 holdVars == <<hold, holdPool, holdUse>>
-vars == <<pool, wal, live, daemon, pressure, victim, credit, timers, unsafe, holdVars>>
+vars == <<pool, wal, live, daemon, pressure, victim, credit, timers, unsafe, holdVars, used>>
 
 Active == {i \in Clients : wal[i] \in {"admitted", "starting", "running"}}
 InPool(d) == {i \in Active : pool[i] = d}
@@ -24,15 +25,24 @@ Up == daemon # "down"
 Held(d) == holdPool = d /\ hold \in {"flat", "scoped"}
 Flat(d) == holdPool = d /\ hold = "flat"
 Max(a, b) == IF a > b THEN a ELSE b
+Loading(i) == IF wal[i] = "starting" THEN 1 ELSE 0
+Unloaded(i, d) == IF i \in Starting(d) THEN 1 ELSE 0
 Min(a, b) == IF a < b THEN a ELSE b
 
-\* Resident uses its full charge. Each running client exposes one unit.
-\* STARTING and admitted clients expose zero and owe their entire charge.
-Observed(d) == Cardinality({i \in InPool(d) : wal[i] = "running"})
+\* Resident uses its full charge. A STARTING or running client exposes what it
+\* has used, from nothing to its charge. An admitted one has no process and owes
+\* its entire charge.
+Shown(i, d) == IF i \in InPool(d) /\ wal[i] \in {"starting", "running"} THEN used[i] ELSE 0
+Observed(d) == Shown(1, d) + Shown(2, d)
 Base(d) == 5 - (IF d = "ram" THEN 2 + pressure ELSE 0)
 Available(d) == Base(d) + (IF d = "ram" THEN credit ELSE 0) - Observed(d)
                 - (IF Held(d) THEN holdUse ELSE 0)
 Owed(d) == Charge * Cardinality(InPool(d)) - Observed(d)
+             + (IF Fault = "doubleStart" THEN Shown(1, d) * Loading(1) + Shown(2, d) * Loading(2)
+                ELSE 0)
+             - (IF Fault = "assumeStart" THEN (Charge - used[1]) * Unloaded(1, d)
+                                             + (Charge - used[2]) * Unloaded(2, d)
+                ELSE 0)
 \* An attributed reservation owes only what its job does not use yet.
 HoldOwed(d) ==
     CASE ~Held(d) \/ Fault = "forgetHold" -> 0
@@ -56,6 +66,7 @@ Init ==
     /\ daemon = "up" /\ pressure = 0
     /\ victim = "present" /\ credit = 0
     /\ hold = "none" /\ holdPool \in Pools /\ holdUse = 0
+    /\ used = [i \in Clients |-> 0]
 
 SetPhase(i, p) == wal' = [wal EXCEPT ![i] = p]
 Unlocked(i) == pool[i] # "ram" \/ Switchers \subseteq {i}
@@ -66,7 +77,7 @@ Admit(i) ==
     /\ SetPhase(i, "admitted")
     /\ live' = live \cup {i} /\ timers' = timers \cup {i}
     /\ unsafe' = (Budget(pool[i]) - Charge < Floor)
-    /\ UNCHANGED <<victim, credit>>
+    /\ UNCHANGED <<victim, credit, used>>
 
 BeginSwitch(i) ==
     /\ wal[i] = "pending" /\ pool[i] = "ram" /\ victim = "present"
@@ -74,14 +85,14 @@ BeginSwitch(i) ==
     /\ SetPhase(i, "stopping") /\ victim' = "stopping"
     /\ credit' = IF Fault = "earlyCredit" THEN Charge ELSE 0
     /\ timers' = IF Fault = "earlyTimer" THEN timers \cup {i} ELSE timers
-    /\ UNCHANGED <<live, unsafe>>
+    /\ UNCHANGED <<live, unsafe, used>>
 
 Verify(i) ==
     /\ wal[i] = "stopping"
     /\ SetPhase(i, "verified") /\ victim' = "gone"
     /\ credit' = Charge * (IF Fault = "duplicate" THEN Len(Targets)
                            ELSE Cardinality({Targets[k] : k \in DOMAIN Targets}))
-    /\ UNCHANGED <<live, timers, unsafe>>
+    /\ UNCHANGED <<live, timers, unsafe, used>>
 
 Start(i) ==
     /\ wal[i] = "admitted"
@@ -89,11 +100,11 @@ Start(i) ==
     /\ Headroom(pool[i]) >= Floor \/ Fault = "skipCheck"
     /\ SetPhase(i, "starting")
     /\ unsafe' = (Budget(pool[i]) < Floor)
-    /\ UNCHANGED <<live, timers, victim, credit>>
+    /\ UNCHANGED <<live, timers, victim, credit, used>>
 
 FinishStart(i) ==
     /\ wal[i] = "starting" /\ SetPhase(i, "running")
-    /\ UNCHANGED <<live, timers, victim, credit, unsafe>>
+    /\ UNCHANGED <<live, timers, victim, credit, unsafe, used>>
 
 \* Owner cancellation, rejection, stop failure or failed launch. Once
 \* verified gone, the resident stays stopped. Roll back only the new lease.
@@ -103,7 +114,14 @@ Close(i, owner) ==
     /\ live' = IF Fault = "leak" /\ wal[i] = "starting" THEN live ELSE live \ {i}
     /\ timers' = timers \ {i}
     /\ victim' = IF wal[i] = "stopping" THEN "present" ELSE victim
+    /\ used' = [used EXCEPT ![i] = 0]
     /\ UNCHANGED <<credit, unsafe>>
+
+\* A sweep measures a launched request: while it loads and afterwards, up or down.
+LoadUse(i) ==
+    /\ Up /\ wal[i] \in {"starting", "running"}
+    /\ used' = [used EXCEPT ![i] = (used[i] + 1) % (Charge + 1)]
+    /\ UNCHANGED <<pool, wal, live, daemon, pressure, victim, credit, timers, unsafe, holdVars>>
 
 Step(i) ==
     /\ Up /\ UNCHANGED <<daemon, pool, pressure, holdVars>>
@@ -112,17 +130,17 @@ Step(i) ==
 
 Crash ==
     /\ daemon = "up" /\ daemon' = "down" /\ live' = {}
-    /\ UNCHANGED <<pool, wal, pressure, victim, credit, timers, unsafe, holdVars>>
+    /\ UNCHANGED <<pool, wal, pressure, victim, credit, timers, unsafe, holdVars, used>>
 Recover ==
     /\ daemon = "down" /\ daemon' = "recovered"
     /\ live' = IF Fault = "lose" THEN {} ELSE Active
-    /\ UNCHANGED <<pool, wal, pressure, victim, credit, timers, unsafe, holdVars>>
+    /\ UNCHANGED <<pool, wal, pressure, victim, credit, timers, unsafe, holdVars, used>>
 PressureChange ==
     /\ pressure' = 2 - pressure
-    /\ UNCHANGED <<pool, wal, live, daemon, victim, credit, timers, unsafe, holdVars>>
+    /\ UNCHANGED <<pool, wal, live, daemon, victim, credit, timers, unsafe, holdVars, used>>
 
 \* Everything but the reservation (and the verdict on the decision to make it).
-HoldStep == UNCHANGED <<pool, wal, live, daemon, pressure, victim, credit, timers, holdPool>>
+HoldStep == UNCHANGED <<pool, wal, live, daemon, pressure, victim, credit, timers, holdPool, used>>
 Reserve ==
     /\ Up /\ hold = "none" /\ (holdPool # "ram" \/ Switchers = {})
     /\ Headroom(holdPool) >= Floor + Hold
@@ -139,7 +157,7 @@ Unreserve ==
     /\ Up /\ hold \in {"flat", "scoped"} /\ hold' = "gone" /\ holdUse' = 0
     /\ HoldStep /\ UNCHANGED unsafe
 
-Next == Crash \/ Recover \/ PressureChange \/ Reserve \/ Attribute \/ HoldUse \/ Unreserve \/ (\E i \in Clients : Step(i))
+Next == Crash \/ Recover \/ PressureChange \/ Reserve \/ Attribute \/ HoldUse \/ Unreserve \/ (\E i \in Clients : LoadUse(i) \/ Step(i))
 Spec == Init /\ [][Next]_vars /\ WF_vars(Recover)
         /\ (\A i \in Clients : WF_vars(Step(i)))
 

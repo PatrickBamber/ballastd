@@ -237,7 +237,10 @@ def test_calibrate_recommends_floor_and_charge(tmp_path: Path) -> None:
             )
 
     put(tmp_path / "cg/job/memory.current", str(3 * GIB))
-    put(tmp_path / "cg/job/memory.stat", f"inactive_file {GIB}\nfile {2 * GIB}\nshmem {GIB}\n")
+    put(
+        tmp_path / "cg/job/memory.stat",
+        f"inactive_file {GIB}\nactive_file 0\nfile {2 * GIB}\nshmem {GIB}\n",
+    )
     put(tmp_path / "cg/job/memory.peak", str(50 * GIB))  # page cache of an earlier load: ignored
     from ballastd.probes import CgroupV2Probe, SharedGpuUsage  # noqa: PLC0415
     from ballastd.probes.protocol import GpuMemory, GpuProcessMemory, GpuVendor  # noqa: PLC0415
@@ -322,7 +325,7 @@ def test_cli_state_check_json(tmp_path: Path) -> None:
     db = tmp_path / DB_FILENAME
     StateStore.create(db).close()
     ok = CliRunner().invoke(main, ["state", "check", str(db), "--json"])
-    assert json.loads(ok.output)["schema_version"] == 4
+    assert json.loads(ok.output)["schema_version"] == 5
     db.write_bytes(b"garbage")
     bad = CliRunner().invoke(main, ["state", "check", str(db), "--json"])
     assert bad.exit_code == EXIT_INVALID

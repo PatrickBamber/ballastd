@@ -34,11 +34,19 @@ ASSETS = {
     "pairing.js": "text/javascript",
     "signin.js": "text/javascript",
     "tour.js": "text/javascript",
+    "map.js": "text/javascript",
+    "suggestions.js": "text/javascript",
     "style.css": "text/css",
+    "fleet.css": "text/css",
     "dom.js": "text/javascript",
     "charts.js": "text/javascript",
     "detail.js": "text/javascript",
     "visual.js": "text/javascript",
+    "memory.js": "text/javascript",
+    "owners.js": "text/javascript",
+    "starting.js": "text/javascript",
+    "advise.js": "text/javascript",
+    "memory.css": "text/css",
     "status-green.png": "image/png",
     "status-amber.png": "image/png",
     "status-red.png": "image/png",
@@ -47,6 +55,10 @@ PAGES = ("/ui", *(f"/ui/assets/{name}" for name in ASSETS))
 SCRIPTS = (
     "dom.js",
     "charts.js",
+    "owners.js",
+    "starting.js",
+    "memory.js",
+    "advise.js",
     "visual.js",
     "detail.js",
     "machines.js",
@@ -54,8 +66,11 @@ SCRIPTS = (
     "signin.js",
     "tour.js",
     "environments.js",
+    "map.js",
+    "suggestions.js",
     "app.js",
 )
+STYLES = ("style.css", "memory.css", "fleet.css")
 HARNESS = Path(__file__).with_name("webui_harness.mjs")
 NODE = shutil.which("node")
 TOKENS = AuthConfig.from_tokens(read=[READ], mutate=[MUTATE])
@@ -151,9 +166,17 @@ def test_page_is_self_contained_and_has_nothing_the_policy_blocks(tmp_path: Path
             assert (link["href"] or "").startswith("https://github.com/PatrickBamber/ballastd")
             assert link["rel"] == "noopener noreferrer"
             assert not [name for name in link if name == "style" or name.startswith("on")]
+        forms = {
+            (link["href"] or "").partition("?template=")[2]
+            for link in scan.links
+            if "/issues/new" in (link["href"] or "")
+        }
+        assert forms == {"bug_report.yml", "feature_request.yml"}
+        templates = Path(__file__).parents[1] / ".github" / "ISSUE_TEMPLATE"
+        assert all((templates / form).is_file() for form in forms)
         assert all("//" not in reference for reference in scan.references)
         assert all(client.get(target).status_code == 200 for target in targets)
-    for name in (*SCRIPTS, "style.css"):
+    for name in (*SCRIPTS, *STYLES):
         text = web_text(name).replace('"http://www.w3.org/2000/svg"', "")
         text = text.replace("`url(#arrow-${kind})`", "")
         assert re.search(r"https?://|@import|url\(", text) is None
@@ -349,7 +372,8 @@ def test_gui_sources_have_no_inline_comments() -> None:
         assert [t.string for t in tokens if t.type == tokenize.COMMENT] == []
     for name in SCRIPTS:
         assert re.search(r"/\*|(^|\s)//", web_text(name), re.MULTILINE) is None
-    assert "/*" not in web_text("style.css")
+    for name in STYLES:
+        assert "/*" not in web_text(name)
     assert "<!--" not in web_text("index.html")
 
 
@@ -439,7 +463,8 @@ def test_gui_routes_stay_out_of_the_api_schema(tmp_path: Path) -> None:
 
 def test_spacing_comes_from_the_scale() -> None:
     """Gaps, paddings and margins use ``--space-*``, so that the page keeps one rhythm."""
-    _, _, rules = web_text("style.css").partition("}\n")
+    _, _, base = web_text("style.css").partition("}\n")
+    rules = base + web_text("fleet.css")
     found = re.findall(
         r"(?m)^\s*(?:(?:row-|column-)?gap|padding[a-z-]*|margin[a-z-]*):[^;]*;", rules
     )

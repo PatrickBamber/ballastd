@@ -12,8 +12,8 @@ memory, so it must not block release. Clean, disk-backed page cache
 (binaries, libraries, model weights read from disk) also stays charged after
 exit: the kernel only drops it under pressure, and ``MemAvailable`` already
 counts it as available, so it does not block release either. Usage is the
-scope's *working set*, ``max(0, memory.current - inactive_file)``, so inactive
-page cache is never reported as usage (see
+scope's *working set*, ``max(0, memory.current - inactive_file - active_file)``,
+so page cache is never reported as usage (see
 :class:`~ballastd.probes.protocol.ScopeMemory`). User pages that cannot simply
 be dropped keep the scope :attr:`~ScopeState.PINNED` (fail closed):
 anonymous memory, tmpfs, ``/dev/shm`` and memfds (``shmem``), ramfs and
@@ -177,18 +177,22 @@ class CgroupV2Probe:
             return stat
 
     def read_scope_memory(self, cgroup_path: str) -> ScopeMemory:
-        """``memory.current`` and the inactive page cache in it.
+        """``memory.current`` and the page cache in it.
 
-        An unreadable ``memory.stat``, or one without ``inactive_file``, is not
-        an error: the whole of ``memory.current`` then counts as used.
+        An unreadable ``memory.stat``, or one without the counters, is not an
+        error: how much of ``memory.current`` is in use is then not known.
         """
         current = self.read_memory_current(cgroup_path)
         try:
-            inactive = self.read_memory_stat(cgroup_path).get("inactive_file", 0)
-        except ProbeError:
-            inactive = 0
+            stat = self.read_memory_stat(cgroup_path)
+            cache: int | None = stat["inactive_file"] + stat["active_file"]
+            mapped = stat.get("file_mapped", 0)
+        except (ProbeError, KeyError):
+            cache, mapped = None, 0
         with reading("scope memory"):
-            return ScopeMemory(current_bytes=current, inactive_file_bytes=inactive)
+            return ScopeMemory(
+                current_bytes=current, page_cache_bytes=cache, mapped_file_bytes=mapped
+            )
 
     def pinned_pages(self, cgroup_path: str) -> dict[str, int]:
         """Non-zero user-page counters still charged to the scope (empty: none).
@@ -226,8 +230,8 @@ class CgroupV2Probe:
             cgroup_path, lambda: self._inspect(cgroup_path)[0], removed=ScopeState.REMOVED
         )
 
-    def _inspect(self, cgroup_path: str) -> tuple[ScopeState, int]:
-        """State and working set of an existing scope.
+    def _inspect(self, cgroup_path: str) -> tuple[ScopeState, ScopeMemory]:
+        """State and memory of an existing scope.
 
         Membership is read first: an unpopulated scope cannot be re-entered, so
         the counters read afterwards describe a settled scope. User pages are
@@ -236,7 +240,7 @@ class CgroupV2Probe:
         """
         with reading("scope state"):
             populated = self.is_populated(cgroup_path)
-            used = self.read_scope_memory(cgroup_path).working_set
+            used = self.read_scope_memory(cgroup_path)
             if populated:
                 return ScopeState.POPULATED, used
             if self.pinned_pages(cgroup_path):
@@ -262,20 +266,23 @@ class CgroupV2Probe:
         """Working set of the scope; :class:`ScopeGone` only on confirmed removal.
 
         An empty scope holding no user pages reports zero: its kernel-only
-        residual is not workload memory (see :class:`ScopeState`).
+        residual is not workload memory (see :class:`ScopeState`). One whose
+        page cache is not known reports nothing, so its charge stays owed.
         """
         try:
-            state, used = self._inspect(cgroup_path)
+            state, memory = self._inspect(cgroup_path)
         except ProbeError as exc:
             if _not_found(exc) and self._confirmed_removed(cgroup_path):
                 raise ScopeGone(f"cgroup {cgroup_path} no longer exists") from exc
             raise
+        usage = {} if memory.page_cache_bytes is None else {"host": memory.working_set}
         with reading("workload usage"):
             return WorkloadUsage.model_validate(
                 {
                     "workload_id": workload_id,
                     "cgroup_path": cgroup_path,
-                    "usage": {"host": 0 if state is ScopeState.RELEASED else used},
+                    "usage": {"host": 0} if state is ScopeState.RELEASED else usage,
+                    "mapped_file_bytes": memory.mapped_file_bytes,
                     "populated": state is ScopeState.POPULATED,
                 }
             )

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security problem privately
+    url: https://github.com/PatrickBamber/ballastd/security/advisories/new
+    about: Never open a public issue for a vulnerability.
+  - name: Setup guide
+    url: https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md
+    about: Install ballastd, add the tray icon and link machines.

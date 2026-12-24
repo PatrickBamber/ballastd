@@ -11,7 +11,7 @@ Protocol                Source                                          Impl.
 ``RefaultProbe``        ``/proc/vmstat`` workingset/major faults        M2
 ``GpuMemoryProbe``      NVML (NVIDIA) or AMD sysfs (``mem_info_*``)     M2
 ``WorkloadUsageProbe``  per-workload cgroup working set,                M2
-                        ``memory.current - inactive_file``
+                        ``memory.current - inactive_file - active_file``
 ``GpuProcessProbe``     NVML per-process device memory (dedicated       M2
                         VRAM, or unified memory outside the cgroup)
 ``CgroupProbe``         cgroup v2 ``cgroup.events`` ``populated``,      M2
@@ -75,6 +75,9 @@ class MemInfo(StrictModel):
     mem_available: ByteCount
     swap_total: ByteCount
     swap_free: ByteCount
+    file_cache: ByteCount | None = None
+    """``Inactive(file)`` on Linux: file cache the kernel gives back first, already part
+    of ``mem_available``. ``None`` elsewhere. For people only."""
 
     @model_validator(mode="after")
     def _bounded(self) -> Self:
@@ -184,21 +187,26 @@ class GpuProcessMemory(StrictModel):
 class ScopeMemory(StrictModel):
     """Host memory one cgroup v2 scope is charged for, at one instant.
 
-    ``memory.current`` also counts clean page cache nobody uses any more. The
-    kernel reports it as ``inactive_file`` and ``MemAvailable`` already counts it
-    as available, so it must be subtracted or it would be counted twice.
-    ``file`` is the wrong counter for that: it includes ``shmem`` (tmpfs,
-    ``/dev/shm``, CUDA IPC segments), which cannot be dropped.
+    ``memory.current`` also counts page cache, such as a model file that was read. The
+    kernel reports it as ``inactive_file`` and ``active_file``, and ``MemAvailable``
+    already counts both as available. They must be subtracted: a model that is loading would
+    otherwise owe less for memory that is still offered to others. ``file`` is the wrong
+    counter for that: it includes ``shmem`` (tmpfs, ``/dev/shm``, CUDA IPC segments), which
+    cannot be dropped and is on neither of the two lists.
     """
 
     current_bytes: ByteCount
-    inactive_file_bytes: ByteCount = 0
-    """0 when ``memory.stat`` does not say: nothing is then subtracted."""
+    page_cache_bytes: ByteCount | None = 0
+    """``None`` when ``memory.stat`` does not say. What is in use is then not known: page
+    cache may not pass for it."""
+    mapped_file_bytes: ByteCount = 0
+    """The part of the page cache that processes have mapped, such as the weights of a model
+    that runs from its file. It is available memory, but the workload is slow without it."""
 
     @property
     def working_set(self) -> int:
-        """``max(0, memory.current - inactive_file)`` (the two reads are not atomic)."""
-        return max(0, self.current_bytes - self.inactive_file_bytes)
+        """``memory.current`` without page cache, never below 0 (the reads are not atomic)."""
+        return max(0, self.current_bytes - (self.page_cache_bytes or 0))
 
 
 class WorkloadUsage(StrictModel):
@@ -207,8 +215,11 @@ class WorkloadUsage(StrictModel):
     workload_id: Identifier
     cgroup_path: CgroupPath
     usage: FrozenMap[Identifier, ByteCount]
+    """Without a figure for what could not be measured."""
     populated: bool
     """``cgroup.events`` ``populated``: any process (incl. orphaned children) remains."""
+    mapped_file_bytes: ByteCount = 0
+    """See :class:`ScopeMemory`. Not part of ``usage``."""
 
 
 @runtime_checkable

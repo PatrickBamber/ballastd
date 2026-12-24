@@ -136,7 +136,7 @@ def test_an_idle_workload_is_planned_then_stopped_and_its_memory_is_free(
         assert [r["workload_id"] for r in plan["reclaim"]] == [idle]
         assert plan["frees"] == {"unified": 4 * GIB}
         assert plan["reclaim"][0]["idle_s"] >= IDLE_AFTER
-        assert plan["kept"] == [{"workload_id": busy, "reason": "in use"}]
+        assert plan["kept"] == [{"workload_id": busy, "reason": "in use", "code": "in_use"}]
         before = await state(c)
         assert len(before["workloads"]) == 2
         done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
@@ -177,10 +177,9 @@ def test_what_was_used_since_the_plan_is_skipped(
                 assert renewed.status == 200
         done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
         assert done["stopped"] == [idle]
-        reason = "not known to be idle: its server did not answer"
-        assert done["skipped"] == [
-            {"workload_id": used, "reason": reason if change == "silent" else "in use"}
-        ]
+        silent = ("not known to be idle: its server did not answer", "unknown")
+        reason, code = silent if change == "silent" else ("in use", "in_use")
+        assert done["skipped"] == [{"workload_id": used, "reason": reason, "code": code}]
         assert [w["state"] for w in (await state(c))["workloads"]] == ["running"]
 
     serve(tmp_path, scenario, {"used": one, "idle": two})
@@ -196,7 +195,8 @@ def test_a_workload_used_since_the_plan_stays_even_if_it_is_idle_again(
         await c.request("POST", f"/leases/{lease}/renew", {"owner": "model-owner"})
         await asyncio.sleep(IDLE_AFTER + 0.05)
         done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
-        assert done["skipped"] == [{"workload_id": wid, "reason": "used since the plan"}]
+        reason = "used since the plan"
+        assert done["skipped"] == [{"workload_id": wid, "reason": reason, "code": "in_use"}]
 
     serve(tmp_path, scenario, {"model": servers()})
 
@@ -239,7 +239,7 @@ def test_a_protected_workload_is_shown_as_idle_but_never_offered(
         assert (shown["use"]["reclaimable"], shown["use"]["reason"]) == (False, reason)
         plan = await ask(c, "plan")
         assert (plan["plan_id"], plan["reclaim"]) == (None, [])
-        assert plan["kept"] == [{"workload_id": wid, "reason": reason}]
+        assert plan["kept"] == [{"workload_id": wid, "reason": reason, "code": "pinned"}]
 
     serve(tmp_path, scenario, {"model": servers()}, policy=policy)
 
@@ -256,7 +256,7 @@ def test_without_any_policy_an_idle_workload_is_offered(
         plan = await ask(c, "plan")
         assert [r["workload_id"] for r in plan["reclaim"]] == [free]
         reason = "idle, but pinned (reclaim_idle = false)"
-        assert plan["kept"] == [{"workload_id": pinned, "reason": reason}]
+        assert plan["kept"] == [{"workload_id": pinned, "reason": reason, "code": "pinned"}]
         done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
         assert done == {"stopped": [free], "skipped": [], "failed": []}
         assert [w["workload_id"] for w in (await state(c))["workloads"]] == [pinned]
@@ -287,7 +287,9 @@ def test_what_was_used_several_times_lately_is_not_offered(
         assert (uses[recurring]["reclaimable"], uses[recurring]["reason"]) == (False, reason)
         plan = await ask(c, "plan")
         assert [r["workload_id"] for r in plan["reclaim"]] == [rare]
-        assert plan["kept"] == [{"workload_id": recurring, "reason": reason}]
+        assert plan["kept"] == [
+            {"workload_id": recurring, "reason": reason, "code": "recently_used"}
+        ]
 
     serve(tmp_path, scenario, {"often": often, "once": once})
 
@@ -429,7 +431,7 @@ def test_nothing_is_stopped_while_the_daemon_ends_or_the_workload_changes(
         with monkeypatch.context() as patched:
             patched.setattr(Orchestrator, *change)
             done = await ask(c, "apply", {"plan_id": plan["plan_id"]})
-        assert done["skipped"] == [{"workload_id": wid, "reason": reason}]
+        assert done["skipped"] == [{"workload_id": wid, "reason": reason, "code": "busy"}]
 
     serve(tmp_path, scenario, {"model": servers()})
 

@@ -1,4 +1,5 @@
 import { icon } from "./charts.js";
+import { glyph, machineKind } from "./environments.js";
 import { duration, h, svg } from "./dom.js";
 
 const START_THERE = (name) =>
@@ -135,10 +136,20 @@ const cell = (title, ...children) => h("td", { "data-label": title }, ...childre
 
 const status = (tone, text) => h("span", { class: "link-state", "data-tone": tone }, text);
 
+const OFFERS = {
+  pending: (name) => `${name} still has to accept the way back.`,
+  needs_update: (name) => `${name} needs ballastd 0.5.3 to see this machine.`,
+};
+
+const way = (both) =>
+  h("span", { class: "tag" }, both ? "⇄ Two-way" : "→ One-way: you see it");
+
 function targetRow(target) {
   const { fingerprint: id, name, address } = target;
   const wrong = target.trouble ? trouble(target.trouble, name, address) : null;
   const waiting = target.trouble === "waiting";
+  const known = "two_way" in target;
+  const offer = target.two_way ? null : OFFERS[target.offer]?.(name);
   return h(
     "tr",
     { "data-key": id },
@@ -152,6 +163,8 @@ function targetRow(target) {
           : status("waiting", "Checking"),
       wrong &&
         h("p", { class: "todo" }, h("strong", null, wrong.title), h("span", null, wrong.todo)),
+      known && !waiting && h("p", { class: "soft" }, way(target.two_way)),
+      offer && h("p", { class: "soft" }, offer),
     ),
     cell(
       "Access",
@@ -162,14 +175,22 @@ function targetRow(target) {
       h(
         "div",
         { class: "actions" },
+        known &&
+          !target.two_way &&
+          !waiting &&
+          target.offer !== "pending" &&
+          act("two-way", id, "Make it two-way", { name }),
         act("pair-again", id, "Pair again", { tone: wrong?.pair ? "primary" : null, name }),
-        act("disconnect", id, "Remove", { tone: "danger", name }),
+        act(known ? "unlink" : "disconnect", id, known ? "Unlink" : "Remove", {
+          tone: "danger",
+          name,
+        }),
       ),
     ),
   );
 }
 
-function dashboardRow({ fingerprint: id, name, access, seen_s: seen }) {
+function dashboardRow({ fingerprint: id, name, access, seen_s: seen, introduced_by: by }) {
   const who = name || `Dashboard ${id.slice(0, 8)}`;
   return h(
     "tr",
@@ -178,6 +199,7 @@ function dashboardRow({ fingerprint: id, name, access, seen_s: seen }) {
       "Dashboard",
       h("strong", null, who),
       h("div", { class: "soft id" }, `${id.slice(0, 16)}…`),
+      by && h("div", { class: "soft" }, `Introduced by ${by}`),
     ),
     cell(
       "Status",
@@ -235,7 +257,7 @@ const choice = (action, name, title, text) =>
     h("span", { class: "soft" }, text),
   );
 
-const CHOICES = () =>
+const CHOICES = (pairs) =>
   h(
     "div",
     { class: "choices", "data-key": "choices" },
@@ -251,6 +273,19 @@ const CHOICES = () =>
       "Share this machine",
       "Create an invitation, so that a dashboard elsewhere can show this computer.",
     ),
+    choice(
+      "open-map",
+      "optimise",
+      "Open the map",
+      "Every machine, who sees whom, and how they reach each other.",
+    ),
+    pairs > 0 &&
+      choice(
+        "fleet",
+        "renew",
+        "Connect the whole fleet",
+        "Suggest that your machines see each other too. Each still has to approve.",
+      ),
   );
 
 const OFF = {
@@ -287,10 +322,12 @@ export function machinesSection(links, access) {
   if (!links)
     return [h("p", { class: "soft", "data-key": "wait" }, "Looking for linked machines…")];
   const { targets } = links;
+  const own = links.listener?.fingerprint;
   const pending = links.dashboards.filter((item) => !item.access);
   const allowed = links.dashboards.filter((item) => item.access);
   const empty = !targets.length && !links.dashboards.length;
   return [
+    ...(links.proposals ?? []).map((proposal) => proposalCard(proposal, links.name, own)),
     ...pending.map(requestCard),
     empty &&
       h(
@@ -320,8 +357,139 @@ export function machinesSection(links, access) {
         ["Dashboard", "Status", "Access", "Actions"],
         allowed.map(dashboardRow),
       ),
-    CHOICES(),
+    own &&
+      h("div", { class: "own-key", "data-key": "own" }, keyView(own, "Key of this machine")),
+    CHOICES(links.introducible?.length ?? 0),
   ].filter(Boolean);
 }
 
 export const accessName = (access) => (access === "control" ? "full control" : "viewing");
+
+const end = (name, label = name) =>
+  h("span", null, glyph(machineKind(name)), h("strong", null, label));
+
+const hop = (here, name) =>
+  h(
+    "p",
+    { class: "hop", "data-key": "hop" },
+    end(here, "This device"),
+    h("i", { "aria-hidden": "true" }),
+    end(name),
+  );
+
+const roughly = (seconds) => {
+  if (seconds >= 5400) return `${Math.round(seconds / 3600)} h left`;
+  return seconds >= 90 ? `${Math.round(seconds / 60)} min left` : `${duration(seconds)} left`;
+};
+
+export function proposalCard(proposal, here, own = null) {
+  const { id, kind, from_name: from, name, access, expires_in_s: left, state } = proposal;
+  const offer = kind === "offer";
+  const title = offer ? `${from} lets this machine see it` : `${from} suggests linking ${name}`;
+  const button = (action, text, tone = null, value = null) => {
+    const made = act(action, id, text, { tone, name });
+    if (value) {
+      made.setAttribute("data-value", value);
+      made.setAttribute("data-key", `${action}:${id}:${value}`);
+    }
+    return made;
+  };
+  const approved = state === "approved";
+  return h(
+    "article",
+    { class: "proposal", "data-key": `proposal:${id}`, "data-state": state },
+    h(
+      "header",
+      null,
+      h("span", { class: "request-dot", "aria-hidden": "true" }),
+      h("h4", null, title),
+      h("span", { class: "pill quiet" }, roughly(left)),
+    ),
+    hop(here ?? "", name),
+    keyView(proposal.fingerprint, `${name} must show this as its own key`),
+    own && keyView(own, `Key of this device, to compare on ${name}`),
+    !approved &&
+      h(
+        "p",
+        { class: "soft" },
+        offer
+          ? `You get to ${access === "control" ? "control" : "view"} ${name}. Adding it gives nobody access to this device.`
+          : `Nothing is trusted until you approve. What may ${name} do on this device?`,
+      ),
+    approved &&
+      h(
+        "p",
+        { class: "waiting-line" },
+        h("i"),
+        h(
+          "span",
+          { role: "status" },
+          offer
+            ? `Adding ${name}. If this takes over a minute, open the All tab on ${name}.`
+            : `You approved. ${name} still has to approve too.`,
+        ),
+      ),
+    h(
+      "div",
+      { class: "actions" },
+      button("proposal-refuse", approved ? "Withdraw" : "Refuse", "danger"),
+      !approved &&
+        offer &&
+        button("proposal-approve", `Add ${name}`, "primary"),
+      !approved && !offer && button("proposal-approve", "Allow viewing", null, "read"),
+      !approved && !offer && button("proposal-approve", "Allow full control", "primary", "control"),
+    ),
+  );
+}
+
+export function fleetActions({ confirm, links, label }) {
+  const proposalName = (id) => links()?.proposals?.find((item) => item.id === id)?.name ?? "it";
+  return {
+    async "proposal-approve"(call, id, access) {
+      const name = proposalName(id);
+      await call(
+        "POST",
+        `links/proposals/${encodeURIComponent(id)}/approve`,
+        access ? { access } : {},
+      );
+      return `Approved ${name}.`;
+    },
+
+    async "proposal-refuse"(call, id) {
+      const name = proposalName(id);
+      await call("POST", `links/proposals/${encodeURIComponent(id)}/refuse`);
+      return `Refused the link with ${name}.`;
+    },
+
+    async prefer(call, id, preference) {
+      await call("POST", "links/preferences", { machine: id, preference });
+      return null;
+    },
+
+    async unlink(call, id) {
+      const name = label(id);
+      const introduced = (links()?.dashboards ?? []).filter((item) => item.introduced_by === name);
+      const agreed = await confirm({
+        environment: "local",
+        title: `Unlink ${name}?`,
+        text: `Both directions end: this machine no longer sees ${name}, and ${name} no longer sees this one. Nothing stops running.`,
+        groups: [
+          {
+            tone: "keep",
+            heading: "Links it introduced, which stay",
+            items: introduced.map((item) => ({ name: item.name })),
+          },
+        ],
+        action: "Unlink",
+      });
+      if (!agreed) return null;
+      const { told, untied = 0 } = await call("DELETE", `links/machines/${id}`);
+      if (told === false && untied > 0) {
+        return `Unlinked, but ${name} could not be told. If it was paired by hand it may still have access: check "Can see this machine" and revoke its key.`;
+      }
+      return told === false
+        ? `Unlinked. ${name} could not be told, so it may still list this machine, but it can no longer get in.`
+        : `Unlinked ${name}.`;
+    },
+  };
+}

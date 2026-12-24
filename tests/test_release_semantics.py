@@ -47,7 +47,8 @@ BOOT = "01234567-0123-0123-0123-0123456789ab"
 PARENT = "/ballast"
 RESIDUAL_STAT = (
     "anon 0\nfile 0\nkernel 4096\nkernel_stack 0\npagetables 0\npercpu 0\nsock 0\n"
-    "vmalloc 0\nshmem 0\nzswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty 0\n"
+    "vmalloc 0\nshmem 0\nzswap 0\nzswapped 0\nfile_mapped 0\n"
+    "inactive_file 0\nactive_file 0\nfile_dirty 0\n"
     "file_writeback 0\nswapcached 0\nunevictable 0\nslab_reclaimable 4096\n"
     "slab_unreclaimable 0\nslab 4096\n"
 )

@@ -2,14 +2,15 @@
 
 ## How contributions work
 
-- **Issues are welcome.** Bug reports, reproductions and feature requests help most.
+- **Issues are welcome.** Use the [bug report or feature request form](https://github.com/PatrickBamber/ballastd/issues/new/choose),
+  also linked in the dashboard under Settings > About ballastd. Leave out tokens, IP addresses and private paths.
 - **Pull requests are by invitation only for now.** Please open an issue first; unsolicited pull requests may be closed without review.
 - **Security reports go through private reporting,** never public issues. See [SECURITY.md](SECURITY.md).
 - Workflows from outside contributors only run after maintainer approval, and CI runs only on GitHub-hosted runners.
 - `main` is protected: changes land through checked commits with passing CI, and force pushes and deletion are blocked.
 
 Contributions should keep the codebase small, strictly typed, and backed by
-tests. See [SCOPE.md](SCOPE.md) for v0.5.2 boundaries and [AGENTS.md](AGENTS.md)
+tests. See [SCOPE.md](SCOPE.md) for v0.5.3 boundaries and [AGENTS.md](AGENTS.md)
 for invariants that must not be broken.
 
 ## Development setup

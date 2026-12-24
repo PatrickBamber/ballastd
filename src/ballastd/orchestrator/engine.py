@@ -13,6 +13,7 @@ Formal action          Engine step
 ``BeginSwitch``        :meth:`Orchestrator._begin_eviction`
 ``Verify``             :meth:`Orchestrator._finalize` after release is verified
 ``Start``              :meth:`Orchestrator._begin_start`
+``LoadUse``            a sweep measuring a STARTING (or RUNNING) workload
 ``FinishStart``        readiness passed: STARTING -> RUNNING (the workload's
                        ``[workloads.readiness]`` probe, else liveness; a
                        surviving STARTING row resumes probing after ``Recover``)
@@ -150,7 +151,7 @@ from ballastd.orchestrator.planner import (
     plan_reservation,
 )
 from ballastd.orchestrator.psi_guard import ThrashGuard
-from ballastd.orchestrator.sweep import SweepReading, SweepSource
+from ballastd.orchestrator.sweep import MemorySplit, SweepReading, SweepSource
 from ballastd.orchestrator.verify import ReleaseVerifier
 from ballastd.probes.protocol import CgroupProbe, ScopeState
 from ballastd.readiness import ProbeOutcome, run_probe
@@ -442,6 +443,9 @@ class Orchestrator:
         self._unverified: dict[str, str] = {}
         self._unattributed: dict[str, int] = {}
         self._probing: dict[str, str] = {}
+        self._split: Mapping[str, MemorySplit] = {}
+        self._measurement_problem: str | None = None
+        self._file_cache: Mapping[PoolId, int] = {}
         self._changed = asyncio.Event()
         self._sweep_lock = asyncio.Lock()
         self._in_critical = False
@@ -492,6 +496,20 @@ class Orchestrator:
     def last_sweep_error(self) -> str | None:
         """Why the most recent sweep failed, whoever asked (``None``: it succeeded)."""
         return self._last_sweep_error
+
+    @property
+    def measurement_problem(self) -> str | None:
+        """Why the last applied sweep may have missed unified-memory GPU usage."""
+        return self._measurement_problem
+
+    @property
+    def file_cache(self) -> Mapping[PoolId, int]:
+        """File cache within each pool's available memory, for people only."""
+        return self._file_cache
+
+    def memory_split(self, workload_id: str) -> MemorySplit | None:
+        """Where its measured memory was in the last sweep, for people only."""
+        return self._split.get(workload_id)
 
     def sweep_age_s(self) -> float | None:
         """Seconds since that sweep on the monotonic clock (``None`` before the first)."""
@@ -695,6 +713,8 @@ class Orchestrator:
                 if raw is None:
                     # Absence of a reading is not evidence of zero usage.
                     raise ProbeError(f"probe sweep has no usage for {entry.workload_id}")
+                if entry.state is _S.STARTING and reading.file_pages_in_usage:
+                    raw = {}
                 usage[entry.workload_id], unattributed[entry.workload_id] = attribute_usage(
                     topology, entry.charges, raw
                 )
@@ -710,9 +730,13 @@ class Orchestrator:
             except (InvalidSweep, StaleObservation, TypeError, ValueError) as exc:
                 raise ProbeError(f"probe sweep rejected: {exc}") from exc
             self._unattributed = unattributed
+            self._split = {w: reading.split[w] for w in usage if w in reading.split}
+            self._measurement_problem = reading.problem
+            self._file_cache = dict(reading.cache)
         self.history.keep_only({entry.workload_id for entry in self._ledger.entries()})
         for workload_id, measured in usage.items():
-            self.history.used(workload_id, measured, observed_at)
+            pools = topology.aggregate_by_pool(measured)
+            self.history.used(workload_id, measured, observed_at, pools=pools)
         self._notify()
         return sweep
 
@@ -1507,7 +1531,13 @@ class Orchestrator:
             self._notify()
 
     async def _ready_phase(
-        self, wid: str, lease_id: str, process: ProcessIdentity, timeout_s: float
+        self,
+        wid: str,
+        lease_id: str,
+        process: ProcessIdentity,
+        timeout_s: float,
+        *,
+        timed: bool = True,
     ) -> None:
         """Formal ``FinishStart`` once ready; otherwise stop with verified release and raise.
 
@@ -1516,6 +1546,7 @@ class Orchestrator:
         STOPPING and the probe gives way to their stop. A lease that expires
         meanwhile stops it (STOPPED, :class:`LeaseExpired`). On daemon shutdown
         it is left STARTING, process untouched, for the next start to resume.
+        ``timed``: its time to readiness is kept as a start of its profile.
         """
         self._readying.add(wid)
         self._inflight.discard(wid)
@@ -1528,7 +1559,7 @@ class Orchestrator:
         interrupt, why = result.interrupt, result.detail
         if result.ready:
             if not self._lease_expired(lease_id):
-                self.mark_running(wid)
+                self.mark_running(wid, timed=timed)
                 return
             interrupt = "expired"
         if interrupt == "shutdown":
@@ -1601,7 +1632,8 @@ class Orchestrator:
     def resume_start(self, wid: str) -> bool:
         """Recovery: keep probing a surviving STARTING workload, in the background.
 
-        The workload stays STARTING (full charge, the pool's startup slot)
+        The workload stays STARTING (it owes what it does not use yet, and keeps
+        the pool's startup slot)
         while its readiness probe runs for the rest of its
         ``startup_timeout_s`` (counted from when it entered STARTING, and at
         least ``recovery_ready_timeout_s``), then becomes RUNNING or is stopped
@@ -1623,7 +1655,7 @@ class Orchestrator:
 
         async def resume() -> None:
             try:
-                await self._ready_phase(wid, lease.lease_id, process, timeout_s)
+                await self._ready_phase(wid, lease.lease_id, process, timeout_s, timed=False)
             finally:
                 self._notify()
 
@@ -1810,17 +1842,21 @@ class Orchestrator:
             return _ReadyResult(True, detail)
         return detail, min(pause, left())
 
-    def mark_running(self, wid: str) -> None:
-        """Formal ``FinishStart``."""
+    def mark_running(self, wid: str, *, timed: bool = True) -> None:
+        """Formal ``FinishStart``. The time a readiness probe took to pass is kept for the
+        profile, unless ``timed`` is off: after a restart of the daemon it is not known."""
         now = self.now_ns()
         record = self._store.get_workload(wid)
         since = record.updated_at_ns if record is not None else now  # entered STARTING
-        self._commit(
-            "running",
-            lambda: self._store.transition_workload(wid, _S.RUNNING, now_ns=now),
-            lambda: self._ledger.transition(wid, _S.RUNNING),
-        )
         spec = None if record is None else self._specs.get(record.spec_name)
+        probed = self._readiness is not None or (spec is not None and spec.readiness is not None)
+
+        def store_ops() -> None:
+            self._store.transition_workload(wid, _S.RUNNING, now_ns=now)
+            if timed and probed and record is not None:
+                self._store.add_start_time(record.spec_name, max(0, now - since))
+
+        self._commit("running", store_ops, lambda: self._ledger.transition(wid, _S.RUNNING))
         lease = self._store.get_lease_by_workload(wid)
         self._audit_workload(
             "workload.ready",

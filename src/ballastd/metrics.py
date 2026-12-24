@@ -20,7 +20,7 @@ import os
 import re
 import socket
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, Literal
 from urllib.parse import urlsplit
@@ -37,6 +37,7 @@ __all__ = [
     "OllamaModel",
     "OllamaReading",
     "VllmReading",
+    "kv_cache_reservation",
     "read_metrics",
     "tokens_since",
 ]
@@ -289,6 +290,36 @@ def _ollama_models(models: list[object]) -> Iterable[OllamaModel]:
 
 def _size(value: object) -> int | None:
     return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+_KV_FLAG = "--kv-cache-memory-bytes"
+_SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)([kKmMgGtT]|[KMGT]iB)?")
+
+
+def kv_cache_reservation(argv: Sequence[str]) -> int | None:
+    """What vLLM's ``--kv-cache-memory-bytes`` in a command reserves, or ``None``.
+
+    As vLLM reads it: ``K M G T`` (and ``KiB`` ...) are powers of 1024 and take whole numbers,
+    ``k m g t`` are powers of 1000; ``_`` may stand for ``-`` and the last one counts.
+    """
+    value = None
+    for index, argument in enumerate(argv):
+        name, joined, text = argument.partition("=")
+        if name.startswith("--") and name.replace("_", "-") == _KV_FLAG:
+            following = argv[index + 1] if index + 1 < len(argv) else ""
+            value = text if joined else following
+    match = None if value is None else _SIZE_RE.fullmatch(value.strip())
+    if match is None or len(match[1]) > 20:
+        return None
+    number, suffix = match.groups()
+    power = 0 if suffix is None else "kmgt".index(suffix[0].lower()) + 1
+    if suffix is not None and suffix.islower():
+        amount = round(float(number) * 1000**power)
+    elif "." in number:
+        return None
+    else:
+        amount = int(number) * 1024**power
+    return amount if 0 <= amount < 2**63 else None
 
 
 _PROVIDERS: Mapping[str, _Provider] = {

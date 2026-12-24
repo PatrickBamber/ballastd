@@ -532,35 +532,47 @@ _RESERVED_NOTE = (
 )
 
 
+def _pool_line(p: dict[str, Any]) -> str:
+    reserved = p.get("reserved_bytes", 0)
+    line = (
+        f"  {p['pool']:<14} {p['kind']:<8} available={_gib(p['observed_available_bytes'])} "
+        f"floor={_gib(p['floor_bytes'])} debt={_gib(p['debt_bytes'])} "
+        f"reserved={_gib(reserved)} headroom={_gib(p['headroom_bytes'])} "
+        f"admissible={_gib(p.get('admissible_bytes'))}"
+    )
+    if reserved:
+        owed = p.get("reservation_debt_bytes")
+        line += f" reservation_debt={_gib(reserved if owed is None else owed)}"
+    if _unattributed(p):
+        line += f" observed_headroom={_gib(p.get('observed_headroom_bytes'))}"
+    if "level" in p:
+        line += f" level={p['level']}"
+    if p.get("settling_bytes"):
+        line += f" settling={_gib(p['settling_bytes'])}"
+    return line
+
+
+def _unattributed(p: dict[str, Any]) -> bool:
+    """Whether a reservation is held in full. A daemon that does not say attributes nothing."""
+    amount = p.get("unattributed_reserved_bytes")
+    return bool(p.get("reserved_bytes", 0) if amount is None else amount)
+
+
 def _human_status(data: dict[str, Any]) -> str:
     lines = [f"ballastd {data['version']} driver={data['driver']} generation={data['generation']}"]
     lines.append("pools:")
-    any_unattributed = False
-    for p in data["pools"]:
-        reserved = p.get("reserved_bytes", 0)
-        line = (
-            f"  {p['pool']:<14} {p['kind']:<8} available={_gib(p['observed_available_bytes'])} "
-            f"floor={_gib(p['floor_bytes'])} debt={_gib(p['debt_bytes'])} "
-            f"reserved={_gib(reserved)} headroom={_gib(p['headroom_bytes'])} "
-            f"admissible={_gib(p.get('admissible_bytes'))}"
-        )
-        if reserved:
-            owed = p.get("reservation_debt_bytes")
-            line += f" reservation_debt={_gib(reserved if owed is None else owed)}"
-        # A daemon that does not say attributes nothing.
-        unattributed = p.get("unattributed_reserved_bytes")
-        if reserved if unattributed is None else unattributed:
-            any_unattributed = True
-            line += f" observed_headroom={_gib(p.get('observed_headroom_bytes'))}"
-        lines.append(line)
-    if any_unattributed:
+    lines += [_pool_line(p) for p in data["pools"]]
+    if any(_unattributed(p) for p in data["pools"]):
         lines.append(f"  {_RESERVED_NOTE}")
+    if problem := data.get("measurement_problem"):
+        lines.append(f"  GPU memory not fully measured: {problem}")
     lines.append(f"workloads: {len(data['workloads'])}")
     for w in data["workloads"]:
         charges = ", ".join(f"{d}={_gib(b)}" for d, b in sorted(w["charges"].items()))
         lines.append(f"  {w['workload_id']:<30} {w['state']:<9} owner={w['owner']} {charges}")
         if w.get("readiness"):
             lines.append(f"    readiness: {w['readiness']}")
+        lines += [f"    {line}" for line in _progress_and_memory(w)]
     lines.append(f"leases: {len(data['leases'])}")
     for lease in data["leases"]:
         exp = lease.get("expires_in_s")
@@ -585,6 +597,21 @@ def _human_status(data: dict[str, Any]) -> str:
     if data.get("inconsistent"):
         lines.append(f"INCONSISTENT: {data['inconsistent']}")
     return "\n".join(lines)
+
+
+def _progress_and_memory(w: dict[str, Any]) -> list[str]:
+    """How far a start is and where the memory is, as far as the daemon tells."""
+    lines = []
+    if (age := w.get("starting_for_s")) is not None:
+        typical = w.get("typical_start_s")
+        usual = "" if typical is None else f", usually {_minutes(typical)}"
+        lines.append(f"starting for {_minutes(age)}{usual}")
+    memory = w.get("memory") or {}
+    names = (("gpu_bytes", "gpu"), ("host_bytes", "host"), ("kv_cache_bytes", "kv_cache_reserved"))
+    parts = [f"{name}={_gib(memory[key])}" for key, name in names if memory.get(key) is not None]
+    if parts:
+        lines.append(f"memory: {' '.join(parts)}")
+    return lines
 
 
 def _sweep_line(data: dict[str, Any]) -> str | None:
@@ -729,6 +756,9 @@ def _human_optimise_plan(plan: dict[str, Any]) -> str:
     lines += [f"keep  {k['workload_id']}: {k['reason']}" for k in plan["kept"]]
     if not plan["reclaim"]:
         lines.append("nothing to optimise")
+    if "level" in plan:
+        lines.append(f"memory: {plan['level']}")
+    lines += [f"note  {a['reason']}" for a in plan.get("advice", ())]
     return "\n".join(lines)
 
 

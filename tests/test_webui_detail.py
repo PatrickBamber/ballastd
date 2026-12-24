@@ -85,7 +85,7 @@ def test_a_card_opens_what_is_known_of_its_workload(tmp_path: Path) -> None:
     for figure in ("Reserved4.00 GiB", "In use now2.00 GiB", "Peak3.00 GiB"):
         assert figure in shown["memory"]
     assert "starts again when ballastd restarts" in shown["memory"]
-    assert "db-owner" in shown["leases"]
+    assert "Db owner" in shown["leases"]
     assert "stranger" not in shown["leases"]
     assert "Depends ondisk" in shown["relations"]
     assert shown["events"].index("Ready") < shown["events"].index("Starting")
