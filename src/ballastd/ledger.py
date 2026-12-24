@@ -10,17 +10,21 @@ Headroom equation, per physical pool ``p``::
                 - Σ_i Σ_{d ∈ domains(i), pool(d) = p} debt(i, d)
                 - Σ_{r, pool(r) = p} hold(r)
 
-    debt(i, d) = charge(i, d)                                 if state(i) ∈ {RESERVED, STARTING}
-               = max(0, charge(i, d) - observed_usage(i, d))  if state(i) ∈ {RUNNING, STOPPING}
+    debt(i, d) = charge(i, d)                                 if state(i) = RESERVED
+               = max(0, charge(i, d) - observed_usage(i, d))  if state(i) ∈ {STARTING, RUNNING,
+                                                                            STOPPING}
                = 0                                            otherwise
 
     hold(r) = max(0, bytes(r) - usage(r))   if r is active, attributed and measured
             = bytes(r)                      if r is active otherwise
             = 0                             while r still evicts
 
-An attributed reservation is treated like a RUNNING workload: what its job
-already allocated is missing from ``observed_available`` and no longer owed, so
-nothing is counted twice. An unattributed (or not yet measured) one is held in
+A launched workload, also while it is STARTING and its model loads, and an
+attributed reservation owe only what is not used yet: what was allocated is
+missing from ``observed_available`` and no longer owed, so nothing is counted
+twice. Only measured usage counts. What was not measured stays owed, and
+``begin_start`` forgets all usage, so the full charge is owed until the first
+sweep measured the process. An unattributed (or not yet measured) one is held in
 full. Its job's memory is then counted twice and ``headroom`` is a conservative
 lower bound. Every gate uses ``headroom``; ``PoolHeadroom.observed_headroom``
 omits reservations altogether and is telemetry only.
@@ -83,7 +87,6 @@ from ballastd.errors import (
 )
 from ballastd.lifecycle import (
     CHARGED_STATES,
-    FULL_CHARGE_STATES,
     LAUNCHED_STATES,
     TERMINAL_STATES,
     WorkloadState,
@@ -135,7 +138,7 @@ class LedgerEntry:
     def debt(self, domain_id: DomainId) -> int:
         """Outstanding bytes this workload may still claim in ``domain_id``."""
         charge = self.charges[domain_id]
-        if self.state in FULL_CHARGE_STATES:
+        if self.state is _S.RESERVED:
             return charge
         if self.state in CHARGED_STATES:
             return max(0, charge - self.usage.get(domain_id, 0))
@@ -245,10 +248,24 @@ class PoolHeadroom:
     """The part of ``reserved`` whose use can be measured (a cgroup or process is named)."""
     reserved_in_use: int = 0
     """The part of ``attributed`` its targets were measured to use already."""
+    settling: int = 0
+    """The part of ``debt`` owed by STARTING workloads."""
+    workload_used: int = 0
+    """Measured usage of the workloads (telemetry only)."""
+    reservation_used: int = 0
+    """Measured usage of the reservations, also beyond their size (telemetry only)."""
 
     def __post_init__(self) -> None:
         if not 0 <= self.reserved_in_use <= self.attributed <= self.reserved:
             raise LedgerError(f"{self.pool_id}: inconsistent reservation totals")
+
+    @property
+    def other_used(self) -> int | None:
+        """What is neither available nor measured as ours (telemetry only)."""
+        if self.observed_available is None:
+            return None
+        ours = self.workload_used + self.reservation_used
+        return max(0, self.capacity - self.observed_available - ours)
 
     @property
     def reservation_debt(self) -> int:
@@ -379,13 +396,17 @@ class ChargeLedger:
         if obs is not None and obs.available_bytes + credit > pool.capacity_bytes:
             # Unreachable by construction (sweep capacity check); fail closed if not.
             raise LedgerError(f"{pool_id}: available + release credit exceeds capacity")
-        debt = 0
+        debt = settling = used = 0
         for entry in self._entries.values():
             if entry.state not in CHARGED_STATES:
                 continue
             for domain_id in entry.charges:
                 if self._topology.pool_of(domain_id) == pool_id:
-                    debt += entry.debt(domain_id)
+                    owed = entry.debt(domain_id)
+                    debt += owed
+                    used += entry.usage.get(domain_id, 0)
+                    if entry.state is _S.STARTING:
+                        settling += owed
         active = [r for r in self._reservations.values() if r.pool_id == pool_id and r.active]
         return PoolHeadroom(
             pool_id=pool_id,
@@ -397,6 +418,9 @@ class ChargeLedger:
             attributed=sum(r.bytes for r in active if r.attributed),
             reserved_in_use=sum(r.bytes - r.debt for r in active),
             capacity=pool.capacity_bytes,
+            settling=settling,
+            workload_used=used,
+            reservation_used=sum(r.usage or 0 for r in active),
         )
 
     def headroom(self) -> dict[PoolId, PoolHeadroom]:

@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import platform
+import statistics
 from collections.abc import Collection, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from ballastd import __version__
+from ballastd import __version__, hostos
 from ballastd.api.activity import ActivityMonitor
 from ballastd.api.auth import Scope
 from ballastd.api.runtime import DaemonRuntime
@@ -23,6 +24,7 @@ from ballastd.api.schemas import (
     AboutResponse,
     AcquireResponse,
     ActivityResponse,
+    AdviceView,
     CheckView,
     DrainedLeaseView,
     DrainErrorView,
@@ -31,6 +33,7 @@ from ballastd.api.schemas import (
     KeptView,
     LeaseView,
     MemorySampleView,
+    MemorySplitView,
     OptimiseApplyResponse,
     OptimisePlanResponse,
     PlanResponse,
@@ -59,16 +62,28 @@ from ballastd.lease import Lease, TimerChoice, expires_at_ns, is_expired
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
 from ballastd.masking import masked
+from ballastd.metrics import kv_cache_reservation
 from ballastd.orchestrator import EvictionPlan, WorkloadBusy
+from ballastd.orchestrator.advice import (
+    AdvisedPool,
+    AdvisedWorkload,
+    advise,
+    pool_level,
+    worst_level,
+)
 from ballastd.orchestrator.optimise import Kept, metrics_sources
 from ballastd.probes.activity import read_host_counters
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.store import DB_FILENAME, WorkloadRecord
+from ballastd.topology import DomainKind, PoolKind
 from ballastd.usage import Idle, InUse, Unknown
 
 __all__ = ["BallastService"]
 
 _NS = 1_000_000_000
+_MAPPED_WORTH_KEEPING = 2**30
+"""A workload with more file pages mapped than this may need them in memory, such as a model
+that runs from its file. They are not in its usage, so that justifies no smaller size."""
 
 Access = Literal["open", "read", "control"]
 
@@ -100,7 +115,7 @@ def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
 
 
 def _kept(found: Iterable[Kept]) -> tuple[KeptView, ...]:
-    return tuple(KeptView(workload_id=k.workload_id, reason=k.reason) for k in found)
+    return tuple(KeptView(workload_id=k.workload_id, reason=k.reason, code=k.code) for k in found)
 
 
 class BallastService:
@@ -173,6 +188,82 @@ class BallastService:
                 found.setdefault(name, []).append(record.workload_id)
         return {name: tuple(sorted(users)) for name, users in found.items()}
 
+    def _typical_start_s(self, spec_name: str) -> float | None:
+        times = self.runtime.orchestrator.store.start_times(spec_name)
+        return statistics.median(times) / _NS if times else None
+
+    def _memory(self, record: WorkloadRecord) -> MemorySplitView | None:
+        if record.state not in CHARGED_STATES:
+            return None
+        orch = self.runtime.orchestrator
+        split = orch.memory_split(record.workload_id)
+        spec = orch.specs.get(record.spec_name)
+        view = MemorySplitView(
+            gpu_bytes=None if split is None else split.gpu_bytes,
+            host_bytes=None if split is None else split.host_bytes,
+            kv_cache_bytes=None if spec is None else kv_cache_reservation(spec.launch.argv),
+        )
+        return None if view == MemorySplitView() else view
+
+    def _pools(self) -> tuple[AdvisedPool, ...]:
+        """Every pool with how full it is, for people."""
+        orch = self.runtime.orchestrator
+        st = orch.status()
+        complete = orch.measurement_problem is None
+        found = []
+        for pool in orch.ledger.topology.pools:
+            headroom = st.headroom[pool.id]
+            graphics = pool.kind is PoolKind.VRAM
+            level = pool_level(
+                headroom, starting=bool(st.starting[pool.id]), complete=graphics or complete
+            )
+            found.append(AdvisedPool(headroom, level, graphics, orch.file_cache.get(pool.id)))
+        return tuple(found)
+
+    def _advised(self) -> tuple[AdvisedWorkload, ...]:
+        """What the advice needs to know of each launched workload.
+
+        On macOS a workload's figure is its largest process alone, so it justifies no cut.
+        """
+        orch = self.runtime.orchestrator
+        topology = orch.ledger.topology
+        now = orch.now_ns()
+        devices = {d.id for d in topology.domains if d.kind in (DomainKind.DEVICE, DomainKind.GTT)}
+        partial = hostos.is_macos() and self.runtime.settings.driver == "process"
+        found = []
+        for entry in orch.ledger.entries():
+            record = orch.store.get_workload(entry.workload_id)
+            if record is None or entry.state not in (WorkloadState.STARTING, WorkloadState.RUNNING):
+                continue
+            seen = orch.history.of(entry.workload_id)
+            split = orch.memory_split(entry.workload_id)
+            gpu_seen = split is not None and bool(split.gpu_bytes)
+            mapped = 0 if split is None else split.mapped_file_bytes
+            running = entry.state is WorkloadState.RUNNING
+            since = seen.memory[0].at_ns if seen.memory else now
+            debt: dict[str, int] = {}
+            for domain in entry.charges:
+                pool = topology.pool_of(domain)
+                debt[pool] = debt.get(pool, 0) + entry.debt(domain)
+            found.append(
+                AdvisedWorkload(
+                    workload_id=entry.workload_id,
+                    spec_name=record.spec_name,
+                    charges=topology.aggregate_by_pool(entry.charges),
+                    running=running,
+                    starting=not running,
+                    debt=debt,
+                    peak=seen.pool_peak,
+                    observed_s=max(0, now - max(since, record.updated_at_ns)) / _NS,
+                    fully_measured=not partial
+                    and mapped < _MAPPED_WORTH_KEEPING
+                    and orch.measurement_problem is None
+                    and (gpu_seen or not devices & set(entry.charges)),
+                    typical_start_s=self._typical_start_s(record.spec_name),
+                )
+            )
+        return tuple(found)
+
     def _summary(
         self, record: WorkloadRecord, users: Mapping[str, tuple[str, ...]] | None = None
     ) -> WorkloadSummary:
@@ -185,6 +276,7 @@ class BallastService:
             except UnknownWorkload:
                 usage = {}
         lease = orch.store.get_lease_by_workload(record.workload_id)
+        starting = record.state is WorkloadState.STARTING
         return WorkloadSummary(
             workload_id=record.workload_id,
             spec_name=record.spec_name,
@@ -198,6 +290,9 @@ class BallastService:
             else None,
             dependants=users.get(record.spec_name, ()) if record.state in CHARGED_STATES else (),
             use=self._use_view(record.workload_id),
+            starting_for_s=max(0, orch.now_ns() - record.updated_at_ns) / _NS if starting else None,
+            typical_start_s=self._typical_start_s(record.spec_name),
+            memory=self._memory(record),
         )
 
     async def _psi(self) -> PsiView:
@@ -299,12 +394,15 @@ class BallastService:
             generation=st.generation,
             pools=tuple(
                 PoolHeadroomView.from_ledger(
-                    st.headroom[p],
-                    topology.pool(p).kind,
-                    tuple(d.id for d in topology.domains if d.pool == p),
+                    p.headroom,
+                    topology.pool(p.headroom.pool_id).kind,
+                    tuple(d.id for d in topology.domains if d.pool == p.headroom.pool_id),
+                    level=p.level,
+                    cache=p.cache,
                 )
-                for p in topology.pool_ids
+                for p in self._pools()
             ),
+            measurement_problem=orch.measurement_problem,
             workloads=tuple(sorted(workloads, key=lambda w: w.workload_id)),
             leases=tuple(self._lease_view(lease) for lease in orch.store.list_leases()),
             reservations=self.reservations(),
@@ -388,12 +486,26 @@ class BallastService:
                     dependants=users.get(record.spec_name, ()),
                 )
             )
+        pools = self._pools()
         return OptimisePlanResponse(
             plan_id=plan.plan_id,
             expires_in_s=plan.expires_in_s,
             reclaim=tuple(reclaim),
             frees=plan.frees,
             kept=_kept(plan.kept),
+            level=worst_level(p.level for p in pools),
+            advice=tuple(
+                AdviceView(
+                    kind=a.kind,
+                    workload_id=a.workload_id,
+                    spec_name=a.spec_name,
+                    pool=a.pool,
+                    bytes=a.bytes,
+                    suggested_bytes=a.suggested_bytes,
+                    reason=a.reason,
+                )
+                for a in advise(pools, self._advised())
+            ),
         )
 
     async def optimise_apply(self, plan_id: str) -> OptimiseApplyResponse:

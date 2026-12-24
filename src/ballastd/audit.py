@@ -40,6 +40,9 @@ AUDIT_LOGGER = "ballastd.audit"
 AuditEvent = Literal[
     "link.request",
     "link.pair",
+    "link.offer",
+    "link.introduce",
+    "link.unlink",
     "lease.acquire",
     "lease.renew",
     "lease.release",

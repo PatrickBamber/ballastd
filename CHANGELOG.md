@@ -6,11 +6,61 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [0.5.2] - not yet released
+## [0.5.3] - not yet released
+
+Every linked machine can see all the others, memory figures that explain themselves, and suggestions you can act on.
+0.4.1, 0.5.0 and 0.5.2 were steps on the way without a release of their own. Everything since 0.4.0 in one text:
+[release notes](docs/release-notes/v0.5.3.md).
+
+### Upgrading from 0.5.2
+
+- Links, tokens and the configuration stay as they are. One-way links become two-way with one confirmation, once
+  both machines run 0.5.3.
+- The state database moves to schema 5 at the first start. A daemon before 0.5.3 cannot open it afterwards, so keep a
+  copy of the state directory if you may want to go back.
+
+### Added
+
+- **Two-way links.** "Let that machine see this one too" when you pair, or later with one confirmation. Nobody has to
+  pair by hand twice. Either side can end both directions.
+- **Connect the whole fleet.** A machine linked with two others can introduce them to each other. Nothing is trusted before somebody
+  approves it on each of the two. See [the decision](docs/decisions/0010-two-way-links.md).
+- **A map of all machines** with the direction of each link, how it is reached (Tailscale, local network, direct), what is in
+  use, on standby, reconnecting or offline, a list as the other view, and a search.
+- **Several addresses per link.** If the one in use stops answering, the next one is tried. A change is never sent twice.
+- **Preferences per machine**: prefer, less often, or manual only. They order the recommendations.
+- **Suggested actions** for all machines: move a workload to where there is room, free idle memory, correct a declared
+  size, repair a link. Each one asks before anything happens. `GET /fleet/suggestions`.
+- **Optimise explains itself.** Beyond idle workloads it names sizes that are far above or below the measured use,
+  what makes a pool short, and why each of the others stays.
+- **How long a start takes**: elapsed time, and the usual time of the last starts of that profile.
+- `ballast link share-back`, `unlink`, `introduce`, `proposals` and `accept`.
+- Forms for bug reports and feature requests, linked in the About panel.
+
+### Changed
+
+- The dashboard shows what is **free now** and the **room for new work** apart from each other, in one bar over all of the
+  memory: KV cache, model, services, the system, what is promised, the safety floor and the file cache.
+- "Who uses what" names the dashboard, the command line and known apps instead of raw owner ids.
+- A click anywhere on a machine opens it.
+- A pool that is short only because a model is loading says "Loading, settling", not "Overcommitted".
+
+### Fixed
+
+- **Headroom while a model loads.** A starting workload owed its full size although part of it was loaded and already
+  missing from the available memory, so that part counted twice and headroom could fall far below zero.
+- File cache in use (`active_file`) counted as used by the workload and as available at the same time.
+- A `memory.stat` that cannot be read makes the use of a workload unknown, so its charge stays held. It counted as all
+  of `memory.current`, which could show more room than there was.
+- A machine that connected at the moment the link listener closed could be left waiting without an answer.
+- A short failure to read the NVIDIA figures is tried again once, and is shown if it stays.
+- Pairing again failed while the old approval was still there, and only one of two machines with the same name could
+  connect.
+
+## [0.5.2] - not released
 
 Several machines in one dashboard, a daemon that comes back by itself, and sign-in from the tray. It includes
-everything since 0.4.0; 0.4.1 and 0.5.0 were steps on the way without a release of their own. All of it in
-one text: [release notes](docs/release-notes/v0.5.2.md).
+everything since 0.4.0; 0.4.1 and 0.5.0 were steps on the way without a release of their own.
 
 ### Added
 

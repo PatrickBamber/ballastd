@@ -75,6 +75,7 @@ class Scope:
     shmem: int = 0
     inactive: int = 0
     active: int = 0
+    mapped: int = 0
     pid: int = 0
     gpu: int | None = 0
     """Device memory of its process (``None``: the driver says ``[N/A]``)."""
@@ -138,7 +139,8 @@ class SparkHost:
             self.put(
                 path / "memory.stat",
                 f"anon {s.anon}\nfile {s.shmem + s.inactive + s.active}\nshmem {s.shmem}\n"
-                f"inactive_file {s.inactive}\nactive_file {s.active}\nunevictable 0\n"
+                f"inactive_file {s.inactive}\nactive_file {s.active}\n"
+                f"file_mapped {s.mapped}\nunevictable 0\n"
                 "file_dirty 0\nfile_writeback 0\nswapcached 0\n",
             )
             self.put(path / "cgroup.events", "populated 1")
@@ -229,17 +231,17 @@ def run(coro: Coroutine[Any, Any, None]) -> None:
 
 
 class TestWorkingSet:
-    def test_only_inactive_page_cache_is_subtracted(self, spark: SparkHost) -> None:
+    def test_page_cache_is_subtracted_but_shared_memory_is_not(self, spark: SparkHost) -> None:
         spark.set(DOCKER, anon=20 * GIB, shmem=5 * GIB, inactive=30 * GIB, active=GIB)
         memory = spark.groups.read_scope_memory(DOCKER)
         assert memory.current_bytes == 56 * GIB
         # `file` would also have dropped shmem (CUDA IPC, /dev/shm), which stays in use.
-        assert memory.working_set == 26 * GIB
+        assert memory.working_set == 25 * GIB
         usage = spark.groups.read_workload_usage("w", DOCKER)
-        assert dict(usage.usage) == {"host": 26 * GIB}
+        assert dict(usage.usage) == {"host": 25 * GIB}
 
     @pytest.mark.parametrize("stat", [None, "", "anon 5\n", "garbage\n", "inactive_file x\n"])
-    def test_without_the_counter_everything_counts(
+    def test_without_the_counters_the_usage_is_not_known(
         self, spark: SparkHost, stat: str | None
     ) -> None:
         spark.set(DOCKER, anon=20 * GIB, inactive=30 * GIB)
@@ -249,11 +251,11 @@ class TestWorkingSet:
         else:
             path.write_text(stat)
         assert spark.groups.read_scope_memory(DOCKER).working_set == 50 * GIB
-        assert spark.groups.read_workload_usage("w", DOCKER).usage["host"] == 50 * GIB
+        assert dict(spark.groups.read_workload_usage("w", DOCKER).usage) == {}
 
     def test_never_negative(self) -> None:
         # The two files are read one after the other, so the cache may "exceed" the total.
-        assert ScopeMemory(current_bytes=5, inactive_file_bytes=9).working_set == 0
+        assert ScopeMemory(current_bytes=5, page_cache_bytes=9).working_set == 0
 
     def test_unreadable_memory_current_is_an_error_not_zero(self, spark: SparkHost) -> None:
         spark.set(DOCKER, anon=GIB)
@@ -524,10 +526,20 @@ class TestSweep:
         reading = spark.sweeper().read({"w": process(DOCKER)})
         assert reading.usage == {"w": {"host": GIB}}  # the GPU part stays owed, not lost
 
-    def test_active_page_cache_cannot_fail_the_sweep(self, spark: SparkHost) -> None:
-        # The kernel calls active page cache both available and charged to the scope.
+    def test_active_page_cache_is_available_and_not_used(self, spark: SparkHost) -> None:
+        """A model file that is being read may not pay for the memory still to be loaded."""
         spark.set(DOCKER, anon=10 * GIB, active=60 * GIB)
-        assert spark.free() + 70 * GIB > TOTAL
+        reading = spark.sweeper().read({"w": process(DOCKER)})
+        assert reading.usage["w"]["host"] == 10 * GIB
+        assert reading.available["unified"] == spark.free()
+
+    def test_what_is_used_is_never_available_as_well(self, spark: SparkHost) -> None:
+        spark.set(DOCKER, anon=70 * GIB)
+        spark.put(
+            spark.proc / "meminfo",
+            f"MemTotal: {TOTAL // 1024} kB\n"
+            f"MemAvailable: {TOTAL // 1024} kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+        )
         reading = spark.sweeper().read({"w": process(DOCKER)})
         assert reading.usage["w"]["host"] == 70 * GIB
         assert reading.available["unified"] == TOTAL - 70 * GIB

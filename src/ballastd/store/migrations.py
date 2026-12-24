@@ -19,10 +19,10 @@ Rules:
   uninitialised (``user_version = 0``), future or unknown versions raise a
   :class:`~ballastd.errors.StateStoreError`.
 
-To add schema v5: v4 is already frozen here (``_V4_STATEMENTS``; a test pins
-it to the live schema while ``SCHEMA_VERSION == 4``). Put the new statements in
+To add schema v6: v5 is already frozen here (``_V5_STATEMENTS``; a test pins
+it to the live schema while ``SCHEMA_VERSION == 5``). Put the new statements in
 :mod:`ballastd.store.schema`, bump ``SCHEMA_VERSION`` and append
-``Migration(4, 5, ...)`` to :data:`MIGRATIONS`, with its DDL written literally
+``Migration(5, 6, ...)`` to :data:`MIGRATIONS`, with its DDL written literally
 in the step (never derived from the live schema).
 """
 
@@ -209,8 +209,21 @@ _V4_RESERVATIONS = """
 #: Schema v4 exactly as released (v3 + reservation targets). Never edit.
 _V4_STATEMENTS: tuple[str, ...] = (*_V2_STATEMENTS, _V4_RESERVATIONS)
 
+_V5_START_TIMES = """
+    CREATE TABLE start_times (
+        spec_name   TEXT    NOT NULL,
+        seq         INTEGER NOT NULL CHECK (seq >= 0),
+        elapsed_ns  INTEGER NOT NULL CHECK (elapsed_ns >= 0),
+        PRIMARY KEY (spec_name, seq)
+    ) STRICT
+    """
+"""The ``start_times`` table exactly as schema v5 released it. Never edit."""
+
+_V5_STATEMENTS: tuple[str, ...] = (*_V4_STATEMENTS, _V5_START_TIMES)
+"""Schema v5 exactly as released (v4 + times of successful starts). Never edit."""
+
 #: The exact schema statements of every version this build can read or produce.
-#: (When v5 lands, keep 4 -> ``_V4_STATEMENTS`` and add ``5: SCHEMA_STATEMENTS``.)
+#: (When v6 lands, keep 5 -> ``_V5_STATEMENTS`` and add ``6: SCHEMA_STATEMENTS``.)
 SCHEMA_SNAPSHOTS: Mapping[int, tuple[str, ...]] = {
     1: _V1_STATEMENTS,
     2: _V2_STATEMENTS,
@@ -315,11 +328,17 @@ def _v3_to_v4(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE v3_reservations")
 
 
+def _v4_to_v5(conn: sqlite3.Connection) -> None:
+    """v4 -> v5: add the (empty) ``start_times`` table; existing rows are untouched."""
+    conn.execute(_V5_START_TIMES)
+
+
 #: Every known step, in order. Append only.
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 2, "owners on workloads, armed leases with revisions", _v1_to_v2),
     Migration(2, 3, "memory reservations", _v2_to_v3),
     Migration(3, 4, "reservation attribution targets", _v3_to_v4),
+    Migration(4, 5, "times of successful starts", _v4_to_v5),
 )
 
 

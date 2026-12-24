@@ -53,6 +53,7 @@ class FakeElement extends FakeNode {
     this.open = false;
     this.returnValue = "";
     this.classList = { toggle() {}, add() {}, remove() {} };
+    this.scrollLeft = 0;
     this.dataset = new Proxy(this, {
       get: (element, name) => element.values.get(datasetName(name)),
       set: (element, name, value) => element.values.set(datasetName(name), String(value)) && true,
@@ -123,15 +124,30 @@ class FakeElement extends FakeNode {
     return this.querySelectorAll(selector)[0] ?? null;
   }
 
+  matches(selector) {
+    return selector.split(",").some((part) => {
+      const wanted = part.trim();
+      if (!wanted.startsWith("[")) return this.nodeName === wanted.toUpperCase();
+      const [name, value] = wanted.slice(1, -1).split("=");
+      return value === undefined ? this.hasAttribute(name) : this.getAttribute(name) === value;
+    });
+  }
+
   closest(selector) {
-    const name = selector.slice(1, -1);
     for (let element = this; element; element = element.parent) {
-      if (element.hasAttribute(name)) return element;
+      if (element.matches(selector)) return element;
     }
     return null;
   }
 
-  focus() {}
+  getBoundingClientRect() {
+    const index = this.parent?.children.indexOf(this) ?? 0;
+    return { left: index * 100 - (this.parent?.scrollLeft ?? 0), width: 100 };
+  }
+
+  focus() {
+    focused = this;
+  }
 
   select() {}
 
@@ -142,7 +158,7 @@ class FakeElement extends FakeNode {
   emit(type, target = this, more = {}) {
     const matching = this.listeners.filter((entry) => entry.type === type);
     this.listeners = this.listeners.filter((entry) => !(entry.type === type && entry.once));
-    for (const { listener } of matching) listener({ target, preventDefault() {}, ...more });
+    for (const { listener } of matching) listener({ type, target, preventDefault() {}, ...more });
   }
 
   showModal() {
@@ -156,12 +172,16 @@ class FakeElement extends FakeNode {
   }
 }
 
+let focused = null;
 const elements = new Map();
 const $ = (id) => {
   if (!elements.has(id)) elements.set(id, new FakeElement("div"));
   return elements.get(id);
 };
 $("auto-refresh").checked = true;
+elements.set("confirm", new FakeElement("dialog"));
+$("confirm").append($("fleet-suggestions"));
+$("reserve-owner").value = "web-ui";
 
 const stored = new Map();
 globalThis.Node = { TEXT_NODE: 3 };
@@ -179,18 +199,26 @@ globalThis.localStorage = {
   getItem: (key) => kept.get(key) ?? null,
   setItem: (key, value) => kept.set(key, value),
 };
+let selection = "";
+globalThis.getSelection = () => selection;
 globalThis.matchMedia = () => ({ matches: process.env.PHONE === "1" });
 globalThis.sessionStorage = {
   getItem: (key) => stored.get(key) ?? null,
   setItem: (key, value) => stored.set(key, value),
   removeItem: (key) => stored.delete(key),
 };
-globalThis.setInterval = () => 0;
+const intervals = [];
+globalThis.setInterval = (action) => intervals.push(action);
 let polls = 0;
+let pollDelay = null;
+let poller = null;
 let timers = [];
-globalThis.setTimeout = (action) => {
-  if (action.name === "poll") polls += 1;
-  else timers.push(action);
+globalThis.setTimeout = (action, delay) => {
+  if (action.name === "poll") {
+    polls += 1;
+    pollDelay = delay;
+    poller = action;
+  } else timers.push(action);
   return 0;
 };
 
@@ -220,6 +248,7 @@ const world = {
 };
 
 const given = scenario === "scripted" ? JSON.parse(process.argv[4]) : {};
+if (given.view !== null) stored.set("ballastd.view", given.view ?? "list");
 globalThis.location = {
   origin: "http://127.0.0.1:7433",
   host: given.host ?? "127.0.0.1:7433",
@@ -234,6 +263,7 @@ const replies = given.replies ?? [];
 const views = {
   environments: () => ({
     environments: given.environments ?? [{ id: "local", name: "Local", access: world.access }],
+    ...(given.inbound && { inbound: given.inbound }),
   }),
   about: () => ({
     version: "0",
@@ -289,16 +319,22 @@ globalThis.fetch = async (path, { method, headers, body }) => {
     if (world.expired) return reply(401, {});
   }
   if (method === "GET" && path.startsWith("environments/")) {
-    const [, id, route] = path.split("/");
+    const [, id, ...rest] = path.split("/");
+    const route = rest.join("/");
     const peer = given.peers?.[id];
     const down = { error: { code: "peer_unavailable", message: "Machine unavailable." } };
     if (peer?.reason) down.error.details = [{ reason: peer.reason }];
     if (!peer || peer.offline || peer.reason) return reply(503, down);
+    if (!(route in peer) && !(route in views)) return reply(404, {});
     return reply(200, route in peer ? peer[route] : views[route]());
   }
   if (method === "GET") {
     if (path === "activity" && world.activityFails) return reply(500, {});
     if (path === "links") return given.links ? reply(200, given.links) : reply(404, {});
+    if (path === "fleet/suggestions") {
+      const suggestions = given.suggestions;
+      return suggestions ? reply(200, { suggestions }) : reply(404, {});
+    }
     if (path.startsWith("workloads/")) {
       const detail = given.details?.[decodeURIComponent(path.slice("workloads/".length))];
       return detail ? reply(200, detail) : reply(404, { error: { code: "unknown_workload" } });
@@ -392,10 +428,19 @@ const areas = [
   "detail-notices",
   "environments",
   "fleet",
+  "fleet-bar",
+  "fleet-map",
+  "machine-panel",
+  "sheet-body",
+  "suggestions",
+  "fleet-suggestions",
   "about-facts",
   "activity",
   "alerts",
   "cards",
+  "confirm-items",
+  "confirm-lead",
+  "confirm-more",
   "graph",
   "leases",
   "notices",
@@ -424,6 +469,11 @@ const page = () => ({
     count: $("tour-count").textContent,
   },
   pairing: { open: $("pairing").open, title: $("pairing-title").textContent },
+  sheet: $("sheet").open,
+  focused: focused?.getAttribute("data-node") ?? null,
+  stored: Object.fromEntries(stored),
+  scrolled: $("environments").scrollLeft,
+  kept: [...kept.keys()],
   replaced: stored.get("ballastd.token") === TOKEN_B,
   areas: Object.fromEntries(areas.map((id) => [id, serialise($(id))])),
   banner: { hidden: $("read-only").hidden, text: $("read-only").textContent },
@@ -434,6 +484,13 @@ const page = () => ({
   logo: { health: $("page").dataset.health, label: $("logo").getAttribute("aria-label") },
   favicon: $("favicon").getAttribute("href"),
   dialog: dialog(),
+  wide: $("confirm").dataset.size === "wide",
+  suggestions: {
+    hidden: $("fleet-suggestions").hidden === true,
+    children: $("fleet-suggestions").children.length,
+  },
+  reserveOwner: $("reserve-owner").value,
+  pollDelay,
   detail: { open: $("detail").open, title: $("detail-title").textContent },
 });
 const refreshTwice = async () => {
@@ -443,7 +500,39 @@ const refreshTwice = async () => {
 let clock = 0;
 const now = performance.now.bind(performance);
 performance.now = () => now() + clock;
+const find = (area, wanted) => {
+  const found = $(area)
+    .descendants()
+    .find((element) =>
+      Object.entries(wanted).every(([name, value]) => element.getAttribute(name) === value),
+    );
+  if (!found) throw new Error(`nothing in ${area} matches ${JSON.stringify(wanted)}`);
+  return found;
+};
 const steps = {
+  async selectText(value) {
+    selection = value;
+  },
+  async hit([area, wanted]) {
+    $(area).emit("click", find(area, wanted));
+    await settle();
+  },
+  async type([area, wanted, value]) {
+    const field = find(area, wanted);
+    field.value = value;
+    $(area).emit("input", field);
+    await settle();
+  },
+  async key([area, wanted, key]) {
+    $(area).emit("keydown", find(area, wanted), { key });
+    await settle();
+  },
+  async check([area, value]) {
+    const box = find(area, { type: "checkbox" });
+    box.checked = value;
+    box.emit("change");
+    await settle();
+  },
   async machine([area, action, id = null]) {
     const target = $(area)
       .descendants()
@@ -464,6 +553,14 @@ const steps = {
       .descendants()
       .find((element) => element.nodeName === "FORM")
       .emit("submit");
+    await settle();
+  },
+  async submitThenClose() {
+    $("pairing-body")
+      .descendants()
+      .find((element) => element.nodeName === "FORM")
+      .emit("submit");
+    $("pairing").close();
     await settle();
   },
   async tap([area, label]) {
@@ -557,6 +654,22 @@ const steps = {
   async choose(index) {
     const target = $("choices").children[index];
     $("choices").emit("click", target);
+    await settle();
+  },
+  async poll() {
+    await poller();
+    await settle();
+  },
+  async tick(seconds) {
+    clock += 1000 * seconds;
+    for (const action of intervals) action();
+    await settle();
+  },
+  async emit([area, attribute, value, type = "click", on = area]) {
+    const target = $(area)
+      .descendants()
+      .find((element) => element.getAttribute(attribute) === value);
+    $(on).emit(type, target);
     await settle();
   },
   async select(id) {
@@ -656,16 +769,15 @@ const scenarios = {
       world.pool.observed_available_bytes = Math.max(0, bytes) + 4 * GIB;
       $("refresh").emit("click");
       await settle();
-      const figures = $("pools")
-        .descendants()
-        .filter((element) => element.nodeName === "DL")[0].children;
-      const legend = $("pools")
-        .descendants()
-        .filter((element) => element.nodeName === "LI");
+      const parts = $("pools").descendants();
+      const figures = parts.find((element) => element.getAttribute("class") === "figures").children;
+      const room = parts.find(
+        (element) => element.nodeName === "TR" && element.dataset.key === "free/room",
+      );
       seen[bytes] = {
         headroom: figures[1].children[1].textContent,
         bound: figures[3].children[1].textContent,
-        free: legend.at(-1).children[2].textContent,
+        free: room?.children[1].textContent ?? null,
       };
     }
     return seen;

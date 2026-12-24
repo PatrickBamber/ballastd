@@ -458,9 +458,13 @@ def test_v2_to_v3_migration_adds_reservations(tmp_path: Path) -> None:
     path = _v2_db(tmp_path / DB_FILENAME)
     report = migrate(path)
     assert (report.from_version, report.to_version) == (2, SCHEMA_VERSION)
-    assert report.applied == ("memory reservations", "reservation attribution targets")
+    assert report.applied == (
+        "memory reservations",
+        "reservation attribution targets",
+        "times of successful starts",
+    )
     with StateStore.open(path) as s:
-        assert s.schema_version == 4
+        assert s.schema_version == SCHEMA_VERSION
         assert s.list_reservations() == ()
         done = s.get_workload("done")
         assert done is not None
@@ -941,20 +945,43 @@ def test_v3_to_v4_keeps_reservations_unattributed(tmp_path: Path) -> None:
     )  # fmt: skip
     conn.execute("PRAGMA user_version = 3")
     conn.close()
-    assert migrate(path).applied == ("reservation attribution targets",)
+    assert migrate(path).applied == (
+        "reservation attribution targets",
+        "times of successful starts",
+    )
     with StateStore.open(path) as s:
         assert s.list_reservations() == (old,)
         assert s.list_reservations()[0].attribution == "unattributed"
 
 
+def test_v4_to_v5_adds_an_empty_table_of_start_times(tmp_path: Path) -> None:
+    path = tmp_path / DB_FILENAME
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+    conn.execute("PRAGMA journal_mode = WAL")
+    for stmt in SCHEMA_SNAPSHOTS[4]:
+        conn.execute(stmt)
+    conn.execute("INSERT INTO workloads VALUES ('done', 'llama', 'agent', 'stopped', 1, 2)")
+    conn.execute("INSERT INTO workload_charges VALUES ('done', 'host', 1024)")
+    conn.execute("PRAGMA user_version = 4")
+    conn.close()
+    assert migrate(path).applied == ("times of successful starts",)
+    with StateStore.open(path) as s:
+        assert s.get_workload("done") is not None
+        assert s.start_times("llama") == ()
+        s.add_start_time("llama", 1)
+        assert s.start_times("llama") == (1,)
+
+
 class TestFrozenMigrations:
-    def test_snapshot_4_pins_the_live_schema(self) -> None:
+    def test_snapshot_5_pins_the_live_schema(self) -> None:
         from ballastd.store import migrations  # noqa: PLC0415
 
-        assert SCHEMA_VERSION == 4, "freeze v5 per the migrations module docstring"
+        assert SCHEMA_VERSION == 5, "freeze v6 per the migrations module docstring"
         from ballastd.store.schema import SCHEMA_STATEMENTS  # noqa: PLC0415
 
-        assert migrations._V4_STATEMENTS == SCHEMA_STATEMENTS
+        assert migrations._V5_STATEMENTS == SCHEMA_STATEMENTS
+        assert SCHEMA_SNAPSHOTS[5] == migrations._V5_STATEMENTS
         assert SCHEMA_SNAPSHOTS[4] == migrations._V4_STATEMENTS
         assert SCHEMA_SNAPSHOTS[3] == migrations._V3_STATEMENTS
 

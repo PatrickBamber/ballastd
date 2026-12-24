@@ -75,7 +75,9 @@ def test_cgroup(proc: Path, tmp_path: Path) -> None:
     put(tmp_path / "job/cgroup.events", "populated 0")
     usage = p.read_workload_usage("job", "/job")
     assert usage.populated
-    assert usage.usage["host"] == 400
+    assert usage.usage == {}
+    put(tmp_path / "job/memory.stat", "inactive_file 100\nactive_file 50\n")
+    assert p.read_workload_usage("job", "/job").usage["host"] == 250
     put(tmp_path / "job/cgroup.procs", "")
     assert p.is_drained("/job")
     put(tmp_path / "job/cgroup.events", "populated 1")

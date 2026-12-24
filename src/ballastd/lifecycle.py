@@ -12,7 +12,8 @@
 * ``RESERVED``: admitted (formal ``admitted``). Admission checked
   ``headroom >= floor + charge`` atomically and recorded the reservation; the
   workload holds its **full** charge and a live, armed lease.
-* ``STARTING``: launched; still holds its full charge. At most one per pool.
+* ``STARTING``: launched and loading; holds ``max(0, charge - observed_usage)``
+  per domain, the full charge until it was measured. At most one per pool.
 * ``RUNNING``: holds ``max(0, charge - observed_usage)`` per domain.
 * ``STOPPING``: stop requested; keeps its charge until release is verified.
 * ``STOPPED`` / ``FAILED``: terminal. Leaving a *launched* state for a terminal
@@ -72,8 +73,9 @@ CHARGED_STATES: frozenset[WorkloadState] = frozenset(
     {_S.RESERVED, _S.STARTING, _S.RUNNING, _S.STOPPING}
 )
 
-#: Charged states whose debt is the full charge regardless of observed usage.
-FULL_CHARGE_STATES: frozenset[WorkloadState] = frozenset({_S.RESERVED, _S.STARTING})
+#: Charged states whose debt is the full charge regardless of observed usage: nothing was
+#: launched, so nothing can have been used.
+FULL_CHARGE_STATES: frozenset[WorkloadState] = frozenset({_S.RESERVED})
 
 #: States with a (possibly) live process: release must be verified, usage is observed.
 LAUNCHED_STATES: frozenset[WorkloadState] = frozenset({_S.STARTING, _S.RUNNING, _S.STOPPING})

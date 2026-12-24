@@ -1,5 +1,6 @@
 import { icon } from "./charts.js";
 import { duration, h } from "./dom.js";
+import { glyph, machineKind } from "./environments.js";
 import { accessName, keyView, linkPicture, requestCard, trouble } from "./machines.js";
 
 const POLL_MS = 1500;
@@ -58,7 +59,97 @@ function chooseAddress({ listener, addresses, port }) {
   };
 }
 
-export function pairing({ call, open, notify, changed }) {
+function addressPicker({ listener, addresses, port }) {
+  const start = chooseAddress({ listener, addresses, port });
+  const host = h("input", { type: "text", required: true, maxlength: 255, "data-first": true });
+  const number = h("input", { type: "number", required: true, min: 1, max: 65535 });
+  host.value = start.host;
+  number.value = String(start.port);
+  const chips = start.choices.map((address) => {
+    const chip = button(
+      `${address} · ${TAILSCALE.test(address) ? "Tailscale" : "this network"}`,
+      "chip",
+      () => {
+        host.value = address;
+        mark();
+      },
+    );
+    chip.dataset.address = address;
+    return chip;
+  });
+  const mark = () =>
+    chips.forEach((chip) =>
+      chip.setAttribute("aria-pressed", String(chip.dataset.address === host.value.trim())),
+    );
+  host.addEventListener("input", mark);
+  mark();
+  return {
+    nodes: [
+      chips.length > 0 && h("div", { class: "chips" }, chips),
+      h("div", { class: "field-pair" }, field("Address", host), field("Port", number)),
+    ].filter(Boolean),
+    value: () => ({ host: host.value.trim(), port: Number(number.value) }),
+  };
+}
+
+function picker(label, options, initial, changed = () => null) {
+  let chosen = initial;
+  const made = options.map(([value, text]) => {
+    const choice = button(text, null, () => {
+      chosen = value;
+      mark();
+      changed(value);
+    });
+    choice.dataset.value = value;
+    return choice;
+  });
+  const mark = () =>
+    made.forEach((choice) =>
+      choice.setAttribute("aria-pressed", String(choice.dataset.value === chosen)),
+    );
+  mark();
+  return {
+    element: h("div", { class: "segmented", role: "group", "aria-label": label }, made),
+    value: () => chosen,
+  };
+}
+
+const ACCESS_CHOICES = [
+  ["read", "View only"],
+  ["control", "Full control"],
+];
+
+const MAY = {
+  read: (name) => `${name} may see this machine’s memory and workloads. It can change nothing.`,
+  control: (name) => `${name} may see this machine, and start, stop and evict workloads on it.`,
+};
+
+const face = (name, note) =>
+  h(
+    "span",
+    { class: "duo-face" },
+    glyph(machineKind(name)),
+    h("strong", null, name),
+    note && h("span", { class: "soft" }, note),
+  );
+
+export function duo(here, there, state = "both") {
+  return h(
+    "div",
+    { class: "duo", "data-state": state },
+    face(here, null),
+    h(
+      "span",
+      { class: "duo-link", "aria-label": state === "in" ? "is seen by" : "sees" },
+      h("i"),
+      h("i"),
+    ),
+    face(there, null),
+  );
+}
+
+export function pairing({ begin, open, notify, changed, links: current }) {
+  const call = (...asked) => begin()(...asked);
   const dialog = $("pairing");
   const body = $("pairing-body");
   let turn = 0;
@@ -118,7 +209,9 @@ export function pairing({ call, open, notify, changed }) {
     try {
       await work(mine);
     } catch (failure) {
-      if (live(mine)) error.textContent = failure.message;
+      if (live(mine)) {
+        error.textContent = failure.message.replace(/^./, (first) => first.toUpperCase());
+      }
     }
     send.disabled = false;
     form.classList.remove("sending");
@@ -127,7 +220,76 @@ export function pairing({ call, open, notify, changed }) {
   const ADD = ["Invitation", "Approval", "Linked"];
   const SHARE = ["Address", "Invitation", "Approval"];
 
-  function add(target = null) {
+  function shareBack(links) {
+    const may = links.may_share !== false;
+    const listening = links.listener?.open;
+    const tick = h("input", { type: "checkbox" });
+    tick.checked = may;
+    tick.disabled = !may;
+    const sentence = h("p", { class: "soft", "aria-live": "polite" }, MAY.read("It"));
+    const access = picker("Access for that machine", ACCESS_CHOICES, "read", (value) => {
+      sentence.textContent = MAY[value]("It");
+    });
+    const address = may && !listening ? addressPicker(links) : null;
+    const detail = h(
+      "div",
+      { class: "share-detail" },
+      access.element,
+      sentence,
+      address && h("p", { class: "soft" }, "Where it can reach this machine:"),
+      address?.nodes,
+    );
+    detail.hidden = !may;
+    tick.addEventListener("change", () => (detail.hidden = !tick.checked));
+    return {
+      element: h(
+        "fieldset",
+        { class: "share-back" },
+        h("legend", null, "Both ways"),
+        h(
+          "label",
+          { class: "toggle" },
+          tick,
+          h("span", null, "Let that machine see this one too"),
+        ),
+        !may &&
+          h(
+            "p",
+            { class: "soft" },
+            "Needs a token here first: run ballast service install --create-tokens.",
+          ),
+        detail,
+      ),
+      value() {
+        if (!tick.checked) return { share_back: null };
+        return { share_back: access.value(), ...(address && { address: address.value() }) };
+      },
+    };
+  }
+
+  const NOT_SENT = {
+    linked: "is already linked with it",
+    conflict: "already has another suggestion about it",
+    full: "has too many open suggestions",
+    not_two_way: "is not linked both ways with this machine",
+    needs_update: "needs ballastd 0.5.3",
+  };
+
+  const SETTING_UP = (name) => `Setting up the way back. If ${name} asks, accept it there.`;
+
+  const BACK = {
+    done: (name) => `${name} can see this machine too.`,
+    none: (name) => `${name} did not accept the way back.`,
+    pending: (name) => `${name} was asked to see this machine. Approve it on ${name}.`,
+    needs_update: (name) => `${name} needs ballastd 0.5.3 before it can see this machine.`,
+  };
+
+  async function backState(fingerprint) {
+    const found = await call("GET", "links").catch(() => null);
+    return found?.targets?.find((item) => item.fingerprint === fingerprint)?.offer;
+  }
+
+  function add(target = null, suggested = null) {
     const text = h("textarea", {
       id: "invitation",
       rows: 4,
@@ -139,6 +301,9 @@ export function pairing({ call, open, notify, changed }) {
     });
     const name = h("input", { type: "text", maxlength: 80, required: true, autocomplete: "off" });
     if (target) name.value = target.name;
+    else if (suggested) name.value = suggested;
+    const links = current?.();
+    const back = Array.isArray(links?.proposals) ? shareBack(links) : null;
     const preview = h("div", { class: "preview", "aria-live": "polite" });
     const another = (found) => target != null && found.fingerprint !== target.fingerprint;
     text.addEventListener("input", () => {
@@ -189,6 +354,7 @@ export function pairing({ call, open, notify, changed }) {
       field("Invitation", text),
       preview,
       field("Name in this dashboard", name),
+      back?.element,
       h(
         "details",
         null,
@@ -216,18 +382,20 @@ export function pairing({ call, open, notify, changed }) {
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       submit(form, async (mine) => {
+        const way = back?.value();
         const made = await call("POST", "links/targets", {
           invitation: text.value,
           name: name.value,
           replace: target != null && !another(readInvitation(text.value) ?? {}),
+          ...way,
         });
-        if (live(mine)) waitForApproval(made, name.value.trim());
+        if (live(mine)) waitForApproval(made, name.value.trim(), way?.share_back);
       });
     });
     show(target ? `Pair ${target.name} again` : "Add a machine", ADD, 0, form);
   }
 
-  function waitForApproval(made, name) {
+  function waitForApproval(made, name, offered = null) {
     const left = h("span", { class: "pill quiet" });
     const note = h("p", { class: "soft", role: "status" });
     const again = { name, fingerprint: made.fingerprint };
@@ -286,7 +454,16 @@ export function pairing({ call, open, notify, changed }) {
       const { environments } = await call("GET", "environments");
       if (!live(mine)) return true;
       const found = environments.find((item) => item.id === made.fingerprint);
-      show(
+      const offer = offered ? await backState(made.fingerprint) : null;
+      if (!live(mine)) return true;
+      const way =
+        BACK[offer] &&
+        h(
+          "p",
+          { class: "centre soft", role: "status" },
+          offer === "pending" ? SETTING_UP(name) : BACK[offer](name),
+        );
+      const linked = show(
         `${name} is linked`,
         ADD,
         3,
@@ -296,6 +473,7 @@ export function pairing({ call, open, notify, changed }) {
           { class: "centre" },
           `${name} allows ${accessName(found?.access)} from this dashboard.`,
         ),
+        way,
         h(
           "div",
           { class: "dialog-actions" },
@@ -306,59 +484,46 @@ export function pairing({ call, open, notify, changed }) {
           }),
         ),
       );
+      if (offer === "pending") {
+        repeat(linked, async () => {
+          const found = await backState(made.fingerprint);
+          if (!live(linked) || found === "pending" || !BACK[found]) return false;
+          way.textContent = BACK[found](name);
+          return true;
+        });
+      }
       return true;
     });
   }
 
+  function needsToken(title, steps) {
+    show(
+      title,
+      steps,
+      0,
+      linkPicture("broken"),
+      h(
+        "p",
+        null,
+        "This ballastd has no token, so any program on this computer could let others in. Run this here once. It makes two tokens, keeps them in a private file and restarts ballastd:",
+      ),
+      h("pre", null, "ballast service install --create-tokens"),
+      h(
+        "p",
+        { class: "soft" },
+        "Then open the dashboard from the tray. It signs you in, and you can share this machine.",
+      ),
+      h(
+        "div",
+        { class: "dialog-actions" },
+        button("Close", "primary", () => dialog.close()),
+      ),
+    );
+  }
+
   function share(links) {
-    if (links.may_share === false) {
-      show(
-        "Set a token first",
-        SHARE,
-        0,
-        linkPicture("broken"),
-        h(
-          "p",
-          null,
-          "This ballastd has no token, so any program on this computer could let others in. Run this here once. It makes two tokens, keeps them in a private file and restarts ballastd:",
-        ),
-        h("pre", null, "ballast service install --create-tokens"),
-        h(
-          "p",
-          { class: "soft" },
-          "Then open the dashboard from the tray. It signs you in, and you can share this machine.",
-        ),
-        h(
-          "div",
-          { class: "dialog-actions" },
-          button("Close", "primary", () => dialog.close()),
-        ),
-      );
-      return;
-    }
-    const start = chooseAddress(links);
-    const host = h("input", { type: "text", required: true, maxlength: 255, "data-first": true });
-    const port = h("input", { type: "number", required: true, min: 1, max: 65535 });
-    host.value = start.host;
-    port.value = String(start.port);
-    const chips = start.choices.map((address) => {
-      const chip = button(
-        `${address} · ${TAILSCALE.test(address) ? "Tailscale" : "this network"}`,
-        "chip",
-        () => {
-          host.value = address;
-          mark();
-        },
-      );
-      chip.dataset.address = address;
-      return chip;
-    });
-    const mark = () =>
-      chips.forEach((chip) =>
-        chip.setAttribute("aria-pressed", String(chip.dataset.address === host.value.trim())),
-      );
-    host.addEventListener("input", mark);
-    mark();
+    if (links.may_share === false) return needsToken("Set a token first", SHARE);
+    const address = addressPicker(links);
     const form = h(
       "form",
       { class: "wizard", autocomplete: "off" },
@@ -368,8 +533,7 @@ export function pairing({ call, open, notify, changed }) {
         null,
         "Where can the other computer reach this one? A Tailscale address also works away from home.",
       ),
-      chips.length > 0 && h("div", { class: "chips" }, chips),
-      h("div", { class: "field-pair" }, field("Address", host), field("Port", port)),
+      address.nodes,
       h(
         "p",
         { class: "soft" },
@@ -393,10 +557,7 @@ export function pairing({ call, open, notify, changed }) {
       event.preventDefault();
       submit(form, async (mine) => {
         const mineAsked = ++asked;
-        const made = await call("POST", "links/invitation", {
-          host: host.value.trim(),
-          port: Number(port.value),
-        });
+        const made = await call("POST", "links/invitation", address.value());
         if (live(mine)) invite(made, links);
         else if (mineAsked === asked) await call("DELETE", "links/invitation");
       });
@@ -500,6 +661,183 @@ export function pairing({ call, open, notify, changed }) {
     );
   }
 
+  const done = (title, state, ...lines) =>
+    show(
+      title,
+      [],
+      0,
+      linkPicture(state),
+      ...lines.map((line) => h("p", { class: "centre" }, line)),
+      h(
+        "div",
+        { class: "dialog-actions" },
+        button("Done", "primary", () => dialog.close()),
+      ),
+    );
+
+  const actions = (...buttons) =>
+    h(
+      "div",
+      { class: "dialog-actions" },
+      button("Cancel", null, () => dialog.close()),
+      ...buttons,
+    );
+
+  function twoWay(target, links) {
+    const { fingerprint, name } = target;
+    if (links.may_share === false) return needsToken("Set a token first", []);
+    const here = links.name || "This machine";
+    const initial = target.access === "control" ? "control" : "read";
+    const sentence = h("p", { class: "may", "aria-live": "polite" }, MAY[initial](name));
+    const allow = (value) => `Let ${name} ${value === "control" ? "control" : "see"} this machine`;
+    const send = button(allow(initial), "primary", null, "submit");
+    const access = picker(`Access for ${name}`, ACCESS_CHOICES, initial, (value) => {
+      sentence.textContent = MAY[value](name);
+      send.textContent = allow(value);
+    });
+    const address = links.listener?.open ? null : addressPicker(links);
+    const form = h(
+      "form",
+      { class: "wizard", autocomplete: "off" },
+      duo(here, name),
+      access.element,
+      sentence,
+      address && h("p", { class: "soft" }, `Where ${name} can reach this machine:`),
+      address?.nodes,
+      h("p", { role: "alert", class: "field-error" }),
+      actions(send),
+    );
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submit(form, async (mine) => {
+        const { state } = await call("POST", `links/targets/${fingerprint}/share-back`, {
+          access: access.value(),
+          ...(address && { address: address.value() }),
+        });
+        if (!live(mine)) return;
+        if (state === "done") done("Linked both ways", "linked", BACK.done(name));
+        else if (state === "needs_update") {
+          done(`${name} needs an update`, "broken", BACK.needs_update(name));
+        } else done(`Now accept it on ${name}`, "waiting", BACK.pending(name));
+      });
+    });
+    show("Make it two-way", [], 0, form);
+  }
+
+  function seeToo(name, here) {
+    show(
+      `See ${name} too`,
+      [],
+      0,
+      duo(here || "This machine", name, "in"),
+      h("p", { class: "centre" }, `${name} can see this machine. You cannot see it yet.`),
+      h(
+        "ol",
+        { class: "how" },
+        h(
+          "li",
+          null,
+          `On ${name}, open Settings, Machines and choose `,
+          h("strong", null, "Make it two-way"),
+          ".",
+        ),
+        h("li", null, "Or create an invitation there and paste it here."),
+      ),
+      h(
+        "div",
+        { class: "dialog-actions" },
+        button("Close", null, () => dialog.close()),
+        button("Paste an invitation", "primary", () => add(null, name)),
+      ),
+    );
+  }
+
+  function fleet(pairs) {
+    const rows = pairs.map((pair) => {
+      const tick = h("input", { type: "checkbox" });
+      tick.checked = true;
+      return {
+        pair,
+        tick,
+        element: h(
+          "li",
+          null,
+          h("label", null, tick, duo(pair.a_name, pair.b_name, "maybe")),
+        ),
+      };
+    });
+    const form = h(
+      "form",
+      { class: "wizard", autocomplete: "off" },
+      h("p", null, "Suggest that these machines see each other."),
+      h(
+        "ul",
+        { class: "pairs" },
+        rows.map(({ element }) => element),
+      ),
+      h(
+        "p",
+        { class: "soft" },
+        "Each machine still has to approve, on its own screen. Nothing is linked until both do.",
+      ),
+      h("p", { role: "alert", class: "field-error" }),
+      actions(button("Suggest these links", "primary", null, "submit")),
+    );
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submit(form, async (mine) => {
+        const chosen = rows.filter(({ tick }) => tick.checked);
+        if (!chosen.length) throw new Error("Choose at least one pair.");
+        const outcomes = [];
+        const ask = begin();
+        for (const { pair } of chosen) {
+          if (!live(mine)) return;
+          const names = { [pair.a]: pair.a_name, [pair.b]: pair.b_name };
+          const found = await ask("POST", "links/introductions", { a: pair.a, b: pair.b }).catch(
+            (error) => ({ failed: [], error }),
+          );
+          const failed = found.error
+            ? [`${pair.a_name} and ${pair.b_name}: ${found.error.message}`]
+            : found.failed.map(({ fingerprint, reason }) => {
+                const name = names[fingerprint] ?? "A machine";
+                return `${name}: ${NOT_SENT[reason] ?? trouble(reason, name).state}`;
+              });
+          outcomes.push({ pair, failed });
+        }
+        if (!live(mine)) return;
+        show(
+          "Now approve on each machine",
+          [],
+          0,
+          h(
+            "ul",
+            { class: "pairs" },
+            outcomes.map(({ pair, failed }) =>
+              h(
+                "li",
+                null,
+                duo(pair.a_name, pair.b_name, failed.length ? "maybe" : "both"),
+                failed.length
+                  ? failed.map((text) => h("p", { class: "field-error" }, text))
+                  : h(
+                      "p",
+                      { class: "good" },
+                      `Suggested. Approve on ${pair.a_name} and on ${pair.b_name}.`,
+                    ),
+              ),
+            ),
+          ),
+          h(
+            "div",
+            { class: "dialog-actions" },
+            button("Done", "primary", () => dialog.close()),
+          ),
+        );
+      });
+    });
+    show("Connect the whole fleet", [], 0, form);
+  }
+
   body.addEventListener("click", (event) => {
     const { machine: action, id } = event.target.closest("[data-machine]")?.dataset ?? {};
     if (!action) return;
@@ -516,5 +854,13 @@ export function pairing({ call, open, notify, changed }) {
   });
   $("pairing-close").addEventListener("click", () => dialog.close());
 
-  return { add, share, review, close: () => dialog.open && dialog.close() };
+  return {
+    add,
+    share,
+    review,
+    twoWay,
+    seeToo,
+    fleet,
+    close: () => dialog.open && dialog.close(),
+  };
 }

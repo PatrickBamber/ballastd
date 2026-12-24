@@ -1,11 +1,24 @@
+import { optimiseView } from "./advise.js";
 import { forget, icon, readAt, record, sparkline } from "./charts.js";
 import { detailView, recordDetail, subject } from "./detail.js";
-import { choose, label, navigation, readable } from "./environments.js";
-import { accessName, machinesSection, trouble } from "./machines.js";
+import {
+  cardClicked,
+  choose,
+  fleetModel,
+  label,
+  navigation,
+  readable,
+} from "./environments.js";
+import { accessName, fleetActions, machinesSection, proposalCard, trouble } from "./machines.js";
+import { fleetView } from "./map.js";
 import { pairing } from "./pairing.js";
+import { suggestions } from "./suggestions.js";
 import { signIn, takeSignIn } from "./signin.js";
 import { introduction } from "./tour.js";
 import { duration, gib, gibAvailable, h, patch } from "./dom.js";
+import { levelOf, pick, poolCard, unpick } from "./memory.js";
+import { chip, holderText, ownerFor } from "./owners.js";
+import { startingSoon } from "./starting.js";
 import {
   activityTiles,
   badge,
@@ -19,8 +32,8 @@ import {
 
 const TOKEN_KEY = "ballastd.token";
 const SIGNED_IN_KEY = "ballastd.signed-in";
-const OWNER = "web-ui";
 const POLL_MS = 3000;
+const STARTING_POLL_MS = 1000;
 const READ_TIMEOUT_MS = 10000;
 const GIB = 2 ** 30;
 
@@ -31,7 +44,9 @@ const $ = (id) => document.getElementById(id);
 const state = {
   session: 0,
   selected: null,
+  reserveOwner: "web-ui",
   environments: [],
+  inbound: [],
   links: null,
   signing: null,
   snapshots: new Map(),
@@ -109,6 +124,11 @@ const READ_ONLY =
 
 const linked = () => state.environments.length > 1;
 const machine = (id = state.selected) => label(state.environments, id);
+const localName = () => state.environments.find(({ id }) => id === "local")?.name;
+const who = () => ({
+  machine: linked() ? machine() : (state.data?.status.display_name ?? null),
+  known: [...state.environments, ...state.inbound].map(({ name }) => name),
+});
 const readOnly = () => state.about?.access === "read";
 const accessHelp = () =>
   state.selected === "local"
@@ -132,6 +152,7 @@ function explain(error) {
 }
 
 const elapsed = () => (performance.now() - state.receivedAt) / 1000;
+const ticking = () => (state.offline ? 0 : elapsed());
 
 function expiry(seconds) {
   if (seconds == null) return "Never";
@@ -178,168 +199,49 @@ function topologyName(pools) {
   return "System RAM only";
 }
 
-const POOL_KINDS = {
-  unified: "Shared by CPU and GPU",
-  vram: "GPU memory",
-  ram: "System RAM",
-};
-
-function poolParts(pool) {
-  let left = pool.capacity_bytes;
-  const take = (bytes) => {
-    const taken = Math.min(left, Math.max(0, bytes));
-    left -= taken;
-    return taken;
-  };
-  const netDebt = pool.debt_bytes - pool.release_credit_bytes;
-  const available = pool.observed_available_bytes + Math.max(0, -netDebt);
-  return [
-    ["used", "In use", take(pool.capacity_bytes - available)],
-    ["promised", "Promised to workloads", take(netDebt)],
-    ["held", "Held by reservations", take(pool.reservation_debt_bytes ?? pool.reserved_bytes)],
-    ["floor", "Safety floor", take(pool.floor_bytes)],
-    ["free", "Free to admit", left],
-  ].map(([name, label, bytes]) => ({
-    name,
-    label,
-    bytes,
-    text: name === "free" ? gibAvailable(bytes) : gib(bytes),
-  }));
-}
-
-function figure(label, bytes, hint, format = gib) {
-  return h(
-    "div",
-    { title: hint },
-    h("dt", null, label),
-    h("dd", { class: bytes < 0 ? "negative" : null }, format(bytes)),
-  );
-}
-
-function poolLevel({ headroom_bytes: left, capacity_bytes: size }) {
-  if (left == null || !size) return ["unknown", "Not measured"];
-  if (left < 0) return ["over", "Overcommitted"];
-  return left / size < 0.1 ? ["low", "Near limit"] : ["roomy", "Healthy"];
-}
-
 const taken = ({ capacity_bytes: size, headroom_bytes: left }) =>
   size == null || left == null ? null : Math.max(0, size - left);
 
-function poolHero(pool, free) {
+function poolChart(pool) {
+  if (pool.observed_available_bytes == null || pool.capacity_bytes == null) return null;
   const usable = pool.capacity_bytes - pool.floor_bytes;
-  const percent = pool.capacity_bytes ? (100 * pool.headroom_bytes) / pool.capacity_bytes : 0;
-  const [amount, unit] = free.text.split(" ");
   return h(
     "div",
-    { class: "hero", "data-low": percent < 10 ? "true" : null },
+    { class: "hero-chart", "data-key": "chart" },
     h(
       "p",
-      { class: "hero-figure" },
-      h("strong", null, amount),
-      h("span", { class: "hero-unit" }, unit),
-      h("span", null, "free to admit"),
+      { class: "chart-key" },
       h(
         "span",
-        { class: "soft" },
-        `${gibAvailable(pool.headroom_bytes)} headroom, ${Math.floor(percent)}%`,
+        {
+          class: "key-taken",
+          title: "Measured use, and what workloads and reservations may still take",
+        },
+        `In use or promised ${gib(taken(pool))}`,
       ),
-    ),
-    h(
-      "div",
-      { class: "hero-chart" },
       h(
-        "p",
-        { class: "chart-key" },
-        h(
-          "span",
-          {
-            class: "key-taken",
-            title: "Measured use, and what workloads and reservations may still take",
-          },
-          `In use or promised ${gib(taken(pool))}`,
-        ),
-        h(
-          "span",
-          { class: "key-limit", title: "The total without the safety floor" },
-          `Limit ${gib(usable)}`,
-        ),
+        "span",
+        { class: "key-limit", title: "The total without the safety floor" },
+        `Limit ${gib(usable)}`,
       ),
-      sparkline(`pool:${pool.pool}`, {
-        label: `Memory of ${pool.pool} in use or promised, limit ${gib(usable)}`,
-        limit: pool.capacity_bytes,
-        mark: usable,
-      }),
     ),
+    sparkline(`pool:${pool.pool}`, {
+      label: `Memory of ${pool.pool} in use or promised, limit ${gib(usable)}`,
+      limit: pool.capacity_bytes,
+      mark: usable,
+    }),
   );
 }
 
-function poolCard(pool, status) {
-  const measured = pool.observed_available_bytes != null && pool.capacity_bytes != null;
+function poolView(pool, status, profiles) {
   const age = status.last_sweep_age_s;
-  const old = status.sweep_stale || status.last_sweep_error != null;
-  const parts = measured ? poolParts(pool) : [];
-  const spoken = parts.map(({ label, text }) => `${label} ${text}`).join(", ");
-  const [level, word] = poolLevel(pool);
-  return h(
-    "article",
-    { class: "pool", "data-key": pool.pool, "data-level": level },
-    h(
-      "div",
-      { class: "pool-head" },
-      h("h3", null, linked() ? `${machine()} · ${pool.pool}` : pool.pool),
-      h("span", { class: "soft" }, POOL_KINDS[pool.kind] ?? pool.kind),
-      h("span", { class: "state", "data-state": level }, word),
-      h(
-        "span",
-        { class: old ? "age old" : "age soft" },
-        age == null ? "Not measured yet" : `Measured ${duration(age + elapsed())} ago`,
-        old && age != null ? " (out of date)" : "",
-      ),
-    ),
-    measured && poolHero(pool, parts.at(-1)),
-    h(
-      "dl",
-      { class: "figures" },
-      figure("Total", pool.capacity_bytes, "Physical size"),
-      figure(
-        "Observed headroom",
-        pool.observed_headroom_bytes,
-        "Before reservations",
-        gibAvailable,
-      ),
-      figure("Reservation debt", pool.reservation_debt_bytes, "Held: reserved, not used yet"),
-      figure("Admission bound", pool.admissible_bytes, "Largest start that fits now", gibAvailable),
-    ),
-    measured &&
-      h(
-        "div",
-        { class: "bar", role: "img", "aria-label": spoken },
-        parts
-          .filter(({ bytes }) => bytes > 0)
-          .map(({ name, label, bytes, text }) =>
-            h("div", {
-              class: `segment part-${name}`,
-              "data-key": name,
-              "data-share": (100 * bytes) / pool.capacity_bytes,
-              title: `${label}: ${text}`,
-            }),
-          ),
-      ),
-    measured &&
-      h(
-        "ul",
-        { class: "legend" },
-        parts.map(({ name, label, text }) =>
-          h(
-            "li",
-            { "data-key": name },
-            h("span", { class: `swatch part-${name}` }),
-            h("span", { class: "soft" }, label),
-            h("span", null, text),
-          ),
-        ),
-      ),
-  );
+  return poolCard(pool, status, profiles, {
+    title: linked() ? `${machine()} · ${pool.pool}` : pool.pool,
+    age: age == null ? null : age + elapsed(),
+    old: status.sweep_stale || status.last_sweep_error != null,
+    later: ticking(),
+    chart: poolChart(pool),
+  });
 }
 
 function memoryCell(charges, amounts, missing = "\u2013") {
@@ -411,12 +313,12 @@ function activeRow(workload, profile, first) {
       null,
       h("div", null, workload.spec_name),
       h("div", { class: "id soft" }, id),
-      h("div", { class: "soft" }, `Held by ${workload.owner}`),
+      h("div", { class: "soft" }, `Held by ${holderText(workload.owner, who())}`),
     ),
     h(
       "td",
       null,
-      badge(workload),
+      badge(workload, null, ticking()),
       workload.readiness ? h("div", { class: "soft" }, workload.readiness) : null,
     ),
     h("td", null, profile?.driver ?? "Profile removed"),
@@ -449,7 +351,7 @@ function leaseRow(lease) {
     { "data-key": lease.lease_id },
     h("td", { class: "id" }, lease.lease_id),
     h("td", { class: "id" }, lease.workload_id),
-    h("td", null, lease.owner),
+    h("td", null, chip(lease.owner, who())),
     h(
       "td",
       null,
@@ -487,7 +389,7 @@ function reservationRow(reservation) {
       reservation.label ? h("div", { class: "soft" }, reservation.label) : null,
     ),
     h("td", null, reservation.pool),
-    h("td", null, reservation.owner),
+    h("td", null, chip(reservation.owner, who())),
     h("td", { class: "num" }, gib(reservation.bytes)),
     h(
       "td",
@@ -523,7 +425,13 @@ function alerts({ status, ready }) {
     add("warning", `Memory pressure is blocking new starts: ${status.psi.reason}`);
   }
   for (const pool of status.pools) {
-    if (pool.headroom_bytes < 0) add("critical", `Pool ${pool.pool} is overcommitted.`);
+    if (levelOf(pool, status) !== "over") continue;
+    const short =
+      pool.headroom_bytes < 0 ? ` ${gib(-pool.headroom_bytes)} more is promised than is free.` : "";
+    add("critical", `Pool ${pool.pool} is overcommitted.${short}`);
+  }
+  if (status.measurement_problem) {
+    add("warning", `The last reading was incomplete: ${status.measurement_problem}`);
   }
   return found;
 }
@@ -604,14 +512,21 @@ function render() {
   const { data } = state;
   const all = state.selected === "all";
   const add = Boolean(state.links?.enabled && mayLink());
-  navigation(
-    $("environments"),
-    $("fleet"),
-    state.environments,
-    state.selected,
-    state.snapshots,
+  const items = fleetModel(state);
+  navigation($("environments"), $("fleet"), {
+    ...state,
+    items,
     add,
-  );
+    listed: fleet.listed(),
+  });
+  fleet.draw({
+    all,
+    items,
+    links: state.links,
+    canControl: mayLink(),
+    pairs: state.links?.introducible?.length ?? 0,
+  });
+  ideas.draw();
   renderMachines();
   const [name, text] = connection();
   $("connection").dataset.state = name;
@@ -716,11 +631,9 @@ function render() {
     : "";
   patch(
     $("pools"),
-    status.pools.map((pool) => poolCard(pool, status)),
+    status.pools.map((pool) => poolView(pool, status, profiles)),
   );
-  for (const part of $("pools").querySelectorAll("[data-share]")) {
-    part.style.flexGrow = part.dataset.share;
-  }
+  fit($("pools"));
   patch($("activity"), activityTiles(activity?.host));
   $("activity-section").hidden = $("activity").children.length === 0;
   patch(
@@ -729,10 +642,20 @@ function render() {
       startButton,
       activeButtons: endButtons,
       machine: linked() ? machine() : null,
+      who: who(),
+      later: ticking(),
     }),
   );
-  widen($("cards"));
-  patch($("graph"), graph(status, profiles, { focus: state.focus, compact: phone.matches }));
+  fit($("cards"));
+  patch(
+    $("graph"),
+    graph(status, profiles, {
+      focus: state.focus,
+      compact: phone.matches,
+      who: who(),
+      later: ticking(),
+    }),
+  );
   patch($("workloads"), workloadRows(data));
   patch(
     $("leases"),
@@ -744,6 +667,9 @@ function render() {
       ? status.reservations.map(reservationRow)
       : [emptyRow(7, "No active reservations.")],
   );
+  const mine = ownerFor(state.selected, localName());
+  if ($("reserve-owner").value === state.reserveOwner) $("reserve-owner").value = mine;
+  state.reserveOwner = mine;
   patch(
     $("reserve-pool"),
     status.pools.map(({ pool }) => h("option", { value: pool, "data-key": pool }, pool)),
@@ -773,17 +699,24 @@ function render() {
   $("drain").title = readOnly() ? accessHelp() : DRAIN_TIP;
 }
 
-const widen = (area) => {
+const fit = (area) => {
   for (const fill of area.querySelectorAll("[data-fill]")) {
     fill.style.width = `${fill.dataset.fill}%`;
+  }
+  for (const part of area.querySelectorAll("[data-share]")) {
+    part.style.flexGrow = part.dataset.share;
+  }
+  for (const part of area.querySelectorAll("[data-wide]")) {
+    part.style.width = `${part.dataset.wide}%`;
   }
 };
 
 function renderMachines() {
   const pending = mayLink() ? (state.links?.dashboards ?? []).filter((item) => !item.access) : [];
-  patch(
-    $("requests"),
-    pending.map(({ fingerprint, name }) =>
+  const proposals = mayLink() ? (state.links?.proposals ?? []) : [];
+  patch($("requests"), [
+    ...proposals.map((proposal) => proposalCard(proposal, state.links.name, state.links.listener?.fingerprint)),
+    ...pending.map(({ fingerprint, name }) =>
       h(
         "article",
         { class: "request-line", "data-key": fingerprint },
@@ -802,7 +735,7 @@ function renderMachines() {
         ),
       ),
     ),
-  );
+  ]);
   if (!$("about").open) return;
   patch($("machines"), machinesSection(state.links, mayLink() ? "control" : "read"));
 }
@@ -834,9 +767,11 @@ function renderDetail() {
     buttons: (workload, profile) =>
       workload ? endButtons(workload) : profile ? [startButton(profile)] : [],
     hint: readOnly() ? accessHelp() : null,
+    who: who(),
+    since: ticking(),
   });
   patch($("detail-body"), view);
-  widen($("detail-body"));
+  fit($("detail-body"));
 }
 
 async function refreshDetail(api) {
@@ -901,7 +836,10 @@ const whichDaemon = () =>
 
 function endSession({ locked, message = "", selected = null }) {
   state.selected = selected;
+  fleet.reset();
   if (selected == null) {
+    ideas.reset();
+    state.inbound = [];
     state.environments = [];
     state.snapshots.clear();
     sessionStorage.removeItem(TOKEN_KEY);
@@ -917,6 +855,7 @@ function endSession({ locked, message = "", selected = null }) {
   state.session += 1;
   state.pending = new Set();
   state.locked = locked;
+  unpick();
   state.about = null;
   state.activity = null;
   state.focus = null;
@@ -968,12 +907,17 @@ async function selectEnvironment(selected) {
   await refresh();
 }
 
-for (const id of ["environments", "fleet"]) {
+for (const id of ["environments", "fleet", "machine-panel", "sheet-body"]) {
   $(id).addEventListener("click", (event) => {
     const selected = event.target.closest("[data-environment]")?.dataset.environment;
     if (selected) selectEnvironment(selected);
   });
 }
+
+$("fleet").addEventListener("click", (event) => {
+  const selected = cardClicked(event);
+  if (selected) selectEnvironment(selected);
+});
 
 async function sample(api, environment, issued) {
   const prior = state.snapshots.get(environment);
@@ -991,6 +935,11 @@ async function sample(api, environment, issued) {
   render();
 }
 
+function offerWaits(machine) {
+  const targets = state.links?.targets ?? [];
+  return targets.some((item) => item.fingerprint === machine && item.offer === "pending");
+}
+
 async function refresh() {
   const { session } = state;
   const issued = ++state.issued;
@@ -998,18 +947,19 @@ async function refresh() {
   let about = null;
   let failure = null;
   try {
-    const { environments } = await openSession()("GET", "environments", undefined, {
+    const { environments, inbound } = await openSession()("GET", "environments", undefined, {
       environment: "local",
     });
     if (session !== state.session || issued < state.applied) return;
     state.applied = issued;
     state.environments = environments;
+    state.inbound = Array.isArray(inbound) ? inbound : [];
     for (const id of state.snapshots.keys()) {
       if (!environments.some((item) => item.id === id)) state.snapshots.delete(id);
     }
     state.selected ??= linked() ? "all" : "local";
     refreshLinks();
-    if (state.selected === "all" && linked()) {
+    if (state.selected === "all") {
       state.offline = null;
       render();
       welcome();
@@ -1021,9 +971,9 @@ async function refresh() {
     }
     const api = openSession();
     refreshActivity(api);
-    if ($("about").open) {
-      for (const { id } of environments) {
-        if (id !== state.selected) sample(openSession(), id, issued);
+    for (const { id } of environments) {
+      if (id !== state.selected && ($("about").open || offerWaits(id))) {
+        sample(openSession(), id, issued);
       }
     }
     const [status, profiles, ready, found] = await Promise.all([
@@ -1076,7 +1026,10 @@ async function poll() {
   try {
     if ($("auto-refresh").checked && !document.hidden && !state.locked) await refresh();
   } finally {
-    setTimeout(poll, POLL_MS);
+    const hurry =
+      startingSoon(state.data?.status) ||
+      [...state.pending].some((key) => key.startsWith("start:"));
+    setTimeout(poll, hurry ? STARTING_POLL_MS : POLL_MS);
   }
 }
 
@@ -1088,12 +1041,22 @@ function confirmAction({
   look = "danger",
   metricsHelp = false,
   environment = state.selected,
+  lead = [],
+  more = [],
+  advising = false,
 }) {
   const dialog = $("confirm");
   if (dialog.open) return Promise.resolve(false);
   $("metrics-help").hidden = !metricsHelp;
   $("confirm-title").textContent = linked() ? `${machine(environment)} · ${title}` : title;
   $("confirm-text").textContent = text;
+  $("confirm-text").hidden = !text;
+  $("confirm-lead").replaceChildren(...lead);
+  $("confirm-more").replaceChildren(...more);
+  $("fleet-suggestions").replaceChildren();
+  $("fleet-suggestions").hidden = !advising;
+  dialog.dataset.size = advising ? "wide" : "";
+  fit(dialog);
   const filled = groups.filter(({ items }) => items.length);
   $("confirm-items").replaceChildren(
     ...filled.map(({ tone, heading, items }) =>
@@ -1125,6 +1088,7 @@ function confirmAction({
   $("confirm-cancel").textContent = action == null ? "Close" : "Cancel";
   dialog.returnValue = "";
   dialog.showModal();
+  if (advising) ideas.draw();
   $("confirm-cancel").focus();
   return new Promise((resolve) => {
     dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true });
@@ -1162,7 +1126,7 @@ const findReservation = (id) =>
 
 const describe = (id) => {
   const workload = findWorkload(id);
-  return { name: id, detail: workload ? `held by ${workload.owner}` : null };
+  return { name: id, detail: workload ? `held by ${holderText(workload.owner, who())}` : null };
 };
 
 const stopping = (ids) => ({ tone: "stop", heading: "Will stop", items: ids.map(describe) });
@@ -1201,7 +1165,7 @@ async function startApproved(api, name) {
     try {
       return await api("POST", "leases", {
         workload: name,
-        owner: OWNER,
+        owner: ownerFor(state.selected, localName()),
         approved_victims: plan.victims,
       });
     } catch (error) {
@@ -1217,21 +1181,24 @@ $("choices").addEventListener("click", (event) => {
 });
 $("placement-cancel").addEventListener("click", () => $("placement").close());
 
-async function place(api, name) {
+async function place(api, name, { from = state.selected, to = null, started = null } = {}) {
   const { selected, environments, session } = state;
   const { candidates } = await api(
     "POST",
     "placement",
     {
-      environment: selected,
+      environment: from,
       workload: name,
     },
     { environment: "local" },
   );
-  const usable = candidates.filter((plan) =>
-    environments.some((item) => item.id === plan.environment && item.access !== "read"),
+  const usable = candidates.filter(
+    (plan) =>
+      !(started && plan.environment === from) &&
+      environments.some((item) => item.id === plan.environment && item.access !== "read"),
   );
   if (!usable.length) throw new Error(`No reachable machine can run ${name} with your access.`);
+  if (to) usable.sort((a, b) => (b.environment === to) - (a.environment === to));
   const plan = await choose(
     $("placement"),
     $("choices"),
@@ -1239,6 +1206,7 @@ async function place(api, name) {
     environments,
     usable,
     state.snapshots,
+    to,
   );
   if (!plan || state.session !== session) return null;
   const { environment, workload, reuse_id: id, victims, placement_group } = plan;
@@ -1253,7 +1221,7 @@ async function place(api, name) {
     title: plan.reuse ? `Use ${workload}?` : `Start ${workload}?`,
     text:
       (plan.reuse
-        ? `Open ${id}. Its existing lease stays with its owner.`
+        ? `${started ? `${id} runs there already, so nothing is started.` : `Open ${id}.`} Its existing lease stays with its owner.`
         : victims.length
           ? "These workloads have to stop to make room."
           : "Nothing has to stop to make room.") + left,
@@ -1263,7 +1231,9 @@ async function place(api, name) {
     ],
     look: victims.length ? "danger" : "primary",
     action: plan.reuse
-      ? "Open running workload"
+      ? started
+        ? "Use the running copy"
+        : "Open running workload"
       : victims.length
         ? "Stop these and start"
         : "Start",
@@ -1275,6 +1245,10 @@ async function place(api, name) {
     if (live.workload_id !== id || live.spec_name !== workload || live.state !== "running") {
       throw new Error(`${id} is no longer running on ${target}. Check placement again.`);
     }
+    if (started) {
+      started(environment, id);
+      return `${workload} already runs on ${target}.`;
+    }
     await selectEnvironment(environment);
     if (state.selected === environment && state.data) showDetail(workload, id);
     return null;
@@ -1285,16 +1259,17 @@ async function place(api, name) {
       "leases",
       {
         workload,
-        owner: OWNER,
+        owner: ownerFor(environment, localName()),
         approved_victims: victims,
         placement_group,
       },
       { environment },
     );
-    const started = `Started ${result.workload_id} on ${target}.`;
-    if (environment === selected || state.session !== session) return started;
+    const message = `Started ${result.workload_id} on ${target}.`;
+    started?.(environment, result.workload_id);
+    if (started || environment === selected || state.session !== session) return message;
     await selectEnvironment(environment);
-    if (state.selected === environment) notify("ok", started);
+    if (state.selected === environment) notify("ok", message);
     return null;
   } catch (error) {
     if (error.code === "eviction_not_approved") {
@@ -1325,16 +1300,15 @@ const actions = {
   async stop(api, id) {
     const workload = findWorkload(id);
     if (!workload?.lease_id) return null;
+    const owner = findLease(workload.lease_id)?.owner ?? workload.owner;
     const approved = await confirmAction({
       title: `Stop ${workload.spec_name}?`,
-      text: `This releases the lease held by ${workload.owner} and stops ${id}.`,
+      text: `This releases the lease held by ${holderText(owner, who())} and stops ${id}.`,
       groups: [dependants(workload.dependants)],
       action: "Stop workload",
     });
     if (!approved) return null;
-    const result = await api("DELETE", `leases/${segment(workload.lease_id)}`, {
-      owner: workload.owner,
-    });
+    const result = await api("DELETE", `leases/${segment(workload.lease_id)}`, { owner });
     return `${id} is ${result.state}.`;
   },
 
@@ -1346,7 +1320,7 @@ const actions = {
     const approved = await confirmAction({
       title: `Evict ${workload.spec_name}?`,
       text:
-        `This stops ${id} as the operator. ${workload.owner} loses its lease without being asked.` +
+        `This stops ${id} as the operator. ${holderText(workload.owner, who())} loses its lease without being asked.` +
         (pinned ? " It is configured never to be evicted automatically." : ""),
       groups: [dependants(workload.dependants)],
       action: "Evict workload",
@@ -1369,7 +1343,7 @@ const actions = {
     const workload = findWorkload(lease.workload_id);
     const approved = await confirmAction({
       title: "Release this lease?",
-      text: `${lease.owner} loses ${id}, and ${lease.workload_id} stops.`,
+      text: `${holderText(lease.owner, who())} loses ${id}, and ${lease.workload_id} stops.`,
       groups: [dependants(workload?.dependants ?? [])],
       action: "Release and stop",
     });
@@ -1384,7 +1358,7 @@ const actions = {
     const approved = await confirmAction({
       title: "Release this reservation?",
       text:
-        `The ${gib(reservation.bytes)} set aside for ${reservation.owner} become available to ` +
+        `The ${gib(reservation.bytes)} set aside for ${holderText(reservation.owner, who())} become available to ` +
         "other work. The job using them, if any, keeps running.",
       action: "Release reservation",
     });
@@ -1404,14 +1378,17 @@ const actions = {
         {
           tone: "stop",
           heading: "Leases to release",
-          items: leases.map((l) => ({ name: l.workload_id, detail: `held by ${l.owner}` })),
+          items: leases.map((l) => ({
+            name: l.workload_id,
+            detail: `held by ${holderText(l.owner, who())}`,
+          })),
         },
         {
           tone: "stop",
           heading: "Reservations to release",
           items: reservations.map((r) => ({
             name: r.reservation_id,
-            detail: `${gib(r.bytes)}, held by ${r.owner}`,
+            detail: `${gib(r.bytes)}, held by ${holderText(r.owner, who())}`,
           })),
         },
       ],
@@ -1441,53 +1418,12 @@ const actions = {
 
   async optimise(api) {
     const plan = await api("POST", "optimise/plan");
-    const evicted = plan.reclaim.map((found) => found.workload_id);
-    const affected = new Set(plan.reclaim.flatMap((found) => found.dependants));
-    for (const id of evicted) affected.delete(id);
-    const amounts = (frees) =>
-      Object.entries(frees)
-        .map(([pool, bytes]) => `${gib(bytes)} of ${pool}`)
-        .join(" and ");
-    const total = amounts(plan.frees);
-    const unknown = plan.kept.filter((item) =>
-      item.reason.startsWith("not known to be idle"),
-    ).length;
-    const count = plan.kept.length;
-    const kept = count
-      ? `${count} workload${count === 1 ? "" : "s"} kept`
-      : "No workloads to optimise";
-    const approved = await confirmAction({
-      title: evicted.length ? `Free ${total}?` : kept,
-      metricsHelp: unknown > 0,
-      text: !evicted.length
-        ? unknown
-          ? `Use not known for ${unknown}. Add or check [workloads.metrics] on the daemon. Only proven idle workloads can be freed.`
-          : count
-            ? "These workloads are in use or protected."
-            : "No workloads were offered."
-        : readOnly()
-          ? `Nothing stops. ${READ_ONLY}`
-          : "Each workload is checked again first. One that was used in the meantime is not touched.",
-      groups: [
-        {
-          tone: "stop",
-          heading: "Will be evicted",
-          items: plan.reclaim.map((found) => ({
-            name: found.workload_id,
-            detail: `idle for ${duration(found.idle_s)}, held by ${found.owner}`,
-            gain: `frees ${amounts(found.frees)}`,
-          })),
-        },
-        dependants([...affected]),
-        {
-          tone: "calm",
-          heading: "Not touched",
-          items: plan.kept.map((kept) => ({ name: kept.workload_id, detail: kept.reason })),
-        },
-      ],
-      action: evicted.length && !readOnly() ? "Evict idle workloads" : null,
-      look: "primary",
+    const view = optimiseView(plan, state.data.status, state.data.profiles, {
+      who: who(),
+      readOnly: readOnly(),
+      readOnlyText: READ_ONLY,
     });
+    const approved = await confirmAction({ ...view, look: "primary", advising: true });
     if (!approved) return null;
     const result = await api("POST", "optimise/apply", { plan_id: plan.plan_id });
     const lines = (found) => found.map((each) => `${each.workload_id}: ${each.reason}`);
@@ -1530,8 +1466,44 @@ const actions = {
   },
 };
 
+const fleet = fleetView({ redraw: () => render() });
+
+const ideas = suggestions({
+  call: (environment, method, path, body) => openSession()(method, path, body, { environment }),
+  confirm: confirmAction,
+  notify,
+  context: () => ({
+    visible: state.selected === "all" && !state.locked,
+    open: state.selected,
+    canControl: mayLink(),
+  }),
+  run: {
+    move: ({ id, spec_name: name, environment: from, target: to, ...rest }) => {
+      const idea = { id, spec_name: name, environment: from, target: to, ...rest };
+      const started = (environment, made) => ideas.started(idea, environment, made);
+      return perform(`move:${id}`, (api) => place(api, name, { from, to, started }));
+    },
+    optimise: async (environment) => {
+      await selectEnvironment(environment);
+      if (state.selected === environment && state.data) await runAction("optimise");
+    },
+    twoWay: (id) => twoWay(id),
+    pairAgain: (id, name) => pair.add({ name, fingerprint: id }),
+    retry: () => refresh(),
+  },
+});
+
+const twoWay = (id) => {
+  const target = state.links?.targets.find((item) => item.fingerprint === id);
+  if (target) pair.twoWay(target, state.links);
+};
+
 const pair = pairing({
-  call: (method, path, body) => openSession()(method, path, body, { environment: "local" }),
+  links: () => state.links,
+  begin: () => {
+    const api = openSession();
+    return (method, path, body) => api(method, path, body, { environment: "local" });
+  },
   open: (id) => {
     tour.close();
     selectEnvironment(id);
@@ -1547,7 +1519,7 @@ const tour = introduction(() => ({
 }));
 $("tour-open").addEventListener("click", tour.open);
 
-const DIALOGS = ["tour", "pairing", "about", "detail", "confirm", "placement"];
+const DIALOGS = ["tour", "pairing", "about", "detail", "confirm", "placement", "sheet"];
 const welcome = () => {
   if (!DIALOGS.some((id) => $(id).open)) tour.offer();
 };
@@ -1611,11 +1583,32 @@ const linkActions = {
   },
 };
 
+Object.assign(
+  linkActions,
+  fleetActions({ confirm: confirmAction, links: () => state.links, label: machine }),
+);
+
 async function machineAction(event) {
   const target = event.target.closest("[data-machine]");
   if (!target) return;
-  const { machine: action, id } = target.dataset;
+  const { machine: action, id, value } = target.dataset;
   if (action === "machines") return openSettings();
+  if (action === "open-map") {
+    $("about").close();
+    fleet.open("map");
+    return state.selected === "all" ? render() : selectEnvironment("all");
+  }
+  if (action === "two-way") return twoWay(id);
+  if (action === "fleet") return state.links && pair.fleet(state.links.introducible ?? []);
+  if (action === "see-too") {
+    const found = state.inbound.find((item) => item.fingerprint === id);
+    return found && pair.seeToo(found.name || "that machine", state.links?.name);
+  }
+  if (action === "prefer") {
+    const member = state.environments.find((item) => item.id === id);
+    if (member) member.preference = value;
+    render();
+  }
   if (action === "add") return pair.add();
   if (action === "pair-again") return pair.add({ name: machine(id), fingerprint: id });
   if (action === "share") return state.links && pair.share(state.links);
@@ -1627,7 +1620,7 @@ async function machineAction(event) {
   const api = openSession();
   const call = (method, path, body) => api(method, path, body, { environment: "local" });
   try {
-    const message = await linkActions[action](call, id);
+    const message = await linkActions[action](call, id, value);
     if (message) notify("ok", message);
   } catch (error) {
     if (session === state.session) notify("error", explain(error));
@@ -1635,7 +1628,18 @@ async function machineAction(event) {
   if (session === state.session) refresh();
 }
 
-for (const id of ["requests", "environments", "fleet", "machines", "tour-body", "unreachable"]) {
+for (const id of [
+  "requests",
+  "environments",
+  "fleet",
+  "fleet-bar",
+  "fleet-map",
+  "machine-panel",
+  "sheet-body",
+  "machines",
+  "tour-body",
+  "unreachable",
+]) {
   $(id).addEventListener("click", machineAction);
 }
 
@@ -1676,6 +1680,24 @@ function focusOn(event) {
   state.focus = id;
   render();
 }
+
+const point = (event) => pick(event) && render();
+for (const type of ["pointerover", "pointerleave", "focusin", "focusout", "click"]) {
+  $("pools").addEventListener(type, point);
+}
+$("pools").addEventListener("click", (event) => {
+  if (event.target.closest("[data-advise]")) advise();
+});
+$("confirm").addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-copy]");
+  if (!button) return;
+  try {
+    await navigator.clipboard.writeText(button.dataset.copy);
+    button.textContent = "Copied";
+  } catch {
+    button.textContent = "Select the line to copy";
+  }
+});
 
 $("graph").addEventListener("pointerover", focusOn);
 $("graph").addEventListener("pointerleave", () => {
@@ -1754,15 +1776,17 @@ const openSettings = () => {
 $("about-open").addEventListener("click", openSettings);
 $("about-close").addEventListener("click", () => $("about").close());
 
+const runAction = (name) =>
+  perform(name, async (api) => {
+    const { session } = state;
+    await refresh();
+    if (session !== state.session || unavailable()) return null;
+    return actions[name](api);
+  });
+const advise = () => runAction("optimise");
+
 for (const name of ["optimise", "drain"]) {
-  $(name).addEventListener("click", () =>
-    perform(name, async (api) => {
-      const { session } = state;
-      await refresh();
-      if (session !== state.session || unavailable()) return null;
-      return actions[name](api);
-    }),
-  );
+  $(name).addEventListener("click", () => runAction(name));
 }
 
 $("reserve-form").addEventListener("submit", async (event) => {

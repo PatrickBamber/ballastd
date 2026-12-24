@@ -12,7 +12,7 @@ import pytest
 
 from tests.test_webui import NODE
 from tests.test_webui_dashboard import elements, show, text
-from tests.test_webui_environments import MAC, fleet, machines
+from tests.test_webui_environments import MAC, fleet, machines, status
 
 pytestmark = pytest.mark.skipif(NODE is None, reason="needs Node.js")
 
@@ -106,7 +106,7 @@ def settings(tmp_path: Path, *steps: Any, **given: Any) -> dict[str, Any]:
 
 def test_a_machine_alone_offers_both_ways_to_link(tmp_path: Path) -> None:
     page = settings(tmp_path)["seen"][-1]
-    assert [action for action, _ in offered(page, "machines")] == ["add", "share"]
+    assert [action for action, _ in offered(page, "machines")] == ["add", "share", "open-map"]
     assert ("add", None) in offered(page, "environments")
 
 
@@ -315,7 +315,7 @@ def test_a_refusal_of_the_daemon_stays_in_the_form(tmp_path: Path) -> None:
     )
     page = result["seen"][-1]
     assert page["pairing"]["title"] == "Add a machine"
-    assert "that is not an invitation" in words(page, "pairing-body")
+    assert "That is not an invitation" in words(page, "pairing-body")
 
 
 CONNECTED = {"fingerprint": MAC, "dashboard_fingerprint": HERE, "expires_in_s": 300}
@@ -664,3 +664,307 @@ def test_the_login_panel_says_which_daemon_it_is(tmp_path: Path, host: str, loca
     (page,) = signing(tmp_path, host=host, replies=[[409, {}]])["seen"]
     assert host in page["login"]["where"]
     assert ("computer you are using now" in page["login"]["where"]) is local
+
+
+FAR = "e" * 64
+OFFER = "p-" + "1" * 16
+INTRODUCTION = "p-" + "2" * 16
+
+
+def listening() -> dict[str, Any]:
+    return {"host": "192.0.2.5", "port": 7435, "fingerprint": HERE, "open": True}
+
+
+def modern(**more: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {"may_share": True, "proposals": [], "introducible": []}
+    return links(**{**fields, **more})
+
+
+def paired(**more: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {"two_way": False, "offer": "none", "routes": [], "dashboard": None}
+    return target(**{**fields, **more})
+
+
+def proposal(identifier: str, kind: str, **more: Any) -> dict[str, Any]:
+    return {
+        "id": identifier,
+        "kind": kind,
+        "from_name": "Studio" if kind == "offer" else "Mac",
+        "name": "Studio" if kind == "offer" else "Tower",
+        "fingerprint": FAR,
+        "access": "control" if kind == "offer" else None,
+        "expires_in_s": 3600,
+        "state": "waiting",
+        **more,
+    }
+
+
+@pytest.mark.parametrize(
+    ("ticked", "extra"),
+    [
+        (True, {"share_back": "read", "address": {"host": TAILSCALE, "port": 7435}}),
+        (False, {"share_back": None}),
+    ],
+)
+def test_connecting_lets_the_other_machine_see_this_one_too(
+    tmp_path: Path, ticked: bool, extra: dict[str, Any]
+) -> None:
+    result = settings(
+        tmp_path,
+        *add(
+            ["fill", ["TEXTAREA", invitation()]],
+            ["check", ["pairing-body", ticked]],
+            ["submitPairing", None],
+        ),
+        links=modern(),
+        environments=machines(),
+        peers={MAC: {"reason": "waiting"}},
+        replies=[[201, CONNECTED]],
+    )
+    assert "Let that machine see this one too" in words(result["seen"][2], "pairing-body")
+    base = {"invitation": invitation(), "name": "Mac", "replace": False}
+    assert sent(result) == [("POST", "links/targets", {**base, **extra})]
+
+
+def test_an_open_listener_needs_no_address_to_share_back(tmp_path: Path) -> None:
+    result = settings(
+        tmp_path,
+        *connecting(),
+        links=modern(listener=listening()),
+        replies=[[201, CONNECTED]],
+    )
+    ((_, _, body),) = sent(result)
+    assert body["share_back"] == "read"
+    assert "address" not in body
+
+
+def test_without_a_token_nothing_is_shared_back(tmp_path: Path) -> None:
+    result = settings(
+        tmp_path, *connecting(), links=modern(may_share=False), replies=[[201, CONNECTED]]
+    )
+    page = result["seen"][2]
+    assert "Needs a token here first" in words(page, "pairing-body")
+    ((_, _, body),) = sent(result)
+    assert body["share_back"] is None
+
+
+SHARE_BACK = ["machine", ["machines", "two-way"]]
+
+
+@pytest.mark.parametrize(
+    ("reply", "says"),
+    [
+        ([200, {"state": "done"}], "Mac can see this machine too."),
+        ([200, {"state": "pending"}], "Approve it on Mac."),
+        ([200, {"state": "needs_update"}], "needs ballastd 0.5.3"),
+        (
+            [409, {"error": {"code": "link_refused", "message": "the other machine said no"}}],
+            "The other machine said no",
+        ),
+    ],
+)
+def test_a_one_way_link_is_made_two_way_after_one_confirmation(
+    tmp_path: Path, reply: list[Any], says: str
+) -> None:
+    result = settings(
+        tmp_path,
+        SHARE_BACK,
+        ["submitPairing", None],
+        links=modern(listener=listening(), targets=[paired()]),
+        replies=[reply],
+    )
+    _, opened, asked, answered = result["seen"]
+    assert "One-way" in words(opened, "machines")
+    assert asked["pairing"] == {"open": True, "title": "Make it two-way"}
+    assert "start, stop and evict workloads on it" in words(asked, "pairing-body")
+    assert says in words(answered, "pairing-body")
+    assert sent(result) == [("POST", f"links/targets/{MAC}/share-back", {"access": "control"})]
+
+
+@pytest.mark.parametrize(
+    ("given", "offers"),
+    [
+        (paired(), True),
+        (paired(offer="needs_update"), True),
+        (paired(offer="pending"), False),
+        (paired(two_way=True, offer="done"), False),
+    ],
+)
+def test_only_a_one_way_link_can_be_made_two_way(
+    tmp_path: Path, given: dict[str, Any], offers: bool
+) -> None:
+    page = settings(tmp_path, links=modern(targets=[given]))["seen"][-1]
+    assert (("two-way", MAC) in offered(page, "machines")) is offers
+
+
+@pytest.mark.parametrize(
+    ("kind", "button", "path", "body"),
+    [
+        ("introduction", {"data-value": "read"}, "approve", {"access": "read"}),
+        (
+            "introduction",
+            {"data-value": "control"},
+            "approve",
+            {"access": "control"},
+        ),
+        ("introduction", {"data-machine": "proposal-refuse"}, "refuse", None),
+        ("offer", {"data-machine": "proposal-approve"}, "approve", {}),
+        ("offer", {"data-machine": "proposal-refuse"}, "refuse", None),
+    ],
+)
+def test_a_suggested_link_shows_the_key_and_waits_for_the_user(
+    tmp_path: Path, kind: str, button: dict[str, str], path: str, body: Any
+) -> None:
+    identifier = OFFER if kind == "offer" else INTRODUCTION
+    result = show(
+        tmp_path,
+        links=modern(proposals=[proposal(identifier, kind)]),
+        steps=[["hit", ["requests", button]]],
+    )
+    before = result["seen"][0]
+    assert key_shown(before, "requests") == [FAR]
+    listening = {"host": "192.0.2.5", "port": 7435, "fingerprint": HERE, "open": True}
+    given = modern(proposals=[proposal(identifier, kind)], listener=listening)
+    (own,) = show(tmp_path, links=given)["seen"]
+    assert key_shown(own, "requests") == [FAR, HERE]
+    assert ("Mac suggests linking Tower" in words(before, "requests")) is (kind == "introduction")
+    assert sent(result) == [("POST", f"links/proposals/{identifier}/{path}", body)]
+
+
+@pytest.mark.parametrize(
+    ("kind", "says"),
+    [("introduction", "Tower still has to approve too"), ("offer", "Adding Studio")],
+)
+def test_an_approved_suggestion_can_only_be_withdrawn(tmp_path: Path, kind: str, says: str) -> None:
+    approved = proposal(INTRODUCTION, kind, state="approved")
+    page = show(tmp_path, links=modern(proposals=[approved]))["seen"][-1]
+    assert says in words(page, "requests")
+    assert buttons(page, "requests") == ["Withdraw"]
+
+
+def fleet_of_two(**more: Any) -> dict[str, Any]:
+    pair = {"a": MAC, "b": FAR, "a_name": "Mac", "b_name": "Tower"}
+    return fleet(links=modern(introducible=[pair]), view=None, **more)
+
+
+def test_the_whole_fleet_is_connected_only_when_confirmed(tmp_path: Path) -> None:
+    failed = {"sent": [MAC], "failed": [{"fingerprint": FAR, "reason": "needs_update"}]}
+    result = show(
+        tmp_path,
+        **fleet_of_two(
+            steps=[["machine", ["fleet-bar", "fleet"]], ["submitPairing", None]],
+            replies=[[200, failed]],
+        ),
+    )
+    _, asked, answered = result["seen"]
+    assert asked["pairing"]["title"] == "Connect the whole fleet"
+    assert "Each machine still has to approve" in words(asked, "pairing-body")
+    assert answered["pairing"]["title"] == "Now approve on each machine"
+    assert "Tower: needs ballastd 0.5.3" in words(answered, "pairing-body")
+    assert sent(result) == [("POST", "links/introductions", {"a": MAC, "b": FAR})]
+
+
+def test_a_pair_that_is_not_ticked_is_not_introduced(tmp_path: Path) -> None:
+    result = show(
+        tmp_path,
+        **fleet_of_two(
+            steps=[
+                ["machine", ["fleet-bar", "fleet"]],
+                ["check", ["pairing-body", False]],
+                ["submitPairing", None],
+            ]
+        ),
+    )
+    assert "Choose at least one pair." in words(result["seen"][-1], "pairing-body")
+    assert sent(result) == []
+
+
+@pytest.mark.parametrize(("told", "says"), [(True, "Unlinked Mac."), (False, "could not be told")])
+@pytest.mark.parametrize("agreed", [True, False])
+def test_unlinking_ends_both_directions_after_a_confirmation(
+    tmp_path: Path, told: bool, says: str, agreed: bool
+) -> None:
+    introduced = dashboard("read", name="Tower", machine=FAR, introduced_by="Mac")
+    result = settings(
+        tmp_path,
+        ["machine", ["machines", "unlink"]],
+        CONFIRM if agreed else CANCEL,
+        links=modern(targets=[paired(two_way=True)], dashboards=[introduced]),
+        replies=[[200, {"state": "unlinked", "told": told}]],
+        environments=machines(),
+        peers={MAC: {"status": status("Mac")}},
+    )
+    asked = result["seen"][-2]["dialog"]
+    assert "no longer sees this one" in asked["text"]
+    assert asked["groups"][0]["items"] == [["Tower"]]
+    assert sent(result) == ([("DELETE", f"links/machines/{MAC}", None)] if agreed else [])
+    assert (says in words(result["seen"][-1], "about-notices")) is agreed
+
+
+def test_names_in_suggested_links_stay_text(tmp_path: Path) -> None:
+    hostile = proposal(INTRODUCTION, "introduction", name=HOSTILE, from_name=HOSTILE)
+    pair = {"a": MAC, "b": FAR, "a_name": HOSTILE, "b_name": HOSTILE}
+    result = show(
+        tmp_path,
+        **fleet(
+            links=modern(proposals=[hostile], introducible=[pair]),
+            view=None,
+            steps=[["machine", ["fleet-bar", "fleet"]]],
+        ),
+    )
+    page = result["seen"][-1]
+    assert not [e for e in elements(page) if e["tag"] == "IMG"]
+    for area in ("requests", "pairing-body"):
+        assert HOSTILE in words(page, area)
+
+
+@pytest.mark.parametrize(
+    ("told", "untied", "warned"),
+    [(False, 2, True), (False, 0, False), (True, 2, False)],
+)
+def test_access_that_may_remain_after_unlinking_is_said(
+    tmp_path: Path, told: bool, untied: int, warned: bool
+) -> None:
+    result = settings(
+        tmp_path,
+        ["machine", ["machines", "unlink"]],
+        CONFIRM,
+        links=modern(targets=[paired(two_way=True)]),
+        replies=[[200, {"state": "unlinked", "told": told, "untied": untied}]],
+        environments=machines(),
+        peers={MAC: {"status": status("Mac")}},
+    )
+    said = words(result["seen"][-1], "about-notices")
+    assert ("may still have access" in said) is warned
+    assert ('check "Can see this machine" and revoke its key' in said) is warned
+
+
+def test_a_closed_dialog_suggests_no_more_links(tmp_path: Path) -> None:
+    pairs = [
+        {"a": MAC, "b": other, "a_name": "Mac", "b_name": other[:4]} for other in (FAR, "9" * 64)
+    ]
+    steps = [
+        ["machine", ["fleet-bar", "fleet"]],
+        ["submitThenClose", None],
+    ]
+    sent_ok: dict[str, Any] = {"sent": [], "failed": []}
+    given = fleet(
+        links=modern(introducible=pairs), view=None, steps=steps, replies=[[200, sent_ok]] * 2
+    )
+    result = show(tmp_path, **given)
+    assert result["seen"][-1]["pairing"]["open"] is False
+    assert len(sent(result)) == 1
+
+
+def test_the_button_says_what_the_other_machine_may_do(tmp_path: Path) -> None:
+    steps = [
+        ["click", "about-open"],
+        ["machine", ["machines", "two-way"]],
+        ["tap", ["pairing-body", "Full control"]],
+        ["tap", ["pairing-body", "View only"]],
+    ]
+    listening = {"host": "192.0.2.5", "port": 7435, "fingerprint": HERE, "open": True}
+    given = modern(targets=[paired(access="read")], listener=listening)
+    seen = show(tmp_path, links=given, steps=steps)["seen"]
+    says = [buttons(page, "pairing-body")[-1].split(" ")[-3] for page in seen[2:]]
+    assert says == ["see", "control", "see"]

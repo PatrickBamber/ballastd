@@ -19,13 +19,14 @@ import secrets
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Final
+from typing import Final, Literal
 
 from ballastd.audit import audit
 from ballastd.errors import UnknownPlan
 from ballastd.idlepolicy import (
     IdleRules,
     IdleWorkload,
+    NeverOffer,
     OptimisePolicy,
     RecentUse,
 )
@@ -41,6 +42,7 @@ __all__ = [
     "Applied",
     "Candidate",
     "Kept",
+    "KeptCode",
     "OptimisePlan",
     "Optimiser",
     "metrics_sources",
@@ -53,6 +55,9 @@ _TIMEOUT_S: Final = 1.5
 _NS: Final = 1_000_000_000
 
 Reader = Callable[[MetricsSource, float], Reading | None]
+
+KeptCode = Literal["in_use", "unknown", "pinned", "recently_used", "busy"]
+"""Why a workload stays, for programs; the reason says it for people."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +82,10 @@ class Kept:
 
     workload_id: str
     reason: str
+    code: KeptCode
+
+
+_Refusal = tuple[KeptCode, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +123,7 @@ class _Stored:
 class _Stop:
     candidate: Candidate
     task: asyncio.Task[bool] | None = None
-    skipped: str | None = field(default=None)
+    skipped: _Refusal | None = field(default=None)
 
 
 def metrics_sources(orchestrator: Orchestrator) -> dict[str, MetricsSource]:
@@ -175,15 +184,22 @@ class Optimiser:
 
     def protection(self, workload_id: str, idle: Idle) -> str | None:
         """Why it stays although it is idle; ``None`` if ``apply`` may stop it."""
+        held = self._held_back(workload_id, idle)
+        return None if held is None else held[1]
+
+    def _held_back(self, workload_id: str, idle: Idle) -> _Refusal | None:
         name, rules = self._configured(workload_id)
         if not rules.evictable:
-            return "idle, but pinned (evictable = false)"
+            return "pinned", "idle, but pinned (evictable = false)"
         if not rules.reclaim:
-            return "idle, but pinned (reclaim_idle = false)"
+            return "pinned", "idle, but pinned (reclaim_idle = false)"
         uses = self._tracker.uses(workload_id)
         found = IdleWorkload(name, rules, self._orch.now_ns(), idle.since_ns, uses)
         reason = self._policy.keep(found)
-        return None if reason is None else f"idle, but {reason}"
+        if reason is None:
+            return None
+        off = isinstance(self._policy, NeverOffer)
+        return "pinned" if off else "recently_used", f"idle, but {reason}"
 
     def plan(self) -> OptimisePlan:
         """Names what is idle now. Changes nothing but the list of plans that can be applied."""
@@ -196,7 +212,8 @@ class Optimiser:
                 continue
             refusal = self._refusal(wid, use)
             if refusal is not None or not isinstance(use, Idle):
-                kept.append(Kept(wid, refusal or "in use"))
+                code, reason = refusal or ("in_use", "in use")
+                kept.append(Kept(wid, reason, code))
                 continue
             topology = self._orch.ledger.topology
             gains = {p: release_gain(topology, entry, p) for p in topology.pool_ids}
@@ -240,10 +257,12 @@ class Optimiser:
         return Applied(
             stopped=tuple(wid for wid, ok in results if ok),
             skipped=tuple(
-                Kept(s.candidate.workload_id, s.skipped) for s in stops if s.skipped is not None
+                Kept(s.candidate.workload_id, s.skipped[1], s.skipped[0])
+                for s in stops
+                if s.skipped is not None
             ),
             failed=tuple(
-                Kept(wid, unverified.get(wid, "release could not be verified"))
+                Kept(wid, unverified.get(wid, "release could not be verified"), "busy")
                 for wid, ok in results
                 if not ok
             ),
@@ -260,7 +279,7 @@ class Optimiser:
             else self._orch.begin_reap(wid, WorkloadState.STOPPED, reason="idle_reclaimed")
         )
         if task is None:
-            return _Stop(candidate, skipped=refusal or "it is starting or stopping")
+            return _Stop(candidate, skipped=refusal or ("busy", "it is starting or stopping"))
         audit(
             "optimise.reclaim",
             plan_id=plan_id,
@@ -270,16 +289,16 @@ class Optimiser:
         )
         return _Stop(candidate, task)
 
-    def _still_refused(self, candidate: Candidate, asked_at_ns: int | None) -> str | None:
+    def _still_refused(self, candidate: Candidate, asked_at_ns: int | None) -> _Refusal | None:
         """Synchronous with the stop that follows, so nothing changes in between."""
         lease = self._running(candidate.workload_id)
         if lease is None or lease.lease_id != candidate.lease_id or asked_at_ns is None:
-            return "it is no longer running"
+            return "busy", "it is no longer running"
         if self._orch.closing or self._orch.status().draining:
-            return "the daemon is draining or stopping"
+            return "busy", "the daemon is draining or stopping"
         use = self._use(lease, read_since_ns=asked_at_ns)
         if isinstance(use, Idle) and use.since_ns != candidate.since_ns:
-            return "used since the plan"
+            return "in_use", "used since the plan"
         return self._refusal(candidate.workload_id, use)
 
     def _running(self, workload_id: str) -> Lease | None:
@@ -305,14 +324,14 @@ class Optimiser:
             read_since_ns=read_since_ns,
         )
 
-    def _refusal(self, workload_id: str, use: Use) -> str | None:
+    def _refusal(self, workload_id: str, use: Use) -> _Refusal | None:
         match use:
             case InUse():
-                return "in use"
+                return "in_use", "in use"
             case Unknown(reason):
-                return f"not known to be idle: {reason}"
+                return "unknown", f"not known to be idle: {reason}"
             case Idle():
-                return self.protection(workload_id, use)
+                return self._held_back(workload_id, use)
 
     def _drop_expired(self, now_ns: int) -> None:
         for plan_id in [p for p, stored in self._plans.items() if stored.expires_at_ns <= now_ns]:

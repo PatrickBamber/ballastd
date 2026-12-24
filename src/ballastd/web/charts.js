@@ -19,6 +19,12 @@ const ICONS = {
   tick: "M3 8.500l3.500 3.500L13 4.500",
   add: "M8 3v10M3 8h10",
   share: "M8 10V2.500M5 5l3-3 3 3M4 7.500H3v6h10v-6h-1",
+  shrink: "M3 8h10M8 2v3.500M6 4l2 2 2-2M8 14v-3.500M6 12l2-2 2 2",
+  grow: "M3 8h10M8 6V2M6 4l2-2 2 2M8 10v4M6 12l2 2 2-2",
+  clock: "M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2M8 5v3.500l2.500 1.500",
+  layers: "M8 2 2 5.500 8 9l6-3.500zM2 10l6 3.500L14 10",
+  floor: "M2 12.500h12M4 12.500v-3M8 12.500v-3M12 12.500v-3M2 6h12",
+  warn: "M8 2 1.500 13.500h13zM8 6.500v3M8 11.500v.200",
 };
 const SOLID = new Set(["start", "stop"]);
 

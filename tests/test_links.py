@@ -301,6 +301,7 @@ def test_windows_keeps_keys_inside_the_profile(
     assert not (tmp_path / "shared").exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
 def test_a_key_that_is_no_longer_private_can_still_be_deleted(tmp_path: Path) -> None:
     store = Links(tmp_path / "links").store
     identity, _ = store.generate()
@@ -569,6 +570,27 @@ def test_a_listener_that_cannot_start_is_tried_again_and_stops_nothing(
     asyncio.run(scenario())
 
 
+def test_machines_of_the_same_name_and_a_new_key_are_all_let_in(tmp_path: Path) -> None:
+    """OpenSSL trusts only the first of two certificates with one subject."""
+
+    async def scenario() -> None:
+        async with _pair(tmp_path) as pair:
+            twins = [Links(tmp_path / f"twin{number}", "same name") for number in range(2)]
+            linked: list[Links] = []
+            for twin in (*twins, twins[0]):
+                code = await pair.invite()
+                identity = await twin.connect(
+                    pair.address, pair.fingerprint, "Peer", code, replace=True
+                )
+                _cli(pair.directory, "approve", identity)
+                linked.append(twin)
+                for found in linked:
+                    status, _ = await found.request(pair.fingerprint, "GET", "/status", b"")
+                    assert status == 200
+
+    asyncio.run(scenario())
+
+
 def test_a_certificate_that_may_issue_others_is_refused(tmp_path: Path) -> None:
     private = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "issuer")])
@@ -631,6 +653,21 @@ def test_a_directory_that_cannot_be_used_leaves_the_daemon_running(tmp_path: Pat
     asyncio.run(scenario())
 
 
+def _clients(address: tuple[str, int]) -> list[socket.socket]:
+    """Sockets the test owns: a reset makes macOS's asyncio.open_connection leak its own."""
+    return [socket.create_connection(address, timeout=3) for _ in range(16)]
+
+
+async def _ended(client: socket.socket) -> bool:
+    client.setblocking(False)
+    with client:
+        async with asyncio.timeout(3):
+            try:
+                return not await asyncio.get_running_loop().sock_recv(client, 1)
+            except ConnectionError:
+                return True
+
+
 @pytest.mark.skipif(
     sys.platform == "win32", reason="asyncio there loses a socket accepted while it closes"
 )
@@ -639,16 +676,45 @@ def test_the_listener_closes_at_once_although_connections_have_just_arrived(tmp_
         for _ in range(20):
             pair = Pair(tmp_path)
             await pair.target.start(pair.dispatch)
-            address = (pair.address.host, pair.address.port)
-            burst = [asyncio.create_task(asyncio.open_connection(*address)) for _ in range(16)]
+            clients = _clients((pair.address.host, pair.address.port))
             while not pair.target.arriving:
                 await asyncio.sleep(0)
             async with asyncio.timeout(3):
                 await pair.target.close()
-            for found in await asyncio.gather(*burst, return_exceptions=True):
-                if isinstance(found, tuple):
-                    assert await _refused(found[0])
-                    found[1].close()
+            assert all(await asyncio.gather(*map(_ended, clients)))
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="asyncio there loses a socket accepted while it closes"
+)
+def test_a_connection_accepted_just_before_the_listener_closes_is_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_unlisten``, as ``close`` yields first, which gives the connections their transports."""
+    accepted: list[socket.socket] = []
+    accept = socket.socket.accept
+
+    def counted(listening: socket.socket) -> tuple[socket.socket, object]:
+        connection, address = accept(listening)
+        accepted.append(connection)
+        return connection, address
+
+    monkeypatch.setattr(socket.socket, "accept", counted)
+
+    async def scenario() -> None:
+        for _ in range(5):
+            pair = Pair(tmp_path)
+            await pair.target.start(pair.dispatch)
+            accepted.clear()
+            clients = _clients((pair.address.host, pair.address.port))
+            while not accepted:
+                await asyncio.sleep(0)
+            async with asyncio.timeout(3):
+                await pair.target._unlisten()
+            await pair.target.close()
+            assert all(await asyncio.gather(*map(_ended, clients)))
 
     asyncio.run(scenario())
 

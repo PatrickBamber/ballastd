@@ -22,7 +22,8 @@ function sync(current, next) {
     return;
   }
   for (const { name } of [...current.attributes]) {
-    if (name !== "style" && !next.hasAttribute(name)) current.removeAttribute(name);
+    const kept = name === "style" || (name === "open" && current.nodeName === "DETAILS");
+    if (!kept && !next.hasAttribute(name)) current.removeAttribute(name);
   }
   for (const { name, value } of next.attributes) {
     if (current.getAttribute(name) !== value) current.setAttribute(name, value);

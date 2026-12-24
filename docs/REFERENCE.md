@@ -195,8 +195,9 @@ docker_args = ["--gpus", "all", "--ipc=host", "-p", "127.0.0.1:8000:8000", "-v",
 
 ## Readiness
 
-A workload with `[workloads.readiness]` stays `starting` (holding its full charge and the
-pool's startup slot; `ballast status` shows the last probe result) until the probe passes. If
+A workload with `[workloads.readiness]` stays `starting` (holding the part of its charge that
+is not measured as used yet, and the pool's startup slot; `ballast status` shows the last probe
+result) until the probe passes. If
 the process exits or `startup_timeout_s` passes first, it is stopped with verified release
 and the request fails (HTTP 502 `start_failed`, CLI exit 6). Probes are a loopback `http://`
 GET (2xx by default, `status_min`/`status_max`) or a TCP connect, never a command.
@@ -242,6 +243,10 @@ from Linux:
   forked processes share pages. The rest of the charge stays held, as does Metal memory
   missing from resident memory. A workload of many processes is held close to its full
   charge.
+- **Under memory pressure** macOS compresses or swaps the pages of an idle workload. They leave
+  resident memory and are held again as not used yet, so headroom reads lower than it is, never higher.
+- **While a workload starts** its full charge stays held, since files a model maps count in its
+  resident memory and as available. Headroom dips during a start and comes back once it runs.
 - **Availability** is estimated from `vm_stat`, so keep a generous `floor_bytes`.
 - **Orphans after a restart:** if a main process exits while the daemon is down and leaves
   children, macOS cannot prove the group is still the workload's. The daemon warns, never
@@ -398,21 +403,25 @@ and stay. Check that `url` is this workload's own server. More:
 
 ## Linked machines
 
-Setup is in [SETUP.md](SETUP.md#8-link-your-machines). Design:
-[decision record](decisions/0008-linked-environments.md).
+Setup is in [SETUP.md](SETUP.md#8-link-your-machines). Design: decision records
+[0008](decisions/0008-linked-environments.md) and [0010](decisions/0010-two-way-links.md).
 
 - Needs the extra `ballastd[links]` on both machines.
-- A link has one direction. For the other way round, pair again.
+- A link has one direction. `ballast link share-back` adds the way back without a second
+  invitation; see [two-way links](#two-way-links-and-introductions).
 - Keys and grants are in `links_dir`, by default `links` next to `ballastd.toml`, readable by
   you only. `links = false` under `[api]` turns linking off. The demo never links.
 - The link listener is the one listener that may leave loopback without tokens: mutual TLS
-  takes their place. It hears an unapproved client only while an invitation is open.
+  takes their place. It hears an unapproved client only while an invitation is open or an
+  introduction is approved.
 - A linked dashboard can do only a fixed list of operations. What it may do is the lesser of
   its own token and the grant on the target, which is checked on every request. No ballastd
   token goes to another machine, and a link does not reach further than one machine.
 - Revoking applies to every later request. A change already begun runs to its end.
 - If a reply to a change is lost, the dashboard says the outcome is unknown and does not try
   again.
+- A dashboard says how each linked machine is doing: online, reconnecting (it answered within
+  the last 5 minutes), offline, waiting for approval or not asked yet, and why.
 - **Where should it run?** Give the same `placement_group` to profiles that do the same job on
   different machines. Before a start, the dashboard compares them: a copy already running,
   what would have to stop, and how much memory stays free. It recommends one, and you choose
@@ -425,6 +434,50 @@ Setup is in [SETUP.md](SETUP.md#8-link-your-machines). Design:
   # placement_targets = ["<fingerprint>"]   # optional: only these other machines. [] = never elsewhere
   ```
 
+### Two-way links and introductions
+
+| Command | What it does |
+| --- | --- |
+| `ballast link share-back FP [--control] [--address HOST]` | Lets the machine `FP`, which this one sees, see this one too. `--address` is needed if nothing listens here yet |
+| `ballast link introduce A B` | Suggests to two machines, both linked both ways with full control, that they link with each other |
+| `ballast link proposals` | Shows what other machines suggest here |
+| `ballast link accept ID [--control]` | Approves a suggestion |
+| `ballast link unlink FP` | Ends a link with a machine in both directions and tells it |
+
+- **The way back.** The offer goes over the link that exists, so no code is needed. A machine
+  that may change the other one is accepted at once. An offer from a dashboard that may only
+  view waits until somebody there accepts it. Accepting lets nobody in: it only says where the
+  offering machine is. A machine older than 0.5.3 says that it needs the update, and the link
+  stays as it is.
+- **Introductions** trust nothing by themselves. Each of the two machines shows the other's
+  name and fingerprint, and links only after somebody there has approved it and chosen what the
+  other may do. A suggestion lasts 24 hours. The code it carries works once, and only for the
+  machine whose key was named: who introduces cannot use it. A machine holds at most 16
+  suggestions, 8 from one introducer.
+- **Saying yes needs a token** on the machine where it lets somebody in (share back, accept,
+  introduce), as for an invitation. The command line needs the user's own files instead.
+- **Unlinking** takes effect here at once. If the other machine cannot be told, it has lost its
+  access all the same, and its dashboard says so.
+
+### Several addresses
+
+A machine names the addresses at which it can be reached when it offers or accepts the way
+back. ballastd keeps at most 8, uses the one that answered last, and tries the others only if
+that one does not answer and nothing was sent yet. So a change is never delivered twice. The
+others are checked at most once a minute while a dashboard is open. Each is labelled
+Tailscale, local network, direct or this computer, from the address alone.
+
+### Preferences and suggestions
+
+A dashboard can mark each machine **prefer**, **normal**, **less often** or **manual only**.
+This stays on that machine. A recommendation ranks a running copy first, then the fewest
+stops, then the preference, then the most memory left. A manual-only machine is never
+recommended, but you can still choose it.
+
+`GET /fleet/suggestions` (read scope) lists at most 8 things worth doing across the machines:
+move a workload away from a machine that is short of memory, stop idle ones, correct a
+profile's size, repair a link, or share back. It only reads; nothing is done until you do it.
+
 ## Memory accounting
 
 ### How usage is measured
@@ -433,7 +486,7 @@ This table is for Linux. See [macOS](#macos) and [Windows](#windows) for theirs.
 
 | Memory | Source |
 | --- | --- |
-| Host memory of a workload | Its cgroup's working set, `max(0, memory.current - inactive_file)`. Shared memory (`shmem`, `/dev/shm`, CUDA IPC) counts as used. If `memory.stat` cannot be read, all of `memory.current` counts |
+| Host memory of a workload | Its cgroup's working set, `max(0, memory.current - inactive_file - active_file)`, as `MemAvailable` counts file cache as available. Shared memory (`shmem`, `/dev/shm`, CUDA IPC) counts as used. If `memory.stat` cannot be read, the use is unknown, and the workload keeps owing its full charge |
 | GPU memory on unified-memory NVIDIA GPUs (GB10) | NVML's per-process figure for every process in the workload's cgroup, added to the working set. `cudaMalloc` takes system RAM there but charges it to no cgroup |
 | VRAM of discrete NVIDIA GPUs | NVML's per-process figure, in the GPU's own pool |
 | VRAM of AMD GPUs | DRM fdinfo (`/proc/<pid>/fdinfo`, Linux 5.19 or later) of every process in the cgroup. Each DRM client counts once. `amd-smi process --json` is the fallback |
