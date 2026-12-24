@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import platform
 import socket
 import time
 from collections.abc import AsyncIterator, Callable
@@ -40,6 +41,16 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("_TICK_S", "_WAITING_S", "_BACKOFF_S"):
         monkeypatch.setattr(protocol, name, 0.02)
     monkeypatch.setattr(protocol, "_LONGEST_BACKOFF_S", 0.05)
+
+
+CONFIG = """
+state_dir = "state"
+[daemon]
+display_name = "Studio computer"
+[topology]
+pools = [{ id = "ram", kind = "ram", capacity_bytes = "8GiB", floor_bytes = "1GiB" }]
+domains = [{ id = "host", kind = "host", pool = "ram" }]
+"""
 
 
 def free_address() -> Address:
@@ -908,6 +919,34 @@ def test_the_command_line_shares_back_introduces_and_unlinks(tmp_path: Path) -> 
             assert said.count("Suggested to") == 2
             assert "was told" in await run(cli, a, "unlink", b.fingerprint)
             assert a.fingerprint not in b.state().peers
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("chosen", [False, True])
+def test_the_command_line_offers_the_display_name_and_renames_unless_the_user_chose(
+    tmp_path: Path, chosen: bool
+) -> None:
+    async def scenario() -> None:
+        async with nodes(tmp_path, "a", "b") as (a, b):
+            await a.pair(b, "control")
+            if chosen:
+                await b.pair(a, "control")
+            a.links.name = "old-hostname"
+            assert await a.links.share_back(b.fingerprint, "read") == "done"
+            before = "a" if chosen else "old-hostname"
+            assert b.state().peers[a.fingerprint].name == before
+            directory = a.links.store.directory
+            (directory.parent / "ballastd.toml").write_text(CONFIG, encoding="utf-8")
+            for name in ("Studio computer", platform.node()):
+                result = await asyncio.to_thread(
+                    CliRunner().invoke,
+                    link,
+                    ["--directory", str(directory), "share-back", b.fingerprint],
+                )
+                assert "now sees" in result.output, result.output
+                assert b.state().peers[a.fingerprint].name == ("a" if chosen else name)
+                (directory.parent / "ballastd.toml").unlink(missing_ok=True)
 
     asyncio.run(scenario())
 

@@ -407,6 +407,10 @@ class DockerHost(FakeProbe):
             self._exit(c, 137 if c.ignores_signal else 143)
         return 0, "", ""
 
+    def _logs(self, _: Container, args: list[str]) -> tuple[int, str, str]:
+        assert args[:-1] == ["--tail", "400"]
+        return 0, "out\n", "err\n"
+
     def _rm(self, c: Container, args: list[str]) -> tuple[int, str, str]:
         if self.rm_fails or (c.status == "running" and "--force" not in args):
             return 1, "", "cannot remove"
@@ -592,14 +596,25 @@ def test_docker_stop_grace_and_finalize(host: DockerHost, grace: float, seconds:
     assert host.calls[-1] == ["docker", "stop", "-t", seconds, "ballastd-w"]
     assert not d.is_alive(process)
     assert d.is_drained(process)
+    assert d.output(process) == "out\nerr\n"
     d.finalize(process)
     assert host.calls[-1] == ["docker", "rm", "ballastd-w"]
+    assert d.output(process) is None
     assert "ballastd-w" not in host.containers
     calls = len(host.calls)
     d.finalize(process)  # idempotent: already removed
     assert all(c[1] == "inspect" for c in host.calls[calls:])
     with pytest.raises(DriverError):
         d.stop(process, -1)
+
+
+def test_output_that_is_not_text_is_kept_all_the_same() -> None:
+    def prints(_: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        code = r"import sys; sys.stdout.buffer.write(b'the \xff reason')"
+        return subprocess.run([sys.executable, "-c", code], **kw)  # noqa: PLW1510, S603
+
+    d = DockerDriver("ballastd-w", probe=cast(CgroupV2Probe, Mock()), runner=prints)
+    assert d.output(Mock()) == "the \ufffd reason"
 
 
 def test_request_stop_uses_the_image_stop_signal(host: DockerHost) -> None:

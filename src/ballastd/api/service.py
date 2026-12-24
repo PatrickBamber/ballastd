@@ -62,11 +62,12 @@ from ballastd.lease import Lease, TimerChoice, expires_at_ns, is_expired
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
 from ballastd.masking import masked
-from ballastd.metrics import kv_cache_reservation
-from ballastd.orchestrator import EvictionPlan, WorkloadBusy
+from ballastd.metrics import kv_cache_reservation, vllm_max_requests
+from ballastd.orchestrator import EvictionPlan, UnknownSpec, WorkloadBusy
 from ballastd.orchestrator.advice import (
     AdvisedPool,
     AdvisedWorkload,
+    SeenCache,
     advise,
     pool_level,
     worst_level,
@@ -260,9 +261,30 @@ class BallastService:
                     and orch.measurement_problem is None
                     and (gpu_seen or not devices & set(entry.charges)),
                     typical_start_s=self._typical_start_s(record.spec_name),
+                    cache=self._seen_cache(entry.workload_id, record.spec_name),
                 )
             )
         return tuple(found)
+
+    def _seen_cache(self, workload_id: str, spec_name: str) -> SeenCache | None:
+        orch = self.runtime.orchestrator
+        use = orch.store.cache_use(spec_name)
+        try:
+            argv = orch.spec(spec_name).launch.argv
+        except UnknownSpec:
+            return None
+        block = self.runtime.optimiser.cache.block_bytes.get(workload_id)
+        if use is None or block is None or kv_cache_reservation(argv) != use.reserved_bytes:
+            return None
+        return SeenCache(
+            use.reserved_bytes,
+            use.conversation_bytes,
+            use.peak_bytes,
+            use.watched_ns / _NS,
+            use.busy_readings,
+            block * vllm_max_requests(argv),
+            vllm_max_requests(argv),
+        )
 
     def _summary(
         self, record: WorkloadRecord, users: Mapping[str, tuple[str, ...]] | None = None
@@ -270,14 +292,19 @@ class BallastService:
         users = self._users() if users is None else users
         orch = self.runtime.orchestrator
         usage: dict[str, int] = {}
+        outstanding = None
         if record.state in CHARGED_STATES:
             try:
-                usage = dict(orch.ledger.entry(record.workload_id).usage)
+                entry = orch.ledger.entry(record.workload_id)
+                usage = dict(entry.usage)
+                outstanding = sum(entry.debt(domain) for domain in entry.charges)
             except UnknownWorkload:
                 usage = {}
         lease = orch.store.get_lease_by_workload(record.workload_id)
         starting = record.state is WorkloadState.STARTING
         return WorkloadSummary(
+            outstanding_bytes=outstanding,
+            pool_peak_bytes=orch.history.of(record.workload_id).pool_peak,
             workload_id=record.workload_id,
             spec_name=record.spec_name,
             owner=record.owner,
@@ -374,6 +401,8 @@ class BallastService:
         age = orch.sweep_age_s()
         swept_at = orch.last_sweep_at
         return StatusResponse(
+            auto_optimise=rt.optimiser.auto_mode,
+            auto_history=tuple(rt.optimiser.auto_history),
             display_name=rt.settings.config.daemon.display_name
             or platform.node()
             or "Unnamed host",
@@ -561,6 +590,7 @@ class BallastService:
         if observation_error is not None:
             blockers.append(f"fresh observation failed: {observation_error}")
         update: dict[str, Any] = {
+            "startup_warning": orch.startup_warning(spec, view.victims),
             "thrashing": psi.thrashing,
             "thrash_reason": psi.reason,
             "observation_error": observation_error,

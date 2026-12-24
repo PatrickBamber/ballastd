@@ -322,6 +322,8 @@ def test_headroom_stays_where_it_is_while_the_model_loads(tmp_path: Path) -> Non
         assert model["starting_for_s"] is None
         assert model["typical_start_s"] > 0
         assert model["usage"] == {"gpu0": USED}
+        assert model["outstanding_bytes"] == CHARGE - USED
+        assert model["pool_peak_bytes"] == {"unified": USED}
         assert model["memory"] == {
             "gpu_bytes": GPU_USED,
             "host_bytes": HOST_USED,

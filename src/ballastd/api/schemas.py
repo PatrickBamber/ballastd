@@ -7,16 +7,18 @@ having the field silently ignored.
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     BeforeValidator,
     Field,
+    SerializerFunctionWrapHandler,
     StrictBool,
     StrictFloat,
     StrictInt,
     StrictStr,
     StringConstraints,
+    model_serializer,
     model_validator,
 )
 from pydantic.types import Strict
@@ -25,7 +27,7 @@ from ballastd.lease import BootId, CgroupPath, Pid, TimerRequest
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator.advice import AdviceKind, Level
-from ballastd.orchestrator.optimise import KeptCode
+from ballastd.orchestrator.optimise import AutoMode, KeptCode
 from ballastd.readiness import ReadinessProbe
 from ballastd.reservation import (
     DEFAULT_RESERVATION_TTL_S,
@@ -257,6 +259,10 @@ class ReservationReleaseArgs(ReservationOwnerBody):
     reservation_id: Identifier
 
 
+class AutoOptimiseRequest(StrictModel):
+    mode: AutoMode
+
+
 class OptimiseApplyRequest(StrictModel):
     """Body of ``POST /optimise/apply``: a plan that the caller has seen and approves."""
 
@@ -324,6 +330,10 @@ class MemorySplitView(StrictModel):
 
 
 class WorkloadSummary(StrictModel):
+    outstanding_bytes: ByteCount | None = None
+    """Sum of outstanding charges, calculated per domain by the ledger."""
+    pool_peak_bytes: FrozenMap[Identifier, ByteCount] = Field(default_factory=dict)
+    """Maximum sampled simultaneous usage in each pool since observation began."""
     workload_id: Identifier
     spec_name: Identifier
     owner: Identifier
@@ -497,6 +507,16 @@ class PlanResponse(StrictModel):
     thrash_reason: StrictStr | None = None
     observation_error: StrictStr | None = None
     """Set if a fresh probe sweep failed; the plan then uses the last observation."""
+    startup_warning: StrictStr | None = None
+    """Why its own server may refuse to start although the plan fits. Left out if there is
+    nothing to say: a linked dashboard before 0.6.0 refuses a plan with a field it does not know."""
+
+    @model_serializer(mode="wrap")
+    def _without_empty_warning(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.startup_warning is None:
+            data.pop("startup_warning", None)
+        return data
 
 
 class ReclaimView(StrictModel):
@@ -634,6 +654,8 @@ class ReadyResponse(StrictModel):
 
 
 class StatusResponse(StrictModel):
+    auto_optimise: AutoMode = "off"
+    auto_history: tuple[StrictStr, ...] = ()
     display_name: StrictStr
     version: StrictStr
     driver: StrictStr

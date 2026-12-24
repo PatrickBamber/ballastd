@@ -10,7 +10,7 @@
 - `main` is protected: changes land through checked commits with passing CI, and force pushes and deletion are blocked.
 
 Contributions should keep the codebase small, strictly typed, and backed by
-tests. See [SCOPE.md](SCOPE.md) for v0.5.3 boundaries and [AGENTS.md](AGENTS.md)
+tests. See [SCOPE.md](SCOPE.md) for v0.6.0 boundaries and [AGENTS.md](AGENTS.md)
 for invariants that must not be broken.
 
 ## Development setup

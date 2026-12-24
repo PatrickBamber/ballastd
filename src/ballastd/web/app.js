@@ -1,6 +1,6 @@
-import { optimiseView } from "./advise.js";
+import { autoBar, autoWarning, optimiseView } from "./advise.js";
 import { forget, icon, readAt, record, sparkline } from "./charts.js";
-import { detailView, recordDetail, subject } from "./detail.js";
+import { detailView, partOf, partView, recordDetail, subject } from "./detail.js";
 import {
   cardClicked,
   choose,
@@ -18,7 +18,7 @@ import { introduction } from "./tour.js";
 import { duration, gib, gibAvailable, h, patch } from "./dom.js";
 import { levelOf, pick, poolCard, unpick } from "./memory.js";
 import { chip, holderText, ownerFor } from "./owners.js";
-import { startingSoon } from "./starting.js";
+import { readinessText, startingSoon } from "./starting.js";
 import {
   activityTiles,
   badge,
@@ -319,7 +319,9 @@ function activeRow(workload, profile, first) {
       "td",
       null,
       badge(workload, null, ticking()),
-      workload.readiness ? h("div", { class: "soft" }, workload.readiness) : null,
+      workload.readiness
+        ? h("div", { class: "soft", title: workload.readiness }, readinessText(workload))
+        : null,
     ),
     h("td", null, profile?.driver ?? "Profile removed"),
     memoryCell(workload.charges, workload.charges),
@@ -694,6 +696,14 @@ function render() {
   $("optimise").setAttribute("aria-disabled", String(state.pending.has("optimise")));
   $("optimise").title = OPTIMISE_TIP;
   $("optimise").disabled = unavailable();
+  const localAuto = state.selected === "local" && status.auto_optimise != null;
+  $("auto-optimise").hidden = !localAuto;
+  $("auto-optimise").dataset.mode = localAuto ? status.auto_optimise : "off";
+  const autoLocked = readOnly() || unavailable() || state.pending.has("auto");
+  patch($("auto-optimise"), localAuto ? autoBar(status, autoLocked) : []);
+  const events = localAuto ? status.auto_history ?? [] : [];
+  $("auto-history").hidden = !events.length;
+  patch($("auto-events"), events.map((event) => h("li", null, event)));
   $("drain").disabled = readOnly() || unavailable();
   $("drain").setAttribute("aria-disabled", String(state.pending.has("drain")));
   $("drain").title = readOnly() ? accessHelp() : DRAIN_TIP;
@@ -754,6 +764,18 @@ async function refreshLinks() {
 function renderDetail() {
   const { data, detail, activity } = state;
   if (!data || !detail) return;
+  if (detail.part) {
+    const { title, body } = partView(data, detail.part, {
+      later: ticking(),
+      who: who(),
+      release: ({ reservation_id: id }) =>
+        button("release-reservation", id, "Release", { tone: "danger" }),
+    });
+    setText($("detail-title"), linked() ? `${title} · ${machine()}` : title);
+    patch($("detail-body"), body);
+    fit($("detail-body"));
+    return;
+  }
   setText($("detail-title"), linked() ? `${detail.name} · ${machine()}` : detail.name);
   const view = detailView(data, detail, {
     found: detail.found,
@@ -776,6 +798,7 @@ function renderDetail() {
 
 async function refreshDetail(api) {
   const { detail, data } = state;
+  if (detail?.part) return;
   const { id } = detail && data ? subject(data, detail) : {};
   if (!id) return;
   const issued = ++detail.issued;
@@ -811,6 +834,22 @@ function showDetail(name, id) {
   renderDetail();
   if (!$("detail").open) $("detail").showModal();
   refreshDetail(openSession());
+}
+
+function openPart(event) {
+  const segment = event.target.closest("[data-seg]")?.dataset.seg;
+  const part = segment && state.data && partOf(state.data, segment);
+  if (!part) return;
+  if (part.kind === "workload") {
+    const { workloads } = state.data.status;
+    const workload = workloads.find((each) => each.workload_id === part.id);
+    if (workload) showDetail(workload.spec_name, part.id);
+    return;
+  }
+  state.detail = { part };
+  $("detail-body").replaceChildren();
+  renderDetail();
+  if (!$("detail").open) $("detail").showModal();
 }
 
 function notify(level, text) {
@@ -1139,7 +1178,7 @@ const dependants = (ids) => ({
 
 async function approveStart(name, plan, changed) {
   const running = state.data?.status.workloads.some((w) => w.spec_name === name);
-  if (!linked() && !plan.victims.length && !running && !changed) return true;
+  if (!linked() && !plan.victims.length && !running && !changed && !plan.startup_warning) return true;
   const reasons = [];
   if (changed) reasons.push("Memory use changed before it could start, so nothing was stopped.");
   if (running) reasons.push(`A copy of ${name} is already running, and this starts another one.`);
@@ -1148,6 +1187,7 @@ async function approveStart(name, plan, changed) {
       ? "There is not enough free memory, so other work has to stop first."
       : "Nothing has to stop to make room.",
   );
+  if (plan.startup_warning) reasons.push(`It may fail to start: ${plan.startup_warning}.`);
   return confirmAction({
     title: `Start ${running ? "another " : ""}${name}?`,
     text: reasons.join(" "),
@@ -1687,6 +1727,7 @@ for (const type of ["pointerover", "pointerleave", "focusin", "focusout", "click
 }
 $("pools").addEventListener("click", (event) => {
   if (event.target.closest("[data-advise]")) advise();
+  else openPart(event);
 });
 $("confirm").addEventListener("click", async (event) => {
   const button = event.target.closest("[data-copy]");
@@ -1784,6 +1825,26 @@ const runAction = (name) =>
     return actions[name](api);
   });
 const advise = () => runAction("optimise");
+
+$("auto-optimise").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-auto]");
+  const mode = button?.dataset.auto;
+  const current = state.data?.status.auto_optimise;
+  if (!mode || button.disabled || state.selected !== "local" || current === mode) return;
+  perform("auto", async (api) => {
+    if (mode !== "off") {
+      const approved = await confirmAction({
+        title: `Turn on Auto Optimise (${mode})?`,
+        text: autoWarning(state.data.status, mode),
+        action: "Turn on",
+        look: "primary",
+      });
+      if (!approved) return null;
+    }
+    await api("POST", "optimise/auto", { mode });
+    return `Auto Optimise is ${mode === "off" ? "off" : `on, ${mode}`}.`;
+  });
+});
 
 for (const name of ["optimise", "drain"]) {
   $(name).addEventListener("click", () => runAction(name));

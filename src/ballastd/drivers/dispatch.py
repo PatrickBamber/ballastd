@@ -129,6 +129,10 @@ class DispatchDriver:
     def exit_status(self, process: ProcessIdentity) -> ExitStatus | None:
         return self._target(process).exit_status(process)
 
+    def output(self, process: ProcessIdentity) -> str | None:
+        container = self._container(process)
+        return None if container is None else container.output(process)
+
     def finalize(self, process: ProcessIdentity) -> None:
         self._target(process).finalize(process)
         with self._lock:

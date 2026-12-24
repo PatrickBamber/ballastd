@@ -21,7 +21,7 @@ ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # own
 ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
 ballast optimise [--dry-run] [--yes]   # plan, ask, evict idle workloads
-ballast demo [--port N]   # made-up machine for recordings (docs/DEMO.md)
+ballast demo [--port N]   # three linked made-up machines for recordings (docs/DEMO.md)
 ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
 ballast service install|start|stop|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd|taskscheduler] [--dry-run]
 ballast service install --create-tokens   # first makes ballastd.env with random tokens, unless it is there
@@ -46,7 +46,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
-| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `environments.js` (tabs and overview), `map.js` (map and list of all machines, the panel of one), `suggestions.js` (suggested actions, only after a confirmation), `memory.js` (the bar of a pool and what is free now), `owners.js` (names of holders), `starting.js` (time of a start), `advise.js` (the Optimise dialog), `machines.js` (Settings: links, why one is offline), `pairing.js` (the dialogs of both sides), `signin.js`, `tour.js` (the introduction), `dom.js`, `style.css`, `memory.css`, `fleet.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
+| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `environments.js` (tabs and overview), `map.js` (map and list of all machines, the panel of one), `suggestions.js` (suggested actions, only after a confirmation), `memory.js` (the bar of a pool and what is free now; a click on a part opens `partView` of `detail.js`), `owners.js` (names of holders), `starting.js` (time of a start), `advise.js` (the Optimise dialog, the Auto Optimise bar), `machines.js` (Settings: links, why one is offline), `pairing.js` (the dialogs of both sides), `signin.js`, `tour.js` (the introduction), `dom.js`, `style.css`, `memory.css`, `fleet.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
 | `links.py`, `link_store.py`, `link_scope.py` | `ballast link`: mTLS listener and client, invitations, grants and keys on disk, the list of operations a link may carry. Why: `docs/decisions/0008-linked-environments.md`; the way back, introductions, several routes: `docs/decisions/0010-two-way-links.md` |
 | `api/fleet.py` | `GET /fleet/suggestions`: reads this and the linked machines, suggests, never acts |
 | `orchestrator/advice.py` | Level of a pool (`roomy`, `low`, `settling`, `over`) and advice of `POST /optimise/plan` (pure, for people only) |
@@ -56,9 +56,11 @@ All must pass with zero warnings before committing. Verification runbook:
 | `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
 | `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
 | `usage.py`, `idlepolicy.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure); which idle ones are offered (pure, replaceable `OptimisePolicy`); and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
+| `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile, over days (table `cache_use`, schema v6), for the `kv_cache` advice only |
+| `failedoutput.py` | What a container printed before a failed start: `<state_dir>/failed-starts/<profile>.log`, private, never in a log or an answer |
 | `buildinfo.py` | Commit of an installation from git (PEP 610), for `GET /about` |
 | `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `local` this computer's own daemon, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
-| `demo.py`, `demo.toml` | `ballast demo`: `fake` driver, loopback, temporary state directory, no tokens or configuration; shows no path, user or host name |
+| `demo.py`, `demo.toml`, `demo_machines.toml` | `ballast demo`: `fake` driver with made-up measurements (`DemoHost`), linked to two more daemons in the same process if the extra `links` is there; loopback, temporary state directory, no tokens or configuration; shows no path, user or host name |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
@@ -132,6 +134,11 @@ All must pass with zero warnings before committing. Verification runbook:
   synchronous step that judges the answer; it takes a plan once, and never a profile
   that is pinned (`reclaim_idle = false` or `evictable = false`; every other one is offered by default). An `OptimisePolicy` is asked only about
   what is proven idle and not pinned, and can only hold it back; it never decides that something is idle. Planning stops nothing and is open to read tokens.
+- Auto Optimise (`Optimiser.automatic`, `POST /optimise/auto`) is off after every start of the daemon and never crosses a link. It acts only after
+  pressure in every sample of 45 s (balanced, 10% of capacity) or 15 s (aggressive, 20%), on one workload at a time, through the same
+  `_stop` as `apply`; its guard is judged in the same synchronous step that begins the stop. A failed or old sweep, a start, a drain or a
+  stop that is not verified breaks the run of pressure.
+- What vLLM demands at its start (`Orchestrator.startup_warning`) is a warning in the plan and in a failed start, never a refusal: not every version checks it.
 - Figures for people (`GET /activity`, `GET /workloads/{id}`, `Orchestrator.history`, `endings`, `depends_on`/`dependants`) never enter a decision (the
   use of a workload is read separately, in the background, for `optimise` only). What was
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
@@ -160,7 +167,8 @@ All must pass with zero warnings before committing. Verification runbook:
   them itself: they never reach the HTTP app, and change only what belongs to the key that spoke. A grant is tied to a machine
   only by pinned TLS or a signature of that machine's listener key. No message lets anybody in: an offer only says where a machine is, and an
   introduction is a proposal until a user approves it here. Its code is never logged or shown, and is stored in clear only where
-  it is redeemed from. Another route is tried only before anything was written, so nothing is delivered twice. Every certificate has a subject of its own (OpenSSL
+  it is redeemed from. A repeated offer updates the name of its machine, unless the user
+  chose it here (`Peer.named_here`). Another route is tried only before anything was written, so nothing is delivered twice. Every certificate has a subject of its own (OpenSSL
   trusts only the first of two with the same one).
 - `/links` (`api/machines.py`) needs control scope for every route, also to read, and no route of it crosses a link. Without
   configured tokens it neither invites nor approves (`require_guarded`), as any local program could then open the machine
@@ -319,7 +327,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /environments` · `GET /fleet/suggestions` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
 `POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` · `POST /links/targets/{fingerprint}/share-back` · `DELETE /links/machines/{fingerprint}` ·
 `POST /links/preferences` · `POST /links/introductions` · `POST /links/proposals/{id}/approve`, `/refuse` ·
-`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
+`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools
