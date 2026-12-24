@@ -79,12 +79,12 @@ jobs:
           scratch=$(mktemp -d)
           trap 'rm -rf "$scratch"' EXIT
           jar="$scratch/tla2tools.jar"
-          curl -fLsS https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$jar"
-          echo "146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89  $jar" | sha256sum -c -
+          curl -fLsS https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$jar"
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
           cd formal
           check_ledger() {
             java -Xmx1g -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 \
-              -metadir "$scratch/states" -noGenerateSpecTE -config "$1" BallastdLedger
+              -metadir "$scratch/states" -config "$1" BallastdLedger
           }
           check_ledger BallastdLedger.cfg
           for cfg in broken/*.cfg; do

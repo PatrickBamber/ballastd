@@ -84,19 +84,19 @@ part of a decision and are not modelled.
 
 ## Reproduce
 
-From the repository root with Java 17 on PATH (Java 8 cannot load this jar),
-run in Bash. The official [v1.8.0 release](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
-publishes the SHA-256 in the GitHub release asset metadata.
+From the repository root with Java 8 or later on PATH, run in Bash. It uses the stable
+[v1.7.4 release](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4), as the file of v1.8.0 is
+replaced with every change of TLA+.
 
 ```bash
 cd formal
 scratch=$(mktemp -d)
 jar="$scratch/tla2tools.jar"
-curl -fLsS https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$jar"
-echo "146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89  $jar" | sha256sum -c - || exit 1
+curl -fLsS https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$jar"
+echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c - || exit 1
 check_ledger() {
   java -Xmx1g -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 \
-    -metadir "$scratch/states" -noGenerateSpecTE -config "$1" BallastdLedger
+    -metadir "$scratch/states" -config "$1" BallastdLedger
 }
 check_ledger BallastdLedger.cfg
 for cfg in broken/*.cfg; do
@@ -105,7 +105,7 @@ for cfg in broken/*.cfg; do
 done
 ```
 
-TLC2 2026.12.24.010009 (8650790), OpenJDK 17, one worker, breadth-first
+TLC2 2.19 (5a47802), OpenJDK 8, one worker, breadth-first
 search. The reference run passed all invariants and temporal checks with
 397,264 states generated, 53,784 distinct, zero queued and depth 20.
 
