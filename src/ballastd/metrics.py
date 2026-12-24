@@ -40,6 +40,8 @@ __all__ = [
     "kv_cache_reservation",
     "read_metrics",
     "tokens_since",
+    "vllm_max_requests",
+    "vllm_memory_share",
 ]
 
 _MAX_REPLY = 4 * 1024 * 1024
@@ -57,6 +59,10 @@ _COUNTERS = (GENERATED, PROMPTED)
 _REQUESTS = ("vllm:num_requests_running", "vllm:num_requests_waiting")
 _FILLS = ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc")
 _STARTED = "process_start_time_seconds"
+_CACHE_INFO = "vllm:cache_config_info"
+_CACHE_SIZE_RE = re.compile(r'(?:^|,)kv_cache_memory_bytes="([0-9]{1,18})"')
+_CACHE_BLOCKS_RE = re.compile(r'(?:^|,)num_gpu_blocks="([0-9]{1,12})"')
+_CACHE_FITS_RE = re.compile(r'(?:^|,)kv_cache_max_concurrency="([0-9]{1,9}(?:\.[0-9]{1,20})?)"')
 
 
 class MetricsSource(StrictModel):
@@ -97,6 +103,12 @@ class VllmReading:
     waiting: float | None = None
     kv_cache: float | None = None
     """Share in use, 0 to 1, of the fullest engine."""
+    kv_cache_bytes: int | None = None
+    """Size of the cache, if it was set in bytes and there is one engine."""
+    conversation_bytes: int | None = None
+    """What one conversation of the greatest length takes of it."""
+    block_bytes: int | None = None
+    """Size of one block. Some models need a block for each of ``--max-num-seqs``."""
     counters: frozenset[tuple[str, str, float]] = field(
         default=frozenset(), compare=False, repr=False
     )
@@ -209,17 +221,37 @@ def _vllm(text: str) -> VllmReading:
         return amount if each and math.isfinite(amount) else None
 
     fill = values(_FILLS[0]) or values(_FILLS[1])
+    size, one, block = _cache_size(text)
     return VllmReading(
         generated_tokens=total(_COUNTERS[0]),
         prompt_tokens=total(_COUNTERS[1]),
         running=total(_REQUESTS[0]),
         waiting=total(_REQUESTS[1]),
         kv_cache=max(fill) if fill and max(fill) <= 1 else None,
+        kv_cache_bytes=size,
+        conversation_bytes=one,
+        block_bytes=block,
         counters=frozenset(
             (name, labels, value)
             for name in (*_COUNTERS, _STARTED)
             for labels, value in found.get(name, [])
         ),
+    )
+
+
+def _cache_size(text: str) -> tuple[int | None, int | None, int | None]:
+    lines = [line for line in text.split("\n") if line.startswith(_CACHE_INFO + "{")]
+    if len(lines) != 1 or (sample := _sample(lines[0])) is None:
+        return None, None, None
+    size, fits = _CACHE_SIZE_RE.search(sample[1]), _CACHE_FITS_RE.search(sample[1])
+    if size is None or fits is None or not int(size[1]) or not float(fits[1]):
+        return None, None, None
+    blocks = _CACHE_BLOCKS_RE.search(sample[1])
+    count = 0 if blocks is None else int(blocks[1])
+    return (
+        int(size[1]),
+        max(1, round(int(size[1]) / float(fits[1]))),
+        -(-int(size[1]) // count) if count else None,
     )
 
 
@@ -296,18 +328,40 @@ _KV_FLAG = "--kv-cache-memory-bytes"
 _SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)([kKmMgGtT]|[KMGT]iB)?")
 
 
+def _option(argv: Sequence[str], flag: str) -> str | None:
+    """The value of the last ``flag`` in a command; ``_`` may stand for ``-``."""
+    value = None
+    for index, argument in enumerate(argv):
+        name, joined, text = argument.partition("=")
+        if name.startswith("--") and name.replace("_", "-") == flag:
+            following = argv[index + 1] if index + 1 < len(argv) else ""
+            value = text if joined else following
+    return value
+
+
+def vllm_max_requests(argv: Sequence[str]) -> int:
+    """``--max-num-seqs`` of a command, else 256, the default of vLLM."""
+    text = _option(argv, "--max-num-seqs") or ""
+    return int(text) if re.fullmatch(r"[1-9][0-9]{0,8}", text) else 256
+
+
+def vllm_memory_share(argv: Sequence[str]) -> float | None:
+    """The ``--gpu-memory-utilization`` a command names: recent versions of vLLM stop at the
+    start unless this share of the device's memory is free. ``None`` if it names none."""
+    try:
+        share = float(_option(argv, "--gpu-memory-utilization") or "")
+    except ValueError:
+        return None
+    return share if 0 < share <= 1 else None
+
+
 def kv_cache_reservation(argv: Sequence[str]) -> int | None:
     """What vLLM's ``--kv-cache-memory-bytes`` in a command reserves, or ``None``.
 
     As vLLM reads it: ``K M G T`` (and ``KiB`` ...) are powers of 1024 and take whole numbers,
     ``k m g t`` are powers of 1000; ``_`` may stand for ``-`` and the last one counts.
     """
-    value = None
-    for index, argument in enumerate(argv):
-        name, joined, text = argument.partition("=")
-        if name.startswith("--") and name.replace("_", "-") == _KV_FLAG:
-            following = argv[index + 1] if index + 1 < len(argv) else ""
-            value = text if joined else following
+    value = _option(argv, _KV_FLAG)
     match = None if value is None else _SIZE_RE.fullmatch(value.strip())
     if match is None or len(match[1]) > 20:
         return None

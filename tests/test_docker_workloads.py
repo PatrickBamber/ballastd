@@ -407,6 +407,10 @@ class DockerHost(FakeProbe):
             self._exit(c, 137 if c.ignores_signal else 143)
         return 0, "", ""
 
+    def _logs(self, _: Container, args: list[str]) -> tuple[int, str, str]:
+        assert args[:-1] == ["--tail", "400"]
+        return 0, "out\n", "err\n"
+
     def _rm(self, c: Container, args: list[str]) -> tuple[int, str, str]:
         if self.rm_fails or (c.status == "running" and "--force" not in args):
             return 1, "", "cannot remove"
@@ -592,8 +596,10 @@ def test_docker_stop_grace_and_finalize(host: DockerHost, grace: float, seconds:
     assert host.calls[-1] == ["docker", "stop", "-t", seconds, "ballastd-w"]
     assert not d.is_alive(process)
     assert d.is_drained(process)
+    assert d.output(process) == "out\nerr\n"
     d.finalize(process)
     assert host.calls[-1] == ["docker", "rm", "ballastd-w"]
+    assert d.output(process) is None
     assert "ballastd-w" not in host.containers
     calls = len(host.calls)
     d.finalize(process)  # idempotent: already removed

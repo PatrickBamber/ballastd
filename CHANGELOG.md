@@ -6,11 +6,54 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [0.5.3] - not yet released
+## [0.6.0] - 2026-12-24
+
+Memory that manages itself if you let it, advice from what vLLM really uses, and a demo with three machines. It includes
+0.5.3, which had no release of its own. Everything since 0.4.0 in one text: [release notes](docs/release-notes/v0.6.0.md).
+
+### Upgrading from 0.5.3
+
+- Links, tokens and the configuration stay as they are.
+- The state database moves to schema 6 at the first start. An older daemon cannot open it afterwards, and cannot read links
+  that were paired by hand with 0.6.0. Keep a copy of the state and links directories if you may want to go back.
+
+### Added
+
+- **Auto Optimise.** Off, Balanced or Aggressive in the dashboard: when room for new work stays low, the daemon stops one idle
+  workload at a time, after checking again that nobody uses it. Off after each restart. `POST /optimise/auto`.
+- **Reservations find their Docker container.** `ballast reserve … -- docker run …`, also from inside a script, measures the
+  container, so its memory no longer counts twice. `--docker-container NAME` for launches it cannot see.
+- **A click on any part of the memory opens its details**: workloads, reservations, the system, promises, the floor and the cache.
+- **A KV cache that is too big is named.** After a day of readings, Optimise suggests a smaller `--kv-cache-memory-bytes` from
+  the highest use seen and from what vLLM says one full conversation takes.
+- **A warning before a vLLM start that will probably fail**, as vLLM wants its `--gpu-memory-utilization` to be free. A start
+  that did fail names it as a likely cause.
+- **The output of a container that failed to start is kept** in `failed-starts/<profile>.log` of the state directory. It was
+  deleted with the container.
+- Each card shows the highest sampled use, what is still held, and the share of memory that vLLM is told to expect.
+- **`ballast demo` shows three linked machines**, all made up, with the memory details, the vLLM start warning and the advice
+  on the KV cache. The two linked ones need the extra `ballastd[links]`.
+
+### Fixed
+
+- `ballast link share-back` sent the host name even if `[daemon] display_name` is set. Sharing back again now also updates the
+  name on the other machine, unless somebody chose that name there.
+- The size of the KV cache is shown as a setting. It was drawn as if it had been measured.
+- "System" is now "System and unattributed usage", as it can hold programs that ballastd was not told about.
+- A model that is still loading no longer shows a connection error as if it had failed.
+
+### Known limits
+
+- The advice on the KV cache comes from samples. A smaller cache holds fewer long conversations at once: vLLM makes the others
+  wait. It needs a day of readings, one engine, and a cache set with `--kv-cache-memory-bytes`.
+- Hybrid models need a block of the cache for each of `--max-num-seqs` (256 unless set), so a small cache may need a lower
+  limit, such as 32. Requests above it wait.
+- The start warning is only a warning, as not every version of vLLM checks its free memory.
+
+## [0.5.3] - not released
 
 Every linked machine can see all the others, memory figures that explain themselves, and suggestions you can act on.
-0.4.1, 0.5.0 and 0.5.2 were steps on the way without a release of their own. Everything since 0.4.0 in one text:
-[release notes](docs/release-notes/v0.5.3.md).
+0.4.1, 0.5.0 and 0.5.2 were steps on the way without a release of their own. Its changes are part of 0.6.0.
 
 ### Upgrading from 0.5.2
 

@@ -24,6 +24,7 @@ from ballastd.config import DaemonConfig, DriverKind
 from ballastd.drivers.fake import FakeDriver
 from ballastd.errors import ProbeError
 from ballastd.orchestrator.attribution import HostAttributor
+from ballastd.probes import CgroupV2Probe
 from tests.asgi import AsgiClient, running
 from tests.test_api import MUTATE, READ, make_config, run_app
 from tests.test_clientconf import (
@@ -225,6 +226,7 @@ MUTATING = [
     ("DELETE", "/reservations/x", {"owner": "o"}),
     ("POST", "/plan", {"workload": "small"}),
     ("POST", "/optimise/plan", {}),
+    ("POST", "/optimise/auto", {"mode": "balanced"}),
     ("POST", "/optimise/apply", {"plan_id": "opt-x"}),
     ("POST", "/placement", {"environment": "local", "workload": "small"}),
     ("POST", f"/environments/{'a' * 64}/drain", {}),
@@ -686,3 +688,107 @@ def test_status_json_is_passed_through(xdg: Path, stub: Stub) -> None:
     stub.routes[("GET", "/ready")] = (200, {"ready": True, "checks": {}})
     result = CliRunner().invoke(main, ["status", "--url", stub.url, "--json"])
     assert json.loads(result.output)["last_sweep_error"] == "x"
+
+
+@linux_only
+@pytest.mark.parametrize("matching", [True, False])
+def test_docker_reservation_checks_local_container_scope(
+    stub: Stub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matching: bool
+) -> None:
+    cid = "a" * 64
+    group = f"/system.slice/docker-{cid}.scope"
+    tool = tmp_path / "docker"
+    tool.write_text(f"""#!/bin/sh
+if [ ! -f "{tmp_path}/seen" ]; then
+    : > "{tmp_path}/seen"
+    echo 'No such container' >&2
+    exit 1
+fi
+echo '{{"id":"{cid}","pid":321,"name":"/bench"}}'
+""")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(cli_module, "_local_boot_id", lambda: BOOT)
+    monkeypatch.setattr(
+        CgroupV2Probe,
+        "process_group_path",
+        lambda _, pid: group if matching and pid == 321 else JOB,
+    )
+    _reserve_routes(stub)
+    result = CliRunner().invoke(
+        main,
+        [
+            "reserve",
+            "12GiB",
+            "--url",
+            stub.url,
+            "--owner",
+            "me",
+            "--docker-container",
+            "bench",
+            "--",
+            sys.executable,
+            "-c",
+            "import time; time.sleep(0.4)",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    sent = [b for _, p, _, b in stub.seen if p.endswith("/attribution")]
+    assert sent == ([{"owner": "me", "cgroup": group, "boot_id": BOOT}] if matching else [])
+    assert ("unattributed" in result.stderr) != matching
+
+
+@linux_only
+def test_existing_container_refused_before_reserving(
+    stub: Stub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = tmp_path / "docker"
+    tool.write_text("#!/bin/sh\necho '{}'\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(cli_module, "_local_boot_id", lambda: BOOT)
+    result = CliRunner().invoke(
+        main,
+        ["reserve", "12GiB", "--url", stub.url, "--docker-container", "bench", "--", "unused"],
+    )
+    assert result.exit_code == 2
+    assert "unused Docker container name" in result.output
+    assert not stub.seen
+
+
+@linux_only
+@pytest.mark.parametrize("nested", [True, False])
+def test_reserve_discovers_docker_id_from_its_own_launch(
+    stub: Stub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool
+) -> None:
+    _fake_systemd_run(tmp_path, monkeypatch, EXEC)
+    monkeypatch.setattr(cli_module, "wait_for_scope", lambda *_: JOB)
+    monkeypatch.setattr(cli_module, "_local_boot_id", lambda: BOOT)
+    cid = "b" * 64
+    group = f"/docker/{cid}"
+    monkeypatch.setattr(CgroupV2Probe, "process_group_path", lambda _, pid: group)
+    tool = tmp_path / "bin" / "docker"
+    tool.write_text(f"""#!/bin/sh
+case "$1" in
+run)
+    if [ "$2" = --cidfile ]; then
+        echo {cid} > "$3"
+        shift 2
+    fi
+    test "$2" = 'image' && test "$3" = 'a b' || exit 23
+    sleep 0.4 ;;
+inspect)
+    test "$5" = "{cid}" || exit 24
+    echo '{{"id":"{cid}","pid":321,"name":"/random"}}' ;;
+esac
+""")
+    tool.chmod(0o755)
+    _reserve_routes(stub)
+    command = ["docker", "run", "image", "a b"]
+    if nested:
+        command = ["sh", "-c", 'docker ps; "$@"', "script", *command]
+    result = CliRunner().invoke(main, ["reserve", "12GiB", "--url", stub.url, "--", *command])
+    assert result.exit_code == 0, result.output
+    (sent,) = [b for _, p, _, b in stub.seen if p.endswith("/attribution")]
+    assert sent["cgroup"] == group
+    assert sent["boot_id"] == BOOT

@@ -95,6 +95,9 @@ class ContainerInfo(StrictModel):
     """Restart policy name (``"no"`` or empty: never restarted by docker)."""
 
 
+_LINES_KEPT = 400
+
+
 class DockerDriver(Runtime):
     def __init__(
         self,
@@ -129,6 +132,28 @@ class DockerDriver(Runtime):
             raise DriverError(f"docker exited with {result.returncode}")
         with operation("container inspection"):
             return json.loads(result.stdout)
+
+    def reservation_scope(self, *, before_launch: bool = False) -> str | None:
+        """Verify a newly named container against its local init process."""
+        data = self._inspect('{"id":{{json .Id}},"pid":{{json .State.Pid}},"name":{{json .Name}}}')
+        if data is None:
+            return None
+        if before_launch:
+            raise DriverError("choose an unused Docker container name")
+        with operation("container attribution"):
+            if not _CONTAINER_ID_RE.fullmatch(data["id"]) or (
+                data["id"] != self.container and data["name"] != "/" + self.container
+            ):
+                raise DriverError("unexpected Docker container identity")
+            pid = data["pid"]
+            if type(pid) is not int or pid < 0:
+                raise DriverError("invalid Docker container PID")
+            if not pid:
+                return None
+            group = self.probe.process_group_path(pid)
+            if container_id_of(group) != data["id"]:
+                raise DriverError("container does not match its local cgroup")
+            return group
 
     def state(self, ref: str | None = None) -> ContainerState | None:
         """The container's state, or ``None`` once it is confirmed not to exist."""
@@ -277,6 +302,11 @@ class DockerDriver(Runtime):
         if not self.is_drained(process):
             raise DriverError("container still populated")
         self.run("docker", "rm", self.container)
+
+    def output(self, _: ProcessIdentity) -> str | None:
+        """The end of the container's log. ``docker rm`` deletes it for good."""
+        result = self.call("docker", "logs", "--tail", str(_LINES_KEPT), self.container)
+        return result.stdout + result.stderr if result.returncode == 0 else None
 
     def finalize(self, process: ProcessIdentity) -> None:
         """Remove the drained container; idempotent (an absent container is fine)."""

@@ -97,8 +97,7 @@ def test_two_plain_numbers_and_a_bar_over_the_whole_pool(tmp_path: Path) -> None
     assert "Room for new work29.00GiBwithout stopping anything" in heads
     assert "File cache38.00 GiB" in heads
     assert segments(found) == [
-        "unified/w:qwen-1/kv",
-        "unified/w:qwen-1/gpu",
+        "unified/w:qwen-1/gpuAll",
         "unified/w:qwen-1/host",
         "unified/other/other",
         "unified/free/promised",
@@ -114,7 +113,7 @@ def test_two_plain_numbers_and_a_bar_over_the_whole_pool(tmp_path: Path) -> None
         "free/room": "29.00 GiB",
         "cache": "38.00 GiB",
     }
-    assert "KV cache (as configured) 10.00 GiB" in text(keyed(found, "legend", "pools")[0])
+    assert "KV cache setting (unmeasured) 10.00 GiB" in text(keyed(found, "legend", "pools")[0])
 
 
 @pytest.mark.parametrize("memory", [None, {"gpu_bytes": None, "host_bytes": 26 * GIB}])
@@ -137,7 +136,7 @@ def test_an_older_daemon_gets_one_part_for_what_is_in_use(tmp_path: Path) -> Non
 
 
 def test_pointing_at_a_part_explains_it(tmp_path: Path) -> None:
-    part = ["pools", "data-seg", "unified/w:qwen-1/kv"]
+    part = ["pools", "data-seg", "unified/w:qwen-1/gpuAll"]
     steps = [
         ["emit", [*part, "pointerover"]],
         ["emit", [*part, "pointerleave"]],
@@ -155,7 +154,7 @@ def test_pointing_at_a_part_explains_it(tmp_path: Path) -> None:
         text(keyed(found, "explain", "pools")[0]) for found in seen
     )
     assert "safety floor" in before
-    assert pointed.startswith("qwen: KV cache (as configured)10.00 GiB")
+    assert pointed.startswith("qwen: On the GPU36.00 GiB")
     assert focused == pointed
     assert left == blurred == before
 
@@ -254,7 +253,7 @@ def test_an_overcommitted_pool_says_what_makes_it_so(tmp_path: Path) -> None:
     found = page(tmp_path, pool=fields, status={"workloads": [model()]})
     banner = text(keyed(found, "banner", "pools")[0])
     assert "7.00 GiB is promised to workloads, but only 4.00 GiB is free." in banner
-    assert "Other programs use 16.00 GiB." in banner
+    assert "16.00 GiB is unattributed." in banner
     assert "9.00 GiB short of the safety floor" in text(keyed(found, "heads", "pools")[0])
 
 
@@ -372,7 +371,7 @@ def test_the_drawer_shows_a_start_and_then_what_the_memory_is_made_of(tmp_path: 
     ]
     assert int(ring(before, "detail-body")["aria-valuenow"]) == 30
     assert "Starting" not in text(after["areas"]["detail-body"])
-    assert "KV cache (as configured)10.00 GiB" in text(after["areas"]["detail-body"])
+    assert "KV cache setting (unmeasured)10.00 GiB" in text(after["areas"]["detail-body"])
 
 
 ADVICE = [
@@ -505,3 +504,119 @@ def test_a_name_that_could_add_lines_makes_no_line_to_copy(tmp_path: Path) -> No
         'charges = { "nvidia:0" = "1GiB" }',
         None,
     ]
+
+
+@pytest.mark.parametrize("usage", [None, 0, 5, 14])
+def test_pool_explains_reservation_credit(tmp_path: Path, usage: int | None) -> None:
+    debt = max(0, 12 - (usage or 0))
+    reservation = {
+        "reservation_id": "r1",
+        "label": "bench",
+        "owner": "me",
+        "pool": "unified",
+        "bytes": 12 * GIB,
+        "usage_bytes": None if usage is None else usage * GIB,
+        "debt_bytes": debt * GIB,
+        "expires_in_s": 60,
+    }
+    found = page(
+        tmp_path,
+        pool=measured(
+            reserved_bytes=12 * GIB,
+            reservation_debt_bytes=debt * GIB,
+            headroom_bytes=(35 - debt) * GIB,
+            admissible_bytes=(29 - debt) * GIB,
+        )
+        | {"other_used_bytes": (16 - (usage or 0)) * GIB},
+        status={"reservations": [reservation], "workloads": [model()]},
+    )
+    amounts = rows(found)
+    assert amounts["other"] == f"{16 - (usage or 0)}.00 GiB"
+    assert amounts["free/room"] == f"{29 - debt}.00 GiB"
+    assert amounts.get("free/held") == (f"{debt}.00 GiB" if debt else None)
+    assert ("unified/r:r1/used" in segments(found)) == bool(usage)
+    legend = text(keyed(found, "legend", "pools")[0])
+    assert "System and unattributed usage" in legend
+    assert "bench" in legend
+    assert "Reserved 12.00 GiB" in legend
+    assert f"Outstanding {debt}.00 GiB" in legend
+    assert ("Measured unknown" if usage is None else f"Measured {usage}.00 GiB") in legend
+
+
+def test_startup_check_is_separate_from_charge_and_usage(tmp_path: Path) -> None:
+    found = page(
+        tmp_path,
+        pool=measured() | {"kind": "unified"},
+        profiles=[
+            profile(
+                "qwen",
+                charges=CHARGES,
+                argv=["vllm", "serve", "model", "--gpu-memory-utilization", "0.80"],
+            )
+        ],
+        status={
+            "workloads": [model(outstanding_bytes=6 * GIB, pool_peak_bytes={"unified": 64 * GIB})]
+        },
+    )
+    card = text(found["areas"]["cards"])
+    assert "80% of device memory" in card
+    assert "96.00 GiB" in card
+    assert "62.00GiB in use" in card
+    assert "68.00 GiB" in card
+    assert "6.00 GiB" in card
+
+
+HELD = {
+    "reservation_id": "rsv-1",
+    "pool": "unified",
+    "owner": "me",
+    "label": "bench",
+    "bytes": 10 * GIB,
+    "debt_bytes": 0,
+    "usage_bytes": 12 * GIB,
+    "attribution": "cgroup",
+    "cgroup": "/system.slice/docker-a.scope",
+    "expires_in_s": 500.0,
+}
+
+
+@pytest.mark.parametrize(
+    ("segment", "title", "shown"),
+    [
+        ("r:rsv-1/used", "bench", ["did not start the program", "2.00 GiB more", "Its container"]),
+        ("other/other", "System and unattributed usage", ["ballast reserve", "Share of the pool"]),
+        ("free/floor", "Safety floor", ["floor_bytes", "6.00 GiB"]),
+        ("free/promised", "Promised", ["qwen", "7.00 GiB"]),
+        ("cache", "File cache", ["38.00 GiB"]),
+        ("w:qwen-1/gpuAll", "qwen", ["Profile"]),
+    ],
+)
+def test_a_click_on_any_part_of_the_memory_opens_its_details(
+    tmp_path: Path, segment: str, title: str, shown: list[str]
+) -> None:
+    found = show(
+        tmp_path,
+        profiles=[profile("qwen", charges=CHARGES)],
+        pool=measured(),
+        status={"workloads": [model(outstanding_bytes=7 * GIB)], "reservations": [HELD]},
+        steps=[["emit", ["pools", "data-seg", f"unified/{segment}"]]],
+    )["seen"][-1]
+    assert found["detail"]["open"]
+    assert found["detail"]["title"].startswith(title)
+    body = text(found["areas"]["detail-body"])
+    for each in shown:
+        assert each in body
+
+
+def test_the_details_of_a_reservation_that_ended_say_so(tmp_path: Path) -> None:
+    seen = show(
+        tmp_path,
+        pool=measured(),
+        status={"reservations": [HELD]},
+        steps=[
+            ["emit", ["pools", "data-seg", "unified/r:rsv-1/used"]],
+            ["statusBecomes", {"reservations": []}],
+            ["click", "refresh"],
+        ],
+    )["seen"]
+    assert "Nothing here any more" in text(seen[-1]["areas"]["detail-body"])

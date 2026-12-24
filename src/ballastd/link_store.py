@@ -89,6 +89,8 @@ class Peer(Listener):
     asked: bool = False
     """The next offer was asked for by the user, not repeated by itself."""
     introduced_by: str = ""
+    named_here: bool = False
+    """The user chose the name, so the machine cannot change it."""
 
     def addresses(self) -> list[Address]:
         return [Address(host=self.host, port=self.port), *self.routes]

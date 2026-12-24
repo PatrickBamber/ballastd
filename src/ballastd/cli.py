@@ -43,6 +43,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
@@ -71,10 +72,11 @@ from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
 from ballastd.hostsetup import detected_config, render_config
 from ballastd.links import link
-from ballastd.transientscope import new_unit, scope_prefix, wait_for_scope
+from ballastd.transientscope import docker_path, new_unit, scope_prefix, wait_for_scope
 
 if TYPE_CHECKING:
     from ballastd.api.schemas import DrainResponse
+    from ballastd.drivers.docker import DockerDriver
     from ballastd.store import StateStore
 
 # Keep this module importable on every OS (incl. Windows, where there is no ``fcntl``):
@@ -475,21 +477,13 @@ def serve(
     "--port", type=click.IntRange(1, 65535), default=None, help="TCP port (default: 17433)."
 )
 def demo(port: int | None) -> None:
-    """Run a made-up machine to show the tray and the web GUI, until Ctrl+C.
+    """Run made-up machines to show the tray and the web GUI, until Ctrl+C.
 
     Starts no programs, and is separate from the real daemon: loopback only, a port and a
     temporary state directory of its own, no configuration, no tokens. See docs/DEMO.md.
     """
-    from ballastd.api.runtime import ServerSettings  # noqa: PLC0415
-    from ballastd.api.server import create_app  # noqa: PLC0415
     from ballastd.api.server import serve as run_server  # noqa: PLC0415
-    from ballastd.demo import (  # noqa: PLC0415
-        DEMO_HOST,
-        DEMO_PORT,
-        ExampleModel,
-        demo_config,
-        load_initial,
-    )
+    from ballastd.demo import DEMO_HOST, DEMO_PORT, demo_app, load_initial  # noqa: PLC0415
 
     port = DEMO_PORT if port is None else port
     url = f"http://{DEMO_HOST}:{port}"
@@ -508,15 +502,9 @@ def demo(port: int | None) -> None:
         signal.signal(signal.SIGHUP, lambda *_: signal.raise_signal(signal.SIGTERM))
     configure_daemon_logging("error", audit=False)
     with tempfile.TemporaryDirectory(prefix="ballastd-demo-", ignore_cleanup_errors=True) as work:
-        settings = ServerSettings(
-            config=demo_config(Path(work)),
-            driver="fake",
-            host=DEMO_HOST,
-            port=port,
-            read_metrics=ExampleModel().read,
-        )
+        app, settings = demo_app(Path(work), port)
         try:
-            ok = run_server(create_app(settings), settings, log_level="error", on_started=started)
+            ok = run_server(app, settings, log_level="error", on_started=started)
         except OSError as exc:
             _fail(EXIT_UNAVAILABLE, "bind_failed", str(exc))
         if not ok:
@@ -734,6 +722,8 @@ def plan(client: BallastClient, workload: str, as_json: bool) -> None:
             )
         if data.get("dependants"):
             lines.append(f"  used by: {', '.join(data['dependants'])} (depends_on a victim)")
+        if data.get("startup_warning"):
+            lines.append(f"  warning: {data['startup_warning']}")
         if data.get("thrashing"):
             lines.append(f"  thrash guard would refuse: {data.get('thrash_reason')}")
         return "\n".join(lines)
@@ -1202,14 +1192,32 @@ class _ReservationSession(_HeldSession):
         owner: str,
         body: dict[str, Any],
         *,
+        docker: DockerDriver | None = None,
         scoped: bool = True,
         boot_id: str | None = None,
     ) -> None:
         super().__init__(client, owner, body)
         self.reservation: dict[str, Any] = {}
-        self.scoped = scoped and "cgroup" not in body and "pid" not in body
+        self.docker = docker
+        self.scoped = docker is None and scoped and "cgroup" not in body and "pid" not in body
         self.boot_id = boot_id
         self.unit: str | None = None
+        self.discovery: Path | None = None
+        self.child_path: str | None = None
+
+    def discover_docker(self, stack: ExitStack) -> None:
+        if not self.scoped or not self.boot_id or not hostos.is_linux():
+            return
+        executable = shutil.which("docker")
+        if executable is None:
+            return
+        try:
+            directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ballast-")))
+            self.child_path = docker_path(directory, executable)
+        except OSError:
+            return
+        if self.child_path:
+            self.discovery = directory
 
     def _acquire(self, as_json: bool) -> float:
         created = _client_errors(
@@ -1231,6 +1239,12 @@ class _ReservationSession(_HeldSession):
         )
 
     def _prepare(self, command: tuple[str, ...]) -> tuple[str, ...]:
+        if self.docker is not None:
+            try:
+                self.docker.reservation_scope(before_launch=True)
+            except BallastError as exc:
+                _fail(EXIT_INVALID, "invalid_argument", str(exc))
+            return command
         # Finding out whether scopes work can take seconds, so do it before reserving.
         # A command that does not exist is not worth a scope: Popen reports it best.
         if self.scoped and command and shutil.which(command[0]) is not None:
@@ -1244,17 +1258,80 @@ class _ReservationSession(_HeldSession):
     def _started(self, child: subprocess.Popen[bytes]) -> None:
         if "cgroup" in self.body or "pid" in self.body:
             return
+        if self.docker is not None:
+            self._wait_for_container(child, self.docker)
+            return
         if not self.scoped:
             self._unattributed("no scope requested")
+            return
+        group = (
+            wait_for_scope(child.pid, self.unit, lambda: child.poll() is None)
+            if self.unit is not None
+            else None
+        )
+        if self.discovery and self._discover(child, self.discovery):
             return
         if self.unit is None:
             self._unattributed("no transient systemd scope available here")
             return
-        group = wait_for_scope(child.pid, self.unit, lambda: child.poll() is None)
         if group is None:
             if child.poll() is None:
                 self._unattributed("the command did not enter its scope")
             return
+        self._attribute(child, group)
+
+    def _discover(self, child: subprocess.Popen[bytes], directory: Path) -> bool:
+        from ballastd.drivers.docker import DockerDriver  # noqa: PLC0415
+
+        marker = directory / "started"
+        deadline = time.monotonic() + 0.25
+        while not marker.exists() and child.poll() is None and time.monotonic() < deadline:
+            if self.stop_holding.wait(0.02):
+                return True
+        try:
+            marker.mkdir()
+        except FileExistsError:
+            pass
+        except OSError:
+            return False
+        else:
+            return False
+        deadline = time.monotonic() + 60
+        while child.poll() is None and not self.stop_holding.is_set():
+            try:
+                fd = os.open(directory / "cid", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                try:
+                    cid = os.read(fd, 66).strip()
+                finally:
+                    os.close(fd)
+            except OSError:
+                cid = b""
+            if re.fullmatch(rb"[0-9a-f]{64}", cid):
+                self._wait_for_container(child, DockerDriver(cid.decode(), timeout=3))
+                return True
+            if time.monotonic() >= deadline:
+                self._unattributed("Docker did not report a container ID")
+                return True
+            self.stop_holding.wait(0.05)
+        return True
+
+    def _wait_for_container(self, child: subprocess.Popen[bytes], docker: DockerDriver) -> None:
+        deadline = time.monotonic() + 60
+        while child.poll() is None and not self.stop_holding.is_set():
+            try:
+                group = docker.reservation_scope()
+            except BallastError as exc:
+                self._unattributed(str(exc))
+                return
+            if group is not None:
+                self._attribute(child, group)
+                return
+            if time.monotonic() >= deadline:
+                self._unattributed("container did not start within 60 seconds")
+                return
+            self.stop_holding.wait(0.5)
+
+    def _attribute(self, child: subprocess.Popen[bytes], group: str) -> None:
         body: dict[str, Any] = {"owner": self.owner, "cgroup": group}
         if self.boot_id is not None:
             body["boot_id"] = self.boot_id
@@ -1277,6 +1354,7 @@ class _ReservationSession(_HeldSession):
 
     def _env(self) -> dict[str, str]:
         return {
+            **({"PATH": self.child_path} if self.child_path else {}),
             "BALLAST_RESERVATION_ID": self.held_id,
             "BALLAST_RESERVATION_POOL": str(self.reservation.get("pool", "")),
             "BALLAST_RESERVATION_BYTES": str(self.reservation.get("bytes", "")),
@@ -1294,6 +1372,33 @@ def parse_size(text: str) -> int:
     if not isinstance(value, int) or not 0 < value <= MAX_BYTES:
         raise ValueError(f"size must be a positive byte count such as 12GiB, got {text!r}")
     return value
+
+
+def _reservation_docker(
+    docker_container: str | None,
+    command: tuple[str, ...],
+    target: dict[str, Any],
+    boot_id: str | None,
+    as_json: bool,
+) -> DockerDriver | None:
+    if docker_container is None:
+        return None
+    if target or not command or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", docker_container):
+        _fail(
+            EXIT_INVALID,
+            "invalid_argument",
+            "--docker-container needs a valid name and COMMAND without --pid or --cgroup",
+            as_json=as_json,
+        )
+    try:
+        hostos.require_linux("--docker-container")
+    except PlatformUnsupportedError as exc:
+        _unsupported(exc, as_json=as_json)
+    if not boot_id:
+        _fail(EXIT_INVALID, "invalid_argument", "cannot verify local boot for Docker attribution")
+    from ballastd.drivers.docker import DockerDriver  # noqa: PLC0415
+
+    return DockerDriver(docker_container, timeout=3)
 
 
 @main.command(context_settings={"ignore_unknown_options": True})
@@ -1334,6 +1439,11 @@ def parse_size(text: str) -> int:
     help="Attribute the memory to this one process (not its children) instead of COMMAND.",
 )
 @click.option(
+    "--docker-container",
+    metavar="NAME",
+    help="Measure the new local Docker container named NAME started by COMMAND (Linux).",
+)
+@click.option(
     "--scope/--no-scope",
     "scoped",
     default=True,
@@ -1356,6 +1466,7 @@ def reserve(
     no_evict: bool,
     cgroup: str | None,
     pid: int | None,
+    docker_container: str | None,
     scoped: bool,
     as_json: bool,
 ) -> None:
@@ -1420,8 +1531,14 @@ def reserve(
         body |= target
         if boot_id is not None:
             body["boot_id"] = boot_id
-    session = _ReservationSession(client, owner, body, scoped=scoped, boot_id=boot_id)
-    raise SystemExit(session.run(command, renew_every=renew_every, as_json=as_json))
+    docker = _reservation_docker(docker_container, command, target, boot_id, as_json)
+    session = _ReservationSession(
+        client, owner, body, scoped=scoped, boot_id=boot_id, docker=docker
+    )
+    with ExitStack() as stack:
+        if command:
+            session.discover_docker(stack)
+        raise SystemExit(session.run(command, renew_every=renew_every, as_json=as_json))
 
 
 # -- lease (standing leases, no command) -------------------------------------------------
