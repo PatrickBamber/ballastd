@@ -257,8 +257,9 @@ hardware: the launchd service and the `process` driver on a MacBook Pro (M2 Pro)
 ## Windows
 
 The daemon runs natively with the `process` driver. It was verified on Windows 11 with an
-AMD Radeon RX 9070 XT on standard Python. NVIDIA and Intel cards, and the Task Scheduler
-service, are tested in CI against simulated Windows calls.
+AMD Radeon RX 9070 XT on standard Python, and so were the start, stop and return after a crash
+of the Task Scheduler service, but not a restart of the PC. NVIDIA and Intel cards are tested in CI
+against simulated Windows calls.
 
 - Every workload runs in its own Job Object, assigned before its first instruction. A stop
   sends Ctrl+Break, then ends the job with all descendants after the grace period.

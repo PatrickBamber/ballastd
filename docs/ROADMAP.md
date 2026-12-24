@@ -153,7 +153,7 @@ Status on the way to v0.3.0. Update a row only when the check has been run.
 | --- | --- | --- | --- | --- |
 | Client commands | Verified | Verified | CI only | CI only |
 | Daemon, API and leases | Verified, `process` driver | Verified, `process` driver | Verified, `process` driver, AMD GPU | CI only |
-| Service install and lifecycle | Verified, systemd | Verified, launchd | – | CI only |
+| Service install and lifecycle | Verified, systemd | Verified, launchd | Verified, Task Scheduler (without a restart of the PC) | CI only |
 | Real workload launch and verified release | Verified | Verified | Verified, AMD GPU | CI only |
 | Host or unified memory probe | Verified | Verified | Verified | CI only |
 | Pool-level GPU memory | – (unified pool) | – (unified pool) | Verified, AMD; NVIDIA CI only | CI only |
