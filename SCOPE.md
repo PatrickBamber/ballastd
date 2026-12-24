@@ -1,9 +1,9 @@
-# ballastd v0.5.0 scope
+# ballastd v0.5.2 scope
 
-This document fixes what v0.5.0 is and is not, so the project stays small
+This document fixes what v0.5.2 is and is not, so the project stays small
 enough to maintain and verify properly.
 
-## In scope for v0.5.0
+## In scope for v0.5.2
 
 - **One daemon per machine**, managing that machine's workloads and nothing else.
 - **Linked machines** (`ballast link`, optional): one dashboard shows several daemons and
@@ -50,7 +50,7 @@ enough to maintain and verify properly.
 - **Strict configuration and API validation**: unknown fields are rejected.
 - **Declarative workload profiles** in configuration files.
 
-## Non-goals for v0.5.0
+## Non-goals for v0.5.2
 
 - Cluster orchestration: placing, moving or restarting workloads on another machine without
   being asked, or routing model requests between machines.
@@ -60,8 +60,8 @@ enough to maintain and verify properly.
 - Model downloading, conversion, quantization or benchmarking.
 - Kubernetes, Compose or other multi-container orchestration.
 - Running containers as workloads on macOS.
-- On Windows: Docker workloads, a Windows service, and workloads that outlive the
-  daemon.
+- On Windows: Docker workloads, a service of the system (the daemon runs as a scheduled task
+  of the user) and workloads that outlive the daemon.
 - User accounts, multi-tenant authentication or network-exposed APIs beyond
   the local host/LAN use the operator explicitly configures.
 - A graphical user interface beyond that built-in page (no desktop app, no

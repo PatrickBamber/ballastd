@@ -13,15 +13,28 @@ from starlette.types import Message
 
 from ballastd.api.auth import Scope
 from ballastd.link_scope import operation
-from ballastd.links import LinkBusy, Links
+from ballastd.links import LinkBusy, LinkDown, Links, Trouble
 
 _log = logging.getLogger(__name__)
 
 MAX_BODY = 64 * 1024
 
 
-def _error(status: int, code: str, message: str) -> tuple[int, bytes]:
-    return status, json.dumps({"error": {"code": code, "message": message}}).encode()
+_WHY: dict[Trouble, str] = {
+    "not_running": "ballastd is not running on that machine",
+    "unreachable": "That machine cannot be reached. It may be off or on another network",
+    "slow": "That machine did not answer in time",
+    "refused": "That machine no longer accepts this dashboard. Pair it again",
+    "changed": "Another ballastd answers there than the one that was paired. Pair it again",
+    "waiting": "That machine has not approved this dashboard yet",
+    "failed": "The link to that machine does not work",
+}
+
+
+def _error(status: int, code: str, message: str, reason: str | None = None) -> tuple[int, bytes]:
+    details = [] if reason is None else [{"reason": reason}]
+    error = {"code": code, "message": message, "details": details}
+    return status, json.dumps({"error": error}).encode()
 
 
 async def _bounded(request: Request) -> bytes | None:
@@ -107,10 +120,9 @@ class Environments:
             return _error(
                 503, "peer_busy", "That machine is busy with other changes. Nothing was sent."
             )
-        except OSError:
-            return _error(
-                503, "peer_unavailable", "Machine unavailable. Check its state before retrying."
-            )
+        except OSError as exc:
+            reason = exc.reason if isinstance(exc, LinkDown) else "failed"
+            return _error(503, "peer_unavailable", _WHY[reason], reason)
         if not 200 <= status < 600 or status == 401:
             return _error(502, "peer_failed", "The linked machine gave an answer of no use")
         return status, reply

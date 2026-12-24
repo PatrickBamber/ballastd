@@ -344,12 +344,17 @@ def test_the_command_finds_the_directory_in_the_configuration(
     topology = files("ballastd").joinpath("demo.toml").read_text("utf-8")
     config.write_text(topology, "utf-8")
     assert CliRunner().invoke(link, ["listen", "--help"]).exit_code == 0
+    assert CliRunner().invoke(link, ["list"]).exit_code == 0
+    assert not (tmp_path / "ballastd" / "links").exists()
+    assert CliRunner().invoke(link, ["listen", "127.0.0.1", "7434"]).exit_code == 0
+    assert (tmp_path / "ballastd" / "links" / "links.json").is_file()
+    config.write_text(f'{topology}\n[api]\nlinks_dir = "other"\n', "utf-8")
+    assert CliRunner().invoke(link, ["listen", "127.0.0.1", "7434"]).exit_code == 0
+    assert (tmp_path / "ballastd" / "other" / "links.json").is_file()
+    config.write_text(f"{topology}\n[api]\nlinks = false\n", "utf-8")
     refused = CliRunner().invoke(link, ["list"])
     assert refused.exit_code == 2
-    assert "links_dir" in refused.output
-    config.write_text(f'{topology}\n[api]\nlinks_dir = "links"\n', "utf-8")
-    assert CliRunner().invoke(link, ["list"]).exit_code == 0
-    assert (tmp_path / "ballastd" / "links").is_dir()
+    assert "links = false" in refused.output
 
 
 def _app(base: Path, auth: AuthConfig) -> FastAPI:
@@ -466,7 +471,7 @@ def test_connect_says_that_nothing_answered(tmp_path: Path) -> None:
         args += ["--name", "Peer", "--fingerprint", "a" * 64]
         result = CliRunner().invoke(link, args, input="code\n")
     assert result.exit_code == 1
-    assert "nothing answered at 127.0.0.1" in result.output
+    assert "Nothing answered at 127.0.0.1" in result.output
     assert not list((tmp_path / "links").glob("*.pem"))
 
 
@@ -543,21 +548,23 @@ def test_a_listener_that_cannot_start_is_tried_again_and_stops_nothing(
 
     async def scenario() -> None:
         pair = Pair(tmp_path)
-        good = pair.target.store.path.read_bytes()
-        with socket.socket() as taken:
-            taken.bind((pair.address.host, pair.address.port))
-            taken.listen()
-            await pair.target.start(pair.dispatch)
-            assert pair.target.retry
-        pair.target.store.path.write_text("{")
-        assert len(Environments(FastAPI(), "One", pair.target).members()) == 1
-        pair.target.store.path.write_bytes(good)
-        async with asyncio.timeout(3):
-            while pair.target.server is None:
-                await asyncio.sleep(0.01)
-        _cli(pair.directory, "approve", await pair.pair())
-        assert await pair.request() == 200
-        await pair.target.close()
+        try:
+            good = pair.target.store.path.read_bytes()
+            with socket.socket() as taken:
+                taken.bind((pair.address.host, pair.address.port))
+                taken.listen()
+                await pair.target.start(pair.dispatch)
+                assert pair.target.retry
+            pair.target.store.path.write_text("{")
+            assert len(Environments(FastAPI(), "One", pair.target).members()) == 1
+            pair.target.store.path.write_bytes(good)
+            async with asyncio.timeout(3):
+                while pair.target.server is None:
+                    await asyncio.sleep(0.01)
+            _cli(pair.directory, "approve", await pair.pair())
+            assert await pair.request() == 200
+        finally:
+            await pair.target.close()
 
     asyncio.run(scenario())
 

@@ -1,4 +1,5 @@
-import { ring } from "./charts.js";
+import { icon, ring } from "./charts.js";
+import { act, linkPicture, trouble } from "./machines.js";
 import { duration, gib, gibAvailable, h, patch } from "./dom.js";
 
 export function label(environments, id) {
@@ -51,8 +52,20 @@ const outdated = ({ status, failed } = {}) =>
 const signal = (snapshot) =>
   outdated(snapshot) ? "warning" : snapshot?.status ? "live" : "connecting";
 
+const failure = (id, name, reason) => {
+  const { title, todo, pair } = trouble(reason, name);
+  return h(
+    "div",
+    { class: "fleet-trouble", "data-key": "trouble" },
+    linkPicture("broken"),
+    h("p", { class: "todo" }, h("strong", null, title), h("span", null, todo)),
+    id !== "local" && pair && act("pair-again", id, "Pair again", { tone: "primary", name }),
+    id !== "local" && act("machines", id, "Machine settings", { name }),
+  );
+};
+
 function row({ id, access }, name, snapshot) {
-  const { status, failed, receivedAt } = snapshot ?? {};
+  const { status, failed, reason, receivedAt } = snapshot ?? {};
   const old = outdated(snapshot);
   const health = signal(snapshot);
   const age = status ? duration((performance.now() - receivedAt) / 1000) : null;
@@ -66,7 +79,7 @@ function row({ id, access }, name, snapshot) {
       h(
         "p",
         { class: "fleet-state" },
-        failed ? "Offline" : old ? "Stale" : status ? "Online" : "Connecting",
+        failed ? trouble(reason, name).state : old ? "Stale" : status ? "Online" : "Connecting",
       ),
       !old && h("p", { class: "soft" }, access === "read" ? "Read only" : "Full control"),
       h(
@@ -77,13 +90,9 @@ function row({ id, access }, name, snapshot) {
     ),
     status
       ? h("div", { class: "fleet-pools" }, status.pools.map(poolRow))
-      : h(
-          "p",
-          { class: "soft fleet-wait" },
-          failed
-            ? "No data available. Check the link on this machine."
-            : "Reading memory and workloads…",
-        ),
+      : failed
+        ? failure(id, name, reason)
+        : h("p", { class: "soft fleet-wait" }, "Reading memory and workloads…"),
     status &&
       list(
         "Workloads",
@@ -109,6 +118,7 @@ function row({ id, access }, name, snapshot) {
         ),
       ),
     h("button", { type: "button", "data-environment": id, "aria-label": `Open ${name}` }, "Open →"),
+    failed && status && failure(id, name, reason),
   );
 }
 
@@ -121,32 +131,42 @@ export function readable(status) {
   }
 }
 
-export function navigation(tabs, fleet, environments, selected, snapshots) {
+export function navigation(tabs, fleet, environments, selected, snapshots, add) {
   const all = selected === "all";
-  tabs.hidden = environments.length < 2;
+  const linked = environments.length > 1;
+  tabs.hidden = !linked && !add;
   fleet.hidden = !all;
-  const choices = [{ id: "all", name: "All" }, ...environments];
+  const choices = linked ? [{ id: "all", name: "All" }, ...environments] : environments;
   patch(
     tabs,
     tabs.hidden
       ? []
-      : choices.map(({ id, name }) =>
-          h(
-            "button",
-            {
-              type: "button",
-              "data-key": id,
-              "data-environment": id,
-              "aria-pressed": String(id === selected),
-              "data-health": id === "all" ? null : signal(snapshots.get(id)),
-              title:
-                id !== "all" && outdated(snapshots.get(id))
-                  ? "Does not answer, or its figures are old"
-                  : null,
-            },
-            id === "all" ? name : label(environments, id),
+      : [
+          ...choices.map(({ id, name }) =>
+            h(
+              "button",
+              {
+                type: "button",
+                "data-key": id,
+                "data-environment": id,
+                "aria-pressed": String(id === selected),
+                "data-health": id === "all" ? null : signal(snapshots.get(id)),
+                title:
+                  id !== "all" && outdated(snapshots.get(id))
+                    ? "Does not answer, or its figures are old"
+                    : null,
+              },
+              h("span", null, id === "all" ? name : label(environments, id)),
+            ),
           ),
-        ),
+          add &&
+            h(
+              "button",
+              { type: "button", class: "add", "data-key": "add", "data-machine": "add" },
+              icon("add"),
+              h("span", null, "Add a machine"),
+            ),
+        ].filter(Boolean),
   );
   patch(
     fleet,

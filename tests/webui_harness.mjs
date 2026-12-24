@@ -52,7 +52,7 @@ class FakeElement extends FakeNode {
     this.disabled = false;
     this.open = false;
     this.returnValue = "";
-    this.classList = { toggle() {} };
+    this.classList = { toggle() {}, add() {}, remove() {} };
     this.dataset = new Proxy(this, {
       get: (element, name) => element.values.get(datasetName(name)),
       set: (element, name, value) => element.values.set(datasetName(name), String(value)) && true,
@@ -113,8 +113,14 @@ class FakeElement extends FakeNode {
   }
 
   querySelectorAll(selector) {
-    const name = selector.slice(1, -1);
-    return this.descendants().filter((element) => element.hasAttribute(name));
+    const [name, value] = selector.slice(1, -1).split("=");
+    return this.descendants().filter((element) =>
+      value === undefined ? element.hasAttribute(name) : element.getAttribute(name) === value,
+    );
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null;
   }
 
   closest(selector) {
@@ -126,6 +132,8 @@ class FakeElement extends FakeNode {
   }
 
   focus() {}
+
+  select() {}
 
   addEventListener(type, listener, { once = false } = {}) {
     this.listeners.push({ type, listener, once });
@@ -164,6 +172,13 @@ globalThis.document = {
   createElementNS: (_, tag) => new FakeElement(tag),
   addEventListener() {},
 };
+const kept = new Map(
+  JSON.parse(process.argv[4] ?? "{}").firstVisit ? [] : [["ballastd.introduced", "1"]],
+);
+globalThis.localStorage = {
+  getItem: (key) => kept.get(key) ?? null,
+  setItem: (key, value) => kept.set(key, value),
+};
 globalThis.matchMedia = () => ({ matches: process.env.PHONE === "1" });
 globalThis.sessionStorage = {
   getItem: (key) => stored.get(key) ?? null,
@@ -172,13 +187,16 @@ globalThis.sessionStorage = {
 };
 globalThis.setInterval = () => 0;
 let polls = 0;
+let timers = [];
 globalThis.setTimeout = (action) => {
   if (action.name === "poll") polls += 1;
+  else timers.push(action);
   return 0;
 };
 
 const world = {
   calls: [],
+  gets: [],
   dialogs: [],
   plans: [],
   leases: [],
@@ -201,9 +219,16 @@ const world = {
   },
 };
 
-globalThis.location = { origin: "http://127.0.0.1:7433" };
-
 const given = scenario === "scripted" ? JSON.parse(process.argv[4]) : {};
+globalThis.location = {
+  origin: "http://127.0.0.1:7433",
+  host: given.host ?? "127.0.0.1:7433",
+  hostname: (given.host ?? "127.0.0.1:7433").split(":")[0],
+  pathname: "/ui",
+  hash: given.hash ?? "",
+};
+const addresses = [];
+globalThis.history = { replaceState: (_state, _title, address) => addresses.push(address) };
 const replies = given.replies ?? [];
 
 const views = {
@@ -259,15 +284,21 @@ const reply = (status, body) => ({
 
 globalThis.fetch = async (path, { method, headers, body }) => {
   if (world.offline) throw new TypeError("offline");
+  if (method === "GET") {
+    world.gets.push(path);
+    if (world.expired) return reply(401, {});
+  }
   if (method === "GET" && path.startsWith("environments/")) {
     const [, id, route] = path.split("/");
     const peer = given.peers?.[id];
     const down = { error: { code: "peer_unavailable", message: "Machine unavailable." } };
-    if (!peer || peer.offline) return reply(503, down);
+    if (peer?.reason) down.error.details = [{ reason: peer.reason }];
+    if (!peer || peer.offline || peer.reason) return reply(503, down);
     return reply(200, route in peer ? peer[route] : views[route]());
   }
   if (method === "GET") {
     if (path === "activity" && world.activityFails) return reply(500, {});
+    if (path === "links") return given.links ? reply(200, given.links) : reply(404, {});
     if (path.startsWith("workloads/")) {
       const detail = given.details?.[decodeURIComponent(path.slice("workloads/".length))];
       return detail ? reply(200, detail) : reply(404, { error: { code: "unknown_workload" } });
@@ -351,6 +382,11 @@ const serialise = (node) =>
       };
 const control = (id) => ({ disabled: $(id).disabled, title: $(id).title });
 const areas = [
+  "about-notices",
+  "machines",
+  "pairing-body",
+  "tour-body",
+  "requests",
   "choices",
   "detail-body",
   "detail-notices",
@@ -373,6 +409,21 @@ const page = () => ({
   machine: $("machine").textContent,
   placing: $("placement").open,
   unlockError: $("unlock-error").textContent,
+  address: addresses.at(-1) ?? null,
+  token: stored.get("ballastd.token") ?? null,
+  login: {
+    hidden: $("login").hidden,
+    error: $("login-error").textContent,
+    where: $("login-where").textContent,
+  },
+  signing: { hidden: $("signing").hidden, number: $("signing-number").textContent },
+  tour: {
+    open: $("tour").open,
+    title: $("tour-title").textContent,
+    skip: !$("tour-skip").hidden,
+    count: $("tour-count").textContent,
+  },
+  pairing: { open: $("pairing").open, title: $("pairing-title").textContent },
   replaced: stored.get("ballastd.token") === TOKEN_B,
   areas: Object.fromEntries(areas.map((id) => [id, serialise($(id))])),
   banner: { hidden: $("read-only").hidden, text: $("read-only").textContent },
@@ -393,6 +444,53 @@ let clock = 0;
 const now = performance.now.bind(performance);
 performance.now = () => now() + clock;
 const steps = {
+  async machine([area, action, id = null]) {
+    const target = $(area)
+      .descendants()
+      .find((e) => e.dataset.machine === action && (id === null || e.dataset.id === id));
+    $(area).emit("click", target);
+    await settle();
+  },
+  async fill([tag, value]) {
+    const field = $("pairing-body")
+      .descendants()
+      .find((element) => element.nodeName === tag);
+    field.value = value;
+    field.emit("input");
+    await settle();
+  },
+  async submitPairing() {
+    $("pairing-body")
+      .descendants()
+      .find((element) => element.nodeName === "FORM")
+      .emit("submit");
+    await settle();
+  },
+  async tap([area, label]) {
+    const target = $(area)
+      .descendants()
+      .find((element) => element.nodeName === "BUTTON" && element.textContent === label);
+    target.emit("click");
+    await settle();
+  },
+  async login(token) {
+    await login(token);
+  },
+  async expire() {
+    world.expired = true;
+    await answer("refresh");
+  },
+  async linksBecome(change) {
+    Object.assign(given.links, change);
+    await answer("refresh");
+  },
+  async elapse(seconds = 0) {
+    clock += 1000 * seconds;
+    const due = timers;
+    timers = [];
+    for (const action of due) action();
+    await settle();
+  },
   async unlock(mode) {
     if (!$("about").open) await answer("access-level");
     const submit = (value) => {
@@ -485,7 +583,7 @@ const scenarios = {
       await steps[step](argument);
       seen.push(page());
     }
-    return { seen };
+    return { seen, gets: world.gets };
   },
 
   async token_switch_during_plan(late) {

@@ -4778,6 +4778,8 @@ class FairRace(Race):
 def test_no_interleaving_breaches_a_scope_whose_processes_can_all_be_followed(
     steps: list[tuple[int, str, int, bool]], settling: int
 ) -> None:
+    """After the last failure it takes three looks: one for the list of the look that failed, one
+    that finds who is outside, and one that contains them once Windows has finished with them."""
     with pytest.MonkeyPatch.context() as patched:
         patched.setattr("ballastd.probes.windows_scope._SETTLING", settling)
         race = FairRace(steps)
@@ -4788,7 +4790,7 @@ def test_no_interleaving_breaches_a_scope_whose_processes_can_all_be_followed(
                     race.jobs.read_scope_memory(race.process.cgroup_path)
                 race.host.fail.clear()
         race.steps.clear()
-        for _ in range(2):
+        for _ in range(3):
             race.host.go_on(settling)
             assert race.look() is ScopeState.POPULATED
         assert race.jobs._scopes[race.process.cgroup_path].breach is None

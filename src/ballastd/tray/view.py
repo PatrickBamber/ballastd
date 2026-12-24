@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
-from ballastd.tray.model import Lease, Pool, Snapshot, Status, Workload, gib
+from ballastd.tray.model import Lease, LinkRequest, Local, Pool, Snapshot, Status, Workload, gib
 
 __all__ = [
     "SEPARATOR",
     "Action",
+    "AnswerLink",
     "Drain",
     "Entry",
     "Evict",
     "OpenDashboard",
     "Quit",
+    "StartLocal",
     "Stop",
     "build_menu",
     "confirmation",
     "gib",
+    "sign_in_question",
 ]
 
 
@@ -53,6 +57,22 @@ class Drain:
 @dataclass(frozen=True, slots=True)
 class OpenDashboard:
     url: str
+    local: bool = False
+    """Of the computer the tray runs on, when the tray shows another one."""
+
+
+@dataclass(frozen=True, slots=True)
+class StartLocal:
+    """Start the daemon of the computer the tray runs on."""
+
+
+@dataclass(frozen=True, slots=True)
+class AnswerLink:
+    """Let a dashboard see or control this computer, or refuse it (``access`` is ``None``)."""
+
+    fingerprint: str
+    label: str
+    access: Literal["read", "control"] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +81,8 @@ class Quit:
 
 
 Destructive = Stop | Evict | Drain
-Action = Destructive | OpenDashboard | Quit
+Confirmed = Destructive | AnswerLink
+Action = Confirmed | OpenDashboard | StartLocal | Quit
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,11 +184,75 @@ def _figures(
     ]
 
 
+def _readable(fingerprint: str) -> list[str]:
+    """In groups of four, sixteen to a line: how both sides show it, to be compared."""
+    groups = [fingerprint[i : i + 4] for i in range(0, len(fingerprint), 4)]
+    return [" ".join(groups[i : i + 4]) for i in range(0, len(groups), 4)]
+
+
+_LOCKED = "To allow it, set a token: ballast service install --create-tokens"
+
+
+def _request(request: LinkRequest) -> Entry:
+    label = request.name or f"Dashboard {request.fingerprint[:8]}"
+    answers = (
+        ("Allow viewing\u2026", "read"),
+        ("Allow full control\u2026", "control"),
+        ("Refuse", None),
+    )
+    return Entry(
+        f"\u25c6 {label} asks to link",
+        children=(
+            Entry("Key of the dashboard:"),
+            *map(Entry, _readable(request.fingerprint)),
+            SEPARATOR,
+            *(() if request.allowable else (Entry(_LOCKED),)),
+            *(
+                Entry(text, AnswerLink(request.fingerprint, label, access))  # type: ignore[arg-type]
+                for text, access in answers
+                if access is None or request.allowable
+            ),
+        ),
+    )
+
+
+def _here(local: Local, *, busy: bool) -> list[Entry]:
+    """What only this computer can settle, whichever daemon the tray shows."""
+    if local.running:
+        return [] if busy or not local.requests else [*map(_request, local.requests), SEPARATOR]
+    entries = [Entry("\u25cb ballastd is not running on this computer")]
+    if local.startable and not busy:
+        entries.append(Entry("Start ballastd on this computer", StartLocal()))
+    elif not local.startable:
+        entries.append(Entry("Set it up with: ballast service install"))
+    return [*entries, SEPARATOR]
+
+
+def _dashboards(status: Status | None, dashboard: str | None, local: Local | None) -> list[Entry]:
+    """Each names its machine: two of them ask for two different tokens."""
+    entries = []
+    if dashboard is not None:
+        name = status.display_name if status is not None else None
+        whose = f"{name} dashboard" if name else "dashboard"
+        entries.append(Entry(f"Open {whose}", OpenDashboard(dashboard)))
+    if local is not None and local.dashboard is not None:
+        text = "Open this computer's own dashboard"
+        entries.append(Entry(text, OpenDashboard(local.dashboard, local=True)))
+    return entries
+
+
 def build_menu(
-    snapshot: Snapshot, *, dashboard: str | None, busy: bool = False, note: str | None = None
+    snapshot: Snapshot,
+    *,
+    dashboard: str | None,
+    local: Local | None = None,
+    busy: bool = False,
+    note: str | None = None,
 ) -> tuple[Entry, ...]:
     """``busy``: an action is under way, so no other is offered. ``note``: how the last ended."""
     entries = [Entry(snapshot.summary), SEPARATOR]
+    if local is not None:
+        entries += _here(local, busy=busy)
     if note is not None:
         entries[1:1] = [Entry(note)]
     status = snapshot.status
@@ -176,8 +261,7 @@ def build_menu(
         if status.holders and not busy:
             drain = Drain(len(status.leases), len(status.reservations), status.holders)
             entries.append(Entry("Drain everything\u2026", drain))
-    if dashboard is not None:
-        entries.append(Entry("Open dashboard", OpenDashboard(dashboard)))
+    entries += _dashboards(status, dashboard, local)
     entries.append(Entry("Quit tray", Quit()))
     return tuple(entries)
 
@@ -186,8 +270,30 @@ def _warning(dependants: tuple[str, ...]) -> str:
     return f" Still in use by: {', '.join(dependants)}." if dependants else ""
 
 
-def confirmation(action: Destructive) -> Confirmation:
+def sign_in_question(number: str) -> Confirmation:
+    return Confirmation(
+        "Sign this browser in?",
+        f"The dashboard page has to show the number {number[:3]} {number[3:]}. "
+        "If it shows another one, or none, choose Cancel.",
+        "Sign in",
+    )
+
+
+def confirmation(action: Confirmed) -> Confirmation:
     match action:
+        case AnswerLink():
+            may = (
+                "see its figures and also start, stop and drain workloads"
+                if action.access == "control"
+                else "see its figures, but change nothing"
+            )
+            return Confirmation(
+                f"Allow {action.label} "
+                f"{'full control of' if action.access == 'control' else 'to view'} this computer?",
+                f"It could then {may}. Allow it only if the dashboard shows the same key:\n"
+                + "\n".join(_readable(action.fingerprint)),
+                "Allow",
+            )
         case Stop():
             return Confirmation(
                 "Stop this workload?",

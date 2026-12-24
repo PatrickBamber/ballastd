@@ -147,6 +147,10 @@ assert "fcntl" not in sys.modules
 host_memory._windows_total_memory = lambda: 32 * 2**30  # no kernel32 here
 nvml.NvmlProbe.read_gpu_memory = lambda self: ()  # never run nvidia-smi in tests
 windows_gpu.WindowsGpuProbe.inventory = lambda self: ((), ())
+import ballastd.service
+
+ballastd.service._windows_user = lambda: "S-1-5-21-1"  # no advapi32 here
+ballastd.service.run_command = lambda argv: ballastd.service.CommandResult(1)  # no schtasks
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -186,9 +190,11 @@ commands = {
     "doctor": ["doctor", "--json"],
     "doctor_config": ["doctor", "--config", config, "--json"],
     "config_check": ["config", "check", config, "--json"],
-    "service_print": ["service", "print"],
+    "service_print": ["service", "print", "--executable", sys.executable],
     "service_status": ["service", "status", "--json"],
-    "service_install": ["service", "install", "--dry-run", "--json"],
+    "service_install": [
+        "service", "install", "--dry-run", "--json", "--executable", sys.executable
+    ],
     "service_uninstall": ["service", "uninstall", "--json"],
     "remote_status": ["status", "--url", url, "--json"],
     "remote_plan": ["plan", "demo", "--url", url, "--json"],
@@ -343,17 +349,21 @@ def test_doctor_accepts_a_config_this_host_can_serve(simulated: dict[str, Any]) 
     _ok(simulated, "config_check")
 
 
-@pytest.mark.parametrize(
-    "key", ["service_print", "service_status", "service_install", "service_uninstall"]
-)
-def test_service_commands_explain_supported_platforms(simulated: dict[str, Any], key: str) -> None:
-    result = _ok(simulated, key, 2)
-    assert "platform_unsupported" in result["stderr"]
-    assert "Linux (systemd) and macOS (launchd)" in result["stderr"]
-    assert "not supported on Windows" in result["stderr"]
-    if key != "service_print":
-        error = json.loads(result["stdout"])["error"]
-        assert error["code"] == "platform_unsupported"
+def test_service_commands_work_with_the_task_scheduler(simulated: dict[str, Any]) -> None:
+    printed = _ok(simulated, "service_print")["stdout"]
+    assert "supervise" in printed
+    assert "S-1-5-21-1" in printed
+    status = json.loads(_ok(simulated, "service_status", 1)["stdout"])
+    assert status["platform"] == "taskscheduler"
+    assert status["state"]["running"] is False
+    install = json.loads(_ok(simulated, "service_install")["stdout"])
+    assert [command[:2] for command in install["commands"]] == [
+        ["schtasks", "/End"],
+        ["schtasks", "/Create"],
+        ["schtasks", "/Run"],
+    ]
+    uninstall = json.loads(_ok(simulated, "service_uninstall")["stdout"])
+    assert uninstall["commands"] == []
 
 
 def test_remote_http_commands_work(simulated: dict[str, Any]) -> None:
@@ -586,8 +596,8 @@ def test_service_write_atomic_without_fchmod(
 
 
 def test_service_platform_message_names_supported_managers() -> None:
-    with pytest.raises(ServiceError, match=r"Linux \(systemd\) and macOS \(launchd\)"):
-        resolve_platform("auto", "win32")
+    with pytest.raises(ServiceError, match=r"macOS \(launchd\) and Windows \(Task Scheduler\)"):
+        resolve_platform("auto", "freebsd14")
 
 
 @pytest.mark.usefixtures("win32")

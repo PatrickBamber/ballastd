@@ -23,10 +23,11 @@ ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|
 ballast optimise [--dry-run] [--yes]   # plan, ask, evict idle workloads
 ballast demo [--port N]   # made-up machine for recordings (docs/DEMO.md)
 ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
-ballast service install|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd] [--dry-run]
-ballast link [--directory D] listen HOST PORT|invite|pending|approve FP [--control]|revoke FP|list   # on the target
+ballast service install|start|stop|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd|taskscheduler] [--dry-run]
+ballast service install --create-tokens   # first makes ballastd.env with random tokens, unless it is there
+ballast link [--directory D] listen HOST PORT|invite [--address A]|pending|approve FP [--control]|revoke FP|list   # on the target
 ballast link connect HOST PORT --name N --fingerprint FP|disconnect FP   # on the dashboard's machine; needs ballastd[links]
-ballast service uninstall --drain [--force]   # POST /drain first; fails closed unless --force
+ballast service uninstall --drain [--force]   # POST /drain first; fails closed unless --force; not on Windows
 ```
 
 `ballastd` is an alias entry point for `ballast`.
@@ -44,14 +45,16 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
-| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `environments.js` (linked machines), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
+| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `environments.js` (tabs and overview), `machines.js` (Settings: links, why one is offline), `pairing.js` (the dialogs of both sides), `signin.js`, `tour.js` (the introduction), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
 | `links.py`, `link_store.py`, `link_scope.py` | `ballast link`: mTLS listener and client, invitations, grants and keys on disk, the list of operations a link may carry. Why: `docs/decisions/0008-linked-environments.md` |
 | `api/environments.py`, `api/placement.py`, `web/environments.js` | `/environments`: this and the linked machines, one hop; `POST /placement`: compares dry runs, starts nothing; the tabs, the overview and the choice |
+| `api/machines.py` | `/links`: pairing, approval and revocation for the dashboard, over `links.py` |
+| `api/signin.py` | `/sign-in`: a browser gets a session from the tray. Why: `docs/decisions/0009-supervision-and-sign-in.md` |
 | `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
 | `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
 | `usage.py`, `idlepolicy.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure); which idle ones are offered (pure, replaceable `OptimisePolicy`); and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
 | `buildinfo.py` | Commit of an installation from git (PEP 610), for `GET /about` |
-| `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
+| `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `local` this computer's own daemon, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
 | `demo.py`, `demo.toml` | `ballast demo`: `fake` driver, loopback, temporary state directory, no tokens or configuration; shows no path, user or host name |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
@@ -65,7 +68,8 @@ All must pass with zero warnings before committing. Verification runbook:
 | `win32_acl.py` | Whether only this user can open a file, from its Windows access list (`problem` is pure) |
 | `drivers/docker.py`, `drivers/dispatch.py` | Per-workload `driver = "docker"` containers; `DispatchDriver` routes by `LaunchSpec.driver` at launch and by cgroup path afterwards (also after restart) |
 | `delegation.py` | `cgroup_parent = "auto"` → `<delegated unit cgroup>/workloads` (daemon in `supervisor` leaf) |
-| `service.py` | systemd unit / launchd plist rendering, atomic install, injectable `Runner` |
+| `service.py` | systemd unit / launchd plist / Windows task rendering, atomic install, start, stop, injectable `Runner` |
+| `windows_task.py`, `supervisor.py` | The Windows task (user scope, `schtasks`), and the loop it starts: runs `serve` again whenever it ends, writes `ballastd.log`. Why: `docs/decisions/0009-supervision-and-sign-in.md` |
 | `mcp/clientconfig.py` | `ballast mcp config` snippets (token via env var reference only) |
 | `reservation.py` | `Reservation` model (TTL, owner, boot) for memory held outside a workload; optional attribution target (cgroup or PID); ledger `ReservationEntry` + store table `reservations` (schema v4) |
 | `orchestrator/attribution.py` | Resolves reservation targets on the host and keeps them disjoint from workload scopes and each other |
@@ -128,11 +132,12 @@ All must pass with zero warnings before committing. Verification runbook:
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
   loopback `http://` address, bounded in time and size, with a key only if `api_key_env` names a variable
   (never one of ballastd's); without a usable key nothing is sent. Rates come from `tokens_since`: per series, none after a restart of the server. An `argv` leaves the API only through `masked`.
-- The GUI is static and has no privileges: only the exact `UI_PATHS` skip `AuthGate`, and
+- The GUI is static and has no privileges: only the exact `UI_PATHS` (and the two `OPEN_SIGN_IN_PATHS`) skip `AuthGate`, and
   its script uses the public API. Its colours, spacing and type
   sizes are the variables at the top of `style.css`; every animation stops with
   `prefers-reduced-motion`. Keep it free of inline script/style, external URLs (but links
-  to this repository in the About panel) and markup built from data (`textContent` only). Tokens live in `sessionStorage` only.
+  to this repository in the About panel) and markup built from data (`textContent` only). Tokens live in `sessionStorage` only;
+  `localStorage` holds nothing but that the introduction was shown.
   Every action uses the `api` of the session that started it (`openSession`), never a
   later token, and sends the `approved_victims` the user saw. The drawer stays with the workload ID it was opened for and never
   moves to a successor by itself.
@@ -146,6 +151,18 @@ All must pass with zero warnings before committing. Verification runbook:
   takes its slot in the same step that finds it free, else it is refused (`peer_busy`), never queued. A task cancelled
   before its first step runs no `finally`: the socket is closed by a done callback. A listener or links file that fails never stops the
   daemon. Data of a peer passes `readable` before the GUI keeps it. A peer's 401 never reaches the browser, which would end the user's session.
+- `/links` (`api/machines.py`) needs control scope for every route, also to read, and no route of it crosses a link. Without
+  configured tokens it neither invites nor approves (`require_guarded`), as any local program could then open the machine
+  to others; taking access back always works. `refuse` ends only a request that is still pending. An
+  invitation is in a reply once, never in a log, an address or a stored file; the GUI keeps it only in the open dialog and
+  withdraws an unused one when that closes. Pairing never approves: `approve` is a separate act on the target, after the
+  key was shown. A listener that is configured keeps its address if another one cannot be used. `Links.trouble` says why
+  a target does not answer (`Trouble`); the API passes only that word on, and the GUI has the text for each.
+- A sign-in (`api/signin.py`) puts an ID into the address, never a secret. Only the first claim gets a number; the session
+  comes only after a client with a configured token approved that very number, with no more scopes than that token. A session
+  is no configured token: it cannot begin, look at or approve a sign-in (`AuthConfig.configured_scopes`), and neither can a
+  token with fewer scopes than the sign-in. IDs, numbers and session tokens are never logged; sessions are kept as hashes, in
+  memory. The two open routes read at most 1 KiB and are still subject to `BrowserGate`.
 - `POST /placement` compares dry runs and never acquires; a start needs the user's choice and confirmation and goes to
   that daemon with `approved_victims` and `placement_group`. A lost answer is unknown, never a reason to try again or elsewhere.
 - The tray is a client only: existing endpoints, tokens from `resolve_connection`, no listener. Only
@@ -207,7 +224,11 @@ All must pass with zero warnings before committing. Verification runbook:
 - No personal paths, LAN/VPN IPs, secrets or org names in tracked files.
 - `cgroup_parent = "auto"` is resolved (and the subtree prepared) before the runtime
   starts; the runtime refuses an unresolved `auto` (`concrete_cgroup_parent`).
-- `ballast service` never runs `systemctl`/`launchctl` in tests (inject a fake `Runner`),
+- The supervisor holds `supervisor.lock` for as long as it runs, so there is one per log directory. On Windows it joins a
+  kill-on-close job before it starts the daemon, so neither outlives the other. It passes on no client variable (`BALLAST_URL`,
+  `BALLAST_UDS`, `BALLAST_TOKEN`, `BALLASTD_TOKEN`). The task's XML holds the path of the token file, never a token. A task that ballast did not
+  make is replaced only with `--force`.
+- `ballast service` never runs `systemctl`/`launchctl`/`schtasks` in tests (inject a fake `Runner`),
   renders plists only via `plistlib`, quotes `ExecStart=` via `systemd_quote`, writes
   atomically, and never overwrites a unit it did not generate without `--force`.
 - Generated units and MCP snippets reference token env vars; they never contain secrets.
@@ -226,7 +247,7 @@ All must pass with zero warnings before committing. Verification runbook:
   launchd `service install` checks the file, token values and bind safety up front.
 - `ballastd.cli` (and every module) imports on Windows: no top-level `fcntl`/`pwd`/`grp`/
   `resource`/`termios`, no unguarded `os.getuid`/`geteuid`/`fchmod`/`signal.SIGKILL`.
-  POSIX-only paths (Unix sockets, cgroup/docker/demo drivers, `service`) go
+  POSIX-only paths (Unix sockets, cgroup/docker/demo drivers) go
   through `ballastd.hostos` and fail with `platform_unsupported` (exit 2); `serve`, the state
   store, client commands, `init`, `doctor` and `mcp config` must keep working
   (`tests/test_windows_portability.py`). `ctypes.WinDLL`, `winreg` and `msvcrt` are loaded on use.
@@ -284,7 +305,9 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /about` · `GET /activity` · `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
 `DELETE /leases/{id}` · `GET /workloads` · `GET /workloads/{id}` · `POST /workloads/{id}/stop` ·
 `GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
-`GET /environments` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
+`GET /environments` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
+`POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` ·
+`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools

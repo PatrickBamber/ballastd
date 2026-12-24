@@ -41,6 +41,7 @@ from __future__ import annotations
 import errno
 import os
 import re
+import secrets
 import stat
 from collections.abc import Collection, Mapping
 from pathlib import Path
@@ -53,6 +54,7 @@ __all__ = [
     "MAX_ENV_FILE_BYTES",
     "TOKEN_ENV_DEFAULTS",
     "EnvFileError",
+    "create_env_file",
     "merge_environment",
     "parse_env_text",
     "read_env_file",
@@ -236,6 +238,29 @@ def read_env_file(
     except UnicodeDecodeError:
         raise EnvFileError(f"--env-file {path} is not valid UTF-8") from None
     return parse_env_text(text, path, allowed, ignore_unknown=ignore_unknown)
+
+
+def create_env_file(path: Path) -> bool:
+    """Make ``path`` with a new random token for reading and one for control.
+
+    ``False`` if there is something at ``path`` already, which stays as it is.
+    """
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = hostos.open_private(path, flags, "--create-tokens")
+    except FileExistsError:
+        return False
+    lines = [f"{name}={secrets.token_hex(32)}\n" for name in sorted(TOKEN_ENV_DEFAULTS)]
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write("".join(lines).encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return True
 
 
 def merge_environment(environ: Mapping[str, str], loaded: Mapping[str, str]) -> dict[str, str]:
