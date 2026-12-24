@@ -868,3 +868,41 @@ def test_unknown_usage_explains_metrics(tmp_path: Path) -> None:
     assert "Use not known for 1" in dialog["text"]
     assert "[workloads.metrics]" in dialog["text"]
     assert dialog["action"] is None
+
+
+@pytest.mark.parametrize("answer", ["confirm-ok", "confirm-cancel"])
+def test_auto_optimise_requires_confirmation(tmp_path: Path, answer: str) -> None:
+    result = show(
+        tmp_path,
+        about={"access": "control"},
+        status={"auto_optimise": "off"},
+        steps=[["autoMode", "balanced"], ["click", answer]],
+    )
+    assert "10%" in result["seen"][1]["dialog"]["text"]
+    sent = [(call["path"], call["body"]) for call in result["calls"]]
+    assert sent == ([("optimise/auto", {"mode": "balanced"})] if answer == "confirm-ok" else [])
+
+
+def test_auto_optimise_names_what_it_would_stop_now(tmp_path: Path) -> None:
+    idle = {"state": "idle", "reclaimable": True, "last_used_s": 900.0, "reason": None}
+    result = show(
+        tmp_path,
+        about={"access": "control"},
+        pool={"admissible_bytes": 2 * GIB},
+        status={"auto_optimise": "off", "workloads": [workload("qwen-1", use=idle)]},
+        steps=[["autoMode", "balanced"], ["click", "confirm-cancel"]],
+    )
+    asked = result["seen"][1]["dialog"]["text"]
+    assert "can stop soon: qwen" in asked
+    assert "does not start a stopped workload again" in asked
+
+
+@pytest.mark.parametrize(("state", "shown"), [("starting", False), ("running", True)])
+def test_a_server_that_is_still_loading_does_not_look_broken(
+    tmp_path: Path, state: str, shown: bool
+) -> None:
+    raw = "readiness probe http://127.0.0.1:8000/health: ConnectionResetError: [Errno 104]"
+    result = show(tmp_path, status={"workloads": [workload("qwen-1", state=state, readiness=raw)]})
+    cards = text(result["seen"][0]["areas"]["cards"])
+    assert ("ConnectionResetError" in cards) is shown
+    assert ("normal while it loads" in cards) is not shown

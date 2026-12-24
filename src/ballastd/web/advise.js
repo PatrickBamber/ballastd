@@ -23,6 +23,7 @@ const KINDS = {
   cache: ["layers", () => "File cache counts as free"],
   floor: ["floor", () => "The safety floor"],
   over: ["warn", () => "Why memory is short"],
+  kv_cache: ["shrink", (name) => `The KV cache of ${name} is bigger than it needs`],
 };
 
 const WHY = {
@@ -99,7 +100,8 @@ function card(advice, index, status, profiles) {
     ? sizes(advice, status, profiles)
     : null;
   const pool = status.pools.find((each) => each.pool === advice.pool) ?? status.pools[0];
-  const change = found ? advice.suggested_bytes - found.current : null;
+  const cache = advice.kind === "kv_cache" && advice.suggested_bytes != null;
+  const change = cache ? advice.suggested_bytes - advice.bytes : found ? advice.suggested_bytes - found.current : null;
   const amount =
     change != null
       ? `${change < 0 ? "−" : "+"}${gib(Math.abs(change))}`
@@ -116,7 +118,12 @@ function card(advice, index, status, profiles) {
       h("h4", null, title(name ?? "A workload")),
       amount ? h("strong", { class: "advice-amount" }, amount) : null,
     ),
-    found
+    cache
+      ? compare([
+          ["Set aside", advice.bytes, "now"],
+          ["Suggested", advice.suggested_bytes, "then"],
+        ])
+      : found
       ? compare([
           ["Declared", found.current, "now"],
           ["Suggested", advice.suggested_bytes, "then"],
@@ -193,7 +200,7 @@ export function optimiseView(plan, status, profiles, { who, readOnly, readOnlyTe
   } else if (unknown) {
     text = `Use not known for ${unknown}. Add or check [workloads.metrics] to let Optimise see it.`;
   }
-  const helps = advice.some(({ kind }) => ["oversized", "undersized", "over"].includes(kind));
+  const helps = advice.some(({ kind }) => ["oversized", "undersized", "over", "kv_cache"].includes(kind));
   const rooms = status.pools
     .filter(({ admissible_bytes: room }) => room != null)
     .map((pool) => `${gibAvailable(Math.max(0, pool.admissible_bytes))} of ${pool.pool}`);
@@ -255,4 +262,72 @@ export function optimiseView(plan, status, profiles, { who, readOnly, readOnlyTe
       kept(plan.kept, status),
     ].filter(Boolean),
   };
+}
+
+const AUTO = {
+  off: { label: "Off" },
+  balanced: { label: "Balanced", share: 0.1, wait: 45 },
+  aggressive: { label: "Aggressive", share: 0.2, wait: 15 },
+};
+
+function autoOutlook(status, mode) {
+  const { share } = AUTO[mode];
+  const measured = status.pools.filter((pool) => pool.admissible_bytes != null);
+  const low = measured.filter((pool) => pool.admissible_bytes < share * pool.capacity_bytes);
+  const helps = ({ charges }) =>
+    low.some((pool) => pool.domains.some((domain) => charges[domain] > 0));
+  const idle = status.workloads.filter((each) => each.use?.reclaimable && helps(each));
+  return { measured, low, idle: idle.map((each) => each.spec_name) };
+}
+
+function autoWords(status, mode) {
+  if (mode === "off") return "Idle workloads stop only when you ask, or when new work needs room.";
+  const { measured, low, idle } = autoOutlook(status, mode);
+  if (!measured.length) return "Waiting for a memory reading.";
+  if (!low.length) return `Watching. Room for new work is above ${100 * AUTO[mode].share}%.`;
+  const short = `Room for new work is below ${100 * AUTO[mode].share}%.`;
+  return idle.length
+    ? `${short} Can stop: ${idle.join(", ")}.`
+    : `${short} Nothing idle can be stopped.`;
+}
+
+export function autoWarning(status, mode) {
+  const { share, wait } = AUTO[mode];
+  const { low, idle } = autoOutlook(status, mode);
+  const now =
+    low.length && idle.length
+      ? `Room is below that now, so one of these can stop soon: ${idle.join(", ")}. `
+      : "";
+  return (
+    `${now}When room for new work stays below ${100 * share}% for ${wait} seconds, ballastd stops ` +
+    "one idle workload, even if it has a lease. It checks for activity right before, and waits " +
+    "at least two minutes between stops. It does not start a stopped workload again. Pinned " +
+    "workloads stay. This setting is off again after a restart of the daemon."
+  );
+}
+
+export function autoBar(status, locked) {
+  const current = status.auto_optimise;
+  return [
+    h("span", { class: "auto-dot", "data-key": "dot", "aria-hidden": "true" }),
+    h("strong", { "data-key": "name" }, "Auto Optimise"),
+    h(
+      "div",
+      { class: "segmented", "data-key": "modes", role: "group", "aria-label": "Auto Optimise" },
+      Object.entries(AUTO).map(([mode, { label, share }]) =>
+        h(
+          "button",
+          {
+            type: "button",
+            "data-key": `auto-${mode}`,
+            "data-auto": mode,
+            "aria-pressed": String(mode === current),
+            disabled: locked,
+          },
+          share ? `${label} ${100 * share}%` : label,
+        ),
+      ),
+    ),
+    h("p", { class: "soft", "data-key": "words", role: "status" }, autoWords(status, current)),
+  ];
 }

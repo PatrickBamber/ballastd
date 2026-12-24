@@ -2,7 +2,14 @@ import { gauge, icon, ring, sparkline } from "./charts.js";
 import { capitalize, duration, gib, gibAvailable, h, svg } from "./dom.js";
 import { hueOf, levelOf, splitBar } from "./memory.js";
 import { chip, holder, holderText } from "./owners.js";
-import { progress, startBadge, startingSoon, startRing, startWords } from "./starting.js";
+import {
+  progress,
+  readinessText,
+  startBadge,
+  startingSoon,
+  startRing,
+  startWords,
+} from "./starting.js";
 
 const BADGES = {
   reserved: "Starting",
@@ -176,6 +183,45 @@ function memoryBlock(workload, charges, hue) {
   );
 }
 
+function memoryNotes(profile, workload, pools) {
+  const notes = [];
+  if (workload?.outstanding_bytes != null) {
+    notes.push(`${gib(workload.outstanding_bytes)} still held for this workload`);
+  }
+  for (const [pool, peak] of Object.entries(workload?.pool_peak_bytes ?? {})) {
+    notes.push(`Sampled peak in ${pool} since monitoring began · ${gib(peak)}`);
+  }
+  const argv = Array.isArray(profile?.argv) ? profile.argv : [];
+  const flag = /^--gpu[-_]memory[-_]utilization(?:=|$)/;
+  const index = argv.findLastIndex((arg) => typeof arg === "string" && flag.test(arg));
+  if (index >= 0) {
+    const raw = argv[index].includes("=")
+      ? argv[index].split("=").slice(1).join("=")
+      : argv[index + 1];
+    const fraction = Number(raw);
+    if (fraction > 0 && fraction <= 1) {
+      const percent = Number((fraction * 100).toFixed(3));
+      const unified = pools.find((pool) =>
+        pool.kind === "unified" && pool.domains.some((d) => d in profile.charges),
+      );
+      const comparison = unified?.capacity_bytes
+        ? ` (${gib(fraction * unified.capacity_bytes)} at this pool’s capacity)`
+        : "";
+      notes.push(
+        `Configured GPU target · ${percent}% of device memory${comparison}. ` +
+          "vLLM may require this much free at startup.",
+      );
+    }
+  }
+  return notes.length
+    ? h(
+        "div",
+        { class: "soft memory-notes", "data-key": "memory-notes" },
+        notes.map((note) => h("p", null, note)),
+      )
+    : null;
+}
+
 function sizeBlock(pools, profile, workload, later) {
   const charges = (workload ?? profile).charges;
   const info = progress(workload, later);
@@ -227,10 +273,11 @@ function card(pools, key, profile, workload, ending, activity, buttons, context)
         profile?.driver === "docker" ? "Container" : profile ? "Process" : "Profile removed",
         ` in ${sources(charges, pools)}`,
         !workload && ending ? `, ended ${endingText(ending)}` : "",
-        workload?.readiness ? `, ${workload.readiness}` : "",
+        workload?.readiness ? `, ${readinessText(workload)}` : "",
       ),
     ),
     memoryBlock(workload, charges, hue),
+    memoryNotes(profile, workload, pools),
     depends.length
       ? h("p", { class: "soft", "data-key": "depends" }, `Depends on ${depends.join(", ")}`)
       : null,

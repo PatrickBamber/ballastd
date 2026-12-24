@@ -33,6 +33,7 @@ from ballastd.idlepolicy import (
 from ballastd.lease import Lease
 from ballastd.lifecycle import WorkloadState
 from ballastd.metrics import MetricsSource, Reading, VllmReading, read_metrics
+from ballastd.orchestrator.cachewatch import CacheWatch
 from ballastd.orchestrator.engine import Orchestrator
 from ballastd.orchestrator.planner import release_gain
 from ballastd.topology import PoolId
@@ -40,6 +41,7 @@ from ballastd.usage import Idle, InUse, Unknown, Use, UseTracker
 
 __all__ = [
     "Applied",
+    "AutoMode",
     "Candidate",
     "Kept",
     "KeptCode",
@@ -53,6 +55,9 @@ _PLANS: Final = 32
 _TIMEOUT_S: Final = 1.5
 
 _NS: Final = 1_000_000_000
+
+AutoMode = Literal["off", "balanced", "aggressive"]
+_PRESSURE_S = {"balanced": 45, "aggressive": 15}
 
 Reader = Callable[[MetricsSource, float], Reading | None]
 
@@ -146,8 +151,15 @@ class Optimiser:
         idle_after_s: float,
         policy: OptimisePolicy | None = None,
         read: Reader = read_metrics,
+        max_age_s: float = 11,
     ) -> None:
+        self.auto_mode: AutoMode = "off"
+        self.auto_history: list[str] = []
+        self._pressure: dict[PoolId, int] = {}
+        self._revision = self._cooldown = self._last_sample = 0
+        self._max_age = max_age_s
         self._orch = orchestrator
+        self.cache = CacheWatch(orchestrator.store, longest_gap_s=60)
         self._rules = dict(rules)
         self._default = IdleRules(idle_after_s)
         self._policy = RecentUse() if policy is None else policy
@@ -162,6 +174,7 @@ class Optimiser:
         """Read every server once."""
         sources = metrics_sources(self._orch)
         self._tracker.keep_only(sources)
+        self.cache.keep_only(sources)
         await asyncio.gather(*(self._observe(wid, source) for wid, source in sources.items()))
 
     async def _observe(self, workload_id: str, source: MetricsSource) -> int:
@@ -172,6 +185,7 @@ class Optimiser:
         )
         if isinstance(reading, VllmReading) or reading is None:
             self._orch.history.counted(workload_id, reading, self._orch.now_ns())
+        self.cache.note(workload_id, reading, self._orch.now_ns())
         return asked
 
     def use(self, workload_id: str) -> Use | None:
@@ -201,8 +215,89 @@ class Optimiser:
         off = isinstance(self._policy, NeverOffer)
         return "pinned" if off else "recently_used", f"idle, but {reason}"
 
-    def plan(self) -> OptimisePlan:
-        """Names what is idle now. Changes nothing but the list of plans that can be applied."""
+    def set_auto(self, mode: AutoMode) -> None:
+        if mode != self.auto_mode:
+            self.auto_mode = mode
+            self._pressure.clear()
+            self._revision += 1
+
+    def _shortfalls(self) -> dict[PoolId, int]:
+        if self.auto_mode == "off" or self._orch.closing:
+            return {}
+        age = self._orch.sweep_age_s()
+        if age is None or age > self._max_age or self._orch.last_sweep_error:
+            return {}
+        st = self._orch.status()
+        if (
+            st.draining
+            or st.inconsistent
+            or st.unverified
+            or st.inflight
+            or st.stopping
+            or st.reserving
+            or any(st.starting.values())
+        ):
+            return {}
+        fraction = 10 if self.auto_mode == "balanced" else 5
+        return {
+            pool: ph.capacity // fraction - room
+            for pool, ph in st.headroom.items()
+            if (room := ph.admissible) is not None and room < ph.capacity // fraction
+        }
+
+    def sample_pressure(self) -> None:
+        """A failed, missing or healthy sample breaks the run of pressure for that pool."""
+        now = self._orch.now_ns()
+        if now - self._last_sample > self._max_age * _NS:
+            self._pressure.clear()
+        self._last_sample = now
+        self._pressure = {p: self._pressure.get(p, now) for p in self._shortfalls()}
+
+    async def automatic(self) -> None:
+        """One verified stop per pass. Neither create nor consume a manual plan."""
+        now = self._orch.now_ns()
+        if not self._pressure or now < self._cooldown:
+            return
+        mode, revision = self.auto_mode, self._revision
+        gaps = self._shortfalls()
+        for pool, since in sorted(self._pressure.items()):
+            if self._last_sample - since < _PRESSURE_S[mode] * _NS or pool not in gaps:
+                continue
+            choices = [c for c in self._options()[0] if c.frees.get(pool, 0)]
+            if not choices:
+                continue
+            gap = gaps[pool]
+
+            def rank(c: Candidate, pool: PoolId = pool, gap: int = gap) -> tuple[bool, int, float]:
+                gain = c.frees[pool]
+                return gain < gap, abs(gain - gap), -c.idle_s
+
+            candidate = min(choices, key=rank)
+
+            def still_low(pool: PoolId = pool, since: int = since) -> bool:
+                return (
+                    revision == self._revision
+                    and self._pressure.get(pool) == since
+                    and pool in self._shortfalls()
+                    and self._orch.now_ns() >= self._cooldown
+                )
+
+            stop = await self._stop(candidate, f"auto-{mode}", guard=still_low)
+            if stop.task is None:
+                return
+            self._cooldown = self._orch.now_ns() + 120 * _NS
+            self._pressure.clear()
+            ok = await asyncio.shield(stop.task)
+            outcome = "release verified" if ok else "release unverified, charge held"
+            self.auto_history.insert(
+                0,
+                f"{mode} · {pool} below target for {(now - since) / _NS:.0f}s · "
+                f"{candidate.workload_id} idle for {candidate.idle_s:.0f}s · {outcome}",
+            )
+            del self.auto_history[10:]
+            return
+
+    def _options(self) -> tuple[list[Candidate], list[Kept]]:
         now = self._orch.now_ns()
         candidates, kept = [], []
         for entry in self._orch.ledger.entries():
@@ -220,6 +315,12 @@ class Optimiser:
             frees = {p: gain for p, gain in gains.items() if gain}
             idle_s = max(0, now - use.since_ns) / _NS
             candidates.append(Candidate(wid, lease.lease_id, use.since_ns, idle_s, frees))
+        return candidates, kept
+
+    def plan(self) -> OptimisePlan:
+        """Names what is idle now. Changes nothing but the list of plans that can be applied."""
+        now = self._orch.now_ns()
+        candidates, kept = self._options()
         self._drop_expired(now)
         plan_id, expires_at = self._ticket(candidates, now) if candidates else (None, now)
         left = (expires_at - now) / _NS
@@ -268,11 +369,15 @@ class Optimiser:
             ),
         )
 
-    async def _stop(self, candidate: Candidate, plan_id: str) -> _Stop:
+    async def _stop(
+        self, candidate: Candidate, plan_id: str, *, guard: Callable[[], bool] | None = None
+    ) -> _Stop:
         wid = candidate.workload_id
         source = metrics_sources(self._orch).get(wid)
         asked = None if source is None else await self._observe(wid, source)
         refusal = self._still_refused(candidate, asked)
+        if guard is not None and not guard():
+            return _Stop(candidate, skipped=("busy", "automatic reclaim no longer needed"))
         task = (
             None
             if refusal

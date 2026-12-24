@@ -65,6 +65,7 @@ from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings, buil
 from ballastd.api.schemas import (
     AcquireRequest,
     ActivateRequest,
+    AutoOptimiseRequest,
     DrainBody,
     OptimiseApplyRequest,
     OwnerRequest,
@@ -424,6 +425,14 @@ async def mcp_endpoint(request: Request, server: McpServer, auth: AuthConfig) ->
 
 
 def _optimise_routes(app: FastAPI) -> None:
+    @app.post("/optimise/auto")
+    async def auto_optimise(body: AutoOptimiseRequest, _: Mutate, request: Request) -> JSONResponse:
+        runtime = _service(request).runtime
+        if body.mode != "off" and runtime.config.daemon.optimise_policy == "off":
+            raise ApiError(409, "optimise_disabled", "Optimise is disabled by daemon policy.")
+        runtime.optimiser.set_auto(body.mode)
+        return _json(body)
+
     @app.post("/optimise/plan")
     async def optimise_plan(_: Read, request: Request) -> JSONResponse:
         return _json(_service(request).optimise_plan())
@@ -496,6 +505,7 @@ def create_app(
     )
     register_sign_in(app, auth, signins)
     app.state.auth = auth
+    app.state.links = links
     app.state.runtime = runtime
     app.state.service = service
     install_gates(

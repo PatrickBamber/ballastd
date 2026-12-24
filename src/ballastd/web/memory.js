@@ -52,27 +52,18 @@ export function hueOf(name, profiles) {
 }
 
 const PARTS = {
-  kv: [
-    "KV cache (as configured)",
-    "Set aside for the model's context. Read from how it was started, not measured.",
-  ],
-  gpu: ["Model and runtime on the GPU", "Weights and runtime, as the GPU driver reports them."],
   gpuAll: ["On the GPU", "What the GPU driver reports for it."],
   host: ["Working memory (host)", "Memory of its processes in system RAM, without file cache."],
 };
 
+const kvLabel = "KV cache setting (unmeasured)";
+const kvSetting = (workload) =>
+  workload && !isStarting(workload.state) ? workload.memory?.kv_cache_bytes : null;
+
 export function memoryParts(workload) {
-  const { gpu_bytes: gpu, host_bytes: host, kv_cache_bytes: kv } = workload?.memory ?? {};
+  const { gpu_bytes: gpu, host_bytes: host } = workload?.memory ?? {};
   if (gpu == null || host == null) return null;
-  const cache = kv == null || kv > gpu || isStarting(workload.state) ? null : kv;
-  const found =
-    cache == null
-      ? [["gpuAll", gpu]]
-      : [
-          ["kv", cache],
-          ["gpu", gpu - cache],
-        ];
-  return [...found, ["host", host]]
+  return [["gpuAll", gpu], ["host", host]]
     .filter(([, bytes]) => bytes > 0)
     .map(([part, bytes]) => ({ part, label: PARTS[part][0], about: PARTS[part][1], bytes }));
 }
@@ -182,12 +173,12 @@ export function breakdown(pool, status, profiles) {
     const first = [...clip(running), ...clip(reserved)];
     const later = clip(loading);
     const other = take(left);
-    const system = group("other", "other", "System", [
+    const system = group("other", "other", "Unattributed", [
       {
         key: "other",
         tone: "other",
-        label: "System and other programs",
-        about: "The operating system and programs that ballastd did not start.",
+        label: "System and unattributed usage",
+        about: "Memory in use outside measured workloads and reservations. This can include the OS, other apps and containers outside a launcher’s scope.",
         bytes: other,
       },
     ]);
@@ -229,7 +220,12 @@ export function breakdown(pool, status, profiles) {
       "Declared by running workloads and not used yet. It stays theirs.",
       promised - arriving,
     ),
-    cut("held", "Held by reservations", "Reserved for a program and not used yet.", held),
+    cut(
+      "held",
+      "Held by reservations",
+      "Reserved bytes still held after subtracting verified usage. Unmeasured reservations count in full.",
+      held,
+    ),
     cut(
       "floor",
       "Safety floor",
@@ -434,7 +430,7 @@ function equation(found) {
     term("freenow", "free", found.available),
     found.arriving > 0 ? term("loading", "still to load", found.arriving, "−") : null,
     found.promised > 0 ? term("promised", "promised", found.promised, "−") : null,
-    found.held > 0 ? term("held", "reserved", found.held, "−") : null,
+    found.held > 0 ? term("held", "outstanding", found.held, "−") : null,
     term("floor", "safety floor", found.floor, "−"),
     found.room == null
       ? null
@@ -477,8 +473,8 @@ function explanation(pool, found) {
   );
 }
 
-function legend(pool, found) {
-  const row = (id, tone, hue, name, bytes, parts = null) =>
+function legend(pool, found, reservations) {
+  const row = (id, tone, hue, name, bytes, parts = null, notes = []) =>
     h(
       "tr",
       {
@@ -491,9 +487,9 @@ function legend(pool, found) {
         "th",
         { scope: "row", role: "rowheader" },
         h("span", { class: "swatch", "data-tone": tone, "data-hue": hue ?? null }),
-        h("span", null, name),
+        h("button", { type: "button", class: "mem-open", title: "Show details" }, name),
       ),
-      h("td", { class: "num", role: "cell" }, amount(tone, bytes)),
+      h("td", { class: "num", role: "cell" }, bytes == null ? "Unknown" : amount(tone, bytes)),
       h(
         "td",
         { role: "cell", class: "mem-parts" },
@@ -505,6 +501,7 @@ function legend(pool, found) {
             `${each.label} ${gib(sizeOf(each))}`,
           ),
         ),
+        notes.map((note) => h("span", null, note)),
       ),
     );
   const rows = found.groups.flatMap((group) => {
@@ -514,15 +511,34 @@ function legend(pool, found) {
         .map((each) => row(`free/${each.key}`, each.tone, null, each.label, sizeOf(each)));
     }
     const [first] = group.segments;
-    const named = group.kind === "workload" || group.kind === "reservation";
+    if (group.kind === "reservation") return [];
+    const named = group.kind === "workload";
     const name = named ? group.name : first.label;
     const bytes = group.segments.reduce((sum, each) => sum + sizeOf(each), 0);
     const parts =
       group.kind === "workload" && first.part !== "all"
         ? group.segments.filter(({ bytes }) => bytes > 0)
         : null;
-    return [row(group.key, first.tone, group.hue, name, bytes, parts)];
+    const kv = parts?.some((part) => part.part === "gpuAll") ? kvSetting(group.workload) : null;
+    const notes = kv == null ? [] : [`${kvLabel} ${gib(kv)}`];
+    return [row(group.key, first.tone, group.hue, name, bytes, parts, notes)];
   });
+  for (const entry of reservations) {
+    if (entry.pool !== pool) continue;
+    const measured = entry.usage_bytes == null ? "unknown" : gib(entry.usage_bytes);
+    const debt = entry.debt_bytes == null ? "unknown" : gib(entry.debt_bytes);
+    rows.push(
+      row(
+        `r:${entry.reservation_id}`,
+        "held",
+        null,
+        entry.label || holder(entry.owner).name,
+        entry.usage_bytes,
+        null,
+        [`Reserved ${gib(entry.bytes)}`, `Measured ${measured}`, `Outstanding ${debt}`],
+      ),
+    );
+  }
   if (found.cache) {
     rows.push(row("cache", "cache", null, "File cache, part of free", found.cache));
   }
@@ -601,7 +617,7 @@ function why(pool, status, level, found) {
       .join(" and ");
     const other = pool.other_used_bytes;
     return `${facts || "More is promised than is free"}, but only ${gibAvailable(found.available)} is free.${
-      other ? ` Other programs use ${gib(other)}.` : ""
+      other ? ` ${gib(other)} is unattributed.` : ""
     }`;
   }
   if (level === "over") return "More memory is promised than there is free.";
@@ -674,7 +690,11 @@ function technical(pool) {
         "Before reservations",
         gibAvailable,
       ),
-      figure("Reservation debt", pool.reservation_debt_bytes, "Held: reserved, not used yet"),
+      figure(
+        "Reservation debt",
+        pool.reservation_debt_bytes,
+        "Amount still held after deducting verified usage",
+      ),
       figure("Admission bound", pool.admissible_bytes, "Largest start that fits now", gibAvailable),
       figure("Safety floor", pool.floor_bytes, "Never given to a workload"),
     ),
@@ -704,7 +724,7 @@ export function poolCard(pool, status, profiles, { title, age, old, later, chart
     banner(pool, status, level, found, later),
     found && bar(pool.pool, found),
     found && explanation(pool.pool, found),
-    found && legend(pool.pool, found),
+    found && legend(pool.pool, found, status.reservations),
     chart,
     technical(pool),
   );
@@ -758,6 +778,7 @@ export function splitBar(workload, charge, hue) {
   if (!parts) return null;
   const used = parts.reduce((sum, each) => sum + each.bytes, 0);
   const spare = Math.max(0, charge - used);
+  const kv = kvSetting(workload);
   return h(
     "div",
     { class: "split", "data-key": "split" },
@@ -797,6 +818,14 @@ export function splitBar(workload, charge, hue) {
           h("span", { class: "num" }, gib(each.bytes)),
         ),
       ),
+      kv == null
+        ? null
+        : h(
+            "li",
+            { "data-key": "kv-setting" },
+            h("span", { class: "soft" }, kvLabel),
+            h("span", { class: "num" }, gib(kv)),
+          ),
       h(
         "li",
         { class: "declared", "data-key": "declared" },
@@ -809,8 +838,6 @@ export function splitBar(workload, charge, hue) {
 }
 
 const SHORT = {
-  kv: "KV cache (as configured)",
-  gpu: "Model and runtime",
   gpuAll: "GPU",
   host: "Host",
 };

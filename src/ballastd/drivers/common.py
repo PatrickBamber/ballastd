@@ -58,14 +58,18 @@ class Runtime:
         self.runner = runner
         self.probe = probe or CgroupV2Probe()
 
-    def call(self, *argv: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
-        """Run ``argv`` (no shell) and return the completed process, whatever its exit code."""
+    def call(
+        self, *argv: str, timeout: float | None = None, errors: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run ``argv`` (no shell) and return the completed process, whatever its exit code.
+        ``errors``: what to do with output that is not text, as for ``bytes.decode``."""
         validate_argv(argv)
         with operation(argv[0]):
             return self.runner(
                 list(argv),
                 capture_output=True,
                 text=True,
+                errors=errors,
                 timeout=self.timeout if timeout is None else timeout,
                 check=False,
             )

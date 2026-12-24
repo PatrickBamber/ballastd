@@ -19,17 +19,21 @@ __all__ = [
     "AdvisedPool",
     "AdvisedWorkload",
     "Level",
+    "SeenCache",
     "advise",
     "pool_level",
+    "suggested_cache",
     "suggested_charge",
     "worst_level",
 ]
 
 Level = Literal["roomy", "low", "settling", "over", "unknown"]
-AdviceKind = Literal["oversized", "undersized", "settling", "cache", "floor", "over"]
+AdviceKind = Literal["oversized", "undersized", "settling", "cache", "floor", "over", "kv_cache"]
 
 _GIB: Final = 2**30
 _OBSERVED_S: Final = 600.0
+_CACHE_WATCHED_S: Final = 24 * 3600.0
+_CACHE_BUSY_READINGS: Final = 100
 _CACHE_WORTH_SAYING: Final = _GIB
 _ABOVE_WORTH_SAYING: Final = _GIB // 10
 _SEVERITY: Final[tuple[Level, ...]] = ("roomy", "unknown", "settling", "low", "over")
@@ -69,6 +73,27 @@ class AdvisedPool:
 
 
 @dataclass(frozen=True, slots=True)
+class SeenCache:
+    """The KV cache of a vLLM server, over all the time it was watched at this size."""
+
+    size: int
+    conversation: int
+    peak: int
+    watched_s: float
+    busy_readings: int
+    least: int
+    """What the blocks for ``max_requests`` take. With less, some models do not start."""
+    max_requests: int
+
+
+def suggested_cache(seen: SeenCache) -> int:
+    """Twice the most that was seen, and room for one and a quarter of the longest
+    conversation, and never less than a start needs, rounded up to a whole GiB."""
+    needed = max(2 * seen.peak, seen.conversation * 5 // 4, seen.least * 9 // 8)
+    return -(-needed // _GIB) * _GIB
+
+
+@dataclass(frozen=True, slots=True)
 class AdvisedWorkload:
     workload_id: str
     spec_name: str
@@ -84,6 +109,7 @@ class AdvisedWorkload:
     fully_measured: bool = False
     """``peak`` misses nothing, so a smaller charge can be justified by it."""
     typical_start_s: float | None = None
+    cache: SeenCache | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +136,7 @@ def advise(
         *(a for w in workloads for a in _undersized(w)),
         *(_settling(w) for w in workloads if w.starting),
         *(a for w in workloads for a in _oversized(w)),
+        *(a for w in workloads for a in _kv_cache(w)),
         *(_floor(p) for p in pools if p.level in ("low", "over", "settling") and p.headroom.floor),
         *(_cache(p) for p in pools if (p.cache or 0) >= _CACHE_WORTH_SAYING),
     )
@@ -131,12 +158,17 @@ def _over(pool: AdvisedPool) -> Advice:
     ph = pool.headroom
     assert ph.headroom is not None  # noqa: S101 - "over" is an observed pool
     assert ph.observed_available is not None  # noqa: S101
-    promised = ph.debt + ph.reservation_debt - ph.release_credit
+    promises = []
+    if ph.debt > ph.release_credit:
+        promises.append(f"{_size(ph.debt - ph.release_credit)} GiB is still promised to workloads")
+    if ph.reservation_debt:
+        promises.append(f"{_size(ph.reservation_debt)} GiB is held by reservations")
+    available = ph.observed_available + max(0, ph.release_credit - ph.debt)
     return Advice(
         "over",
-        f"{_size(-ph.headroom)} GiB too little {_memory(pool)}: {_size(promised)} GiB is still "
-        f"promised to workloads, but only {_size(ph.observed_available)} GiB is free. Other "
-        f"programs use {_size(ph.other_used or 0)} GiB",
+        f"{_size(-ph.headroom)} GiB too little {_memory(pool)}: {' and '.join(promises)}, "
+        f"but only {_size(available)} GiB is free. "
+        f"{_size(ph.other_used or 0)} GiB is unattributed",
         pool=ph.pool_id,
         bytes=-ph.headroom,
     )
@@ -200,6 +232,31 @@ def _settling(workload: AdvisedWorkload) -> Advice:
         workload.spec_name,
         pool,
         left,
+    )
+
+
+def _kv_cache(workload: AdvisedWorkload) -> Iterable[Advice]:
+    seen = workload.cache
+    if seen is None or not workload.running:
+        return
+    if seen.watched_s < _CACHE_WATCHED_S or seen.busy_readings < _CACHE_BUSY_READINGS:
+        return
+    fits = suggested_cache(seen)
+    if seen.size - fits < _GIB:
+        return
+    yield Advice(
+        "kv_cache",
+        f"{workload.spec_name} sets {_size(seen.size)} GiB aside for its KV cache. The most seen "
+        f"in use was {seen.peak / _GIB:.2f} GiB, in readings over "
+        f"{seen.watched_s / 3600:.0f} hours. "
+        f"{_size(fits)} GiB leaves room for twice that and for one conversation of full length, "
+        "but fewer long ones at once and less reuse of earlier prompts. Set "
+        f"--kv-cache-memory-bytes {fits // _GIB}G; it applies at the next start, "
+        f"which needs --max-num-seqs to be at most {seen.max_requests}",
+        workload.workload_id,
+        workload.spec_name,
+        bytes=seen.size,
+        suggested_bytes=fits,
     )
 
 

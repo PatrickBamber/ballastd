@@ -1,8 +1,8 @@
 import { replay, sparkline } from "./charts.js";
 import { capitalize, duration, gib, h } from "./dom.js";
-import { hueOf, splitBar } from "./memory.js";
-import { chip } from "./owners.js";
-import { progress, startRing, startWords } from "./starting.js";
+import { breakdown, hueOf, splitBar } from "./memory.js";
+import { chip, holder } from "./owners.js";
+import { isStarting, progress, readinessText, startRing, startWords } from "./starting.js";
 import { badge, endingText, rate, reasonText, sources, useLine } from "./visual.js";
 
 const EVENTS = {
@@ -299,7 +299,7 @@ export function detailView(
         running == null ? null : `running for ${duration(running + later)}`,
         ending ? `ended ${endingText(ending)}` : null,
         Object.keys(charges).length ? `in ${sources(charges, status.pools)}` : null,
-        workload?.readiness,
+        readinessText(workload),
       ]
         .filter(Boolean)
         .join(", "),
@@ -333,4 +333,172 @@ export function detailView(
       profilePart(profile),
     ),
   ].filter(Boolean);
+}
+
+export function partOf({ status }, segment) {
+  const pool = status.pools.find((each) => segment.startsWith(`${each.pool}/`));
+  if (!pool) return null;
+  const [first, second] = segment.slice(pool.pool.length + 1).split("/");
+  const id = first.slice(2);
+  if (first.startsWith("w:")) return { pool: pool.pool, kind: "workload", id };
+  if (first.startsWith("r:")) return { pool: pool.pool, kind: "reservation", id };
+  return { pool: pool.pool, kind: first === "free" ? second : first };
+}
+
+const track = (bytes, whole, label) =>
+  bytes == null || !whole
+    ? null
+    : h(
+        "div",
+        { class: "track", role: "img", "aria-label": label },
+        h("div", { class: "fill", "data-fill": Math.min(100, (100 * bytes) / whole) }),
+      );
+
+function reservationPart(entry, { later, who, release }) {
+  const left = entry.expires_in_s == null ? null : Math.max(0, entry.expires_in_s - later);
+  const over = entry.usage_bytes == null ? 0 : entry.usage_bytes - entry.bytes;
+  const measured = {
+    cgroup: /docker|libpod/.test(entry.cgroup ?? "") ? "Its container" : "Its group of processes",
+    pid: `Process ${entry.pid}`,
+  };
+  return [
+    h(
+      "p",
+      { class: "what", "data-key": "what" },
+      "A program outside ballastd asked for this memory to be kept for it. " +
+        "ballastd counts it, but did not start the program and cannot stop it.",
+    ),
+    section(
+      "memory",
+      "Memory",
+      h(
+        "dl",
+        { class: "figures" },
+        figure("Reserved", gib(entry.bytes)),
+        figure("In use now", entry.usage_bytes == null ? "Not measured" : gib(entry.usage_bytes)),
+        figure("Still held", entry.debt_bytes == null ? null : gib(entry.debt_bytes)),
+      ),
+      track(entry.usage_bytes, entry.bytes, `${gib(entry.usage_bytes ?? 0)} of ${gib(entry.bytes)}`),
+      over > 0
+        ? h("p", { class: "note", "data-key": "over" }, `It uses ${gib(over)} more than it reserved.`)
+        : null,
+    ),
+    section(
+      "about",
+      "About",
+      facts([
+        ["Held by", chip(entry.owner, who)],
+        ["Measured from", measured[entry.attribution] ?? "Nothing, so it is held in full"],
+        ["Ends", left == null ? "When released" : `in ${duration(left)}, unless renewed`],
+        ["Reservation", entry.reservation_id],
+      ]),
+    ),
+    h("div", { class: "actions", "data-key": "actions" }, release(entry)),
+  ];
+}
+
+const MEANING = {
+  other:
+    "What is left after everything ballastd can measure: the operating system, the desktop, other programs, and containers " +
+    "that nobody told ballastd about. To name a program here, start it with ballast reserve.",
+  used: "This daemon does not report which programs use it.",
+  floor: "No workload or reservation gets this memory. It is the floor_bytes setting of the pool.",
+  cache: "It is not lost: programs get it as soon as they need it. A model loads faster from it.",
+  promised:
+    "Each of these may still grow to the size it declared. If one stays far below that for long, " +
+    "a smaller declared size gives the difference back.",
+  held: "Each of these set memory aside and does not use all of it yet, or cannot be measured.",
+  room: "A bigger workload can still start if idle ones may be stopped to make space for it.",
+  short: "New work has to wait, or something has to stop, until this is gone.",
+  loading: "It counts as taken from the start, so that nothing else takes it meanwhile.",
+};
+
+const plain = (rows) =>
+  rows.map(([key, name, bytes, open]) =>
+    h(
+      "li",
+      { "data-key": key },
+      open
+        ? h("button", { type: "button", "data-open": name, "data-workload": open }, name)
+        : h("span", null, name),
+      bytes == null ? null : h("span", { class: "num" }, gib(bytes)),
+    ),
+  );
+
+function contributors(kind, pool, status) {
+  const inside = ({ charges }) => Object.keys(charges).some((each) => pool.domains.includes(each));
+  const whole = ({ charges }) => Object.keys(charges).every((each) => pool.domains.includes(each));
+  const workloads = (wanted) =>
+    status.workloads
+      .filter((each) => inside(each) && wanted(each) && each.outstanding_bytes !== 0)
+      .map((each) => [
+        `w:${each.workload_id}`,
+        each.spec_name,
+        whole(each) ? each.outstanding_bytes : null,
+        each.workload_id,
+      ]);
+  if (kind === "loading") return workloads((each) => isStarting(each.state));
+  if (kind === "promised") return workloads((each) => !isStarting(each.state));
+  if (kind !== "held") return [];
+  return status.reservations
+    .filter((each) => each.pool === pool.pool && each.debt_bytes !== 0)
+    .map((each) => [
+      `r:${each.reservation_id}`,
+      each.label || holder(each.owner).name,
+      each.debt_bytes,
+    ]);
+}
+
+export function partView({ status, profiles }, part, context) {
+  const gone = (title) => ({
+    title,
+    body: [h("p", { class: "soft", "data-key": "gone" }, "Nothing here any more.")],
+  });
+  if (part.kind === "reservation") {
+    const entry = status.reservations.find((each) => each.reservation_id === part.id);
+    if (!entry) return gone("Reservation");
+    return {
+      title: entry.label || holder(entry.owner).name,
+      body: reservationPart(entry, context),
+    };
+  }
+  const pool = status.pools.find((each) => each.pool === part.pool);
+  const found = pool && breakdown(pool, status, profiles);
+  if (!found) return gone("Memory");
+  const segment =
+    part.kind === "cache"
+      ? found.cache && {
+          label: "File cache",
+          about: "Files kept in memory to read them faster. It already counts as free.",
+          bytes: found.cache,
+        }
+      : found.groups
+          .filter(({ kind }) => kind !== "workload" && kind !== "reservation")
+          .flatMap(({ segments }) => segments)
+          .find(({ key }) => key === part.kind);
+  if (!segment) return gone("Memory");
+  const bytes = segment.full ?? segment.bytes;
+  const rows = contributors(part.kind, pool, status);
+  return {
+    title: segment.label,
+    body: [
+      h("p", { class: "what", "data-key": "what" }, segment.about),
+      section(
+        "memory",
+        "Memory",
+        h(
+          "dl",
+          { class: "figures" },
+          figure("Size", gib(bytes)),
+          figure("Share of the pool", `${Math.round((100 * bytes) / found.size)}%`),
+          figure("Pool", `${pool.pool}, ${gib(found.size)}`),
+        ),
+        track(bytes, found.size, `${gib(bytes)} of ${gib(found.size)}`),
+      ),
+      rows.length
+        ? section("who", "Made of", h("ul", { class: "part-list" }, plain(rows)))
+        : null,
+      h("p", { class: "note", "data-key": "meaning" }, MEANING[part.kind]),
+    ].filter(Boolean),
+  };
 }

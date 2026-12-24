@@ -97,7 +97,7 @@ from dataclasses import dataclass, field
 from typing import Literal, TypeVar
 
 from ballastd.audit import AuditEvent, AuditValue, audit
-from ballastd.drivers.protocol import Driver, Finalizer, ScopeOwner
+from ballastd.drivers.protocol import Driver, Finalizer, OutputReader, ScopeOwner
 from ballastd.errors import (
     BallastError,
     GateClosed,
@@ -124,6 +124,7 @@ from ballastd.lease import (
 )
 from ballastd.ledger import ChargeLedger, LedgerEntry, PoolHeadroom, ProbeSweep
 from ballastd.lifecycle import LAUNCHED_STATES, WorkloadState
+from ballastd.metrics import vllm_memory_share
 from ballastd.orchestrator.attribution import (
     AttributedHold,
     Claim,
@@ -158,7 +159,7 @@ from ballastd.readiness import ProbeOutcome, run_probe
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.reservation import is_expired as reservation_expired
 from ballastd.store.sqlite import StateStore, WorkloadRecord
-from ballastd.topology import DomainId, PoolId, Topology
+from ballastd.topology import DomainId, DomainKind, PoolId, Topology
 from ballastd.workload import WorkloadSpec
 
 __all__ = [
@@ -424,6 +425,9 @@ class Orchestrator:
         self._new_id = new_id
         self._scopes = driver if isinstance(driver, ScopeOwner) else None
         self._finalizer = driver if isinstance(driver, Finalizer) else None
+        self._output = driver if isinstance(driver, OutputReader) else None
+        self.keep_output: Callable[[str, str], str] | None = None
+        """Stores what a failed start printed: profile and text -> where it is."""
         self._last_ns = 0
         self._last_sweep_at: float | None = None
         self._last_sweep_error: str | None = None
@@ -613,6 +617,35 @@ class Orchestrator:
         """Dry run: what admitting ``spec_name`` now would evict. Mutates nothing."""
         spec = self.spec(spec_name)
         return plan_eviction(self._ledger, spec.charges, self._victim_candidates())
+
+    def startup_warning(self, spec: WorkloadSpec, victims: Iterable[str] = ()) -> str | None:
+        """vLLM's own demand on free memory, if less will be free. Never refuses a start: not
+        every version of vLLM checks this."""
+        share = vllm_memory_share(spec.launch.argv)
+        topology = self._ledger.topology
+        devices = {d.id for d in topology.domains if d.kind is DomainKind.DEVICE}
+        pools = {topology.pool_of(domain) for domain in spec.charges if domain in devices}
+        if share is None or len(pools) != 1:
+            return None
+        (pool,) = pools
+        figures = self._ledger.headroom()[pool]
+        if figures.observed_available is None:
+            return None
+        freed = sum(
+            used
+            for wid in victims
+            for domain, used in self._ledger.entry(wid).usage.items()
+            if topology.pool_of(domain) == pool
+        )
+        needed, free = round(share * figures.capacity), figures.observed_available + freed
+        if needed <= free:
+            return None
+        return (
+            f"vLLM is told to use {share:.0%} of the memory (--gpu-memory-utilization), so it may "
+            f"stop unless {needed / 2**30:.1f} GiB is free at the start. About "
+            f"{free / 2**30:.1f} GiB will be. A share of {int(100 * free / figures.capacity)}% or "
+            "less avoids that"
+        )
 
     # -- critical sections ---------------------------------------------------------------
 
@@ -1498,6 +1531,7 @@ class Orchestrator:
         return None if record is None else self._specs.get(record.spec_name)
 
     async def _launch_phase(self, wid: str, spec: WorkloadSpec, lease: Lease) -> None:
+        warning = self.startup_warning(spec)
         try:
             try:
                 process = await asyncio.to_thread(self._driver.launch, wid, spec.launch)
@@ -1525,7 +1559,9 @@ class Orchestrator:
                 self._audit_workload("workload.start_failed", wid, reason=why, pid=process.pid)
                 await self._abort_unbound(wid, process)
                 raise StartFailed(f"{wid}: {why}") from exc
-            await self._ready_phase(wid, lease.lease_id, process, spec.startup_timeout_s)
+            await self._ready_phase(
+                wid, lease.lease_id, process, spec.startup_timeout_s, warning=warning
+            )
         finally:
             self._inflight.discard(wid)
             self._notify()
@@ -1538,6 +1574,7 @@ class Orchestrator:
         timeout_s: float,
         *,
         timed: bool = True,
+        warning: str | None = None,
     ) -> None:
         """Formal ``FinishStart`` once ready; otherwise stop with verified release and raise.
 
@@ -1575,6 +1612,8 @@ class Orchestrator:
         if interrupt == "expired":
             why = "lease expired before the workload became ready"
             self._audit_lease_expired(lease_id, wid, "expired_while_starting")
+        elif warning is not None:
+            why = f"{why}. A likely cause: {warning}"
         self._audit_workload("workload.start_failed", wid, reason=why, pid=process.pid)
         self.mark_stopping(wid, reason="lease_expired" if interrupt else "start_failed")
         await self.stop_workload(wid, _S.STOPPED if interrupt else _S.FAILED)
@@ -1788,13 +1827,31 @@ class Orchestrator:
             # first: a workload without a probe is ready as soon as it is alive.
             step = await self._check_once(process, readiness, deadline, detail, timeout_s)
             if isinstance(step, _ReadyResult):
-                return step
+                if step.ready:
+                    return step
+                where = await self._kept_output(wid, process)
+                late = self._ready_interrupt(wid, lease_id)
+                return _ReadyResult(False, step.detail + where, late)
             detail, wait = step
             if self._probing.get(wid) != detail:
                 log.debug("readiness %s: %s", wid, detail)
             self._probing[wid] = detail
             if (interrupt := await self._pause(wid, lease_id, wait)) is not None:
                 return _ReadyResult(False, detail, interrupt)
+
+    async def _kept_output(self, wid: str, process: ProcessIdentity) -> str:
+        """Best effort: its output goes to a private file only, as it can hold secrets."""
+        record = self._store.get_workload(wid)
+        if self._output is None or self.keep_output is None or record is None:
+            return ""
+        try:
+            text = await asyncio.to_thread(self._output.output, process)
+            if not text:
+                return ""
+            return f". Its last output is in {self.keep_output(record.spec_name, text)}"
+        except (BallastError, OSError) as exc:
+            log.warning("keeping the output of %s failed: %s", wid, exc)
+            return ""
 
     async def _check_once(  # noqa: PLR0911 - one return per outcome
         self,
@@ -1824,7 +1881,9 @@ class Orchestrator:
         except (BallastError, OSError) as exc:
             return f"liveness check failed: {exc}", min(self.config.poll_interval_s, left())
         if not alive:
-            return _ReadyResult(False, f"process exited before becoming ready ({detail})")
+            return _ReadyResult(
+                False, f"process exited before becoming ready. Last check before that: {detail}"
+            )
         if readiness is None:
             return _ReadyResult(True, "alive") if loop.time() <= deadline else timed_out(detail)
         attempt, pause = readiness

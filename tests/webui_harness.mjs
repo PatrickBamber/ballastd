@@ -603,6 +603,11 @@ const steps = {
   },
   press,
   click: answer,
+  async autoMode(mode) {
+    const buttons = $("auto-optimise").descendants();
+    $("auto-optimise").emit("click", buttons.find((each) => each.dataset.key === `auto-${mode}`));
+    await settle();
+  },
   async open([area, key, how = "click"]) {
     const card = $(area)
       .descendants()

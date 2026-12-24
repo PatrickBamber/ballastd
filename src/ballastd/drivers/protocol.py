@@ -97,6 +97,15 @@ class ScopeOwner(Protocol):
 
 
 @runtime_checkable
+class OutputReader(Protocol):
+    """Optional capability: what a workload printed, while its resources still exist."""
+
+    def output(self, process: ProcessIdentity) -> str | None:
+        """The last lines, or ``None`` if this driver does not hold them."""
+        ...
+
+
+@runtime_checkable
 class Finalizer(Protocol):
     """Optional capability: release per-workload driver resources after verified release."""
 

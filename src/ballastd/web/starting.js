@@ -39,6 +39,16 @@ export function progress(workload, later = 0) {
   };
 }
 
+const SILENT = /Connection(Reset|Refused|Aborted)Error|RemoteDisconnected|TimeoutError|timed out/;
+
+export function readinessText(workload) {
+  const detail = workload?.readiness;
+  if (!detail) return null;
+  return isStarting(workload.state) && SILENT.test(detail)
+    ? "its server does not answer yet, which is normal while it loads"
+    : detail;
+}
+
 const clock = (seconds) => {
   const s = Math.floor(seconds);
   return s < 3600 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : duration(s);
