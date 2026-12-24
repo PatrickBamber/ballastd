@@ -2,17 +2,15 @@
 
 Every route needs the control scope and is about this machine alone. None is in
 :mod:`ballastd.link_scope`, so no linked machine can reach them: a dashboard is let in only
-by somebody who may control the machine that it is to see.
+by somebody who may control the machine that it is to see. What another machine may say over
+a link (an offer, an introduction, the end of the link) is handled in :mod:`ballastd.links`.
 """
 
 from __future__ import annotations
 
 import importlib.util
-import socket
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
-from ipaddress import IPv4Address
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Request
@@ -20,15 +18,28 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, Field, StringConstraints
 
-from ballastd.link_store import Access, Address, LinkError, Strict, owner_of
-from ballastd.links import Invitation, LinkDown, Links, why_not_connected
+from ballastd.link_store import (
+    Access,
+    Address,
+    LinkError,
+    Preference,
+    Proposal,
+    State,
+    Strict,
+    owner_of,
+)
+from ballastd.links import (
+    DEFAULT_LINK_PORT,
+    Invitation,
+    LinkDown,
+    Links,
+    own_addresses,
+    why_not_connected,
+)
 
 __all__ = ["DEFAULT_LINK_PORT", "own_addresses", "register_machines"]
 
-DEFAULT_LINK_PORT = 7435
 _NO_STORE = {"Cache-Control": "no-store"}
-_ELSEWHERE = ("192.0.2.1", str(IPv4Address(0x64646464)))
-"""Some address of the internet, and the one of Tailscale's own name server."""
 
 
 def _printable(name: str) -> str:
@@ -43,33 +54,40 @@ _Name = Annotated[
     AfterValidator(_printable),
 ]
 _FingerprintPath = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
+_ProposalPath = Annotated[str, Field(pattern="^p-[a-f0-9]{16}$")]
+_Machine = Annotated[str, Field(pattern="^([a-f0-9]{64}|local)$")]
 
 
 class _Connect(Strict):
     invitation: str = Field(min_length=1, max_length=2048)
     name: _Name
     replace: bool = False
+    share_back: Access | None = None
+    address: Address | None = None
+    """Where the target reaches this machine, if nothing listens here yet."""
 
 
 class _Approve(Strict):
     access: Access
 
 
-def own_addresses() -> list[str]:
-    """Addresses at which another machine may reach this one, the likeliest first.
+class _ShareBack(Strict):
+    access: Access
+    address: Address | None = None
 
-    Connecting a UDP socket sends nothing: the system only says which address it would use,
-    towards the internet and towards a Tailscale network.
-    """
-    found: list[str] = []
-    for there in _ELSEWHERE:
-        with suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.connect((there, 9))
-            found.append(probe.getsockname()[0])
-    with suppress(OSError):
-        named = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
-        found += [str(info[4][0]) for info in named]
-    return [a for a in dict.fromkeys(found) if not a.startswith("127.")]
+
+class _Preference(Strict):
+    machine: _Machine
+    preference: Preference
+
+
+class _Introduce(Strict):
+    a: _FingerprintPath
+    b: _FingerprintPath
+
+
+class _Decision(Strict):
+    access: Access | None = None
 
 
 def _error(status: int, code: str, message: str) -> JSONResponse:
@@ -95,6 +113,11 @@ class _Machines:
         links, now = self.links, time.time()
         state = links.store.read()
         listener = state.listener
+        matching = {g.machine: key for key, g in state.grants.items() if g.access and g.machine}
+        introducible = [
+            {"a": a, "b": b, "a_name": state.peers[a].name, "b_name": state.peers[b].name}
+            for a, b in links.introducible(state)
+        ]
         return {
             "enabled": True,
             "name": links.name,
@@ -114,6 +137,8 @@ class _Machines:
                     "access": grant.access,
                     "expires_in_s": None if grant.access else grant.expires - now,
                     "seen_s": now - links.heard[key] if key in links.heard else None,
+                    "machine": grant.machine,
+                    "introduced_by": grant.introduced_by or None,
                 }
                 for key, grant in state.grants.items()
                 if grant.access or now < grant.expires
@@ -127,9 +152,19 @@ class _Machines:
                     "dashboard_fingerprint": peer.identity,
                     "known": key in links.trouble,
                     "trouble": links.trouble.get(key),
+                    "two_way": state.two_way(key),
+                    "offer": _offer(state, key),
+                    "routes": links.routes(key, peer),
+                    "dashboard": matching.get(key),
                 }
                 for key, peer in state.peers.items()
             ],
+            "proposals": [
+                _proposal(key, found, now)
+                for key, found in state.current().items()
+                if found.state != "refused"
+            ],
+            "introducible": introducible,
         }
 
     async def invite(self, address: Address) -> dict[str, Any]:
@@ -137,19 +172,7 @@ class _Machines:
         others reach may be a proxy in front of it."""
         self.require_guarded()
         links = self.links
-        before = links.store.read().listener
-        if links.server is None and not (before and await links.reopen()):
-            await run_in_threadpool(links.listen, address)
-        if links.server is None and not await links.reopen():
-            with links.store.edit() as state:
-                made = state.listener
-                state.listener = before
-            if before is None and made is not None:
-                links.store.forget_key(made.identity)
-            raise LinkError(
-                f"cannot listen on {address.host} port {address.port}: is that an address of this "
-                "machine, and is the port free?"
-            )
+        await links.ensure_listener(address)
         invitation = await run_in_threadpool(links.invite, address)
         return {
             "invitation": invitation.text(),
@@ -159,9 +182,17 @@ class _Machines:
 
     async def connect(self, body: _Connect) -> dict[str, Any]:
         found = Invitation.parse(body.invitation)
+        if body.share_back is not None:
+            self.require_guarded()
+            await self.links.ensure_listener(body.address)
         try:
             identity = await self.links.connect(
-                found, found.fingerprint, body.name, found.code, replace=body.replace
+                found,
+                found.fingerprint,
+                body.name,
+                found.code,
+                replace=body.replace,
+                share_back=body.share_back,
             )
         except (LinkDown, TimeoutError, EOFError) as exc:
             raise LinkError(why_not_connected(exc, found)) from None
@@ -170,6 +201,27 @@ class _Machines:
             "dashboard_fingerprint": identity,
             "expires_in_s": 300,
         }
+
+
+def _offer(state: State, machine: str) -> str:
+    """How far the way back is."""
+    if state.two_way(machine):
+        return "done"
+    found = state.peers[machine].offer
+    return "none" if found == "done" else found
+
+
+def _proposal(key: str, found: Proposal, now: float) -> dict[str, Any]:
+    return {
+        "id": key,
+        "kind": found.kind,
+        "from_name": found.from_name,
+        "name": found.name,
+        "fingerprint": found.machine,
+        "access": found.access,
+        "expires_in_s": found.expires - now,
+        "state": found.state,
+    }
 
 
 def register_machines(
@@ -222,6 +274,38 @@ def register_machines(
     async def disconnect(fingerprint: _FingerprintPath) -> dict[str, str]:
         links.disconnect(fingerprint)
         return {"state": "disconnected"}
+
+    @router.post("/targets/{fingerprint}/share-back")
+    async def share_back(fingerprint: _FingerprintPath, body: _ShareBack) -> dict[str, str]:
+        machines.require_guarded()
+        return {"state": await links.share_back(fingerprint, body.access, body.address)}
+
+    @router.delete("/machines/{fingerprint}")
+    async def unlink(fingerprint: _FingerprintPath) -> dict[str, Any]:
+        told = await links.unlink(fingerprint)
+        return {"state": "unlinked", "told": told, "untied": 0 if told else links.untied()}
+
+    @router.post("/preferences")
+    async def prefer(body: _Preference) -> dict[str, str]:
+        links.set_preference(body.machine, body.preference)
+        return {"state": body.preference}
+
+    @router.post("/introductions")
+    async def introduce(body: _Introduce) -> dict[str, Any]:
+        machines.require_guarded()
+        sent, failed = await links.introduce(body.a, body.b)
+        return {"sent": sent, "failed": failed}
+
+    @router.post("/proposals/{proposal}/approve")
+    async def approve_proposal(proposal: _ProposalPath, body: _Decision) -> dict[str, str]:
+        machines.require_guarded()
+        links.approve_proposal(proposal, body.access)
+        return {"state": "approved"}
+
+    @router.post("/proposals/{proposal}/refuse")
+    async def refuse_proposal(proposal: _ProposalPath) -> dict[str, str]:
+        links.refuse_proposal(proposal)
+        return {"state": "refused"}
 
     @router.post("/dashboards/{fingerprint}/approve")
     async def approve(fingerprint: _FingerprintPath, body: _Approve) -> dict[str, str]:

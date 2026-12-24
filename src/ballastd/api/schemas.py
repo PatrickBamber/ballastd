@@ -24,6 +24,8 @@ from pydantic.types import Strict
 from ballastd.lease import BootId, CgroupPath, Pid, TimerRequest
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
+from ballastd.orchestrator.advice import AdviceKind, Level
+from ballastd.orchestrator.optimise import KeptCode
 from ballastd.readiness import ReadinessProbe
 from ballastd.reservation import (
     DEFAULT_RESERVATION_TTL_S,
@@ -307,6 +309,20 @@ class UseView(StrictModel):
     """Why it is not known, or why it may not be stopped although it is idle."""
 
 
+Age = Annotated[float, Strict(), Field(ge=0)]
+
+
+class MemorySplitView(StrictModel):
+    """Where a workload's memory is, for people (``None``: not known)."""
+
+    gpu_bytes: ByteCount | None = None
+    """What the GPU driver reports for its processes."""
+    host_bytes: ByteCount | None = None
+    """The working set of its cgroup."""
+    kv_cache_bytes: ByteCount | None = None
+    """What its launch arguments reserve for the KV cache."""
+
+
 class WorkloadSummary(StrictModel):
     workload_id: Identifier
     spec_name: Identifier
@@ -321,9 +337,11 @@ class WorkloadSummary(StrictModel):
     """Active workloads whose profile names this one in ``depends_on``."""
     use: UseView | None = None
     """Only while it runs."""
-
-
-Age = Annotated[float, Strict(), Field(ge=0)]
+    starting_for_s: Age | None = None
+    """Only while ``starting``."""
+    typical_start_s: Age | None = None
+    """Median of the last successful starts of its profile that a readiness probe timed."""
+    memory: MemorySplitView | None = None
 
 
 class MemorySampleView(StrictModel):
@@ -401,10 +419,27 @@ class PoolHeadroomView(StrictModel):
     unattributed_reserved_bytes: ByteCount | None = None
     """The part of ``reserved_bytes`` without a cgroup or PID: always owed in full, so once
     its job allocates, that memory is counted twice."""
+    settling_bytes: ByteCount = 0
+    """The part of ``debt_bytes`` owed by starting workloads."""
+    workload_used_bytes: ByteCount = 0
+    """Measured usage of the workloads."""
+    other_used_bytes: ByteCount | None = None
+    """``capacity - observed_available`` without the measured usage of workloads and
+    reservations, never below 0."""
+    cache_bytes: ByteCount | None = None
+    """File cache the kernel would give back, already part of the available memory
+    (the host pool on Linux only)."""
+    level: Level = "unknown"
 
     @classmethod
     def from_ledger(
-        cls, ph: PoolHeadroom, kind: PoolKind, domains: tuple[str, ...]
+        cls,
+        ph: PoolHeadroom,
+        kind: PoolKind,
+        domains: tuple[str, ...],
+        *,
+        level: Level,
+        cache: int | None,
     ) -> PoolHeadroomView:
         return cls(
             pool=ph.pool_id,
@@ -421,6 +456,11 @@ class PoolHeadroomView(StrictModel):
             reserved_bytes=ph.reserved,
             reservation_debt_bytes=ph.reservation_debt,
             unattributed_reserved_bytes=ph.unattributed,
+            settling_bytes=ph.settling,
+            workload_used_bytes=ph.workload_used,
+            other_used_bytes=ph.other_used,
+            cache_bytes=cache,
+            level=level,
         )
 
 
@@ -473,6 +513,20 @@ class ReclaimView(StrictModel):
 class KeptView(StrictModel):
     workload_id: Identifier
     reason: StrictStr
+    code: KeptCode | None = None
+    """``None`` only from daemons before 0.5.3."""
+
+
+class AdviceView(StrictModel):
+    """Something worth knowing; nothing is changed by it."""
+
+    kind: AdviceKind
+    workload_id: Identifier | None = None
+    spec_name: Identifier | None = None
+    pool: Identifier | None = None
+    bytes: ByteCount | None = None
+    suggested_bytes: ByteCount | None = None
+    reason: StrictStr
 
 
 class OptimisePlanResponse(StrictModel):
@@ -485,6 +539,9 @@ class OptimisePlanResponse(StrictModel):
     frees: FrozenMap[Identifier, ByteCount]
     kept: tuple[KeptView, ...]
     """Every other running workload."""
+    level: Level = "unknown"
+    """The worst level of the pools."""
+    advice: tuple[AdviceView, ...] = ()
 
 
 class OptimiseApplyResponse(StrictModel):
@@ -608,6 +665,8 @@ class StatusResponse(StrictModel):
     """Operating system, kernel release and architecture of the daemon's host."""
     endings: tuple[EndingView, ...] = ()
     """The last one per profile; the daemon forgets them when it restarts."""
+    measurement_problem: StrictStr | None = None
+    """Why the unified-memory GPU usage in the last sweep was incomplete."""
 
 
 class AboutResponse(StrictModel):

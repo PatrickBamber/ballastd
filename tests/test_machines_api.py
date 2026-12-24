@@ -6,7 +6,7 @@ import asyncio
 import base64
 import json
 import socket
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -369,7 +369,10 @@ def test_unknown_machines_are_refused(tmp_path: Path) -> None:
 
 def _link_routes(application: FastAPI) -> list[tuple[str, str]]:
     return [
-        (method.upper(), path.replace("{fingerprint}", "a" * 64))
+        (
+            method.upper(),
+            path.replace("{fingerprint}", "a" * 64).replace("{proposal}", "p-" + "a" * 16),
+        )
         for path, methods in application.openapi()["paths"].items()
         if path.startswith("/links")
         for method in methods
@@ -379,7 +382,7 @@ def _link_routes(application: FastAPI) -> list[tuple[str, str]]:
 def test_every_route_needs_control_and_none_crosses_a_link(tmp_path: Path) -> None:
     application = app(tmp_path / "solo", "One")
     routes = _link_routes(application)
-    assert len(routes) == 8
+    assert len(routes) == 14
     assert [operation(method, path) for method, path in routes] == [None] * len(routes)
 
     async def scenario() -> None:
@@ -395,6 +398,216 @@ def test_every_route_needs_control_and_none_crosses_a_link(tmp_path: Path) -> No
                         method, f"/environments/{target}{path}", {}, token=MUTATE
                     )
                     assert across.status == 404, (method, path, across.data)
+
+    asyncio.run(scenario())
+
+
+async def until(check: Callable[[], Awaitable[bool]]) -> None:
+    async with asyncio.timeout(5):
+        while not await check():
+            await asyncio.sleep(0.02)
+
+
+async def overview(client: AsgiClient, token: str = MUTATE) -> dict[str, Any]:
+    found = await client.request("GET", "/environments", token=token)
+    assert found.status == 200, found.data
+    return dict(found.data)
+
+
+def test_the_dashboard_shares_back_and_shows_how_each_machine_is_doing(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with machines(tmp_path) as m:
+            target, _ = await m.pair(address(), "control")
+            first = await overview(m.there)
+            (dashboard,) = first["inbound"]
+            assert (dashboard["name"], dashboard["access"]) == ("One", "control")
+            body = {"access": "control", "address": address()}
+            path = f"/links/targets/{target}/share-back"
+            assert await m.call(m.here, "POST", path, body, status=200) == {"state": "done"}
+            (link,) = (await m.call(m.here, "GET", "/links", status=200))["targets"]
+            assert (link["two_way"], link["offer"]) == (True, "done")
+            assert link["routes"][0]["kind"] == "loopback"
+            assert link["routes"][0]["address"].startswith("127.0.0.1:")
+            shown = await m.call(m.there, "GET", "/links", status=200)
+            (seen_by,) = shown["dashboards"]
+            (sees,) = shown["targets"]
+            assert seen_by["machine"] == sees["fingerprint"]
+            assert sees["dashboard"] == seen_by["fingerprint"]
+            assert seen_by["introduced_by"] is None
+            assert (shown["proposals"], shown["introducible"]) == ([], [])
+            here = await overview(m.here)
+            local, peer = here["environments"]
+            assert (local["id"], local["direction"], local["state"]) == ("local", "self", "online")
+            assert (local["routes"], local["preference"]) == ([], "normal")
+            assert (peer["direction"], peer["state"], peer["reason"]) == ("both", "online", None)
+            assert peer["last_ok_s"] >= 0
+            assert peer["routes"][0]["state"] == "in_use"
+            assert "address" in peer["routes"][0]
+            assert here["inbound"] == []
+            reader = await overview(m.here, READ)
+            assert {found["access"] for found in reader["environments"]} == {"read"}
+            assert set(reader["environments"][1]["routes"][0]) == {"kind", "state", "latency_ms"}
+            there = await overview(m.there)
+            assert [found["direction"] for found in there["environments"]] == ["self", "both"]
+
+    asyncio.run(scenario())
+
+
+def test_preferences_stay_here_and_rank_the_placement(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with machines(tmp_path) as m:
+            target, _ = await m.pair(address(), "control")
+            for machine, preference in (("local", "less"), (target, "manual")):
+                body = {"machine": machine, "preference": preference}
+                await m.call(m.here, "POST", "/links/preferences", body, status=200)
+            here = await overview(m.here)
+            assert [found["preference"] for found in here["environments"]] == ["less", "manual"]
+            (dashboard,) = (await overview(m.there))["inbound"]
+            assert "preference" not in dashboard
+            refused = await m.call(
+                m.here,
+                "POST",
+                "/links/preferences",
+                {"machine": "b" * 64, "preference": "prefer"},
+                status=409,
+            )
+            assert "unknown machine" in refused["error"]["message"]
+            bad = {"machine": "local", "preference": "never"}
+            await m.call(m.here, "POST", "/links/preferences", bad, status=422)
+            await m.call(m.here, "DELETE", f"/links/machines/{target}", status=200)
+            state = Store(tmp_path / "one" / "links").read()
+            assert state.preferences == {"local": "less"}
+
+    asyncio.run(scenario())
+
+
+def test_a_suggestion_is_approved_and_unlinking_tells_the_other(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with machines(tmp_path) as m:
+            at = address()
+            target, _ = await m.pair(at, "read")
+            invited = await m.invitation(at)
+            listen = address()
+            connected = await m.connect(
+                invited["invitation"], replace=True, share_back="read", address=listen
+            )
+            path = f"/links/dashboards/{connected['dashboard_fingerprint']}/approve"
+            await m.call(m.there, "POST", path, {"access": "read"}, status=200)
+
+            async def proposed() -> bool:
+                await m.see(target)
+                return bool((await m.call(m.there, "GET", "/links", status=200))["proposals"])
+
+            await until(proposed)
+            (found,) = (await m.call(m.there, "GET", "/links", status=200))["proposals"]
+            assert (found["kind"], found["name"], found["access"], found["state"]) == (
+                "offer",
+                "One",
+                "read",
+                "waiting",
+            )
+            assert 0 < found["expires_in_s"] <= 24 * 3600
+            path = f"/links/proposals/{found['id']}"
+            await m.call(m.there, "POST", f"{path}/approve", {}, status=200)
+            back = f"/links/targets/{target}/share-back"
+            done = await m.call(m.here, "POST", back, {"access": "read"}, status=200)
+            assert done == {"state": "done"}
+            await m.call(m.there, "POST", f"{path}/refuse", status=409)
+            (link,) = (await m.call(m.here, "GET", "/links", status=200))["targets"]
+            gone = await m.call(m.here, "DELETE", f"/links/machines/{target}", status=200)
+            assert gone == {"state": "unlinked", "told": True, "untied": 0}
+            shown = await m.call(m.here, "GET", "/links", status=200)
+            assert (shown["targets"], shown["dashboards"]) == ([], [])
+            shown = await m.call(m.there, "GET", "/links", status=200)
+            assert shown["targets"] == []
+            assert [d["machine"] for d in shown["dashboards"]] == [None]
+            assert link["two_way"] is True
+
+    asyncio.run(scenario())
+
+
+def test_without_a_token_the_way_back_cannot_be_opened(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with running(app(tmp_path, "One", AuthConfig())) as here:
+            unknown = "a" * 64
+            for path, body in (
+                (f"/links/targets/{unknown}/share-back", {"access": "control"}),
+                (
+                    "/links/targets",
+                    {
+                        "invitation": _invitation_with(
+                            host="127.0.0.1", port=1, fingerprint=unknown, code="c"
+                        ),
+                        "name": "Two",
+                        "share_back": "read",
+                        "address": address(),
+                    },
+                ),
+                (f"/links/proposals/p-{'a' * 16}/approve", {"access": "control"}),
+                ("/links/introductions", {"a": unknown, "b": "b" * 64}),
+            ):
+                found = await here.request("POST", path, body)
+                assert found.status == 409, (path, found.data)
+                assert "--create-tokens" in found.data["error"]["message"], path
+            assert not (tmp_path / "links").exists()
+
+    asyncio.run(scenario())
+
+
+def test_the_dashboard_introduces_two_machines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ballastd.links._TICK_S", 0.02)
+    monkeypatch.setattr("ballastd.links._BACKOFF_S", 0.02)
+    monkeypatch.setattr("ballastd.links._LONGEST_BACKOFF_S", 0.05)
+
+    async def scenario() -> None:
+        async with (
+            running(app(tmp_path / "one", "One")) as one,
+            running(app(tmp_path / "two", "Two")) as two,
+            running(app(tmp_path / "three", "Three")) as three,
+        ):
+            targets = []
+            for other in (two, three):
+                m = Machines(one, other)
+                target, _ = await m.pair(address(), "control")
+                body = {"access": "control", "address": address()}
+                path = f"/links/targets/{target}/share-back"
+                done = await m.call(one, "POST", path, body, status=200)
+                assert done == {"state": "done"}
+                targets.append(target)
+            m = Machines(one, two)
+            shown = await m.call(one, "GET", "/links", status=200)
+            (pair,) = shown["introducible"]
+            assert {pair["a_name"], pair["b_name"]} == {"Two"}
+            sent = await m.call(
+                one, "POST", "/links/introductions", {"a": pair["a"], "b": pair["b"]}, status=200
+            )
+            assert (sorted(sent["sent"]), sent["failed"]) == (sorted(targets), [])
+            for other, wanted in ((two, targets[1]), (three, targets[0])):
+                (found,) = (await m.call(other, "GET", "/links", status=200))["proposals"]
+                assert (found["kind"], found["from_name"], found["fingerprint"]) == (
+                    "introduction",
+                    "One",
+                    wanted,
+                )
+                assert found["access"] is None
+                assert "code" not in found
+                path = f"/links/proposals/{found['id']}/approve"
+                refused = await m.call(other, "POST", path, {}, status=409)
+                assert "choose" in refused["error"]["message"]
+                await m.call(other, "POST", path, {"access": "read"}, status=200)
+
+            async def linked() -> bool:
+                views = [await m.call(o, "GET", "/links", status=200) for o in (two, three)]
+                return all(
+                    len(view["targets"]) == 2 and all(t["two_way"] for t in view["targets"])
+                    for view in views
+                )
+
+            await until(linked)
+            view = await m.call(two, "GET", "/links", status=200)
+            assert sorted(d["introduced_by"] or "" for d in view["dashboards"]) == ["", "One"]
 
     asyncio.run(scenario())
 

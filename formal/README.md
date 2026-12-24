@@ -6,10 +6,13 @@ Each pool has five units and a floor of one. Each workload costs two units.
 A pre-existing unleased resident occupies two RAM units. External RAM pressure
 can rise or fall by two units between any two actions.
 
-Admission atomically checks the floor and records a reservation. Admitted and
-STARTING requests have zero visible usage and hold their full charge. A
-running request shows one unit, leaving one outstanding. Thus the sum of
-positive charge deficits is twice the active count minus observed client
+Admission atomically checks the floor and records a reservation. An admitted
+request has no process: its usage is zero and it holds its full charge. A
+STARTING or running request uses between nothing and its charge of two units,
+and a sweep may move that by one step at any time the daemon is up (`LoadUse`,
+which no fairness forces). It owes only the rest, so the memory of a loading
+model is not counted twice, and what was not measured stays owed. Thus the sum
+of positive charge deficits is twice the active count minus observed client
 usage. The resident is fully observed. Startup checks current headroom again
 without subtracting the reservation twice. Different domains can start together.
 
@@ -36,7 +39,8 @@ as an evicting workload and is not modelled a second time.
 - **ExactLedger** compares signed headroom against an independent count of
   distinct active requests, physical resident occupancy and, for a scoped
   reservation, the larger of its size and its job's usage. It covers every pool
-  without a flat reservation: attributed memory is counted exactly once.
+  without a flat reservation: attributed memory is counted exactly once, also
+  while a request is STARTING.
 - **FlatHold** states the price of an unattributed reservation: headroom is too
   low by exactly the part of the reservation its job already uses, never too high.
 - **SafeDecision** records a violation at admission or startup if the resulting
@@ -75,6 +79,9 @@ change the model: a STARTING request may already stay STARTING arbitrarily long
 surviving STARTING row STARTING and resuming its probe is the model's Recover,
 which preserves `wal` phases. No TLA+ or schema change was needed.
 
+The times of successful starts, kept for people (`typical_start_s`), are never
+part of a decision and are not modelled.
+
 ## Reproduce
 
 From the repository root with Java 17 on PATH (Java 8 cannot load this jar),
@@ -98,14 +105,14 @@ for cfg in broken/*.cfg; do
 done
 ```
 
-TLC2 2026.12.16.022133 (7c00e6c), Temurin 17, one worker, breadth-first
+TLC2 2026.12.24.010009 (8650790), OpenJDK 17, one worker, breadth-first
 search. The reference run passed all invariants and temporal checks with
-130,480 states generated, 19,800 distinct, zero queued and depth 16.
+397,264 states generated, 53,784 distinct, zero queued and depth 20.
 
 ## Failure demonstrations
 
 Each configuration selects one faulty transition or calculation in the same
-module and retains all checks. All fourteen produced invariant violations
+module and retains all checks. All sixteen produced invariant violations
 (exit 12). Trace lengths include the initial state. Check the invariant name
 as well as the exit code.
 
@@ -125,3 +132,5 @@ as well as the exit code.
 | doubleHold | ExactLedger | 4 | Reserve, attribute, allocate and still owe the full reservation |
 | forgetHold | FlatHold | 2 | Reserve and leave the reservation out of the headroom |
 | overHold | ExactLedger | 4 | Use more than an attributed reservation and credit the excess |
+| doubleStart | ExactLedger | 4 | Measure a STARTING request and still owe its full charge |
+| assumeStart | ExactLedger | 3 | Enter STARTING and take its unmeasured charge as used |

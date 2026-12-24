@@ -172,7 +172,7 @@ class AmdHost:
         put(
             path / "memory.stat",
             f"anon {memory}\nshmem 0\nunevictable 0\nfile_dirty 0\nfile_writeback 0\n"
-            "inactive_file 0\n",
+            "inactive_file 0\nactive_file 0\n",
         )
         put(path / "cgroup.events", "populated 1")
         if not (path / "cgroup.procs").exists():

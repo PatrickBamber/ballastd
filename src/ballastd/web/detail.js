@@ -1,5 +1,8 @@
 import { replay, sparkline } from "./charts.js";
 import { capitalize, duration, gib, h } from "./dom.js";
+import { hueOf, splitBar } from "./memory.js";
+import { chip } from "./owners.js";
+import { progress, startRing, startWords } from "./starting.js";
 import { badge, endingText, rate, reasonText, sources, useLine } from "./visual.js";
 
 const EVENTS = {
@@ -58,13 +61,15 @@ function covers(samples) {
 const UNREAD = "Its history could not be read.";
 const KEPT = "Kept in memory only: starts again when ballastd restarts.";
 
-function memoryPart(charges, workload, found, failed) {
+function memoryPart(charges, workload, found, failed, hue) {
   const drawn = Object.keys(charges).filter((domain) =>
     found?.memory.some(({ usage }) => usage[domain] != null),
   );
+  const declared = Object.values(charges).reduce((sum, each) => sum + each, 0);
   return section(
     "memory",
     "Memory",
+    workload ? splitBar(workload, declared, hue) : null,
     Object.entries(charges).map(([domain, charge]) => {
       const used = workload?.usage[domain];
       const peak = found?.peak[domain];
@@ -151,7 +156,7 @@ function modelPart(activity, found) {
   );
 }
 
-function leasePart(leases, expiry) {
+function leasePart(leases, expiry, who) {
   return section(
     "leases",
     "Leases",
@@ -163,7 +168,7 @@ function leasePart(leases, expiry) {
             h(
               "li",
               { "data-key": lease.lease_id },
-              h("strong", null, lease.owner),
+              chip(lease.owner, who),
               h("span", { class: "soft" }, lease.lease_id),
               h(
                 "span",
@@ -255,7 +260,7 @@ function profilePart(profile) {
 export function detailView(
   data,
   shown,
-  { found, failed, lost, activity, later, expiry, buttons, hint },
+  { found, failed, lost, activity, later, expiry, buttons, hint, who, since },
 ) {
   const { status, profiles } = data;
   const { workload, ending, other, id } = subject(data, shown);
@@ -265,6 +270,7 @@ export function detailView(
   const running = workload && seen?.running_for_s;
   const live = workload && activity?.workloads.find((each) => each.workload_id === id);
   const leases = status.leases.filter((lease) => workload && lease.workload_id === id);
+  const starting = progress(workload, since);
   return [
     profile?.description
       ? h("p", { class: "what", "data-key": "what" }, profile.description)
@@ -273,10 +279,18 @@ export function detailView(
     h(
       "div",
       { class: "detail-state", "data-key": "state" },
-      badge(workload, ending),
+      badge(workload, ending, since),
       pinBadge(profile),
       useLine(workload?.use),
     ),
+    starting
+      ? h(
+          "div",
+          { class: "detail-start", "data-key": "starting" },
+          startRing(starting, shown.name),
+          startWords(starting),
+        )
+      : null,
     h(
       "p",
       { class: "soft", "data-key": "about" },
@@ -311,9 +325,9 @@ export function detailView(
     h(
       "div",
       { class: "detail-parts", "data-key": "parts" },
-      memoryPart(charges, workload, seen, failed),
+      memoryPart(charges, workload, seen, failed, hueOf(shown.name, profiles)),
       modelPart(live, seen),
-      workload ? leasePart(leases, expiry) : null,
+      workload ? leasePart(leases, expiry, who) : null,
       relationPart(profile, workload),
       eventPart(seen, later, failed),
       profilePart(profile),

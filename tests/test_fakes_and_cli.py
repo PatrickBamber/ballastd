@@ -271,4 +271,4 @@ class TestCli:
         StateStore.create(db).close()
         result = CliRunner().invoke(main, ["state", "check", str(db)])
         assert result.exit_code == 0, result.output
-        assert "schema version 4" in result.output
+        assert "schema version 5" in result.output

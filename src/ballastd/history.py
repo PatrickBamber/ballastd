@@ -52,6 +52,8 @@ class Recorded:
     rates: tuple[RateSample, ...] = ()
     peak: Mapping[str, int] = field(default_factory=dict)
     """The most that was measured per domain, also between two samples."""
+    pool_peak: Mapping[str, int] = field(default_factory=dict)
+    """The most that was measured at one time per memory pool."""
     events: tuple[Event, ...] = ()
     """Oldest first."""
 
@@ -61,6 +63,7 @@ class _Track:
     memory: deque[MemorySample] = field(default_factory=lambda: deque(maxlen=SAMPLES))
     rates: deque[RateSample] = field(default_factory=lambda: deque(maxlen=SAMPLES))
     peak: dict[str, int] = field(default_factory=dict)
+    pool_peak: dict[str, int] = field(default_factory=dict)
     counted: tuple[int, VllmReading] | None = None
 
 
@@ -69,13 +72,22 @@ class WorkloadHistory:
         self._tracks: dict[str, _Track] = {}
         self._events: OrderedDict[str, deque[Event]] = OrderedDict()
 
-    def used(self, workload_id: str, usage: Mapping[str, int], now_ns: int) -> None:
+    def used(
+        self,
+        workload_id: str,
+        usage: Mapping[str, int],
+        now_ns: int,
+        *,
+        pools: Mapping[str, int] | None = None,
+    ) -> None:
         """One measurement. Nothing measured is no sample, not a zero."""
         if not usage:
             return
         track = self._tracks.setdefault(workload_id, _Track())
         for domain, amount in usage.items():
             track.peak[domain] = max(amount, track.peak.get(domain, 0))
+        for pool, amount in (pools or {}).items():
+            track.pool_peak[pool] = max(amount, track.pool_peak.get(pool, 0))
         if not track.memory or now_ns - track.memory[-1].at_ns >= SAMPLE_EVERY_NS:
             track.memory.append(MemorySample(now_ns, dict(usage)))
 
@@ -113,5 +125,6 @@ class WorkloadHistory:
             memory=tuple(track.memory),
             rates=tuple(track.rates),
             peak=dict(track.peak),
+            pool_peak=dict(track.pool_peak),
             events=tuple(self._events.get(workload_id, ())),
         )

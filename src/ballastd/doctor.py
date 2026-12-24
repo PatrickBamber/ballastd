@@ -334,7 +334,7 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
                 CheckStatus.OK,
                 "win32: the daemon runs natively with the 'process' driver (job objects; "
                 "workloads end when the daemon exits) and the 'fake' driver; docker workloads, "
-                "the 'demo' driver, Unix sockets and `ballast service` are not available",
+                "the 'demo' driver and Unix sockets are not available",
             )
         )
     elif not linux:

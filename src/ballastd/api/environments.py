@@ -1,11 +1,13 @@
-"""One-hop dashboard operations over approved links."""
+"""One-hop dashboard operations over approved links, and how each linked machine is doing."""
 
 from __future__ import annotations
 
 import json
 import logging
 import re
+import time
 from collections.abc import Callable
+from typing import Any
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
@@ -13,11 +15,13 @@ from starlette.types import Message
 
 from ballastd.api.auth import Scope
 from ballastd.link_scope import operation
+from ballastd.link_store import State, owner_of
 from ballastd.links import LinkBusy, LinkDown, Links, Trouble
 
 _log = logging.getLogger(__name__)
 
 MAX_BODY = 64 * 1024
+_RECENT_S = 300.0
 
 
 _WHY: dict[Trouble, str] = {
@@ -62,14 +66,89 @@ class Environments:
 
     def members(self) -> list[dict[str, str]]:
         """This machine and the linked ones; this one alone if the links cannot be read."""
-        local = {"id": "local", "name": self.name, "access": "control"}
+        local = {
+            "id": "local",
+            "name": self.name,
+            "access": "control",
+            "direction": "self",
+            "preference": "normal",
+            "offer": "none",
+        }
         if self.links is None:
             return [local]
         try:
-            return [dict(local, fingerprint=self.links.fingerprint), *self.links.peers()]
+            state = self.links.store.read()
+            local["fingerprint"] = self.links.fingerprint
         except (OSError, ValueError):
             _log.warning("cannot read the linked machines")
             return [local]
+        local["preference"] = state.preferences.get("local", "normal")
+        peers = [
+            {
+                "id": key,
+                "name": peer.name,
+                "access": peer.access,
+                "fingerprint": key,
+                "direction": "both" if state.two_way(key) else "out",
+                "preference": state.preferences.get(key, "normal"),
+                "offer": peer.offer,
+            }
+            for key, peer in state.peers.items()
+        ]
+        return [local, *peers]
+
+    def _health(self, member: dict[str, str]) -> dict[str, Any]:
+        if member["id"] == "local" or self.links is None:
+            return {"state": "online", "reason": None, "last_ok_s": None, "routes": []}
+        links, key = self.links, member["id"]
+        answered = links.answered.get(key)
+        ago = None if answered is None else time.monotonic() - answered
+        reason = links.trouble.get(key)
+        if key not in links.trouble:
+            state = "unknown"
+        elif reason is None:
+            state = "online"
+        elif reason == "waiting":
+            state = "waiting"
+        else:
+            state = "reconnecting" if ago is not None and ago < _RECENT_S else "offline"
+        peer = links.store.read().peers.get(key)
+        routes = [] if peer is None else links.routes(key, peer)
+        return {"state": state, "reason": reason, "last_ok_s": ago, "routes": routes}
+
+    def _inbound(self, links: Links, state: State) -> list[dict[str, Any]]:
+        """Machines that may see this one, which cannot see them."""
+        now = time.time()
+        return [
+            {
+                "fingerprint": key,
+                "name": owner_of(grant.certificate),
+                "access": grant.access,
+                "seen_s": now - links.heard[key] if key in links.heard else None,
+            }
+            for key, grant in state.grants.items()
+            if grant.access and grant.machine not in state.peers
+        ]
+
+    def overview(self, access: str) -> dict[str, Any]:
+        """Every machine with its health. Addresses are for those who may control this one."""
+        found, inbound = [], []
+        for member in self.members():
+            health = self._health(member)
+            shown = {**member, **health}
+            del shown["offer"]
+            if access == "read":
+                shown["access"] = "read"
+                for route in health["routes"]:
+                    del route["address"]
+            found.append(shown)
+        if self.links is not None:
+            try:
+                inbound = self._inbound(self.links, self.links.store.read())
+                self.links.probe()
+            except (OSError, ValueError):
+                _log.warning("cannot read the linked machines")
+        return {"environments": found, "inbound": inbound}
 
     async def dispatch(self, method: str, path: str, body: bytes, access: str) -> tuple[int, bytes]:
         """Re-enter the local handlers with only the authenticated link's scopes."""
@@ -130,10 +209,7 @@ class Environments:
     def install(self, access_for: Callable[[Request], str]) -> None:
         @self.app.get("/environments")
         async def environments(request: Request) -> JSONResponse:
-            members = self.members()
-            if access_for(request) == "read":
-                members = [dict(m, access="read") for m in members]
-            return JSONResponse({"environments": members})
+            return JSONResponse(self.overview(access_for(request)))
 
         @self.app.get("/environments/{peer}/{route:path}")
         @self.app.post("/environments/{peer}/{route:path}")

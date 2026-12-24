@@ -4,7 +4,7 @@
 decides which model, speech service or other heavy program gets your computer's memory,
 and when. It works on one computer, and one dashboard can show all of yours.
 
-Version **0.5.2, alpha**. Apache-2.0. Interfaces may still change between minor versions.
+Version **0.5.3, alpha**. Apache-2.0. Interfaces may still change between minor versions.
 
 ![The ballastd dashboard: memory pools and running workloads](https://raw.githubusercontent.com/PatrickBamber/ballastd/main/docs/images/dashboard.png)
 
@@ -125,7 +125,7 @@ six-digit number, and nothing secret goes into the address.
 
 ## Several machines
 
-![One dashboard showing two linked machines](https://raw.githubusercontent.com/PatrickBamber/ballastd/main/docs/images/machines.png)
+![A map of three linked machines, with suggestions above it](https://raw.githubusercontent.com/PatrickBamber/ballastd/main/docs/images/machines.png)
 
 One dashboard can show your other computers: an overview, and a tab for each one. Every
 computer keeps its own daemon, which alone decides what runs there. It needs the `links`

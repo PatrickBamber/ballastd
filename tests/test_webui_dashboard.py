@@ -210,7 +210,7 @@ def test_stopping_warns_about_the_dependants(
         {
             "tone": "keep",
             "heading": "Keeps running, but may stop working (2)",
-            "items": [["app-1", "held by app-owner"], ["gone-1"]],
+            "items": [["app-1", "held by App owner"], ["gone-1"]],
         }
     ]
     assert done["dialog"]["open"] is False
@@ -241,7 +241,7 @@ def test_a_start_that_evicts_says_who_uses_the_victim(tmp_path: Path) -> None:
         steps=[["press", "start:big"]],
     )
     assert result["seen"][-1]["dialog"]["groups"] == [
-        {"tone": "stop", "heading": "Will stop (1)", "items": [["db-1", "held by db-owner"]]},
+        {"tone": "stop", "heading": "Will stop (1)", "items": [["db-1", "held by Db owner"]]},
         {
             "tone": "keep",
             "heading": "Keeps running, but may stop working (1)",
@@ -474,7 +474,7 @@ def test_a_phone_gets_the_relations_of_the_graph_as_rows(
     assert not [e for e in elements(page, "graph") if e["tag"].upper() == "SVG"]
     assert keyed(page, "workload:model", "graph") == []
     (app,) = keyed(page, "workload:app-1", "graph")
-    for shown in ("Held by app-owner", "app-1", "Running", "1.00 GiB of", "Depends on db-1"):
+    for shown in ("Held by App owner", "app-1", "Running", "1.00 GiB of", "Depends on db-1"):
         assert shown in text(app)
     assert "Depends on model (not running)" in text(app)
 
@@ -604,22 +604,23 @@ def test_optimise_shows_the_plan_and_applies_only_what_was_approved(
 ) -> None:
     result = optimising(tmp_path, "control", OPTIMISE_PLAN, ["click", answer])
     _, asked, done = result["seen"]
-    assert asked["dialog"]["title"] == "Free 20.00 GiB of unified?"
+    assert asked["dialog"]["title"] == "Your memory is healthy"
     assert asked["dialog"]["groups"] == [
         {
             "tone": "stop",
-            "heading": "Will be evicted (1)",
+            "heading": "Can be freed now: 20.00 GiB of unified (1)",
             "items": [
-                ["db-1", "idle for 32 min 0 s, held by db-owner", "frees 20.00 GiB of unified"]
+                ["db-1", "idle for 32 min 0 s, held by Db owner", "frees 20.00 GiB of unified"]
             ],
         },
         {
             "tone": "keep",
             "heading": "Keeps running, but may stop working (1)",
-            "items": [["app-1", "held by app-owner"]],
+            "items": [["app-1", "held by App owner"]],
         },
-        {"tone": "calm", "heading": "Not touched (1)", "items": [["app-1", "in use"]]},
     ]
+    assert "Why the rest stays (1)" in text(asked["areas"]["confirm-more"])
+    assert "app: in use" in text(asked["areas"]["confirm-more"])
     sent = [(call["path"], call["body"]) for call in result["calls"]]
     order = ("optimise/apply", {"plan_id": "opt-1"})
     assert sent == [("optimise/plan", None), *([order] if answer == "confirm-ok" else [])]
@@ -627,23 +628,27 @@ def test_optimise_shows_the_plan_and_applies_only_what_was_approved(
 
 
 @pytest.mark.parametrize(
-    ("access", "plan", "title"),
+    ("access", "plan", "shown"),
     [
-        ("read", OPTIMISE_PLAN, "Free 20.00 GiB of unified?"),
+        ("read", OPTIMISE_PLAN, "Nothing stops."),
         (
             "control",
             {**OPTIMISE_PLAN, "plan_id": None, "reclaim": [], "frees": {}},
-            "1 workload kept",
+            "Nothing to do",
         ),
     ],
 )
 def test_a_plan_that_cannot_be_applied_is_only_shown(
-    tmp_path: Path, access: str, plan: Any, title: str
+    tmp_path: Path, access: str, plan: Any, shown: str
 ) -> None:
     result = optimising(tmp_path, access, plan, ["click", "confirm-cancel"])
     before, asked, _ = result["seen"]
     assert before["optimise"]["disabled"] is False
-    assert (asked["dialog"]["title"], asked["dialog"]["action"]) == (title, None)
+    assert (asked["dialog"]["title"], asked["dialog"]["action"]) == (
+        "Your memory is healthy",
+        None,
+    )
+    assert shown in asked["dialog"]["text"] + text(asked["areas"]["confirm-more"])
     assert [call["path"] for call in result["calls"]] == ["optimise/plan"]
 
 
@@ -708,8 +713,8 @@ def test_the_drain_dialog_lists_what_is_held_now(tmp_path: Path) -> None:
     steps = [["statusBecomes", {"leases": [lease]}], ["click", "drain"]]
     page = show(tmp_path, **given, steps=steps)["seen"][-1]
     assert [group["items"] for group in page["dialog"]["groups"]] == [
-        [["new-1", "held by db-owner"]],
-        [["rsv-1", "1.00 GiB, held by me"]],
+        [["new-1", "held by Db owner"]],
+        [["rsv-1", "1.00 GiB, held by Me"]],
     ]
 
 
@@ -779,9 +784,10 @@ def test_the_summary_adds_up_what_is_known(tmp_path: Path) -> None:
         activity=activity,
     )["seen"]
     shown = {name: text(keyed(page, name, "summary")[0]) for name in SUMMARY}
-    assert "16.00" in shown["headroom"]
-    assert "25% left" in shown["headroom"]
-    assert "60.00 GiB free to admit" in shown["headroom"]
+    assert "Room for new work" in shown["headroom"]
+    assert "60.00GiB" in shown["headroom"]
+    assert "93% of memory" in shown["headroom"]
+    assert "64.00 GiB free now, of 64.00 GiB" in shown["headroom"]
     assert shown["loaded"].endswith("1running1 starting · 1 not running")
     assert "Healthy" in shown["health"]
     assert "48.5" in shown["throughput"]
@@ -792,13 +798,14 @@ SUMMARY = ("headroom", "loaded", "health", "throughput")
 
 
 def test_the_summary_leaves_out_what_is_not_measured(tmp_path: Path) -> None:
-    (page,) = show(tmp_path, pool={"headroom_bytes": None, "capacity_bytes": None})["seen"]
+    unmeasured = dict.fromkeys(("admissible_bytes", "headroom_bytes", "capacity_bytes"))
+    (page,) = show(tmp_path, pool=unmeasured)["seen"]
     assert keyed(page, "throughput", "summary") == []
     (headroom,) = keyed(page, "headroom", "summary")
     assert "not measured" in text(headroom)
     assert "%" not in text(headroom)
     (health,) = keyed(page, "health", "summary")
-    assert "Low on memory" in text(health)
+    assert "Little or unknown room" in text(health)
 
 
 def test_the_summary_counts_the_alerts(tmp_path: Path) -> None:
@@ -815,7 +822,8 @@ def test_no_name_in_the_graph_is_cut(tmp_path: Path) -> None:
         profiles=[profile(long)],
         status={"workloads": [workload(long, owner="o" * 63)]},
     )["seen"]
-    for key, name in ((f"workload:{long}-1", f"{long}-1"), ("holder:" + "o" * 63, "o" * 63)):
+    holder = ("holder:" + "o" * 63, "O" + "o" * 62)
+    for key, name in ((f"workload:{long}-1", f"{long}-1"), holder):
         (node,) = keyed(page, key, "graph")
         lines = [text(e) for e in walk(node) if e["tag"].upper() == "TEXT"]
         assert "".join(lines[:-1]) == name
@@ -856,7 +864,7 @@ def test_unknown_usage_explains_metrics(tmp_path: Path) -> None:
     }
     result = optimising(tmp_path, "read", plan, ["click", "confirm-cancel"])
     dialog = result["seen"][1]["dialog"]
-    assert dialog["title"] == "2 workloads kept"
+    assert dialog["title"] == "Your memory is healthy"
     assert "Use not known for 1" in dialog["text"]
     assert "[workloads.metrics]" in dialog["text"]
     assert dialog["action"] is None

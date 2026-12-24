@@ -1,9 +1,9 @@
-# ballastd v0.5.2 scope
+# ballastd v0.5.3 scope
 
-This document fixes what v0.5.2 is and is not, so the project stays small
+This document fixes what v0.5.3 is and is not, so the project stays small
 enough to maintain and verify properly.
 
-## In scope for v0.5.2
+## In scope for v0.5.3
 
 - **One daemon per machine**, managing that machine's workloads and nothing else.
 - **Linked machines** (`ballast link`, optional): one dashboard shows several daemons and
@@ -50,7 +50,7 @@ enough to maintain and verify properly.
 - **Strict configuration and API validation**: unknown fields are rejected.
 - **Declarative workload profiles** in configuration files.
 
-## Non-goals for v0.5.2
+## Non-goals for v0.5.3
 
 - Cluster orchestration: placing, moving or restarting workloads on another machine without
   being asked, or routing model requests between machines.

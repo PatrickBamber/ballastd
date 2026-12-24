@@ -1,5 +1,8 @@
 import { gauge, icon, ring, sparkline } from "./charts.js";
 import { capitalize, duration, gib, gibAvailable, h, svg } from "./dom.js";
+import { hueOf, levelOf, splitBar } from "./memory.js";
+import { chip, holder, holderText } from "./owners.js";
+import { progress, startBadge, startingSoon, startRing, startWords } from "./starting.js";
 
 const BADGES = {
   reserved: "Starting",
@@ -21,8 +24,10 @@ const REASONS = {
   idle_reclaimed: "it was idle, freed by Optimise",
 };
 
-export function badge(workload, ending = null) {
+export function badge(workload, ending = null, later = 0) {
   if (workload) {
+    const info = progress(workload, later);
+    if (info) return startBadge(workload.state, info);
     const text = BADGES[workload.state] ?? capitalize(workload.state);
     return h("span", { class: "state", "data-state": workload.state }, text);
   }
@@ -158,50 +163,74 @@ export const sources = (charges, pools) =>
 const opener = (text) =>
   h("button", { type: "button", class: "opener", title: "Show details", "data-key": "open" }, text);
 
-function card(pools, key, profile, workload, ending, activity, buttons, machine) {
+function memoryBlock(workload, charges, hue) {
+  const declared = Object.values(charges).reduce((sum, each) => sum + each, 0);
+  const split = workload && splitBar(workload, declared, hue);
+  if (split) return split;
+  return h(
+    "div",
+    { class: "meters", "data-key": "meters" },
+    Object.entries(charges).map(([domain, charge]) =>
+      meter(domain, charge, workload?.usage[domain]),
+    ),
+  );
+}
+
+function sizeBlock(pools, profile, workload, later) {
+  const charges = (workload ?? profile).charges;
+  const info = progress(workload, later);
+  const name = workload?.spec_name ?? profile.name;
+  return h(
+    "div",
+    { class: "card-size", "data-key": "size" },
+    info ? startRing(info, name) : poolShare(charges, workload, pools),
+    info
+      ? h("div", null, startWords(info))
+      : h("div", null, amount(charges, workload), useLine(workload?.use)),
+  );
+}
+
+function card(pools, key, profile, workload, ending, activity, buttons, context) {
+  const { machine, who, later, profiles } = context;
   const charges = (workload ?? profile).charges;
   const depends = profile?.depends_on ?? [];
+  const name = workload?.spec_name ?? profile.name;
+  const hue = hueOf(name, profiles);
   return h(
     "article",
     {
       class: "card",
       "data-key": key,
       "data-state": workload?.state ?? ending?.outcome ?? "idle",
-      "data-open": workload?.spec_name ?? profile.name,
+      "data-open": name,
       "data-workload": workload?.workload_id,
     },
     h(
       "header",
       { class: "card-head", "data-key": "head" },
-      h("h3", null, opener(workload?.spec_name ?? profile.name)),
-      badge(workload, ending),
+      h("h3", null, h("i", { class: "hue", "data-hue": hue, "aria-hidden": "true" }), opener(name)),
+      badge(workload, ending, later),
     ),
     machine && h("p", { class: "soft", "data-key": "machine" }, machine),
     profile?.description
       ? h("p", { class: "what", "data-key": "what" }, profile.description)
       : null,
-    h(
-      "div",
-      { class: "card-size", "data-key": "size" },
-      poolShare(charges, workload, pools),
-      h("div", null, amount(charges, workload), useLine(workload?.use)),
-    ),
+    sizeBlock(pools, profile, workload, later),
     h(
       "p",
-      { class: "soft", "data-key": "holder" },
-      profile?.driver === "docker" ? "Container" : profile ? "Process" : "Profile removed",
-      ` in ${sources(charges, pools)}`,
-      workload ? `, held by ${workload.owner}` : "",
-      !workload && ending ? `, ended ${endingText(ending)}` : "",
-      workload?.readiness ? `, ${workload.readiness}` : "",
-    ),
-    h(
-      "div",
-      { class: "meters", "data-key": "meters" },
-      Object.entries(charges).map(([domain, charge]) =>
-        meter(domain, charge, workload?.usage[domain]),
+      { class: "card-holder soft", "data-key": "holder" },
+      workload ? h("span", null, "Held by") : null,
+      workload ? chip(workload.owner, who) : null,
+      h(
+        "span",
+        null,
+        profile?.driver === "docker" ? "Container" : profile ? "Process" : "Profile removed",
+        ` in ${sources(charges, pools)}`,
+        !workload && ending ? `, ended ${endingText(ending)}` : "",
+        workload?.readiness ? `, ${workload.readiness}` : "",
       ),
     ),
+    memoryBlock(workload, charges, hue),
     depends.length
       ? h("p", { class: "soft", "data-key": "depends" }, `Depends on ${depends.join(", ")}`)
       : null,
@@ -210,7 +239,9 @@ function card(pools, key, profile, workload, ending, activity, buttons, machine)
   );
 }
 
-export function workloadCards(status, profiles, activity, { startButton, activeButtons, machine }) {
+export function workloadCards(status, profiles, activity, options) {
+  const { startButton, activeButtons } = options;
+  const context = { ...options, profiles };
   const live = new Map((activity?.workloads ?? []).map((found) => [found.workload_id, found]));
   const endings = new Map(status.endings.map((ending) => [ending.spec_name, ending]));
   const known = new Map(profiles.map((profile) => [profile.name, profile]));
@@ -229,7 +260,7 @@ export function workloadCards(status, profiles, activity, { startButton, activeB
           ending,
           null,
           startButton(profile),
-          machine,
+          context,
         ),
       ];
     }
@@ -237,7 +268,7 @@ export function workloadCards(status, profiles, activity, { startButton, activeB
       const id = workload.workload_id;
       const key = index ? `card:${name}/${id}` : `card:${name}`;
       const buttons = activeButtons(workload, profile, index === 0);
-      return card(status.pools, key, profile, workload, null, live.get(id), buttons, machine);
+      return card(status.pools, key, profile, workload, null, live.get(id), buttons, context);
     });
   });
   const order = (element) => (element.getAttribute("data-key").includes("/") ? 1 : 0);
@@ -310,15 +341,17 @@ const HEALTH = {
   red: ["Not healthy", "critical"],
 };
 
-function headroomSummary(pools) {
-  const known = pools.filter((pool) => pool.headroom_bytes != null && pool.capacity_bytes);
+function roomSummary(status) {
+  const { pools } = status;
+  const known = pools.filter((pool) => pool.admissible_bytes != null && pool.capacity_bytes);
   const total = (name) => known.reduce((sum, pool) => sum + pool[name], 0);
+  const room = (pool) => Math.max(0, pool.admissible_bytes);
   const count = `${pools.length} ${pools.length === 1 ? "pool" : "pools"}`;
   if (!known.length) {
     const big = h("strong", null, "Unknown");
     return figure(
       "headroom",
-      "Memory headroom",
+      "Room for new work",
       "warning",
       null,
       big,
@@ -326,22 +359,25 @@ function headroomSummary(pools) {
       `${count}, not measured`,
     );
   }
-  const share = total("headroom_bytes") / total("capacity_bytes");
-  const [value, unit] = gibAvailable(total("headroom_bytes")).split(" ");
+  const open = known.reduce((sum, pool) => sum + room(pool), 0);
+  const share = open / total("capacity_bytes");
+  const [value, unit] = gibAvailable(open).split(" ");
+  const tight = known.some((pool) => ["low", "over"].includes(levelOf(pool, status)));
   return figure(
     "headroom",
-    "Memory headroom",
-    share < 0.1 ? "warning" : "brand",
-    `${Math.floor(100 * share)}% left`,
-    [h("strong", null, value), h("span", { class: "soft" }, `${unit} headroom`)],
+    "Room for new work",
+    tight ? "warning" : "brand",
+    `${Math.floor(100 * share)}% of memory`,
+    [h("strong", null, value), h("span", { class: "soft" }, unit)],
     gauge(share),
     pools.length > 1
       ? pools
           .map(
-            (p) => `${p.pool} ${p.headroom_bytes == null ? "?" : gibAvailable(p.headroom_bytes)}`,
+            (p) =>
+              `${p.pool} ${p.admissible_bytes == null ? "?" : gibAvailable(Math.max(0, p.admissible_bytes))}`,
           )
           .join(" \u00b7 ")
-      : `of ${gib(total("capacity_bytes"))}, ${gibAvailable(known[0].admissible_bytes)} free to admit`,
+      : `${gibAvailable(known[0].observed_available_bytes)} free now, of ${gib(total("capacity_bytes"))}`,
   );
 }
 
@@ -378,20 +414,36 @@ function workloadSummary({ workloads, endings }, profiles) {
   );
 }
 
-function healthSummary(colour, alerts, { pools }) {
+function healthSummary(colour, alerts, status) {
+  const { pools } = status;
   const [name, tone] = HEALTH[colour];
   const low = pools.filter(
     (p) => p.headroom_bytes == null || p.headroom_bytes / p.capacity_bytes < 0.1,
   );
+  const settling = pools.some((pool) => levelOf(pool, status) === "settling");
+  const loading =
+    colour === "amber" &&
+    !alerts.length &&
+    settling &&
+    low.every((pool) => levelOf(pool, status) === "settling");
   const text =
     alerts[0] ??
-    (low.length
-      ? `Little or unknown headroom: ${low.map((p) => p.pool).join(", ")}`
-      : "Every pool has room");
+    (settling
+      ? startingSoon(status)
+        ? "A model is loading. The figures settle when it is ready."
+        : "The last reading was incomplete. The figures settle with the next one."
+      : low.length
+        ? `Little or unknown room: ${low.map((p) => p.pool).join(", ")}`
+        : "Every pool has room");
   const pill = alerts.length
     ? `${alerts.length} ${alerts.length === 1 ? "alert" : "alerts"}`
     : null;
-  const big = h("strong", { class: "words" }, h("i", { class: "beat" }), name);
+  const big = h(
+    "strong",
+    { class: "words" },
+    h("i", { class: "beat" }),
+    loading ? (startingSoon(status) ? "Loading" : "Settling") : name,
+  );
   return figure("health", "Overall health", tone, pill, big, null, text);
 }
 
@@ -429,7 +481,7 @@ function throughputSummary(activity) {
 
 export const summary = (status, profiles, activity, colour, alerts) =>
   [
-    headroomSummary(status.pools),
+    roomSummary(status),
     workloadSummary(status, profiles),
     healthSummary(colour, alerts, status),
     throughputSummary(activity),
@@ -529,7 +581,27 @@ function edge([kind, fromId, toId, width, title], places, focus, port) {
 const hexagon = (x, y, tall) =>
   `M ${x + 10} ${y} H ${x + WIDTH - 10} L ${x + WIDTH} ${y + tall / 2} L ${x + WIDTH - 10} ${y + tall} H ${x + 10} L ${x} ${y + tall / 2} Z`;
 
-function drawNode({ id, kind, name, spec, lines, detail, state, x, y, tall }, near) {
+function nodeMark({ start, x, y }) {
+  const [cx, cy] = [x + WIDTH - 14, y + 13];
+  if (!start) return svg("circle", { class: "node-dot", cx, cy, r: 3 });
+  const around = 2 * Math.PI * 7;
+  return svg(
+    "g",
+    { class: start.share == null ? "node-ring turning" : "node-ring" },
+    svg("circle", { class: "ring-track", cx, cy, r: 7 }),
+    svg("circle", {
+      class: "ring-fill",
+      cx,
+      cy,
+      r: 7,
+      "stroke-dasharray": around.toFixed(2),
+      "stroke-dashoffset": (around * (1 - (start.share ?? 0.3))).toFixed(2),
+    }),
+  );
+}
+
+function drawNode(node, near) {
+  const { id, kind, name, spec, lines, detail, state, x, y, tall, raw } = node;
   return svg(
     "g",
     {
@@ -546,33 +618,54 @@ function drawNode({ id, kind, name, spec, lines, detail, state, x, y, tall }, ne
         "aria-label": `${name}, ${detail}. Show details`,
       }),
     },
-    svg("title", null, `${name}, ${detail}`),
+    svg("title", null, raw ? `${name}, ${detail}. Owner id: ${raw}` : `${name}, ${detail}`),
     kind === "pool"
       ? svg("path", { class: "shape-of", d: hexagon(x, y, tall) })
       : svg("rect", { class: "shape-of", x, y, width: WIDTH, height: tall, rx: 6 }),
-    svg("circle", { class: "node-dot", cx: x + WIDTH - 14, cy: y + 13, r: 3 }),
+    nodeMark(node),
     lines.map((line, index) => svg("text", { x: x + 14, y: y + 17 + index * LINE }, line)),
     svg("text", { class: "node-detail", x: x + 14, y: y + 18 + lines.length * LINE }, detail),
   );
 }
 
-const nodeDetail = ({ state, use }) =>
-  (BADGES[state] ?? state) + (use?.state === "idle" ? `, idle ${duration(use.last_used_s)}` : "");
+function nodeDetail(workload, start) {
+  const { state, use } = workload;
+  if (start?.elapsed != null) return `Starting ${duration(start.elapsed)}`;
+  return (
+    (BADGES[state] ?? state) + (use?.state === "idle" ? `, idle ${duration(use.last_used_s)}` : "")
+  );
+}
 
-function relations(status, profiles) {
+function poolDetail(pool, level) {
+  const room = pool.admissible_bytes;
+  if (level === "over") return "overcommitted";
+  if (level === "settling") return "loading, settling";
+  return room == null ? "not measured" : `${gibAvailable(Math.max(0, room))} for new work`;
+}
+
+const POOL_STATES = { roomy: "roomy", low: "low", over: "over", settling: "starting" };
+
+const HOLDER_KINDS = { agent: "Agent", cli: "Command line", app: "App", other: "Holder" };
+
+function relations(status, profiles, who, later) {
   const nodes = new Map();
   const edges = [];
-  const add = (kind, name, detail, state, spec) => {
+  const add = (kind, name, detail, state, spec, more = {}) => {
     const id = `${kind}:${name}`;
-    if (!nodes.has(id)) nodes.set(id, { id, kind, name, detail, state, spec });
+    if (!nodes.has(id)) nodes.set(id, { id, kind, name, detail, state, spec, ...more });
     return id;
+  };
+  const addHolder = (owner) => {
+    const found = holder(owner, who);
+    return add("holder", owner, found.where ?? HOLDER_KINDS[found.kind] ?? "Holder", null, null, {
+      name: found.name,
+      raw: owner,
+    });
   };
   const poolOf = new Map();
   for (const pool of status.pools) {
-    const left =
-      pool.headroom_bytes == null ? "not measured" : `${gib(pool.headroom_bytes)} headroom`;
-    const low = pool.headroom_bytes == null || pool.headroom_bytes / pool.capacity_bytes < 0.1;
-    add("pool", pool.pool, left, low ? "low" : "roomy");
+    const level = levelOf(pool, status);
+    add("pool", pool.pool, poolDetail(pool, level), POOL_STATES[level] ?? "low");
     for (const domain of pool.domains) poolOf.set(domain, pool);
   }
   const memory = (from, pool, bytes, name) => {
@@ -589,22 +682,27 @@ function relations(status, profiles) {
   const dependsOn = new Map(profiles.map((profile) => [profile.name, profile.depends_on]));
   for (const workload of status.workloads) {
     const name = workload.workload_id;
-    const id = add("workload", name, nodeDetail(workload), workload.state, workload.spec_name);
-    const holder = add("holder", workload.owner, "Holder");
-    edges.push(["lease", holder, id, 1.5, `${workload.owner} holds the lease of ${name}`]);
+    const start = progress(workload, later);
+    const detail = nodeDetail(workload, start);
+    const id = add("workload", name, detail, workload.state, workload.spec_name, { start });
+    const from = addHolder(workload.owner);
+    const owner = holderText(workload.owner, who);
+    edges.push(["lease", from, id, 1.5, `${owner} holds the lease of ${name}`]);
     const perPool = new Map();
     for (const [domain, charge] of Object.entries(workload.charges)) {
       const pool = poolOf.get(domain);
-      if (pool)
-        perPool.set(pool, (perPool.get(pool) ?? 0) + Math.max(charge, workload.usage[domain] ?? 0));
+      if (!pool) continue;
+      const [declared, used] = perPool.get(pool) ?? [0, 0];
+      perPool.set(pool, [declared + charge, used + (workload.usage[domain] ?? 0)]);
     }
-    for (const [pool, bytes] of perPool) memory(id, pool, bytes, name);
+    for (const [pool, sums] of perPool) memory(id, pool, Math.max(...sums), name);
   }
   for (const reservation of status.reservations) {
     const name = reservation.reservation_id;
     const id = add("workload", name, `Reservation, ${gib(reservation.bytes)}`, "reservation");
-    const holder = add("holder", reservation.owner, "Holder");
-    edges.push(["lease", holder, id, 1.5, `${reservation.owner} holds ${name}`]);
+    const from = addHolder(reservation.owner);
+    const owner = holderText(reservation.owner, who);
+    edges.push(["lease", from, id, 1.5, `${owner} holds ${name}`]);
     const pool = status.pools.find((found) => found.pool === reservation.pool);
     if (pool) memory(id, pool, reservation.bytes, name);
   }
@@ -630,12 +728,12 @@ function relations(status, profiles) {
   return { nodes: [...nodes.values()], edges };
 }
 
-function chains(nodes, edges) {
+function chains(nodes, edges, who) {
   const byId = new Map(nodes.map((node) => [node.id, node]));
   return nodes
     .filter(({ kind, state }) => kind === "workload" && state !== "idle")
     .map(({ id, name, spec, detail, state }) => {
-      const holder = edges.find(([kind, , to]) => kind === "lease" && to === id);
+      const from = edges.find(([kind, , to]) => kind === "lease" && to === id);
       const uses = edges.filter(([kind, from]) => kind !== "lease" && from === id);
       return h(
         "article",
@@ -646,7 +744,11 @@ function chains(nodes, edges) {
           "data-open": spec,
           "data-workload": spec && name,
         },
-        h("p", { class: "chain-holder" }, `Held by ${byId.get(holder[1]).name}`),
+        h(
+          "p",
+          { class: "chain-holder", title: `Owner id: ${byId.get(from[1]).raw}` },
+          `Held by ${holderText(byId.get(from[1]).raw, who)}`,
+        ),
         h(
           "div",
           { class: "chain-node" },
@@ -664,12 +766,12 @@ function chains(nodes, edges) {
     });
 }
 
-export function graph(status, profiles, { focus = null, compact = false } = {}) {
+export function graph(status, profiles, { focus = null, compact = false, who, later = 0 } = {}) {
   if (!status.workloads.length && !status.reservations.length) {
     return [calm("All quiet", "Nothing is running or reserved. Start a workload to see it here.")];
   }
-  const { nodes, edges } = relations(status, profiles);
-  if (compact) return chains(nodes, edges);
+  const { nodes, edges } = relations(status, profiles, who, later);
+  if (compact) return chains(nodes, edges, who);
   const { places, height } = layout(nodes);
   const at = ports(edges, places);
   const touching = edges.filter(([, from, to]) => focus === from || focus === to);

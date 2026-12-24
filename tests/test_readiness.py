@@ -1,7 +1,7 @@
 """Workload readiness probes: strict config, probe runner, STARTING -> RUNNING gating.
 
-A workload with ``[workloads.readiness]`` must stay ``starting`` (full charge,
-startup slot held) until its probe passes, fail cleanly with verified release
+A workload with ``[workloads.readiness]`` must stay ``starting`` (startup slot
+held) until its probe passes, fail cleanly with verified release
 at ``startup_timeout_s`` otherwise, and resume probing after a daemon crash.
 Probes target real loopback servers started by the tests.
 """
@@ -376,6 +376,43 @@ def test_tcp_probe_gates_running(store: StateStore) -> None:
         listener.close()
 
 
+def test_only_successful_probed_starts_are_timed(store: StateStore) -> None:
+    host = SimHost(UMA)
+    clock = ManualClock()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    tcp = {"kind": "tcp", "port": int(listener.getsockname()[1])}
+    closed = {"kind": "tcp", "port": closed_port()}
+    specs = [
+        probed("llama", tcp, startup_timeout_s=1000),
+        probed("broken", closed, startup_timeout_s=0.5),
+        spec("plain", {"host": GIB}),
+    ]
+    orch = make_orchestrator(host, store, specs, clock=clock)
+
+    async def scenario() -> None:
+        await orch.acquire("plain", "agent")
+        task = asyncio.create_task(orch.acquire("broken", "agent", workload_id="broken"))
+        await until(lambda: "broken" in orch.status().readiness)
+        clock.advance(1)
+        with pytest.raises(StartFailed):
+            await task
+        task = asyncio.create_task(orch.acquire("llama", "agent", workload_id="llama"))
+        await until(lambda: "llama" in orch.status().readiness)
+        clock.advance(90)
+        listener.listen()
+        await asyncio.wait_for(task, 5)
+
+    try:
+        run(scenario())
+    finally:
+        listener.close()
+    (taken,) = store.start_times("llama")
+    assert 90 <= taken / 1e9 < 91
+    assert store.start_times("broken") == ()
+    assert store.start_times("plain") == ()
+
+
 def test_workloads_without_probe_are_running_at_once(store: StateStore) -> None:
     host = SimHost(UMA)
     orch = make_orchestrator(host, store, [spec("plain", {"host": GIB})])
@@ -422,7 +459,7 @@ def test_recovery_resumes_probing_a_surviving_starting_workload(
         # Serving is not blocked on the slow start: recovery returns with it STARTING.
         assert report.outcome("vllm") is RecoveryOutcome.RESUMED
         assert orch.ledger.entry("vllm").state is S.STARTING
-        assert not orch.is_busy("vllm")  # stoppable, but held: STARTING, full charge
+        assert not orch.is_busy("vllm")  # stoppable, but held: STARTING, nothing measured
         assert debt(orch) == 2 * GIB
         await until(lambda: orch.status().readiness.get("vllm", "").endswith("HTTP 503"))
         await asyncio.sleep(0.2)  # longer than FAST.recovery_ready_timeout_s
@@ -433,6 +470,7 @@ def test_recovery_resumes_probing_a_surviving_starting_workload(
         await orch.drain()
         assert not orch.is_busy("vllm")
         assert_consistent(orch)
+        assert store.start_times("vllm") == ()  # how long it took since the restart is no time
         store.close()
 
     run(scenario())

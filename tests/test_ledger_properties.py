@@ -12,8 +12,9 @@ exercised:
 * Switch exclusivity: a pool is owned by at most one eviction switch, and a
   switching candidate is admitted only after its victims are verified.
 
-Plus: STARTING/RESERVED hold their full charge; negative headroom is not
-clamped; the gates admit exactly when the reference says so.
+Plus: RESERVED holds its full charge and STARTING owes what it does not use
+yet; negative headroom is not clamped; the gates admit exactly when the
+reference says so.
 """
 
 from __future__ import annotations
@@ -34,11 +35,7 @@ from hypothesis.stateful import (
 
 from ballastd.errors import AlreadyReleased, GateClosed, InvalidTransition, SwitchLocked
 from ballastd.ledger import ChargeLedger, ProbeSweep
-from ballastd.lifecycle import (
-    FULL_CHARGE_STATES,
-    LAUNCHED_STATES,
-    WorkloadState,
-)
+from ballastd.lifecycle import LAUNCHED_STATES, WorkloadState
 from ballastd.topology import Topology
 from tests.helpers import (
     BIG_SPLIT,
@@ -119,12 +116,11 @@ def test_headroom_never_exceeds_observed_without_credits(scenario: Scenario) -> 
 
 
 @given(scenarios(), st.data())
-def test_full_charge_states_ignore_usage(scenario: Scenario, data: st.DataObject) -> None:
+def test_starting_usage_lowers_only_its_own_debt(scenario: Scenario, data: st.DataObject) -> None:
     topo, workloads, available = scenario
     starting = [w for w in workloads if w.state is S.STARTING]
     assume(starting)
     ledger = build_ledger(topo, workloads, available)
-    before = _headroom(ledger)
     launched = {
         e.workload_id: (
             {d: data.draw(_BYTES) for d in e.charges} if e.state is S.STARTING else dict(e.usage)
@@ -133,10 +129,14 @@ def test_full_charge_states_ignore_usage(scenario: Scenario, data: st.DataObject
         if e.state in LAUNCHED_STATES
     }
     ledger.apply_sweep(ProbeSweep(3, 20, available, launched))
-    assert _headroom(ledger) == before
     for e in ledger.entries():
-        if e.state in FULL_CHARGE_STATES:
+        if e.state is S.STARTING:
+            used = launched[e.workload_id]
+            assert all(e.debt(d) == max(0, c - used[d]) for d, c in e.charges.items())
+        elif e.state is S.RESERVED:
             assert all(e.debt(d) == c for d, c in e.charges.items())
+    for ph in ledger.headroom().values():
+        assert 0 <= ph.settling <= ph.debt
 
 
 @given(scenarios(), st.data())

@@ -40,7 +40,7 @@ class LinuxUMAProbe:
             fields = {}
             for line in (self.root / "meminfo").read_text().splitlines():
                 key, _, raw = line.partition(":")
-                if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree", "Inactive(file)"):
                     value, unit = raw.split()
                     if unit != "kB" or key in fields:
                         raise ValueError(key)
@@ -52,6 +52,7 @@ class LinuxUMAProbe:
                 mem_available=fields["MemAvailable"],
                 swap_total=fields["SwapTotal"],
                 swap_free=fields["SwapFree"],
+                file_cache=fields.get("Inactive(file)"),
             )
 
     def read_memory_pressure(self) -> MemoryPressure:

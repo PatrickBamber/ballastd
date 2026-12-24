@@ -27,6 +27,7 @@ ballast service install|start|stop|uninstall|status|print [--scope user|system] 
 ballast service install --create-tokens   # first makes ballastd.env with random tokens, unless it is there
 ballast link [--directory D] listen HOST PORT|invite [--address A]|pending|approve FP [--control]|revoke FP|list   # on the target
 ballast link connect HOST PORT --name N --fingerprint FP|disconnect FP   # on the dashboard's machine; needs ballastd[links]
+ballast link share-back FP [--control] [--address HOST]|unlink FP|introduce A B|proposals|accept ID [--control]
 ballast service uninstall --drain [--force]   # POST /drain first; fails closed unless --force; not on Windows
 ```
 
@@ -45,8 +46,10 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
-| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `environments.js` (tabs and overview), `machines.js` (Settings: links, why one is offline), `pairing.js` (the dialogs of both sides), `signin.js`, `tour.js` (the introduction), `dom.js`, `style.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
-| `links.py`, `link_store.py`, `link_scope.py` | `ballast link`: mTLS listener and client, invitations, grants and keys on disk, the list of operations a link may carry. Why: `docs/decisions/0008-linked-environments.md` |
+| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `environments.js` (tabs and overview), `map.js` (map and list of all machines, the panel of one), `suggestions.js` (suggested actions, only after a confirmation), `memory.js` (the bar of a pool and what is free now), `owners.js` (names of holders), `starting.js` (time of a start), `advise.js` (the Optimise dialog), `machines.js` (Settings: links, why one is offline), `pairing.js` (the dialogs of both sides), `signin.js`, `tour.js` (the introduction), `dom.js`, `style.css`, `memory.css`, `fleet.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
+| `links.py`, `link_store.py`, `link_scope.py` | `ballast link`: mTLS listener and client, invitations, grants and keys on disk, the list of operations a link may carry. Why: `docs/decisions/0008-linked-environments.md`; the way back, introductions, several routes: `docs/decisions/0010-two-way-links.md` |
+| `api/fleet.py` | `GET /fleet/suggestions`: reads this and the linked machines, suggests, never acts |
+| `orchestrator/advice.py` | Level of a pool (`roomy`, `low`, `settling`, `over`) and advice of `POST /optimise/plan` (pure, for people only) |
 | `api/environments.py`, `api/placement.py`, `web/environments.js` | `/environments`: this and the linked machines, one hop; `POST /placement`: compares dry runs, starts nothing; the tabs, the overview and the choice |
 | `api/machines.py` | `/links`: pairing, approval and revocation for the dashboard, over `links.py` |
 | `api/signin.py` | `/sign-in`: a browser gets a session from the tray. Why: `docs/decisions/0009-supervision-and-sign-in.md` |
@@ -93,7 +96,7 @@ All must pass with zero warnings before committing. Verification runbook:
 - Active reservations count against headroom everywhere (plan, lease, reservation); their
   evictions take the same pool switch locks and verified release as workloads. `drain`
   releases through the same verified path and reports, never hides, what stayed charged.
-- Usage of a scope = `max(0, memory.current - inactive_file)` (never minus `file`: it
+- Usage of a scope = `max(0, memory.current - inactive_file - active_file)` (both are in `MemAvailable`; never minus `file`: it
   includes shmem) + NVML memory of its processes on `shared_memory` GPUs. VRAM of a
   discrete GPU never counts in a unified/RAM pool. NVML is read before and after host
   memory (`SharedGpuUsage.around`) and each process gets the lower figure; availability is
@@ -105,6 +108,8 @@ All must pass with zero warnings before committing. Verification runbook:
   the card's remaining used VRAM, credit only the largest per owner, never add them up.
   Totals above the card's used VRAM are dropped, never a failed sweep. GTT overlaps the
   cgroup's charge (pinned host memory): host usage is the larger of the two, never the sum.
+- Only a RESERVED workload owes its full charge. One that was launched, also while it is STARTING, owes `max(0, charge - usage)`;
+  `begin_start` forgets all usage, and what was not measured stays owed.
 - Gates use only `headroom = observed_headroom - reservation_debt`. An attributed and
   measured reservation owes `max(0, bytes - usage)`, any other its full size.
   `observed_headroom` ignores reservations and is telemetry only.
@@ -145,12 +150,18 @@ All must pass with zero warnings before committing. Verification runbook:
   lesser of the caller's own scope and the target's grant, which is read again for every request. `link_scopes` in
   an ASGI scope is set by `Environments.dispatch` only. No ballastd token crosses a link. The link listener is the one
   that may bind beyond loopback without tokens: mutual TLS takes their place, and a client without a certificate is
-  heard only while an invitation is open. An invitation is sent only after the target's fingerprint matched, and never
+  heard only while an invitation or an approved introduction (at most 24 hours) is open. An invitation is sent only after the target's fingerprint matched, and never
   logged or stored in clear. The listener counts a connection before TLS begins (`Links.arriving`, per host and in
   total; when full, the busiest host gives way) and moves it to `Links.known` only once its certificate has a grant. Calls out have slots per peer; a change
   takes its slot in the same step that finds it free, else it is refused (`peer_busy`), never queued. A task cancelled
   before its first step runs no `finally`: the socket is closed by a done callback. A listener or links file that fails never stops the
   daemon. Data of a peer passes `readable` before the GUI keeps it. A peer's 401 never reaches the browser, which would end the user's session.
+- Link messages (`/link/offer`, `/link/introduce`, `/link/unlink`) are a second allowlist (`link_scope.message`). `Links` handles
+  them itself: they never reach the HTTP app, and change only what belongs to the key that spoke. A grant is tied to a machine
+  only by pinned TLS or a signature of that machine's listener key. No message lets anybody in: an offer only says where a machine is, and an
+  introduction is a proposal until a user approves it here. Its code is never logged or shown, and is stored in clear only where
+  it is redeemed from. Another route is tried only before anything was written, so nothing is delivered twice. Every certificate has a subject of its own (OpenSSL
+  trusts only the first of two with the same one).
 - `/links` (`api/machines.py`) needs control scope for every route, also to read, and no route of it crosses a link. Without
   configured tokens it neither invites nor approves (`require_guarded`), as any local program could then open the machine
   to others; taking access back always works. `refuse` ends only a request that is still pending. An
@@ -193,7 +204,7 @@ All must pass with zero warnings before committing. Verification runbook:
 - Drivers launch argv only; there is no shell mode.
 - Readiness probes are data, never commands: loopback-only `http://` GET (no credentials,
   fragment, redirects or proxies) or TCP connect; `interval_s`/`timeout_s` < `startup_timeout_s`.
-  A probed workload stays STARTING (full charge, startup slot) until it passes; recovery resumes
+  A probed workload stays STARTING (owes what it does not use yet, startup slot) until it passes; recovery resumes
   probing a surviving STARTING row in the background (`readiness_resumed`) instead of blocking.
   A probing workload is not busy: stop/release/drain/lease expiry end it; shutdown leaves it
   STARTING (uvicorn's signal handler calls `DaemonRuntime.begin_shutdown` at once).
@@ -305,8 +316,9 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /about` · `GET /activity` · `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
 `DELETE /leases/{id}` · `GET /workloads` · `GET /workloads/{id}` · `POST /workloads/{id}/stop` ·
 `GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
-`GET /environments` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
-`POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` ·
+`GET /environments` · `GET /fleet/suggestions` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
+`POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` · `POST /links/targets/{fingerprint}/share-back` · `DELETE /links/machines/{fingerprint}` ·
+`POST /links/preferences` · `POST /links/introductions` · `POST /links/proposals/{id}/approve`, `/refuse` ·
 `POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
