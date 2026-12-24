@@ -694,6 +694,3 @@ Source layout (`src/ballastd/`):
 
 ballastd is licensed under [Apache-2.0](https://github.com/PatrickBamber/ballastd/blob/main/LICENSE).
 Redistributors must keep [NOTICE](https://github.com/PatrickBamber/ballastd/blob/main/NOTICE).
-
-Releases up to and including v0.4.0 and the untagged versions 0.4.1 through 0.5.x
-on `main` were published under MIT.

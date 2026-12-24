@@ -18,10 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- Relicensed ballastd under Apache-2.0. Redistributors must keep `NOTICE`.
-  Releases up to and including v0.4.0 and the untagged versions 0.4.1 through 0.5.x
-  on `main` were published under MIT.
-
+- Licence changed to Apache-2.0.
 - The dashboard shows current access and lets a read-only user unlock full control
   in Settings without clearing a working token first.
 - The dashboard and tray show the daemon's hostname or configured `[daemon]`
