@@ -14,6 +14,9 @@ Memory that manages itself if you let it, advice from what vLLM really uses, and
 ### Upgrading from 0.5.3
 
 - Links, tokens and the configuration stay as they are.
+- Update the machine whose dashboard you use first. An older dashboard cannot offer a 0.6.0 machine under "Where should it
+  run?" while that one has a start warning.
+- Names given to linked machines before 0.6.0 count as not chosen by you, so the next share-back from there can change them.
 - The state database moves to schema 6 at the first start. An older daemon cannot open it afterwards, and cannot read links
   that were paired by hand with 0.6.0. Keep a copy of the state and links directories if you may want to go back.
 
@@ -48,6 +51,8 @@ Memory that manages itself if you let it, advice from what vLLM really uses, and
   wait. It needs a day of readings, one engine, and a cache set with `--kv-cache-memory-bytes`.
 - Hybrid models need a block of the cache for each of `--max-num-seqs` (256 unless set), so a small cache may need a lower
   limit, such as 32. Requests above it wait.
+- `ballast reserve … -- SCRIPT` measures the first container that the script starts. If that is only a helper, name the right
+  one with `--docker-container`.
 - The start warning is only a warning, as not every version of vLLM checks its free memory.
 
 ## [0.5.3] - not released
