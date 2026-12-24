@@ -6,7 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-Version 0.5.2.
+## [0.5.2] - not yet released
+
+Several machines in one dashboard, a daemon that comes back by itself, and sign-in from the tray. It includes
+everything since 0.4.0; 0.4.1 and 0.5.0 were steps on the way without a release of their own. All of it in
+one text: [release notes](docs/release-notes/v0.5.2.md).
 
 ### Added
 
@@ -39,12 +43,12 @@ Version 0.5.2.
   them off, and `links_dir` still moves them. Nothing listens before you share a machine.
 - The sign-in page says which computer it belongs to, and where that one keeps its tokens.
 - An installed service gets the restarts once you run `ballast service install` again.
-
 - The dashboard shows current access and lets a read-only user unlock full control
   in Settings without clearing a working token first.
 - The dashboard and tray show the daemon's hostname or configured `[daemon]`
   `display_name` and total pool capacity.
 - Optimise explains how many workloads stayed and when to check metrics.
+- ballastd is under the Apache License 2.0. The wheel and the source archive contain `LICENSE` and `NOTICE`.
 
 ### Fixed
 
