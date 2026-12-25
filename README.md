@@ -172,7 +172,7 @@ Agents can plan, take a lease, reserve memory and release it through the MCP ser
 (`ballast mcp`, or `/mcp` on the daemon). This prints the entry to paste into your client:
 
 ```sh
-ballast mcp config --client claude-code --url http://127.0.0.1:7433 --no-token   # or codex, cursor, generic
+ballast mcp config --client claude-code   # or codex, cursor, generic
 ```
 
 Plugins with a matching skill are in

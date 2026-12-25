@@ -149,17 +149,18 @@ On Windows a restart ends the workloads that run.
 ## 3. Connect an agent
 
 ```sh
-ballast mcp config --client claude-code --url http://127.0.0.1:7433 --no-token   # or codex, cursor, generic
+ballast mcp config --client claude-code   # or codex, cursor, generic
 ```
 
-This prints an entry to paste into the client. `--url` names the daemon on this machine, with
-the `port` of your file: without it the entry is for whatever `BALLAST_URL` names, such as an
-SSH tunnel to another machine. With `--no-token` it never sends a token that is meant for
-another daemon. Plugins are described in [PLUGINS.md](PLUGINS.md).
+This prints an entry to paste into the client. It has no address and no token: `ballast mcp` finds
+the daemon of this machine, with the `port` of your file, and its token file (below). If
+`BALLAST_URL` is set, such as for an SSH tunnel to another machine, the entry is for that one.
+Plugins are described in [PLUGINS.md](PLUGINS.md).
 
-If you set tokens (below), write `--token-env LOCAL_BALLASTD_TOKEN` instead of `--no-token`.
-The entry then names that variable, but never contains the token. Set it where the agent
-starts, for example in the shell you start it from:
+The token file is only for the daemon of this machine, so an entry with `--url` never uses it. To name
+a daemon by its address, add `--token-env LOCAL_BALLASTD_TOKEN`, or `--no-token` if it has no
+tokens. The entry then names that variable, but never contains the token. Set it where the
+agent starts, for example in the shell you start it from:
 
 ```sh
 export LOCAL_BALLASTD_TOKEN="$(sed -n 's/^BALLASTD_MUTATE_TOKEN=//p' \
