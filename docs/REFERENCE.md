@@ -50,7 +50,8 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 - **MCP**: `ballast mcp --transport stdio` (a proxy to the daemon), or streamable HTTP served
   by the daemon at `/mcp`. Tools: `get_status`, `plan_workload`, `acquire_lease`,
   `release_lease`, `doctor`, `list_reservations`, `reserve_memory`, `renew_reservation`,
-  `release_reservation`, `drain`, `get_auto_optimise_settings`, `set_auto_optimise_settings`.
+  `release_reservation`, `drain`, `get_auto_optimise_settings`, `set_auto_optimise_settings`,
+  `get_job_settings`, `set_job_settings`.
   `ballast mcp config --client claude-code|codex|cursor|generic
   [--transport stdio|streamable-http]` prints a client entry. It refers to `BALLASTD_TOKEN`
   (change with `--token-env`) and never contains the secret.
@@ -145,15 +146,16 @@ Each token is at least 16 characters. Several, separated by commas, are accepted
 
 ## Reservations and drain
 
-`ballast reserve 12GiB [--pool P] [--ttl S] [--label L] [--no-evict] -- CMD...` holds memory
+`ballast reserve 12GiB [--pool P] [--ttl S] [--label L] -- CMD...` holds memory
 while CMD runs, for work ballastd does not launch. `BALLAST_RESERVATION_ID` is exported to
 CMD, the reservation is renewed in the background (every TTL/3 by default) and released on
 exit or SIGINT/SIGTERM. CMD's exit status is forwarded. Without CMD it is held until
 signalled.
 
-- A reservation counts against headroom for plans, leases and other reservations. It can
-  evict lower-priority evictable workloads (verified), never `evictable = false` ones or the
-  safety floor.
+- A reservation counts against headroom for plans, leases and other reservations. With `--evict` it
+  can evict lower-priority evictable workloads (verified), never `evictable = false` ones or the
+  safety floor. So can one without CMD, and one over HTTP or MCP unless it says `"evict": false`.
+- CMD is a job: it [gives way to other work](#jobs-give-way).
 - It survives daemon restarts and expires after its TTL unless renewed.
 - On Linux with a systemd user manager, CMD runs in its own transient scope and the
   reservation is *attributed* to it: only what CMD does not use yet stays held, so its memory
@@ -181,6 +183,39 @@ signalled.
 - HTTP: `GET|POST /reservations` (optional `cgroup` or `pid`, plus `boot_id`),
   `POST /reservations/{id}/attribution`, `POST /reservations/{id}/renew`,
   `DELETE /reservations/{id}`.
+
+### Jobs give way
+
+A command under `ballast reserve SIZE -- CMD` has a low processor priority, and it waits for its memory instead of having a
+workload stopped. In a [trial](decisions/0011-jobs-give-way.md) that cost no throughput and halved the delay of a
+task that has to answer quickly. Nothing is capped: alone on the machine, a job gets the whole processor.
+
+```toml
+[jobs]
+cpu_weight = 35
+nice = 19
+macos_background = true
+memory_wait_s = 600
+may_stop_workloads = false
+```
+
+| Setting | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `cpu_weight` | 35 | 1 to 100 | Linux with a systemd user session: the weight of the job's scope. Everything else has 100, so 100 turns it off |
+| `nice` | 19 | 0 to 19 | Linux and macOS: the nice value of the job. 0 turns it off |
+| `macos_background` | on | | macOS: `taskpolicy -b`. The job runs on the efficiency cores with slower disk access, and takes much longer, also on an idle Mac |
+| `memory_wait_s` | 600 | 0 to 86400 | How long a job waits until its memory is free. Then it ends with exit code 4, and CMD never ran |
+| `may_stop_workloads` | off | | Stop workloads of lower priority for a job instead of waiting |
+
+Change them in the dashboard under **Advanced**, with `ballast jobs set NAME=VALUE` (`ballast jobs show`, `ballast jobs reset`), over
+MCP (`set_job_settings`), over HTTP (`GET|POST /jobs/settings`), or in the file. They work like the
+settings of Auto Optimise, are kept in `jobs.json` in the state directory, and count for jobs that start from then on.
+
+For one job: `--priority normal` leaves its priority alone, `--wait SECONDS` sets the wait, and `--evict` or `--no-evict` decides at
+once, without waiting unless `--wait` says so.
+
+What this doesn't do: a weight counts only among the programs of the same user, and does not reach containers or system services. A container that
+CMD starts through Docker keeps the normal priority. Windows sets no priority. Jobs that wait have no order.
 
 `ballast drain [--close]` (`POST /drain`) releases all reservations and stops all leased
 workloads with verified release. It reports anything it could not release and exits 1.

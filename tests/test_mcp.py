@@ -19,6 +19,7 @@ from ballastd.api.schemas import (
     ReserveRequest,
 )
 from ballastd.autosettings import AutoSettingsChange
+from ballastd.jobsettings import JobSettingsChange
 from ballastd.mcp import SUPPORTED_PROTOCOL_VERSIONS, McpServer, ToolFailure
 from ballastd.mcp.server import FORBIDDEN, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND
 from ballastd.mcp.transports import run_stdio
@@ -69,6 +70,14 @@ class StubBackend:
 
     async def change_auto_settings(self, change: AutoSettingsChange) -> dict[str, Any]:
         self.calls.append(("change_auto_settings", change))
+        return {"settings": []}
+
+    async def job_settings(self) -> dict[str, Any]:
+        self.calls.append(("job_settings", None))
+        return {"settings": []}
+
+    async def change_job_settings(self, change: JobSettingsChange) -> dict[str, Any]:
+        self.calls.append(("change_job_settings", change))
         return {"settings": []}
 
     async def drain(self, request: DrainRequest) -> dict[str, Any]:
@@ -166,6 +175,8 @@ class TestTools:
             "drain",
             "get_auto_optimise_settings",
             "set_auto_optimise_settings",
+            "get_job_settings",
+            "set_job_settings",
         }
         for tool in tools:
             schema = tool["inputSchema"]

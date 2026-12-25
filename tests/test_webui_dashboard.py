@@ -14,7 +14,8 @@ from typing import Any
 import pytest
 
 from ballastd.api.auth import browser_refusal
-from ballastd.autosettings import SETTINGS, AutoSettings
+from ballastd.autosettings import SETTINGS, AutoSettings, Setting
+from ballastd.jobsettings import JOB_SETTINGS
 from ballastd.tray.desktop import _COLOURS
 from ballastd.tray.model import Readiness, Snapshot
 from tests.test_tray import status as tray_status
@@ -909,24 +910,30 @@ def test_a_server_that_is_still_loading_does_not_look_broken(
     assert ("normal while it loads" in cards) is not shown
 
 
-def tuning(**values: Any) -> dict[str, Any]:
-    current = {**AutoSettings().model_dump(), **values}
-    rows = [
+def rows_of(settings: dict[str, Setting], **values: Any) -> list[dict[str, Any]]:
+    return [
         {
             "name": name,
             "label": each.label,
             "help": each.help,
             "unit": each.unit,
-            "value": current[name],
+            "value": values.get(name, each.default),
             "source": "saved" if name in values else "default",
             "fallback": each.default,
             "default": each.default,
             "minimum": each.low,
             "maximum": each.high,
         }
-        for name, each in SETTINGS.items()
+        for name, each in settings.items()
     ]
-    return {"mode": "off", "problem": None, "settings": rows}
+
+
+def tuning(**values: Any) -> dict[str, Any]:
+    return {"mode": "off", "problem": None, "settings": rows_of(SETTINGS, **values)}
+
+
+def job_tuning(**values: Any) -> dict[str, Any]:
+    return {"problem": None, "settings": rows_of(JOB_SETTINGS, **values)}
 
 
 def advanced(tmp_path: Path, *steps: Any, access: str = "control", **more: Any) -> Any:
@@ -1056,6 +1063,36 @@ def test_a_reset_asks_for_the_file_or_the_default(
     )
     assert [c["body"] for c in result["calls"]] == [dict.fromkeys(names)]
     assert "Back to" not in text(result["seen"][-1]["areas"]["auto-tuning"])
+
+
+def test_the_settings_of_jobs_are_there_too_and_go_to_their_own_address(tmp_path: Path) -> None:
+    result = advanced(
+        tmp_path,
+        ["tune", ["tune", "cooldown_s", "60"]],
+        ["tune", ["tune", "nice", "5"]],
+        ["tune", ["tune", "may_stop_workloads", True]],
+        ["tuned", "save"],
+        jobs=job_tuning(),
+        replies=[
+            [200, tuning(cooldown_s=60)],
+            [200, job_tuning(nice=5, may_stop_workloads=True)],
+        ],
+    )
+    _, opened, _, _, changed, saved = result["seen"]
+    page = text(opened["areas"]["auto-tuning"])
+    assert "Jobs with ballast reserve" in page
+    assert all(each.help in page for each in JOB_SETTINGS.values())
+    assert "Save 3 changes" in text(changed["areas"]["auto-tuning"])
+    assert [(c["path"], c["body"]) for c in result["calls"]] == [
+        ("optimise/settings", {"cooldown_s": 60}),
+        ("jobs/settings", {"nice": 5, "may_stop_workloads": True}),
+    ]
+    assert "Not saved" not in text(saved["areas"]["auto-tuning"])
+
+
+def test_a_daemon_without_settings_of_jobs_shows_none(tmp_path: Path) -> None:
+    opened = advanced(tmp_path)["seen"][1]
+    assert "Jobs with ballast reserve" not in text(opened["areas"]["auto-tuning"])
 
 
 def test_an_older_daemon_has_no_advanced_settings_but_still_a_warning(tmp_path: Path) -> None:

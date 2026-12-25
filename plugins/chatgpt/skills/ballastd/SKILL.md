@@ -87,6 +87,9 @@ allowed range of each value. Call `set_auto_optimise_settings` only when the use
 change: it applies to everybody on that machine and stays after a restart. `null` takes a change
 back. Neither tool turns Auto Optimise on or off.
 
+`get_job_settings` and `set_job_settings` do the same for commands under `ballast reserve SIZE -- COMMAND`:
+their processor priority, and how long they wait for memory.
+
 ## Drain safely
 
 `drain` ends the leases and reservations of every owner. Call it only when the

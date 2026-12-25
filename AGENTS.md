@@ -17,7 +17,7 @@ python3 scripts/check_release_package.py   # build wheel + sdist, inspect, insta
 scripts/mac_smoke.sh [--wheel FILE|--pypi [VERSION]] [--python PATH]   # installs into a temporary directory and checks it on a real Mac
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--env-file F]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
-ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [--cgroup P | --pid N] [--no-scope] [-- CMD…]
+ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--evict|--no-evict] [--wait S] [--priority low|normal] [--cgroup P | --pid N] [--no-scope] [-- CMD…]
 ballast reservations|drain [--close]
 ballast lease acquire W [--owner O] [--ttl S|never] [--idle-ttl S|never]   # standing lease, waits for readiness
 ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # owner default: cli-<user>
@@ -25,6 +25,7 @@ ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
 ballast optimise [--dry-run] [--yes]   # plan, ask, evict idle workloads
 ballast auto show|set NAME=VALUE…|reset NAME…|--all|mode off|balanced|aggressive   # Auto Optimise and its settings
+ballast jobs show|set NAME=VALUE…|reset NAME…|--all   # how commands under `reserve` give way
 ballast demo [--port N]   # three linked made-up machines for recordings (docs/DEMO.md)
 ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
 ballast service install|start|stop|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd|taskscheduler] [--dry-run]
@@ -89,6 +90,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `orchestrator/attribution.py` | Resolves reservation targets on the host and keeps them disjoint from workload scopes and each other |
 | `probes/usage.py` | `SharedGpuUsage`: NVML per-process memory of unified-memory GPUs, used by sweeps, reservations and `calibrate`; `AmdGpuUsage`: VRAM/GTT per process on AMD GPUs, used by sweeps and reservations |
 | `probes/drm_fdinfo.py`, `probes/amd_smi.py` | amdgpu clients from `/proc/<pid>/fdinfo`; `amd-smi process\|list --json` fallback (fixture-verified only, no real AMD hardware yet) |
+| `jobsettings.py`, `cpupriority.py` | `[jobs]`: `JOB_SETTINGS`, `<state_dir>/jobs.json`, through the same `SettingsBook` as Auto Optimise; the argv that lowers the priority of a job (`nice`, `CPUWeight`, `taskpolicy -b`). Why: `docs/decisions/0011-jobs-give-way.md` |
 | `transientscope.py` | `systemd-run --user --scope` for `ballast reserve -- CMD` |
 | `readiness.py` | `[workloads.readiness]` probes (loopback HTTP GET / TCP connect, validated at load); STARTING -> RUNNING only once it passes |
 | `__init__.py` | `__version__`, the only place the version is set (`pyproject.toml` reads it; `X.Y.Z.devN` between releases; the plugin manifests must equal it, as `X.Y.Z-dev.N`) |
@@ -135,6 +137,8 @@ All must pass with zero warnings before committing. Verification runbook:
   records it (`_check_claim`, symmetric) and on every sweep; an overlapping, replaced,
   unreadable or implausible one is held in full and cannot fail a sweep.
 - `last_sweep_error`/`sweep_age_s` live on the orchestrator and describe every sweep.
+- A job (`ballast reserve SIZE -- CMD`) gets a priority, never a limit, and without `--evict` or `may_stop_workloads` no workload is
+  stopped for it. Everything before CMD execs the next program, so PID, signals and streams stay those of CMD.
 - `ballast run|reserve` do slow work in `_prepare`, before anything is held; the
   "still held?" check stays directly before `Popen`.
 - Every method but GET/HEAD/OPTIONS passes `BrowserGate` (after auth): a foreign `Origin` ->
@@ -353,7 +357,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /environments` · `GET /fleet/suggestions` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
 `POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` · `POST /links/targets/{fingerprint}/share-back` · `DELETE /links/machines/{fingerprint}` ·
 `POST /links/preferences` · `POST /links/introductions` · `POST /links/proposals/{id}/approve`, `/refuse` ·
-`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET|POST /optimise/settings` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
+`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET|POST /optimise/settings` · `GET|POST /jobs/settings` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools
@@ -372,6 +376,8 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | `drain` | mutate | `close?` |
 | `get_auto_optimise_settings` | read | none |
 | `set_auto_optimise_settings` | mutate | any setting of `[auto_optimise]` (`null` = back to the configuration) |
+| `get_job_settings` | read | none |
+| `set_job_settings` | mutate | any setting of `[jobs]` (`null` = back to the configuration) |
 
 Plugins (`plugins/claude-code`, `plugins/chatgpt`; install: `docs/PLUGINS.md`) wrap this server.
 Their versions follow `ballastd.__version__`; the JSON tool calls in each `SKILL.md` are validated

@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Generic, Literal, TypeVar
 
 from pydantic import Field, ValidationError, ValidationInfo, field_validator
 from pydantic.types import Strict
@@ -24,6 +24,7 @@ from ballastd.errors import SettingsNotSaved
 from ballastd.strict import StrictModel
 
 __all__ = [
+    "FILE_NAME",
     "SETTINGS",
     "ActiveMode",
     "AutoSettings",
@@ -38,7 +39,7 @@ FILE_NAME: Final = "auto-optimise.json"
 
 ActiveMode = Literal["balanced", "aggressive"]
 Source = Literal["saved", "config", "default"]
-Unit = Literal["percent", "seconds", "count"]
+Unit = Literal["percent", "seconds", "count", "switch"]
 Value = int | float
 
 
@@ -56,6 +57,10 @@ class Setting:
 
     def check(self, value: object) -> Value:
         """The value, or a :class:`ValueError` that says what is allowed."""
+        if self.unit == "switch":
+            if isinstance(value, bool):
+                return value
+            raise ValueError("has to be true or false")
         whole = self.unit == "count"
         unit = {"percent": " percent", "seconds": " seconds", "count": ""}[self.unit]
         kind = "whole number" if whole else "number"
@@ -197,7 +202,11 @@ class AutoSettingsChange(StrictModel):
         return None if value is None else SETTINGS[str(info.field_name)].check(value)
 
 
-def _read(path: Path) -> tuple[dict[str, Value], str | None]:
+Settings = TypeVar("Settings", bound=StrictModel)
+Change = TypeVar("Change", bound=StrictModel)
+
+
+def _read(path: Path, body: type[StrictModel]) -> tuple[dict[str, Value], str | None]:
     """The saved changes and, if they cannot be used, why. Then none of them counts."""
     try:
         found = json.loads(path.read_text(encoding="utf-8"))
@@ -206,31 +215,31 @@ def _read(path: Path) -> tuple[dict[str, Value], str | None]:
     except (OSError, ValueError) as exc:
         return {}, f"the saved settings cannot be read ({type(exc).__name__})"
     try:
-        change = AutoSettingsChange.model_validate(found)
+        change = body.model_validate(found)
     except ValidationError as exc:
         places = ", ".join(".".join(map(str, e["loc"])) or "the file" for e in exc.errors())
         return {}, f"the saved settings are not valid ({places})"
     return change.model_dump(exclude_unset=True, exclude_none=True), None
 
 
-class SettingsBook:
+class SettingsBook(Generic[Settings, Change]):
     """The settings in force, where each comes from, and the file with the changes."""
 
-    def __init__(self, configured: AutoSettings, state_dir: Path) -> None:
+    def __init__(self, configured: Settings, body: type[Change], path: Path) -> None:
         self.configured = configured
-        self._path = state_dir / FILE_NAME
-        self._saved, self.problem = _read(self._path)
+        self._path = path
+        self._saved, self.problem = _read(path, body)
         self.current = self._merge(self._saved)
 
-    def _merge(self, saved: Mapping[str, Value]) -> AutoSettings:
-        return AutoSettings.model_validate({**self.configured.model_dump(), **saved})
+    def _merge(self, saved: Mapping[str, Value]) -> Settings:
+        return type(self.configured).model_validate({**self.configured.model_dump(), **saved})
 
     def source(self, name: str) -> Source:
         if name in self._saved:
             return "saved"
         return "config" if name in self.configured.model_fields_set else "default"
 
-    def change(self, change: AutoSettingsChange) -> AutoSettings:
+    def change(self, change: Change) -> Settings:
         """Save first, then use: what is in force is also what the next start finds."""
         asked = change.model_dump(exclude_unset=True)
         saved = {k: v for k, v in {**self._saved, **asked}.items() if v is not None}

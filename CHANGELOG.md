@@ -14,6 +14,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stops, how many stops in a row, how long a plan stays valid, and how long to wait for a server. The defaults are the figures that were fixed before.
   Change them in the dashboard under **Advanced**, with `ballast auto`, in `[auto_optimise]` in `ballastd.toml`, or over MCP.
 - `ballast auto mode` turns Auto Optimise on and off from the command line.
+- **Jobs give way to other work.** A command under `ballast reserve SIZE -- COMMAND` now has a low processor priority: a low cgroup weight and
+  `nice` on Linux, background quality of service and `nice` on macOS. Nothing is capped. `--priority normal` turns it off for one command.
+- Settings for jobs under **Advanced**, with `ballast jobs`, in `[jobs]` in `ballastd.toml`, and over MCP (`get_job_settings`, `set_job_settings`).
+- `ballast reserve --wait SECONDS` waits until the memory is free. `--evict` says that workloads may be stopped for it.
+
+### Changed
+
+- **`ballast reserve SIZE -- COMMAND` no longer stops workloads by itself.** It waits up to 10 minutes until the memory is free. Use `--evict`, or
+  `ballast jobs set may_stop_workloads=on`, for how it was. `--no-evict` still decides at once. Reservations without a command, over HTTP and
+  over MCP are as before.
 
 ## [0.6.2] - 2026-12-25
 

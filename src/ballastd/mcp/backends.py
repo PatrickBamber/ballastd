@@ -24,6 +24,7 @@ from ballastd.client import (
     profile_acquire_timeout,
     quote_segment,
 )
+from ballastd.jobsettings import JobSettingsChange
 from ballastd.mcp.server import JsonObject, ToolFailure
 
 __all__ = ["LocalBackend", "RemoteBackend"]
@@ -83,6 +84,12 @@ class LocalBackend:
 
     async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject:
         return self._service().change_auto_settings(change).model_dump(mode="json")
+
+    async def job_settings(self) -> JsonObject:
+        return self._service().job_settings().model_dump(mode="json")
+
+    async def change_job_settings(self, change: JobSettingsChange) -> JsonObject:
+        return self._service().change_job_settings(change).model_dump(mode="json")
 
 
 class RemoteBackend:
@@ -167,3 +174,9 @@ class RemoteBackend:
     async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject:
         body = change.model_dump(exclude_unset=True)
         return await self._call("POST", "/optimise/settings", body)
+
+    async def job_settings(self) -> JsonObject:
+        return await self._call("GET", "/jobs/settings")
+
+    async def change_job_settings(self, change: JobSettingsChange) -> JsonObject:
+        return await self._call("POST", "/jobs/settings", change.model_dump(exclude_unset=True))

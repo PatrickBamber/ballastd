@@ -29,7 +29,14 @@ import {
   throughput,
   workloadCards,
 } from "./visual.js";
-import { pending as pendingTuning, position, problemOf, tuningView, valueAt } from "./tuning.js";
+import {
+  pending as pendingTuning,
+  position,
+  problemOf,
+  same,
+  tuningView,
+  valueAt,
+} from "./tuning.js";
 
 const TOKEN_KEY = "ballastd.token";
 const SIGNED_IN_KEY = "ballastd.signed-in";
@@ -763,7 +770,9 @@ function fillTuning() {
   const settings = tuning.found?.settings ?? [];
   for (const input of $("auto-tuning").querySelectorAll("[data-tune]")) {
     const setting = settings.find(({ name }) => name === input.dataset.tune);
-    input.value = tuning.draft[setting.name] ?? String(setting.value);
+    const text = tuning.draft[setting.name] ?? String(setting.value);
+    if (setting.unit === "switch") input.checked = text === "true";
+    else input.value = text;
   }
   for (const input of $("auto-tuning").querySelectorAll("[data-slide]")) {
     const setting = settings.find(({ name }) => name === input.dataset.slide);
@@ -1903,13 +1912,46 @@ $("auto-optimise").addEventListener("click", (event) => {
   });
 });
 
+const TUNED = ["optimise/settings", "jobs/settings"];
+
+async function readTuning(api) {
+  const read = (path) => api("GET", path, undefined, { environment: "local" });
+  const [auto, jobs] = await Promise.all([
+    read(TUNED[0]),
+    read(TUNED[1]).catch(() => ({ settings: [], problem: null })),
+  ]);
+  return joined(auto, jobs);
+}
+
+const joined = (auto, jobs) => ({
+  settings: [
+    ...auto.settings.map((each) => ({ ...each, path: TUNED[0] })),
+    ...jobs.settings.map((each) => ({ ...each, path: TUNED[1] })),
+  ],
+  problem: auto.problem ?? jobs.problem,
+});
+
+async function changeTuning(api, changes) {
+  const known = tuning.found.settings;
+  const parts = TUNED.map((path) => known.filter((each) => each.path === path));
+  const answers = [];
+  for (const [at, path] of TUNED.entries()) {
+    const mine = parts[at].filter(({ name }) => name in changes);
+    const body = Object.fromEntries(mine.map(({ name }) => [name, changes[name]]));
+    answers.push(
+      mine.length
+        ? await api("POST", path, body, { environment: "local" })
+        : { settings: parts[at], problem: null },
+    );
+  }
+  return joined(...answers);
+}
+
 $("auto-advanced").addEventListener("toggle", async () => {
   if (!$("auto-advanced").open || Object.keys(tuning.draft).length) return;
   const { session } = state;
   try {
-    const found = await openSession()("GET", "optimise/settings", undefined, {
-      environment: "local",
-    });
+    const found = await readTuning(openSession());
     if (session === state.session && !Object.keys(tuning.draft).length) takeTuning(found);
   } catch (error) {
     if (session === state.session) notify("error", explain(error));
@@ -1921,10 +1963,13 @@ $("auto-tuning").addEventListener("input", ({ target }) => {
   const setting = tuning.found?.settings.find((each) => each.name === name);
   if (!setting) return;
   const slid = target.dataset.slide != null;
-  const next = slid ? String(valueAt(setting, target.value)) : target.value;
-  if (!problemOf(setting, next) && Number(next) === setting.value) delete tuning.draft[name];
+  const turned = setting.unit === "switch";
+  const typed = turned ? String(target.checked) : target.value;
+  const next = slid ? String(valueAt(setting, target.value)) : typed;
+  if (!problemOf(setting, next) && same(setting, next)) delete tuning.draft[name];
   else tuning.draft[name] = next;
   renderTuning(true);
+  if (turned) return;
   const other = slid ? "data-tune" : "data-slide";
   const twin = $("auto-tuning").querySelector(`[${other}=${name}]`);
   if (slid) twin.value = next;
@@ -1935,7 +1980,7 @@ $("auto-tuning").addEventListener("input", ({ target }) => {
 
 const saveTuning = (changes, message) =>
   perform("tuning", async (api) => {
-    takeTuning(await api("POST", "optimise/settings", changes, { environment: "local" }));
+    takeTuning(await changeTuning(api, changes));
     return message;
   });
 

@@ -33,6 +33,7 @@ from ballastd.api.schemas import (
     DrainResponse,
     EndingView,
     EvictedForView,
+    JobSettingsResponse,
     KeptView,
     LeaseView,
     MemorySampleView,
@@ -60,9 +61,10 @@ from ballastd.api.schemas import (
     WorkloadEventView,
     WorkloadSummary,
 )
-from ballastd.autosettings import SETTINGS, AutoSettingsChange
+from ballastd.autosettings import SETTINGS, AutoSettingsChange, Setting, SettingsBook
 from ballastd.buildinfo import build_commit
 from ballastd.errors import BallastError, UnknownReservation, UnknownWorkload
+from ballastd.jobsettings import JOB_SETTINGS, JobSettingsChange
 from ballastd.lease import Lease, TimerChoice, expires_at_ns, is_expired
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
@@ -129,6 +131,27 @@ def _evicted_for(cause: Cause | None) -> EvictedForView | None:
 
 def _kept(found: Iterable[Kept]) -> tuple[KeptView, ...]:
     return tuple(KeptView(workload_id=k.workload_id, reason=k.reason, code=k.code) for k in found)
+
+
+def _setting_views(
+    settings: Mapping[str, Setting], book: SettingsBook[Any, Any]
+) -> tuple[AutoSettingView, ...]:
+    now, then = book.current.model_dump(), book.configured.model_dump()
+    return tuple(
+        AutoSettingView(
+            name=name,
+            label=each.label,
+            help=each.help,
+            unit=each.unit,
+            value=now[name],
+            source=book.source(name),
+            fallback=then[name],
+            default=each.default,
+            minimum=each.low,
+            maximum=each.high,
+        )
+        for name, each in settings.items()
+    )
 
 
 class BallastService:
@@ -533,26 +556,22 @@ class BallastService:
     def auto_settings(self) -> AutoSettingsResponse:
         """The settings of Auto Optimise, where each comes from and what it may be."""
         book = self.runtime.auto_settings
-        now, then = book.current.model_dump(), book.configured.model_dump()
         return AutoSettingsResponse(
             mode=self.runtime.optimiser.auto_mode,
-            settings=tuple(
-                AutoSettingView(
-                    name=name,
-                    label=each.label,
-                    help=each.help,
-                    unit=each.unit,
-                    value=now[name],
-                    source=book.source(name),
-                    fallback=then[name],
-                    default=each.default,
-                    minimum=each.low,
-                    maximum=each.high,
-                )
-                for name, each in SETTINGS.items()
-            ),
+            settings=_setting_views(SETTINGS, book),
             problem=book.problem,
         )
+
+    def job_settings(self) -> JobSettingsResponse:
+        """The settings of jobs, in the same form."""
+        book = self.runtime.job_settings
+        return JobSettingsResponse(
+            settings=_setting_views(JOB_SETTINGS, book), problem=book.problem
+        )
+
+    def change_job_settings(self, change: JobSettingsChange) -> JobSettingsResponse:
+        self.runtime.change_job_settings(change)
+        return self.job_settings()
 
     def change_auto_settings(self, change: AutoSettingsChange) -> AutoSettingsResponse:
         self.runtime.change_auto_settings(change)

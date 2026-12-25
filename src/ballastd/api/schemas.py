@@ -266,23 +266,29 @@ class AutoOptimiseRequest(StrictModel):
 
 
 class AutoSettingView(StrictModel):
-    """One setting of Auto Optimise, with all that a form needs."""
+    """One setting, with all that a form needs."""
 
     name: StrictStr
     label: StrictStr
     help: StrictStr
-    unit: Literal["percent", "seconds", "count"]
-    value: StrictInt | StrictFloat
+    unit: Literal["percent", "seconds", "count", "switch"]
+    value: StrictBool | StrictInt | StrictFloat
     source: Literal["saved", "config", "default"]
-    fallback: StrictInt | StrictFloat
+    fallback: StrictBool | StrictInt | StrictFloat
     """The value after a reset: that of the configuration file, or the default."""
-    default: StrictInt | StrictFloat
-    minimum: StrictInt | StrictFloat
-    maximum: StrictInt | StrictFloat
+    default: StrictBool | StrictInt | StrictFloat
+    minimum: StrictBool | StrictInt | StrictFloat
+    maximum: StrictBool | StrictInt | StrictFloat
 
 
 class AutoSettingsResponse(StrictModel):
     mode: AutoMode
+    settings: tuple[AutoSettingView, ...]
+    problem: StrictStr | None = None
+    """Why saved changes were left out at the start."""
+
+
+class JobSettingsResponse(StrictModel):
     settings: tuple[AutoSettingView, ...]
     problem: StrictStr | None = None
     """Why saved changes were left out at the start."""
