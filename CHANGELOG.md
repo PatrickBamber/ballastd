@@ -15,6 +15,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Change them in the dashboard under **Advanced**, with `ballast auto`, in `[auto_optimise]` in `ballastd.toml`, or over MCP.
 - `ballast auto mode` turns Auto Optimise on and off from the command line.
 
+### Fixed
+
+- `ballast mcp config` printed an entry with `--url http://127.0.0.1:7433`, whatever port the daemon has, and
+  an address that is given never gets the local token: a daemon with tokens answered 401. The entry for the daemon of this machine now has
+  no address, so `ballast mcp` finds it and its token file. **Print an existing entry again, or remove `--url` from it.**
+- An MCP client that passes on `${BALLASTD_TOKEN}` as it is, instead of its value, no longer sends that text as the token.
+
 ## [0.6.2] - 2026-12-25
 
 The first release on PyPI. The program is the same as 0.6.1.
