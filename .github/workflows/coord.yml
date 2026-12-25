@@ -45,6 +45,7 @@ jobs:
         run: uv run --no-project --python .venv mypy
 
       - name: Test suite (pytest)
+        if: success() || failure()
         working-directory: packages/coord
         run: uv run --no-project --python .venv pytest -q
 

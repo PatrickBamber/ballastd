@@ -44,6 +44,7 @@ filterwarnings = ["error"]
 
 [tool.mypy]
 python_version = "3.11"
+platform = "linux"
 strict = true
 warn_unreachable = true
 files = ["src", "tests"]
