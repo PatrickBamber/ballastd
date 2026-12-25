@@ -586,13 +586,17 @@ const movement = ({ in_bytes_per_s: back, out_bytes_per_s: out }) => {
   return `${(out / MIB).toFixed(1)} MiB/s out, ${(back / MIB).toFixed(1)} back`;
 };
 
-export function strain(psi) {
-  const parts = [
-    [psi?.some_avg10, psi?.some_limit],
-    [psi?.full_avg10, psi?.full_limit],
-  ].filter(([value, limit]) => value != null && limit);
-  return parts.length ? Math.max(...parts.map(([value, limit]) => value / limit)) : null;
+function tightest(psi) {
+  return [
+    { value: psi?.some_avg10, limit: psi?.some_limit, who: "waiting" },
+    { value: psi?.full_avg10, limit: psi?.full_limit, who: "with everything waiting" },
+  ]
+    .filter(({ value, limit }) => value != null && limit)
+    .map((part) => ({ ...part, share: part.value / part.limit }))
+    .reduce((most, part) => (most && most.share >= part.share ? most : part), null);
 }
+
+export const strain = (psi) => tightest(psi)?.share ?? null;
 
 export const STRAINED = 0.2;
 
@@ -621,11 +625,12 @@ function strains(pool, { psi }) {
     const tone = moving ? "warning" : "calm";
     found.push(gauge("swap", "Swap in use", gib(swap.used_bytes), share, tone, movement(swap)));
   }
-  const share = strain(psi);
-  if (share != null) {
+  const most = tightest(psi);
+  if (most) {
+    const { share, limit, who } = most;
     const tone = share >= 1 ? "critical" : share >= STRAINED ? "warning" : "calm";
-    const value = `${psi.some_avg10.toFixed(1)}%`;
-    const note = `of the time waiting. Starts stop at ${psi.some_limit ?? psi.full_limit}%`;
+    const value = `${most.value.toFixed(1)}%`;
+    const note = `of the time ${who}. Starts stop at ${limit}%`;
     found.push(gauge("pressure", "Memory pressure", value, share, tone, note));
   }
   return found;

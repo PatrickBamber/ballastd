@@ -644,6 +644,14 @@ def test_swap_and_pressure_are_shown_before_they_stop_a_start(tmp_path: Path) ->
     assert "Memory is getting tight" in everything(tight)
 
 
+def test_the_pressure_nearest_to_its_limit_is_the_one_shown(tmp_path: Path) -> None:
+    stalled = {**pressure(1.0), "full_avg10": 15.0}
+    for psi in (stalled, {**stalled, "some_avg10": None}):
+        found = page(tmp_path, pool=measured(), status={"psi": psi})
+        shown = text(keyed(found, "pressure", "pools")[0])
+        assert "15.0%of the time with everything waiting. Starts stop at 20%" in shown
+
+
 def test_swapped_memory_is_named_and_not_drawn_as_taken(tmp_path: Path) -> None:
     swapped = model()
     swapped["usage"]["host"] += 3 * GIB

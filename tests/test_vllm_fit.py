@@ -65,6 +65,8 @@ def test_the_share_a_command_asks_for(argv: list[str], share: float | None) -> N
         (["nvcr.io/nvidia/vllm:25.11-py3", "m"], True),
         (["llama-server", "-m", "/models/vllm-test/m.gguf"], False),
         (["python3", "vllm_client.py"], False),
+        (["llama-server", "--model-dir", "/models/vllm"], False),
+        (["--init", "vllm/vllm-openai", "--model", "m"], True),
     ],
 )
 def test_which_commands_run_vllm(argv: list[str], *, vllm: bool) -> None:

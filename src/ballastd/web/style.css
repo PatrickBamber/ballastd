@@ -3671,6 +3671,8 @@ textarea {
   .dots i,
   .beat,
   .link-state::before,
+  .mem-gauge,
+  .mem-gauge span,
   .request-dot,
   .waiting-line i,
   .pic,
