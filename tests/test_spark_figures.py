@@ -327,6 +327,7 @@ def test_headroom_stays_where_it_is_while_the_model_loads(tmp_path: Path) -> Non
         assert model["memory"] == {
             "gpu_bytes": GPU_USED,
             "host_bytes": HOST_USED,
+            "swapped_bytes": None,
             "kv_cache_bytes": 20 * GIB,
         }
         assert "argv" not in str(status)

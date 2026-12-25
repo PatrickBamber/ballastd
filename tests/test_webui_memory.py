@@ -620,3 +620,43 @@ def test_the_details_of_a_reservation_that_ended_say_so(tmp_path: Path) -> None:
         ],
     )["seen"]
     assert "Nothing here any more" in text(seen[-1]["areas"]["detail-body"])
+
+
+SWAP = {"total_bytes": 16 * GIB, "used_bytes": 2 * GIB, "in_bytes_per_s": 0.0}
+
+
+def pressure(some: float) -> dict[str, Any]:
+    limits = {"some_limit": 50.0, "full_limit": 20.0}
+    return {"enabled": True, "thrashing": False, "some_avg10": some, "full_avg10": 0.0, **limits}
+
+
+def test_swap_and_pressure_are_shown_before_they_stop_a_start(tmp_path: Path) -> None:
+    still = {**SWAP, "out_bytes_per_s": 0.0}
+    calm = page(tmp_path, pool=measured(swap=still), status={"psi": pressure(0.3)})
+    heads = text(keyed(calm, "heads", "pools")[0])
+    assert "Swap in use2.00 GiBnot moving" in heads
+    assert "Memory pressure0.3%of the time waiting. Starts stop at 50%" in heads
+    assert "getting tight" not in everything(calm)
+    moving = {**SWAP, "out_bytes_per_s": 3.0 * 2**20}
+    tight = page(tmp_path, pool=measured(swap=moving), status={"psi": pressure(12.0)})
+    assert "3.0 MiB/s out, 0.0 back" in text(keyed(tight, "swap", "pools")[0])
+    assert keyed(tight, "pressure", "pools")[0]["attrs"]["data-tone"] == "warning"
+    assert "Memory is getting tight" in everything(tight)
+
+
+def test_the_pressure_nearest_to_its_limit_is_the_one_shown(tmp_path: Path) -> None:
+    stalled = {**pressure(1.0), "full_avg10": 15.0}
+    for psi in (stalled, {**stalled, "some_avg10": None}):
+        found = page(tmp_path, pool=measured(), status={"psi": psi})
+        shown = text(keyed(found, "pressure", "pools")[0])
+        assert "15.0%of the time with everything waiting. Starts stop at 20%" in shown
+
+
+def test_swapped_memory_is_named_and_not_drawn_as_taken(tmp_path: Path) -> None:
+    swapped = model()
+    swapped["usage"]["host"] += 3 * GIB
+    swapped["memory"]["swapped_bytes"] = 3 * GIB
+    found = page(tmp_path, pool=measured(), status={"workloads": [swapped]})
+    assert rows(found)["w:qwen-1"] == "62.00 GiB"
+    assert "In swap 3.00 GiB" in everything(found)
+    assert "unified/w:qwen-1/host" in segments(found)

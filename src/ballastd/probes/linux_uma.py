@@ -1,5 +1,6 @@
 """Linux procfs counters."""
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -8,7 +9,13 @@ from pydantic import TypeAdapter
 
 from ballastd.errors import ProbeError
 from ballastd.lease import BootId
-from ballastd.probes.protocol import MemInfo, MemoryPressure, PressureStall, RefaultCounters
+from ballastd.probes.protocol import (
+    MemInfo,
+    MemoryPressure,
+    PressureStall,
+    RefaultCounters,
+    SwapCounters,
+)
 
 
 @contextmanager
@@ -78,4 +85,12 @@ class LinuxUMAProbe:
                 workingset_refault_file=count(fields["workingset_refault_file"]),
                 workingset_refault_anon=count(fields["workingset_refault_anon"]),
                 pgmajfault=count(fields["pgmajfault"]),
+            )
+
+    def read_swap_counters(self) -> SwapCounters:
+        with reading("vmstat"):
+            fields = dict(line.split() for line in (self.root / "vmstat").read_text().splitlines())
+            page = os.sysconf("SC_PAGE_SIZE")
+            return SwapCounters(
+                in_bytes=count(fields["pswpin"]) * page, out_bytes=count(fields["pswpout"]) * page
             )

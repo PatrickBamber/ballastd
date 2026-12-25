@@ -71,7 +71,9 @@ export function memoryParts(workload) {
 function workloadSegments(pool, workload) {
   const measured = pool.domains.filter((domain) => workload.usage[domain] != null);
   if (!measured.length) return null;
-  const used = measured.reduce((sum, domain) => sum + workload.usage[domain], 0);
+  const swapped = pool.kind === "vram" ? 0 : (workload.memory?.swapped_bytes ?? 0);
+  const whole = measured.reduce((sum, domain) => sum + workload.usage[domain], 0);
+  const used = Math.max(0, whole - swapped);
   const gpu = pool.domains.filter((domain) => domain !== "host");
   const everyGpu = Object.keys(workload.charges).filter((domain) => domain !== "host");
   const wholeGpu = everyGpu.every((domain) => gpu.includes(domain));
@@ -520,7 +522,11 @@ function legend(pool, found, reservations) {
         ? group.segments.filter(({ bytes }) => bytes > 0)
         : null;
     const kv = parts?.some((part) => part.part === "gpuAll") ? kvSetting(group.workload) : null;
-    const notes = kv == null ? [] : [`${kvLabel} ${gib(kv)}`];
+    const swapped = group.workload?.memory?.swapped_bytes;
+    const notes = [
+      kv == null ? null : `${kvLabel} ${gib(kv)}`,
+      swapped ? `In swap ${gib(swapped)}` : null,
+    ].filter(Boolean);
     return [row(group.key, first.tone, group.hue, name, bytes, parts, notes)];
   });
   for (const entry of reservations) {
@@ -572,6 +578,64 @@ function big(key, label, bytes, note) {
   );
 }
 
+const MOVING = 0.1 * MIB;
+
+const movement = ({ in_bytes_per_s: back, out_bytes_per_s: out }) => {
+  if (back == null || out == null) return "speed not measured yet";
+  if (Math.max(back, out) < MOVING) return "not moving";
+  return `${(out / MIB).toFixed(1)} MiB/s out, ${(back / MIB).toFixed(1)} back`;
+};
+
+function tightest(psi) {
+  return [
+    { value: psi?.some_avg10, limit: psi?.some_limit, who: "waiting" },
+    { value: psi?.full_avg10, limit: psi?.full_limit, who: "with everything waiting" },
+  ]
+    .filter(({ value, limit }) => value != null && limit)
+    .map((part) => ({ ...part, share: part.value / part.limit }))
+    .reduce((most, part) => (most && most.share >= part.share ? most : part), null);
+}
+
+export const strain = (psi) => tightest(psi)?.share ?? null;
+
+export const STRAINED = 0.2;
+
+function gauge(key, label, value, share, tone, note) {
+  return h(
+    "div",
+    { class: "mem-head aside mem-strain", "data-key": key, "data-tone": tone },
+    h("dt", null, label),
+    h("dd", null, value),
+    h(
+      "dd",
+      { class: "mem-gauge", "aria-hidden": "true" },
+      h("span", { "data-key": "fill", "data-wide": Math.min(100, 100 * share) }),
+    ),
+    h("dd", { class: "mem-note" }, note),
+  );
+}
+
+function strains(pool, { psi }) {
+  if (pool.kind === "vram") return [];
+  const { swap } = pool;
+  const found = [];
+  if (swap) {
+    const moving = Math.max(swap.in_bytes_per_s ?? 0, swap.out_bytes_per_s ?? 0) >= MOVING;
+    const share = swap.used_bytes / swap.total_bytes;
+    const tone = moving ? "warning" : "calm";
+    found.push(gauge("swap", "Swap in use", gib(swap.used_bytes), share, tone, movement(swap)));
+  }
+  const most = tightest(psi);
+  if (most) {
+    const { share, limit, who } = most;
+    const tone = share >= 1 ? "critical" : share >= STRAINED ? "warning" : "calm";
+    const value = `${most.value.toFixed(1)}%`;
+    const note = `of the time ${who}. Starts stop at ${limit}%`;
+    found.push(gauge("pressure", "Memory pressure", value, share, tone, note));
+  }
+  return found;
+}
+
 function heads(pool, status, found, level) {
   const room = pool.admissible_bytes;
   const short = room != null && room < 0;
@@ -603,6 +667,7 @@ function heads(pool, status, found, level) {
           h("dd", { class: "mem-note" }, "given back when needed"),
         )
       : null,
+    strains(pool, status),
   );
 }
 

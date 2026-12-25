@@ -61,6 +61,8 @@ __all__ = [
     "RefaultProbe",
     "ScopeMemory",
     "ScopeState",
+    "SwapCounters",
+    "SwapProbe",
     "TargetProbe",
     "WorkloadUsage",
     "WorkloadUsageProbe",
@@ -108,6 +110,13 @@ class RefaultCounters(StrictModel):
     workingset_refault_anon: _Count
     workingset_refault_file: _Count
     pgmajfault: _Count
+
+
+class SwapCounters(StrictModel):
+    """Monotonic, in bytes, since the host started."""
+
+    in_bytes: ByteCount
+    out_bytes: ByteCount
 
 
 class GpuVendor(StrEnum):
@@ -202,6 +211,9 @@ class ScopeMemory(StrictModel):
     mapped_file_bytes: ByteCount = 0
     """The part of the page cache that processes have mapped, such as the weights of a model
     that runs from its file. It is available memory, but the workload is slow without it."""
+    swapped_bytes: ByteCount | None = None
+    """What was moved out to swap and has no copy in ``current_bytes``. ``None``: not known.
+    It takes no memory now, but will again as soon as it is used."""
 
     @property
     def working_set(self) -> int:
@@ -220,6 +232,8 @@ class WorkloadUsage(StrictModel):
     """``cgroup.events`` ``populated``: any process (incl. orphaned children) remains."""
     mapped_file_bytes: ByteCount = 0
     """See :class:`ScopeMemory`. Not part of ``usage``."""
+    swapped_bytes: ByteCount | None = None
+    """See :class:`ScopeMemory`. Not part of ``usage``."""
 
 
 @runtime_checkable
@@ -235,6 +249,11 @@ class PressureProbe(Protocol):
 @runtime_checkable
 class RefaultProbe(Protocol):
     def read_refaults(self) -> RefaultCounters: ...
+
+
+@runtime_checkable
+class SwapProbe(Protocol):
+    def read_swap_counters(self) -> SwapCounters: ...
 
 
 @runtime_checkable
@@ -298,14 +317,15 @@ class ScopeState(StrEnum):
     PINNED = "pinned"
     """No process remains, but user pages that cannot simply be dropped are
     still charged to the scope: anonymous memory, tmpfs/shmem/memfd, ramfs or
-    mlocked (unevictable) pages, dirty or under-writeback page cache, swapped
-    or zswap copies, hugetlb pages or device (``dmem``) memory. These can
+    mlocked (unevictable) pages, more than 1 MiB of dirty or under-writeback page
+    cache, swapped or zswap copies, hugetlb pages or device (``dmem``) memory. These can
     outlive every process (e.g. files left on a tmpfs) and still occupy the
     pool. No process is left to signal, so stopping cannot help either."""
     RELEASED = "released"
     """No process and no pinned user pages remain. ``memory.current`` may still
     show a kernel-only residual (slab objects such as dentries/inodes, per-CPU
-    charge caches) and clean disk-backed page cache. Both belong to no process
+    charge caches) and clean disk-backed page cache, or up to 1 MiB of it that is
+    still being written, such as the last lines of a log. All belong to no process
     and are reclaimable (``MemAvailable`` already counts clean cache as
     available); the kernel reparents them when the empty scope is removed."""
     REMOVED = "removed"

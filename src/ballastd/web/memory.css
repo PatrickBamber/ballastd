@@ -178,6 +178,47 @@
   font-weight: 600;
 }
 
+.mem-strain {
+  --tone: var(--memory);
+  min-width: 11rem;
+}
+
+.mem-strain ~ .mem-strain,
+.mem-head[data-key="cache"] ~ .mem-strain {
+  margin-left: 0;
+}
+
+.mem-strain[data-tone="warning"] {
+  --tone: var(--warning);
+}
+
+.mem-strain[data-tone="critical"] {
+  --tone: var(--critical);
+}
+
+.mem-gauge {
+  height: var(--space-1);
+  margin: var(--space-1) 0;
+  overflow: hidden;
+  border-radius: var(--round-s);
+  background: var(--line);
+}
+
+.mem-gauge span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--tone);
+  transition:
+    width var(--calm),
+    background var(--quick);
+}
+
+.mem-strain[data-tone="warning"] .mem-gauge span,
+.mem-strain[data-tone="critical"] .mem-gauge span {
+  animation: breathe 1.4s ease-in-out infinite;
+}
+
 .pool[data-level="settling"] {
   border-color: color-mix(in srgb, var(--warning) 40%, transparent);
 }

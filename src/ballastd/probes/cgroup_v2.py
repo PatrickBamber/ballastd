@@ -17,8 +17,8 @@ so page cache is never reported as usage (see
 :class:`~ballastd.probes.protocol.ScopeMemory`). User pages that cannot simply
 be dropped keep the scope :attr:`~ScopeState.PINNED` (fail closed):
 anonymous memory, tmpfs, ``/dev/shm`` and memfds (``shmem``), ramfs and
-mlocked pages (``unevictable``), dirty or under-writeback page cache, swapped
-or zswap copies (which ``memory.current`` does not include), hugetlb pages
+mlocked pages (``unevictable``), more than 1 MiB of dirty or under-writeback page
+cache, swapped or zswap copies (which ``memory.current`` does not include), hugetlb pages
 and device (``dmem``) memory.
 
 A scope whose directory is gone is :attr:`~ScopeState.REMOVED` only when the
@@ -41,6 +41,12 @@ from ballastd.probes.protocol import ScopeMemory, ScopeState, WorkloadUsage
 #: free; each must be present (fail closed). ``file`` is deliberately absent:
 #: beyond these subsets it is clean, reclaimable disk cache.
 _USER_PAGES = ("anon", "shmem", "unevictable", "file_dirty", "file_writeback")
+_UNWRITTEN = ("file_dirty", "file_writeback")
+#: Up to this much page cache that is not written to disk yet does not block release. The
+#: last line of a log would otherwise do so for up to half a minute, until the kernel writes
+#: it. It is always a file on disk (tmpfs is ``shmem``, ramfs ``unevictable``), and
+#: ``MemAvailable`` already counts it.
+_UNWRITTEN_IGNORED = 1024**2
 #: Optional ``memory.stat`` counters of user pages held in compressed or swap
 #: cache form (present depending on kernel configuration).
 _SWAPPED_PAGES = ("zswap", "zswapped", "swapcached")
@@ -186,26 +192,41 @@ class CgroupV2Probe:
         try:
             stat = self.read_memory_stat(cgroup_path)
             cache: int | None = stat["inactive_file"] + stat["active_file"]
-            mapped = stat.get("file_mapped", 0)
         except (ProbeError, KeyError):
-            cache, mapped = None, 0
+            stat, cache = {}, None
         with reading("scope memory"):
             return ScopeMemory(
-                current_bytes=current, page_cache_bytes=cache, mapped_file_bytes=mapped
+                current_bytes=current,
+                page_cache_bytes=cache,
+                mapped_file_bytes=stat.get("file_mapped", 0),
+                swapped_bytes=self._swapped(cgroup_path, stat) if stat else None,
             )
+
+    def _swapped(self, cgroup_path: str, stat: dict[str, int]) -> int | None:
+        """``memory.swap.current`` without the pages that are in memory as well: read back
+        and still in swap, or compressed by zswap."""
+        try:
+            with reading("memory.swap.current"):
+                swap = count(self.file(cgroup_path, "memory.swap.current").read_text().strip())
+        except ProbeError:
+            return None
+        return max(0, swap - stat.get("swapcached", 0) - stat.get("zswap", 0))
 
     def pinned_pages(self, cgroup_path: str) -> dict[str, int]:
         """Non-zero user-page counters still charged to the scope (empty: none).
 
         Kernel-only accounting (``kernel``, ``slab*``, ``percpu``, ``sock``,
         ``kernel_stack``, ``pagetables``, ``vmalloc``) and clean disk-backed
-        page cache (``file`` outside ``shmem``/``unevictable``/dirty/writeback)
+        page cache (``file`` outside ``shmem``/``unevictable``/dirty/writeback), also
+        up to ``_UNWRITTEN_IGNORED`` that is dirty or being written,
         are deliberately ignored: both are reclaimable and owned by no process.
         Raises if a required counter is missing or any source is unreadable.
         """
         with reading("scope user pages"):
             stat = self.read_memory_stat(cgroup_path)
             pinned = {key: stat[key] for key in _USER_PAGES if stat[key]}
+            if sum(stat[key] for key in _UNWRITTEN) <= _UNWRITTEN_IGNORED:
+                pinned = {key: used for key, used in pinned.items() if key not in _UNWRITTEN}
             pinned.update({key: stat[key] for key in _SWAPPED_PAGES if stat.get(key)})
             # An explicit listing (``Path.glob`` would swallow EACCES/EIO).
             names = sorted(
@@ -283,6 +304,7 @@ class CgroupV2Probe:
                     "cgroup_path": cgroup_path,
                     "usage": {"host": 0} if state is ScopeState.RELEASED else usage,
                     "mapped_file_bytes": memory.mapped_file_bytes,
+                    "swapped_bytes": memory.swapped_bytes,
                     "populated": state is ScopeState.POPULATED,
                 }
             )
