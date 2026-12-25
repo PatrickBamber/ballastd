@@ -62,7 +62,7 @@ from ballastd.errors import BallastError, UnknownReservation, UnknownWorkload
 from ballastd.lease import Lease, TimerChoice, expires_at_ns, is_expired
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
-from ballastd.masking import masked
+from ballastd.masking import homeless, masked
 from ballastd.metrics import kv_cache_reservation, vllm_max_requests
 from ballastd.orchestrator import EvictionPlan, RecentlyEvicted, UnknownSpec, WorkloadBusy
 from ballastd.orchestrator.advice import (
@@ -710,7 +710,7 @@ class BallastService:
                     description=spec.description,
                     driver=spec.driver,
                     charges=spec.charges,
-                    argv=masked(spec.launch.argv),
+                    argv=homeless(masked(spec.launch.argv)),
                     startup_timeout_s=spec.startup_timeout_s,
                     stop_grace_s=spec.stop_grace_s,
                     ttl_s=spec.ttl_s,

@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from ballastd.masking import MASK, masked
+from ballastd.masking import MASK, homeless, masked
 
 
 @pytest.mark.parametrize(
@@ -71,3 +71,40 @@ def test_a_long_argument_costs_no_time(piece: str) -> None:
     began = time.process_time()
     masked([piece * 100_000])
     assert time.process_time() - began < 2
+
+
+@pytest.mark.parametrize(
+    ("argument", "shown"),
+    [
+        ("/@home/ada/models/m.gguf", "~/models/m.gguf"),
+        ("/@home/ada/.cache:/root/.cache", "~/.cache:/root/.cache"),
+        ("--model=/@Users/ada/m.gguf", "--model=~/m.gguf"),
+        ("C:\\@Users\\Ada Lovelace\\m.gguf", "~\\m.gguf"),
+        ('{"path": "/@home/ada/x", "n": 1}', '{"path": "~/x", "n": 1}'),
+        ("/var/@home/ada/x", "~/x"),
+        ("/mnt/@home/ada/x", "/mnt/~/x"),
+        ("/srv/people/grace/x:/x", "~/x:/x"),
+        ("/srv/people/grace-2/x", "/srv/people/grace-2/x"),
+        ("/@home/ada", "~"),
+        ("/homes/ada", "/homes/ada"),
+        ("http://127.0.0.1/api/users/me", "http://127.0.0.1/api/users/me"),
+        ("c:/@users/ada/m.gguf", "~/m.gguf"),
+        ("--host", "--host"),
+        ("vllm/vllm-openai:nightly", "vllm/vllm-openai:nightly"),
+    ],
+)
+def test_a_home_folder_names_nobody(argument: str, shown: str) -> None:
+    """``@`` keeps the examples from being taken for real paths."""
+    assert homeless([argument.replace("@", "")], "/srv/people/grace") == (shown,)
+
+
+@pytest.mark.parametrize("home", ["", "/", "/root"])
+def test_a_home_that_names_nobody_changes_nothing(home: str) -> None:
+    assert homeless(["/root/.cache:/x", "/"], home) == ("/root/.cache:/x", "/")
+
+
+@pytest.mark.parametrize("piece", ["/@home/", "/@home/a", "C:\\@Users\\a ", "/var"])
+def test_a_long_argument_with_homes_takes_linear_time(piece: str) -> None:
+    begun = time.perf_counter()
+    homeless([piece.replace("@", "") * 50_000], "/a")
+    assert time.perf_counter() - begun < 2
