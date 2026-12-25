@@ -151,16 +151,19 @@ arm would have stopped, and looks when that workload was used next.
   a server is read every 15 s, so a request that begins just before a stop is counted as missed, though the real daemon asks
   again right before a stop. One machine and a few days are few.
 
-**Tried with real models** (suite `trial`, rules V1 to V6). A second daemon runs copies of two language models, one at a time, on
+**Tried with real models** (suite `trial`, rules V1 to V7). A second daemon runs copies of two language models, one at a time, on
 loopback ports. The daemon in daily use goes on with its speech services; only its language model is stopped for the trial, and
 then given back with the same owner and timers. Three arms: the defaults, the tuned settings (below 3% for 15 s, a pause of 30 s),
 and the tuned settings with protection after use.
 
-- Nine runs of 15 minutes: three drawn plans (seeds 9101 to 9103), each once per arm. The order of the arms moves by one each round.
-- A plan has conversations with pauses, one change to the other model, bursts of speech and transcription, and another program that takes memory: until 4 to 9% is free, until 0.5 to 2.5% is free, or more than there is.
+- The trial consists of short blocks. In each one a model is used, another program takes memory while the model is idle, and somebody wants the model again 190 to 225 s after its last use. Each arm gets the same block, one after the other, in an order that changes.
+- *Pairs* (defaults and tuned): 4 to 9% of the memory stays free, where only the defaults act. The pairs end once 5 of them differ, or after 8. If all 5 point the same way, chance does that in 1 of 32 trials (V7, sign test). That is the smallest number that can reach 5%, so more pairs would only cost time.
+- *All three arms*, two blocks: the other program takes more than there is, or leaves 0.5 to 2.5%. Protection after use can make a difference only here. Two blocks show whether it does what it should. They prove no difference.
+- Between the two parts one change to the other model and back. Speech and transcription in every block.
+- The first design had nine runs of 15 minutes. It was replaced before any scored run, as most of its time could not tell the arms apart. Rules V1 to V6 stayed as they were and compare only blocks that both arms had. V7 is new.
 - Time runs ten times faster: a model is idle after 90 s instead of 15 minutes, and 30, 90 and 360 s stand for 5, 15 and 60 minutes. How long the memory has to be low, the pause and the start of a model are not faster, so waiting for a start weighs more than in real use.
 - The other program never takes the last 5 GiB. Where a real one would go on and something would be killed, it counts `out_of_memory` and stops there.
-- **Limits.** The plans are drawn with far more shortage than this machine sees. They show that the real daemon behaves like the simulated one, not how often anything happens. Three plans are too few for a statistical claim. The speech services report no figures of their use, so Auto Optimise never stops them.
+- **Limits.** The plans are drawn with far more shortage than this machine sees. They show that the real daemon behaves like the simulated one, not how often anything happens. Every model in it is wanted again, so every stop is a wrongful one: the trial shows who stops, not how often a stop is wrongful in daily use. The speech services report no figures of their use, so Auto Optimise never stops them.
 
 ## Contamination
 

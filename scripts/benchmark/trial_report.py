@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from math import comb
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -53,50 +54,75 @@ def one(name: str, repeat: str, raw: Mapping[str, Rows]) -> dict[str, float]:
     }
 
 
+def sign_test(better: int, worse: int) -> float:
+    """How often chance alone gives at least so many pairs in favour. 1 if no pair differs."""
+    pairs = better + worse
+    return sum(comb(pairs, k) for k in range(better, pairs + 1)) / float(2**pairs)
+
+
 def summarise(raw: Path) -> dict[str, Any]:
     found: dict[str, Rows] = {}
     for kind in ("requests", "stops", "samples", "speech"):
         path = raw / f"trial_{kind}.csv"
         found[kind] = read_csv(path) if path.exists() else []
-    names = list(dict.fromkeys(row["arm"] for row in found["requests"]))
-    repeats = sorted({row["repeat"] for row in found["requests"]})
-    runs = {name: [one(name, repeat, found) for repeat in repeats] for name in names}
+    names = [n for n in dict.fromkeys(row["arm"] for row in found["requests"]) if n != "none"]
+    runs = {
+        name: {
+            repeat: one(name, repeat, found)
+            for repeat in dict.fromkeys(
+                row["repeat"] for row in found["requests"] if row["arm"] == name
+            )
+        }
+        for name in names
+    }
 
     def total(name: str, key: str) -> float:
-        return sum(run[key] for run in runs[name])
-
-    def ratio(name: str, base: str, key: str) -> float | None:
-        return round(total(name, key) / total(base, key), 3) if total(base, key) else None
+        return sum(run[key] for run in runs[name].values())
 
     def against(name: str, base: str) -> dict[str, float | None]:
+        """Over the blocks that both arms had."""
+        both = [repeat for repeat in runs.get(name, {}) if repeat in runs.get(base, {})]
+
+        def shared(arm: str, key: str) -> float:
+            return sum(runs[arm][repeat][key] for repeat in both)
+
+        def ratio(key: str) -> float | None:
+            return round(shared(name, key) / shared(base, key), 3) if shared(base, key) else None
+
+        fewer = sum(
+            runs[name][each]["missed_60_min"] < runs[base][each]["missed_60_min"] for each in both
+        )
+        more = sum(
+            runs[name][each]["missed_60_min"] > runs[base][each]["missed_60_min"] for each in both
+        )
         return {
-            "missed_ratio": ratio(name, base, "missed_60_min"),
-            "waited_ratio": ratio(name, base, "waited_s"),
-            "out_of_memory_more": total(name, "out_of_memory") - total(base, "out_of_memory"),
+            "blocks": len(both),
+            "fewer": fewer,
+            "more": more,
+            "chance": round(sign_test(fewer, more), 4),
+            "missed_ratio": ratio("missed_60_min"),
+            "waited_ratio": ratio("waited_s"),
+            "out_of_memory_more": shared(name, "out_of_memory") - shared(base, "out_of_memory"),
         }
 
-    summed = [key for key in runs[names[0]][0] if key not in ("lowest_available_gib", "speech_s")]
+    waits = [r for r in found["requests"] if r["arm"] == "none"]
+    first = next(iter(runs[names[0]].values()))
+    summed = [key for key in first if key not in ("lowest_available_gib", "speech_s")]
     return {
-        "runs_per_arm": len(repeats),
         "arms": {
             name: {
+                "blocks": len(runs[name]),
                 **{key: round(total(name, key), 1) for key in summed},
                 "lowest_available_gib": round(
-                    min(r["lowest_available_gib"] for r in runs[name]), 1
+                    min(r["lowest_available_gib"] for r in runs[name].values()), 1
                 ),
-                "speech_s_median": round(median(r["speech_s"] for r in runs[name]), 2),
+                "speech_s_median": round(median(r["speech_s"] for r in runs[name].values()), 2),
             }
             for name in names
         },
-        "each_run": {
-            f"{name} {repeat}": {
-                key: round(run[key], 1)
-                for key in ("stops", "missed_60_min", "waited_s", "out_of_memory")
-            }
-            for name in names
-            for repeat, run in zip(repeats, runs[name], strict=True)
-        },
+        "switch_s": {row["model"]: float(row["waited_s"]) for row in waits},
         "tuned": against("tuned", "default"),
         "guarded": against("guarded", "tuned"),
-        "errors": sum(total(name, "errors") for name in names),
+        "errors": sum(total(name, "errors") for name in names)
+        + sum(row["error"] not in ("", "refused") for row in waits),
     }

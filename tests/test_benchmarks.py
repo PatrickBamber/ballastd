@@ -259,11 +259,39 @@ def test_a_profile_is_moved_to_a_loopback_port() -> None:
 
 
 def test_the_plan_of_a_trial_is_the_same_for_every_arm() -> None:
-    for seed in trial.SEEDS:
-        found = trial.plan(seed)
-        assert found == trial.plan(seed)
-        assert sum(each["model"] == trial.OTHER for each in found["talks"]) == 1
-        assert {each["kind"] for each in found["memory"]} >= {"shallow", "runaway"}
+    blocks = trial.plan(trial.SEED)
+    assert blocks == trial.plan(trial.SEED)
+    assert [each["kind"] for each in blocks] == ["shallow"] * 8 + ["runaway", "deep"]
+    assert blocks[0]["arms"] != blocks[1]["arms"]
+    for each in blocks:
+        assert float(str(each["until_s"])) < float(str(each["again_s"])) < 360
+
+
+@pytest.mark.parametrize(
+    ("stops", "pairs"),
+    [([True] * 8, 5), ([False] * 8, 8), ([False, True] * 4, 8)],
+)
+def test_the_pairs_end_once_enough_of_them_differ(
+    monkeypatch: pytest.MonkeyPatch, stops: list[bool], pairs: int
+) -> None:
+    ran: list[tuple[object, str]] = []
+
+    def one(_: object, block: dict[str, object], arm: str) -> bool:
+        ran.append((block["block"], arm))
+        shallow = block["kind"] == "shallow"
+        return stops[int(str(block["block"])) - 1] and arm == "default" if shallow else True
+
+    monkeypatch.setattr(trial.Trial, "one", one)
+    monkeypatch.setattr(trial.Trial, "switch", lambda _: ran.append((0, "switch")))
+    trial.Trial.run(object.__new__(trial.Trial), trial.plan(1), lambda: None)
+    assert len([arm for _, arm in ran if arm == "switch"]) == 1
+    assert len(ran) == 2 * pairs + 1 + 6
+
+
+def test_the_sign_test() -> None:
+    assert trial_report.sign_test(5, 0) == 1 / 32
+    assert trial_report.sign_test(4, 1) == 6 / 32
+    assert trial_report.sign_test(0, 0) == 1
 
 
 def test_the_figures_of_a_trial(tmp_path: Path) -> None:
@@ -287,6 +315,15 @@ def test_the_figures_of_a_trial(tmp_path: Path) -> None:
         for name, arm in found["arms"].items()
     }
     assert missed == {"default": [1, 1, 1], "tuned": [0, 0, 1], "guarded": [0, 0, 0]}
-    assert found["tuned"] == {"missed_ratio": 1, "waited_ratio": 8, "out_of_memory_more": 0}
+    assert found["tuned"] == {
+        "blocks": 1,
+        "fewer": 0,
+        "more": 0,
+        "chance": 1,
+        "missed_ratio": 1,
+        "waited_ratio": 8,
+        "out_of_memory_more": 0,
+    }
+    assert found["guarded"]["fewer"] == 1
     assert found["guarded"]["out_of_memory_more"] == 1
     assert (found["arms"]["guarded"]["refused"], found["errors"]) == (1, 0)
