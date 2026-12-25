@@ -24,8 +24,8 @@ pressure are shown, ballastd contacts nobody outside, and there is a public benc
   or the operator (`evicted_for`).
 - **A cooldown after an eviction** (`eviction_cooldown_s`, 60 s): until then a workload starts only if it fits without
   evicting another, so two agents no longer stop each other's model in turn. It counts from the end of the stop and doubles
-  with each eviction in a row. Instances of a profile that stop together count as one eviction. A running instance can still be
-  reused.
+  with each eviction in a row. Instances of a profile that stop together count as one eviction. The dashboard still
+  offers to reuse a running instance of a profile with a `placement_group`.
 - **A benchmark log** in `docs/benchmarks/`: method, rules written down beforehand, and a summary per run. The harness is in
   `scripts/benchmark/`. Raw data is kept privately, and `scripts/check_benchmarks.py` fails if any gets into the repository.
 

@@ -99,9 +99,11 @@ class LeaseEvicted(LeaseError):
 
     code: ClassVar[str] = "lease_evicted"
 
-    def __init__(self, evicted: Evicted, now_ns: int) -> None:
+    def __init__(self, evicted: Evicted, now_ns: int, cooling: Evicted | None = None) -> None:
+        """``cooling`` is what its profile waits for, which may be another, later stop."""
         self.evicted = evicted
-        self.retry_after_s = evicted.retry_after_s(now_ns)
+        latest = cooling if cooling is not None and evicted.cooldown_s else evicted
+        self.retry_after_s = latest.retry_after_s(now_ns)
         super().__init__(
             f"{evicted.describe()}, which ended lease {evicted.lease_id}. "
             f"Do not start it again right away.{_seconds(self.retry_after_s)}"

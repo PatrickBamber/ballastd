@@ -24,9 +24,13 @@ _NAMED_RE = re.compile(rf"{_WORD}\Z", re.IGNORECASE)
 _VALUE_RE = re.compile(rf"({_WORD}\\*[\"']?\s*[=:]\s*|\bbearer\s).*", re.IGNORECASE | re.DOTALL)
 _USER_RE = re.compile(r"(?<=://)[^\s/]+@")
 _WEB = r"(?i:https?|wss?)://[^\s/?#\"',;|()<>&=]+(?:/[\w.~%+-]*)+"
+_SPACED = r"(?:(?! -)[^/\\:\"',;<>|*?\r\n])+"
+"""A name that may hold spaces, as on Windows. A flag after it is not part of it."""
 _HOMES = (
-    r"(?i:(?:/var)?/(?:home|users)/+(?:\./+)*[^/\\\s:\"',;]+"
-    r"|[a-z]:[\\/]+users[\\/]+(?:\.[\\/]+)*[^/\\:\"',;]+)"
+    r"(?i:(?:/mnt|/cygdrive)?/[a-z]/+users/+"
+    + _SPACED
+    + r"|(?:/var)?/(?:home|users)/+(?:\./+)*[^/\\\s:\"',;]+"
+    r"|[a-z]:[\\/]+users[\\/]+(?:\.[\\/]+)*" + _SPACED + r"|\\(?:home|users)\\+" + _SPACED + ")"
 )
 _FLAG_RE = re.compile(r"--[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)*(?:=.*)?|-[A-Za-z]", re.DOTALL)
 
@@ -74,7 +78,7 @@ def homeless(argv: Iterable[str], home: str | None = None) -> tuple[str, ...]:
     process (``home``), and whatever lies where systems keep them. ``/root`` names nobody.
 
     The path of a web address is no folder and stays, unless it holds this very ``home``. A
-    Windows name may have spaces, so it goes on to the next separator, quote or the end."""
+    Windows name may have spaces, so it goes on to the next separator, quote, flag or the end."""
     own = _own(_own_home() if home is None else home)
     sure, loose = own or (r"(?!)", r"(?!)")
     mine = re.compile(loose)

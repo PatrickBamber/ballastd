@@ -250,11 +250,11 @@ finished. What happened is told elsewhere:
 
 **Cooldown.** From the start of its eviction until 60 seconds after it has stopped, a workload starts only if
 it fits without evicting another one. Otherwise `POST /leases` answers 409 `recently_evicted`, also with
-`approved_victims`, and the plan says so. A running instance can still be reused, and the plan names it
-(`reusable`). Two agents thus cannot go on stopping each other's model. The time doubles with each eviction
-within an hour of the one before, up to 15 minutes. Instances that stop at the same time count as one. To
-start it sooner, stop the other workload yourself. `eviction_cooldown_s` in `[daemon]` changes the time, and
-`0.0` turns it off. The daemon forgets evictions when it restarts.
+`approved_victims`, and the plan says so. A running instance of a profile with a `placement_group` can still
+be reused, and the plan names it (`reusable`). Two agents thus cannot go on stopping each other's model. The
+time doubles with each eviction within an hour of the one before, up to 15 minutes. Instances that stop at the
+same time count as one. To start it sooner, stop the other workload yourself. `eviction_cooldown_s` in
+`[daemon]` changes the time, and `0.0` turns it off. The daemon forgets evictions when it restarts.
 
 ## Audit log and state
 

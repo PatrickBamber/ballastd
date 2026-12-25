@@ -1862,7 +1862,7 @@ class Orchestrator:
         if (evicted := self._evictions.of_lease(lease_id, now)) is not None:
             if evicted.owner != owner:
                 raise LeaseOwnerMismatch(f"lease {lease_id} is not owned by {owner!r}")
-            raise LeaseEvicted(evicted, now)
+            raise LeaseEvicted(evicted, now, self.cooling(evicted.spec_name))
 
     @property
     def endings(self) -> Mapping[str, Ending]:
