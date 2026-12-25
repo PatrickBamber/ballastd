@@ -94,8 +94,13 @@ check "a wrong value is refused" 2 "whole number" bcoord config set weights.batc
 check "the default again" 0 "weights.batch = 35" bcoord config reset weights.batch
 if [ "$(uname -s)" = Darwin ]; then
     check "the platform" 0 "platform: macos-qos" bcoord status
-    check "a batch job is in the background" 0 "1" \
+    check "a batch job gets the utility level" 0 "utility QoS" bcoord status
+    check "that is not the background" 0 "0" \
         bcoord run -- "$PYTHON" -c 'import os; print(os.getpriority(4, 0))'
+    bcoord config set macos.batch background >/dev/null
+    check "the background, if asked for" 0 "1" \
+        bcoord run -- "$PYTHON" -c 'import os; print(os.getpriority(4, 0))'
+    bcoord config reset macos.batch >/dev/null
     bcoord config set limits.allowed true >/dev/null
     check "a limited job runs" 5 "" bcoord run --cpus 0.5 -- sh -c 'exit 5'
     bcoord config reset limits.allowed >/dev/null

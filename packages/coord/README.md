@@ -56,14 +56,14 @@ a protection against others.
 
 | | `linux-cgroup` (systemd user session) | `macos-qos` | `fallback-nice` (any other) |
 | --- | --- | --- | --- |
-| `batch` | low cgroup weight and nice 19 | background QoS and nice 19 | nice 19 |
+| `batch` | low cgroup weight and nice 19 | utility QoS and nice 19 | nice 19 |
 | `latency`, `benchmark` | high cgroup weight | default QoS | normal priority |
 | `--mem`, benchmarks, checkpoints | yes | yes | yes |
 | `--cpus`, if allowed | a quota of the cgroup | pauses the job for part of the time | refused |
 
-**Background QoS** on a Mac with Apple silicon keeps a job on the efficiency cores and slows its disk access, also when nothing else
-runs. So a batch job takes longer there even on an idle Mac. `bcoord config set macos.batch utility` is milder: the job may use every
-core, but goes after other work. `nice` changes only the nice value. Next to a task that needs four processors at once, on a MacBook
+**On macOS** a batch job gets the `utility` level: it may use every core, but goes after other work. `bcoord config set macos.batch
+background` disturbs others even less, but keeps the job on the efficiency cores of Apple silicon and slows its disk access, also when
+nothing else runs. So a batch job takes much longer then, even on an idle Mac. `nice` changes only the nice value. Next to a task that needs four processors at once, on a MacBook
 Pro (M2 Pro) with 24 busy processes, medians of five repeats:
 
 | `macos.batch` | Slowest 5% of answers take | Batch work per second |
@@ -71,8 +71,8 @@ Pro (M2 Pro) with 24 busy processes, medians of five repeats:
 | No batch jobs | 5.7 ms | |
 | No `bcoord` | 36.4 ms | 371,000 |
 | `nice` | 35.5 ms | 375,000 |
-| `utility` | 7.0 ms | 305,000 |
-| `background` (default) | 5.8 ms | 41,000 |
+| `utility` (default) | 7.0 ms | 305,000 |
+| `background` | 5.8 ms | 41,000 |
 
 **`--cpus` on macOS** lets the job run and pause several times a second, so that it uses about that many processors on average. It is
 not exact: on that Mac `--cpus 1` used 1.4 processors and `--cpus 2` used 2.7. It is meant for jobs that run out of control. The job gets a process group of its own and no keyboard input. What moves to another
@@ -111,7 +111,7 @@ longest_s = 900
 allowed = false
 
 [macos]
-batch = "background"
+batch = "utility"
 ```
 
 Change it in the file or with the command:
@@ -124,7 +124,7 @@ bcoord config reset weights.batch
 ```
 
 The settings are `weights.latency`, `weights.batch`, `weights.benchmark` (1 to 10000), `memory.headroom`, `wait.longest_s`,
-`limits.allowed` and `macos.batch` (`background`, `utility` or `nice`). The command refuses what the file would refuse, changes only that one value and keeps your comments. It counts for
+`limits.allowed` and `macos.batch` (`utility`, `background` or `nice`). The command refuses what the file would refuse, changes only that one value and keeps your comments. It counts for
 jobs that start afterwards.
 
 `bcoord run --cpus N` is a hard limit and works only with `allowed = true`. It also slows the job down

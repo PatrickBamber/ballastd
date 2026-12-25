@@ -267,9 +267,11 @@ def test_a_backend_is_found_by_its_name() -> None:
 
 def test_every_platform_says_what_a_class_gets(monkeypatch: pytest.MonkeyPatch) -> None:
     config = Config(enabled=True)
-    assert "efficiency cores" in MacosQos().gives("batch", config)
+    assert "utility QoS" in MacosQos().gives("batch", config)
+    assert "efficiency cores" in MacosQos().gives("batch", Config(macos_batch="background"))
     assert MacosQos().gives("latency", config) == "default QoS"
-    assert MacosQos().treatment("batch", Config(macos_batch="utility")) == "utility"
+    assert MacosQos().treatment("batch", config) == "utility"
+    assert parse("").macos_batch == parse(DEFAULT_TEXT).macos_batch == "utility"
     assert "weight 35" in LinuxCgroup().gives("batch", config)
     assert FallbackNice().gives("batch", config) == "nice 19"
     with pytest.raises(OSError, match="needs macOS"):
