@@ -124,7 +124,7 @@ from ballastd.lease import (
 )
 from ballastd.ledger import ChargeLedger, LedgerEntry, PoolHeadroom, ProbeSweep
 from ballastd.lifecycle import LAUNCHED_STATES, WorkloadState
-from ballastd.metrics import vllm_memory_share
+from ballastd.metrics import VLLM_DEFAULT_SHARE, is_vllm_command, vllm_memory_share
 from ballastd.orchestrator.attribution import (
     AttributedHold,
     Claim,
@@ -389,6 +389,11 @@ def attribute_usage(
 
 
 class Orchestrator:
+def _is_vllm(spec: WorkloadSpec) -> bool:
+    says_so = spec.metrics is not None and spec.metrics.kind == "vllm"
+    return says_so or is_vllm_command(spec.launch.argv)
+
+
     """Coordinates ledger, durable store, driver and probes for one host."""
 
     def __init__(
@@ -621,7 +626,9 @@ class Orchestrator:
     def startup_warning(self, spec: WorkloadSpec, victims: Iterable[str] = ()) -> str | None:
         """vLLM's own demand on free memory, if less will be free. Never refuses a start: not
         every version of vLLM checks this."""
-        share = vllm_memory_share(spec.launch.argv)
+        share = named = vllm_memory_share(spec.launch.argv)
+        if share is None and _is_vllm(spec):
+            share = VLLM_DEFAULT_SHARE
         topology = self._ledger.topology
         devices = {d.id for d in topology.domains if d.kind is DomainKind.DEVICE}
         pools = {topology.pool_of(domain) for domain in spec.charges if domain in devices}
@@ -640,9 +647,15 @@ class Orchestrator:
         needed, free = round(share * figures.capacity), figures.observed_available + freed
         if needed <= free:
             return None
-        return (
+        told = (
             f"vLLM is told to use {share:.0%} of the memory (--gpu-memory-utilization), so it may "
-            f"stop unless {needed / 2**30:.1f} GiB is free at the start. About "
+            if named is not None
+            else f"the command does not set --gpu-memory-utilization, and vLLM's default is "
+            f"{share:.0%} of the memory. Without a fixed KV cache, recent versions take all that "
+            "is free instead. So it may take memory that others need, or "
+        )
+        return (
+            f"{told}stop unless {needed / 2**30:.1f} GiB is free at the start. About "
             f"{free / 2**30:.1f} GiB will be. A share of {int(100 * free / figures.capacity)}% or "
             "less avoids that"
         )
