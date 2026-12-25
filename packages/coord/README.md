@@ -89,6 +89,19 @@ longest_s = 900
 allowed = false
 ```
 
+Change it in the file or with the command:
+
+```sh
+bcoord config get                       # every setting, and the default of those that differ
+bcoord config set weights.batch 50
+bcoord config set memory.headroom 4G
+bcoord config reset weights.batch
+```
+
+The settings are `weights.latency`, `weights.batch`, `weights.benchmark` (1 to 10000), `memory.headroom`, `wait.longest_s` and
+`limits.allowed`. The command refuses what the file would refuse, changes only that one value and keeps your comments. It counts for
+jobs that start afterwards.
+
 `bcoord run --cpus N` is a hard limit and works only with `allowed = true`. It also slows the job down
 when nobody else needs the processor, so use it only for jobs that run out of control.
 

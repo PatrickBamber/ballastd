@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-from ballastd_coord import rules
-from ballastd_coord.config import DEFAULT_TEXT, Config, ConfigError, load, size
+from ballastd_coord import rules, settings
+from ballastd_coord.config import DEFAULT_TEXT, Config, ConfigError, load, parse, size
 from ballastd_coord.host import parse_family, parse_vm_stat
 from ballastd_coord.registry import Job
 from ballastd_coord.runner import ram_pool
@@ -156,3 +156,90 @@ def test_the_pool_of_ballastd_that_programs_use() -> None:
     assert ram_pool({"pools": [card, ram]}) == ("ram", 7)
     assert ram_pool({"pools": [card]}) is None
     assert ram_pool({"pools": [{**ram, "headroom_bytes": None}]}) is None
+
+
+def test_a_setting_changes_and_all_else_stays() -> None:
+    text = DEFAULT_TEXT.replace("batch = 35", "batch = 35  # mine")
+    changed = settings.replaced(text, "weights.batch", "50")
+    assert changed == text.replace("batch = 35  # mine", "batch = 50  # mine")
+    assert settings.replaced(changed, "weights.batch", "35") == text
+    assert parse(settings.replaced(text, "memory.headroom", '"4G"')).headroom_bytes == 4 * GIB
+    assert settings.values(changed)["weights.batch"] == 50
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "# only a comment",
+        "[weights]",
+        "[weights]\n# batch = 1\nlatency = 5",
+        "[ weights ] # x\r\nbatch = 7\r\n\r\n[wait]\r\nlongest_s = 1\r\n",
+        "[wait]\nlongest_s = 1\n[weights]\n\tbatch=7#x",
+    ],
+)
+def test_a_setting_finds_its_place_in_any_file(text: str) -> None:
+    before = settings.values(text)
+    changed = settings.replaced(text, "weights.batch", "50")
+    assert settings.values(changed) == {**before, "weights.batch": 50}
+    assert ("\r\n" in changed) == ("\r\n" in text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "weights = { batch = 7 }",
+        "weights.batch = 7",
+        '[weights]\n"batch" = 7',
+        "[",
+        '[memory]\nheadroom = """\n2G"""',
+    ],
+)
+def test_a_file_that_it_cannot_change_safely_is_left_alone(text: str) -> None:
+    key = "memory.headroom" if "memory" in text else "weights.batch"
+    with pytest.raises(ConfigError):
+        settings.replaced(text, key, '"3G"' if "memory" in text else "50")
+
+
+@pytest.mark.parametrize(
+    ("key", "typed"),
+    [
+        ("weights.batch", "0"),
+        ("weights.batch", "2.5"),
+        ("weights.batch", "true"),
+        ("weights.batch", "5\nlatency = 1"),
+        ("weights.batch", "5 # x"),
+        ("weights.batch", "[5]"),
+        ("weights.batch", ""),
+        ("memory.headroom", "much"),
+        ("memory.headroom", '2G"\nx = "'),
+        ("wait.longest_s", "-1"),
+        ("wait.longest_s", "nan"),
+        ("limits.allowed", "yes"),
+        ("limits.allowed", "1"),
+    ],
+)
+def test_a_wrong_value_is_refused_as_in_the_file(key: str, typed: str) -> None:
+    with pytest.raises(ConfigError):
+        settings.replaced(DEFAULT_TEXT, key, settings.literal(key, typed))
+
+
+def test_a_file_is_written_whole_or_not_at_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real, link = tmp_path / "real.toml", tmp_path / "config.toml"
+    real.write_text("old")
+    real.chmod(0o640)
+    link.symlink_to(real)
+    settings.write(link, "new")
+    assert (link.is_symlink(), real.read_text()) == (True, "new")
+    assert real.stat().st_mode & 0o777 == 0o640
+
+    def full(_: int) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("os.fsync", full)
+    with pytest.raises(OSError, match="disk full"):
+        settings.write(link, "newer")
+    assert real.read_text() == "new"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["config.toml", "real.toml"]

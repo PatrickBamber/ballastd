@@ -12,7 +12,7 @@ from dataclasses import asdict
 from importlib.resources import files
 from pathlib import Path
 
-from ballastd_coord import __version__, host, runner
+from ballastd_coord import __version__, host, runner, settings
 from ballastd_coord.config import (
     CLASSES,
     DEFAULT_TEXT,
@@ -20,6 +20,7 @@ from ballastd_coord.config import (
     ConfigError,
     config_path,
     load,
+    read,
     size,
     state_directory,
 )
@@ -94,6 +95,15 @@ def _parser() -> argparse.ArgumentParser:
         default=[],
         help="also tell this agent about it",
     )
+    change = commands.add_parser("config", help="show or change a setting")
+    deeds = change.add_subparsers(dest="deed", required=True, metavar="get|set|reset")
+    get = deeds.add_parser("get", help="show one setting, or all")
+    get.add_argument("key", nargs="?", choices=settings.KEYS, metavar="KEY")
+    put = deeds.add_parser("set", help="change one setting")
+    put.add_argument("key", choices=settings.KEYS, metavar="KEY", help=", ".join(settings.KEYS))
+    put.add_argument("value", metavar="VALUE", help="for example 50, 4G or true")
+    back = deeds.add_parser("reset", help="give one setting its default again")
+    back.add_argument("key", choices=settings.KEYS, metavar="KEY")
     commands.add_parser("disable", help="turn it off: remove what enable wrote")
     return parser
 
@@ -104,8 +114,7 @@ def _enable(skills: Sequence[str]) -> int:
         print(f"already on: {path}")
         load()
     else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(DEFAULT_TEXT, encoding="utf-8")
+        settings.write(path, DEFAULT_TEXT)
         print(f"on: {path}")
     text = files("ballastd_coord").joinpath("SKILL.md").read_bytes()
     for name in skills:
@@ -143,6 +152,43 @@ def _disable() -> int:
             target.parent.rmdir()
         print(f"removed: {target}")
     return 0
+
+
+def _get(key: str | None) -> int:
+    text = read()
+    found = settings.values(text or "")
+    if key is not None:
+        value = found[key]
+        print(value if isinstance(value, str) else settings.show(value))
+        return 0
+    if text is None:
+        print("# off, these are the defaults (`bcoord enable` turns it on)")
+    for name, value in found.items():
+        default = settings.DEFAULTS[name]
+        note = "" if value == default else f"  # default: {settings.show(default)}"
+        print(f"{name} = {settings.show(value)}{note}")
+    return 0
+
+
+def _change(key: str, typed: str | None, registry: Registry) -> int:
+    """Set a value, or without one go back to the default. Jobs that run keep what they have."""
+    default = settings.show(settings.DEFAULTS[key])
+    value = default if typed is None else settings.literal(key, typed)
+    with registry.locked():
+        text = read()
+        if text is None:
+            raise ConfigError("it is off, so there is no configuration: run `bcoord enable` first")
+        changed = settings.replaced(text, key, value)
+        if changed != text:
+            settings.write(config_path(), changed)
+    print(f"{key} = {value}")
+    return 0
+
+
+def _config(arguments: argparse.Namespace, registry: Registry) -> int:
+    if arguments.deed == "get":
+        return _get(arguments.key)
+    return _change(arguments.key, getattr(arguments, "value", None), registry)
 
 
 def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
@@ -188,7 +234,7 @@ def _run(
         runner.say("there is no command: bcoord run [options] -- COMMAND [ARGUMENT ...]")
         return 2
     if arguments.cpus is not None and config.enabled and not config.limits_allowed:
-        runner.say(f"--cpus is not allowed: set `allowed = true` under [limits] in {config_path()}")
+        runner.say("--cpus is not allowed: run `bcoord config set limits.allowed true`")
         return 2
     request = runner.Request(
         kind=arguments.kind,
@@ -217,6 +263,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     actions: dict[str, Callable[[], int]] = {
         "enable": lambda: _enable(arguments.skill),
         "disable": _disable,
+        "config": lambda: _config(arguments, registry),
         "checkpoint": lambda: runner.checkpoint(registry),
         "status": lambda: _status(load(), registry, as_json=arguments.as_json),
         "run": lambda: _run(arguments, given[at + 1 :], load(), registry),

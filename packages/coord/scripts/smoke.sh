@@ -88,6 +88,10 @@ check "version" 0 "bcoord 0." bcoord --version
 check "it is off after the installation" 0 "off (" bcoord status
 check "off: the command runs as it is" 7 "turns it on" bcoord run -- sh -c 'exit 7'
 check "enable" 0 "on: " bcoord enable
+check "change a setting" 0 "weights.batch = 50" bcoord config set weights.batch 50
+check "the change is in the file" 0 "50" bcoord config get weights.batch
+check "a wrong value is refused" 2 "whole number" bcoord config set weights.batch 0
+check "the default again" 0 "weights.batch = 35" bcoord config reset weights.batch
 check "a batch job is nice" 0 "19" bcoord run -- sh -c 'ps -o ni= -p $$'
 check "the exit code of the command" 7 "" bcoord run -- sh -c 'exit 7'
 check "memory that fits" 0 "ran" bcoord run --mem 1M -- echo ran
