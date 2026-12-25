@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import shutil
+import tomllib
 from pathlib import Path
 
 import check_benchmarks
 import pytest
-from benchmark import isolated, journal, report
-from benchmark.common import outside, percentile
+from benchmark import isolated, journal, report, trial, trial_report
+from benchmark.common import outside, percentile, write_csv
 
 from ballastd.config import load_config
 
@@ -230,3 +231,61 @@ def test_the_configuration_of_the_isolated_daemon_is_valid(tmp_path: Path) -> No
     config = load_config(path)
     assert config.api.host == "127.0.0.1"
     assert len(config.workloads) == len(isolated.SCENARIOS) + len(isolated.SMALL)
+
+
+def test_a_profile_is_moved_to_a_loopback_port() -> None:
+    profile = {
+        "name": "m",
+        "driver": "docker",
+        "idle_ttl_s": 5.0,
+        "readiness": {"kind": "http", "url": "http://127.0.0.1:8000/health"},
+        "launch": {"docker_args": ["-p", "0.0.0.0:8000:8000"], "argv": ["--port", "8000"]},
+    }
+    found = trial.moved(profile, 17601)
+    assert found["readiness"]["url"] == "http://127.0.0.1:17601/health"
+    assert found["launch"] == {
+        "docker_args": ["-p", "127.0.0.1:17601:8000"],
+        "argv": ["--port", "8000"],
+    }
+    assert "idle_ttl_s" not in found
+    native = {
+        **profile,
+        "driver": "process",
+        "launch": {"argv": ["s", "--host", "0.0.0.0", "--port", "8000"]},
+    }
+    assert trial.moved(native, 9)["launch"]["argv"] == ["s", "--host", "127.0.0.1", "--port", "9"]
+    assert tomllib.loads(f"x = {trial.toml(found)}")["x"] == found
+
+
+def test_the_plan_of_a_trial_is_the_same_for_every_arm() -> None:
+    for seed in trial.SEEDS:
+        found = trial.plan(seed)
+        assert found == trial.plan(seed)
+        assert sum(each["model"] == trial.OTHER for each in found["talks"]) == 1
+        assert {each["kind"] for each in found["memory"]} >= {"shallow", "runaway"}
+
+
+def test_the_figures_of_a_trial(tmp_path: Path) -> None:
+    tables: dict[str, list[dict[str, object]]] = {"requests": [], "stops": [], "samples": []}
+    for arm, again in (("default", 25), ("tuned", 200), ("guarded", 500)):
+        run = {"repeat": 1, "seed": 1, "arm": arm}
+        tables["stops"].append({**run, "at_s": 100, "model": "m"})
+        for at, error in ((90, ""), (100 + again, "refused" if again == 500 else "")):
+            tables["requests"].append(
+                {**run, "at_s": at, "model": "m", "loaded": 1, "waited_s": again, "error": error}
+            )
+        for short in (3, 3 + (arm == "guarded")):
+            tables["samples"].append(
+                {**run, "at_s": 1, "room_bytes": 0, "available_bytes": 1 << 30, "short": short}
+            )
+    for name, rows in tables.items():
+        write_csv(tmp_path / f"trial_{name}.csv", rows)
+    found = trial_report.summarise(tmp_path)
+    missed = {
+        name: [arm[f"missed_{window}"] for window in trial_report.WINDOWS]
+        for name, arm in found["arms"].items()
+    }
+    assert missed == {"default": [1, 1, 1], "tuned": [0, 0, 1], "guarded": [0, 0, 0]}
+    assert found["tuned"] == {"missed_ratio": 1, "waited_ratio": 8, "out_of_memory_more": 0}
+    assert found["guarded"]["out_of_memory_more"] == 1
+    assert (found["arms"]["guarded"]["refused"], found["errors"]) == (1, 0)

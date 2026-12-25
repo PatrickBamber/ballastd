@@ -49,6 +49,12 @@
     {"id": "T11", "metric": "adaptive.learner.state_bytes_max", "op": "<=", "limit": 16384, "claim": "The learner keeps at most 16 KiB"},
     {"id": "U1", "metric": "protect.careful.missed_ratio", "op": "<=", "limit": 0.5, "claim": "Careful settings make at most half as many wrongful stops as Balanced (needed again within an hour)"},
     {"id": "U2", "metric": "protect.careful.cost_high", "op": "<=", "limit": 1.0, "claim": "They do not cost more waiting and kills than Balanced: the 95% interval of the ratio stays at or below 1"},
-    {"id": "U3", "metric": "protect.careful.ooms_more_per_day", "op": "<=", "limit": 0, "claim": "They do not run out of memory more often than Balanced"}
+    {"id": "U3", "metric": "protect.careful.ooms_more_per_day", "op": "<=", "limit": 0, "claim": "They do not run out of memory more often than Balanced"},
+    {"id": "V1", "metric": "trial.tuned.missed_ratio", "op": "<=", "limit": 0.75, "claim": "With real models, the tuned settings make at most three quarters of the wrongful stops of the defaults"},
+    {"id": "V2", "metric": "trial.tuned.waited_ratio", "op": "<=", "limit": 1.0, "claim": "With real models, people wait no longer with the tuned settings than with the defaults"},
+    {"id": "V3", "metric": "trial.tuned.out_of_memory_more", "op": "<=", "limit": 0, "claim": "With real models, memory runs out no more often with the tuned settings than with the defaults"},
+    {"id": "V4", "metric": "trial.guarded.missed_ratio", "op": "<=", "limit": 1.0, "claim": "With real models, protection after use makes no more wrongful stops than the tuned settings alone"},
+    {"id": "V5", "metric": "trial.guarded.out_of_memory_more", "op": "<=", "limit": 0, "claim": "With real models, memory runs out no more often with protection than with the tuned settings alone"},
+    {"id": "V6", "metric": "trial.errors", "op": "<=", "limit": 0, "claim": "No request fails because Auto Optimise stopped its model while it was asked"}
   ]
 }

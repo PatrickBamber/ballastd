@@ -151,6 +151,17 @@ arm would have stopped, and looks when that workload was used next.
   a server is read every 15 s, so a request that begins just before a stop is counted as missed, though the real daemon asks
   again right before a stop. One machine and a few days are few.
 
+**Tried with real models** (suite `trial`, rules V1 to V6). A second daemon runs copies of two language models, one at a time, on
+loopback ports. The daemon in daily use goes on with its speech services; only its language model is stopped for the trial, and
+then given back with the same owner and timers. Three arms: the defaults, the tuned settings (below 3% for 15 s, a pause of 30 s),
+and the tuned settings with protection after use.
+
+- Nine runs of 15 minutes: three drawn plans (seeds 9101 to 9103), each once per arm. The order of the arms moves by one each round.
+- A plan has conversations with pauses, one change to the other model, bursts of speech and transcription, and another program that takes memory: until 4 to 9% is free, until 0.5 to 2.5% is free, or more than there is.
+- Time runs ten times faster: a model is idle after 90 s instead of 15 minutes, and 30, 90 and 360 s stand for 5, 15 and 60 minutes. How long the memory has to be low, the pause and the start of a model are not faster, so waiting for a start weighs more than in real use.
+- The other program never takes the last 5 GiB. Where a real one would go on and something would be killed, it counts `out_of_memory` and stops there.
+- **Limits.** The plans are drawn with far more shortage than this machine sees. They show that the real daemon behaves like the simulated one, not how often anything happens. Three plans are too few for a statistical claim. The speech services report no figures of their use, so Auto Optimise never stops them.
+
 ## Contamination
 
 - A `speed` round is repeated if vLLM counted other requests than ours, and the suite stops if

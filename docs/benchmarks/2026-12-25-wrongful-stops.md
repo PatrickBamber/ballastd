@@ -36,7 +36,7 @@ SHA-256 of the private raw data: `dd8ccc5ad6b5b2b5db0fa1a482c8ae5ac82da85042fb58
 | U2 | They do not cost more waiting and kills than Balanced: the 95% interval of the ratio stays at or below 1 | <= 1.0 | 0.835 | pass |
 | U3 | They do not run out of memory more often than Balanced | <= 0 | 0.003 | FAIL |
 
-Not measured in this run: K1, K2, K3, A1, A2, O1, O2, P1, P2, P3, L1, L2, L3, L4, L5, R1, R2, S1, S2, S3, S4, S5, M1, M2, M3, G1, G2, G3, G4, G5, W1, W2, W3, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11.
+Not measured in this run: K1, K2, K3, A1, A2, O1, O2, P1, P2, P3, L1, L2, L3, L4, L5, R1, R2, S1, S2, S3, S4, S5, M1, M2, M3, G1, G2, G3, G4, G5, W1, W2, W3, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, V1, V2, V3, V4, V5, V6.
 
 ## Figures
 

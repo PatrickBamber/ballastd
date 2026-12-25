@@ -16,6 +16,7 @@ from benchmark import (
     shadow_replay,
     speed,
     spikes,
+    trial,
 )
 from benchmark.common import outside
 
@@ -29,6 +30,7 @@ SUITES = [
     "adaptive",
     "protect",
     "shadow",
+    "trial",
     "report",
 ]
 
@@ -65,6 +67,8 @@ def main() -> None:
         protect.main(args.out, quick=args.quick)
     elif args.suite == "shadow":
         shadow_replay.main(args.out)
+    elif args.suite == "trial":
+        trial.main(args.out, quick=args.quick)
     else:
         report.main(args.out)
 
