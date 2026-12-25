@@ -1,0 +1,117 @@
+# ballastd-coord
+
+`bcoord` runs heavy jobs, such as builds, test suites and benchmarks, so that they disturb the
+other work on the same computer less. It is an optional add-on of
+[ballastd](https://github.com/PatrickBamber/ballastd), and it also works without it.
+
+Status: an early version, not on PyPI yet. Linux and macOS, Python 3.11 or newer, no
+dependencies, no root, no service in the background and no open port.
+
+## Install
+
+From a checkout of the repository:
+
+```sh
+uv tool install ./packages/coord
+bcoord enable
+```
+
+Until `bcoord enable`, `bcoord run -- CMD` only runs `CMD`. `bcoord disable` turns it off again
+and removes what `enable` wrote.
+
+## Use
+
+```sh
+bcoord run -- make -j8                                # a batch job: gives way to other work
+bcoord run --mem 8G -- pytest -q                      # waits until 8 GiB are free
+bcoord run --class latency -- my-server               # goes before batch jobs
+bcoord run --class benchmark --mem 2G -- ./bench.sh   # runs while no batch job does
+bcoord status                                         # what runs, what waits and why
+```
+
+The exit code is that of the command. If a job waited too long, the exit code is 75 and nothing was
+started. `--max-wait 0` does not wait at all.
+
+| Class | Priority | Turns |
+| --- | --- | --- |
+| `latency` | more than normal | never waits for others |
+| `batch` (default) | less than normal, nice 19 | waits while a benchmark waits or runs |
+| `benchmark` | more than normal | one at a time, waits for the running batch jobs |
+
+**Priorities are soft.** If the processor is idle, a batch job uses all of it. Only when it is short
+does the batch job get a smaller share.
+
+**A benchmark** never stops a job. It waits until the batch jobs end. A long batch job can let it
+go first: call `bcoord checkpoint` between two steps. It returns at once if no benchmark waits,
+and otherwise when the benchmark has ended.
+
+**Only jobs that were started with `bcoord run` take part.** A `latency` job and any other
+program go on during a benchmark. `bcoord` is an agreement between programs that work together, not
+a protection against others.
+
+## Linux and macOS
+
+| | Linux with a systemd user session | Other Linux | macOS |
+| --- | --- | --- | --- |
+| Batch jobs give way | cgroup weight and nice 19 | nice 19 | nice 19 |
+| `latency` and `benchmark` get more | cgroup weight | no | no |
+| `--mem`, benchmarks, checkpoints | yes | yes | yes |
+| `--cpus` | yes, if allowed | refused | refused |
+
+## Memory
+
+`--mem` is a promise of the job, not a limit. `bcoord` compares it with the memory that is available,
+less what other jobs were promised and do not use yet, less a reserve (`headroom`).
+
+If a ballastd daemon runs and the `ballast` command is on the `PATH`, ballastd decides instead: the job
+runs inside `ballast reserve --no-evict`. It counts together with the models that ballastd
+manages, and no model is ever stopped for it. If a token is needed, `ballast` finds it as usual;
+`bcoord` never reads it.
+
+## Configuration
+
+`bcoord enable` writes `~/.config/bcoord/config.toml` with the defaults:
+
+```toml
+[weights]
+latency = 300
+batch = 35
+benchmark = 300
+
+[memory]
+headroom = "2G"
+
+[wait]
+longest_s = 900
+
+[limits]
+allowed = false
+```
+
+`bcoord run --cpus N` is a hard limit and works only with `allowed = true`. It also slows the job down
+when nobody else needs the processor, so use it only for jobs that run out of control.
+
+## Agents
+
+`bcoord enable --skill claude-code` or `--skill codex` also writes a short skill, which tells the
+agent when to use `bcoord run`. There is no hook and no MCP server: the agent calls the command.
+
+## What it stores
+
+One small file for each running job in `~/.local/state/bcoord`, which only you can read: its class, the
+name of the program or your `--label`, the memory and the process ID. It never stores arguments or
+environment variables. The file goes when the job ends. If `bcoord` itself was killed with
+`kill -9`, the command it started goes on, but is no longer on the list.
+
+## Tests
+
+```sh
+cd packages/coord && uv venv && uv pip install -e . pytest mypy
+.venv/bin/pytest -q && .venv/bin/mypy
+scripts/smoke.sh   # installs into a temporary directory, runs it, also with a real ballastd
+```
+
+## Why
+
+[Decision record 0011](https://github.com/PatrickBamber/ballastd/blob/main/docs/decisions/0011-coord-add-on.md)
+has the reasons and the limits.
