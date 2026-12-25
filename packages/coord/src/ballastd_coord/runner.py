@@ -137,6 +137,7 @@ class _Run:
             kind=request.kind,
             name=name[:60],
             memory_bytes=request.memory_bytes,
+            pid=os.getpid(),
             parent=os.environ.get("BCOORD_JOB", ""),
         )
         try:
@@ -221,8 +222,6 @@ class _Run:
             self.signals.starting = True
             process = subprocess.Popen(argv, env=environment)  # noqa: S603
             self.signals.started(process)
-            with self.registry.locked():
-                entry.update(pid=os.getpid())
             code = process.wait()
             refused = pool is not None and not marker.exists() and code in _REFUSED
             if self.signals.received is None and refused:
@@ -270,13 +269,21 @@ def checkpoint(registry: Registry, *, sleep: Callable[[float], None] = time.slee
     if not job_id:
         return 0
     told = ""
-    while True:
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda received, _: sys.exit(128 + received))
+    try:
+        while True:
+            with registry.locked():
+                reason = rules.must_pause(registry.jobs(), job_id)
+                registry.pause(job_id, reason)
+            if reason is None:
+                return 0
+            if reason != told:
+                say(f"pauses: {reason}")
+                told = reason
+            sleep(_POLL_S)
+    except KeyboardInterrupt:
+        return 128 + signal.SIGINT
+    finally:
         with registry.locked():
-            reason = rules.must_pause(registry.jobs(), job_id)
-            registry.pause(job_id, reason)
-        if reason is None:
-            return 0
-        if reason != told:
-            say(f"pauses: {reason}")
-            told = reason
-        sleep(_POLL_S)
+            registry.pause(job_id, None)

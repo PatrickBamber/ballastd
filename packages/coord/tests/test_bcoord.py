@@ -277,3 +277,66 @@ def test_status_in_plain_words(home: Home) -> None:
     assert text.startswith("on\n")
     assert "jobs: none" in text
     assert "checked by the system" in text
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT])
+def test_a_checkpoint_that_is_ended_does_not_leave_its_job_paused(
+    home: Home, number: signal.Signals
+) -> None:
+    code = (
+        "import subprocess, sys, time\n"
+        "code = 0\n"
+        "while code == 0:\n"
+        "    p = subprocess.Popen([sys.executable, '-m', 'ballastd_coord', 'checkpoint'])\n"
+        "    time.sleep(1)\n"
+        f"    p.send_signal({int(number)})\n"
+        "    code = p.wait()\n"
+        "time.sleep(20)\n"
+    )
+    home.start("run", "--label", "tests", *python(code))
+    until(in_state(home, "tests", "running"))
+    home.start(
+        "run", "--class", "benchmark", "--label", "late", *python("import time; time.sleep(9)")
+    )
+    until(in_state(home, "tests", "paused"))
+    until(in_state(home, "tests", "running"))
+    assert home.jobs()["late"]["state"] == "running"
+
+
+def test_a_job_that_a_batch_job_starts_does_not_wait_for_a_waiting_benchmark(home: Home) -> None:
+    mark = home.root / "go"
+    code = (
+        "import os, subprocess, sys, time\n"
+        f"while not os.path.exists({str(mark)!r}): time.sleep(0.05)\n"
+        "c = [sys.executable, '-m', 'ballastd_coord', 'run', '--max-wait', '5', '--', 'true']\n"
+        "sys.exit(subprocess.run(c).returncode)\n"
+    )
+    batch = home.start("run", "--label", "outer", *python(code))
+    until(in_state(home, "outer", "running"))
+    bench = home.start("run", "--class", "benchmark", "--label", "bench", "--", "true")
+    until(in_state(home, "bench", "waiting"))
+    mark.touch()
+    assert batch.wait(30) == 0
+    assert bench.wait(30) == 0
+
+
+def test_a_file_that_is_no_text_is_kept(home: Home) -> None:
+    path = home.root / ".config" / "bcoord" / "config.toml"
+    path.write_bytes(b"\xff\xfe")
+    assert home.run("disable").returncode == 0
+    assert path.with_suffix(".toml.off").read_bytes() == b"\xff\xfe"
+
+
+def test_a_link_to_a_skill_is_left_alone(home: Home) -> None:
+    home.run("enable", "--skill", "codex")
+    skill = home.root / ".codex" / "skills" / "bcoord" / "SKILL.md"
+    mine = home.root / "mine.md"
+    skill.replace(mine)
+    skill.symlink_to(mine)
+    assert "left alone" in home.run("disable").stdout
+    assert skill.is_symlink()
+
+
+def test_only_run_takes_a_command(home: Home) -> None:
+    assert home.run("disable", "--", "--help").returncode == 2
+    assert (home.root / ".config" / "bcoord" / "config.toml").exists()

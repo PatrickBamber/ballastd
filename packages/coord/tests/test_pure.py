@@ -99,6 +99,28 @@ def test_a_job_never_waits_for_what_started_it_nor_for_what_it_started() -> None
     assert rules.family(loop, "a") == {"a", "b"}
 
 
+def test_scripts_that_start_jobs_themselves_never_wait_in_a_circle() -> None:
+    script = job("script", "batch")
+    waits = job("bench", "benchmark", "waiting", since=1.0)
+    inner = job("inner", "batch", "waiting", parent="script", since=2.0)
+    assert rules.turn_reason([script, waits, inner], inner) is None
+    assert "script" in str(rules.turn_reason([script, waits, inner], waits))
+    paused = job("inner", "batch", "paused", parent="script")
+    assert rules.turn_reason([script, waits, paused], waits) is None
+    other = job("other", "batch")
+    one = job("one", "benchmark", "waiting", parent="script", since=1.0)
+    two = job("two", "benchmark", "waiting", parent="other", since=2.0)
+    assert rules.turn_reason([script, other, one, two], one) is None
+    assert "one" in str(rules.turn_reason([script, other, one, two], two))
+
+
+def test_what_belongs_to_a_benchmark_does_not_pause_for_another() -> None:
+    first, second = job("one", "benchmark"), job("two", "benchmark", "waiting")
+    inner = job("inner", "batch", parent="one")
+    assert rules.must_pause([first, second, inner], "inner") is None
+    assert rules.must_pause([first, second, inner], "one") is None
+
+
 def test_memory_that_was_promised_is_not_free() -> None:
     mine = job("mine", "batch", "waiting", memory_bytes=4 * GIB)
     other = job("other", "batch", memory_bytes=6 * GIB, pid=7)

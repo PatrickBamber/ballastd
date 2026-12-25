@@ -43,7 +43,8 @@ does the batch job get a smaller share.
 
 **A benchmark** never stops a job. It waits until the batch jobs end. A long batch job can let it
 go first: call `bcoord checkpoint` between two steps. It returns at once if no benchmark waits,
-and otherwise when the benchmark has ended.
+and otherwise when the benchmark has ended. If a script of yours starts jobs
+with `bcoord run` itself, it counts as paused while one of them pauses, or waits as a benchmark.
 
 **Only jobs that were started with `bcoord run` take part.** A `latency` job and any other
 program go on during a benchmark. `bcoord` is an agreement between programs that work together, not
