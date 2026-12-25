@@ -15,22 +15,31 @@ to be compressed or written back first. The pool's safety floor covers that.
 
 The parsers are pure functions, tested on every OS. A missing, repeated or
 malformed counter raises :class:`~ballastd.errors.ProbeError`; it is never read
-as zero.
+as zero. The exception is swap, which no decision uses: if it cannot be read, it is
+reported as absent.
 """
 
 from __future__ import annotations
 
 import re
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Final
 
 from pydantic import TypeAdapter
 
 from ballastd.errors import ProbeError
 from ballastd.lease import BootId
 from ballastd.probes.linux_uma import count, reading
-from ballastd.probes.protocol import GpuMemory, GpuVendor, MemInfo
+from ballastd.probes.protocol import (
+    GpuMemory,
+    GpuVendor,
+    MemInfo,
+    PressureLevel,
+    SwapCounters,
+    SystemPressure,
+)
 
 __all__ = [
     "AVAILABLE_COUNTERS",
@@ -40,6 +49,8 @@ __all__ = [
     "Runner",
     "VmStat",
     "available_bytes",
+    "parse_swap_counters",
+    "parse_swap_usage",
     "parse_vm_stat",
     "read_sysctl",
     "run_tool",
@@ -58,6 +69,9 @@ AVAILABLE_COUNTERS = ("Pages free", "Pages inactive", "Pages speculative", "Page
 """``vm_stat`` rows that describe pages a new allocation could still obtain."""
 
 _PAGE_SIZE_RE = re.compile(r"\(page size of ([0-9]+) bytes\)")
+_SWAP_RE = re.compile(r"total = ([0-9]+)\.([0-9]{2})M +used = ([0-9]+)\.([0-9]{2})M +free = .*")
+_LEVELS: Final[Mapping[str, PressureLevel]] = {"1": "normal", "2": "warning", "4": "critical"}
+"""``kern.memorystatus_vm_pressure_level``, as in ``DISPATCH_MEMORYPRESSURE_*``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +100,30 @@ def parse_vm_stat(text: str) -> VmStat:
             available_pages=pages["Pages free"]
             + pages["Pages speculative"]
             + max(pages["Pages inactive"], pages["Pages purgeable"]),
+        )
+
+
+def parse_swap_usage(text: str) -> tuple[int, int]:
+    """``(total, used)`` bytes of ``vm.swapusage``, which counts in hundredths of a MiB."""
+    with reading("vm.swapusage"):
+        match = _SWAP_RE.fullmatch(text.strip())
+        if match is None:
+            raise ValueError(text)
+        whole, part, used, used_part = map(count, match.groups())
+        total_bytes = (100 * whole + part) * 2**20 // 100
+        return total_bytes, min(total_bytes, (100 * used + used_part) * 2**20 // 100)
+
+
+def parse_swap_counters(text: str, page_size: int) -> SwapCounters:
+    """Pages moved from and to swap files since the start, of ``vm_stat``."""
+    with reading("vm_stat"):
+        pages: dict[str, int] = {}
+        for line in text.splitlines():
+            name, _, value = line.partition(":")
+            if name in ("Swapins", "Swapouts"):
+                pages[name] = count(value.strip().removesuffix("."))
+        return SwapCounters(
+            in_bytes=pages["Swapins"] * page_size, out_bytes=pages["Swapouts"] * page_size
         )
 
 
@@ -154,21 +192,44 @@ class MacosUnifiedMemoryProbe:
                 self._boot_id = TypeAdapter(BootId).validate_python(raw)
         return self._boot_id
 
-    def read_meminfo(self) -> MemInfo:
-        """Total and available bytes. macOS sizes swap on demand, so it is reported as 0."""
+    def _sizes(self) -> tuple[int, int]:
+        """``(physical memory, page size)`` in bytes."""
         if self._geometry is None:
             self._geometry = (
                 _positive_sysctl("hw.memsize", self._runner),
                 _positive_sysctl("vm.pagesize", self._runner),
             )
-        total, page_size = self._geometry
+        return self._geometry
+
+    def read_swap_counters(self) -> SwapCounters:
+        return parse_swap_counters(_output([_VM_STAT], self._runner), self._sizes()[1])
+
+    def read_system_pressure(self) -> SystemPressure:
+        """The kernel's own level, and the share of memory it counts as available."""
+        level = read_sysctl("kern.memorystatus_vm_pressure_level", self._runner)
+        percent = read_sysctl("kern.memorystatus_level", self._runner)
+        with reading("macOS memory pressure"):
+            return SystemPressure(level=_LEVELS[level], available_percent=count(percent))
+
+    def _swap(self) -> tuple[int, int] | None:
+        try:
+            return parse_swap_usage(read_sysctl("vm.swapusage", self._runner))
+        except ProbeError:
+            return None
+
+    def read_meminfo(self) -> MemInfo:
+        """Total and available bytes, and swap as far as it can be read."""
+        total, page_size = self._sizes()
         stat = parse_vm_stat(_output([_VM_STAT], self._runner))
+        swap = self._swap()
+        swap_total, swap_used = swap or (0, 0)
         with reading("macOS memory"):
             return MemInfo(
                 mem_total=total,
                 mem_available=available_bytes(stat, page_size=page_size, total=total),
-                swap_total=0,
-                swap_free=0,
+                swap_total=swap_total,
+                swap_free=swap_total - swap_used,
+                swap_on_demand=swap is not None,
             )
 
 

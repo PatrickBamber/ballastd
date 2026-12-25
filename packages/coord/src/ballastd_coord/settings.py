@@ -57,17 +57,39 @@ def values(text: str) -> dict[str, Value]:
 
 
 @contextmanager
-def locked(path: Path) -> Iterator[None]:
-    """One change of the file at a time. The lock is on its directory, so it leaves nothing."""
+def locked(path: Path, *, create: bool = False) -> Iterator[None]:
+    """One change of the file at a time. The lock is on its directory, so it leaves nothing.
+
+    ``bcoord disable`` may remove the directory while others wait for the lock. They then
+    have the lock of a directory that is gone, and begin again."""
+    descriptor = _lock(path.parent, create=create)
     try:
-        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except FileNotFoundError:
-        yield
-        return
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
         yield
     finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _lock(directory: Path, *, create: bool) -> int | None:
+    """The locked directory at this path, or ``None`` if there is none."""
+    while True:
+        if create:
+            directory.mkdir(parents=True, exist_ok=True)
+        try:
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except FileNotFoundError:
+            if create:
+                continue
+            return None
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            if os.path.samestat(os.fstat(descriptor), directory.stat()):
+                return descriptor
+        except FileNotFoundError:
+            pass
+        except BaseException:
+            os.close(descriptor)
+            raise
         os.close(descriptor)
 
 

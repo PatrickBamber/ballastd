@@ -185,7 +185,8 @@ TOOLS: tuple[Tool, ...] = (
         "get_status",
         "Memory status",
         "Memory pools (headroom, safety floor, charges), active workloads, leases and "
-        "PSI/thrash state of this host. Read-only.",
+        "memory pressure and swap of this host. `admissible_bytes` may be gone a moment later: do "
+        "not poll it to time a reservation, use `wait_s` of reserve_memory. Read-only.",
         NoArguments,
         Scope.READ,
         _status,
@@ -247,7 +248,9 @@ TOOLS: tuple[Tool, ...] = (
         "or lower if needed (`evict`, default true). Expires after `ttl_s` unless renewed with "
         "renew_reservation. Name the job's `cgroup` or `pid` if you know it: its use is then "
         "measured and only the rest stays held; otherwise the reservation is unattributed and "
-        "held in full. Always release_reservation when done.",
+        "held in full. If others hold the memory now, it fails with `insufficient_memory`, "
+        "`admissible_bytes` and `retry_after_s`; with `wait_s` (up to 60) it first waits that "
+        "long for room. Always release_reservation when done.",
         ReserveRequest,
         Scope.MUTATE,
         _reserve,

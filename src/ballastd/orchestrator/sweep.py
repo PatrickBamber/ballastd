@@ -30,6 +30,7 @@ from ballastd.probes.protocol import (
     SwapCounters,
     SwapProbe,
     TargetProbe,
+    TreeProbe,
     WorkloadUsage,
     WorkloadUsageProbe,
 )
@@ -201,6 +202,8 @@ class ProbeSweepSource:
     * With ``targets_share_pages`` (macOS), a process target's figure includes pages
       it may share with another target it was forked from. Adding up such figures
       could credit one page twice, so only the largest target is measured.
+    * With ``trees`` (macOS), a process target is measured together with its descendants,
+      by a probe that keeps targets and workloads apart itself. This replaces the rule above.
     """
 
     def __init__(
@@ -217,6 +220,7 @@ class ProbeSweepSource:
         amd_gpus: AmdGpuUsage | None = None,
         targets: TargetProbe | None = None,
         targets_share_pages: bool = False,
+        trees: TreeProbe | None = None,
         swap: SwapProbe | None = None,
     ) -> None:
         self._topology = topology
@@ -230,6 +234,7 @@ class ProbeSweepSource:
         self._amd_gpus = amd_gpus
         self._targets = targets
         self._targets_share_pages = targets_share_pages
+        self._trees = trees
         self._swap = swap
         # Device usage is reported in one domain of its pool; the engine maps it
         # onto whichever domain of that physical pool the workload is charged in.
@@ -305,7 +310,9 @@ class ProbeSweepSource:
         )
 
     def _swap_reading(self, meminfo: MemInfo | None) -> SwapReading | None:
-        if self._swap is None or meminfo is None or not meminfo.swap_total:
+        if self._swap is None or meminfo is None:
+            return None
+        if not meminfo.swap_total and not meminfo.swap_on_demand:
             return None
         try:
             moved: SwapCounters | None = self._swap.read_swap_counters()
@@ -438,6 +445,12 @@ class ProbeSweepSource:
         targets = self._targets
         if not holds or targets is None:
             return {}
+        if self._trees is not None:
+            processes = {r: h.target for r, h in holds.items() if isinstance(h.target, PidTarget)}
+            try:
+                return self._trees.read_trees(processes, tuple(scopes.values()))
+            except ProbeError:
+                return {}
         held: dict[str, int] = {}
         for rid, hold in measurable(scopes.values(), holds, lambda t: group_of(t, targets)).items():
             target = hold.target
