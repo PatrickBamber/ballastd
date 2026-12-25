@@ -282,6 +282,73 @@ def test_stops_in_a_row_are_limited_and_end_the_pass(
     serve(tmp_path, scenario, {name: servers() for name in ("one", "two", "three")})
 
 
+@pytest.mark.parametrize("change", ["settings", "mode", "recovered", "unverified"])
+def test_a_pass_ends_early_if_something_changes_after_its_first_stop(
+    tmp_path: Path,
+    servers: Callable[[], Server],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        ids = [(await start(c, name))[0] for name in ("one", "two", "three")]
+        await until_idle(c, *ids)
+        body = {"owner": "test", "bytes": 48 * GIB, "ttl_s": 60}
+        held = (await c.request("POST", "/reservations", body)).data["reservation"]
+        opt = c.app.state.runtime.optimiser
+        await ask(c, "settings", {"stops_per_pass": 3, "balanced_room_percent": 50})
+        await ask(c, "auto", {"mode": "balanced"})
+        monkeypatch.setattr(AutoSettings, "pressure_s", lambda *_: 0.0)
+        original = opt._stop_one
+
+        async def stop_one(*args: Any) -> bool:
+            done = bool(await original(*args))
+            if change == "settings":
+                await ask(c, "settings", {"cooldown_s": 60})
+            if change == "mode":
+                await ask(c, "auto", {"mode": "off"})
+            if change == "recovered":
+                path = f"/reservations/{held['reservation_id']}"
+                assert (await c.request("DELETE", path, {"owner": "test"})).status == 200
+                await ask(c, "auto", {"mode": "balanced"})
+                opt.settings = AutoSettings(stops_per_pass=3, balanced_room_percent=1)
+            return done and change != "unverified"
+
+        monkeypatch.setattr(opt, "_stop_one", stop_one)
+        opt.sample_pressure()
+        await opt.automatic()
+        assert len((await state(c))["workloads"]) == 2
+
+    serve(tmp_path, scenario, {name: servers() for name in ("one", "two", "three")})
+
+
+def test_the_pause_counts_from_the_end_of_a_slow_stop(
+    tmp_path: Path, servers: Callable[[], Server], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "one")
+        await until_idle(c, wid)
+        await c.request("POST", "/reservations", {"owner": "t", "bytes": 48 * GIB, "ttl_s": 60})
+        orch, opt = c.app.state.runtime.orchestrator, c.app.state.runtime.optimiser
+        await ask(c, "settings", {"cooldown_s": 10, "balanced_room_percent": 50})
+        await ask(c, "auto", {"mode": "balanced"})
+        monkeypatch.setattr(AutoSettings, "pressure_s", lambda *_: 0.0)
+        begin, real_now, late = orch.begin_reap, orch.now_ns, [0]
+
+        def slow(*args: Any, **more: Any) -> Any:
+            task = begin(*args, **more)
+            task.add_done_callback(lambda _: late.__setitem__(0, 12 * 10**9))
+            return task
+
+        opt.sample_pressure()
+        monkeypatch.setattr(orch, "begin_reap", slow)
+        monkeypatch.setattr(orch, "now_ns", lambda: real_now() + late[0])
+        await opt.automatic()
+        assert late[0]
+        assert opt._cooling()
+
+    serve(tmp_path, scenario, {"one": servers()})
+
+
 def test_a_change_of_the_settings_restarts_the_measurement(
     tmp_path: Path, servers: Callable[[], Server]
 ) -> None:

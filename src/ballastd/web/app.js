@@ -1921,11 +1921,13 @@ $("auto-tuning").addEventListener("input", ({ target }) => {
   const setting = tuning.found?.settings.find((each) => each.name === name);
   if (!setting) return;
   const slid = target.dataset.slide != null;
-  tuning.draft[name] = slid ? String(valueAt(setting, target.value)) : target.value;
+  const next = slid ? String(valueAt(setting, target.value)) : target.value;
+  if (!problemOf(setting, next) && Number(next) === setting.value) delete tuning.draft[name];
+  else tuning.draft[name] = next;
   renderTuning(true);
   const other = slid ? "data-tune" : "data-slide";
   const twin = $("auto-tuning").querySelector(`[${other}=${name}]`);
-  if (slid) twin.value = tuning.draft[name];
+  if (slid) twin.value = next;
   else if (!problemOf(setting, target.value)) {
     twin.value = String(position(setting, Number(target.value)));
   }
@@ -1933,7 +1935,9 @@ $("auto-tuning").addEventListener("input", ({ target }) => {
 
 const saveTuning = (changes, message) =>
   perform("tuning", async (api) => {
-    takeTuning(await api("POST", "optimise/settings", changes, { environment: "local" }));
+    const { session } = state;
+    const found = await api("POST", "optimise/settings", changes, { environment: "local" });
+    if (session === state.session) takeTuning(found);
     return message;
   });
 

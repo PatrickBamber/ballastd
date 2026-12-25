@@ -230,6 +230,11 @@ class Optimiser:
             self._pressure.clear()
             self._revision += 1
 
+    def _rest(self) -> None:
+        """The pause counts from the end of a stop: a slow one must not use it up."""
+        self._stopped_at = self._orch.now_ns()
+        self._pressure.clear()
+
     def _cooling(self) -> bool:
         if self._stopped_at is None:
             return False
@@ -328,9 +333,9 @@ class Optimiser:
         stop = await self._stop(candidate, f"auto-{mode}", guard=guard)
         if stop.task is None:
             return False
-        self._stopped_at = self._orch.now_ns()
-        self._pressure.clear()
+        self._rest()
         ok = await asyncio.shield(stop.task)
+        self._rest()
         outcome = "release verified" if ok else "release unverified, charge held"
         self.auto_history.insert(
             0,
