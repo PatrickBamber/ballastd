@@ -753,6 +753,32 @@ def _is_vllm(spec: WorkloadSpec) -> bool:
         """``asked``: the workloads that ``reading`` was to measure. One that was launched
         since has no figure in it, which is no failure: it owes its full charge."""
         topology = self._ledger.topology
+    async def glance(self, workload_ids: Collection[str]) -> None:
+        """Measure only these workloads, between two sweeps, for their history alone. No
+        figure that a decision uses changes. What cannot be read now is left to the sweep."""
+        async with self._sweep_lock:
+            targets = {
+                wid: process
+                for wid, process in self._sweep_targets().items()
+                if wid in workload_ids and process is not None
+            }
+            if not targets:
+                return
+            at = self.now_ns()
+            try:
+                reading = await asyncio.to_thread(self._sweeper.read, targets)
+            except ProbeError:
+                return
+        topology = self._ledger.topology
+        for entry in self._ledger.entries():
+            raw = reading.usage.get(entry.workload_id)
+            if raw is None or entry.state is not _S.RUNNING:
+                continue
+            measured, _ = attribute_usage(topology, entry.charges, raw)
+            usage = self.usage_with_swap(entry.workload_id, measured)
+            pools = topology.aggregate_by_pool(usage)
+            self.history.used(entry.workload_id, usage, at, pools=pools)
+
         with self._critical():
             usage: dict[str, dict[str, int]] = {}
             unattributed: dict[str, int] = {}
