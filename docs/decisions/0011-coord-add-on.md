@@ -79,6 +79,7 @@ Batch jobs on macOS get `utility` by default. On a MacBook Pro (M2 Pro), next to
 took 7.0 ms with it, 5.8 ms with `background` and 36.4 ms with neither. A batch job did 82% of its work with `utility`, and 11% with
 `background`. The rule fixed before that trial was: the most batch work among the levels within 1.25 times the best delay.
 `utility` is at 1.22 times. `background` stays a setting, for who wants the least disturbance.
+The price: a `latency` job that a batch job starts can leave the background, but not `utility`. macOS offers no way out of that clamp without root.
 
 A weight counts only among the scopes of the same user. It does not reach containers and services of the
 system. Windows is left out until its job weights were measured.

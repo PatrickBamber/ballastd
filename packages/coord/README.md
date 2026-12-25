@@ -63,7 +63,8 @@ a protection against others.
 
 **On macOS** a batch job gets the `utility` level: it may use every core, but goes after other work. `bcoord config set macos.batch
 background` disturbs others even less, but keeps the job on the efficiency cores of Apple silicon and slows its disk access, also when
-nothing else runs. So a batch job takes much longer then, even on an idle Mac. `nice` changes only the nice value. Next to a task that needs four processors at once, on a MacBook
+nothing else runs. So a batch job takes much longer then, even on an idle Mac. macOS never lifts `utility` again: a `latency` or `benchmark` job that a
+batch job starts stays at that level, so start it on its own. `nice` changes only the nice value. Next to a task that needs four processors at once, on a MacBook
 Pro (M2 Pro) with 24 busy processes, medians of five repeats:
 
 | `macos.batch` | Slowest 5% of answers take | Batch work per second |
