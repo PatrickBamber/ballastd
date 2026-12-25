@@ -354,8 +354,13 @@ _VLLM_RE = re.compile(r"(?:.*/)?vllm(?:-openai)?(?:[:@][\w.:-]+)?|vllm\.entrypoi
 
 
 def is_vllm_command(argv: Sequence[str]) -> bool:
-    """Whether it runs ``vllm``, one of its modules, or a container image named so."""
-    return any(_VLLM_RE.fullmatch(argument) for argument in argv)
+    """Whether it runs ``vllm``, one of its modules, or a container image named so. A path right
+    after an option (``--model-dir /models/vllm``) is the value of that option."""
+    return any(
+        _VLLM_RE.fullmatch(argument)
+        and not (argument.startswith("/") and before.startswith("-") and "=" not in before)
+        for before, argument in zip(("", *argv), argv, strict=False)
+    )
 
 
 def vllm_memory_share(argv: Sequence[str]) -> float | None:
