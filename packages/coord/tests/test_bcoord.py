@@ -134,7 +134,10 @@ def test_on_macos_batch_is_in_the_background_and_so_is_what_it_starts(home: Home
     nested = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {look!r}])"
     assert home.run("run", *python(nested)).stdout.split() == ["1", "19"]
     for kind in ("latency", "benchmark"):
-        assert home.run("run", "--class", kind, *python(nested)).stdout.split() == ["0", "0"]
+        assert home.run("run", "--class", kind, *python(nested)).stdout.split() == [
+            "0",
+            str(os.nice(0)),
+        ]
     inner = [*BCOORD, "run", "--class", "latency", *python(look)]
     lifted = f"import subprocess; subprocess.run({inner!r})"
     assert home.run("run", *python(lifted)).stdout.split()[0] == "0"
