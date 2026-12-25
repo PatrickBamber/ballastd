@@ -1129,6 +1129,7 @@ class _LeaseSession(_HeldSession):
         self.held_id = lease["lease_id"]
         idle = lease.get("idle_ttl_s")
         self.idle_ttl_s = float(idle) if idle else None
+        _warn_of_start(self.client, self.body["workload"])
         if as_json:
             click.echo(json.dumps(acquired, sort_keys=True))
         self._say(f"acquired {self.held_id} for {self.workload_id}")
@@ -1602,6 +1603,17 @@ def _expires(lease: dict[str, Any]) -> str:
 
 
 def _lease_line(lease: dict[str, Any]) -> str:
+def _warn_of_start(client: BallastClient, workload: str) -> None:
+    """Say before the start what ``ballast plan`` would: a failed one can take minutes. If it
+    cannot be asked, the start itself reports the error."""
+    try:
+        plan = client.call("POST", "/plan", {"workload": workload})
+    except (ApiError, DaemonUnreachable, ValueError):
+        return
+    if warning := plan.get("startup_warning"):
+        click.echo(f"warning: {warning}", err=True)
+
+
     return (
         f"{lease['lease_id']:<24} {lease['workload_id']:<30} {lease['state']:<9} "
         f"owner={lease['owner']} expires_in={_expires(lease)}"
@@ -1679,6 +1691,7 @@ def lease_acquire(
         held = data["lease"]
         evicted = data.get("evicted") or []
         note = f"; evicted {', '.join(evicted)}" if evicted else ""
+    _warn_of_start(client, workload)
         return (
             f"acquired {held['lease_id']} for {data['workload_id']} "
             f"(state={held['state']} owner={held['owner']} expires_in={_expires(held)}{note})"

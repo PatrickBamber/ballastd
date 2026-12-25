@@ -33,10 +33,12 @@ from ballastd.strict import StrictModel
 __all__ = [
     "GENERATED",
     "PROMPTED",
+    "VLLM_DEFAULT_SHARE",
     "MetricsSource",
     "OllamaModel",
     "OllamaReading",
     "VllmReading",
+    "is_vllm_command",
     "kv_cache_reservation",
     "read_metrics",
     "tokens_since",
@@ -343,6 +345,17 @@ def vllm_max_requests(argv: Sequence[str]) -> int:
     """``--max-num-seqs`` of a command, else 256, the default of vLLM."""
     text = _option(argv, "--max-num-seqs") or ""
     return int(text) if re.fullmatch(r"[1-9][0-9]{0,8}", text) else 256
+
+
+VLLM_DEFAULT_SHARE: Final = 0.92
+"""Of ``--gpu-memory-utilization`` in vLLM 0.35, with a fixed KV cache. Older versions: 0.9."""
+
+_VLLM_RE = re.compile(r"(?:.*/)?vllm(?:-openai)?(?:[:@][\w.:-]+)?|vllm\.entrypoints\..+")
+
+
+def is_vllm_command(argv: Sequence[str]) -> bool:
+    """Whether it runs ``vllm``, one of its modules, or a container image named so."""
+    return any(_VLLM_RE.fullmatch(argument) for argument in argv)
 
 
 def vllm_memory_share(argv: Sequence[str]) -> float | None:
