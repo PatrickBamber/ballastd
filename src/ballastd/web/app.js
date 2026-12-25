@@ -1935,9 +1935,7 @@ $("auto-tuning").addEventListener("input", ({ target }) => {
 
 const saveTuning = (changes, message) =>
   perform("tuning", async (api) => {
-    const { session } = state;
-    const found = await api("POST", "optimise/settings", changes, { environment: "local" });
-    if (session === state.session) takeTuning(found);
+    takeTuning(await api("POST", "optimise/settings", changes, { environment: "local" }));
     return message;
   });
 
