@@ -66,6 +66,12 @@ class BallastError(Exception):
     """Base class for all deliberate ballastd errors."""
 
     code: ClassVar[str] = "ballast_error"
+    retry_after_s: float | None = None
+    """Before this many seconds have passed, the same request is refused again."""
+
+    def details(self) -> list[dict[str, object]]:
+        """Facts for programs, next to the message."""
+        return []
 
 
 class ConfigError(BallastError):

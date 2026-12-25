@@ -27,6 +27,7 @@ import asyncio
 import errno
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -118,7 +119,9 @@ from ballastd.orchestrator import (
     EvictionFailed,
     EvictionNotApproved,
     InsufficientMemory,
+    LeaseEvicted,
     OrchestratorInconsistent,
+    RecentlyEvicted,
     RecoveryBlocked,
     ShuttingDown,
     StartFailed,
@@ -153,6 +156,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (LeaseOwnerMismatch, 409),
     (ReservationOwnerMismatch, 409),
     (LeaseExpired, 410),
+    (LeaseEvicted, 410),
     (ReservationExpired, 410),
     (ReservationInvalid, 422),
     (ReservationConflict, 409),
@@ -160,6 +164,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (EvictionFailed, 409),
     (DrainNotApproved, 409),
     (EvictionNotApproved, 409),
+    (RecentlyEvicted, 409),
     (WorkloadBusy, 409),
     (GateClosed, 409),
     (ThrashDetected, 503),
@@ -539,7 +544,12 @@ def _install_routes(app: FastAPI, service: BallastService, auth: AuthConfig) -> 
 
     @app.exception_handler(BallastError)
     async def _domain_error(_: Request, exc: BallastError) -> JSONResponse:
-        return JSONResponse(error_body(exc.code, str(exc)), status_code=status_for(exc))
+        after = exc.retry_after_s
+        return JSONResponse(
+            error_body(exc.code, str(exc), exc.details()),
+            status_code=status_for(exc),
+            headers=None if after is None else {"Retry-After": str(math.ceil(after))},
+        )
 
     @app.get("/health")
     async def health(pid: int | None = None) -> JSONResponse:
