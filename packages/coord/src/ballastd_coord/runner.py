@@ -1,0 +1,330 @@
+"""``bcoord run``: waits for its turn, starts the command, and leaves the list when it ends."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from types import FrameType
+from typing import Final
+
+from ballastd_coord import host, platforms, rules
+from ballastd_coord.config import Config
+from ballastd_coord.registry import Entry, Job, Registry
+
+__all__ = ["GAVE_UP", "NOT_FOUND", "Request", "checkpoint", "child", "execute", "ram_pool", "say"]
+
+GAVE_UP: Final = 75
+NOT_FOUND: Final = 127
+_REFUSED: Final = (4, 6)
+_POLL_S: Final = 0.5
+_REMIND_S: Final = 60.0
+
+
+@dataclass(frozen=True, slots=True)
+class Request:
+    kind: str
+    command: tuple[str, ...]
+    memory_bytes: int = 0
+    cpus: float | None = None
+    label: str | None = None
+    longest_wait_s: float | None = None
+
+
+def say(text: str) -> None:
+    print(f"bcoord: {text}", file=sys.stderr, flush=True)
+
+
+class _Patience:
+    """Says why it waits: at once, when the reason changes (not only its figures), and once a
+    minute."""
+
+    def __init__(self, longest_s: float) -> None:
+        self._began = time.monotonic()
+        self._longest_s = longest_s
+        self._told = ""
+        self._told_at = 0.0
+
+    def wait(self, reason: str) -> bool:
+        """``False`` once it took too long."""
+        now = time.monotonic()
+        left = self._longest_s - (now - self._began)
+        if left <= 0:
+            say(f"gave up after {now - self._began:.0f} s, nothing was started: {reason}")
+            return False
+        plain = re.sub(r"[\d.]+ [GM]iB", "", reason)
+        if plain != self._told or now - self._told_at >= _REMIND_S:
+            say(f"waits, for at most {left:.0f} s more: {reason}")
+            self._told, self._told_at = plain, now
+        time.sleep(min(_POLL_S, left))
+        return True
+
+
+def ram_pool(status: dict[str, object]) -> tuple[str, int] | None:
+    """The pool of ballastd that ordinary programs use, and how much it would admit now."""
+    pools = status["pools"]
+    for pool in pools if isinstance(pools, list) else ():
+        if isinstance(pool, dict) and pool.get("kind") in ("unified", "ram"):
+            room = pool.get("headroom_bytes")
+            floor = pool.get("floor_bytes")
+            if isinstance(room, int) and isinstance(floor, int):
+                return str(pool.get("pool")), room - floor
+    return None
+
+
+class _Signals:
+    """Passes a request to end on to the command. Ctrl+C reaches both by itself."""
+
+    def __init__(self) -> None:
+        self.process: subprocess.Popen[bytes] | None = None
+        self.own_group = False
+        """Whether the command has a process group of its own, which Ctrl+C does not reach."""
+        self.received: int | None = None
+        self.starting = False
+        self._before = {
+            number: signal.signal(number, self._handle)
+            for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+            if signal.getsignal(number) is not signal.SIG_IGN
+        }
+
+    def started(self, process: subprocess.Popen[bytes]) -> None:
+        """Passes on what arrived while the command was being started."""
+        self.process = process
+        self.starting = False
+        if self.received is not None:
+            self._pass_on(process, self.received)
+
+    def _pass_on(self, process: subprocess.Popen[bytes], number: int) -> None:
+        with suppress(ProcessLookupError):
+            if self.own_group and process.poll() is None:
+                os.killpg(process.pid, number)
+            else:
+                process.send_signal(number)
+
+    def _handle(self, number: int, _: FrameType | None) -> None:
+        self.received = number
+        if self.starting:
+            return
+        if self.process is None:
+            raise KeyboardInterrupt
+        if number != signal.SIGINT or self.own_group or not sys.stdin.isatty():
+            self._pass_on(self.process, number)
+
+    def restore(self) -> None:
+        for number, handler in self._before.items():
+            signal.signal(number, handler)
+
+
+def _launch(
+    argv: Sequence[str],
+    environment: dict[str, str] | None,
+    limiter: platforms.Limiter | None,
+    signals: _Signals,
+) -> int:
+    """Starts a command and waits for it, in a process group of its own if it has a limiter."""
+    signals.starting = True
+    signals.own_group = limiter is not None
+    process = subprocess.Popen(  # noqa: S603
+        argv,
+        env=environment,
+        stdin=subprocess.DEVNULL if limiter and sys.stdin.isatty() else None,
+        process_group=None if limiter is None else 0,
+    )
+    signals.started(process)
+    return process.wait() if limiter is None else limiter.watch(process)
+
+
+def _exit_code(code: int) -> int:
+    return 128 - code if code < 0 else code
+
+
+class _Run:
+    def __init__(self, request: Request, config: Config, registry: Registry) -> None:
+        self.request = request
+        self.config = config
+        self.registry = registry
+        self.weight = config.weights[request.kind]
+        self.ballast = host.Ballast()
+        self.platform = platforms.detect()
+        self.signals = _Signals()
+
+    def execute(self) -> int:
+        request = self.request
+        name = request.label or os.path.basename(request.command[0])  # noqa: PTH119
+        job = Job(
+            id="",
+            kind=request.kind,
+            name=name[:60],
+            memory_bytes=request.memory_bytes,
+            pid=os.getpid(),
+            parent=os.environ.get("BCOORD_JOB", ""),
+        )
+        try:
+            with self.registry.locked():
+                entry = self.registry.add(job)
+            try:
+                return self._wait_and_start(entry)
+            finally:
+                entry.close()
+        except KeyboardInterrupt:
+            return 128 + (self.signals.received or signal.SIGINT)
+        finally:
+            self.signals.restore()
+
+    def _wait_and_start(self, entry: Entry) -> int:
+        longest = self.request.longest_wait_s
+        patience = _Patience(self.config.longest_wait_s if longest is None else longest)
+        while True:
+            reason, pool = self._reason(entry)
+            if reason is None:
+                code = self._start(entry, pool)
+                if code is not None:
+                    return code
+                reason = "ballastd refused the memory just now"
+                with self.registry.locked():
+                    entry.update(state="waiting", why=reason)
+            if not patience.wait(reason):
+                return GAVE_UP
+
+    def _reason(self, entry: Entry) -> tuple[str | None, str | None]:
+        """Decides, and takes the turn in the same step."""
+        pool = None
+        room = 0
+        if self.request.memory_bytes and (status := self.ballast.status()) is not None:
+            found = ram_pool(status)
+            if found is None:
+                return "ballastd cannot measure the memory now", None
+            pool, room = found
+        with self.registry.locked():
+            jobs = self.registry.jobs()
+            reason = rules.turn_reason(jobs, entry.job)
+            if reason is None and self.request.memory_bytes:
+                reason = self._memory(jobs, entry.job) if pool is None else self._beyond(room)
+            if reason != entry.job.why or reason is None:
+                state = "waiting" if reason else "running"
+                entry.update(state=state, why=reason or "", held_by_ballastd=pool is not None)
+        return reason, pool
+
+    def _memory(self, jobs: Sequence[Job], mine: Job) -> str | None:
+        """What the system says about the memory, without ballastd."""
+        memory = self.platform.memory()
+        if memory.problem is not None:
+            return memory.problem
+        if memory.available is None:
+            say("the free memory cannot be read here, so --mem is not checked")
+            return None
+        headroom = self.config.headroom_bytes
+        return rules.memory_reason(jobs, mine, memory.available, headroom, host.used_below)
+
+    def _beyond(self, room: int) -> str | None:
+        needed = self.request.memory_bytes
+        if needed <= room:
+            return None
+        has = rules.human(max(0, room))
+        return f"it needs {rules.human(needed)}, but ballastd has room for {has}"
+
+    def _start(self, entry: Entry, pool: str | None) -> int | None:
+        """The exit code, or ``None`` if ballastd refused before the command began."""
+        request = self.request
+        marker = self.registry.directory / f"started-{entry.job.id}"
+        weight, cpus = "-", "-"
+        if pool is not None:
+            weight = str(self.weight)
+            cpus = "-" if request.cpus is None else str(request.cpus)
+        treatment = self.platform.treatment(request.kind, self.config)
+        inner = [sys.executable, "-m", "ballastd_coord", "_child", str(marker)]
+        inner += [self.platform.name, treatment, weight, cpus, *request.command]
+        limiter = None
+        if pool is None:
+            limiter = None if request.cpus is None else self.platform.limiter(request.cpus)
+            try:
+                argv = [*self.platform.prefix(self.weight, request.cpus), *inner]
+            except OSError as exc:
+                say(f"{exc}; nothing was started")
+                return 2
+        else:
+            argv = self.ballast.reserve(request.memory_bytes, entry.job.name, inner)
+            argv[2:2] = ["--pool", pool]
+        environment = {**os.environ, "BCOORD_JOB": entry.job.id}
+        try:
+            code = _launch(argv, environment, limiter, self.signals)
+            refused = pool is not None and not marker.exists() and code in _REFUSED
+            if self.signals.received is None and refused:
+                self.signals.process = None
+                return None
+            return _exit_code(code)
+        finally:
+            marker.unlink(missing_ok=True)
+
+
+def execute(request: Request, config: Config, registry: Registry) -> int:
+    if shutil.which(request.command[0]) is None:
+        say(f"command not found: {request.command[0]}")
+        return NOT_FOUND
+    if not config.enabled:
+        say("off, so the command runs as it is; `bcoord enable` turns it on")
+        os.execvp(request.command[0], request.command)  # noqa: S606
+    return _Run(request, config, registry).execute()
+
+
+def child(arguments: Sequence[str]) -> int:
+    """Runs in place of the command: takes its priority, and becomes it. ``-`` as the weight
+    means that its scope already has it; otherwise ``ballast reserve`` made the scope. A limit that
+    has to be kept from outside is kept here then, so that it never pauses ``ballast reserve``."""
+    marker, name, treatment, weight, cpus, *command = arguments
+    Path(marker).touch(mode=0o600)
+    platform = platforms.named(name)
+    limit = None if cpus == "-" else float(cpus)
+    if weight != "-" and not platform.adopt(int(weight), limit):
+        say("the limit of --cpus could not be set; nothing was started")
+        return 2
+    limiter = None if limit is None else platform.limiter(limit)
+    if limiter is not None:
+        inner = [sys.executable, "-m", "ballastd_coord", "_child", marker, name, treatment]
+        signals = _Signals()
+        try:
+            return _exit_code(_launch([*inner, "-", "-", *command], None, limiter, signals))
+        except KeyboardInterrupt:
+            return 128 + (signals.received or signal.SIGINT)
+        finally:
+            signals.restore()
+    command = platform.become(treatment, command)
+    try:
+        os.execvp(command[0], command)  # noqa: S606
+    except OSError as exc:
+        say(f"{command[0]} cannot be started: {exc.strerror}")
+        return 126
+
+
+def checkpoint(registry: Registry, *, sleep: Callable[[float], None] = time.sleep) -> int:
+    """Called by a batch job between two pieces of work: returns when no benchmark needs quiet."""
+    job_id = os.environ.get("BCOORD_JOB", "")
+    if not job_id:
+        return 0
+    told = ""
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda received, _: sys.exit(128 + received))
+    try:
+        while True:
+            with registry.locked():
+                reason = rules.must_pause(registry.jobs(), job_id)
+                registry.pause(job_id, reason)
+            if reason is None:
+                return 0
+            if reason != told:
+                say(f"pauses: {reason}")
+                told = reason
+            sleep(_POLL_S)
+    except KeyboardInterrupt:
+        return 128 + signal.SIGINT
+    finally:
+        with registry.locked():
+            registry.pause(job_id, None)
