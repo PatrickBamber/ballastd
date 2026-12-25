@@ -8,7 +8,7 @@
 
 **No. Well chosen fixed settings beat everything that adapts itself, so no adaptive mode is built.**
 
-- **The feedback controller** cost 1.097 times as much as the tuned fixed settings, not 0.9 times. It was a little better
+- **The feedback controller** cost 1.097 times as much as the tuned fixed settings, where the rule asked for nine tenths at most. It was a little better
   than Balanced as it is now, 877 against 903 s of waiting per day, which is far from the margin it needed.
 - **The learner** cost 1.228 times as much. It stops more often, and even a good guess of when something is needed again is
   wrong often enough.
