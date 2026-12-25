@@ -657,7 +657,12 @@ class Orchestrator:
     def plan(self, spec_name: str) -> EvictionPlan:
         """Dry run: what admitting ``spec_name`` now would evict. Mutates nothing."""
         spec = self.spec(spec_name)
-        return plan_eviction(self._ledger, spec.charges, self._victim_candidates())
+        return plan_eviction(
+            self._ledger,
+            spec.charges,
+            self._victim_candidates(),
+            priority=self._priority(spec_name),
+        )
 
     def startup_warning(self, spec: WorkloadSpec, victims: Iterable[str] = ()) -> str | None:
         """vLLM's own demand on free memory, if less will be free. Never refuses a start: not
@@ -1004,6 +1009,7 @@ class Orchestrator:
                 self._ledger.entry(wid).charges,
                 self._victim_candidates(),
                 workload_id=wid,
+                priority=self._priority(req.spec_name),
             )
             if plan.feasible and plan.needs_eviction:
                 if req.approved_victims is not None:
@@ -1130,6 +1136,9 @@ class Orchestrator:
                     "workload.stopping", victim, previous=_S.RUNNING.value, reason="evicted"
                 )
 
+    def _priority(self, spec_name: str) -> int:
+        return self._policies.get(spec_name, WorkloadPolicy()).priority
+
     def _victim_candidates(self) -> list[VictimInfo]:
         out: list[VictimInfo] = []
         for entry in self._ledger.entries():
@@ -1177,10 +1186,11 @@ class Orchestrator:
         """Reserve ``nbytes`` of a pool for ``owner`` (external / one-shot work).
 
         Admitted like a workload: a fresh sweep, then an atomic gate check and
-        durable insert. If the pool is short and ``evict`` is set, lower-priority
-        evictable RUNNING workloads are stopped and their release verified first
-        (pinned workloads, the safety floor and other reservations are never
-        touched). Raises :class:`InsufficientMemory` when it cannot fit.
+        durable insert. If the pool is short and ``evict`` is set, evictable
+        RUNNING workloads are stopped and their release verified first. A
+        reservation counts as priority 0, so only workloads of priority 0 or
+        lower are stopped (pinned workloads, the safety floor and other
+        reservations are never touched). Raises :class:`InsufficientMemory` when it cannot fit.
 
         ``cgroup`` or ``pid`` attributes it from the start (see
         :meth:`attribute_reservation`). Admission still needs room for all of

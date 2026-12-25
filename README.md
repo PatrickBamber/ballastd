@@ -18,9 +18,9 @@ swapping. Coding agents make this worse, because they start things without knowi
 already runs.
 
 ballastd keeps the books. You say how much memory each program needs. Before anything
-starts, it checks that the memory is there. If it is not, it can stop something with a
-lower priority first, and it counts that memory as free only after it has checked that it
-really is free.
+starts, it checks that the memory is there. If it is not, it can stop something with the
+same or a lower priority first, and it counts that memory as free only after it has checked
+that it really is free.
 
 The daemon is `ballastd`, the command is `ballast`.
 
@@ -30,7 +30,7 @@ The daemon is `ballastd`, the command is `ballast`.
 | --- | --- |
 | Memory pools | Knows unified memory (Apple Silicon, DGX Spark) and separate VRAM and RAM (graphics cards) |
 | Leases | A program or agent holds a workload for as long as it needs it |
-| Eviction | Makes room by stopping lower-priority workloads, never ones marked `evictable = false` |
+| Eviction | Makes room by stopping workloads of equal or lower priority, never `evictable = false` ones |
 | Reservations | `ballast reserve 12GiB -- ./render.sh` holds memory for work ballastd did not start |
 | Dry run | `ballast plan NAME` says what would happen, and changes nothing |
 | Optimise | Offers to stop vLLM workloads that nobody uses, or does it itself if you turn that on. Names a KV cache that is too big |
