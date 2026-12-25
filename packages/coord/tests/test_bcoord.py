@@ -130,16 +130,20 @@ def test_a_hard_limit_needs_the_configuration_and_the_means(home: Home) -> None:
 
 LEVEL = """
 import ctypes, os, time
+def look():
+    found = (ctypes.c_uint64 * 40)()
+    assert ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 3, found) == 0
+    return found[20:27]
+before = look()
 end = time.process_time() + 0.2
 while time.process_time() < end: pass
-found = (ctypes.c_uint64 * 40)()
-assert ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 3, found) == 0
 names = "default maintenance background utility legacy user_initiated user_interactive".split()
-used = dict(zip(names, found[20:27]))
+used = {name: new - old for name, new, old in zip(names, look(), before)}
 print(max(used, key=used.get), os.nice(0))
 """
 """Prints for which quality of service macOS counted the processor time of a process, and its nice
-value. After an ID of 16 bytes and 18 numbers, ``rusage_info_v3`` has the time of each level."""
+value. After an ID of 16 bytes and 18 numbers, ``rusage_info_v3`` has the time of each level. What
+came before does not count, as ``bcoord`` itself runs in the same process first."""
 
 
 @pytest.mark.skipif(not MAC, reason="quality of service is of macOS")
@@ -160,14 +164,16 @@ def test_on_macos_a_batch_job_and_what_it_starts_get_the_level_that_is_set(home:
 
 
 @pytest.mark.skipif(not MAC, reason="quality of service is of macOS")
-@pytest.mark.parametrize("outer", ["background", "utility"])
-def test_on_macos_a_latency_job_leaves_the_level_of_the_batch_job_around_it(
-    home: Home, outer: str
+@pytest.mark.parametrize(("outer", "stays"), [("background", False), ("utility", True)])
+def test_on_macos_a_latency_job_leaves_the_background_but_not_utility_around_it(
+    home: Home, outer: str, stays: bool
 ) -> None:
     home.run("config", "set", "macos.batch", outer)
     inner = [*BCOORD, "run", "--class", "latency", *python(LEVEL)]
     found = home.run("run", *python(f"import subprocess; subprocess.run({inner!r})"))
-    assert found.stdout.split()[0] not in ("utility", "background")
+    level = found.stdout.split()[0]
+    assert level != "background"
+    assert (level == "utility") is stays
 
 
 @pytest.mark.skipif(not MAC, reason="the limiter is for macOS")
