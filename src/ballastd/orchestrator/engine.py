@@ -28,6 +28,7 @@ Formal action          Engine step
 ``HoldUse``            a sweep measuring the reservation's target (``held``)
 ``Unreserve``          reservation release, expiry or drain
 ``PressureChange``     external memory pressure observed by the probe sweep
+``Ended``              the evicted instance is verified gone: its cooldown runs from now
 ``CoolDown``           the cooldown of an evicted profile ends (``cooling``)
 =====================  =====================================================
 
@@ -105,6 +106,7 @@ from ballastd.errors import (
     InvalidSweep,
     LaunchRejected,
     LeaseExpired,
+    LeaseOwnerMismatch,
     LedgerError,
     ProbeError,
     ReservationInvalid,
@@ -1834,6 +1836,7 @@ class Orchestrator:
                     lease.lease_id,
                     began,
                     self.now_ns(),
+                    owner=lease.owner,
                     cause=self._causes.get(wid),
                 )
             failing = began == "start_failed" or began.startswith("orphan_")
@@ -1853,9 +1856,12 @@ class Orchestrator:
         """The eviction because of which this profile may not evict others now."""
         return self._evictions.cooling(spec_name, self.now_ns())
 
-    def _require_not_evicted(self, lease_id: str) -> None:
+    def _require_not_evicted(self, lease_id: str, owner: str) -> None:
+        """Only the owner learns what became of the lease."""
         now = self.now_ns()
         if (evicted := self._evictions.of_lease(lease_id, now)) is not None:
+            if evicted.owner != owner:
+                raise LeaseOwnerMismatch(f"lease {lease_id} is not owned by {owner!r}")
             raise LeaseEvicted(evicted, now)
 
     @property
@@ -2162,7 +2168,7 @@ class Orchestrator:
         self._require_consistent()
         lease = self._store.get_lease(lease_id)
         if lease is None:
-            self._require_not_evicted(lease_id)
+            self._require_not_evicted(lease_id, owner)
             raise UnknownLease(lease_id)
         check_release(lease, owner=owner)
         wid = lease.workload_id
@@ -2219,7 +2225,8 @@ class Orchestrator:
 
     def renew(self, lease_id: str, owner: str) -> Lease:
         """Owner-checked renewal (resets the idle timer). Refused as soon as an eviction begins."""
-        self._require_not_evicted(lease_id)
+        self._require_consistent()
+        self._require_not_evicted(lease_id, owner)
         with self._critical():
             now = self.now_ns()
             lease = self._store.renew_lease(

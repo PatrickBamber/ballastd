@@ -155,7 +155,8 @@ def _client_errors(as_json: bool, func: Callable[[], Any]) -> Any:
     except DaemonUnreachable as exc:
         _fail(EXIT_UNREACHABLE, "daemon_unreachable", str(exc), as_json=as_json)
     except ApiError as exc:
-        _fail(_api_exit(exc), exc.code, exc.message, as_json=as_json)
+        details = exc.details or None
+        _fail(_api_exit(exc), exc.code, exc.message, as_json=as_json, details=details)
     except ValueError as exc:  # e.g. a NaN in the request body
         _fail(EXIT_INVALID, "invalid_argument", str(exc), as_json=as_json)
 
@@ -960,7 +961,7 @@ def _refuse_json_with_command(as_json: bool, command: tuple[str, ...]) -> None:
     "--renew-every",
     type=click.FloatRange(min=0.05),
     default=None,
-    help="Heartbeat period (default: idle TTL / 3, else 30s).",
+    help="Heartbeat period (default: idle TTL / 3, at most 10s).",
 )
 @client_options("mutate")
 @json_option
@@ -1131,6 +1132,10 @@ class _HeldSession:
         return EXIT_LEASE_LOST if lost is not None else code
 
 
+_EVICTION_NOTICED_S = 10.0
+"""``ballast run`` learns of an eviction when it renews, so it does that at least this often."""
+
+
 class _LeaseSession(_HeldSession):
     prog = "run"
     noun = "lease"
@@ -1151,7 +1156,8 @@ class _LeaseSession(_HeldSession):
         if as_json:
             click.echo(json.dumps(acquired, sort_keys=True))
         self._say(f"acquired {self.held_id} for {self.workload_id}")
-        return float(lease.get("idle_ttl_s") or 30.0) / 3  # also how soon an eviction is noticed
+        longest = _EVICTION_NOTICED_S
+        return longest if self.idle_ttl_s is None else min(self.idle_ttl_s / 3, longest)
 
     def _resource(self) -> str:
         return f"/leases/{quote_segment(self.held_id)}"

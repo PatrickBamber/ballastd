@@ -623,6 +623,9 @@ class BallastService:
             blockers.append(f"thrash guard would refuse admission: {psi.reason}")
         if observation_error is not None:
             blockers.append(f"fresh observation failed: {observation_error}")
+        reusable = (
+            None if blockers or spec.placement_group is None else self._reusable(workload, view)
+        )
         evicted = orch.cooling(workload) if view.feasible and view.needs_eviction else None
         refusal = None if evicted is None else RecentlyEvicted(evicted, view.victims, orch.now_ns())
         if refusal is not None:
@@ -636,8 +639,7 @@ class BallastService:
         }
         if spec.placement_group is not None:
             update["placement_group"] = spec.placement_group
-            if not blockers:
-                update["reusable"] = self._reusable(workload, view)
+            update["reusable"] = reusable
         if blockers:
             update |= {
                 "feasible": False,
