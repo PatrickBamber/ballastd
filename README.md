@@ -105,9 +105,8 @@ By default only this computer can reach the daemon.
 | Windows 11, AMD card | Daemon and GPU verified on a Radeon RX 9070 XT | Workloads end when the daemon stops. No Docker workloads. Not the Microsoft Store's Python |
 | Windows, NVIDIA or Intel card | Tested in CI only | Not verified on hardware |
 
-Linux needs cgroup v2. `ballast service` for Windows (a Task Scheduler task) is new in
-0.5.2. Its start, stop and return after a crash were verified on Windows 11; a restart of the
-PC was not. Details are in the
+Linux needs cgroup v2. `ballast service` for Windows is a Task Scheduler task. Its start, stop and
+return after a crash were verified on Windows 11; a restart of the PC was not. Details are in the
 [reference](https://github.com/PatrickBamber/ballastd/blob/main/docs/REFERENCE.md) and the
 [roadmap](https://github.com/PatrickBamber/ballastd/blob/main/docs/ROADMAP.md).
 
