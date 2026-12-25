@@ -65,9 +65,11 @@ a protection against others.
 runs. So a batch job takes longer there even on an idle Mac. `bcoord config set macos.batch utility` is milder: the job may use every
 core, but goes after other work. `nice` changes only the nice value.
 
-**`--cpus` on macOS** lets the job run and pause ten times a second, so that it uses about that many processors on average. It
+**`--cpus` on macOS** lets the job run and pause several times a second, so that it uses about that many processors on average. It
 is meant for jobs that run out of control. The job gets a process group of its own and no keyboard input. What moves to another
-process group is not limited. If `bcoord` itself is killed with `kill -9`, the job can stay paused: `kill -CONT -- -<process group>` lets it go on.
+process group is not limited. The limit
+ends with `bcoord`: after `kill -9` the job goes on without one, or ends if it was paused at that moment. Processes of the job that
+ignore a request to end also go on without a limit.
 
 ## Memory
 

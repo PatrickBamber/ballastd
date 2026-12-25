@@ -84,19 +84,23 @@ def share(cpus: float, used_s: float, ran_s: float) -> float | None:
 
 
 class DutyCycle:
-    """Lets a process group run and pause ten times a second, so that on average it uses no more
+    """Lets a process group run and pause several times a second, so that on average it uses no more
     than ``cpus`` processors. Always lets it go on at the end. Looks at a job that it holds back
-    while that is paused, so that looking gives it no extra time."""
+    while that is paused, so that looking gives it no extra time. A pause follows from how long
+    the job really ran: with many processes, a short turn lasts longer than was asked for. Until
+    the first look it expects a job that keeps every processor busy."""
 
     SLICE_S: Final = 0.1
     MEASURE_S: Final = 0.5
+    LONGEST_PAUSE_S: Final = 1.0
 
     def __init__(self, cpus: float, used: Callable[[int], float | None]) -> None:
         self._cpus = cpus
         self._used = used
 
     def watch(self, process: subprocess.Popen[bytes]) -> int:
-        group, part, paused = process.pid, 1.0, False
+        group, paused = process.pid, False
+        part = min(1.0, self._cpus / (os.cpu_count() or 1))
         before, ran = self._used(group), 0.0
         next_look = time.monotonic() + self.MEASURE_S
         try:
@@ -107,8 +111,10 @@ class DutyCycle:
                 if part < 1:
                     paused = True
                     self._send(group, signal.SIGSTOP)
-                    ran += time.monotonic() - began
-                goes_on = time.monotonic() + self.SLICE_S * (1 - part)
+                    turn = time.monotonic() - began
+                    ran += turn
+                    pause = min(self.LONGEST_PAUSE_S, turn * (1 - part) / part)
+                    goes_on = time.monotonic() + pause
                 looks = time.monotonic() >= next_look
                 now = self._used(group) if looks else None
                 if paused:
