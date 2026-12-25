@@ -50,7 +50,8 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 - **MCP**: `ballast mcp --transport stdio` (a proxy to the daemon), or streamable HTTP served
   by the daemon at `/mcp`. Tools: `get_status`, `plan_workload`, `acquire_lease`,
   `release_lease`, `doctor`, `list_reservations`, `reserve_memory`, `renew_reservation`,
-  `release_reservation`, `drain`. `ballast mcp config --client claude-code|codex|cursor|generic
+  `release_reservation`, `drain`, `get_auto_optimise_settings`, `set_auto_optimise_settings`.
+  `ballast mcp config --client claude-code|codex|cursor|generic
   [--transport stdio|streamable-http]` prints a client entry. It refers to `BALLASTD_TOKEN`
   (change with `--token-env`) and never contains the secret.
 
@@ -451,10 +452,33 @@ An active lease alone does not protect a workload. A stop cannot be undone by se
 
 The daemon chooses one idle workload that helps the affected pool, preferring the smallest
 sufficient release. It checks activity and pressure again, verifies release and waits at
-least two minutes between stops. A failed or stale sweep, a start or an unverified stop
+least two minutes before the next stop. A failed or stale sweep, a start or an unverified stop
 prevents reclamation. No eligible workload means the target may stay unmet.
 `POST /optimise/auto` accepts `{"mode":"balanced"}`, `"aggressive"` or `"off"` as the mode.
 `GET /status` includes `auto_optimise` and the latest ten outcomes in `auto_history`.
+
+All these figures are settings. Change them in the dashboard under **Advanced** below the control,
+with `ballast auto set NAME=VALUE`, over MCP (`set_auto_optimise_settings`), or in the file:
+
+```toml
+[auto_optimise]
+balanced_room_percent = 10
+cooldown_s = 120
+```
+
+| Setting | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `balanced_room_percent`, `aggressive_room_percent` | 10, 20 | 1 to 50 | Acts below this room for new work |
+| `balanced_pressure_s`, `aggressive_pressure_s` | 45, 15 | 5 to 3600 | The room has to stay that low for this long |
+| `cooldown_s` | 120 | 10 to 86400 | Pause after stopping something |
+| `stops_per_pass` | 1 | 1 to 10 | Stops before that pause. Each needs a verified release and a new measurement |
+| `plan_lifetime_s` | 300 | 30 to 3600 | How long a plan of the Optimise button can be confirmed |
+| `answer_timeout_s` | 1.5 | 0.2 to 10 | How long a model server may take to report its use |
+
+A change from the dashboard, the command line or MCP applies at once, is kept in `auto-optimise.json` in the state
+directory, and counts more than the file. `ballast auto show` says where each value comes from, and `ballast auto reset`
+goes back to the file or the default. A value outside its range is refused with the range. `ballast auto mode
+off|balanced|aggressive` is the control itself, which no restart keeps.
 
 The dashboard shows measured usage, the largest sampled usage in each pool since
 monitoring began and what the ledger still holds. A sampled peak can miss short

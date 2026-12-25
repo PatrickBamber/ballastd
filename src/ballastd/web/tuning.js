@@ -1,0 +1,225 @@
+import { h } from "./dom.js";
+
+const UNITS = { percent: "%", seconds: "s", count: "" };
+const STEPS = 200;
+
+const GROUPS = [
+  { key: "balanced", title: "Balanced", names: ["balanced_room_percent", "balanced_pressure_s"] },
+  {
+    key: "aggressive",
+    title: "Aggressive",
+    names: ["aggressive_room_percent", "aggressive_pressure_s"],
+  },
+  { key: "pace", title: "Pace", names: ["cooldown_s", "stops_per_pass"] },
+  { key: "checks", title: "Plans and checks", names: ["plan_lifetime_s", "answer_timeout_s"] },
+];
+
+const SOURCES = { saved: "Changed", config: "From ballastd.toml", default: "Default" };
+
+const spread = ({ unit, minimum, maximum }) => unit === "seconds" && maximum / minimum > 20;
+
+export function position(setting, value) {
+  const { minimum, maximum } = setting;
+  const inside = Math.min(maximum, Math.max(minimum, value));
+  const share = spread(setting)
+    ? Math.log(inside / minimum) / Math.log(maximum / minimum)
+    : (inside - minimum) / (maximum - minimum);
+  return Math.round(share * STEPS);
+}
+
+export function valueAt(setting, place) {
+  const { minimum, maximum, unit } = setting;
+  const share = Number(place) / STEPS;
+  if (share <= 0) return minimum;
+  if (share >= 1) return maximum;
+  if (unit === "count") return Math.round(minimum + share * (maximum - minimum));
+  if (!spread(setting)) return Number((minimum + share * (maximum - minimum)).toFixed(1));
+  return Number((minimum * (maximum / minimum) ** share).toPrecision(2));
+}
+
+export function problemOf(setting, text) {
+  const { minimum, maximum, unit } = setting;
+  const value = Number(text);
+  const whole = unit === "count";
+  const right =
+    String(text).trim() !== "" &&
+    Number.isFinite(value) &&
+    value >= minimum &&
+    value <= maximum &&
+    (!whole || Number.isInteger(value));
+  const words = { percent: " percent", seconds: " seconds", count: "" }[unit];
+  return right
+    ? null
+    : `Use a ${whole ? "whole number" : "number"} from ${minimum} to ${maximum}${words}.`;
+}
+
+export function pending(settings, draft) {
+  const changes = {};
+  let wrong = false;
+  for (const setting of settings) {
+    const text = draft[setting.name];
+    if (text === undefined) continue;
+    if (problemOf(setting, text)) wrong = true;
+    else if (Number(text) !== setting.value) changes[setting.name] = Number(text);
+  }
+  return { changes, wrong, any: wrong || Object.keys(changes).length > 0 };
+}
+
+const readable = (seconds) =>
+  seconds < 120
+    ? null
+    : seconds < 7200
+      ? `${Number((seconds / 60).toFixed(1))} min`
+      : `${Number((seconds / 3600).toFixed(1))} h`;
+
+const shown = (setting, value) => `${value}${setting.unit === "percent" ? "%" : UNITS[setting.unit] && ` ${UNITS[setting.unit]}`}`;
+
+function gauge(group, settings, draft, rooms) {
+  const setting = settings.find(({ name }) => name === group.names[0]);
+  if (setting?.unit !== "percent") return null;
+  const text = draft[setting.name];
+  const limit = text === undefined || problemOf(setting, text) ? setting.value : Number(text);
+  const room = rooms.length ? Math.min(...rooms) : null;
+  const words = room == null ? "Room now is not measured" : `Room now: ${Math.floor(room)}%`;
+  return h(
+    "div",
+    { class: "tune-gauge", "data-key": "gauge", "data-low": String(room != null && room < limit) },
+    h(
+      "div",
+      { class: "tune-track", "aria-hidden": "true" },
+      h("i", { class: "tune-zone", "data-fill": limit }),
+      room == null ? null : h("i", { class: "tune-room", "data-at": Math.min(100, Math.max(0, room)) }),
+    ),
+    h("p", { class: "soft" }, `${words}. Acts below ${limit}%.`),
+  );
+}
+
+const shortLabel = (label) => {
+  const words = label.slice(label.indexOf(": ") + 1).trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+};
+
+function row(setting, text, locked) {
+  const { name, label, help, unit, minimum, maximum, source, fallback } = setting;
+  const value = text ?? String(setting.value);
+  const problem = problemOf(setting, value);
+  const dirty = !problem && Number(value) !== setting.value;
+  const long = problem || unit !== "seconds" ? null : readable(Number(value));
+  return h(
+    "div",
+    { class: "tune", "data-key": name, "data-wrong": String(problem != null) },
+    h(
+      "div",
+      { class: "tune-head" },
+      h("label", { for: `tune-${name}` }, shortLabel(label)),
+      h(
+        "span",
+        { class: "tag", "data-source": dirty || problem ? "draft" : source },
+        dirty || problem ? "Not saved" : SOURCES[source],
+      ),
+    ),
+    h(
+      "div",
+      { class: "tune-inputs" },
+      h("input", {
+        type: "range",
+        min: 0,
+        max: STEPS,
+        value: position(setting, problem ? setting.value : Number(value)),
+        "data-slide": name,
+        "aria-label": `${label}, slider`,
+        "aria-valuetext": problem ? null : shown(setting, value),
+        disabled: locked,
+      }),
+      h(
+        "span",
+        { class: "tune-number" },
+        h("input", {
+          id: `tune-${name}`,
+          type: "number",
+          inputmode: unit === "count" ? "numeric" : "decimal",
+          min: minimum,
+          max: maximum,
+          step: unit === "count" ? 1 : "any",
+          value,
+          "data-tune": name,
+          "aria-invalid": String(problem != null),
+          "aria-describedby": `tune-${name}-help`,
+          disabled: locked,
+        }),
+        h("span", { class: "soft", "aria-hidden": "true" }, UNITS[unit]),
+      ),
+    ),
+    h(
+      "p",
+      { id: `tune-${name}-help`, class: problem ? "tune-problem" : "soft" },
+      problem ?? `${long ? `${long}. ` : ""}${help}`,
+    ),
+    source === "saved"
+      ? h(
+          "button",
+          { type: "button", class: "quiet", "data-key": "reset", "data-reset": name, disabled: locked },
+          `Back to ${shown(setting, fallback)}`,
+        )
+      : null,
+  );
+}
+
+export function tuningView(found, draft, { locked, lockedText, rooms }) {
+  if (!found) return [h("p", { class: "soft", "data-key": "loading" }, "Loading…")];
+  const { settings, problem } = found;
+  const { any, wrong, changes } = pending(settings, draft);
+  const count = Object.keys(changes).length;
+  return [
+    h(
+      "p",
+      { class: "soft", "data-key": "intro" },
+      "When Auto Optimise acts, and how fast. Changes apply at once and stay after a restart. " +
+        "The defaults suit most computers.",
+    ),
+    problem
+      ? h("p", { class: "tune-problem", "data-key": "problem", role: "status" }, `At the start, ${problem}. Saving replaces them.`)
+      : null,
+    h(
+      "div",
+      { class: "tune-groups", "data-key": "groups" },
+      GROUPS.map((group) =>
+        h(
+          "fieldset",
+          { "data-key": group.key, "data-group": group.key },
+          h("legend", null, group.title),
+          gauge(group, settings, draft, rooms),
+          group.names.map((name) => {
+            const setting = settings.find((each) => each.name === name);
+            return setting ? row(setting, draft[name], locked) : null;
+          }),
+        ),
+      ),
+    ),
+    h(
+      "div",
+      { class: "tune-actions", "data-key": "actions" },
+      h(
+        "button",
+        { type: "submit", class: "primary", "data-key": "save", disabled: locked || wrong || !count },
+        count ? `Save ${count} change${count === 1 ? "" : "s"}` : "Save",
+      ),
+      h("button", { type: "button", "data-key": "undo", "data-undo": "", disabled: locked || !any }, "Undo"),
+      h(
+        "button",
+        {
+          type: "button",
+          "data-key": "all",
+          "data-reset": "",
+          disabled: locked || !settings.some(({ source }) => source === "saved"),
+        },
+        "Reset all",
+      ),
+      h(
+        "p",
+        { class: "soft", "data-key": "note" },
+        locked ? lockedText : "The same settings: ballast auto, [auto_optimise] in ballastd.toml, or MCP.",
+      ),
+    ),
+  ].filter(Boolean);
+}

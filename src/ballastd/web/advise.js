@@ -264,14 +264,29 @@ export function optimiseView(plan, status, profiles, { who, readOnly, readOnlyTe
   };
 }
 
-const AUTO = {
-  off: { label: "Off" },
-  balanced: { label: "Balanced", share: 0.1, wait: 45 },
-  aggressive: { label: "Aggressive", share: 0.2, wait: 15 },
+const AUTO = { off: "Off", balanced: "Balanced", aggressive: "Aggressive" };
+
+const BEFORE_SETTINGS = {
+  balanced_room_percent: 10,
+  balanced_pressure_s: 45,
+  aggressive_room_percent: 20,
+  aggressive_pressure_s: 15,
+  cooldown_s: 120,
+  stops_per_pass: 1,
 };
 
+function limits(status, mode) {
+  const found = status.auto_settings ?? BEFORE_SETTINGS;
+  return {
+    percent: found[`${mode}_room_percent`],
+    wait: found[`${mode}_pressure_s`],
+    pause: found.cooldown_s,
+    stops: found.stops_per_pass,
+  };
+}
+
 function autoOutlook(status, mode) {
-  const { share } = AUTO[mode];
+  const share = limits(status, mode).percent / 100;
   const measured = status.pools.filter((pool) => pool.admissible_bytes != null);
   const low = measured.filter((pool) => pool.admissible_bytes < share * pool.capacity_bytes);
   const helps = ({ charges }) =>
@@ -284,24 +299,27 @@ function autoWords(status, mode) {
   if (mode === "off") return "Idle workloads stop only when you ask, or when new work needs room.";
   const { measured, low, idle } = autoOutlook(status, mode);
   if (!measured.length) return "Waiting for a memory reading.";
-  if (!low.length) return `Watching. Room for new work is above ${100 * AUTO[mode].share}%.`;
-  const short = `Room for new work is below ${100 * AUTO[mode].share}%.`;
+  const { percent } = limits(status, mode);
+  if (!low.length) return `Watching. Room for new work is above ${percent}%.`;
+  const short = `Room for new work is below ${percent}%.`;
   return idle.length
     ? `${short} Can stop: ${idle.join(", ")}.`
     : `${short} Nothing idle can be stopped.`;
 }
 
 export function autoWarning(status, mode) {
-  const { share, wait } = AUTO[mode];
+  const { percent, wait, pause, stops } = limits(status, mode);
+  const many = stops > 1 ? `up to ${stops} idle workloads, one after the other` : "one idle workload";
   const { low, idle } = autoOutlook(status, mode);
   const now =
     low.length && idle.length
       ? `Room is below that now, so one of these can stop soon: ${idle.join(", ")}. `
       : "";
   return (
-    `${now}When room for new work stays below ${100 * share}% for ${wait} seconds, ballastd stops ` +
-    "one idle workload, even if it has a lease. It checks for activity right before, and waits " +
-    "at least two minutes between stops. It does not start a stopped workload again. Pinned " +
+    `${now}When room for new work stays below ${percent}% for ${duration(wait)}, ballastd stops ` +
+    `${many}, even with a lease. It checks for activity right before, and then waits ` +
+    `at least ${duration(pause)}. ` +
+    "It does not start a stopped workload again. Pinned " +
     "workloads stay. This setting is off again after a restart of the daemon."
   );
 }
@@ -314,7 +332,7 @@ export function autoBar(status, locked) {
     h(
       "div",
       { class: "segmented", "data-key": "modes", role: "group", "aria-label": "Auto Optimise" },
-      Object.entries(AUTO).map(([mode, { label, share }]) =>
+      Object.entries(AUTO).map(([mode, label]) =>
         h(
           "button",
           {
@@ -324,7 +342,7 @@ export function autoBar(status, locked) {
             "aria-pressed": String(mode === current),
             disabled: locked,
           },
-          share ? `${label} ${100 * share}%` : label,
+          mode === "off" ? label : `${label} ${limits(status, mode).percent}%`,
         ),
       ),
     ),
