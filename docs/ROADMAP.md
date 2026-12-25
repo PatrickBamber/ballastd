@@ -111,7 +111,7 @@ and without tokens, and the page works offline.
 ## Phase E: PyPI distribution
 
 The packaging checks (`scripts/check_release_package.py`) and the publishing workflow
-([RELEASING.md](../RELEASING.md)) exist. Nothing is published yet.
+([RELEASING.md](../RELEASING.md)) exist. 0.6.2 is the first release for PyPI.
 
 - Wheel and sdist checks in CI: metadata, contents (including the GUI files) and a
   build from the sdist. CI already builds both.

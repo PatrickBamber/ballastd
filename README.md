@@ -4,7 +4,7 @@
 decides which model, speech service or other heavy program gets your computer's memory,
 and when. It works on one computer, and one dashboard can show all of yours.
 
-Version **0.6.1, alpha**. Apache-2.0. Interfaces may still change between minor versions.
+Version **0.6.2, alpha**. Apache-2.0. Interfaces may still change between minor versions.
 
 ![The ballastd dashboard: memory pools and running workloads](https://raw.githubusercontent.com/PatrickBamber/ballastd/main/docs/images/dashboard.png)
 
@@ -45,15 +45,21 @@ Linux), watches them and stops them. It does not download models.
 
 ## Try it first
 
-You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/). ballastd is not on
-PyPI yet, so install it from the repository:
+You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/):
 
 ```sh
-uv tool install "ballastd[links,tray] @ git+https://github.com/PatrickBamber/ballastd@v0.6.1"
+uv tool install "ballastd[links]"
 ballast demo
 ```
 
-Open `http://127.0.0.1:17433/ui`. These are three made-up machines: the demo starts no programs,
+`pipx install "ballastd[links]"` works too. For the icon next to the clock, install `"ballastd[links,tray]"`.
+To install from the repository instead of PyPI:
+
+```sh
+uv tool install "ballastd[links] @ git+https://github.com/PatrickBamber/ballastd@v0.6.2"
+```
+
+After `ballast demo`, open `http://127.0.0.1:17433/ui`. These are three made-up machines: the demo starts no programs,
 measures nothing and needs no hardware, configuration or token. It does not touch a real
 daemon. Press Ctrl+C to end it.
 

@@ -16,23 +16,16 @@ uploads by hand.
 
 1. Set the version in `src/ballastd/__init__.py`, the only source. The plugin manifests must equal it.
 2. In `CHANGELOG.md`, move what is under **Unreleased** to the new version, with its date.
-3. Update the version and the install line in `README.md`, and the version in `SECURITY.md`.
-4. **The first release for PyPI** also changes the install commands in `README.md`, `docs/SETUP.md` and `llms.txt`.
-   They no longer say that ballastd is not on PyPI, and name PyPI first:
-
-   ```sh
-   uv tool install "ballastd[links]"
-   ```
-
-   Keep the install from the git tag as the alternative. PyPI shows this README and never changes it for a
-   version, so it has to be right before the upload. Until that release, no text may say that
-   installing from PyPI works. The workflow refuses a release whose README breaks this rule.
-5. CI has to be green. Merge.
+3. Update the version in `README.md` and `SECURITY.md`, and the git tag in the install lines of `README.md`,
+   `docs/SETUP.md` and `llms.txt`. These three name PyPI first and the git tag as the alternative. PyPI shows the
+   README and never changes it for a version, so it has to be right before the upload. The workflow
+   refuses a release if one of them does not name PyPI.
+4. CI has to be green. Merge.
 
 ## Publish
 
 1. Tag the merged commit on `main` as `v` and the version, and publish a GitHub release for that tag.
-   For the first release for PyPI, have the approval below follow soon, as the README already names PyPI.
+   Approve soon after: the texts already name the new version.
 2. The workflow builds the wheel and the sdist, and checks them in a job of its own: tag and version, metadata, README, licence files,
    contents, and an installation in a clean environment.
 3. It then waits for approval in the environment `pypi`. Look at the results of **Build** and **Check** first,

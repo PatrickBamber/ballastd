@@ -6,8 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-25
+
+The first release on PyPI. The program is the same as 0.6.1.
+
 ### Added
 
+- **Install from PyPI:** `uv tool install "ballastd[links]"` or `pipx install "ballastd[links]"`. An installation from the
+  repository keeps updating from there. To change it, run `uv tool install --force "ballastd[links]"`, with the extras you use.
 - A workflow that uploads an approved release to PyPI, without any stored token. [RELEASING.md](RELEASING.md) has the steps.
 
 ## [0.6.1] - 2026-12-25
