@@ -51,6 +51,7 @@ from ballastd.api.schemas import (
     ReserveResponse,
     ReusableInstance,
     StatusResponse,
+    SwapView,
     UseView,
     WorkloadDetail,
     WorkloadEventView,
@@ -202,6 +203,7 @@ class BallastService:
         view = MemorySplitView(
             gpu_bytes=None if split is None else split.gpu_bytes,
             host_bytes=None if split is None else split.host_bytes,
+            swapped_bytes=None if split is None else split.swapped_bytes,
             kv_cache_bytes=None if spec is None else kv_cache_reservation(spec.launch.argv),
         )
         return None if view == MemorySplitView() else view
@@ -296,7 +298,7 @@ class BallastService:
         if record.state in CHARGED_STATES:
             try:
                 entry = orch.ledger.entry(record.workload_id)
-                usage = dict(entry.usage)
+                usage = orch.usage_with_swap(record.workload_id, entry.usage)
                 outstanding = sum(entry.debt(domain) for domain in entry.charges)
             except UnknownWorkload:
                 usage = {}
@@ -334,7 +336,23 @@ class BallastService:
             reason=verdict.reason if verdict.thrashing else None,
             some_avg10=None if pressure is None else pressure.some.avg10,
             full_avg10=None if pressure is None else pressure.full.avg10,
+            some_limit=guard.thresholds.some_avg10,
+            full_limit=guard.thresholds.full_avg10,
             errors=verdict.errors,
+        )
+
+    def _swap(self, pool_id: str) -> SwapView | None:
+        orch = self.runtime.orchestrator
+        found = orch.swap
+        pools = orch.ledger.topology.pools
+        host = next((p.id for p in pools if p.kind is not PoolKind.VRAM), None)
+        if found is None or pool_id != host:
+            return None
+        return SwapView(
+            total_bytes=found.total_bytes,
+            used_bytes=found.used_bytes,
+            in_bytes_per_s=found.in_bytes_per_s,
+            out_bytes_per_s=found.out_bytes_per_s,
         )
 
     # -- read side -------------------------------------------------------------------
@@ -428,6 +446,7 @@ class BallastService:
                     tuple(d.id for d in topology.domains if d.pool == p.headroom.pool_id),
                     level=p.level,
                     cache=p.cache,
+                    swap=self._swap(p.headroom.pool_id),
                 )
                 for p in self._pools()
             ),

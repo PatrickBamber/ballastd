@@ -58,6 +58,7 @@ from ballastd.orchestrator import (
 from ballastd.orchestrator.attribution import HostAttributor, ReservationAttributor
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
 from ballastd.orchestrator.optimise import Optimiser, Reader
+from ballastd.orchestrator.quickwatch import CALM_S, LoadSensor, QuickWatch
 from ballastd.probes import (
     AllGpus,
     AmdGpuUsage,
@@ -105,6 +106,8 @@ class Components:
     """Reaper liveness (``None``: the driver's view)."""
     attributor: ReservationAttributor | None = None
     """Verifies reservation targets (``None``: this host cannot measure them)."""
+    sensor: LoadSensor | None = None
+    """For reading faster while a server works (``None``: never)."""
 
 
 def macos_components(config: DaemonConfig, probe: ProcessGroupProbe | None = None) -> Components:
@@ -175,6 +178,7 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
             scope_pids=cgroups.scope_pids,
         ),
         targets=cgroups,
+        swap=proc,
     )
     guard = ThrashGuard(proc, proc) if config.daemon.psi_guard else None
     native = ProcessDriver(parent=concrete_cgroup_parent(config.daemon), probe=cgroups)
@@ -189,6 +193,7 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
         guard,
         ProcfsLiveness(boot_id=boot_id),
         HostAttributor(cgroups),
+        nvidia,
     )
 
 
@@ -419,6 +424,11 @@ class DaemonRuntime:
             asyncio.create_task(self._sweep_loop(), name="ballastd-sweep"),
             asyncio.create_task(self._reap_loop(reaper), name="ballastd-reaper"),
         ]
+        if components.sensor is not None:
+            quick = QuickWatch(
+                orchestrator, self._optimiser.cache, self.settings.read_metrics, components.sensor
+            )
+            self._tasks.append(asyncio.create_task(self._quick_loop(quick), name="ballastd-quick"))
 
     async def _sleep(self, seconds: float) -> None:
         with suppress(TimeoutError):
@@ -456,6 +466,17 @@ class DaemonRuntime:
             except Exception:
                 log.exception("reading the use of workloads crashed")
             await self._sleep(optimiser.interval_s)
+
+    async def _quick_loop(self, quick: QuickWatch) -> None:
+        while not self._stop.is_set():
+            pause = CALM_S
+            try:
+                pause = await quick.step()
+            except BallastError as exc:
+                log.warning("reading a busy server failed: %s", exc)
+            except Exception:
+                log.exception("reading a busy server crashed")
+            await self._sleep(pause)
 
     async def _reap_loop(self, reaper: Reaper) -> None:
         interval = self.config.daemon.reap_interval_s

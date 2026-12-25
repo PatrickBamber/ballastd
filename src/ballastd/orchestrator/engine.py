@@ -124,7 +124,7 @@ from ballastd.lease import (
 )
 from ballastd.ledger import ChargeLedger, LedgerEntry, PoolHeadroom, ProbeSweep
 from ballastd.lifecycle import LAUNCHED_STATES, WorkloadState
-from ballastd.metrics import vllm_memory_share
+from ballastd.metrics import VLLM_DEFAULT_SHARE, is_vllm_command, vllm_memory_share
 from ballastd.orchestrator.attribution import (
     AttributedHold,
     Claim,
@@ -152,6 +152,7 @@ from ballastd.orchestrator.planner import (
     plan_reservation,
 )
 from ballastd.orchestrator.psi_guard import ThrashGuard
+from ballastd.orchestrator.swapwatch import SwapState, SwapWatch
 from ballastd.orchestrator.sweep import MemorySplit, SweepReading, SweepSource
 from ballastd.orchestrator.verify import ReleaseVerifier
 from ballastd.probes.protocol import CgroupProbe, ScopeState
@@ -388,6 +389,11 @@ def attribute_usage(
     return usage, unattributed
 
 
+def _is_vllm(spec: WorkloadSpec) -> bool:
+    says_so = spec.metrics is not None and spec.metrics.kind == "vllm"
+    return says_so or is_vllm_command(spec.launch.argv)
+
+
 class Orchestrator:
     """Coordinates ledger, durable store, driver and probes for one host."""
 
@@ -450,6 +456,8 @@ class Orchestrator:
         self._split: Mapping[str, MemorySplit] = {}
         self._measurement_problem: str | None = None
         self._file_cache: Mapping[PoolId, int] = {}
+        self._swapped: dict[str, dict[DomainId, int]] = {}
+        self._swap = SwapWatch()
         self._changed = asyncio.Event()
         self._sweep_lock = asyncio.Lock()
         self._in_critical = False
@@ -514,6 +522,24 @@ class Orchestrator:
     def memory_split(self, workload_id: str) -> MemorySplit | None:
         """Where its measured memory was in the last sweep, for people only."""
         return self._split.get(workload_id)
+
+    @property
+    def swap(self) -> SwapState | None:
+        """Swap of the whole host in the last sweep, for people only."""
+        return self._swap.state
+
+    def usage_with_swap(
+        self, workload_id: str, measured: Mapping[DomainId, int]
+    ) -> dict[DomainId, int]:
+        """``measured`` and what the workload has in swap, for people only.
+
+        The ledger never counts swap as usage: that memory comes back as soon as it is used,
+        so its room stays owed."""
+        usage = dict(measured)
+        for domain, amount in self._swapped.get(workload_id, {}).items():
+            if usage:
+                usage[domain] = usage.get(domain, 0) + amount
+        return usage
 
     def sweep_age_s(self) -> float | None:
         """Seconds since that sweep on the monotonic clock (``None`` before the first)."""
@@ -621,7 +647,9 @@ class Orchestrator:
     def startup_warning(self, spec: WorkloadSpec, victims: Iterable[str] = ()) -> str | None:
         """vLLM's own demand on free memory, if less will be free. Never refuses a start: not
         every version of vLLM checks this."""
-        share = vllm_memory_share(spec.launch.argv)
+        share = named = vllm_memory_share(spec.launch.argv)
+        if share is None and _is_vllm(spec):
+            share = VLLM_DEFAULT_SHARE
         topology = self._ledger.topology
         devices = {d.id for d in topology.domains if d.kind is DomainKind.DEVICE}
         pools = {topology.pool_of(domain) for domain in spec.charges if domain in devices}
@@ -640,9 +668,15 @@ class Orchestrator:
         needed, free = round(share * figures.capacity), figures.observed_available + freed
         if needed <= free:
             return None
-        return (
+        told = (
             f"vLLM is told to use {share:.0%} of the memory (--gpu-memory-utilization), so it may "
-            f"stop unless {needed / 2**30:.1f} GiB is free at the start. About "
+            if named is not None
+            else f"the command does not set --gpu-memory-utilization, and vLLM's default is "
+            f"{share:.0%} of the memory. Without a fixed KV cache, recent versions take all that "
+            "is free instead. So it may take memory that others need, or "
+        )
+        return (
+            f"{told}stop unless {needed / 2**30:.1f} GiB is free at the start. About "
             f"{free / 2**30:.1f} GiB will be. A share of {int(100 * free / figures.capacity)}% or "
             "less avoids that"
         )
@@ -714,10 +748,36 @@ class Orchestrator:
             if verifying is not None:
                 targets[verifying[0]] = verifying[1]
             reading = await asyncio.to_thread(self._sweeper.read, targets, self._attributed())
-            sweep = self._apply_reading(reading, observed_at)
+            sweep = self._apply_reading(reading, observed_at, targets.keys())
             self._last_sweep_at = wall
         self.expire_reservations()
         return sweep
+
+    async def glance(self, workload_ids: Collection[str]) -> None:
+        """Measure only these workloads, between two sweeps, for their history alone. No
+        figure that a decision uses changes. What cannot be read now is left to the sweep."""
+        async with self._sweep_lock:
+            targets = {
+                wid: process
+                for wid, process in self._sweep_targets().items()
+                if wid in workload_ids and process is not None
+            }
+            if not targets:
+                return
+            at = self.now_ns()
+            try:
+                reading = await asyncio.to_thread(self._sweeper.read, targets)
+            except ProbeError:
+                return
+        topology = self._ledger.topology
+        for entry in self._ledger.entries():
+            raw = reading.usage.get(entry.workload_id)
+            if raw is None or entry.state is not _S.RUNNING:
+                continue
+            measured, _ = attribute_usage(topology, entry.charges, raw)
+            usage = self.usage_with_swap(entry.workload_id, measured)
+            pools = topology.aggregate_by_pool(usage)
+            self.history.used(entry.workload_id, usage, at, pools=pools)
 
     def _attributed(self) -> dict[str, AttributedHold]:
         return {
@@ -734,7 +794,11 @@ class Orchestrator:
                 targets[entry.workload_id] = None if lease is None else lease.process
         return targets
 
-    def _apply_reading(self, reading: SweepReading, observed_at: int) -> ProbeSweep:
+    def _apply_reading(
+        self, reading: SweepReading, observed_at: int, asked: Collection[str]
+    ) -> ProbeSweep:
+        """``asked``: the workloads that ``reading`` was to measure. One that was launched
+        since has no figure in it, which is no failure: it owes its full charge."""
         topology = self._ledger.topology
         with self._critical():
             usage: dict[str, dict[str, int]] = {}
@@ -745,7 +809,9 @@ class Orchestrator:
                 raw = reading.usage.get(entry.workload_id)
                 if raw is None:
                     # Absence of a reading is not evidence of zero usage.
-                    raise ProbeError(f"probe sweep has no usage for {entry.workload_id}")
+                    if entry.workload_id in asked:
+                        raise ProbeError(f"probe sweep has no usage for {entry.workload_id}")
+                    raw = {}
                 if entry.state is _S.STARTING and reading.file_pages_in_usage:
                     raw = {}
                 usage[entry.workload_id], unattributed[entry.workload_id] = attribute_usage(
@@ -766,10 +832,19 @@ class Orchestrator:
             self._split = {w: reading.split[w] for w in usage if w in reading.split}
             self._measurement_problem = reading.problem
             self._file_cache = dict(reading.cache)
+            self._swap.note(reading.swap, observed_at)
+            self._swapped = {
+                entry.workload_id: attribute_usage(
+                    topology, entry.charges, {"host": split.swapped_bytes}
+                )[0]
+                for entry in self._ledger.entries()
+                if (split := self._split.get(entry.workload_id)) and split.swapped_bytes
+            }
         self.history.keep_only({entry.workload_id for entry in self._ledger.entries()})
         for workload_id, measured in usage.items():
-            pools = topology.aggregate_by_pool(measured)
-            self.history.used(workload_id, measured, observed_at, pools=pools)
+            seen = self.usage_with_swap(workload_id, measured)
+            pools = topology.aggregate_by_pool(seen)
+            self.history.used(workload_id, seen, observed_at, pools=pools)
         self._notify()
         return sweep
 

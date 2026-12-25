@@ -325,6 +325,8 @@ class MemorySplitView(StrictModel):
     """What the GPU driver reports for its processes."""
     host_bytes: ByteCount | None = None
     """The working set of its cgroup."""
+    swapped_bytes: ByteCount | None = None
+    """What of it is in swap, on Linux. Part of ``usage``, but takes no memory now."""
     kv_cache_bytes: ByteCount | None = None
     """What its launch arguments reserve for the KV cache."""
 
@@ -340,6 +342,7 @@ class WorkloadSummary(StrictModel):
     state: _State
     charges: FrozenMap[Identifier, ByteCount]
     usage: FrozenMap[Identifier, ByteCount] = Field(default_factory=dict)
+    """Measured, with ``memory.swapped_bytes``. What is in swap stays owed as well."""
     lease_id: Identifier | None = None
     readiness: StrictStr | None = None
     """While ``starting``: the last readiness probe result (e.g. ``HTTP 503``)."""
@@ -398,6 +401,16 @@ class EndingView(StrictModel):
     age_s: Annotated[float, Strict(), Field(ge=0)]
 
 
+class SwapView(StrictModel):
+    """Swap of the whole host (Linux)."""
+
+    total_bytes: ByteCount
+    used_bytes: ByteCount
+    in_bytes_per_s: Age | None = None
+    """Read back into memory lately (``None``: not known yet)."""
+    out_bytes_per_s: Age | None = None
+
+
 class PoolHeadroomView(StrictModel):
     pool: Identifier
     kind: Annotated[PoolKind, Field(strict=False), BeforeValidator(enum_input)]
@@ -440,6 +453,8 @@ class PoolHeadroomView(StrictModel):
     """File cache the kernel would give back, already part of the available memory
     (the host pool on Linux only)."""
     level: Level = "unknown"
+    swap: SwapView | None = None
+    """Only of the pool of the host's memory, and only if there is swap."""
 
     @classmethod
     def from_ledger(
@@ -450,6 +465,7 @@ class PoolHeadroomView(StrictModel):
         *,
         level: Level,
         cache: int | None,
+        swap: SwapView | None = None,
     ) -> PoolHeadroomView:
         return cls(
             pool=ph.pool_id,
@@ -471,6 +487,7 @@ class PoolHeadroomView(StrictModel):
             other_used_bytes=ph.other_used,
             cache_bytes=cache,
             level=level,
+            swap=swap,
         )
 
 
@@ -579,6 +596,9 @@ class PsiView(StrictModel):
     reason: StrictStr | None = None
     some_avg10: StrictFloat | None = None
     full_avg10: StrictFloat | None = None
+    some_limit: StrictFloat | None = None
+    """New starts stop at this ``some_avg10``."""
+    full_limit: StrictFloat | None = None
     errors: tuple[StrictStr, ...] = ()
 
 

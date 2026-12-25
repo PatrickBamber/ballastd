@@ -537,6 +537,11 @@ def _pool_line(p: dict[str, Any]) -> str:
         line += f" level={p['level']}"
     if p.get("settling_bytes"):
         line += f" settling={_gib(p['settling_bytes'])}"
+    if swap := p.get("swap"):
+        line += f"\n    swap: {_gib(swap['used_bytes'])} of {_gib(swap['total_bytes'])} in use"
+        if (moved_in := swap.get("in_bytes_per_s")) is not None:
+            moved_out = swap.get("out_bytes_per_s") or 0
+            line += f", in {moved_in / 2**20:.1f} MiB/s, out {moved_out / 2**20:.1f} MiB/s"
     return line
 
 
@@ -577,6 +582,7 @@ def _human_status(data: dict[str, Any]) -> str:
         lines.append(
             f"psi: some.avg10={psi['some_avg10']} full.avg10={psi['full_avg10']} "
             f"thrashing={psi['thrashing']}"
+            + ("" if psi.get("some_limit") is None else f" starts_stop_at={psi['some_limit']}")
         )
     else:
         lines.append("psi: guard disabled")
@@ -1123,6 +1129,7 @@ class _LeaseSession(_HeldSession):
         self.idle_ttl_s: float | None = None
 
     def _acquire(self, as_json: bool) -> float:
+        _warn_of_start(self.client, self.body["workload"])
         acquired = _client_errors(as_json, lambda: self.client.call("POST", "/leases", self.body))
         lease = acquired["lease"]
         self.workload_id = acquired["workload_id"]
@@ -1596,6 +1603,17 @@ def _fit_acquire_timeout(client: BallastClient, workload: str) -> None:
         client.timeout = max(client.timeout, budget)
 
 
+def _warn_of_start(client: BallastClient, workload: str) -> None:
+    """Say before the start what ``ballast plan`` would: a failed one can take minutes. If it
+    cannot be asked, the start itself reports the error."""
+    try:
+        plan = client.call("POST", "/plan", {"workload": workload})
+    except (ApiError, DaemonUnreachable, ValueError):
+        return
+    if warning := plan.get("startup_warning"):
+        click.echo(f"warning: {warning}", err=True)
+
+
 def _expires(lease: dict[str, Any]) -> str:
     exp = lease.get("expires_in_s")
     return "never" if exp is None else f"{exp:.0f}s"
@@ -1673,6 +1691,7 @@ def lease_acquire(
         body["ttl_s"] = ttl
     if idle_ttl is not None:
         body["idle_ttl_s"] = idle_ttl
+    _warn_of_start(client, workload)
     data = _client_errors(as_json, lambda: client.call("POST", "/leases", body))
 
     def human() -> str:

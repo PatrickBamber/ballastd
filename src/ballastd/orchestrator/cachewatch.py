@@ -45,8 +45,11 @@ class CacheWatch:
             del self._watched[gone]
             self.block_bytes.pop(gone, None)
 
-    def note(self, workload_id: str, reading: object, now_ns: int) -> None:
-        """One reading of a running server. A failure to keep it is never more than logged."""
+    def note(self, workload_id: str, reading: object, now_ns: int, *, extra: bool = False) -> None:
+        """One reading of a running server. A failure to keep it is never more than logged.
+
+        ``extra``: one between the regular readings. It can raise the peak, but does not
+        count as a busy reading, whose number says for how long the server was in use."""
         if not isinstance(reading, VllmReading) or reading.kv_cache is None:
             return
         self.block_bytes[workload_id] = reading.block_bytes
@@ -62,7 +65,7 @@ class CacheWatch:
                 reserved_bytes=size,
                 conversation_bytes=one,
                 peak_bytes=min(size, round(reading.kv_cache * size)),
-                busy_readings=int(bool(reading.running)),
+                busy_readings=int(bool(reading.running) and not extra),
             )
             self._note(workload_id, found, now_ns)
         except BallastError as exc:

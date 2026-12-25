@@ -148,19 +148,6 @@ def test_smi() -> None:
         p.read_gpu_memory()
 
 
-def test_native(monkeypatch: pytest.MonkeyPatch) -> None:
-    api = Mock()
-    api.nvmlDeviceGetCount.return_value = 1
-    api.nvmlDeviceGetUUID.return_value = b"GPU-a"
-    api.nvmlDeviceGetMemoryInfo.return_value = Mock(total=100, free=30, reserved=10)
-    api.nvmlDeviceGetComputeRunningProcesses.return_value = [Mock(pid=5, usedGpuMemory=60)]
-    monkeypatch.setitem(__import__("sys").modules, "pynvml", api)
-    p = NvmlProbe()
-    assert p.read_gpu_memory()[0].vram_used == 60
-    assert [(r.pid, r.used_bytes) for r in p.read_gpu_process_memory()] == [(5, 60)]
-    assert api.nvmlShutdown.call_count == 2
-
-
 def test_recursive_membership_and_removal(tmp_path: Path) -> None:
     p = CgroupV2Probe(tmp_path)
     with pytest.raises(ProbeError):

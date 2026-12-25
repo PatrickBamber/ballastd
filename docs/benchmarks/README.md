@@ -7,6 +7,7 @@ which is the name of the report.
 
 | Date | ballastd | Hardware | Models | Workload | Headline | Report |
 | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-25 | 0.6.0 with the fixes | DGX Spark 128 GB | None large: small programs | The findings of the first benchmark, measured again | Swap, warnings, simultaneous starts and idle use fixed. Spikes of 200 ms are still missed at times | [2026-12-25-ballastd-0.6.0-fixes](2026-12-25-ballastd-0.6.0-fixes.md) |
 | 2026-12-25 | 0.6.0, 39f804d | DGX Spark 128 GB | None large: small programs, one prompt to Qwen4 | Short spikes, swap, vLLM's demand for memory | Spikes under 2 s are mostly missed, swap is not shown, `plan` and the dashboard do warn. Two faults found | [2026-12-25-spikes-and-swap](2026-12-25-spikes-and-swap.md) |
 | 2026-12-25 | 0.6.0, 39f804d | DGX Spark 128 GB | Qwen4-35B-A3B, Qwen3 TTS, speech-to-text | Accuracy, overhead, latency, lifecycle, crash | 15 of 17 rules passed. Memory within 0.46%; all three models above their charge | [2026-12-25-ballastd-0.6.0-first](2026-12-25-ballastd-0.6.0-first.md) |
 | 2026-12-24 | 0.5.3, commit not recorded | DGX Spark 128 GB | Qwen4-35B-A3B (NVFP4, vLLM) | Original against lean vLLM settings | 62.1 to 33.7 GiB. Same writing speed, long prompts about a fifth slower to start | [2026-12-24-qwen4-lean-recovered](2026-12-24-qwen4-lean-recovered.md) |
