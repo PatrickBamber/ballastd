@@ -110,9 +110,12 @@ include = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["scripts"]
-addopts = ["-ra", "--strict-markers", "--strict-config"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "-m", "not hardware"]
 xfail_strict = true
-markers = ["linux: needs a real Linux kernel (cgroup v2, pidfd, /proc)"]
+markers = [
+    "linux: needs a real Linux kernel (cgroup v2, pidfd, /proc)",
+    "hardware: reads the real GB10; left out unless asked for with -m hardware",
+]
 filterwarnings = ["error"]
 
 [tool.ruff]

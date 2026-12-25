@@ -7,7 +7,8 @@ memory pools. CLI: `ballast`. Python ≥ 3.11, Apache-2.0.
 ## Commands
 
 ```sh
-.venv/bin/pytest -q                  # all tests, incl. real-daemon E2E (tests/test_e2e_daemon.py)
+.venv/bin/pytest -q                  # all tests, incl. real-daemon E2E (tests/test_e2e_daemon.py); CI is the gate for it
+.venv/bin/pytest -q -m hardware      # only on a DGX Spark: reads the real GB10, left out otherwise
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 .venv/bin/mypy src tests             # strict
 python3 scripts/check_hygiene.py     # tracked-file OSS hygiene scan
