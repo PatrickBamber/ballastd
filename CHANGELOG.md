@@ -9,7 +9,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - A workflow that uploads an approved release to PyPI, without any stored token. [RELEASING.md](RELEASING.md) has the steps.
-  Nothing is on PyPI yet.
 
 ## [0.6.1] - 2026-12-25
 

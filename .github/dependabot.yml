@@ -11,7 +11,7 @@ updates:
       python:
         patterns: ["*"]
 
-  - package-ecosystem: pip
+  - package-ecosystem: uv
     directory: /.github/release
     schedule:
       interval: weekly

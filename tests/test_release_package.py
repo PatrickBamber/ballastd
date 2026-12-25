@@ -239,17 +239,26 @@ def test_a_non_empty_out_dir_is_refused(tmp_path: Path) -> None:
 
 
 def test_a_release_needs_its_tag_and_the_way_to_install_it() -> None:
-    ready = {"README.md": f"{release.PYPI_INSTALL}\n", "llms.txt": "from PyPI"}
+    ready = {"README.md": f"{release.PYPI_INSTALL}\n", "llms.txt": 'uv tool install "ballastd"'}
     assert release.check_tag("v1.2.3", "1.2.3", ready) == []
     for tag in ("1.2.3", "v1.2.4", "v1.2.3-rc", "v1.2.3\nv1.2.3", "$(id)"):
         assert len(release.check_tag(tag, "1.2.3", ready)) == 1
 
 
 @pytest.mark.parametrize(
-    "text", ["ballastd is not on\nPyPI yet", "ballastd isn't on PyPI", "not yet on PyPI"]
+    "text",
+    [
+        "ballastd is not on\nPyPI yet",
+        "ballastd isn't on PyPI",
+        "not yet on PyPI",
+        "**not** on PyPI",
+        "not published on PyPI",
+        "not available from PyPI yet",
+        "not\n> on PyPI",
+    ],
 )
 def test_a_release_does_not_deny_that_it_is_on_pypi(text: str) -> None:
-    texts = {"README.md": release.PYPI_INSTALL, "llms.txt": text}
+    texts = {"README.md": release.PYPI_INSTALL, "llms.txt": f"{release.PYPI_INSTALL}\n{text}"}
     assert release.check_tag("v1", "1", texts) == ["llms.txt: says that ballastd is not on PyPI"]
 
 
@@ -266,6 +275,10 @@ def test_the_workflow_publishes_only_a_release_and_without_a_secret() -> None:
     if not path.is_file():
         pytest.skip("not part of the sdist")
     text = path.read_text("utf-8")
+    assert text.count("permissions:") == 2
+    assert re.findall(r"[\w-]+: write\b", text) == ["id-token: write"]
+    assert text.count("environment:") == 1
+    assert "    needs: [build, check]\n" in text
     top, _, publish = text.partition("\n  publish:\n")
     assert "\non:\n  release:\n    types: [published]\n  workflow_dispatch:\n\n" in top
     assert "\npermissions:\n  contents: read\n" in top
@@ -279,3 +292,13 @@ def test_the_workflow_publishes_only_a_release_and_without_a_secret() -> None:
         assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", used), used
     for block in re.findall(r"run: (.*?)(?=\n\n|\n        env:|\Z)", text, re.DOTALL):
         assert "${{" not in block
+
+
+def test_files_that_differ_from_the_repository_are_reported(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_bytes(b"x = 1\n")
+    files = {"a.py": b"x = 1\n", "PKG-INFO": b"made by the build"}
+    assert release.check_bytes(files, tmp_path, "sdist") == []
+    files["a.py"] += b"INJECTED = True\n"
+    assert release.check_bytes(files, tmp_path, "sdist") == [
+        "sdist: a.py differs from the repository"
+    ]
