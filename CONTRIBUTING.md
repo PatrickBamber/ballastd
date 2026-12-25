@@ -35,7 +35,7 @@ python3 scripts/check_hygiene.py
 ```
 
 Tests marked `hardware` read a real DGX Spark. They are left out unless you ask for them with
-`pytest -m hardware`.
+`pytest -m hardware`. On a Mac, `scripts/mac_smoke.sh` checks a real installation in a temporary directory.
 
 For longer Hypothesis runs, set `HYPOTHESIS_PROFILE=ci`.
 
