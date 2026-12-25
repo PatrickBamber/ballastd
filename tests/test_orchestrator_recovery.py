@@ -76,20 +76,24 @@ async def _recover(
 ) -> tuple[Orchestrator, RecoveryReport]:
     store, migration = open_store(path)
     topo = topology or host.topology
-    return await recover(
-        store=store,
-        topology=topo,
-        driver=host,
-        sweeper=ProbeSweepSource(topo, host.probe, host.probe, host.probe),
-        cgroups=host.probe,
-        specs=specs or SPECS,
-        boot_id=host.boot_id,
-        readiness=readiness,
-        config=FAST,
-        clock=ManualClock(10**12),
-        expected_cgroup=expected_cgroup or (lambda wid: f"/ballast.slice/{wid}.scope"),
-        migration=migration,
-    )
+    try:
+        return await recover(
+            store=store,
+            topology=topo,
+            driver=host,
+            sweeper=ProbeSweepSource(topo, host.probe, host.probe, host.probe),
+            cgroups=host.probe,
+            specs=specs or SPECS,
+            boot_id=host.boot_id,
+            readiness=readiness,
+            config=FAST,
+            clock=ManualClock(10**12),
+            expected_cgroup=expected_cgroup or (lambda wid: f"/ballast.slice/{wid}.scope"),
+            migration=migration,
+        )
+    except BaseException:
+        store.close()
+        raise
 
 
 def _record(wid: str, now: int = 1) -> WorkloadRecord:
