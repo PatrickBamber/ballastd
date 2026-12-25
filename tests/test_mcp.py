@@ -67,6 +67,10 @@ class StubBackend:
         self.calls.append(("auto_settings", None))
         return {"settings": []}
 
+    async def shadow(self) -> dict[str, Any]:
+        self.calls.append(("shadow", None))
+        return {"on": False}
+
     async def change_auto_settings(self, change: AutoSettingsChange) -> dict[str, Any]:
         self.calls.append(("change_auto_settings", change))
         return {"settings": []}
@@ -165,6 +169,7 @@ class TestTools:
             "release_reservation",
             "drain",
             "get_auto_optimise_settings",
+            "get_shadow_report",
             "set_auto_optimise_settings",
         }
         for tool in tools:

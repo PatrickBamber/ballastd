@@ -391,6 +391,7 @@ def test_mcp_http(tmp_path: Path) -> None:
             "release_reservation",
             "drain",
             "get_auto_optimise_settings",
+            "get_shadow_report",
             "set_auto_optimise_settings",
         ]
 

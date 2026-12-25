@@ -40,9 +40,12 @@ DEFAULTS = {
     "aggressive_pressure_s": 15.0,
     "cooldown_s": 120.0,
     "stops_per_pass": 1,
+    "protect_recent_s": 0.0,
     "plan_lifetime_s": 300.0,
     "answer_timeout_s": 1.5,
+    "shadow": False,
 }
+NUMBERS = [name for name, each in SETTINGS.items() if each.unit != "switch"]
 
 
 def by_name(reply: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -74,7 +77,7 @@ def test_the_defaults_are_what_was_fixed_before() -> None:
         assert AutoSettings().room("aggressive", capacity) == capacity // 5
 
 
-@pytest.mark.parametrize("name", SETTINGS)
+@pytest.mark.parametrize("name", NUMBERS)
 @pytest.mark.parametrize("model", [AutoSettings, AutoSettingsChange])
 def test_what_is_not_allowed_is_refused_and_the_range_named(
     name: str, model: type[AutoSettings | AutoSettingsChange]
@@ -89,9 +92,20 @@ def test_what_is_not_allowed_is_refused_and_the_range_named(
         model.model_validate({"cooldown": 10})
 
 
+@pytest.mark.parametrize("model", [AutoSettings, AutoSettingsChange])
+def test_a_switch_is_on_or_off_and_nothing_else(
+    model: type[AutoSettings | AutoSettingsChange],
+) -> None:
+    assert model.model_validate({"shadow": True}).shadow is True
+    for bad in (1, 0, "on", 1.0):
+        with pytest.raises(ValidationError, match="has to be true or false"):
+            model.model_validate({"shadow": bad})
+
+
 def test_the_schema_for_agents_names_the_ranges() -> None:
     properties = AutoSettingsChange.model_json_schema()["properties"]
-    for name, each in SETTINGS.items():
+    for name in NUMBERS:
+        each = SETTINGS[name]
         number = next(part for part in properties[name]["anyOf"] if part["type"] != "null")
         assert (number["minimum"], number["maximum"]) == (each.low, each.high)
         assert number["description"] == each.help
@@ -229,6 +243,7 @@ def test_the_command_line(cli: Callable[..., tuple[int, str, list[Any]]]) -> Non
     assert "10 to 86400, changed here" in output
     body = {"cooldown_s": 60, "stops_per_pass": 2}
     assert cli("set", "cooldown_s=60", "stops_per_pass=2")[2] == [("POST", PATH, body)]
+    assert cli("set", "shadow=on")[2] == [("POST", PATH, {"shadow": True})]
     assert cli("reset", "cooldown_s")[2] == [("POST", PATH, {"cooldown_s": None})]
     assert cli("reset", "--all")[2] == [("POST", PATH, dict.fromkeys(SETTINGS))]
     assert cli("mode", "balanced")[2] == [("POST", "/optimise/auto", {"mode": "balanced"})]

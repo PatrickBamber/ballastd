@@ -271,14 +271,14 @@ class AutoSettingView(StrictModel):
     name: StrictStr
     label: StrictStr
     help: StrictStr
-    unit: Literal["percent", "seconds", "count"]
-    value: StrictInt | StrictFloat
+    unit: Literal["percent", "seconds", "count", "switch"]
+    value: StrictBool | StrictInt | StrictFloat
     source: Literal["saved", "config", "default"]
-    fallback: StrictInt | StrictFloat
+    fallback: StrictBool | StrictInt | StrictFloat
     """The value after a reset: that of the configuration file, or the default."""
-    default: StrictInt | StrictFloat
-    minimum: StrictInt | StrictFloat
-    maximum: StrictInt | StrictFloat
+    default: StrictBool | StrictInt | StrictFloat
+    minimum: StrictBool | StrictInt | StrictFloat
+    maximum: StrictBool | StrictInt | StrictFloat
 
 
 class AutoSettingsResponse(StrictModel):
@@ -286,6 +286,58 @@ class AutoSettingsResponse(StrictModel):
     settings: tuple[AutoSettingView, ...]
     problem: StrictStr | None = None
     """Why saved changes were left out at the start."""
+
+
+Count = Annotated[int, Strict(), Field(ge=0)]
+
+
+class ShadowStopView(StrictModel):
+    """A stop that did not happen."""
+
+    arm: StrictStr
+    workload_id: StrictStr
+    spec_name: StrictStr
+    ago_s: Age
+    pool: StrictStr
+    reason: StrictStr
+    room_bytes: StrictInt
+    """Room for new work at that time. Negative if the safety floor was touched."""
+    wanted_bytes: Count
+    frees_bytes: Count
+    idle_s: Age
+    needed_after_s: Age | None = None
+    """When it was used again. ``None``: not until now."""
+
+
+class ShadowArmView(StrictModel):
+    """What one set of settings would have done."""
+
+    name: StrictStr
+    room_percent: Annotated[float, Strict()]
+    pressure_s: Age
+    cooldown_s: Age
+    protect_recent_s: Age
+    stops: Count
+    missed_5_min: Count
+    missed_15_min: Count
+    missed_60_min: Count
+    pending: Count
+    """Stops of the last hour that were not needed again so far."""
+    missed_per_day: Age | None = None
+    """Needed again within an hour. ``None`` before a whole hour was watched."""
+    waited_s: Age
+    without_room_s: Age
+
+
+class ShadowResponse(StrictModel):
+    """What Auto Optimise would have stopped. It never stopped anything for this."""
+
+    on: StrictBool
+    watched_s: Age = 0.0
+    without_room_s: Age = 0.0
+    """Time without room for new work as it was."""
+    arms: tuple[ShadowArmView, ...] = ()
+    recent: tuple[ShadowStopView, ...] = ()
 
 
 class OptimiseApplyRequest(StrictModel):

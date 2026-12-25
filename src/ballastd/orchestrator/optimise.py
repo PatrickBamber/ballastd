@@ -19,6 +19,7 @@ import secrets
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from statistics import median
 from typing import Final, Literal
 
 from ballastd.audit import audit
@@ -35,8 +36,9 @@ from ballastd.lease import Lease
 from ballastd.lifecycle import WorkloadState
 from ballastd.metrics import MetricsSource, Reading, VllmReading, read_metrics
 from ballastd.orchestrator.cachewatch import CacheWatch
-from ballastd.orchestrator.engine import Orchestrator
+from ballastd.orchestrator.engine import Orchestrator, OrchestratorStatus
 from ballastd.orchestrator.planner import release_gain
+from ballastd.shadow import CAREFUL, Rule, Shadow, Sight
 from ballastd.topology import PoolId
 from ballastd.usage import Idle, InUse, Unknown, Use, UseTracker
 
@@ -153,12 +155,14 @@ class Optimiser:
         settings: AutoSettings | None = None,
     ) -> None:
         self.settings = settings or AutoSettings()
+        self.shadow: Shadow | None = None
         self.auto_mode: AutoMode = "off"
         self.auto_history: list[str] = []
         self._pressure: dict[PoolId, int] = {}
         self._revision = self._last_sample = 0
         self._stopped_at: int | None = None
         self._max_age = max_age_s
+        self._cast_shadow()
         self._orch = orchestrator
         self.cache = CacheWatch(orchestrator.store, longest_gap_s=60)
         self._rules = dict(rules)
@@ -227,8 +231,74 @@ class Optimiser:
         """Pressure is measured anew, and a pass under way begins no further stop."""
         if settings != self.settings:
             self.settings = settings
+            self._cast_shadow()
             self._pressure.clear()
             self._revision += 1
+
+    def _cast_shadow(self) -> None:
+        """Start the shadow mode, again after each change of the settings, or end it."""
+        self.shadow = None
+        if not self.settings.shadow:
+            return
+        rules = [
+            Rule("balanced", self.settings),
+            Rule("aggressive", self.settings, "aggressive"),
+            Rule("careful", CAREFUL),
+        ]
+        if self.settings.model_copy(update={"shadow": False}) != AutoSettings():
+            rules.append(Rule("default", AutoSettings()))
+        self.shadow = Shadow(rules, longest_gap_s=self._max_age)
+
+    def _sample_shadow(self) -> None:
+        """Reads and writes down. Nothing here can begin a stop."""
+        if self.shadow is None:
+            return
+        fresh = self._fresh()
+        status = self._orch.status()
+        for stop in self.shadow.note(
+            self._orch.now_ns(),
+            {pool: (ph.capacity, ph.admissible) for pool, ph in status.headroom.items()},
+            self._sights(),
+            settled=fresh and self._settled(status),
+        ):
+            audit(
+                "optimise.shadow",
+                arm=stop.arm,
+                workload_id=stop.workload_id,
+                pool=stop.pool,
+                room=stop.room_bytes,
+                wanted=stop.wanted_bytes,
+                frees=stop.frees_bytes,
+                low_s=stop.low_s,
+                idle_s=stop.idle_s,
+            )
+
+    def _sights(self) -> list[Sight]:
+        topology, store = self._orch.ledger.topology, self._orch.store
+        found = []
+        for entry in self._orch.ledger.entries():
+            wid = entry.workload_id
+            use = self.use(wid)
+            if use is None:
+                continue
+            last = None
+            if isinstance(use, Idle):
+                last = use.since_ns
+            elif isinstance(use, InUse):
+                last = use.last_used_ns
+            name = self._configured(wid)[0]
+            times = store.start_times(name)
+            found.append(
+                Sight(
+                    workload_id=wid,
+                    spec_name=name,
+                    last_used_ns=last,
+                    reclaimable=self._refusal(wid, use) is None,
+                    frees={p: release_gain(topology, entry, p) for p in topology.pool_ids},
+                    start_s=median(times) / _NS if times else None,
+                )
+            )
+        return found
 
     def _rest(self) -> None:
         """The pause counts from the end of a stop: a slow one must not use it up."""
@@ -240,14 +310,15 @@ class Optimiser:
             return False
         return self._orch.now_ns() < self._stopped_at + round(self.settings.cooldown_s * _NS)
 
-    def _shortfalls(self) -> dict[PoolId, int]:
-        if self.auto_mode == "off" or self._orch.closing:
-            return {}
+    def _fresh(self) -> bool:
         age = self._orch.sweep_age_s()
-        if age is None or age > self._max_age or self._orch.last_sweep_error:
-            return {}
-        st = self._orch.status()
-        if (
+        return not (
+            self._orch.closing or age is None or age > self._max_age or self._orch.last_sweep_error
+        )
+
+    @staticmethod
+    def _settled(st: OrchestratorStatus) -> bool:
+        return not (
             st.draining
             or st.inconsistent
             or st.unverified
@@ -255,7 +326,13 @@ class Optimiser:
             or st.stopping
             or st.reserving
             or any(st.starting.values())
-        ):
+        )
+
+    def _shortfalls(self) -> dict[PoolId, int]:
+        if self.auto_mode == "off" or not self._fresh():
+            return {}
+        st = self._orch.status()
+        if not self._settled(st):
             return {}
         wanted = {
             pool: self.settings.room(self.auto_mode, ph.capacity)
@@ -274,6 +351,7 @@ class Optimiser:
             self._pressure.clear()
         self._last_sample = now
         self._pressure = {p: self._pressure.get(p, now) for p in self._shortfalls()}
+        self._sample_shadow()
 
     async def automatic(self) -> None:
         """Verified stops for one pool, one after the other, at most ``stops_per_pass``. Neither

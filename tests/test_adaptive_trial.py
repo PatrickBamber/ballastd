@@ -12,6 +12,7 @@ from benchmark.adaptive import GIB, Machine, make_days, make_policy
 
 from ballastd.autosettings import AutoSettings
 from ballastd.orchestrator.optimise import AutoMode, Candidate, Kept, Optimiser, _Stop
+from ballastd.shadow import Rule, ShadowArm, Sight
 
 _NS = 10**9
 
@@ -98,6 +99,40 @@ def test_the_simulated_optimiser_stops_what_the_real_one_stops(
     assert Machine(days, adaptive.Policy(mode, settings, mode)).run().log == expected
     if scenario != "batch":
         assert expected
+
+
+class ShadowMachine(Machine):
+    """The simulated machine, but the shadow mode of ballastd decides, and is obeyed."""
+
+    def __init__(self, days: adaptive.Days, settings: AutoSettings) -> None:
+        super().__init__(days, adaptive.Policy("shadow", settings))
+        self.arm = ShadowArm(Rule("balanced", settings))
+
+    def _optimise(self, now: int, outside: float) -> None:
+        sights = [
+            Sight(o.name, o.name, round((now - o.idle_s) * _NS), True, {"p": round(o.gib * GIB)})
+            for o in self.options(now)
+        ]
+        pools = {"p": (round(adaptive.CAPACITY_GIB * GIB), round(self.room(outside) * GIB))}
+        for stop in self.arm.decide(now * _NS, pools, sights, settled=not self.settling(now)):
+            took = self._unload(stop.workload_id, now)
+            self.arm._quiet_until_ns += round(took * _NS)
+            self.out.log.append((now, stop.workload_id))
+        self.arm._gone.clear()
+
+
+@pytest.mark.parametrize("scenario", adaptive_report.SCENARIOS)
+@pytest.mark.parametrize("changes", [{}, {"stops_per_pass": 3, "protect_recent_s": 2700}])
+def test_the_shadow_mode_decides_like_the_real_one(
+    scenario: str, changes: dict[str, float]
+) -> None:
+    days = make_days(scenario, 2)
+    settings = AutoSettings.model_validate({"balanced_room_percent": 25, **changes})
+    real = RealMachine(days, settings, "balanced")
+    expected = real.run().log
+    real.loop.close()
+    assert ShadowMachine(days, settings).run().log == expected
+    assert expected
 
 
 def test_the_same_seed_gives_the_same_days_and_another_seed_others() -> None:

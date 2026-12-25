@@ -400,6 +400,8 @@ def summarise(run: Path) -> Json:
         found["adaptive"] = adaptive_report.summarise(raw)
     if (raw / "protect.csv").exists():
         found["protect"] = protect_report.summarise(raw)
+    if (raw / "shadow.json").exists():
+        found["shadow"] = json.loads((raw / "shadow.json").read_text())
     return found
 
 

@@ -38,7 +38,7 @@ FILE_NAME: Final = "auto-optimise.json"
 
 ActiveMode = Literal["balanced", "aggressive"]
 Source = Literal["saved", "config", "default"]
-Unit = Literal["percent", "seconds", "count"]
+Unit = Literal["percent", "seconds", "count", "switch"]
 Value = int | float
 
 
@@ -56,6 +56,10 @@ class Setting:
 
     def check(self, value: object) -> Value:
         """The value, or a :class:`ValueError` that says what is allowed."""
+        if self.unit == "switch":
+            if isinstance(value, bool):
+                return value
+            raise ValueError("has to be true or false")
         whole = self.unit == "count"
         unit = {"percent": " percent", "seconds": " seconds", "count": ""}[self.unit]
         kind = "whole number" if whole else "number"
@@ -154,6 +158,16 @@ SETTINGS: Final = {
             0.2,
             10.0,
         ),
+        Setting(
+            "shadow",
+            "Shadow mode",
+            "Writes down what Auto Optimise would stop, and whether that was needed again soon. It "
+            "never stops anything itself, and also runs while Auto Optimise is off.",
+            "switch",
+            False,
+            False,
+            True,
+        ),
     )
 }
 
@@ -174,6 +188,7 @@ class AutoSettings(StrictModel):
     protect_recent_s: Annotated[float, Strict()] = 0.0
     plan_lifetime_s: Annotated[float, Strict()] = 300.0
     answer_timeout_s: Annotated[float, Strict()] = 1.5
+    shadow: Annotated[bool, Strict()] = False
 
     @field_validator("*", mode="before")
     @classmethod
@@ -182,8 +197,10 @@ class AutoSettings(StrictModel):
 
     def room(self, mode: ActiveMode, capacity: int) -> int:
         """Below this many bytes of room, ``mode`` acts."""
-        percent = self.balanced_room_percent if mode == "balanced" else self.aggressive_room_percent
-        return capacity * round(percent * 1000) // 100_000
+        return capacity * round(self.percent(mode) * 1000) // 100_000
+
+    def percent(self, mode: ActiveMode) -> float:
+        return self.balanced_room_percent if mode == "balanced" else self.aggressive_room_percent
 
     def pressure_s(self, mode: ActiveMode) -> float:
         return self.balanced_pressure_s if mode == "balanced" else self.aggressive_pressure_s
@@ -202,6 +219,7 @@ class AutoSettingsChange(StrictModel):
     protect_recent_s: Annotated[float, _range("protect_recent_s")] | None = None
     plan_lifetime_s: Annotated[float, _range("plan_lifetime_s")] | None = None
     answer_timeout_s: Annotated[float, _range("answer_timeout_s")] | None = None
+    shadow: Annotated[bool, Field(description=SETTINGS["shadow"].help)] | None = None
 
     @field_validator("*", mode="before")
     @classmethod
