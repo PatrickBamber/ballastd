@@ -128,6 +128,29 @@ Would Auto Optimise do better if it adapted itself? The arms and the reasons:
 - **Not covered.** Real people, real programs, wrong readings, and stops that fail. A small difference here says nothing
   about a real machine.
 
+## Wrongful stops
+
+A stop that takes a model from somebody who still wants it is worse than a few seconds of waiting. The adaptive trial
+counted waiting. Two parts look at the wrongful stops themselves:
+
+**Simulated** (suite `protect`, rules U1 to U3). The same machine and days as the adaptive trial. A stop is wrongful if
+its workload is needed again within an hour; 5 and 15 minutes are counted too. 180 settings are tried on 8 tuning seeds,
+from 0.5 to 10% free memory, and with up to four hours of protection after use. *Careful* is the one with the fewest
+wrongful stops among those that make nobody wait longer and run out of memory no more often than Balanced. It is
+then scored on 20 new seeds (5000 to 5019). A trial on seeds 1 to 5 was seen before the rules were written.
+
+**Observed** (suite `shadow`). `observe.py` asks a daemon in real use for `GET /status` every 5 s, with the read token, and
+writes down the free memory and when each workload was last used. It cannot stop anything: the daemon refuses every
+change with that token. The code of the shadow mode (`ballastd/shadow.py`) then decides on these records what each
+arm would have stopped, and looks when that workload was used next.
+
+- All arms see the same records, so they differ only in their settings.
+- After a stop in the shadow the workload counts as gone and its memory as free, until it is used again. Then it
+  counts as loaded again, and the wait is the usual time of its start.
+- **Limits.** People do not notice the shadow, so nobody waits less because of the memory it would have freed. The use of
+  a server is read every 15 s, so a request that begins just before a stop is counted as missed, though the real daemon asks
+  again right before a stop. One machine and a few days are few.
+
 ## Contamination
 
 - A `speed` round is repeated if vLLM counted other requests than ours, and the suite stops if

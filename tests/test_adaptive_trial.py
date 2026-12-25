@@ -84,6 +84,7 @@ class RealMachine(Machine):
         ("balanced", {}),
         ("aggressive", {}),
         ("balanced", {"balanced_room_percent": 30, "stops_per_pass": 3, "cooldown_s": 30}),
+        ("aggressive", {"protect_recent_s": 5400}),
     ],
 )
 def test_the_simulated_optimiser_stops_what_the_real_one_stops(
@@ -120,7 +121,7 @@ def test_the_controller_backs_off_fast_and_stays_inside_the_limits() -> None:
     assert controller.percent == 50
     for _ in range(50):
         controller.regretted()
-    assert controller.percent == 1
+    assert controller.percent == 0.5
 
 
 def test_the_learner_spares_what_is_needed_every_few_minutes() -> None:
