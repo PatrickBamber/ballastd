@@ -19,10 +19,12 @@ from click.testing import CliRunner
 from ballastd.api.auth import AuthConfig
 from ballastd.api.runtime import ServerSettings
 from ballastd.api.server import create_app
+from ballastd.autosettings import AutoSettings
 from ballastd.cli import main
 from ballastd.client import ApiError, ApiResponse, BallastClient
 from ballastd.idlepolicy import IdleWorkload
 from ballastd.orchestrator import Orchestrator
+from ballastd.orchestrator.optimise import Candidate, Optimiser
 from tests.asgi import AsgiClient, running
 from tests.test_dashboard_api import GIB, endings, parse, start, state, workload
 
@@ -76,6 +78,22 @@ def servers() -> Iterator[Callable[[], Server]]:
     for http in listening:
         http.shutdown()
         http.server_close()
+
+
+def briefly(monkeypatch: pytest.MonkeyPatch, lifetime_s: float) -> None:
+    """Plans that end sooner than the settings allow."""
+    ticket = Optimiser._ticket
+
+    def soon(self: Optimiser, candidates: list[Candidate], now_ns: int) -> tuple[str, int]:
+        allowed = self.settings
+        values = {**allowed.model_dump(), "plan_lifetime_s": lifetime_s}
+        self.settings = AutoSettings.model_construct(**values)
+        try:
+            return ticket(self, candidates, now_ns)
+        finally:
+            self.settings = allowed
+
+    monkeypatch.setattr(Optimiser, "_ticket", soon)
 
 
 def serve(
@@ -461,7 +479,7 @@ def test_nothing_is_stopped_while_the_daemon_ends_or_the_workload_changes(
 def test_an_old_plan_cannot_be_applied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, servers: Callable[[], Server]
 ) -> None:
-    monkeypatch.setattr("ballastd.orchestrator.optimise.PLAN_LIFETIME_S", 0.05)
+    briefly(monkeypatch, 0.05)
 
     async def scenario(c: AsgiClient) -> None:
         wid, _ = await start(c, "model")
@@ -477,7 +495,7 @@ def test_an_old_plan_cannot_be_applied(
 def test_asking_again_does_not_prolong_a_plan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, servers: Callable[[], Server]
 ) -> None:
-    monkeypatch.setattr("ballastd.orchestrator.optimise.PLAN_LIFETIME_S", 1.0)
+    briefly(monkeypatch, 1.0)
 
     async def scenario(c: AsgiClient) -> None:
         wid, _ = await start(c, "model")
@@ -659,9 +677,7 @@ def test_auto_only_reclaims_under_sustained_pressure(
         opt.sample_pressure()
         await opt.automatic()
         assert len((await state(c))["workloads"]) == 2
-        monkeypatch.setattr(
-            "ballastd.orchestrator.optimise._PRESSURE_S", {"aggressive": 0, "balanced": 0}
-        )
+        monkeypatch.setattr(AutoSettings, "pressure_s", lambda *_: 0.0)
         opt.sample_pressure()
         await opt.automatic()
         opt.sample_pressure()
@@ -691,7 +707,7 @@ def test_auto_checks_activity_and_pressure_again(
         assert res.status == 201
         opt = c.app.state.runtime.optimiser
         opt.set_auto("balanced")
-        monkeypatch.setattr("ballastd.orchestrator.optimise._PRESSURE_S", {"balanced": 0})
+        monkeypatch.setattr(AutoSettings, "pressure_s", lambda *_: 0.0)
         opt.sample_pressure()
         original = opt._observe
         called = False

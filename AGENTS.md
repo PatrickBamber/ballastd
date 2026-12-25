@@ -23,6 +23,7 @@ ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # own
 ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
 ballast optimise [--dry-run] [--yes]   # plan, ask, evict idle workloads
+ballast auto show|set NAME=VALUE…|reset NAME…|--all|mode off|balanced|aggressive   # Auto Optimise and its settings
 ballast demo [--port N]   # three linked made-up machines for recordings (docs/DEMO.md)
 ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
 ballast service install|start|stop|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd|taskscheduler] [--dry-run]
@@ -59,6 +60,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
 | `usage.py`, `idlepolicy.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure); which idle ones are offered (pure, replaceable `OptimisePolicy`); and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
 | `orchestrator/evictions.py` | Which lease ended by an eviction and why, and the cooldown of its profile (pure, in memory only) |
+| `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
 | `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile, over days (table `cache_use`, schema v6), for the `kv_cache` advice only |
 | `orchestrator/quickwatch.py`, `orchestrator/swapwatch.py` | Reads a busy vLLM server every 250 ms, for its peaks only; swap of the host and how fast it moves |
 | `probes/libnvml.py` | ctypes binding of `libnvidia-ml.so.1`, loaded once and kept (Linux); without it `probes/nvml.py` asks `nvidia-smi` |
@@ -146,9 +148,13 @@ All must pass with zero warnings before committing. Verification runbook:
   that is pinned (`reclaim_idle = false` or `evictable = false`; every other one is offered by default). An `OptimisePolicy` is asked only about
   what is proven idle and not pinned, and can only hold it back; it never decides that something is idle. Planning stops nothing and is open to read tokens.
 - Auto Optimise (`Optimiser.automatic`, `POST /optimise/auto`) is off after every start of the daemon and never crosses a link. It acts only after
-  pressure in every sample of 45 s (balanced, 10% of capacity) or 15 s (aggressive, 20%), on one workload at a time, through the same
+  pressure in every sample of 45 s (balanced, 10% of capacity) or 15 s (aggressive, 20%) by default, on one workload at a time, through the same
   `_stop` as `apply`; its guard is judged in the same synchronous step that begins the stop. A failed or old sweep, a start, a drain or a
   stop that is not verified breaks the run of pressure.
+- Every setting of Auto Optimise is a row of `SETTINGS`, with its range; no surface has a range or default of its own. A change is saved before it
+  applies, clears the run of pressure and ends the pass under way. A damaged file is left out as a whole, never a reason not to start. `null` in a
+  change means back to the configuration. With `stops_per_pass` above 1, the next stop begins only after the last release was verified and a
+  fresh sweep still shows too little room. The mode is no setting: it is never saved, and no MCP tool changes it.
 - What vLLM demands at its start (`Orchestrator.startup_warning`) is a warning in the plan and in a failed start, never a refusal: not every version checks it.
 - Figures for people (`GET /activity`, `GET /workloads/{id}`, `Orchestrator.history`, `endings`, `depends_on`/`dependants`) never enter a decision (the
   use of a workload is read separately, in the background, for `optimise` only). What was
@@ -346,7 +352,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /environments` · `GET /fleet/suggestions` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
 `POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` · `POST /links/targets/{fingerprint}/share-back` · `DELETE /links/machines/{fingerprint}` ·
 `POST /links/preferences` · `POST /links/introductions` · `POST /links/proposals/{id}/approve`, `/refuse` ·
-`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
+`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET|POST /optimise/settings` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools
@@ -363,6 +369,8 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | `renew_reservation` | mutate | `reservation_id`, `owner`, `ttl_s?` |
 | `release_reservation` | mutate | `reservation_id`, `owner` |
 | `drain` | mutate | `close?` |
+| `get_auto_optimise_settings` | read | none |
+| `set_auto_optimise_settings` | mutate | any setting of `[auto_optimise]` (`null` = back to the configuration) |
 
 Plugins (`plugins/claude-code`, `plugins/chatgpt`; install: `docs/PLUGINS.md`) wrap this server.
 Their versions follow `ballastd.__version__`; the JSON tool calls in each `SKILL.md` are validated
