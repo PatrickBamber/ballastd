@@ -1,0 +1,279 @@
+"""The real command, with a home directory of its own and a stand-in for ``ballast``."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+BCOORD = [sys.executable, "-m", "ballastd_coord"]
+LINUX = sys.platform.startswith("linux")
+
+
+class Home:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        self.started: list[subprocess.Popen[str]] = []
+        keep = ("PATH", "LANG", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+        self.env = {key: os.environ[key] for key in keep if key in os.environ}
+        self.env |= {"HOME": str(root), "PATH": f"{self.bin}:{self.env['PATH']}"}
+        self.ballast("exit 3")
+
+    def ballast(self, script: str) -> None:
+        path = self.bin / "ballast"
+        path.write_text(f"#!/bin/sh\n{script}\n")
+        path.chmod(0o755)
+
+    def run(self, *arguments: str, **more: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            [*BCOORD, *arguments],
+            env=self.env | more,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    def start(self, *arguments: str) -> subprocess.Popen[str]:
+        process = subprocess.Popen(  # noqa: S603
+            [*BCOORD, *arguments],
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.started.append(process)
+        return process
+
+    def jobs(self) -> dict[str, dict[str, Any]]:
+        found = json.loads(self.run("status", "--json").stdout)["jobs"]
+        return {job["name"]: job for job in found}
+
+
+@pytest.fixture
+def home(tmp_path: Path) -> Iterator[Home]:
+    made = Home(tmp_path)
+    assert made.run("enable").returncode == 0
+    yield made
+    for process in made.started:
+        if process.poll() is None:
+            process.terminate()
+        process.communicate(timeout=10)
+
+
+def until(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 30
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+def in_state(home: Home, name: str, state: str) -> Callable[[], bool]:
+    return lambda: home.jobs().get(name, {}).get("state") == state
+
+
+def python(code: str) -> tuple[str, ...]:
+    return ("--", sys.executable, "-c", code)
+
+
+def test_until_it_is_enabled_the_command_runs_as_it_is(tmp_path: Path) -> None:
+    home = Home(tmp_path)
+    done = home.run("run", "--mem", "9999T", *python("import os; print(os.nice(0)); exit(3)"))
+    assert (done.returncode, done.stdout.strip()) == (3, str(os.nice(0)))
+    assert "bcoord enable" in done.stderr
+    assert not (tmp_path / ".local").exists()
+
+
+def test_batch_gives_way_and_the_exit_code_is_that_of_the_command(home: Home) -> None:
+    code = "import os, sys; print(os.nice(0), os.environ['BCOORD_JOB']); sys.exit(7)"
+    done = home.run("run", *python(code))
+    assert done.returncode == 7
+    assert done.stdout.startswith("19 ")
+    latency = home.run("run", "--class", "latency", *python("import os; print(os.nice(0))"))
+    assert latency.stdout.strip() == str(os.nice(0))
+    assert home.jobs() == {}
+
+
+def test_with_systemd_each_class_has_its_weight(home: Home) -> None:
+    if json.loads(home.run("status", "--json").stdout)["priority"] != "weight and nice":
+        pytest.skip("no systemd user session here")
+    code = (
+        "p = open('/proc/self/cgroup').read().strip().split('::')[1];"
+        "print(open('/sys/fs/cgroup' + p + '/cpu.weight').read())"
+    )
+    for kind, weight in (("batch", "35"), ("latency", "300")):
+        assert home.run("run", "--class", kind, *python(code)).stdout.strip() == weight
+
+
+def test_a_hard_limit_needs_the_configuration_and_the_means(home: Home) -> None:
+    refused = home.run("run", "--cpus", "1", *python("print('ran')"))
+    assert (refused.returncode, refused.stdout) == (2, "")
+    path = home.root / ".config" / "bcoord" / "config.toml"
+    path.write_text(path.read_text().replace("allowed = false", "allowed = true"))
+    possible = json.loads(home.run("status", "--json").stdout)["limits"]
+    done = home.run("run", "--cpus", "1", *python("print('ran')"))
+    assert (done.returncode, done.stdout) == ((0, "ran\n") if possible else (2, ""))
+
+
+def test_a_command_that_is_missing_or_was_not_given(home: Home) -> None:
+    assert home.run("run", "--", "no-such-program-here").returncode == 127
+    assert home.run("run").returncode == 2
+    assert home.run("run", "--mem", "much", "--", "true").returncode == 2
+
+
+def test_memory_that_does_not_fit_is_waited_for_and_then_given_up(home: Home) -> None:
+    done = home.run("run", "--mem", "900T", "--max-wait", "1", *python("print('ran')"))
+    assert (done.returncode, done.stdout) == (75, "")
+    assert "it needs" in done.stderr
+    assert "nothing was started" in done.stderr
+    assert home.run("run", "--mem", "1M", *python("print('ran')")).stdout == "ran\n"
+
+
+def test_a_benchmark_gets_quiet_and_the_others_go_on_afterwards(home: Home) -> None:
+    flag = home.root / "end"
+    loop = (
+        "import os, subprocess, sys, time\n"
+        f"while not os.path.exists({str(flag)!r}):\n"
+        "    subprocess.run([sys.executable, '-m', 'ballastd_coord', 'checkpoint'], check=True)\n"
+        "    time.sleep(0.05)\n"
+    )
+    batch = home.start("run", "--label", "tests", *python(loop))
+    until(in_state(home, "tests", "running"))
+    bench = home.start(
+        "run", "--class", "benchmark", "--label", "bench", *python("import time; time.sleep(4)")
+    )
+    until(in_state(home, "bench", "running"))
+    assert home.jobs()["tests"]["state"] == "paused"
+    late = home.start("run", "--label", "late", *python("print('ran')"))
+    until(in_state(home, "late", "waiting"))
+    assert "bench" in home.jobs()["late"]["why"]
+    assert bench.wait(30) == 0
+    assert late.communicate(timeout=30)[0] == "ran\n"
+    until(in_state(home, "tests", "running"))
+    flag.touch()
+    assert batch.wait(30) == 0
+
+
+def test_a_benchmark_does_not_start_next_to_a_job_that_goes_on(home: Home) -> None:
+    home.start("run", "--label", "tests", *python("import time; time.sleep(60)"))
+    until(in_state(home, "tests", "running"))
+    done = home.run("run", "--class", "benchmark", "--max-wait", "1", *python("print('ran')"))
+    assert (done.returncode, done.stdout) == (75, "")
+    assert "tests" in done.stderr
+
+
+def test_a_benchmark_may_run_batch_work_itself(home: Home) -> None:
+    inner = "import subprocess, sys; sys.exit(subprocess.run([sys.executable, '-m',"
+    inner += " 'ballastd_coord', 'run', '--max-wait', '1', '--', 'true']).returncode)"
+    assert home.run("run", "--class", "benchmark", *python(inner)).returncode == 0
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT, signal.SIGKILL])
+def test_a_job_that_ends_in_any_way_leaves_the_list(home: Home, number: signal.Signals) -> None:
+    mark = home.root / "child"
+    code = f"import os, time; open({str(mark)!r}, 'w').write(str(os.getpid())); time.sleep(20)"
+    process = home.start("run", "--label", "tests", *python(code))
+    until(lambda: mark.exists() and mark.read_text() != "")
+    until(in_state(home, "tests", "running"))
+    process.send_signal(number)
+    process.wait(30)
+    assert home.jobs() == {}
+    child = int(mark.read_text())
+    if number is signal.SIGKILL:
+        os.kill(child, signal.SIGKILL)
+    else:
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+        assert process.returncode == 128 + number
+
+
+def test_a_signal_ends_a_job_that_waits(home: Home) -> None:
+    process = home.start("run", "--mem", "900T", "--label", "big", *python("print('ran')"))
+    until(in_state(home, "big", "waiting"))
+    process.terminate()
+    assert process.communicate(timeout=30)[0] == ""
+    assert process.returncode == 128 + signal.SIGTERM
+    assert home.jobs() == {}
+
+
+def test_no_argument_is_written_down_and_nobody_else_may_look(home: Home) -> None:
+    home.start("run", "--", sys.executable, "-c", "import time; time.sleep(20)", "s3cret-value")
+    until(lambda: len(home.jobs()) == 1)
+    state = home.root / ".local" / "state" / "bcoord"
+    kept = [path for path in state.rglob("*") if path.is_file()]
+    assert len(kept) >= 2
+    assert all("s3cret" not in path.read_text() for path in kept)
+    assert all(path.stat().st_mode & 0o077 == 0 for path in [state, *state.rglob("*")])
+
+
+ROOM = '{"pools": [{"pool": "main", "kind": "unified", "headroom_bytes": %d, "floor_bytes": 0}]}'
+
+
+def test_ballastd_holds_the_memory_if_it_runs(home: Home) -> None:
+    log = home.root / "log"
+    home.ballast(
+        f"""if [ "$1" = status ]; then echo '{ROOM % 2**30}'; exit 0; fi
+echo "$@" >>{log}
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@" """
+    )
+    code = "import os, sys; print(os.nice(0)); sys.exit(4)"
+    done = home.run("run", "--mem", "512M", "--label", "tests", *python(code))
+    assert (done.returncode, done.stdout.strip()) == (4, "19")
+    first = f"reserve --pool main 536870912 --no-evict --label tests -- {sys.executable}"
+    assert log.read_text().startswith(first)
+    too_big = home.run("run", "--mem", "2G", "--max-wait", "1", *python("print('ran')"))
+    assert too_big.returncode == 75
+    assert "ballastd has room for 1.0 GiB" in too_big.stderr
+
+
+def test_a_refusal_by_ballastd_is_waited_out(home: Home) -> None:
+    mark = home.root / "asked"
+    home.ballast(
+        f"""if [ "$1" = status ]; then echo '{ROOM % 2**30}'; exit 0; fi
+[ -e {mark} ] || {{ touch {mark}; exit 4; }}
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@" """
+    )
+    done = home.run("run", "--mem", "1M", *python("print('ran')"))
+    assert (done.returncode, done.stdout) == (0, "ran\n")
+    assert "ballastd refused" in done.stderr
+
+
+def test_disable_removes_what_enable_wrote_and_nothing_else(tmp_path: Path) -> None:
+    home = Home(tmp_path)
+    before = sorted(tmp_path.rglob("*"))
+    assert home.run("enable", "--skill", "claude-code", "--skill", "codex").returncode == 0
+    skill = tmp_path / ".claude" / "skills" / "bcoord" / "SKILL.md"
+    assert "bcoord run" in skill.read_text()
+    skill.write_text("mine")
+    assert "left alone" in home.run("disable").stdout
+    assert skill.read_text() == "mine"
+    skill.unlink()
+    left = [path for path in sorted(tmp_path.rglob("*")) if path.is_file()]
+    assert left == [path for path in before if path.is_file()]
+    config = tmp_path / ".config" / "bcoord" / "config.toml"
+    home.run("enable")
+    config.write_text("[weights]\nbatch = 10\n")
+    home.run("disable")
+    assert config.with_suffix(".toml.off").read_text() == "[weights]\nbatch = 10\n"
+
+
+def test_status_in_plain_words(home: Home) -> None:
+    text = home.run("status").stdout
+    assert text.startswith("on\n")
+    assert "jobs: none" in text
+    assert "checked by the system" in text
