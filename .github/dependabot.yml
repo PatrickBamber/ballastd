@@ -11,6 +11,16 @@ updates:
       python:
         patterns: ["*"]
 
+  - package-ecosystem: uv
+    directory: /.github/release
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      release:
+        patterns: ["*"]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
