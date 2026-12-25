@@ -67,23 +67,26 @@ def group_seconds(text: str, group: int) -> float:
             continue
         with suppress(ValueError):
             seconds = 0.0
-            for part in cells[1].split(":"):
+            days, _, clock = cells[1].rpartition("-")
+            for part in clock.split(":"):
                 seconds = seconds * 60 + float(part)
-            total += seconds
+            total += seconds + 86400 * int(days or 0)
     return total
 
 
 def share(cpus: float, used_s: float, ran_s: float) -> float | None:
     """The part of the time in which the group may run, from what it used while it did run.
-    ``None`` if that says nothing, for example because a process ended and took its time along."""
-    if used_s <= 0 or ran_s <= 0:
+    ``None`` if that says nothing, for example because a process ended and took its time along.
+    ``ps`` counts in hundredths of a second, so nothing used may be almost one of them."""
+    if used_s < 0 or ran_s <= 0:
         return None
-    return min(1.0, max(0.02, cpus * ran_s / used_s))
+    return min(1.0, max(0.02, cpus * ran_s / max(used_s, 0.01)))
 
 
 class DutyCycle:
     """Lets a process group run and pause ten times a second, so that on average it uses no more
-    than ``cpus`` processors. Always lets it go on at the end."""
+    than ``cpus`` processors. Always lets it go on at the end. Looks at a job that it holds back
+    while that is paused, so that looking gives it no extra time."""
 
     SLICE_S: Final = 0.1
     MEASURE_S: Final = 0.5
@@ -93,7 +96,7 @@ class DutyCycle:
         self._used = used
 
     def watch(self, process: subprocess.Popen[bytes]) -> int:
-        group, part = process.pid, 1.0
+        group, part, paused = process.pid, 1.0, False
         before, ran = self._used(group), 0.0
         next_look = time.monotonic() + self.MEASURE_S
         try:
@@ -102,20 +105,26 @@ class DutyCycle:
                 with suppress(subprocess.TimeoutExpired):
                     return process.wait(self.SLICE_S * part)
                 if part < 1:
+                    paused = True
                     self._send(group, signal.SIGSTOP)
                     ran += time.monotonic() - began
-                    time.sleep(self.SLICE_S * (1 - part))
+                goes_on = time.monotonic() + self.SLICE_S * (1 - part)
+                looks = time.monotonic() >= next_look
+                now = self._used(group) if looks else None
+                if paused:
+                    time.sleep(max(0.0, goes_on - time.monotonic()))
                     self._send(group, signal.SIGCONT)
+                    paused = False
                 else:
                     ran += time.monotonic() - began
-                if time.monotonic() >= next_look:
-                    now = self._used(group)
+                if looks:
                     if now is not None and before is not None:
                         part = share(self._cpus, now - before, ran) or part
                     before, ran = now, 0.0
                     next_look = time.monotonic() + self.MEASURE_S
         finally:
-            self._send(group, signal.SIGCONT)
+            if paused:
+                self._send(group, signal.SIGCONT)
 
     @staticmethod
     def _send(group: int, number: signal.Signals) -> None:

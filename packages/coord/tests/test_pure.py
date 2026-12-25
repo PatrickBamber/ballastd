@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from ballastd_coord import rules, settings
+from ballastd_coord import rules, runner, settings
 from ballastd_coord.config import DEFAULT_TEXT, Config, ConfigError, load, parse, size
 from ballastd_coord.host import parse_family
-from ballastd_coord.platforms import FallbackNice, LinuxCgroup, MacosQos, Memory, detect, macos
+from ballastd_coord.platforms import (
+    FallbackNice,
+    LinuxCgroup,
+    MacosQos,
+    Memory,
+    detect,
+    macos,
+    named,
+)
 from ballastd_coord.registry import Job
 from ballastd_coord.runner import ram_pool
 
@@ -167,6 +179,64 @@ def test_the_limiter_of_macos_reads_and_reckons() -> None:
     assert macos.share(2.0, used_s=0.5, ran_s=0.5) == 1.0
     assert macos.share(0.01, used_s=8.0, ran_s=0.5) == 0.02
     assert macos.share(1.0, used_s=-3.0, ran_s=0.5) is None
+    assert macos.group_seconds("7 1-02:03:04\n", 7) == 86400 + 7384
+    assert macos.share(0.5, used_s=0.0, ran_s=0.03) == 1.0
+    assert macos.share(0.1, used_s=0.0, ran_s=0.01) == pytest.approx(0.1)
+
+
+def limited(monkeypatch: pytest.MonkeyPatch, per_look: float, lasts: float) -> list[object]:
+    """What a limiter of half a processor does with a job that uses so much between two looks."""
+    did: list[object] = []
+    used = iter(each * per_look for each in range(1000))
+
+    def look(_: int) -> float:
+        did.append("look")
+        return next(used)
+
+    monkeypatch.setattr(macos.DutyCycle, "_send", staticmethod(lambda _, sent: did.append(sent)))
+    with subprocess.Popen(["/bin/sleep", str(lasts)]) as process:  # noqa: S603
+        assert macos.DutyCycle(0.5, look).watch(process) == 0
+    return did
+
+
+def test_the_limiter_pauses_a_busy_job_and_looks_while_it_is_paused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    did = limited(monkeypatch, 2.0, 2.2)
+    sent = [each for each in did if each != "look"]
+    assert len(sent) >= 10
+    assert sent == [signal.SIGSTOP, signal.SIGCONT] * (len(sent) // 2)
+    later = [at for at, each in enumerate(did) if each == "look"][2:]
+    assert later
+    assert all(did[at - 1] == signal.SIGSTOP for at in later)
+
+
+def test_the_limiter_leaves_an_idle_job_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert set(limited(monkeypatch, 0.0, 1.2)) == {"look"}
+
+
+def test_a_limit_never_pauses_ballast_reserve(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    groups: list[int] = []
+
+    class Watches:
+        def watch(self, process: subprocess.Popen[bytes]) -> int:
+            groups.append(os.getpgid(process.pid))
+            return process.wait()
+
+    monkeypatch.setattr(MacosQos, "limiter", lambda *_: Watches())
+    marker = str(tmp_path / "started")
+    given = [marker, "macos-qos", "-", "100", "0.5", sys.executable, "-c", "raise SystemExit(5)"]
+    assert runner.child(given) == 5
+    assert len(groups) == 1
+    assert groups[0] != os.getpgid(0)
+    assert Path(marker).exists()
+
+
+def test_a_backend_is_found_by_its_name() -> None:
+    for backend in (LinuxCgroup, MacosQos, FallbackNice):
+        assert isinstance(named(backend.name), backend)
 
 
 def test_every_platform_says_what_a_class_gets(monkeypatch: pytest.MonkeyPatch) -> None:

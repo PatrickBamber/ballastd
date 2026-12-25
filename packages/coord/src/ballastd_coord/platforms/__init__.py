@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from typing import Final
 
 from ballastd_coord.platforms.base import AS_IT_IS, Backend, Limiter, Memory
 from ballastd_coord.platforms.fallback import FallbackNice
@@ -18,7 +19,10 @@ __all__ = [
     "MacosQos",
     "Memory",
     "detect",
+    "named",
 ]
+
+_BACKENDS: Final = (LinuxCgroup, MacosQos, FallbackNice)
 
 
 def detect(platform: str = sys.platform) -> Backend:
@@ -28,3 +32,8 @@ def detect(platform: str = sys.platform) -> Backend:
     if platform.startswith("linux") and LinuxCgroup.works():
         return LinuxCgroup()
     return FallbackNice()
+
+
+def named(name: str) -> Backend:
+    """The one that :func:`detect` found before, without trying again what works."""
+    return next(backend() for backend in _BACKENDS if backend.name == name)

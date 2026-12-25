@@ -48,15 +48,17 @@ def burn(seconds: float) -> None:
 
 
 def crowd(seconds: float) -> None:
-    """Busy processes, and at the end what they did per second and the processor time."""
+    """Busy processes, and at the end what they did per second and how many processors they used."""
     argv = [sys.executable, __file__, "_burn", str(seconds)]
+    began = time.monotonic()
     many = [
         subprocess.Popen(argv, stdout=subprocess.PIPE, text=True)
         for _ in range(2 * (os.cpu_count() or 1))
     ]
     rate = sum(float(each.communicate()[0]) for each in many)
     used = os.times()
-    print(json.dumps({"rate": rate, "cpu_s": used.children_user + used.children_system}))
+    cpus = (used.children_user + used.children_system) / (time.monotonic() - began)
+    print(json.dumps({"rate": rate, "cpus": cpus}))
 
 
 def probe(seconds: float) -> None:
@@ -117,7 +119,7 @@ def main(bcoord: str, out: Path) -> None:
                 for name in ("p50_ms", "p95_ms", "p99_ms", "begin_p95_ms", "answers"):
                     row[name] = told.get(name, "")
                 row["batch_per_s"] = round(did["rate"], 1) if did else ""
-                row["batch_cpus"] = round(did["cpu_s"] / float(lasts), 2) if did else ""
+                row["batch_cpus"] = round(did["cpus"], 2) if did else ""
                 rows.append(row)
                 print(row, flush=True)
                 time.sleep(1)
@@ -126,7 +128,7 @@ def main(bcoord: str, out: Path) -> None:
             did = answer(start(bcoord, "run", "--cpus", "2", "--", *me, "_crowd", "8"))
             row = dict.fromkeys(rows[0], "")
             row |= {"repeat": repeat, "arm": "limit-2", "probe": 0}
-            row |= {"batch_per_s": round(did["rate"], 1), "batch_cpus": round(did["cpu_s"] / 8, 2)}
+            row |= {"batch_per_s": round(did["rate"], 1), "batch_cpus": round(did["cpus"], 2)}
             rows.append(row)
             print(row, flush=True)
     with out.open("w", newline="") as file:
