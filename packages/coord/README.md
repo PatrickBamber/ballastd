@@ -63,10 +63,19 @@ a protection against others.
 
 **Background QoS** on a Mac with Apple silicon keeps a job on the efficiency cores and slows its disk access, also when nothing else
 runs. So a batch job takes longer there even on an idle Mac. `bcoord config set macos.batch utility` is milder: the job may use every
-core, but goes after other work. `nice` changes only the nice value.
+core, but goes after other work. `nice` changes only the nice value. Next to a task that needs four processors at once, on a MacBook
+Pro (M2 Pro) with 24 busy processes, medians of five repeats:
 
-**`--cpus` on macOS** lets the job run and pause several times a second, so that it uses about that many processors on average. It
-is meant for jobs that run out of control. The job gets a process group of its own and no keyboard input. What moves to another
+| `macos.batch` | Slowest 5% of answers take | Batch work per second |
+| --- | --- | --- |
+| No batch jobs | 5.7 ms | |
+| No `bcoord` | 36.4 ms | 371,000 |
+| `nice` | 35.5 ms | 375,000 |
+| `utility` | 7.0 ms | 305,000 |
+| `background` (default) | 5.8 ms | 41,000 |
+
+**`--cpus` on macOS** lets the job run and pause several times a second, so that it uses about that many processors on average. It is
+not exact: on that Mac `--cpus 1` used 1.4 processors and `--cpus 2` used 2.7. It is meant for jobs that run out of control. The job gets a process group of its own and no keyboard input. What moves to another
 process group is not limited. The limit
 ends with `bcoord`: after `kill -9` the job goes on without one, or ends if it was paused at that moment. Processes of the job that
 ignore a request to end also go on without a limit.
