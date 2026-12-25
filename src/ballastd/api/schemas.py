@@ -23,6 +23,7 @@ from pydantic import (
 )
 from pydantic.types import Strict
 
+from ballastd.autosettings import AutoSettings
 from ballastd.lease import BootId, CgroupPath, Pid, TimerRequest
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
@@ -262,6 +263,29 @@ class ReservationReleaseArgs(ReservationOwnerBody):
 
 class AutoOptimiseRequest(StrictModel):
     mode: AutoMode
+
+
+class AutoSettingView(StrictModel):
+    """One setting of Auto Optimise, with all that a form needs."""
+
+    name: StrictStr
+    label: StrictStr
+    help: StrictStr
+    unit: Literal["percent", "seconds", "count"]
+    value: StrictInt | StrictFloat
+    source: Literal["saved", "config", "default"]
+    fallback: StrictInt | StrictFloat
+    """The value after a reset: that of the configuration file, or the default."""
+    default: StrictInt | StrictFloat
+    minimum: StrictInt | StrictFloat
+    maximum: StrictInt | StrictFloat
+
+
+class AutoSettingsResponse(StrictModel):
+    mode: AutoMode
+    settings: tuple[AutoSettingView, ...]
+    problem: StrictStr | None = None
+    """Why saved changes were left out at the start."""
 
 
 class OptimiseApplyRequest(StrictModel):
@@ -695,6 +719,7 @@ class ReadyResponse(StrictModel):
 class StatusResponse(StrictModel):
     auto_optimise: AutoMode = "off"
     auto_history: tuple[StrictStr, ...] = ()
+    auto_settings: AutoSettings | None = None
     display_name: StrictStr
     version: StrictStr
     driver: StrictStr

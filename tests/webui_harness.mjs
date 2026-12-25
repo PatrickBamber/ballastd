@@ -330,6 +330,7 @@ globalThis.fetch = async (path, { method, headers, body }) => {
   }
   if (method === "GET") {
     if (path === "activity" && world.activityFails) return reply(500, {});
+    if (path === "optimise/settings") return reply(200, given.tuning);
     if (path === "links") return given.links ? reply(200, given.links) : reply(404, {});
     if (path === "fleet/suggestions") {
       const suggestions = given.suggestions;
@@ -418,6 +419,8 @@ const serialise = (node) =>
       };
 const control = (id) => ({ disabled: $(id).disabled, title: $(id).title });
 const areas = [
+  "auto-advanced",
+  "auto-tuning",
   "about-notices",
   "machines",
   "pairing-body",
@@ -606,6 +609,22 @@ const steps = {
   async autoMode(mode) {
     const buttons = $("auto-optimise").descendants();
     $("auto-optimise").emit("click", buttons.find((each) => each.dataset.key === `auto-${mode}`));
+    await settle();
+  },
+  async advanced() {
+    $("auto-advanced").open = true;
+    $("auto-advanced").emit("toggle");
+    await settle();
+  },
+  async tune([kind, name, value]) {
+    const input = $("auto-tuning").querySelector(`[data-${kind}=${name}]`);
+    input.value = value;
+    $("auto-tuning").emit("input", input);
+    await settle();
+  },
+  async tuned(key) {
+    const button = $("auto-tuning").querySelector(`[data-key=${key}]`);
+    $("auto-tuning").emit(button.getAttribute("type") === "submit" ? "submit" : "click", button);
     await settle();
   },
   async open([area, key, how = "click"]) {
