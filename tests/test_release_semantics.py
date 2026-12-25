@@ -45,6 +45,7 @@ from tests.test_orchestrator_recovery import _starting
 
 BOOT = "01234567-0123-0123-0123-0123456789ab"
 PARENT = "/ballast"
+MIB = 1024**2
 RESIDUAL_STAT = (
     "anon 0\nfile 0\nkernel 4096\nkernel_stack 0\npagetables 0\npercpu 0\nsock 0\n"
     "vmalloc 0\nshmem 0\nzswap 0\nzswapped 0\nfile_mapped 0\n"
@@ -190,8 +191,8 @@ def test_clean_page_cache_does_not_pin_an_empty_scope(root: Path, proc: Path) ->
         (None, with_stat(anon=8192), "anon"),
         (None, with_stat(file=4096, shmem=4096), "shmem"),  # tmpfs, /dev/shm, memfd
         (None, with_stat(file=4096, unevictable=4096), "unevictable"),  # ramfs, mlock
-        (None, with_stat(file=4096, file_dirty=4096), "file_dirty"),
-        (None, with_stat(file=4096, file_writeback=4096), "file_writeback"),
+        (None, with_stat(file=MIB + 4096, file_dirty=MIB + 4096), "file_dirty"),
+        (None, with_stat(file=2 * MIB, file_dirty=MIB, file_writeback=4096), "file_writeback"),
         (None, with_stat(zswapped=4096), "zswapped"),
         (("memory.swap.current", "4096"), RESIDUAL_STAT, "memory.swap.current"),
         (("hugetlb.2MB.current", "2097152"), RESIDUAL_STAT, "hugetlb.2MB.current"),
@@ -212,6 +213,14 @@ def test_user_pages_in_empty_scope_pin_it(
     with pytest.raises(ProbeError, match="pinned"):
         groups.remove_scope("/ballast/job")
     assert path.is_dir()
+
+
+def test_the_unwritten_end_of_a_log_does_not_hold_a_release(root: Path, proc: Path) -> None:
+    groups = CgroupV2Probe(root, proc)
+    path = scope(root, "job", stat=with_stat(file=MIB, file_dirty=4096, file_writeback=MIB - 4096))
+    assert groups.scope_state("/ballast/job") is ScopeState.RELEASED
+    groups.remove_scope("/ballast/job")
+    assert not path.exists()
 
 
 @pytest.mark.parametrize(("populated", "procs"), [(True, ""), (False, "77"), (True, "77\n78")])

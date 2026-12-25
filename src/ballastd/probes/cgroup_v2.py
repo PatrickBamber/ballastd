@@ -17,8 +17,8 @@ so page cache is never reported as usage (see
 :class:`~ballastd.probes.protocol.ScopeMemory`). User pages that cannot simply
 be dropped keep the scope :attr:`~ScopeState.PINNED` (fail closed):
 anonymous memory, tmpfs, ``/dev/shm`` and memfds (``shmem``), ramfs and
-mlocked pages (``unevictable``), dirty or under-writeback page cache, swapped
-or zswap copies (which ``memory.current`` does not include), hugetlb pages
+mlocked pages (``unevictable``), more than 1 MiB of dirty or under-writeback page
+cache, swapped or zswap copies (which ``memory.current`` does not include), hugetlb pages
 and device (``dmem``) memory.
 
 A scope whose directory is gone is :attr:`~ScopeState.REMOVED` only when the
@@ -41,6 +41,12 @@ from ballastd.probes.protocol import ScopeMemory, ScopeState, WorkloadUsage
 #: free; each must be present (fail closed). ``file`` is deliberately absent:
 #: beyond these subsets it is clean, reclaimable disk cache.
 _USER_PAGES = ("anon", "shmem", "unevictable", "file_dirty", "file_writeback")
+_UNWRITTEN = ("file_dirty", "file_writeback")
+#: Up to this much page cache that is not written to disk yet does not block release. The
+#: last line of a log would otherwise do so for up to half a minute, until the kernel writes
+#: it. It is always a file on disk (tmpfs is ``shmem``, ramfs ``unevictable``), and
+#: ``MemAvailable`` already counts it.
+_UNWRITTEN_IGNORED = 1024**2
 #: Optional ``memory.stat`` counters of user pages held in compressed or swap
 #: cache form (present depending on kernel configuration).
 _SWAPPED_PAGES = ("zswap", "zswapped", "swapcached")
@@ -199,7 +205,8 @@ class CgroupV2Probe:
 
         Kernel-only accounting (``kernel``, ``slab*``, ``percpu``, ``sock``,
         ``kernel_stack``, ``pagetables``, ``vmalloc``) and clean disk-backed
-        page cache (``file`` outside ``shmem``/``unevictable``/dirty/writeback)
+        page cache (``file`` outside ``shmem``/``unevictable``/dirty/writeback), also
+        up to ``_UNWRITTEN_IGNORED`` that is dirty or being written,
         are deliberately ignored: both are reclaimable and owned by no process.
         Raises if a required counter is missing or any source is unreadable.
         """
@@ -218,6 +225,8 @@ class CgroupV2Probe:
                     if used := count(self.file(cgroup_path, name).read_text().strip()):
                         pinned[name] = used
                 elif name == "dmem.current":
+            if sum(stat[key] for key in _UNWRITTEN) <= _UNWRITTEN_IGNORED:
+                pinned = {key: used for key, used in pinned.items() if key not in _UNWRITTEN}
                     for row in self.file(cgroup_path, name).read_text().splitlines():
                         region, value = row.split()
                         if used := count(value):
