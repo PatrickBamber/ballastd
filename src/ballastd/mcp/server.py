@@ -434,7 +434,9 @@ class McpServer:
         except ToolFailure as exc:
             return _tool_result(exc.payload(), is_error=True)
         except BallastError as exc:
-            return _tool_result(ToolFailure(exc.code, str(exc)).payload(), is_error=True)
+            return _tool_result(
+                ToolFailure(exc.code, str(exc), exc.details() or None).payload(), is_error=True
+            )
         return _tool_result(data, is_error=False)
 
 

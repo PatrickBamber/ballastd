@@ -574,6 +574,7 @@ def _human_status(data: dict[str, Any]) -> str:
             f"  {lease['lease_id']:<24} {lease['workload_id']:<30} owner={lease['owner']} "
             f"expires_in={until}"
         )
+    lines += [f"  {_evicted_line(e)}" for e in data.get("endings", ()) if e["reason"] == "evicted"]
     reservations = data.get("reservations") or []
     lines.append(f"reservations: {len(reservations)}")
     lines += [f"  {_reservation_line(r)}" for r in reservations]
@@ -591,6 +592,15 @@ def _human_status(data: dict[str, Any]) -> str:
     if data.get("inconsistent"):
         lines.append(f"INCONSISTENT: {data['inconsistent']}")
     return "\n".join(lines)
+
+
+def _evicted_line(ending: dict[str, Any]) -> str:
+    after = ending.get("retry_after_s")
+    wait = "" if after is None else f"; retry after {math.ceil(after)}s, or once it fits"
+    return (
+        f"evicted: {ending['workload_id']} was stopped to free memory for other work, "
+        f"{ending['age_s']:.0f}s ago{wait}"
+    )
 
 
 def _progress_and_memory(w: dict[str, Any]) -> list[str]:
@@ -1139,7 +1149,7 @@ class _LeaseSession(_HeldSession):
         if as_json:
             click.echo(json.dumps(acquired, sort_keys=True))
         self._say(f"acquired {self.held_id} for {self.workload_id}")
-        return float(lease.get("idle_ttl_s") or 90.0) / 3
+        return float(lease.get("idle_ttl_s") or 30.0) / 3  # also how soon an eviction is noticed
 
     def _resource(self) -> str:
         return f"/leases/{quote_segment(self.held_id)}"

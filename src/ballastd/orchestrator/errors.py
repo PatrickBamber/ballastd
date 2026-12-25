@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Collection, Iterable
 from typing import TYPE_CHECKING, ClassVar
 
-from ballastd.errors import BallastError
+from ballastd.errors import BallastError, LeaseError
 
 if TYPE_CHECKING:
+    from ballastd.orchestrator.evictions import Evicted
     from ballastd.orchestrator.planner import EvictionPlan
     from ballastd.orchestrator.psi_guard import ThrashVerdict
 
@@ -18,8 +20,10 @@ __all__ = [
     "EvictionFailed",
     "EvictionNotApproved",
     "InsufficientMemory",
+    "LeaseEvicted",
     "OrchestratorError",
     "OrchestratorInconsistent",
+    "RecentlyEvicted",
     "RecoveryBlocked",
     "ShuttingDown",
     "StartFailed",
@@ -71,6 +75,55 @@ class DrainNotApproved(OrchestratorError):
 
     def __init__(self, ids: Collection[str]) -> None:
         super().__init__(f"nothing was drained: also held now: {', '.join(sorted(ids))}")
+
+
+def _seconds(retry_after_s: float | None) -> str:
+    return "" if retry_after_s is None else f" Retry after {math.ceil(retry_after_s)} s."
+
+
+def _facts(evicted: Evicted, retry_after_s: float | None) -> list[dict[str, object]]:
+    return [
+        {
+            "workload": evicted.spec_name,
+            "workload_id": evicted.workload_id,
+            "reason": evicted.reason,
+            "retry_after_s": retry_after_s,
+        }
+    ]
+
+
+class LeaseEvicted(LeaseError):
+    """The daemon stopped the workload of this lease, and the lease ended with it."""
+
+    code: ClassVar[str] = "lease_evicted"
+
+    def __init__(self, evicted: Evicted, now_ns: int) -> None:
+        self.evicted = evicted
+        self.retry_after_s = evicted.retry_after_s(now_ns)
+        super().__init__(
+            f"{evicted.describe()}, which ended lease {evicted.lease_id}. "
+            f"Do not start it again right away.{_seconds(self.retry_after_s)}"
+        )
+
+    def details(self) -> list[dict[str, object]]:
+        return _facts(self.evicted, self.retry_after_s)
+
+
+class RecentlyEvicted(OrchestratorError):
+    """It was evicted a moment ago and would now evict others in turn; nothing was stopped."""
+
+    code: ClassVar[str] = "recently_evicted"
+
+    def __init__(self, evicted: Evicted, victims: Iterable[str], now_ns: int) -> None:
+        self.evicted = evicted
+        self.retry_after_s = evicted.retry_after_s(now_ns)
+        super().__init__(
+            f"{evicted.describe()}. Until its cooldown ends it starts only if it fits, and now it "
+            f"would stop {', '.join(sorted(victims))}.{_seconds(self.retry_after_s)}"
+        )
+
+    def details(self) -> list[dict[str, object]]:
+        return _facts(self.evicted, self.retry_after_s)
 
 
 class EvictionNotApproved(OrchestratorError):
