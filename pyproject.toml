@@ -98,6 +98,7 @@ include = [
     "/LICENSE",
     "/NOTICE",
     "/README.md",
+    "/RELEASING.md",
     "/SCOPE.md",
     "/SECURITY.md",
     "/llms.txt",

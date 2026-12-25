@@ -13,6 +13,9 @@ artifacts go to a temporary directory unless ``--out-dir`` keeps them.
 4. The wheel is installed into a new virtual environment outside the checkout, where
    ``ballast --version`` and ``ballast mcp config`` must work.
 
+``--dist DIR`` checks the artifacts in ``DIR`` instead of building any. ``--tag TAG`` only checks
+that ``TAG`` names this version and that the README tells how to install it from PyPI.
+
 Exits 0 if everything holds, 1 if a check fails, 2 on usage or tool errors.
 """
 
@@ -75,6 +78,9 @@ _FORBIDDEN_NAMES = re.compile(
     r"|id_(rsa|dsa|ecdsa|ed25519)(\..+)?|auth\.json|credentials(\..+)?|settings\.local\.json"
     r"|.+\.(pyc|pyo|pem|key|p12|pfx|db|db-wal|db-shm|sqlite3?|log|swp|orig|rej)"
 )
+PYPI_INSTALL = 'uv tool install "ballastd[links]"'
+_INSTALL_TEXTS = ("README.md", "docs/SETUP.md", "llms.txt")
+_NOT_ON_PYPI = re.compile(r"(\bnot|n[\'\u2019]t)\s+(yet\s+)?on\s+PyPI", re.IGNORECASE)
 _MARKDOWN_LINK = re.compile(r"\]\(\s*<?([^)\s>]+)")
 
 
@@ -276,12 +282,28 @@ def single_artifact(directory: Path, pattern: str) -> Path:
     return found[0]
 
 
-def check_release(out_dir: Path, work: Path) -> list[str]:
-    """Build into ``out_dir`` and run every check; returns the problems found."""
+def check_tag(tag: str, version: str, texts: Mapping[str, str]) -> list[str]:
+    """Check that a release for PyPI is tagged with its version and its texts name PyPI."""
+    problems = []
+    if tag != f"v{version}":
+        problems.append(f"tag: {tag!r} is not 'v{version}'")
+    if PYPI_INSTALL not in texts["README.md"]:
+        problems.append(f"README.md: {PYPI_INSTALL} is missing")
+    problems += [
+        f"{name}: says that ballastd is not on PyPI"
+        for name, text in texts.items()
+        if _NOT_ON_PYPI.search(text)
+    ]
+    return problems
+
+
+def check_release(out_dir: Path, work: Path, *, build: bool = True) -> list[str]:
+    """Build into ``out_dir``, unless told not to, and run every check; returns the problems."""
     project = read_project(REPO_ROOT)
     tracked = git_tracked_names()
     package_files = [n.removeprefix("src/") for n in tracked if n.startswith(PACKAGE_ROOT)]
-    run(["uv", "build", "--out-dir", str(out_dir)], cwd=REPO_ROOT)
+    if build:
+        run(["uv", "build", "--out-dir", str(out_dir)], cwd=REPO_ROOT)
     prefix = f"{project['name']}-{project['version']}"
     wheel = single_artifact(out_dir, f"{prefix}-*.whl")
     sdist = single_artifact(out_dir, f"{prefix}.tar.gz")
@@ -299,24 +321,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Build and verify the release artifacts. Never uploads."
     )
     parser.add_argument("--out-dir", type=Path, help="keep the artifacts here (must be empty)")
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument("--dist", type=Path, help="check the artifacts in here, build none")
+    only.add_argument("--tag", help="only check that this tag is right for a release on PyPI")
     args = parser.parse_args(argv)
+    if args.tag is not None:
+        texts = {name: (REPO_ROOT / name).read_text("utf-8") for name in _INSTALL_TEXTS}
+        return report(check_tag(args.tag, read_project(REPO_ROOT)["version"], texts))
     with tempfile.TemporaryDirectory(prefix="ballastd-release-") as scratch:
         work = Path(scratch).resolve()
         out_dir = work / "dist" if args.out_dir is None else args.out_dir.resolve()
-        if out_dir.is_dir() and any(out_dir.iterdir()):
+        if args.dist is not None:
+            out_dir = args.dist.resolve()
+        elif out_dir.is_dir() and any(out_dir.iterdir()):
             print(f"release check error: {out_dir} is not empty", file=sys.stderr)
             return 2
         try:
-            problems = check_release(out_dir, work)
+            problems = check_release(out_dir, work, build=args.dist is None)
         except (OSError, ToolError, tarfile.TarError, zipfile.BadZipFile) as exc:
             print(f"release check error: {exc}", file=sys.stderr)
             return 2
+    return report(problems)
+
+
+def report(problems: Sequence[str]) -> int:
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
         print(f"release check failed: {len(problems)} problem(s)", file=sys.stderr)
         return 1
-    print("release check ok: metadata, contents and clean install verified; nothing uploaded")
+    print("release check ok; nothing uploaded")
     return 0
 
 
