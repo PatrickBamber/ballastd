@@ -186,7 +186,9 @@ class Daemon:
 
 
 @contextmanager
-def daemon(more: Callable[[Path], str] = lambda _: "") -> Iterator[Daemon]:
+def daemon(
+    more: Callable[[Path], str] = lambda _: "", properties: Sequence[str] = ()
+) -> Iterator[Daemon]:
     with tempfile.TemporaryDirectory(prefix="ballastd-benchmark-") as folder:
         work = Path(folder)
         (work / "ballastd.toml").write_text(config(work) + more(work))
@@ -203,6 +205,7 @@ def daemon(more: Callable[[Path], str] = lambda _: "") -> Iterator[Daemon]:
                 *("-p", "Delegate=yes", "-p", "DelegateSubgroup=supervisor"),
                 *("-p", "KillMode=process", "-p", "Restart=always", "-p", "RestartSec=100ms"),
                 *("-p", "StartLimitIntervalSec=0", "-p", "NoNewPrivileges=yes"),
+                *(part for each in properties for part in ("-p", each)),
                 *(sys.executable, "-m", "ballastd", "serve"),
                 *("--config", str(work / "ballastd.toml")),
             ]
