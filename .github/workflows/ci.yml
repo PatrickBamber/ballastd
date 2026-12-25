@@ -87,7 +87,7 @@ jobs:
 
       - name: Smoke test, installed and run as on a real Mac
         if: success() || failure()
-        run: /bin/bash scripts/mac_smoke.sh
+        run: /bin/bash scripts/mac_smoke.sh --python "$(uv python find)"
 
   formal:
     name: TLA+ Model Check (TLC)
