@@ -35,6 +35,17 @@
     {"id": "G5", "metric": "swap.swap_shown", "op": ">=", "limit": 1, "claim": "`GET /status` says that swap is in use"},
     {"id": "W1", "metric": "warning.too-much.plan_warns", "op": ">=", "limit": 1, "claim": "`ballast plan` warns if less memory will be free than `--gpu-memory-utilization` asks for"},
     {"id": "W2", "metric": "warning.enough.plan_warns", "op": "<=", "limit": 0, "claim": "It does not warn if enough will be free"},
-    {"id": "W3", "metric": "warning.too-much.acquire_warns", "op": ">=", "limit": 1, "claim": "`ballast lease acquire` gives the same warning"}
+    {"id": "W3", "metric": "warning.too-much.acquire_warns", "op": ">=", "limit": 1, "claim": "`ballast lease acquire` gives the same warning"},
+    {"id": "T1", "metric": "adaptive.controller.ratio", "op": "<=", "limit": 0.9, "claim": "The feedback controller costs at least 10% less than the best fixed arm"},
+    {"id": "T2", "metric": "adaptive.controller.high", "op": "<=", "limit": 1.0, "claim": "The 95% interval of that ratio stays at or below 1"},
+    {"id": "T3", "metric": "adaptive.learner.ratio", "op": "<=", "limit": 0.9, "claim": "The online learner costs at least 10% less than the better of the controller and the best fixed arm"},
+    {"id": "T4", "metric": "adaptive.learner.high", "op": "<=", "limit": 1.0, "claim": "The 95% interval of that ratio stays at or below 1"},
+    {"id": "T5", "metric": "adaptive.advisor.ratio", "op": "<=", "limit": 0.9, "claim": "Settings proposed by the local model cost at least 10% less than the best fixed arm"},
+    {"id": "T6", "metric": "adaptive.advisor.high", "op": "<=", "limit": 1.0, "claim": "The 95% interval of that ratio stays at or below 1"},
+    {"id": "T7", "metric": "adaptive.controller.ooms_more_per_day", "op": "<=", "limit": 0, "claim": "The controller: no more kills for lack of memory than the arm it is compared with"},
+    {"id": "T8", "metric": "adaptive.learner.ooms_more_per_day", "op": "<=", "limit": 0, "claim": "The learner: no more kills for lack of memory than the arm it is compared with"},
+    {"id": "T9", "metric": "adaptive.advisor.ooms_more_per_day", "op": "<=", "limit": 0, "claim": "The advisor's settings: no more kills for lack of memory than the arm it is compared with"},
+    {"id": "T10", "metric": "adaptive.learner.decision_us_max", "op": "<=", "limit": 1000, "claim": "The learner decides within 1 ms, as the highest mean of any run"},
+    {"id": "T11", "metric": "adaptive.learner.state_bytes_max", "op": "<=", "limit": 16384, "claim": "The learner keeps at most 16 KiB"}
   ]
 }
