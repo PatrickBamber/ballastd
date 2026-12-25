@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ballastd-coord"
+dynamic = ["version"]
+description = "Opt-in priorities, memory checks and quiet benchmarks for heavy jobs on one computer. Works with or without ballastd."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+authors = [{ name = "ballastd contributors" }]
+keywords = ["agents", "benchmark", "cgroup", "local-ai", "nice", "priority"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Systems Administration",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/PatrickBamber/ballastd"
+Issues = "https://github.com/PatrickBamber/ballastd/issues"
+
+[project.scripts]
+bcoord = "ballastd_coord.cli:main"
+
+[tool.hatch.version]
+path = "src/ballastd_coord/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ballastd_coord"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+filterwarnings = ["error"]
+
+[tool.mypy]
+python_version = "3.11"
+platform = "linux"
+strict = true
+warn_unreachable = true
+files = ["src", "tests"]
