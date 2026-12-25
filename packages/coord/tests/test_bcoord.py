@@ -146,6 +146,14 @@ value. After an ID of 16 bytes and 18 numbers, ``rusage_info_v3`` has the time o
 came before does not count, as ``bcoord`` itself runs in the same process first."""
 
 
+def outside() -> str:
+    """The level without ``bcoord``. On the Macs of GitHub that is ``utility`` already."""
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", LEVEL], capture_output=True, text=True, timeout=60, check=True
+    )
+    return done.stdout.split()[0]
+
+
 @pytest.mark.skipif(not MAC, reason="quality of service is of macOS")
 def test_on_macos_a_batch_job_and_what_it_starts_get_the_level_that_is_set(home: Home) -> None:
     nested = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {LEVEL!r}])"
@@ -154,11 +162,10 @@ def test_on_macos_a_batch_job_and_what_it_starts_get_the_level_that_is_set(home:
         return home.run("run", *options, *python(nested)).stdout.split()
 
     assert level() == ["utility", "19"]
-    plain = level("--class", "latency")
-    assert plain == level("--class", "benchmark")
-    assert plain[0] not in ("utility", "background")
-    assert plain[1] == str(os.nice(0))
-    for name, wanted in (("background", "background"), ("nice", plain[0]), ("utility", "utility")):
+    plain = outside()
+    for kind in ("latency", "benchmark"):
+        assert level("--class", kind) == [plain, str(os.nice(0))]
+    for name, wanted in (("background", "background"), ("nice", plain), ("utility", "utility")):
         assert home.run("config", "set", "macos.batch", name).returncode == 0
         assert level() == [wanted, "19"]
 
@@ -171,9 +178,7 @@ def test_on_macos_a_latency_job_leaves_the_background_but_not_utility_around_it(
     home.run("config", "set", "macos.batch", outer)
     inner = [*BCOORD, "run", "--class", "latency", *python(LEVEL)]
     found = home.run("run", *python(f"import subprocess; subprocess.run({inner!r})"))
-    level = found.stdout.split()[0]
-    assert level != "background"
-    assert (level == "utility") is stays
+    assert found.stdout.split()[0] == (outer if stays else outside())
 
 
 @pytest.mark.skipif(not MAC, reason="the limiter is for macOS")
