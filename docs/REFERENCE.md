@@ -154,8 +154,8 @@ exit or SIGINT/SIGTERM. CMD's exit status is forwarded. Without CMD it is held u
 signalled.
 
 - A reservation counts against headroom for plans, leases and other reservations. It can
-  evict lower-priority evictable workloads (verified), never `evictable = false` ones or the
-  safety floor.
+  evict evictable workloads of priority 0 or lower (verified), as a reservation counts as
+  priority 0. It never evicts `evictable = false` ones or takes the safety floor.
 - It survives daemon restarts and expires after its TTL unless renewed.
 - On Linux with a systemd user manager, CMD runs in its own transient scope and the
   reservation is *attributed* to it: only what CMD does not use yet stays held, so its memory
@@ -234,6 +234,23 @@ interval_s = 2.0                   # defaults: 2.0 / 2.0, status 200..299
 timeout_s = 2.0
 ```
 
+## Which workloads are stopped
+
+Each profile has a `priority` in `[policies.NAME]` (-1000 to 1000, default 0). To make room,
+ballastd stops running workloads by these rules:
+
+- A workload never stops one of a strictly higher priority.
+- The lowest priority goes first. Of equal priority, the one unused longest goes first.
+- `evictable = false` pins a workload: it is not stopped, even for a higher priority.
+- A reservation has no priority of its own. It counts as priority 0, the default.
+- A running workload whose profile is no longer in the configuration counts as priority 0 too.
+
+If there is not enough room without stopping a higher priority, the request fails with
+`insufficient_memory` and nothing is stopped. The message and `ballast plan` name the running
+workloads that were left alone for their priority. It fails at once, unless another workload in that pool is
+just starting or stopping: then it waits for the outcome, up to `admission_timeout_s`. This is about making room only: `ballast optimise`, `drain` and a stop by the
+operator do not compare priorities.
+
 ## After an eviction
 
 ballastd is not in the path of a request, so a client in the middle of an answer only sees the
@@ -254,7 +271,8 @@ finished. What happened is told elsewhere:
 **Cooldown.** From the start of its eviction until 60 seconds after it has stopped, a workload starts only if
 it fits without evicting another one. Otherwise `POST /leases` answers 409 `recently_evicted`, also with
 `approved_victims`, and the plan says so. A running instance of a profile with a `placement_group` can still
-be reused, and the plan names it (`reusable`). Two agents thus cannot go on stopping each other's model. The
+be reused, and the plan names it (`reusable`). If only workloads of a higher priority are in the way, the
+answer is `insufficient_memory` without a time, as waiting for the cooldown does not help. Two agents thus cannot go on stopping each other's model. The
 time doubles with each eviction within an hour of the one before, up to 15 minutes. Instances that stop at the
 same time count as one. To start it sooner, stop the other workload yourself. `eviction_cooldown_s` in
 `[daemon]` changes the time, and `0.0` turns it off. The daemon forgets evictions when it restarts.

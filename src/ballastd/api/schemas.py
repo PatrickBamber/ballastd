@@ -184,7 +184,8 @@ class ReserveRequest(StrictModel):
     ttl_s: ReservationTtl = DEFAULT_RESERVATION_TTL_S
     label: ReservationLabel | None = None
     evict: StrictBool = True
-    """Stop lower-priority evictable workloads if the pool is short (never pinned ones)."""
+    """Stop evictable workloads of priority 0 or lower if the pool is short (never pinned
+    ones)."""
     cgroup: CgroupPath | None = None
     """The cgroup v2 scope whose processes use this memory (at most one of ``cgroup``
     and ``pid``). The reservation then owes only what that scope does not use yet;

@@ -218,6 +218,9 @@ All must pass with zero warnings before committing. Verification runbook:
 - What became of an ended lease is told only to its owner (`Evicted.owner`, never shown), and never while the store is inconsistent.
 - `evicted_for` (`Cause`) holds only ids that `GET /status` shows anyway: never an owner, a label or a lease ID, and nothing for a stop
   that nobody asked for.
+- Incoming work never evicts a workload of a strictly higher priority; equal priority may be evicted, longest
+  unused first, and a reservation counts as priority 0. Those left alone are in `EvictionPlan.outranked`, never in
+  `reasons`: the engine waits for `reasons` to pass, and this has to be refused at once.
 - `approved_victims` is checked against the plan in the same synchronous step that begins
   the eviction; another victim means `eviction_not_approved` (409) and nothing is stopped.
 - `drain_all(approved=...)` compares the ids after the admissions under way have settled and new ones are

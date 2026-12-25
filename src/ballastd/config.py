@@ -122,7 +122,8 @@ class DaemonOptions(StrictModel):
 
 class WorkloadPolicyConfig(StrictModel):
     priority: Annotated[int, Strict(), Field(ge=-1000, le=1000)] = 0
-    """Lower priorities are evicted first."""
+    """Lower priorities are evicted first. A workload never evicts one of a strictly higher
+    priority; a reservation counts as priority 0."""
     evictable: StrictBool = True
     reclaim_idle: StrictBool = True
     """``ballast optimise`` offers to stop it while it is idle, although somebody holds its
