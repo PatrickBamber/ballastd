@@ -197,14 +197,15 @@ def test_a_benchmark_gets_quiet_and_the_others_go_on_afterwards(home: Home) -> N
     )
     batch = home.start("run", "--label", "tests", *python(loop))
     until(in_state(home, "tests", "running"))
-    bench = home.start(
-        "run", "--class", "benchmark", "--label", "bench", *python("import time; time.sleep(4)")
-    )
+    seen = home.root / "seen"
+    quiet = f"import os, time\nwhile not os.path.exists({str(seen)!r}): time.sleep(0.05)"
+    bench = home.start("run", "--class", "benchmark", "--label", "bench", *python(quiet))
     until(in_state(home, "bench", "running"))
     assert home.jobs()["tests"]["state"] == "paused"
     late = home.start("run", "--label", "late", *python("print('ran')"))
     until(in_state(home, "late", "waiting"))
     assert "bench" in home.jobs()["late"]["why"]
+    seen.touch()
     assert bench.wait(30) == 0
     assert late.communicate(timeout=30)[0] == "ran\n"
     until(in_state(home, "tests", "running"))
@@ -331,22 +332,26 @@ def test_status_in_plain_words(home: Home) -> None:
 def test_a_checkpoint_that_is_ended_does_not_leave_its_job_paused(
     home: Home, number: signal.Signals
 ) -> None:
+    mark = home.root / "end it"
     code = (
-        "import subprocess, sys, time\n"
+        "import os, subprocess, sys, time\n"
         "code = 0\n"
         "while code == 0:\n"
         "    p = subprocess.Popen([sys.executable, '-m', 'ballastd_coord', 'checkpoint'])\n"
-        "    time.sleep(1)\n"
-        f"    p.send_signal({int(number)})\n"
+        f"    while p.poll() is None and not os.path.exists({str(mark)!r}): time.sleep(0.05)\n"
+        f"    if p.poll() is None: p.send_signal({int(number)})\n"
         "    code = p.wait()\n"
-        "time.sleep(20)\n"
+        "time.sleep(30)\n"
     )
     home.start("run", "--label", "tests", *python(code))
     until(in_state(home, "tests", "running"))
     home.start(
-        "run", "--class", "benchmark", "--label", "late", *python("import time; time.sleep(9)")
+        "run", "--class", "benchmark", "--label", "late", *python("import time; time.sleep(30)")
     )
     until(in_state(home, "tests", "paused"))
+    until(in_state(home, "late", "running"))
+    assert home.jobs()["tests"]["state"] == "paused"
+    mark.touch()
     until(in_state(home, "tests", "running"))
     assert home.jobs()["late"]["state"] == "running"
 
