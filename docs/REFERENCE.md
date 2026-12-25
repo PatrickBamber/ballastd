@@ -187,8 +187,10 @@ signalled.
 ### Jobs give way
 
 A command under `ballast reserve SIZE -- CMD` has a low processor priority, and it waits for its memory instead of having a
-workload stopped. In a [trial](decisions/0011-jobs-give-way.md) that cost no throughput and halved the delay of a
-task that has to answer quickly. Nothing is capped: alone on the machine, a job gets the whole processor.
+workload stopped. In a [trial](decisions/0011-jobs-give-way.md) on Linux that cost no throughput and halved the delay of a
+task that has to answer quickly. On Linux nothing is capped: alone on the machine, a job gets the
+whole processor. On a Mac the default protects other work best, but a job does only a fifth of its work or less, also on an idle Mac
+(see `macos_background`).
 
 ```toml
 [jobs]
