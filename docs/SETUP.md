@@ -61,7 +61,7 @@ Daemon and GPU verified on Windows 11 with a Radeon RX 9070 XT.
 3. Open `http://127.0.0.1:7433/ui`.
 
 Your card gets its own pool, `gpu0-vram`, next to `ram`. Workloads end when the daemon stops.
-`ballast service` for Windows is new in 0.5.2; if it does not work for you, run
+If `ballast service` does not work for you on Windows, run
 `ballast serve --config "$HOME\.config\ballastd\ballastd.toml"` in a window instead.
 
 ### Windows with an NVIDIA card

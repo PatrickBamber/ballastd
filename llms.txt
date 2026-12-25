@@ -35,6 +35,6 @@ The CLI finds a local daemon without flags: `[api]` of `~/.config/ballastd/balla
 - [docs/REFERENCE.md](docs/REFERENCE.md): memory accounting, platform notes, configuration, CLI and API details
 - [docs/PLUGINS.md](docs/PLUGINS.md): Claude Code, Codex and ChatGPT plugins (local installation)
 - [docs/verify-ballastd.md](docs/verify-ballastd.md): behavior-first E2E verification runbook
-- [SCOPE.md](SCOPE.md): v0.5.3 scope and non-goals
+- [SCOPE.md](SCOPE.md): v0.6.0 scope and non-goals
 - [README.md](README.md): overview
 - [formal/README.md](formal/README.md): TLA+ model of the charge ledger and recovery
