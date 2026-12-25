@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,7 @@ from ballastd.orchestrator.engine import Orchestrator
 from ballastd.orchestrator.psi_guard import ThrashGuard
 from ballastd.orchestrator.quickwatch import CALM_S, QUICK_S, QuickWatch
 from ballastd.orchestrator.sweep import ProbeSweepSource, SweepReading
+from ballastd.store import StateStore
 from tests.helpers import UMA
 from tests.test_orchestrator_harness import (
     GIB,
@@ -51,18 +52,24 @@ class Server:
 
 
 @pytest.fixture
+def store(tmp_path: Path) -> Iterator[StateStore]:
+    with make_store(tmp_path) as opened:
+        yield opened
+
+
+@pytest.fixture
 def host() -> SimHost:
     return SimHost(UMA, usage={"llm": {"gpu0": 4 * GIB}})
 
 
-def watched(host: SimHost, tmp_path: Path, clock: ManualClock) -> Orchestrator:
+def watched(host: SimHost, store: StateStore, clock: ManualClock) -> Orchestrator:
     llm = spec("llm", {"gpu0": 8 * GIB}, metrics=SOURCE)
-    return make_orchestrator(host, make_store(tmp_path), [llm], clock=clock)
+    return make_orchestrator(host, store, [llm], clock=clock)
 
 
-def test_a_short_peak_is_seen_and_no_decision_changes(host: SimHost, tmp_path: Path) -> None:
+def test_a_short_peak_is_seen_and_no_decision_changes(host: SimHost, store: StateStore) -> None:
     clock, sensor, server = ManualClock(), Sensor(), Server()
-    orch = watched(host, tmp_path, clock)
+    orch = watched(host, store, clock)
     watch = QuickWatch(orch, CacheWatch(orch.store, longest_gap_s=60), server.read, sensor)
 
     async def scenario() -> None:
@@ -86,9 +93,9 @@ def test_a_short_peak_is_seen_and_no_decision_changes(host: SimHost, tmp_path: P
     asyncio.run(scenario())
 
 
-def test_an_idle_server_is_asked_every_two_seconds_only(host: SimHost, tmp_path: Path) -> None:
+def test_an_idle_server_is_asked_every_two_seconds_only(host: SimHost, store: StateStore) -> None:
     clock, sensor, server = ManualClock(), Sensor(), Server()
-    orch = watched(host, tmp_path, clock)
+    orch = watched(host, store, clock)
     watch = QuickWatch(orch, CacheWatch(orch.store, longest_gap_s=60), server.read, sensor)
 
     async def scenario() -> None:
@@ -109,12 +116,12 @@ def test_an_idle_server_is_asked_every_two_seconds_only(host: SimHost, tmp_path:
     asyncio.run(scenario())
 
 
-def test_starts_at_the_same_moment_do_not_fail_each_other(tmp_path: Path) -> None:
+def test_starts_at_the_same_moment_do_not_fail_each_other(store: StateStore) -> None:
     names = ["a", "b", "c", "d"]
     host = SimHost(UMA, usage={name: {"host": GIB} for name in names})
     specs = [spec(name, {"host": 4 * GIB}) for name in names]
     guard = ThrashGuard(host.probe, host.probe, fail_closed=False)
-    orch = make_orchestrator(host, make_store(tmp_path), specs, guard=guard)
+    orch = make_orchestrator(host, store, specs, guard=guard)
     real = ProbeSweepSource(UMA, host.probe, host.probe)
     missed: list[str] = []
 
@@ -137,9 +144,9 @@ def test_starts_at_the_same_moment_do_not_fail_each_other(tmp_path: Path) -> Non
     asyncio.run(scenario())
 
 
-def test_a_figure_that_was_asked_for_and_is_missing_still_fails(tmp_path: Path) -> None:
+def test_a_figure_that_was_asked_for_and_is_missing_still_fails(store: StateStore) -> None:
     host = SimHost(UMA)
-    orch = make_orchestrator(host, make_store(tmp_path), [spec("a", {"host": GIB})])
+    orch = make_orchestrator(host, store, [spec("a", {"host": GIB})])
 
     class Forgetful:
         def read(self, *_: Any) -> SweepReading:
