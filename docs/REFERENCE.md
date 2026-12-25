@@ -323,6 +323,29 @@ against simulated Windows calls.
 - RAM comes from `GlobalMemoryStatusEx`. VRAM of AMD, NVIDIA and Intel cards comes from the
   registry and performance counters, in total and per process. Integrated GPUs get no VRAM
   pool. If the use of two cards cannot be told apart, nothing is admitted.
+
+### Tested with an AMD card
+
+Measured with 0.6.2 on a Radeon RX 9070 XT, with llama.cpp (Vulkan) and a 4B model, on
+25 December 2026.
+
+| What | Result |
+| --- | --- |
+| Memory of the card | Within 42 MiB of what Windows shows; that figure itself moved by up to 65 MiB between two readings |
+| Memory of the model's process | Equal to the `Local Usage` counter of Windows, 4845 MiB |
+| Start and release, 5 times | Ready in 5.3 to 6.1 s, released in 1.7 to 2.1 s, process gone each time |
+| Two models that don't fit together, 9 switches | 5.6 to 6.3 s until the new one is ready, no errors |
+| Daemon killed with a model loaded | Model gone after 1.1 s, nothing left after a restart |
+
+What doesn't work yet:
+
+- **Auto Optimise can't judge llama-server or Ollama.** Their use is "not known", so it never
+  stops them. There is no `kind` for the metrics of llama-server; `kind = "vllm"` doesn't read them.
+- **Two workloads on one port.** On any system, a readiness probe accepts whichever server answers
+  its address. If another program or a second copy already serves that port, a start counts as ready
+  too early. Give each profile a port of its own, and share one copy through `placement_group`.
+- A second lease on a running profile without a `placement_group` starts a new copy. If only one
+  fits, that evicts the running one and loads the model again.
 - Commands are argument lists, so `.bat` and `.cmd` files are refused. Name the real program.
 - Workloads get a small set of Windows variables plus the profile's `env`, never the tokens.
 - Not available: Docker workloads, the `demo` driver, `calibrate`, Unix sockets and the PSI
