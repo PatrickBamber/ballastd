@@ -11,6 +11,7 @@ memory pools. CLI: `ballast`. Python ≥ 3.11, Apache-2.0.
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 .venv/bin/mypy src tests             # strict
 python3 scripts/check_hygiene.py     # tracked-file OSS hygiene scan
+python3 scripts/check_benchmarks.py  # docs/benchmarks: summaries only, no raw data or names; --data DIR --this-machine before a push
 python3 scripts/check_release_package.py   # build wheel + sdist, inspect, install in a clean venv; never uploads
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--env-file F]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
@@ -84,7 +85,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/drm_fdinfo.py`, `probes/amd_smi.py` | amdgpu clients from `/proc/<pid>/fdinfo`; `amd-smi process\|list --json` fallback (fixture-verified only, no real AMD hardware yet) |
 | `transientscope.py` | `systemd-run --user --scope` for `ballast reserve -- CMD` |
 | `readiness.py` | `[workloads.readiness]` probes (loopback HTTP GET / TCP connect, validated at load); STARTING -> RUNNING only once it passes |
-| `__init__.py` | `__version__`, the only place the version is set (`pyproject.toml` reads it; the plugin manifests must equal it) |
+| `__init__.py` | `__version__`, the only place the version is set (`pyproject.toml` reads it; `X.Y.Z.devN` between releases; the plugin manifests must equal it, as `X.Y.Z-dev.N`) |
 | `audit.py` | `ballastd.audit` INFO decision log: one `event=... key=value` line per admission/eviction/lease/reservation/workload transition/drain |
 | `clientconf.py` | Client endpoint/token resolution: flags → `BALLAST_*` env → role token env → `~/.config/ballastd/ballastd.{toml,env}` → default |
 
@@ -247,6 +248,7 @@ All must pass with zero warnings before committing. Verification runbook:
   `vm_stat` inactive and purgeable pages overlap: use the larger, never both. `ps` gets one `-o` per column (BSD ps reads `-o pid=,rss=` as one column).
   `MacosProcessDriver` stores the launch record before it releases the helper to exec argv.
 - Tests never touch host services: use `fake`/`demo` drivers, temp dirs, loopback, marker-tagged children.
+- Raw benchmark data never enters this repository (`docs/benchmarks/METHODOLOGY.md`); a rule is committed before its suite runs, and never changed after.
 - No personal paths, LAN/VPN IPs, secrets or org names in tracked files.
 - `cgroup_parent = "auto"` is resolved (and the subtree prepared) before the runtime
   starts; the runtime refuses an unresolved `auto` (`concrete_cgroup_parent`).

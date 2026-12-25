@@ -25,9 +25,10 @@ BLOCKED_TERM_HASHES: frozenset[str] = frozenset(
         "3a4ffb06fbb754533c5df319881a6286a21d793e75a22228679930281f4a9eae",
         "725a174d79dac1a3b0c6973663efa8837c992380adc7ff192c7467921ae15031",
         "820131ad60d8213c3c6059b4933f7abbfd17e0afdea549618c8d6f845d6d6cfd",
+        "99ab4b8e97eba734f43b456b9288326fba3567095a5d88ed29a697e9d17ce7f4",
     }
 )
-_BLOCKED_SUBSTRING_LENGTHS: tuple[int, ...] = (8, 13, 20)
+_BLOCKED_SUBSTRING_LENGTHS: tuple[int, ...] = (8, 12, 13, 20)
 
 # Private LAN (RFC 1918), Tailscale/CGNAT (RFC 6598), and link-local (RFC 3927) IPv4 networks.
 _DISALLOWED_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
