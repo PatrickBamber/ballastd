@@ -297,7 +297,12 @@ from Linux:
 
 `driver = "fake"` admits and tracks leases without launching anything. Verified on real
 hardware: the launchd service and the `process` driver on a MacBook Pro (M2 Pro) with macOS
-27.2.1. CI covers the macOS code with canned `sysctl`/`vm_stat` output.
+27.2.1. CI runs the test suite and `scripts/mac_smoke.sh` on GitHub's `macos-latest` (Apple Silicon)
+with Python 3.12 and 3.14. Those are virtual machines: they do not test Metal memory of real models.
+
+`scripts/mac_smoke.sh` checks an installation on a Mac in a temporary directory: command line, daemon,
+a small real process, dashboard, tray and a clean end. `--pypi` tests the released package instead of
+the checkout. It installs nothing for the system.
 
 ## Windows
 
