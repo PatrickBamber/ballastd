@@ -714,7 +714,7 @@ class Orchestrator:
             if verifying is not None:
                 targets[verifying[0]] = verifying[1]
             reading = await asyncio.to_thread(self._sweeper.read, targets, self._attributed())
-            sweep = self._apply_reading(reading, observed_at)
+            sweep = self._apply_reading(reading, observed_at, targets.keys())
             self._last_sweep_at = wall
         self.expire_reservations()
         return sweep
@@ -734,7 +734,11 @@ class Orchestrator:
                 targets[entry.workload_id] = None if lease is None else lease.process
         return targets
 
-    def _apply_reading(self, reading: SweepReading, observed_at: int) -> ProbeSweep:
+    def _apply_reading(
+        self, reading: SweepReading, observed_at: int, asked: Collection[str]
+    ) -> ProbeSweep:
+        """``asked``: the workloads that ``reading`` was to measure. One that was launched
+        since has no figure in it, which is no failure: it owes its full charge."""
         topology = self._ledger.topology
         with self._critical():
             usage: dict[str, dict[str, int]] = {}
@@ -745,7 +749,9 @@ class Orchestrator:
                 raw = reading.usage.get(entry.workload_id)
                 if raw is None:
                     # Absence of a reading is not evidence of zero usage.
-                    raise ProbeError(f"probe sweep has no usage for {entry.workload_id}")
+                    if entry.workload_id in asked:
+                        raise ProbeError(f"probe sweep has no usage for {entry.workload_id}")
+                    raw = {}
                 if entry.state is _S.STARTING and reading.file_pages_in_usage:
                     raw = {}
                 usage[entry.workload_id], unattributed[entry.workload_id] = attribute_usage(
