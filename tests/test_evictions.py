@@ -504,7 +504,10 @@ def test_run_notices_an_eviction_within_ten_seconds(idle_ttl_s: float | None, ev
 
 @pytest.fixture
 def daemon_url(tmp_path: Path) -> Iterator[str]:
-    app = create_app(ServerSettings(config=make_config(tmp_path), driver="fake"))
+    config = make_config(tmp_path)
+    policies = {name: rule for name, rule in config.policies.items() if name != "small"}
+    config = config.model_copy(update={"policies": policies})
+    app = create_app(ServerSettings(config=config, driver="fake"))
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()

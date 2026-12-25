@@ -1541,8 +1541,8 @@ const actions = {
       const approved = await confirmAction({
         title: "Reserve and stop workloads if needed?",
         text:
-          `If ${gib(body.bytes)} are not free, the daemon stops lower-priority workloads, ` +
-          "whoever holds them.",
+          `If ${gib(body.bytes)} are not free, the daemon stops workloads of priority 0 or ` +
+          "lower, whoever holds them.",
         groups: [
           {
             tone: "keep",

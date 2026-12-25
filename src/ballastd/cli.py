@@ -1584,7 +1584,7 @@ def _reservation_docker(
 @click.option(
     "--no-evict",
     is_flag=True,
-    help="Fail instead of evicting lower-priority evictable workloads.",
+    help="Fail instead of evicting evictable workloads of priority 0 or lower.",
 )
 @click.option(
     "--cgroup",

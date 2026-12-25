@@ -89,7 +89,8 @@ set. Say so and run `doctor`. When `psi.thrashing` is true, do not start work.
    the model was stopped to free memory for other work. Do not start it again at once, and do
    not stop the other one: tell the user which it was (`evicted_for`), and wait `retry_after_s` from `details`, or from the
    `endings` of `get_status`. Until then `acquire_lease` fails with `recently_evicted` unless the
-   model fits without stopping anything.
+   model fits without stopping anything. If it says `insufficient_memory` and names workloads of a
+   higher priority, the wait does not help: tell the user.
 
 ## Reserve memory for an external job
 
@@ -110,8 +111,8 @@ For a job that something else starts:
    {"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "claude-task-1", "label": "render", "ttl_s": 900, "evict": false}}
    ```
 
-   `evict` defaults to true, which may stop evictable workloads of lower
-   priority. Pass false unless the user accepts that. If the job already runs on
+   `evict` defaults to true, which may stop evictable workloads of priority 0
+   or lower. Pass false unless the user accepts that. If the job already runs on
    the daemon's host, pass its `pid` or `cgroup`, so that memory it already uses
    is not held twice.
 2. Renew before `ttl_s` runs out (300 seconds if omitted):

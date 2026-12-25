@@ -314,10 +314,10 @@ class TestLedger:
             VictimInfo("dear", priority=5),
             VictimInfo("pinned", priority=-10, evictable=False),
         ]
-        plan = plan_reservation(ledger, "unified", 60 * GIB, candidates)
+        plan = plan_reservation(ledger, "unified", 60 * GIB, candidates, priority=5)
         assert plan.feasible
         assert plan.victims == ("cheap",)
-        too_big = plan_reservation(ledger, "unified", 100 * GIB, candidates)
+        too_big = plan_reservation(ledger, "unified", 100 * GIB, candidates, priority=5)
         assert not too_big.feasible  # the pinned workload is never evicted
         assert set(too_big.victims) == {"cheap", "dear"}
 
@@ -508,16 +508,20 @@ POLICIES = {
 }
 
 
-def _uma_orch(store: StateStore, clock: ManualClock | None = None) -> tuple[SimHost, Orchestrator]:
+def _uma_orch(
+    store: StateStore,
+    clock: ManualClock | None = None,
+    policies: dict[str, WorkloadPolicy] = POLICIES,
+) -> tuple[SimHost, Orchestrator]:
     host = SimHost(SIM_UMA)  # 64 GiB, floor 4 GiB
     for name, gib in (("small", 20), ("big", 30), ("pinned", 10)):
         host.usage[name] = {"host": gib * GIB}
-    return host, make_orchestrator(host, store, SPECS, policies=POLICIES, clock=clock)
+    return host, make_orchestrator(host, store, SPECS, policies=policies, clock=clock)
 
 
 class TestOrchestrator:
     def test_reserve_counts_against_plan_acquire_and_reservations(self, store: StateStore) -> None:
-        _, orch = _uma_orch(store)
+        _, orch = _uma_orch(store, policies={"pinned": WorkloadPolicy(evictable=False)})
 
         async def scenario() -> None:
             res = await orch.reserve(25 * GIB, "render", ttl_s=60.0, label="4k render")
@@ -556,6 +560,28 @@ class TestOrchestrator:
             # Even evicting everything evictable cannot make room past the pinned workload.
             with pytest.raises(InsufficientMemory):
                 await orch.reserve(16 * GIB, "more", ttl_s=60.0)
+            assert_consistent(orch)
+
+        run(scenario())
+
+    @pytest.mark.parametrize("priority", [1, 0])
+    def test_a_reservation_counts_as_priority_zero(self, store: StateStore, priority: int) -> None:
+        host, orch = _uma_orch(store, policies={"big": WorkloadPolicy(priority=priority)})
+
+        async def scenario() -> None:
+            await orch.acquire("big", "a", workload_id="big")
+            if priority:
+                with pytest.raises(InsufficientMemory, match=r"higher priority.*big"):
+                    await asyncio.wait_for(orch.reserve(40 * GIB, "render", ttl_s=60.0), 1.0)
+                assert host.fake.stop_requests == []
+                assert orch.ledger.entry("big").state is S.RUNNING
+                assert orch.ledger.locked_pools() == {}
+                assert orch.ledger.reservations() == ()
+                assert orch.store.list_reservations() == ()
+                assert [lease.owner for lease in orch.store.list_leases()] == ["a"]
+            else:
+                res = await orch.reserve(40 * GIB, "render", ttl_s=60.0)
+                assert res.evicted == ("big",)
             assert_consistent(orch)
 
         run(scenario())

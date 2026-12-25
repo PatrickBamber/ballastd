@@ -17,6 +17,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A workload could stop a running one of a higher priority: priority only sorted the victims. Now a workload
+  stops only those of the same or a lower priority, and a reservation only those of priority 0 or lower. If that
+  does not make enough room, the request fails with `insufficient_memory`, and the message and the plan
+  name the workloads that were left alone. This is also
+  the answer, instead of `recently_evicted`, to an evicted workload that asks again while only higher priorities
+  are in its way. **A request that stopped a higher priority before is now refused.**
 - `ballast mcp config` printed an entry with `--url http://127.0.0.1:7433`, whatever port the daemon has, and
   an address that is given never gets the local token: a daemon with tokens answered 401. The entry for the daemon of this machine now has
   no address, so `ballast mcp` finds it and its token file. **Print an existing entry again, or remove `--url` from it.**
