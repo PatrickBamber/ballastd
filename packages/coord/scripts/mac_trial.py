@@ -3,13 +3,20 @@
 
     python3 scripts/mac_trial.py BCOORD OUT.csv
 
-A probe wakes up 40 times a second, does a few milliseconds of work and notes how long after its
-time it was done. Next to it run twice as many busy processes as there are processors, started
-directly or through ``bcoord run`` with each ``macos.batch``. The same without the probe shows
-what that costs when nobody else needs the processor. Then a limit of two processors.
+The probe answers one request after the other. Each is work for four threads, so it needs
+processors at once, and it notes how long every answer took. Next to it run twice as many busy
+processes as there are processors, started directly or through ``bcoord run`` with each
+``macos.batch``. Then limits of one and two processors, for a batch job with ``nice``.
 
-The rule for the default, fixed before the first run: of the three levels, the one with the most
-batch work next to the probe, among those whose p95 is at most 1.25 times that of the best level.
+The rules were fixed before the first run of this version:
+
+- The default is, of the three levels, the one with the most batch work next to the probe, among
+  those whose p95 is at most 1.25 times that of the best level.
+- A limit holds if the median use is at most 1.25 times the limit.
+
+The first version had the first rule, too, but its probe slept between short pieces of work on one
+thread. Alone it was no faster than next to a crowd, so it could not show any harm. This one
+decides.
 
 Needs only the standard library. It writes in a temporary directory with a HOME of its own.
 """
@@ -25,11 +32,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 LEVELS = ("nice", "utility", "background")
 REPEATS = 5
-PROBE_S = 10.0
+PROBE_S = 6.0
 LEAD_S = 2.0
 BLOCK = b"x" * 65536
 
@@ -62,29 +70,24 @@ def crowd(seconds: float) -> None:
 
 
 def probe(seconds: float) -> None:
-    late: list[float] = []
-    begins: list[float] = []
-    due = time.monotonic() + 0.2
-    end = due + seconds
-    while due < end:
-        time.sleep(max(0.0, due - time.monotonic()))
-        begins.append((time.monotonic() - due) * 1000)
-        work(100)
-        late.append((time.monotonic() - due) * 1000)
-        due = max(due + 0.025, time.monotonic())
-    late.sort()
-    begins.sort()
+    took: list[float] = []
+    end = time.monotonic() + seconds
+    with ThreadPoolExecutor(4) as pool:
+        while (began := time.monotonic()) < end:
+            list(pool.map(work, [200] * 4))
+            took.append((time.monotonic() - began) * 1000)
+    took.sort()
 
-    def at(values: list[float], part: float) -> float:
-        return round(values[min(len(values) - 1, int(part * len(values)))], 3)
+    def at(part: float) -> float:
+        return round(took[min(len(took) - 1, int(part * len(took)))], 3)
 
-    found = {"p50_ms": at(late, 0.5), "p95_ms": at(late, 0.95), "p99_ms": at(late, 0.99)}
-    print(json.dumps({**found, "begin_p95_ms": at(begins, 0.95), "answers": len(late)}))
+    found = {"p50_ms": at(0.5), "p95_ms": at(0.95), "p99_ms": at(0.99), "answers": len(took)}
+    print(json.dumps(found))
 
 
 def main(bcoord: str, out: Path) -> None:
     rows: list[dict[str, object]] = []
-    arms = [("alone", True), *((arm, seen) for arm in ("plain", *LEVELS) for seen in (True, False))]
+    arms = ["alone", "plain", *LEVELS]
     order = random.Random(1)
     with tempfile.TemporaryDirectory(prefix="bcoord-trial-") as home:
         env = {**os.environ, "HOME": home}
@@ -106,18 +109,17 @@ def main(bcoord: str, out: Path) -> None:
         quick = [bcoord, "run", "--class", "latency", "--", *me, "_probe", str(PROBE_S)]
         for repeat in range(1, REPEATS + 1):
             order.shuffle(arms)
-            for arm, seen in arms:
+            for arm in arms:
                 if arm in LEVELS:
                     tell("config", "set", "macos.batch", arm)
                 through = [bcoord, "run", "--"] if arm in LEVELS else []
                 lasts = str(PROBE_S + 2 * LEAD_S)
                 batch = None if arm == "alone" else start(*through, *me, "_crowd", lasts)
                 time.sleep(LEAD_S)
-                told = answer(start(*quick)) if seen else {}
+                told = answer(start(*quick))
                 did = {} if batch is None else answer(batch)
-                row = {"repeat": repeat, "arm": arm, "probe": int(seen)}
-                for name in ("p50_ms", "p95_ms", "p99_ms", "begin_p95_ms", "answers"):
-                    row[name] = told.get(name, "")
+                row: dict[str, object] = {"repeat": repeat, "arm": arm}
+                row |= told
                 row["batch_per_s"] = round(did["rate"], 1) if did else ""
                 row["batch_cpus"] = round(did["cpus"], 2) if did else ""
                 rows.append(row)
@@ -125,12 +127,12 @@ def main(bcoord: str, out: Path) -> None:
                 time.sleep(1)
         tell("config", "set", "macos.batch", "nice")
         for repeat in range(1, REPEATS + 1):
-            did = answer(start(bcoord, "run", "--cpus", "2", "--", *me, "_crowd", "8"))
-            row = dict.fromkeys(rows[0], "")
-            row |= {"repeat": repeat, "arm": "limit-2", "probe": 0}
-            row |= {"batch_per_s": round(did["rate"], 1), "batch_cpus": round(did["cpus"], 2)}
-            rows.append(row)
-            print(row, flush=True)
+            for limit in ("1", "2"):
+                did = answer(start(bcoord, "run", "--cpus", limit, "--", *me, "_crowd", "6"))
+                row = dict.fromkeys(rows[0], "") | {"repeat": repeat, "arm": f"limit-{limit}"}
+                row |= {"batch_per_s": round(did["rate"], 1), "batch_cpus": round(did["cpus"], 2)}
+                rows.append(row)
+                print(row, flush=True)
     with out.open("w", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=list(rows[0]), lineterminator="\n")
         writer.writeheader()

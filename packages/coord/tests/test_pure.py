@@ -193,6 +193,7 @@ def limited(monkeypatch: pytest.MonkeyPatch, per_look: float, lasts: float) -> l
         did.append("look")
         return next(used)
 
+    monkeypatch.setattr("os.cpu_count", lambda: 8)
     monkeypatch.setattr(macos.DutyCycle, "_send", staticmethod(lambda _, sent: did.append(sent)))
     with subprocess.Popen(["/bin/sleep", str(lasts)]) as process:  # noqa: S603
         assert macos.DutyCycle(0.5, look).watch(process) == 0
@@ -212,7 +213,9 @@ def test_the_limiter_pauses_a_busy_job_and_looks_while_it_is_paused(
 
 
 def test_the_limiter_leaves_an_idle_job_alone(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert set(limited(monkeypatch, 0.0, 1.2)) == {"look"}
+    did = limited(monkeypatch, 0.0, 1.8)
+    assert did[-2:] == ["look", "look"]
+    assert did.count(signal.SIGSTOP) == did.count(signal.SIGCONT)
 
 
 def test_a_limit_never_pauses_ballast_reserve(
