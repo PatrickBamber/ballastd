@@ -88,7 +88,7 @@ check "version" 0 "bcoord 0." bcoord --version
 check "it is off after the installation" 0 "off (" bcoord status
 check "off: the command runs as it is" 7 "turns it on" bcoord run -- sh -c 'exit 7'
 check "enable" 0 "on: " bcoord enable
-check "a batch job is nice" 0 "19" bcoord run -- nice
+check "a batch job is nice" 0 "19" bcoord run -- sh -c 'ps -o ni= -p $$'
 check "the exit code of the command" 7 "" bcoord run -- sh -c 'exit 7'
 check "memory that fits" 0 "ran" bcoord run --mem 1M -- echo ran
 check "memory that does not fit" 75 "it needs" bcoord run --mem 900T --max-wait 1 -- echo ran
@@ -122,7 +122,7 @@ export BALLAST_URL="http://127.0.0.1:$PORT"
 check "bcoord finds ballastd" 0 "checked by ballastd" bcoord status
 check "ballastd holds the memory of a job" 0 "held" \
     bcoord run --mem 1G --label held -- ballast reservations
-check "the job inside is nice too" 0 "19" bcoord run --mem 1G -- nice
+check "the job inside is nice too" 0 "19" bcoord run --mem 1G -- sh -c 'ps -o ni= -p $$'
 check "the exit code comes through ballastd" 4 "" bcoord run --mem 1G -- sh -c 'exit 4'
 check "ballastd has no room" 75 "ballastd has room for" \
     bcoord run --mem 900T --max-wait 1 -- echo ran
