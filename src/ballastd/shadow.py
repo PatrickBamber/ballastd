@@ -47,11 +47,13 @@ class Sight:
     frees: Mapping[str, int]
     """Bytes per pool that stopping it gives back."""
     start_s: float | None = None
+    """How long it takes to start again, as far as known. A workload that only starts now is in
+    the list too, not reclaimable: that it starts says that somebody needs it."""
 
 
 @dataclass(slots=True)
 class ShadowStop:
-    """A stop that did not happen, with the figures it would have been decided on."""
+    """A stop, with the figures it was, or would have been, decided on."""
 
     arm: str
     at_ns: int
@@ -65,6 +67,8 @@ class ShadowStop:
     idle_s: float
     start_s: float | None
     needed_after_s: float | None = None
+    beside: frozenset[str] = frozenset()
+    """What else ran then: another instance that was there already does not say it is needed."""
 
     @property
     def reason(self) -> str:
@@ -91,6 +95,17 @@ class ShadowArm:
     _gone: dict[str, ShadowStop] = field(default_factory=dict)
     _present: set[str] = field(default_factory=set)
     _quiet_until_ns: int = 0
+    _loading_until_ns: int = 0
+
+    def took(self, stop: ShadowStop) -> None:
+        """From now on, look whether that workload is needed again."""
+        self._gone[stop.workload_id] = stop
+        self.stops += 1
+
+    @property
+    def waiting(self) -> bool:
+        """Whether there is a stop to look after."""
+        return bool(self._gone)
 
     def pending(self, now_ns: int) -> int:
         """Stops of the last hour whose workload was not used since: not judged yet."""
@@ -105,7 +120,11 @@ class ShadowArm:
                 now_ns if each.workload_id != wid else each.last_used_ns
                 for each in sights
                 if each.workload_id == wid
-                or (wid not in self._present and each.spec_name == stop.spec_name)
+                or (
+                    wid not in self._present
+                    and each.spec_name == stop.spec_name
+                    and each.workload_id not in stop.beside
+                )
             ]
             latest = max((at for at in used if at is not None), default=0)
             if latest <= stop.at_ns:
@@ -115,8 +134,8 @@ class ShadowArm:
             self.waited_s += stop.start_s or 0.0
             for window in WINDOWS_S:
                 self.missed[window] += stop.missed(window)
-            self._quiet_until_ns = max(
-                self._quiet_until_ns, now_ns + round((stop.start_s or 0.0) * _NS)
+            self._loading_until_ns = max(
+                self._loading_until_ns, now_ns + round((stop.start_s or 0.0) * _NS)
             )
 
     def room(self, pool: str, room: int, sights: Sequence[Sight]) -> int:
@@ -137,6 +156,7 @@ class ShadowArm:
             pool: settings.room(mode, capacity)
             for pool, (capacity, room) in pools.items()
             if settled
+            and now_ns >= self._loading_until_ns
             and room is not None
             and self.room(pool, room, sights) < settings.room(mode, capacity)
         }
@@ -164,11 +184,11 @@ class ShadowArm:
                     low_s=(now_ns - since) / _NS,
                     idle_s=(now_ns - (chosen.last_used_ns or 0)) / _NS,
                     start_s=chosen.start_s,
+                    beside=frozenset(self._present),
                 )
-                self._gone[chosen.workload_id] = stop
+                self.took(stop)
                 done.append(stop)
             if done:
-                self.stops += len(done)
                 self._low = {}
                 self._quiet_until_ns = now_ns + round(settings.cooldown_s * _NS)
                 return done
@@ -214,6 +234,12 @@ class Shadow:
         self._gap_ns = round(longest_gap_s * _NS)
         self._last_ns: int | None = None
 
+    def broke(self) -> None:
+        """A sample failed: nothing is known of the time around it."""
+        self._last_ns = None
+        for arm in self.arms:
+            arm.broke()
+
     def note(
         self,
         now_ns: int,
@@ -225,7 +251,7 @@ class Shadow:
         """One sample: capacity and room of each pool. Returns the stops it would lead to."""
         passed = 0 if self._last_ns is None else now_ns - self._last_ns
         self._last_ns = now_ns
-        whole = passed <= self._gap_ns
+        whole = 0 <= passed <= self._gap_ns
         if whole:
             self.watched_s += passed / _NS
             self.idle_without_room_s += passed / _NS * _full(pools, {})

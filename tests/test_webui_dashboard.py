@@ -1117,6 +1117,21 @@ def test_shadow_mode_is_turned_on_and_shows_what_was_needed_again(tmp_path: Path
     assert "Used again after 4 min." in after
 
 
+def test_what_was_really_stopped_stands_first_in_the_report(tmp_path: Path) -> None:
+    report = shadow_report()
+    report["real"] = {**report["arms"][0], "name": "real", "stops": 2}
+    result = advanced(
+        tmp_path,
+        ["turn", ["shadow", True]],
+        ["tuned", "save"],
+        replies=[[200, tuning(shadow=True)]],
+        shadow=report,
+    )
+    after = text(result["seen"][3]["areas"]["auto-tuning"])
+    assert after.index("Really stopped") < after.index("Balanced, as set")
+    assert "Stopped: 2" in after
+
+
 def test_without_shadow_mode_its_report_is_not_asked_for(tmp_path: Path) -> None:
     result = advanced(tmp_path, ["click", "refresh"])
     assert "optimise/shadow" not in result["gets"]

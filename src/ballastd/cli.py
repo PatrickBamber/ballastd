@@ -981,10 +981,19 @@ def auto_mode(
 
 
 def _human_shadow(found: dict[str, Any]) -> str:
+    real = found.get("real") or {"stops": 0}
+    done = (
+        f"Auto Optimise really stopped {real['stops']} since the daemon started. Needed again "
+        f"within 5 min: {real['missed_5_min']}, 15 min: {real['missed_15_min']}, "
+        f"60 min: {real['missed_60_min']}."
+        if real["stops"]
+        else "Auto Optimise has stopped nothing since the daemon started."
+    )
     if not found["on"]:
-        return "Shadow mode is off. Turn it on: ballast auto set shadow=on"
+        return f"{done}\nShadow mode is off. Turn it on: ballast auto set shadow=on"
     hours = found["watched_s"] / 3600
     lines = [
+        done,
         f"Shadow mode: watched for {hours:.1f} h. Nothing was stopped for this.",
         "                          stops   needed again within        wait",
         "  arm         acts below  would   5 min  15 min  60 min   it cost",

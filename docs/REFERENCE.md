@@ -484,7 +484,7 @@ For each stop it notes the workload, the reason and the free memory, and then lo
 5, 15 or 60 minutes means that the stop would have been a mistake. `ballast auto shadow`, `GET /optimise/shadow` and the MCP tool
 `get_shadow_report` show the result, and each stop is an `event=optimise.shadow` line in the log. The figures are kept in memory: they
 start again with the daemon and after each change of these settings. Workloads whose server reports no figures of its use are
-never stopped, so they do not appear. A request that began since the last reading of a server (up to 15 s) counts as a mistake, though the
+never stopped, so they do not appear. What Auto Optimise did stop is judged in the same way, under the name `real`, also without shadow mode. A request that began since the last reading of a server (up to 15 s) counts as a mistake, though the
 real Auto Optimise asks again right before a stop and would have seen it.
 
 The dashboard shows measured usage, the largest sampled usage in each pool since

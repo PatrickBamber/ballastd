@@ -789,14 +789,15 @@ function takeTuning(found) {
 }
 
 async function refreshShadow() {
-  const on = tuning.found?.settings.some(({ name, value }) => name === "shadow" && value);
+  const asked = tuning.found;
+  const on = asked?.settings.some(({ name, value }) => name === "shadow" && value);
   if (!on) tuning.shadow = null;
   if (!on || !$("auto-advanced").open) return;
   const { session } = state;
   const found = await openSession()("GET", "optimise/shadow", undefined, {
     environment: "local",
   }).catch(() => null);
-  if (session !== state.session || !found || !state.data) return;
+  if (session !== state.session || asked !== tuning.found || !found || !state.data) return;
   tuning.shadow = found;
   render();
 }

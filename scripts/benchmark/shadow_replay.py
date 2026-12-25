@@ -49,13 +49,15 @@ def records(path: Path) -> Iterator[dict[str, Any]]:
 def sights(record: dict[str, Any]) -> list[Sight]:
     found = []
     for each in record["workloads"]:
-        if each["state"] != "running":
+        if each["state"] not in ("running", "starting"):
             continue
         used = each["last_used_s"]
         frees: dict[str, int] = {}
-        for domain, amount in each["usage"].items():
+        charges = each.get("charges", {})
+        for domain in {**charges, **each["usage"]}:
             pool = record["domains"][domain]
-            frees[pool] = frees.get(pool, 0) + amount
+            held = max(charges.get(domain, 0), each["usage"].get(domain, 0))
+            frees[pool] = frees.get(pool, 0) + held
         found.append(
             Sight(
                 workload_id=each["id"],
@@ -79,9 +81,11 @@ def summarise(raw: Path) -> dict[str, Any]:
         samples += 1
         if "error" in record:
             failed += 1
+            shadow.broke()
             continue
         seen = sights(record)
-        usable = not record["failed"] and not record["busy"] and (record["age_s"] or 0) <= GAP_S
+        fresh = record["age_s"] is not None and record["age_s"] <= GAP_S
+        usable = fresh and not record["failed"] and not record["busy"]
         shadow.note(
             round(record["at"] * _NS),
             {name: (each["capacity"], each["room"]) for name, each in record["pools"].items()},
@@ -110,7 +114,9 @@ def summarise(raw: Path) -> dict[str, Any]:
             "lowest": round(min(rooms), 1),
             "median": round(median(rooms), 1),
             "highest": round(max(rooms), 1),
-        },
+        }
+        if rooms
+        else None,
         "pauses": {
             name: {
                 "over_1_min": len(found),

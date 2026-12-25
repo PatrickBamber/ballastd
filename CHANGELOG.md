@@ -13,7 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Change them in the dashboard under **Advanced**, with `ballast auto`, in `[auto_optimise]` in `ballastd.toml`, or over MCP.
 - **Protect after use** (`protect_recent_s`): Auto Optimise never stops what was used within this time.
 - **Shadow mode** (`shadow`, off by default): writes down what Auto Optimise would stop and whether that was needed again within 5, 15 or
-  60 minutes, for several settings side by side. It stops nothing. See it under **Advanced**, with `ballast auto shadow`, or over MCP.
+  60 minutes, for several settings side by side. It stops nothing. What Auto Optimise really stopped is judged in the same way. See it under **Advanced**, with `ballast auto shadow`, or over MCP.
 - `ballast auto mode` turns Auto Optimise on and off from the command line.
 
 ## [0.6.2] - 2026-12-25
