@@ -57,6 +57,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
 | `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
 | `usage.py`, `idlepolicy.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure); which idle ones are offered (pure, replaceable `OptimisePolicy`); and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
+| `orchestrator/evictions.py` | Which lease ended by an eviction and why, and the cooldown of its profile (pure, in memory only) |
 | `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile, over days (table `cache_use`, schema v6), for the `kv_cache` advice only |
 | `orchestrator/quickwatch.py`, `orchestrator/swapwatch.py` | Reads a busy vLLM server every 250 ms, for its peaks only; swap of the host and how fast it moves |
 | `probes/libnvml.py` | ctypes binding of `libnvidia-ml.so.1`, loaded once and kept (Linux); without it `probes/nvml.py` asks `nvidia-smi` |
@@ -202,6 +203,8 @@ All must pass with zero warnings before committing. Verification runbook:
   could hold a token, and the autostart entry holds no address or token. Dialog texts are arguments of
   `osascript`, never part of the script. macOS changes run on the main thread in the default
   run-loop mode and Windows changes on the thread that owns the menu, so a menu never changes while it is open.
+- A profile that was evicted starts, until its cooldown ends, only if that evicts nobody (`Orchestrator.cooling`, formal
+  `CoolEvictsNobody`), whatever `approved_victims` says. Only an eviction for other work starts one, not a stop by the operator or Optimise.
 - `approved_victims` is checked against the plan in the same synchronous step that begins
   the eviction; another victim means `eviction_not_approved` (409) and nothing is stopped.
 - `drain_all(approved=...)` compares the ids after the admissions under way have settled and new ones are

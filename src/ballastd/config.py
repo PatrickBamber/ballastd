@@ -105,6 +105,11 @@ class DaemonOptions(StrictModel):
     reap_interval_s: PositiveSeconds = 5.0
     """Idle/TTL/orphan reaper period."""
     admission_timeout_s: PositiveSeconds = 120.0
+    eviction_cooldown_s: Annotated[float, Strict(), Field(ge=0, le=86400, allow_inf_nan=False)] = (
+        60.0
+    )
+    """For this long after its own eviction a workload starts only if it fits without evicting
+    another. Doubles with each eviction in a row, up to 15 minutes. ``0.0`` turns it off."""
     idle_after_s: PositiveSeconds = 900.0
     """A workload whose server reports no use for this long is idle."""
     optimise_policy: PolicyName = "recent-use"
