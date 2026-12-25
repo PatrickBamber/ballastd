@@ -239,8 +239,9 @@ finished. What happened is told elsewhere:
 
 - Renewing or releasing the lease answers 410 `lease_evicted` for an hour, not `unknown_lease`. `details`
   has the `reason` (`evicted`: other work needed the memory, `operator_stop` or `idle_reclaimed`)
-  and `retry_after_s`, which is also the header `Retry-After`.
-- `endings` in `GET /status` and MCP `get_status`, and `ballast status`, say the same.
+  and, after an eviction, `retry_after_s`, which is also the header `Retry-After`. A release while the workload is still
+  stopping waits for that and succeeds.
+- `endings` in `GET /status` and MCP `get_status` say the same. `ballast status` lists those that were evicted for other work.
 - `ballast run` ends its command with exit code 7, within 10 seconds by default.
 
 **Cooldown.** For 60 seconds after its eviction a workload starts only if it fits without evicting
