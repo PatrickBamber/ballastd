@@ -498,8 +498,7 @@ Setup is in [SETUP.md](SETUP.md#8-link-your-machines). Design: decision records
 - **The way back.** The offer goes over the link that exists, so no code is needed. A machine
   that may change the other one is accepted at once. An offer from a dashboard that may only
   view waits until somebody there accepts it. Accepting lets nobody in: it only says where the
-  offering machine is. A machine older than 0.5.3 says that it needs the update, and the link
-  stays as it is.
+  offering machine is.
 - **Introductions** trust nothing by themselves. Each of the two machines shows the other's
   name and fingerprint, and links only after somebody there has approved it and chosen what the
   other may do. A suggestion lasts 24 hours. The code it carries works once, and only for the
