@@ -1918,7 +1918,10 @@ async function readTuning(api) {
   const read = (path) => api("GET", path, undefined, { environment: "local" });
   const [auto, jobs] = await Promise.all([
     read(TUNED[0]),
-    read(TUNED[1]).catch(() => ({ settings: [], problem: null })),
+    read(TUNED[1]).catch((error) => {
+      if (error.status !== 404 && error.status !== 405) throw error;
+      return { settings: [], problem: null };
+    }),
   ]);
   return joined(auto, jobs);
 }
@@ -1928,23 +1931,26 @@ const joined = (auto, jobs) => ({
     ...auto.settings.map((each) => ({ ...each, path: TUNED[0] })),
     ...jobs.settings.map((each) => ({ ...each, path: TUNED[1] })),
   ],
-  problem: auto.problem ?? jobs.problem,
+  problems: { [TUNED[0]]: auto.problem, [TUNED[1]]: jobs.problem },
 });
 
 async function changeTuning(api, changes) {
   const known = tuning.found.settings;
-  const parts = TUNED.map((path) => known.filter((each) => each.path === path));
-  const answers = [];
-  for (const [at, path] of TUNED.entries()) {
-    const mine = parts[at].filter(({ name }) => name in changes);
-    const body = Object.fromEntries(mine.map(({ name }) => [name, changes[name]]));
-    answers.push(
-      mine.length
-        ? await api("POST", path, body, { environment: "local" })
-        : { settings: parts[at], problem: null },
-    );
+  for (const path of TUNED) {
+    const names = known.filter((each) => each.path === path && each.name in changes);
+    if (!names.length) continue;
+    const body = Object.fromEntries(names.map(({ name }) => [name, changes[name]]));
+    const { settings, problem } = await api("POST", path, body, { environment: "local" });
+    const saved = new Map(settings.map((each) => [each.name, { ...each, path }]));
+    tuning.found = {
+      ...tuning.found,
+      settings: tuning.found.settings.map((each) => saved.get(each.name) ?? each),
+      problems: { ...tuning.found.problems, [path]: problem },
+    };
+    for (const name of Object.keys(body)) delete tuning.draft[name];
+    renderTuning(true);
+    fillTuning();
   }
-  return joined(...answers);
 }
 
 $("auto-advanced").addEventListener("toggle", async () => {
@@ -1980,7 +1986,7 @@ $("auto-tuning").addEventListener("input", ({ target }) => {
 
 const saveTuning = (changes, message) =>
   perform("tuning", async (api) => {
-    takeTuning(await changeTuning(api, changes));
+    await changeTuning(api, changes);
     return message;
   });
 

@@ -36,7 +36,8 @@ JOB_SETTINGS: Final = {
         Setting(
             "nice",
             "Nice value",
-            "How far a job steps back behind other programs, on Linux and macOS. 0 turns this off.",
+            "How far a job steps back behind other programs, on Linux and macOS. 0 turns this off, "
+            "on a Mac with the milder level too.",
             "count",
             19,
             0,
@@ -45,8 +46,9 @@ JOB_SETTINGS: Final = {
         Setting(
             "macos_background",
             "Background on a Mac",
-            "Runs a job on the efficiency cores and slows its disk access. That leaves the fast "
-            "cores free, but the job takes much longer, also on an idle Mac.",
+            "Runs a job on the efficiency cores and slows its disk access. It takes much longer "
+            "then, also on an idle Mac. Off: a milder level that uses every core and goes after "
+            "other work.",
             "switch",
             True,
             False,

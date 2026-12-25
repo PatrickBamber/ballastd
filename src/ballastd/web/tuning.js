@@ -214,7 +214,7 @@ function row(setting, text, locked) {
 
 export function tuningView(found, draft, { locked, lockedText, rooms }) {
   if (!found) return [h("p", { class: "soft", "data-key": "loading" }, "Loading…")];
-  const { settings, problem } = found;
+  const { settings, problems } = found;
   const { any, wrong, changes } = pending(settings, draft);
   const count = Object.keys(changes).length;
   return [
@@ -224,9 +224,11 @@ export function tuningView(found, draft, { locked, lockedText, rooms }) {
       "When Auto Optimise acts and how fast, and how jobs give way to other work. Changes apply at once and stay after a restart. " +
         "The defaults suit most computers.",
     ),
-    problem
-      ? h("p", { class: "tune-problem", "data-key": "problem", role: "status" }, `At the start, ${problem}. Saving replaces them.`)
-      : null,
+    ...Object.entries(problems)
+      .filter(([, problem]) => problem)
+      .map(([path, problem]) =>
+        h("p", { class: "tune-problem", "data-key": path, role: "status" }, `At the start, ${problem}. Saving replaces them.`),
+      ),
     h(
       "div",
       { class: "tune-groups", "data-key": "groups" },

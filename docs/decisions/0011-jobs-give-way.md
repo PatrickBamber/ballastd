@@ -22,6 +22,19 @@ Eight processors, twelve batch jobs next to one task that has to answer quickly,
 Priority costs nothing and helps most. Limits and queues cost much of the throughput. The trial could not create a shortage of memory, ran
 on one computer, and not next to real models.
 
+On a MacBook Pro (M2 Pro), 24 busy processes next to a task that needs four processors at once, medians of five repeats:
+
+| Level | Slowest 5% of answers take | Batch work per second |
+| --- | --- | --- |
+| No other work | 5.7 ms | |
+| None | 36.4 ms | 371,000 |
+| `nice 19` alone | 35.5 ms | 375,000 |
+| `utility` and `nice 19` | 7.0 ms | 305,000 |
+| Background and `nice 19` | 5.8 ms | 41,000 |
+
+So on a Mac `nice` alone does nothing. The background state protects best, and costs nine tenths of the work. `utility` costs a fifth.
+The rule fixed before the run (most batch work among the levels within 1.25 times the best delay) picks `utility`, at 1.22 times.
+
 ## Decision
 
 Two rules for a command under `ballast reserve SIZE -- COMMAND`, on by default, as [settings](../REFERENCE.md#jobs-give-way):
