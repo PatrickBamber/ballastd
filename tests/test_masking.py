@@ -95,6 +95,11 @@ def test_a_long_argument_costs_no_time(piece: str) -> None:
         ("C:\\@Users\\Ada Lovelace", "~"),
         ('"C:\\\\@Users\\\\Ada Lovelace", "n"', '"~", "n"'),
         ("-v C:\\@Users\\Ada Lovelace:/data", "-v ~:/data"),
+        ("C:\\@Users\\Ada Lovelace --port 1", "~ --port 1"),
+        ("C:\\@Users\\Ada Lovelace\nnext", "~\nnext"),
+        ("/mnt/c/@Users/Ada Lovelace/m.gguf", "~/m.gguf"),
+        ("/c/@Users/Ada Lovelace/m.gguf", "~/m.gguf"),
+        ("\\\\nas\\@Users\\Ada Lovelace\\m.gguf", "\\\\nas/~\\m.gguf"),
         ("/srv//people/grace/x", "~/x"),
         ("http://127.0.0.1:8000/@home/models", "http://127.0.0.1:8000/home/models"),
         ("https://example.com/@Users/v1/chat", "https://example.com/Users/v1/chat"),
@@ -136,7 +141,7 @@ def test_a_home_that_names_nobody_changes_nothing(home: str) -> None:
     "piece",
     [
         *("/@home/", "/@home/a", "C:\\@Users\\a ", "/var", "/", "/.", "\\", "/a/", "http://"),
-        *("http://a", "http://a/", "http://a/b", "C:\\"),
+        *("http://a", "http://a/", "http://a/b", "C:\\", "/c/", "\\@Users\\a -"),
     ],
 )
 @pytest.mark.parametrize("home", ["/a", "/a/b", "C:\\a\\b"])

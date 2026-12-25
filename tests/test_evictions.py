@@ -55,14 +55,14 @@ def store(tmp_path: Path) -> StateStore:
 
 
 def two(
-    store: StateStore, clock: ManualClock, *, cooldown_s: float = 60.0
+    store: StateStore, clock: ManualClock, *, cooldown_s: float = 60.0, kill_timeout_s: float = 0.05
 ) -> tuple[Orchestrator, SimHost]:
     """Two models of which only one fits."""
     host = SimHost(UMA)
     config = OrchestratorConfig(
         poll_interval_s=0.001,
         admission_timeout_s=2.0,
-        kill_timeout_s=0.05,
+        kill_timeout_s=kill_timeout_s,
         eviction_cooldown_s=cooldown_s,
     )
     specs = [spec(name, {"host": 40 * GIB}) for name in ("a", "b")]
@@ -361,6 +361,29 @@ def test_instances_that_stop_together_are_one_eviction() -> None:
     assert again.cooldown_s == 120
 
 
+def test_the_wait_told_to_an_owner_is_that_of_the_whole_profile(store: StateStore) -> None:
+    clock = ManualClock()
+    host = SimHost(UMA)
+    config = OrchestratorConfig(
+        poll_interval_s=0.001, kill_timeout_s=0.02, admission_timeout_s=0.2, eviction_cooldown_s=60
+    )
+    specs = [spec("a", {"host": 20 * GIB}), spec("b", {"host": 50 * GIB})]
+    orch = make_orchestrator(host, store, specs, clock=clock, config=config)
+
+    async def scenario() -> None:
+        first = await orch.acquire("a", "x")
+        second = await orch.acquire("a", "x")
+        host.behaviour[second.workload_id] = "unkillable"
+        with pytest.raises(EvictionFailed):
+            await orch.acquire("b", "y")
+        clock.advance(61)
+        with pytest.raises(LeaseEvicted, match=first.workload_id) as told:
+            orch.renew(first.lease.lease_id, "x")
+        assert told.value.retry_after_s == 60
+
+    asyncio.run(scenario())
+
+
 def test_a_stop_that_lasts_is_not_forgotten_among_many() -> None:
     found = Evictions(60)
     found.began("slow", "a", "slow", "evicted", 0, owner="x")
@@ -399,8 +422,7 @@ def test_only_the_owner_learns_what_became_of_a_lease(store: StateStore) -> None
 
 
 def test_while_it_stops_a_renewal_is_refused_and_a_release_waits(store: StateStore) -> None:
-    clock = ManualClock()
-    orch, host = two(store, clock)
+    orch, host = two(store, ManualClock(), kill_timeout_s=0.5)
 
     async def scenario() -> None:
         first = await orch.acquire("a", "x")
@@ -454,7 +476,8 @@ def test_a_running_instance_can_be_reused_during_the_cooldown(tmp_path: Path) ->
             assert second["evicted"]
             plan = (await c.request("POST", "/plan", {"workload": "big"})).data
             assert not plan["feasible"]
-            assert plan["retry_after_s"] > 0
+            assert "retry_after_s" not in plan, "a dashboard of 0.6.0 would refuse it"
+            assert any("Retry after" in reason for reason in plan["reasons"])
             assert plan["reusable"]["workload_id"] == second["workload_id"]
             choice = {"environment": "local", "workload": "big"}
             (only,) = (await c.request("POST", "/placement", choice)).data["candidates"]
