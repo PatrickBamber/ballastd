@@ -152,6 +152,7 @@ from ballastd.orchestrator.planner import (
     plan_reservation,
 )
 from ballastd.orchestrator.psi_guard import ThrashGuard
+from ballastd.orchestrator.swapwatch import SwapState, SwapWatch
 from ballastd.orchestrator.sweep import MemorySplit, SweepReading, SweepSource
 from ballastd.orchestrator.verify import ReleaseVerifier
 from ballastd.probes.protocol import CgroupProbe, ScopeState
@@ -388,12 +389,12 @@ def attribute_usage(
     return usage, unattributed
 
 
-class Orchestrator:
 def _is_vllm(spec: WorkloadSpec) -> bool:
     says_so = spec.metrics is not None and spec.metrics.kind == "vllm"
     return says_so or is_vllm_command(spec.launch.argv)
 
 
+class Orchestrator:
     """Coordinates ledger, durable store, driver and probes for one host."""
 
     def __init__(
@@ -455,6 +456,8 @@ def _is_vllm(spec: WorkloadSpec) -> bool:
         self._split: Mapping[str, MemorySplit] = {}
         self._measurement_problem: str | None = None
         self._file_cache: Mapping[PoolId, int] = {}
+        self._swapped: dict[str, dict[DomainId, int]] = {}
+        self._swap = SwapWatch()
         self._changed = asyncio.Event()
         self._sweep_lock = asyncio.Lock()
         self._in_critical = False
@@ -519,6 +522,24 @@ def _is_vllm(spec: WorkloadSpec) -> bool:
     def memory_split(self, workload_id: str) -> MemorySplit | None:
         """Where its measured memory was in the last sweep, for people only."""
         return self._split.get(workload_id)
+
+    @property
+    def swap(self) -> SwapState | None:
+        """Swap of the whole host in the last sweep, for people only."""
+        return self._swap.state
+
+    def usage_with_swap(
+        self, workload_id: str, measured: Mapping[DomainId, int]
+    ) -> dict[DomainId, int]:
+        """``measured`` and what the workload has in swap, for people only.
+
+        The ledger never counts swap as usage: that memory comes back as soon as it is used,
+        so its room stays owed."""
+        usage = dict(measured)
+        for domain, amount in self._swapped.get(workload_id, {}).items():
+            if usage:
+                usage[domain] = usage.get(domain, 0) + amount
+        return usage
 
     def sweep_age_s(self) -> float | None:
         """Seconds since that sweep on the monotonic clock (``None`` before the first)."""
@@ -732,27 +753,6 @@ def _is_vllm(spec: WorkloadSpec) -> bool:
         self.expire_reservations()
         return sweep
 
-    def _attributed(self) -> dict[str, AttributedHold]:
-        return {
-            r.reservation_id: AttributedHold(r.pool_id, r.target)
-            for r in self._store.list_reservations()
-            if r.target is not None
-        }
-
-    def _sweep_targets(self) -> dict[str, ProcessIdentity | None]:
-        targets: dict[str, ProcessIdentity | None] = {}
-        for entry in self._ledger.entries():
-            if entry.state in LAUNCHED_STATES:
-                lease = self._store.get_lease_by_workload(entry.workload_id)
-                targets[entry.workload_id] = None if lease is None else lease.process
-        return targets
-
-    def _apply_reading(
-        self, reading: SweepReading, observed_at: int, asked: Collection[str]
-    ) -> ProbeSweep:
-        """``asked``: the workloads that ``reading`` was to measure. One that was launched
-        since has no figure in it, which is no failure: it owes its full charge."""
-        topology = self._ledger.topology
     async def glance(self, workload_ids: Collection[str]) -> None:
         """Measure only these workloads, between two sweeps, for their history alone. No
         figure that a decision uses changes. What cannot be read now is left to the sweep."""
@@ -779,6 +779,27 @@ def _is_vllm(spec: WorkloadSpec) -> bool:
             pools = topology.aggregate_by_pool(usage)
             self.history.used(entry.workload_id, usage, at, pools=pools)
 
+    def _attributed(self) -> dict[str, AttributedHold]:
+        return {
+            r.reservation_id: AttributedHold(r.pool_id, r.target)
+            for r in self._store.list_reservations()
+            if r.target is not None
+        }
+
+    def _sweep_targets(self) -> dict[str, ProcessIdentity | None]:
+        targets: dict[str, ProcessIdentity | None] = {}
+        for entry in self._ledger.entries():
+            if entry.state in LAUNCHED_STATES:
+                lease = self._store.get_lease_by_workload(entry.workload_id)
+                targets[entry.workload_id] = None if lease is None else lease.process
+        return targets
+
+    def _apply_reading(
+        self, reading: SweepReading, observed_at: int, asked: Collection[str]
+    ) -> ProbeSweep:
+        """``asked``: the workloads that ``reading`` was to measure. One that was launched
+        since has no figure in it, which is no failure: it owes its full charge."""
+        topology = self._ledger.topology
         with self._critical():
             usage: dict[str, dict[str, int]] = {}
             unattributed: dict[str, int] = {}
@@ -811,10 +832,19 @@ def _is_vllm(spec: WorkloadSpec) -> bool:
             self._split = {w: reading.split[w] for w in usage if w in reading.split}
             self._measurement_problem = reading.problem
             self._file_cache = dict(reading.cache)
+            self._swap.note(reading.swap, observed_at)
+            self._swapped = {
+                entry.workload_id: attribute_usage(
+                    topology, entry.charges, {"host": split.swapped_bytes}
+                )[0]
+                for entry in self._ledger.entries()
+                if (split := self._split.get(entry.workload_id)) and split.swapped_bytes
+            }
         self.history.keep_only({entry.workload_id for entry in self._ledger.entries()})
         for workload_id, measured in usage.items():
-            pools = topology.aggregate_by_pool(measured)
-            self.history.used(workload_id, measured, observed_at, pools=pools)
+            seen = self.usage_with_swap(workload_id, measured)
+            pools = topology.aggregate_by_pool(seen)
+            self.history.used(workload_id, seen, observed_at, pools=pools)
         self._notify()
         return sweep
 

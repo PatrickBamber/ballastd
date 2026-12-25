@@ -178,6 +178,7 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
             scope_pids=cgroups.scope_pids,
         ),
         targets=cgroups,
+        swap=proc,
     )
     guard = ThrashGuard(proc, proc) if config.daemon.psi_guard else None
     native = ProcessDriver(parent=concrete_cgroup_parent(config.daemon), probe=cgroups)
@@ -192,8 +193,8 @@ def build_components(config: DaemonConfig, driver: DriverKind) -> Components:
         guard,
         ProcfsLiveness(boot_id=boot_id),
         HostAttributor(cgroups),
-    )
         nvidia,
+    )
 
 
 def _windows_components(config: DaemonConfig) -> Components:
@@ -423,12 +424,12 @@ class DaemonRuntime:
             asyncio.create_task(self._sweep_loop(), name="ballastd-sweep"),
             asyncio.create_task(self._reap_loop(reaper), name="ballastd-reaper"),
         ]
-
         if components.sensor is not None:
             quick = QuickWatch(
                 orchestrator, self._optimiser.cache, self.settings.read_metrics, components.sensor
             )
             self._tasks.append(asyncio.create_task(self._quick_loop(quick), name="ballastd-quick"))
+
     async def _sleep(self, seconds: float) -> None:
         with suppress(TimeoutError):
             await asyncio.wait_for(self._stop.wait(), seconds)
@@ -466,7 +467,6 @@ class DaemonRuntime:
                 log.exception("reading the use of workloads crashed")
             await self._sleep(optimiser.interval_s)
 
-    async def _reap_loop(self, reaper: Reaper) -> None:
     async def _quick_loop(self, quick: QuickWatch) -> None:
         while not self._stop.is_set():
             pause = CALM_S
@@ -478,6 +478,7 @@ class DaemonRuntime:
                 log.exception("reading a busy server crashed")
             await self._sleep(pause)
 
+    async def _reap_loop(self, reaper: Reaper) -> None:
         interval = self.config.daemon.reap_interval_s
         while not self._stop.is_set():
             await self._sleep(interval)

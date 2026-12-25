@@ -427,7 +427,10 @@ prevents reclamation. No eligible workload means the target may stay unmet.
 `GET /status` includes `auto_optimise` and the latest ten outcomes in `auto_history`.
 
 The dashboard shows measured usage, the largest sampled usage in each pool since
-monitoring began and what the ledger still holds. A sampled peak can miss short spikes.
+monitoring began and what the ledger still holds. A sampled peak can miss short
+spikes: a sweep comes every 2 seconds. While a vLLM server with `[workloads.metrics]` has
+requests, its `/metrics` and its own memory are read every 250 ms instead, on Linux with an
+NVIDIA GPU. Admission uses full sweeps only.
 A vLLM launch can independently require a fraction of total device memory to be free
 at startup (`--gpu-memory-utilization`). The configured fraction and KV cache size
 are settings. Neither should be added to measured usage. Check a cold start and
@@ -442,7 +445,8 @@ models need for `--max-num-seqs` requests (256 unless the command sets it). This
 **A failed start.** The last output of a container is kept in `failed-starts/<profile>.log` of the state directory. Only you
 can read it, as it may hold secrets.
 
-**The start.** `ballast plan` and the dashboard warn if less memory will be free than `--gpu-memory-utilization` asks for.
+**The start.** `ballast plan` and the dashboard warn if less memory will be free than `--gpu-memory-utilization` asks for. `ballast lease acquire` and `ballast run` print the same warning before they start it.
+If a vLLM command leaves the option out, the warning uses vLLM's default of 92%.
 
 Only vLLM reports enough to prove that nothing runs. Ollama and all others are "not known"
 and stay. Check that `url` is this workload's own server. More:
@@ -538,8 +542,11 @@ This table is for Linux. See [macOS](#macos) and [Windows](#windows) for theirs.
 | VRAM of discrete NVIDIA GPUs | NVML's per-process figure, in the GPU's own pool |
 | VRAM of AMD GPUs | DRM fdinfo (`/proc/<pid>/fdinfo`, Linux 5.19 or later) of every process in the cgroup. Each DRM client counts once. `amd-smi process --json` is the fallback |
 | GTT of AMD GPUs | The same sources, in the host pool. GTT may include pinned memory the cgroup is already charged for, so the larger of GTT and working set counts, never their sum |
+| Swap (Linux) | `memory.swap.current` of the cgroup, without pages that are in memory as well. It is shown as part of the workload's usage (`memory.swapped_bytes`), but the ledger does not credit it: the memory comes back as soon as it is used, so its room stays owed |
 
-Docker containers and native processes are measured the same way. What cannot be measured is
+Docker containers and native processes are measured the same way. The NVIDIA library is loaded once
+and stays open, so a driver module cannot be unloaded while the daemon runs. If it cannot be
+used, `nvidia-smi` is asked instead. What cannot be measured is
 never assumed to be free: if NVML is missing or reports `[N/A]` on a unified-memory host, the
 daemon warns and keeps that part of the charge held. On a discrete NVIDIA GPU the sweep fails
 instead.
@@ -589,6 +596,11 @@ Each pool in `GET /status` and `ballast status --json` reports:
 | `unattributed_reserved_bytes` | The part of `reserved_bytes` whose use cannot be measured |
 | `headroom_bytes` | `observed_headroom - reservation_debt`: what every admission decision uses |
 | `admissible_bytes` | `headroom - floor`: the largest new charge that fits without eviction |
+| `swap` | On Linux with swap, for the pool of the host's memory: total and used bytes, and how fast it moves in and out |
+
+`psi` in `GET /status` has the share of time that programs waited for memory, and the limits
+(`some_limit`, `full_limit`) at which new starts stop. The dashboard shows both, and warns from a
+fifth of a limit on.
 
 `GET /status` also reports `last_sweep_at`, `last_sweep_age_s`, `last_sweep_error` and
 `sweep_stale`. When the last sweep failed or is too old, `ballast status` prints

@@ -194,6 +194,8 @@ def test_health_ready_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
             "reason": None,
             "some_avg10": None,
             "full_avg10": None,
+            "some_limit": None,
+            "full_limit": None,
             "errors": [],
         }
 

@@ -61,6 +61,8 @@ __all__ = [
     "RefaultProbe",
     "ScopeMemory",
     "ScopeState",
+    "SwapCounters",
+    "SwapProbe",
     "TargetProbe",
     "WorkloadUsage",
     "WorkloadUsageProbe",
@@ -108,6 +110,13 @@ class RefaultCounters(StrictModel):
     workingset_refault_anon: _Count
     workingset_refault_file: _Count
     pgmajfault: _Count
+
+
+class SwapCounters(StrictModel):
+    """Monotonic, in bytes, since the host started."""
+
+    in_bytes: ByteCount
+    out_bytes: ByteCount
 
 
 class GpuVendor(StrEnum):
@@ -202,6 +211,9 @@ class ScopeMemory(StrictModel):
     mapped_file_bytes: ByteCount = 0
     """The part of the page cache that processes have mapped, such as the weights of a model
     that runs from its file. It is available memory, but the workload is slow without it."""
+    swapped_bytes: ByteCount | None = None
+    """What was moved out to swap and has no copy in ``current_bytes``. ``None``: not known.
+    It takes no memory now, but will again as soon as it is used."""
 
     @property
     def working_set(self) -> int:
@@ -220,6 +232,8 @@ class WorkloadUsage(StrictModel):
     """``cgroup.events`` ``populated``: any process (incl. orphaned children) remains."""
     mapped_file_bytes: ByteCount = 0
     """See :class:`ScopeMemory`. Not part of ``usage``."""
+    swapped_bytes: ByteCount | None = None
+    """See :class:`ScopeMemory`. Not part of ``usage``."""
 
 
 @runtime_checkable
@@ -235,6 +249,11 @@ class PressureProbe(Protocol):
 @runtime_checkable
 class RefaultProbe(Protocol):
     def read_refaults(self) -> RefaultCounters: ...
+
+
+@runtime_checkable
+class SwapProbe(Protocol):
+    def read_swap_counters(self) -> SwapCounters: ...
 
 
 @runtime_checkable

@@ -57,6 +57,8 @@ All must pass with zero warnings before committing. Verification runbook:
 | `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
 | `usage.py`, `idlepolicy.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure); which idle ones are offered (pure, replaceable `OptimisePolicy`); and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
 | `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile, over days (table `cache_use`, schema v6), for the `kv_cache` advice only |
+| `orchestrator/quickwatch.py`, `orchestrator/swapwatch.py` | Reads a busy vLLM server every 250 ms, for its peaks only; swap of the host and how fast it moves |
+| `probes/libnvml.py` | ctypes binding of `libnvidia-ml.so.1`, loaded once and kept (Linux); without it `probes/nvml.py` asks `nvidia-smi` |
 | `failedoutput.py` | What a container printed before a failed start: `<state_dir>/failed-starts/<profile>.log`, private, never in a log or an answer |
 | `buildinfo.py` | Commit of an installation from git (PEP 610), for `GET /about` |
 | `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `local` this computer's own daemon, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
@@ -110,6 +112,11 @@ All must pass with zero warnings before committing. Verification runbook:
   the card's remaining used VRAM, credit only the largest per owner, never add them up.
   Totals above the card's used VRAM are dropped, never a failed sweep. GTT overlaps the
   cgroup's charge (pinned host memory): host usage is the larger of the two, never the sum.
+- Swap is never credited: `usage_with_swap` is for people, the ledger's usage has no swap in it, so the room stays owed.
+  `Orchestrator.glance` and `QuickWatch` write only the history and the cache peak. A workload launched after a sweep began
+  has no figure in it and owes its full charge; one that was asked for and has none fails the sweep.
+- Up to 1 MiB of `file_dirty` + `file_writeback` does not pin an empty scope (it is on disk-backed files and in
+  `MemAvailable`). Every other user page does.
 - Only a RESERVED workload owes its full charge. One that was launched, also while it is STARTING, owes `max(0, charge - usage)`;
   `begin_start` forgets all usage, and what was not measured stays owed.
 - Gates use only `headroom = observed_headroom - reservation_debt`. An attributed and
