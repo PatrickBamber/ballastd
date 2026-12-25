@@ -25,9 +25,10 @@ BLOCKED_TERM_HASHES: frozenset[str] = frozenset(
         "removed-1",
         "removed-2",
         "removed-3",
+        "removed-4",
     }
 )
-_BLOCKED_SUBSTRING_LENGTHS: tuple[int, ...] = (8, 13, 20)
+_BLOCKED_SUBSTRING_LENGTHS: tuple[int, ...] = (8, 12, 13, 20)
 
 # Private LAN (RFC 1918), Tailscale/CGNAT (RFC 6598), and link-local (RFC 3927) IPv4 networks.
 _DISALLOWED_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
