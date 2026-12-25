@@ -123,6 +123,25 @@ class _Signals:
             signal.signal(number, handler)
 
 
+def _launch(
+    argv: Sequence[str],
+    environment: dict[str, str] | None,
+    limiter: platforms.Limiter | None,
+    signals: _Signals,
+) -> int:
+    """Starts a command and waits for it, in a process group of its own if it has a limiter."""
+    signals.starting = True
+    signals.own_group = limiter is not None
+    process = subprocess.Popen(  # noqa: S603
+        argv,
+        env=environment,
+        stdin=subprocess.DEVNULL if limiter and sys.stdin.isatty() else None,
+        process_group=None if limiter is None else 0,
+    )
+    signals.started(process)
+    return process.wait() if limiter is None else limiter.watch(process)
+
+
 def _exit_code(code: int) -> int:
     return 128 - code if code < 0 else code
 
@@ -221,10 +240,11 @@ class _Run:
             weight = str(self.weight)
             cpus = "-" if request.cpus is None else str(request.cpus)
         treatment = self.platform.treatment(request.kind, self.config)
-        inner = [sys.executable, "-m", "ballastd_coord", "_child", str(marker), treatment]
-        inner += [weight, cpus, *request.command]
-        limiter = None if request.cpus is None else self.platform.limiter(request.cpus)
+        inner = [sys.executable, "-m", "ballastd_coord", "_child", str(marker)]
+        inner += [self.platform.name, treatment, weight, cpus, *request.command]
+        limiter = None
         if pool is None:
+            limiter = None if request.cpus is None else self.platform.limiter(request.cpus)
             try:
                 argv = [*self.platform.prefix(self.weight, request.cpus), *inner]
             except OSError as exc:
@@ -235,16 +255,7 @@ class _Run:
             argv[2:2] = ["--pool", pool]
         environment = {**os.environ, "BCOORD_JOB": entry.job.id}
         try:
-            self.signals.starting = True
-            self.signals.own_group = limiter is not None
-            process = subprocess.Popen(  # noqa: S603
-                argv,
-                env=environment,
-                stdin=subprocess.DEVNULL if limiter and sys.stdin.isatty() else None,
-                process_group=None if limiter is None else 0,
-            )
-            self.signals.started(process)
-            code = process.wait() if limiter is None else limiter.watch(process)
+            code = _launch(argv, environment, limiter, self.signals)
             refused = pool is not None and not marker.exists() and code in _REFUSED
             if self.signals.received is None and refused:
                 self.signals.process = None
@@ -266,13 +277,25 @@ def execute(request: Request, config: Config, registry: Registry) -> int:
 
 def child(arguments: Sequence[str]) -> int:
     """Runs in place of the command: takes its priority, and becomes it. ``-`` as the weight
-    means that its scope already has it; otherwise ``ballast reserve`` made the scope."""
-    marker, treatment, weight, cpus, *command = arguments
+    means that its scope already has it; otherwise ``ballast reserve`` made the scope. A limit that
+    has to be kept from outside is kept here then, so that it never pauses ``ballast reserve``."""
+    marker, name, treatment, weight, cpus, *command = arguments
     Path(marker).touch(mode=0o600)
-    platform = platforms.detect()
-    if weight != "-" and not platform.adopt(int(weight), None if cpus == "-" else float(cpus)):
+    platform = platforms.named(name)
+    limit = None if cpus == "-" else float(cpus)
+    if weight != "-" and not platform.adopt(int(weight), limit):
         say("the limit of --cpus could not be set; nothing was started")
         return 2
+    limiter = None if limit is None else platform.limiter(limit)
+    if limiter is not None:
+        inner = [sys.executable, "-m", "ballastd_coord", "_child", marker, name, treatment]
+        signals = _Signals()
+        try:
+            return _exit_code(_launch([*inner, "-", "-", *command], None, limiter, signals))
+        except KeyboardInterrupt:
+            return 128 + (signals.received or signal.SIGINT)
+        finally:
+            signals.restore()
     command = platform.become(treatment, command)
     try:
         os.execvp(command[0], command)  # noqa: S606

@@ -34,7 +34,7 @@ class Limiter(Protocol):
 
 class Backend(Protocol):
     """How a platform keeps heavy jobs out of the way. A new one is one class and one line in
-    :func:`ballastd_coord.platforms.detect`."""
+    :func:`ballastd_coord.platforms.detect` and in ``_BACKENDS``."""
 
     name: str
     limits: str
@@ -63,10 +63,11 @@ class Backend(Protocol):
 
 
 def output(argv: Sequence[str]) -> str | None:
-    """What a program of the system prints, or ``None`` if it fails."""
+    """What a program of the system prints in the plain ``C`` locale, or ``None`` if it fails."""
     try:
         done = subprocess.run(  # noqa: S603
             argv,
+            env={**os.environ, "LC_ALL": "C"},
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
