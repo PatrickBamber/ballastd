@@ -31,6 +31,8 @@ from pathlib import Path
 
 from ballastd import failedoutput, hostos
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed, ensure_origins_allowed
+from ballastd.audit import audit
+from ballastd.autosettings import AutoSettingsChange, SettingsBook
 from ballastd.config import DEFAULT_PORT, DaemonConfig, DriverKind, concrete_cgroup_parent
 from ballastd.drivers.dispatch import DispatchDriver
 from ballastd.drivers.docker import DockerDriver, container_id_of
@@ -247,6 +249,7 @@ class DaemonRuntime:
         self._orchestrator: Orchestrator | None = None
         self.on_shutdown: list[Callable[[], None]] = []
         self._optimiser: Optimiser | None = None
+        self._auto_settings: SettingsBook | None = None
         self._store: StateStore | None = None
         self._lock: StateDirLock | None = None
         self.components: Components | None = None
@@ -272,6 +275,17 @@ class DaemonRuntime:
         if self._optimiser is None:
             raise RuntimeError("daemon runtime not started")
         return self._optimiser
+
+    @property
+    def auto_settings(self) -> SettingsBook:
+        if self._auto_settings is None:
+            raise RuntimeError("daemon runtime not started")
+        return self._auto_settings
+
+    def change_auto_settings(self, change: AutoSettingsChange) -> None:
+        """Saved, and in force from the next sample on."""
+        self.optimiser.configure(self.auto_settings.change(change))
+        audit("optimise.settings", **change.model_dump(exclude_unset=True))
 
     @property
     def store(self) -> StateStore:
@@ -402,6 +416,10 @@ class DaemonRuntime:
                 action.outcome.value,
                 action.detail,
             )
+        book = SettingsBook(cfg.auto_optimise, Path(cfg.state_dir))
+        self._auto_settings = book
+        if book.problem is not None:
+            log.warning("auto optimise: %s; the configuration is used instead", book.problem)
         idle_after = cfg.daemon.idle_after_s
         self._optimiser = Optimiser(
             orchestrator,
@@ -419,6 +437,7 @@ class DaemonRuntime:
             policy=POLICIES[cfg.daemon.optimise_policy],
             read=self.settings.read_metrics,
             max_age_s=self.sweep_max_age_s,
+            settings=book.current,
         )
         reaper = Reaper(orchestrator, components.liveness)
         self._tasks = [

@@ -10,6 +10,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - CI also runs the test suite on macOS (Apple Silicon, Python 3.12 and 3.14). Before, it tested the macOS code only on Linux.
 - `scripts/mac_smoke.sh` installs ballastd into a temporary directory on a Mac and checks it end to end.
+- **Advanced settings of Auto Optimise:** below which share of free memory it acts, how long the memory has to stay low, the pause between
+  stops, how many stops in a row, how long a plan stays valid, and how long to wait for a server. The defaults are the figures that were fixed before.
+  Change them in the dashboard under **Advanced**, with `ballast auto`, in `[auto_optimise]` in `ballastd.toml`, or over MCP.
+- `ballast auto mode` turns Auto Optimise on and off from the command line.
 
 ## [0.6.2] - 2026-12-25
 

@@ -29,6 +29,7 @@ import {
   throughput,
   workloadCards,
 } from "./visual.js";
+import { pending as pendingTuning, position, problemOf, tuningView, valueAt } from "./tuning.js";
 
 const TOKEN_KEY = "ballastd.token";
 const SIGNED_IN_KEY = "ballastd.signed-in";
@@ -706,6 +707,7 @@ function render() {
   $("auto-optimise").dataset.mode = localAuto ? status.auto_optimise : "off";
   const autoLocked = readOnly() || unavailable() || state.pending.has("auto");
   patch($("auto-optimise"), localAuto ? autoBar(status, autoLocked) : []);
+  renderTuning(localAuto && status.auto_settings != null);
   const events = localAuto ? status.auto_history ?? [] : [];
   $("auto-history").hidden = !events.length;
   patch($("auto-events"), events.map((event) => h("li", null, event)));
@@ -724,7 +726,57 @@ const fit = (area) => {
   for (const part of area.querySelectorAll("[data-wide]")) {
     part.style.width = `${part.dataset.wide}%`;
   }
+  for (const part of area.querySelectorAll("[data-at]")) {
+    part.style.left = `${part.dataset.at}%`;
+  }
 };
+
+const tuning = { session: null, found: null, draft: {} };
+
+function renderTuning(offered) {
+  $("auto-advanced").hidden = !offered;
+  if (tuning.session !== state.session) {
+    Object.assign(tuning, { session: state.session, found: null, draft: {} });
+    $("auto-advanced").open = false;
+  }
+  if (!offered) return;
+  const { found, draft } = tuning;
+  const rooms = state.data.status.pools
+    .filter((pool) => pool.admissible_bytes != null && pool.capacity_bytes)
+    .map((pool) => (100 * pool.admissible_bytes) / pool.capacity_bytes);
+  const saving = state.pending.has("tuning");
+  const locked = readOnly() || unavailable() || saving;
+  const lockedText = saving
+    ? "Saving\u2026"
+    : readOnly()
+      ? accessHelp()
+      : "No current figures from ballastd, so nothing can be changed now.";
+  const view = { locked, lockedText, rooms };
+  patch($("auto-tuning"), tuningView(found, draft, view));
+  fit($("auto-tuning"));
+  const changed = found?.settings.filter(({ source }) => source === "saved").length ?? 0;
+  $("auto-changed").hidden = !changed;
+  $("auto-changed").textContent = `${changed} changed`;
+}
+
+function fillTuning() {
+  const settings = tuning.found?.settings ?? [];
+  for (const input of $("auto-tuning").querySelectorAll("[data-tune]")) {
+    const setting = settings.find(({ name }) => name === input.dataset.tune);
+    input.value = tuning.draft[setting.name] ?? String(setting.value);
+  }
+  for (const input of $("auto-tuning").querySelectorAll("[data-slide]")) {
+    const setting = settings.find(({ name }) => name === input.dataset.slide);
+    input.value = String(position(setting, Number(tuning.draft[setting.name] ?? setting.value)));
+  }
+}
+
+function takeTuning(found) {
+  tuning.found = found;
+  tuning.draft = {};
+  renderTuning(true);
+  fillTuning();
+}
 
 function renderMachines() {
   const pending = mayLink() ? (state.links?.dashboards ?? []).filter((item) => !item.access) : [];
@@ -1849,6 +1901,63 @@ $("auto-optimise").addEventListener("click", (event) => {
     await api("POST", "optimise/auto", { mode });
     return `Auto Optimise is ${mode === "off" ? "off" : `on, ${mode}`}.`;
   });
+});
+
+$("auto-advanced").addEventListener("toggle", async () => {
+  if (!$("auto-advanced").open || Object.keys(tuning.draft).length) return;
+  const { session } = state;
+  try {
+    const found = await openSession()("GET", "optimise/settings", undefined, {
+      environment: "local",
+    });
+    if (session === state.session && !Object.keys(tuning.draft).length) takeTuning(found);
+  } catch (error) {
+    if (session === state.session) notify("error", explain(error));
+  }
+});
+
+$("auto-tuning").addEventListener("input", ({ target }) => {
+  const name = target.dataset.tune ?? target.dataset.slide;
+  const setting = tuning.found?.settings.find((each) => each.name === name);
+  if (!setting) return;
+  const slid = target.dataset.slide != null;
+  const next = slid ? String(valueAt(setting, target.value)) : target.value;
+  if (!problemOf(setting, next) && Number(next) === setting.value) delete tuning.draft[name];
+  else tuning.draft[name] = next;
+  renderTuning(true);
+  const other = slid ? "data-tune" : "data-slide";
+  const twin = $("auto-tuning").querySelector(`[${other}=${name}]`);
+  if (slid) twin.value = next;
+  else if (!problemOf(setting, target.value)) {
+    twin.value = String(position(setting, Number(target.value)));
+  }
+});
+
+const saveTuning = (changes, message) =>
+  perform("tuning", async (api) => {
+    takeTuning(await api("POST", "optimise/settings", changes, { environment: "local" }));
+    return message;
+  });
+
+$("auto-tuning").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!tuning.found || readOnly()) return;
+  const { changes, wrong } = pendingTuning(tuning.found.settings, tuning.draft);
+  if (!wrong && Object.keys(changes).length) saveTuning(changes, "Saved. It applies now.");
+});
+
+$("auto-tuning").addEventListener("click", ({ target }) => {
+  const button = target.closest("button");
+  if (!button || button.disabled || !tuning.found) return;
+  if (button.dataset.undo != null) {
+    takeTuning(tuning.found);
+  } else if (button.dataset.reset != null) {
+    const names = button.dataset.reset
+      ? [button.dataset.reset]
+      : tuning.found.settings.map(({ name }) => name);
+    const message = "Back to the configuration file or the default.";
+    saveTuning(Object.fromEntries(names.map((name) => [name, null])), message);
+  }
 });
 
 for (const name of ["optimise", "drain"]) {

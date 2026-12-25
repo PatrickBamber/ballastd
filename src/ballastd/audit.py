@@ -63,6 +63,7 @@ AuditEvent = Literal[
     "drain.begin",
     "drain.end",
     "optimise.reclaim",
+    "optimise.settings",
 ]
 
 AuditValue = str | int | float | bool | None

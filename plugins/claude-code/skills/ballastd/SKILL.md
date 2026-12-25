@@ -18,6 +18,8 @@ while you use them, and release it afterwards.
 | Run something ballastd does not launch (render, benchmark, training script) | `reserve_memory`, `renew_reservation`, `release_reservation` |
 | See who holds memory outside workloads | `list_reservations` |
 | Admission fails for no clear reason, or the host looks unhealthy | `doctor` |
+| See when Auto Optimise acts | `get_auto_optimise_settings` |
+| Change that | `set_auto_optimise_settings`, only when the user asks for it |
 | Tear everything down | `drain`, only when the user asks for it |
 
 Choose one `owner` per task, such as `claude-render-42`, and use it in every

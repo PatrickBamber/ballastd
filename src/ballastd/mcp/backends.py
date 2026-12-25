@@ -16,6 +16,7 @@ from ballastd.api.schemas import (
     ReserveRequest,
 )
 from ballastd.api.service import BallastService
+from ballastd.autosettings import AutoSettingsChange
 from ballastd.client import (
     ApiError,
     BallastClient,
@@ -76,6 +77,12 @@ class LocalBackend:
 
     async def drain(self, request: DrainRequest) -> JsonObject:
         return (await self._service().drain(close=request.close)).model_dump(mode="json")
+
+    async def auto_settings(self) -> JsonObject:
+        return self._service().auto_settings().model_dump(mode="json")
+
+    async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject:
+        return self._service().change_auto_settings(change).model_dump(mode="json")
 
 
 class RemoteBackend:
@@ -153,3 +160,10 @@ class RemoteBackend:
 
     async def drain(self, request: DrainRequest) -> JsonObject:
         return await self._call("POST", "/drain", request.model_dump())
+
+    async def auto_settings(self) -> JsonObject:
+        return await self._call("GET", "/optimise/settings")
+
+    async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject:
+        body = change.model_dump(exclude_unset=True)
+        return await self._call("POST", "/optimise/settings", body)
