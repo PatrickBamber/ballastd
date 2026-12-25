@@ -18,6 +18,7 @@ from ballastd.api.schemas import (
     ReservationRenewArgs,
     ReserveRequest,
 )
+from ballastd.autosettings import AutoSettingsChange
 from ballastd.mcp import SUPPORTED_PROTOCOL_VERSIONS, McpServer, ToolFailure
 from ballastd.mcp.server import FORBIDDEN, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND
 from ballastd.mcp.transports import run_stdio
@@ -61,6 +62,14 @@ class StubBackend:
 
     async def release_reservation(self, request: ReservationReleaseArgs) -> dict[str, Any]:
         raise ToolFailure("reservation_owner_mismatch", "not yours")
+
+    async def auto_settings(self) -> dict[str, Any]:
+        self.calls.append(("auto_settings", None))
+        return {"settings": []}
+
+    async def change_auto_settings(self, change: AutoSettingsChange) -> dict[str, Any]:
+        self.calls.append(("change_auto_settings", change))
+        return {"settings": []}
 
     async def drain(self, request: DrainRequest) -> dict[str, Any]:
         self.calls.append(("drain", request))
@@ -155,6 +164,8 @@ class TestTools:
             "renew_reservation",
             "release_reservation",
             "drain",
+            "get_auto_optimise_settings",
+            "set_auto_optimise_settings",
         }
         for tool in tools:
             schema = tool["inputSchema"]
