@@ -4,6 +4,7 @@
 #   scripts/mac_smoke.sh                  this checkout
 #   scripts/mac_smoke.sh --wheel FILE     a wheel that was built before
 #   scripts/mac_smoke.sh --pypi [VERSION] PyPI
+#   --python PATH uses this Python instead of the first one on the PATH that is new enough
 #   --keep leaves the temporary directory in place, --no-tray skips the icon in the menu bar
 #
 # Everything, also HOME and the caches, is inside one temporary directory, which is removed at
@@ -14,7 +15,7 @@
 set -u
 
 usage() {
-    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -27,6 +28,7 @@ WHEEL=""
 VERSION=""
 KEEP=0
 TRAY=1
+PYTHONS=(python3 python3.14 python3.13 python3.12 python3.11)
 while [ $# -gt 0 ]; do
     case "$1" in
         --wheel)
@@ -44,6 +46,11 @@ while [ $# -gt 0 ]; do
                     shift
                     ;;
             esac
+            ;;
+        --python)
+            [ $# -ge 2 ] || die "--python needs a path"
+            PYTHONS=("$2")
+            shift
             ;;
         --keep) KEEP=1 ;;
         --no-tray) TRAY=0 ;;
@@ -72,7 +79,7 @@ esac
 command -v curl >/dev/null || die "curl is missing"
 
 PYTHON=""
-for candidate in python3 python3.14 python3.13 python3.12 python3.11; do
+for candidate in "${PYTHONS[@]}"; do
     found="$(command -v "$candidate" 2>/dev/null)" || continue
     if "$found" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
         PYTHON="$("$found" -c 'import sys; print(sys.executable)')"
@@ -87,6 +94,7 @@ WORK="$(cd "$WORK" && pwd -P)"
 USER_HOME="${HOME:-/nonexistent}"
 DAEMON=""
 TRAY_PID=""
+CHILD=""
 PASSED=0
 FAILED=0
 SKIPPED=0
@@ -110,7 +118,11 @@ end_process() {
 clean_up() {
     trap - EXIT INT TERM HUP
     end_process "$TRAY_PID"
+    if [ -n "$DAEMON" ] && kill -0 "$DAEMON" 2>/dev/null; then
+        "$BALLAST" drain --url "$URL" --timeout 15 >/dev/null 2>&1
+    fi
     end_process "$DAEMON"
+    end_process "$CHILD"
     if [ "$KEEP" = 1 ]; then
         echo "kept: $WORK"
     else
@@ -215,7 +227,7 @@ fi
 echo
 echo "Command line, without a daemon"
 expect "ballast --version" 0 "$BALLAST" --version
-sed 's/^/      /' "$WORK/out"
+private <"$WORK/out" | sed 's/^/      /'
 [ -z "$VERSION" ] || says "it is version $VERSION" "$VERSION"
 expect "ballastd is the same command" 0 "$WORK/venv/bin/ballastd" --version
 expect "ballast --help" 0 "$BALLAST" --help
@@ -236,6 +248,7 @@ DRIVER=process
 [ "$SYSTEM" = Darwin ] || DRIVER=fake
 expect "init --detect reads the hardware" 0 \
     "$BALLAST" init --detect --driver "$DRIVER" --output "$CONFIG"
+touch "$CONFIG"
 grep -E '^# Detected|capacity_bytes|floor_bytes' "$CONFIG" | sed 's/^/      /'
 DOMAIN="$(sed -n '/topology.domains/,$ s/^id = "\(.*\)"/\1/p' "$CONFIG" | head -n 1)"
 cat >>"$CONFIG" <<TOML
@@ -249,7 +262,12 @@ argv = ["/bin/sleep", "600"]
 TOML
 expect "config check" 0 "$BALLAST" config check "$CONFIG"
 expect "doctor" 0 "$BALLAST" doctor --config "$CONFIG"
-expect "service print installs nothing" 0 "$BALLAST" service print --config "$CONFIG"
+expect "service print" 0 "$BALLAST" service print --config "$CONFIG"
+if [ -e "$HOME/Library/LaunchAgents" ] || [ -e "$HOME/.config/systemd" ]; then
+    fail "it installs nothing"
+else
+    pass "it installs nothing"
+fi
 expect "mcp config" 0 "$BALLAST" mcp config --client generic
 expect "status without a daemon ends with 3" 3 "$BALLAST" status --url "$URL"
 
@@ -303,6 +321,7 @@ if [ "$READY" = 1 ]; then
             if [ "$DRIVER" = process ] && [ -n "$CHILD" ]; then
                 if ends_within "$CHILD" 5; then
                     pass "its process is gone"
+                    CHILD=""
                 else
                     fail "its process is gone"
                 fi
@@ -312,6 +331,8 @@ if [ "$READY" = 1 ]; then
             "$BALLAST" run smoke --url "$URL" -- /usr/bin/true
         expect "reserve holds memory for a command" 0 \
             "$BALLAST" reserve 16MiB --url "$URL" -- /usr/bin/true
+    elif [ -n "${CI:-}" ]; then
+        fail "workloads and reservations: there is no room for 64 MiB"
     else
         skip "workloads and reservations" "this computer has too little free memory now"
     fi
@@ -367,6 +388,7 @@ PYTHON
         fail "the page is served"
     fi
     : >"$WORK/out"
+    touch "$WORK/page.html"
     COUNT=0
     TODO="$(grep -oE 'ui/assets/[a-z-]+\.[a-z]+' "$WORK/page.html" | sed 's#.*/##' | sort -u)"
     SEEN=" "
@@ -407,13 +429,15 @@ PYTHON
     else
         "$BALLAST" tray --url "$URL" >"$WORK/out" 2>&1 </dev/null &
         TRAY_PID=$!
-        if ends_within "$TRAY_PID" 6; then
-            fail "the icon in the menu bar stays for 6 seconds"
-        else
-            pass "the icon in the menu bar stays for 6 seconds"
-        fi
+        STAYS=1
+        ends_within "$TRAY_PID" 6 && STAYS=0
         end_process "$TRAY_PID"
         TRAY_PID=""
+        if [ "$STAYS" = 1 ] && ! grep -q 'Traceback' "$WORK/out"; then
+            pass "the icon in the menu bar stays for 6 seconds"
+        else
+            fail "the icon in the menu bar stays for 6 seconds"
+        fi
     fi
 
     echo
