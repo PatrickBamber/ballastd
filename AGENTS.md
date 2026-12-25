@@ -17,7 +17,7 @@ python3 scripts/check_release_package.py   # build wheel + sdist, inspect, insta
 scripts/mac_smoke.sh [--wheel FILE|--pypi [VERSION]] [--python PATH]   # installs into a temporary directory and checks it on a real Mac
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--env-file F]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
-ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [--cgroup P | --pid N] [--no-scope] [-- CMD…]
+ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [--cgroup P | --pid N] [--no-scope] [--wait S] [-- CMD…]
 ballast reservations|drain [--close]
 ballast lease acquire W [--owner O] [--ttl S|never] [--idle-ttl S|never]   # standing lease, waits for readiness
 ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # owner default: cli-<user>
@@ -89,6 +89,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `orchestrator/attribution.py` | Resolves reservation targets on the host and keeps them disjoint from workload scopes and each other |
 | `probes/usage.py` | `SharedGpuUsage`: NVML per-process memory of unified-memory GPUs, used by sweeps, reservations and `calibrate`; `AmdGpuUsage`: VRAM/GTT per process on AMD GPUs, used by sweeps and reservations |
 | `probes/drm_fdinfo.py`, `probes/amd_smi.py` | amdgpu clients from `/proc/<pid>/fdinfo`; `amd-smi process\|list --json` fallback (fixture-verified only, no real AMD hardware yet) |
+| `probes/macos_private.py` | macOS: resident memory that a process holds alone (`libproc`, ctypes), so reservations can be added up |
 | `transientscope.py` | `systemd-run --user --scope` for `ballast reserve -- CMD` |
 | `readiness.py` | `[workloads.readiness]` probes (loopback HTTP GET / TCP connect, validated at load); STARTING -> RUNNING only once it passes |
 | `__init__.py` | `__version__`, the only place the version is set (`pyproject.toml` reads it; `X.Y.Z.devN` between releases; the plugin manifests must equal it, as `X.Y.Z-dev.N`) |
@@ -135,6 +136,8 @@ All must pass with zero warnings before committing. Verification runbook:
   workload scope or another target. That is checked in the same synchronous step that
   records it (`_check_claim`, symmetric) and on every sweep; an overlapping, replaced,
   unreadable or implausible one is held in full and cannot fail a sweep.
+- A reservation with `wait_s` waits on the ledger only (`_wait_for_room`), never by sweeps of its own; it sweeps
+  before it decides. A drain or shutdown ends the wait. Swap and the pressure level of macOS never enter a decision.
 - `last_sweep_error`/`sweep_age_s` live on the orchestrator and describe every sweep.
 - `ballast run|reserve` do slow work in `_prepare`, before anything is held; the
   "still held?" check stays directly before `Popen`.
@@ -259,8 +262,9 @@ All must pass with zero warnings before committing. Verification runbook:
   invoke the docker CLI: only docker launches, container cgroups, or reclaiming an
   unknown-kind launch with the CLI installed do.
 - macOS scopes are process groups named `/ballast-pgrp/<pgid>-<leader start>`; their usage is the
-  largest member's RSS, never a sum (forks share pages), and of all PID holds only the largest is
-  credited (`targets_share_pages`). A group is gone only if `killpg(pgid, 0)` says `ESRCH`, only
+  largest member's RSS, never a sum (forks share pages). A PID hold covers the process and its descendants (`read_trees`), each process for its nearest
+  target only and never one of a workload's group. Its figure is a sum of private pages
+  (`probes/macos_private.py`), which are in one process at most; where they cannot be read, only the largest of those holds is credited, by RSS. A group is gone only if `killpg(pgid, 0)` says `ESRCH`, only
   zombies are left, its leader is a later process, or a member is in another session. `ps` failing
   or listing nothing for an existing group is an error, never "empty".
 - A macOS group is signalled only while proven to be the workload's: unreaped leader (`anchor`),
@@ -370,7 +374,7 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | `release_lease` | mutate | `lease_id`, `owner` |
 | `doctor` | read | none |
 | `list_reservations` | read | none |
-| `reserve_memory` | mutate | `bytes` xor `size`, `owner`, `pool?`, `ttl_s?`, `label?`, `evict?`, `cgroup?` or `pid?`, `boot_id?` |
+| `reserve_memory` | mutate | `bytes` xor `size`, `owner`, `pool?`, `ttl_s?`, `label?`, `evict?`, `cgroup?` or `pid?`, `boot_id?`, `wait_s?` (0 to 60) |
 | `renew_reservation` | mutate | `reservation_id`, `owner`, `ttl_s?` |
 | `release_reservation` | mutate | `reservation_id`, `owner` |
 | `drain` | mutate | `close?` |

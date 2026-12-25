@@ -41,6 +41,7 @@ from ballastd.strict import MAX_BYTES, MIN_SECONDS, Identifier, StrictModel, Tim
 __all__ = [
     "DEFAULT_RESERVATION_TTL_S",
     "MAX_RESERVATION_TTL_S",
+    "MAX_RESERVE_WAIT_S",
     "Attribution",
     "AttributionTarget",
     "CgroupTarget",
@@ -61,6 +62,9 @@ _NS = 1_000_000_000
 DEFAULT_RESERVATION_TTL_S = 300.0
 #: Upper bound on one reservation lifetime; longer jobs renew (``ballast reserve`` does).
 MAX_RESERVATION_TTL_S = 24 * 3600.0
+
+MAX_RESERVE_WAIT_S = 60.0
+"""Longest time that one request may wait for room."""
 
 #: A reservation TTL in seconds: at least 1 ms, at most a day.
 ReservationTtl = Annotated[float, Strict(), Field(ge=MIN_SECONDS, le=MAX_RESERVATION_TTL_S)]
@@ -91,7 +95,8 @@ class CgroupTarget(StrictModel):
 
 
 class PidTarget(StrictModel):
-    """One process instance (never its children) uses the reservation."""
+    """One process instance uses the reservation: on macOS with its descendants, elsewhere
+    never with its children."""
 
     kind: Literal["pid"] = "pid"
     pid: Pid

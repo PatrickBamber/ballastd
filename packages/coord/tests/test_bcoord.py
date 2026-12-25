@@ -355,6 +355,35 @@ def test_disable_removes_what_enable_wrote_and_nothing_else(tmp_path: Path) -> N
     assert config.with_suffix(".toml.off").read_text() == "[weights]\nbatch = 10\n"
 
 
+def test_disable_removes_its_empty_directory_only(tmp_path: Path) -> None:
+    home = Home(tmp_path)
+    directory = tmp_path / ".config" / "bcoord"
+    home.run("enable")
+    assert home.run("disable").stdout == "off\n"
+    assert not directory.exists()
+    assert directory.parent.is_dir()
+    assert home.run("disable").stdout == "it was off\n"
+    assert home.run("enable").returncode == 0
+    (directory / "notes").write_text("mine")
+    home.run("disable")
+    assert [path.name for path in directory.iterdir()] == ["notes"]
+
+
+def test_enable_survives_a_disable_that_removes_the_directory(home: Home) -> None:
+    """Both wait for the lock of a directory that the first of them may remove."""
+    path = home.root / ".config/bcoord/config.toml"
+    for _ in range(3):
+        home.run("enable")
+        holder = os.open(path.parent, os.O_RDONLY)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        waiting = [home.start("disable"), home.start("enable"), home.start("enable")]
+        time.sleep(0.5)
+        os.close(holder)
+        said = [each.communicate(timeout=20) for each in waiting]
+        assert [each.returncode for each in waiting] == [0, 0, 0], said
+        assert path.parent.exists() == path.exists()
+
+
 def test_status_in_plain_words(home: Home) -> None:
     text = home.run("status").stdout
     assert text.startswith("on\n")

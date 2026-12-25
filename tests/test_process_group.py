@@ -19,7 +19,7 @@ from ballastd.ledger import LedgerEntry
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator import ProbeSweepSource
 from ballastd.orchestrator.attribution import AttributedHold, HostAttributor
-from ballastd.probes import macos_uma, process_group
+from ballastd.probes import macos_private, macos_uma, process_group
 from ballastd.probes.process_group import (
     GroupMember,
     GroupUnproven,
@@ -348,6 +348,7 @@ def test_process_probe_disagreeing_with_kill_is_unknown(mac: FakeMac) -> None:
 
 
 BRANCH_SOURCES = (
+    macos_private,
     macos_uma,
     process_group,
     macos_process,

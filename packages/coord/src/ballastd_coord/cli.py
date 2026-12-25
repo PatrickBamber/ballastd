@@ -8,6 +8,7 @@ import math
 import os
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import asdict
 from importlib.resources import files
 from pathlib import Path
@@ -110,8 +111,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _enable(skills: Sequence[str]) -> int:
     path = config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with settings.locked(path):
+    with settings.locked(path, create=True):
         if path.exists():
             print(f"already on: {path}")
             load()
@@ -137,6 +137,8 @@ def _disable() -> int:
             kept = path.with_suffix(".toml.off")
             changed = path.read_bytes() != DEFAULT_TEXT.encode()
             path.replace(kept) if changed else path.unlink()
+            with suppress(OSError):
+                path.parent.rmdir()
             print(f"off; your changes are kept in {kept}" if changed else "off")
         else:
             print("it was off")

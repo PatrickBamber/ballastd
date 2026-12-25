@@ -35,13 +35,15 @@ All byte quantities are integer bytes; pressure averages are percentages.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from enum import StrEnum
-from typing import Annotated, Protocol, Self, runtime_checkable
+from typing import Annotated, Literal, Protocol, Self, runtime_checkable
 
 from pydantic import BeforeValidator, Field, model_validator
 from pydantic.types import Strict
 
 from ballastd.lease import CgroupPath
+from ballastd.reservation import PidTarget
 from ballastd.strict import ByteCount, FrozenMap, Identifier, SafeText, StrictModel, enum_input
 from ballastd.topology import normalize_device
 
@@ -55,6 +57,7 @@ __all__ = [
     "MemInfo",
     "MemInfoProbe",
     "MemoryPressure",
+    "PressureLevel",
     "PressureProbe",
     "PressureStall",
     "RefaultCounters",
@@ -63,12 +66,16 @@ __all__ = [
     "ScopeState",
     "SwapCounters",
     "SwapProbe",
+    "SystemPressure",
+    "SystemPressureProbe",
     "TargetProbe",
+    "TreeProbe",
     "WorkloadUsage",
     "WorkloadUsageProbe",
 ]
 
 _Count = Annotated[int, Strict(), Field(ge=0)]
+_WholePercent = Annotated[int, Strict(), Field(ge=0, le=100)]
 _Percent = Annotated[float, Strict(), Field(ge=0, le=100)]
 
 
@@ -77,6 +84,9 @@ class MemInfo(StrictModel):
     mem_available: ByteCount
     swap_total: ByteCount
     swap_free: ByteCount
+    swap_on_demand: Annotated[bool, Strict()] = False
+    """The system makes swap files as it needs them (macOS), so a ``swap_total`` of 0 is a
+    figure. Elsewhere it means that there is no swap."""
     file_cache: ByteCount | None = None
     """``Inactive(file)`` on Linux: file cache the kernel gives back first, already part
     of ``mem_available``. ``None`` elsewhere. For people only."""
@@ -102,6 +112,16 @@ class PressureStall(StrictModel):
 class MemoryPressure(StrictModel):
     some: PressureStall
     full: PressureStall
+
+
+PressureLevel = Literal["normal", "warning", "critical"]
+
+
+class SystemPressure(StrictModel):
+    """What the system itself says about its memory (macOS has no PSI). For people only."""
+
+    level: PressureLevel
+    available_percent: _WholePercent
 
 
 class RefaultCounters(StrictModel):
@@ -247,6 +267,11 @@ class PressureProbe(Protocol):
 
 
 @runtime_checkable
+class SystemPressureProbe(Protocol):
+    def read_system_pressure(self) -> SystemPressure: ...
+
+
+@runtime_checkable
 class RefaultProbe(Protocol):
     def read_refaults(self) -> RefaultCounters: ...
 
@@ -302,6 +327,18 @@ class TargetProbe(Protocol):
         Raises :class:`~ballastd.errors.ScopeGone` once that instance has ended,
         and :class:`~ballastd.errors.ProbeError` if its memory cannot be read.
         """
+        ...
+
+
+@runtime_checkable
+class TreeProbe(Protocol):
+    """For hosts without cgroups: a reservation's process with everything it started."""
+
+    def read_trees(
+        self, targets: Mapping[str, PidTarget], scopes: Collection[str]
+    ) -> dict[str, int]:
+        """Host memory per target, in figures that never count the same page twice, nor
+        any of a workload's scope. A target that cannot be measured is absent."""
         ...
 
 

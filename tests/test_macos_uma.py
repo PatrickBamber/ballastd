@@ -117,7 +117,9 @@ def test_probe_reads_total_and_available() -> None:
         ["/usr/sbin/sysctl", "-n", "hw.memsize"],
         ["/usr/sbin/sysctl", "-n", "vm.pagesize"],
         ["/usr/bin/vm_stat"],
+        ["/usr/sbin/sysctl", "-n", "vm.swapusage"],
         ["/usr/bin/vm_stat"],
+        ["/usr/sbin/sysctl", "-n", "vm.swapusage"],
     ]
 
 

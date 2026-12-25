@@ -14,9 +14,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stops, how many stops in a row, how long a plan stays valid, and how long to wait for a server. The defaults are the figures that were fixed before.
   Change them in the dashboard under **Advanced**, with `ballast auto`, in `[auto_optimise]` in `ballastd.toml`, or over MCP.
 - `ballast auto mode` turns Auto Optimise on and off from the command line.
+- **A reservation can wait for room:** `ballast reserve --wait S`, or `wait_s` over HTTP and MCP, up to 60 seconds. Before, a caller that saw enough
+  room in `GET /status` could still be refused because another one was faster. A refusal now has details: what
+  would fit (`admissible_bytes`) and when to ask again (`retry_after_s`).
+- **Swap and memory pressure on macOS** in `GET /status`, `ballast status`, MCP `get_status` and the dashboard. They are only shown.
 
 ### Fixed
 
+- **macOS counted the memory of `ballast reserve` twice:** the reservation stayed held in full on top of what the command used, so about half as
+  many jobs ran at once. It is now attributed to the command's process and everything that starts, and all reservations are
+  credited, not only the largest. Pages that forked processes share, and pages of mapped files, still stay held. `--pid` on macOS now includes descendants. On Linux
+  without a systemd user manager the command's own process is measured.
 - A workload could stop a running one of a higher priority: priority only sorted the victims. Now a workload
   stops only those of the same or a lower priority, and a reservation only those of priority 0 or lower. If that
   does not make enough room, the request fails with `insufficient_memory`, and the message and the plan

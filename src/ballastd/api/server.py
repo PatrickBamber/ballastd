@@ -33,11 +33,11 @@ import platform
 import re
 import socket
 import stat
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar
 
 import uvicorn
 from fastapi import Depends, FastAPI, Request
@@ -146,6 +146,10 @@ __all__ = [
 
 log = logging.getLogger("ballastd")
 
+_T = TypeVar("_T")
+_CONNECTED_S = 0.5
+"""How often to look whether the caller of a waiting request is still there."""
+
 _DRAIN_ALL = DrainBody()
 
 _STATUS: tuple[tuple[type[BallastError], int], ...] = (
@@ -211,6 +215,21 @@ def error_body(
     code: str, message: str, details: list[dict[str, Any]] | None = None
 ) -> dict[str, Any]:
     return {"error": {"code": code, "message": message, "details": details or []}}
+
+
+async def _while_connected(request: Request, work: Coroutine[Any, Any, _T]) -> _T:
+    """The result of ``work``, which is cancelled once nobody is there to receive it."""
+    task = asyncio.ensure_future(work)
+    try:
+        while not (await asyncio.wait({task}, timeout=_CONNECTED_S))[0]:
+            if await request.is_disconnected():
+                task.cancel()
+                await asyncio.wait({task})
+                if task.cancelled():
+                    raise AdmissionTimeout("the caller went away while it waited")
+        return await task
+    finally:
+        task.cancel()
 
 
 def _json(model: BaseModel | tuple[BaseModel, ...], status: int = 200) -> JSONResponse:
@@ -622,7 +641,10 @@ def _install_routes(app: FastAPI, service: BallastService, auth: AuthConfig) -> 
 
     @app.post("/reservations")
     async def reserve(body: ReserveRequest, _: Mutate, request: Request) -> JSONResponse:
-        return _json(await _service(request).reserve(body), 201)
+        reserving = _service(request).reserve(body)
+        if body.wait_s:
+            return _json(await _while_connected(request, reserving), 201)
+        return _json(await reserving, 201)
 
     @app.post("/reservations/{reservation_id}/attribution")
     async def attribute_reservation(

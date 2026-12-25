@@ -10,8 +10,10 @@ import pytest
 
 from ballastd.api.auth import AuthConfig
 from ballastd.api.runtime import ServerSettings
+from ballastd.api.schemas import ReserveRequest
 from ballastd.api.server import create_app
 from ballastd.config import DaemonConfig
+from ballastd.mcp.backends import RemoteBackend
 from ballastd.orchestrator import InsufficientMemory
 from tests.asgi import AsgiClient, running
 from tests.test_api import GIB, MUTATE, READ, make_config, run_app
@@ -420,3 +422,61 @@ def test_ready_is_false_while_draining(tmp_path: Path) -> None:
         assert service.ready().ready is True
 
     run_app(tmp_path, scenario)
+
+
+def test_a_short_wait_gets_the_room_that_a_poll_would_miss(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        first = (await _reserve(c, size="40GiB"))["reservation"]["reservation_id"]
+        body = {"owner": "next", "size": "30GiB"}
+        refused = await c.request("POST", "/reservations", body)
+        assert refused.status == 409
+        (told,) = refused.data["error"]["details"]
+        assert told["admissible_bytes"] == 20 * GIB
+        assert told["retry_after_s"] > 0
+        waiting = asyncio.ensure_future(
+            c.request("POST", "/reservations", {**body, "wait_s": 20.0})
+        )
+        await asyncio.sleep(0.2)
+        assert not waiting.done()
+        await c.request("DELETE", f"/reservations/{first}", {"owner": "bench"})
+        assert (await asyncio.wait_for(waiting, 10)).status == 201
+        for wrong in (-1, 61, True, "5"):
+            bad = await c.request("POST", "/reservations", {**body, "wait_s": wrong})
+            assert bad.status == 422
+
+    run_app(tmp_path, scenario)
+
+
+def test_nobody_gets_the_room_of_a_caller_that_hung_up(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        first = (await _reserve(c, size="40GiB"))["reservation"]["reservation_id"]
+        body = {"owner": "gone", "size": "30GiB", "wait_s": 30.0}
+        waiting = asyncio.ensure_future(c.request("POST", "/reservations", body))
+        await asyncio.sleep(0.1)
+        c.gone.set()
+        await asyncio.wait({waiting}, timeout=10)
+        assert waiting.done()
+        c.gone.clear()
+        await c.request("DELETE", f"/reservations/{first}", {"owner": "bench"})
+        assert (await c.request("GET", "/reservations")).data == []
+
+    run_app(tmp_path, scenario)
+
+
+def test_the_mcp_proxy_waits_as_long_as_the_daemon_may() -> None:
+    asked: list[tuple[Any, float | None]] = []
+
+    class Client:
+        timeout = 5.0
+
+        def call(self, _m: str, _p: str, body: Any, *, timeout: float | None = None) -> Any:
+            asked.append((body, timeout))
+            return {}
+
+    backend = RemoteBackend(Client())  # type: ignore[arg-type]
+    for wait_s in (None, 30.0):
+        request = ReserveRequest(owner="me", bytes=1, wait_s=wait_s)
+        asyncio.run(backend.reserve_memory(request))
+    assert [timeout for _, timeout in asked] == [None, 35.0]
+    assert "wait_s" not in asked[0][0]
+    assert asked[1][0]["wait_s"] == 30.0

@@ -160,8 +160,15 @@ signalled.
 - On Linux with a systemd user manager, CMD runs in its own transient scope and the
   reservation is *attributed* to it: only what CMD does not use yet stays held, so its memory
   is not counted twice. `--no-scope` (or `BALLAST_SCOPE=0`) turns this off.
-- For a job that already runs, use `--cgroup PATH` (Linux) or `--pid PID` (that one process,
-  without its children; the daemon's user must be able to read it).
+- On macOS it is attributed to CMD's process and everything that starts. On Linux without a
+  systemd user manager it is attributed to CMD's process alone, so what its children use
+  stays held as well. In a container with process IDs of its own, nothing is attributed.
+- For a job that already runs, use `--cgroup PATH` (Linux) or `--pid PID` (on macOS with
+  everything it started, elsewhere without its children; the daemon's user must be able to read it).
+- `--wait S` (`wait_s`, up to 60) waits for room instead of failing at once. Without it, a request that does
+  not fit fails with `insufficient_memory`. Its `details` name the `pool`, `requested_bytes`,
+  `admissible_bytes` and `retry_after_s`. Do not poll `GET /status` first: others can take the room
+  between the two calls. The daemon checks and reserves in one step.
 - On Linux, Docker starts containers outside the launcher's scope. By default,
   `ballast reserve 24GiB -- docker run --rm IMAGE` measures the container automatically.
   A private PATH entry captures the first `docker run` or `docker container run` at
@@ -312,8 +319,14 @@ from Linux:
 - **Orphans after a restart:** if a main process exits while the daemon is down and leaves
   children, macOS cannot prove the group is still the workload's. The daemon warns, never
   signals it, and holds the charge until the group is gone. Stop such processes yourself.
+- **Reservations** are attributed to a process with everything it started. Counted is the resident memory
+  that each process holds alone, so several reservations add up. Memory that processes share
+  (a fork, a shared segment) and pages of mapped files stay held. So does what a process of another user holds, but for the largest one, and what a child keeps after
+  its parent has ended.
+- **Swap and pressure** in `GET /status` come from `vm.swapusage` and the kernel's own pressure
+  level. They are only shown: neither stops a start.
 - No PSI thrash guard, no `--cgroup`, no Docker workloads, no `demo` driver and no
-  `calibrate`. With several `--pid` reservations only the largest process is credited.
+  `calibrate`.
   (`ballast demo` itself works on macOS.)
 
 `driver = "fake"` admits and tracks leases without launching anything. Verified on real
@@ -669,11 +682,12 @@ Each pool in `GET /status` and `ballast status --json` reports:
 | `unattributed_reserved_bytes` | The part of `reserved_bytes` whose use cannot be measured |
 | `headroom_bytes` | `observed_headroom - reservation_debt`: what every admission decision uses |
 | `admissible_bytes` | `headroom - floor`: the largest new charge that fits without eviction |
-| `swap` | On Linux with swap, for the pool of the host's memory: total and used bytes, and how fast it moves in and out |
+| `swap` | On Linux with swap and on macOS (0 of 0 until it makes a swap file), for the pool of the host's memory: total and used bytes, and how fast it moves in and out |
 
 `psi` in `GET /status` has the share of time that programs waited for memory, and the limits
 (`some_limit`, `full_limit`) at which new starts stop. The dashboard shows both, and warns from a
-fifth of a limit on.
+fifth of a limit on. On macOS, which has no PSI, `enabled` is `false`, and `level` (`normal`, `warning`
+or `critical`) and `available_percent` have what the kernel says.
 
 `GET /status` also reports `last_sweep_at`, `last_sweep_age_s`, `last_sweep_error` and
 `sweep_stale`. When the last sweep failed or is too old, `ballast status` prints
@@ -683,7 +697,7 @@ fifth of a limit on.
 
 An attributed reservation holds `max(0, reserved - usage)`, measured on every sweep. For
 `--pid`, usage is the process's proportional share of its anonymous memory (`Pss_Anon`) plus
-its GPU memory. When a 12 GiB reservation's job has allocated 10 GiB, 2 GiB stay held.
+its GPU memory. On macOS it is the private memory of the process and its descendants. When a 12 GiB reservation's job has allocated 10 GiB, 2 GiB stay held.
 
 An unattributed reservation is held in full, so memory its job allocates is counted twice.
 This is deliberate: assuming the job had finished allocating could admit work that runs the

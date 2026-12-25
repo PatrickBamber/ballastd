@@ -66,8 +66,10 @@ do not start work.
    already runs on the daemon's host, add its `pid` or `cgroup`.
 
    ```json
-   {"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "codex-task-1", "ttl_s": 900, "evict": false}}
+   {"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "codex-task-1", "ttl_s": 900, "evict": false, "wait_s": 30}}
    ```
+
+   `wait_s` waits up to 60 s for room. Do not poll `get_status` for it: another caller can be faster.
 
 2. Call `renew_reservation` before `ttl_s` runs out. `list_reservations` shows the time left.
 

@@ -17,3 +17,4 @@ First version, 0.1.0, not released yet.
   `nice`. A `latency` job that such a batch job starts keeps the `utility` level. A configuration file that was made by an earlier build keeps its `background`; `bcoord config reset macos.batch` changes that.
 - `bcoord config get`, `set` and `reset` show and change every setting from the command line.
 - `bcoord enable` and `bcoord disable` turn it on and off. It is off after the installation.
+- `bcoord disable` also removes its configuration directory if that is empty.

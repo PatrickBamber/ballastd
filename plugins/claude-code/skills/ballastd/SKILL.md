@@ -108,8 +108,10 @@ For a job that something else starts:
    `pool` if the host has more than one:
 
    ```json
-   {"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "claude-task-1", "label": "render", "ttl_s": 900, "evict": false}}
+   {"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "claude-task-1", "label": "render", "ttl_s": 900, "evict": false, "wait_s": 30}}
    ```
+
+   `wait_s` waits up to 60 s for room. Do not poll `get_status` for it: another caller can be faster.
 
    `evict` defaults to true, which may stop evictable workloads of priority 0
    or lower. Pass false unless the user accepts that. If the job already runs on
