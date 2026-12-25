@@ -717,9 +717,10 @@ def test_run_ends_its_command_when_the_workload_is_evicted(daemon: Daemon) -> No
             api.call("POST", f"/profiles/{name}/activate", {"owner": "agent"})
         ended = running.result()
     assert ended.returncode == 7, ended.stderr
-    assert "to free memory for other work" in ended.stderr
+    assert "to free memory for workload gamma-" in ended.stderr
     status = ballast("status", "--url", daemon.url)
     assert "evicted: alpha" in status.stdout, status.stdout
+    assert "to free memory for workload gamma-" in status.stdout, status.stdout
 
 
 def test_uds_only_and_calibrate(tmp_path: Path, marker: str) -> None:

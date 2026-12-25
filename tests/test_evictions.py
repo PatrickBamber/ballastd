@@ -102,7 +102,7 @@ def test_the_lease_of_an_evicted_workload_says_so(store: StateStore) -> None:
     async def scenario() -> None:
         first = await orch.acquire("a", "x")
         await orch.acquire("b", "y")
-        with pytest.raises(LeaseEvicted, match="to free memory for other work"):
+        with pytest.raises(LeaseEvicted, match="to free memory for workload b-"):
             orch.renew(first.lease.lease_id, "x")
         with pytest.raises(LeaseEvicted, match="Do not start it again"):
             await orch.release(first.lease.lease_id, "x")
@@ -174,7 +174,8 @@ def test_the_api_carries_reason_and_wait(tmp_path: Path) -> None:
     async def scenario(c: AsgiClient) -> None:
         small = (await c.request("POST", "/leases", {"workload": "small", "owner": "a"})).data
         assert "retry_after_s" not in (await c.request("POST", "/plan", {"workload": "small"})).data
-        await c.request("POST", "/leases", {"workload": "big", "owner": "b"})
+        big = (await c.request("POST", "/leases", {"workload": "big", "owner": "b-secret"})).data
+        cause = {"kind": "workload", "id": big["workload_id"], "spec_name": "big"}
         path = f"/leases/{small['lease']['lease_id']}"
         for method, where in (("POST", f"{path}/renew"), ("DELETE", path)):
             gone = await c.request(method, where, {"owner": "a"})
@@ -183,10 +184,15 @@ def test_the_api_carries_reason_and_wait(tmp_path: Path) -> None:
             assert error["code"] == "lease_evicted"
             (facts,) = error["details"]
             assert (facts["workload"], facts["reason"]) == ("small", "evicted")
+            assert facts["evicted_for"] == cause
+            assert "b-secret" not in str(gone.data)
+            assert big["lease"]["lease_id"] not in str(gone.data)
             assert 0 < facts["retry_after_s"] <= 60
             assert 0 < int(gone.headers["retry-after"]) <= 60
         (ending,) = (await c.request("GET", "/status")).data["endings"]
         assert ending["reason"] == "evicted"
+        assert ending["evicted_for"] == cause
+        assert f"for workload {big['workload_id']}, " in _evicted_line(ending)
         assert 0 < ending["retry_after_s"] <= 60
         assert "retry after" in _evicted_line(ending)
 
@@ -219,3 +225,54 @@ def test_the_plan_says_what_an_acquire_would(tmp_path: Path) -> None:
         assert told["structuredContent"]["error"]["details"][0]["retry_after_s"] > 0
 
     run_app(tmp_path, scenario)
+
+
+def test_a_reservation_and_the_operator_are_named_too(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        async def ended() -> dict[str, dict[str, object]]:
+            found = (await c.request("GET", "/status")).data["endings"]
+            return {e["spec_name"]: e for e in found}
+
+        held = (await c.request("POST", "/leases", {"workload": "big", "owner": "a"})).data
+        body = {"bytes": 40 * GIB, "owner": "train", "label": "private words"}
+        made = (await c.request("POST", "/reservations", body)).data["reservation"]
+        cause = {"kind": "reservation", "id": made["reservation_id"], "spec_name": None}
+        assert (await ended())["big"]["evicted_for"] == cause
+        gone = await c.request("POST", f"/leases/{held['lease']['lease_id']}/renew", {"owner": "a"})
+        assert f"to free memory for reservation {made['reservation_id']}" in str(gone.data)
+        assert "private words" not in str(gone.data)
+
+        held = (await c.request("POST", "/leases", {"workload": "pinned", "owner": "a"})).data
+        await c.request("POST", f"/workloads/{held['workload_id']}/stop", {})
+        operator = {"kind": "operator", "id": None, "spec_name": None}
+        assert (await ended())["pinned"]["evicted_for"] == operator
+        gone = await c.request("POST", f"/leases/{held['lease']['lease_id']}/renew", {"owner": "a"})
+        assert gone.data["error"]["details"][0]["evicted_for"] == operator
+
+        held = (await c.request("POST", "/leases", {"workload": "pinned", "owner": "a"})).data
+        await c.request("DELETE", f"/leases/{held['lease']['lease_id']}", {"owner": "a"})
+        assert (await ended())["pinned"]["evicted_for"] is None
+
+    run_app(tmp_path, scenario)
+
+
+def test_the_requester_is_kept_with_the_lease_and_then_forgotten(store: StateStore) -> None:
+    orch, _ = two(store, ManualClock())
+
+    async def scenario() -> None:
+        first = await orch.acquire("a", "x")
+        second = await orch.acquire("b", "y")
+        cause = orch.endings["a"].cause
+        assert cause is not None
+        assert (cause.kind, cause.id, cause.spec_name) == ("workload", second.workload_id, "b")
+        with pytest.raises(LeaseEvicted) as ended:
+            orch.renew(first.lease.lease_id, "x")
+        assert ended.value.evicted.cause == cause
+        assert orch._causes == {}
+
+    asyncio.run(scenario())
+
+
+def test_an_older_daemon_names_nobody() -> None:
+    line = _evicted_line({"workload_id": "a-1", "age_s": 3.0, "reason": "evicted"})
+    assert line == "evicted: a-1 was stopped to free memory for other work, 3s ago"

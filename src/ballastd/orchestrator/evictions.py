@@ -7,9 +7,9 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, replace
-from typing import Final
+from typing import Final, Literal
 
-__all__ = ["COOLED", "ENDED_BY_US", "Evicted", "Evictions"]
+__all__ = ["COOLED", "ENDED_BY_US", "OPERATOR", "Cause", "Evicted", "Evictions"]
 
 _NS: Final = 1_000_000_000
 COOLED: Final = "evicted"
@@ -26,6 +26,19 @@ _LONGEST_S: Final = 900.0
 
 
 @dataclass(frozen=True, slots=True)
+class Cause:
+    """For whom a workload was stopped. Only what ``GET /status`` shows to anybody who may read:
+    never an owner, a label or a lease."""
+
+    kind: Literal["workload", "reservation", "operator"]
+    id: str | None = None
+    spec_name: str | None = None
+
+
+OPERATOR: Final = Cause("operator")
+
+
+@dataclass(frozen=True, slots=True)
 class Evicted:
     """One workload that the daemon stopped although somebody held its lease."""
 
@@ -36,13 +49,17 @@ class Evicted:
     at_ns: int
     """When its stop began, and once it has ended, when it ended."""
     cooldown_s: float
+    cause: Cause | None = None
 
     def retry_after_s(self, now_ns: int) -> float | None:
         left = self.cooldown_s - (now_ns - self.at_ns) / _NS
         return left if left > 0 else None
 
     def describe(self) -> str:
-        return f"{self.workload_id} {_WHY[self.reason]}"
+        why = _WHY[self.reason]
+        if self.reason == COOLED and self.cause is not None and self.cause.id is not None:
+            why = f"was stopped to free memory for {self.cause.kind} {self.cause.id}"
+        return f"{self.workload_id} {why}"
 
 
 class Evictions:
@@ -55,9 +72,17 @@ class Evictions:
         """Per profile the latest one that cools, and how many came in a row."""
 
     def began(
-        self, workload_id: str, spec_name: str, lease_id: str, reason: str, now_ns: int
+        self,
+        workload_id: str,
+        spec_name: str,
+        lease_id: str,
+        reason: str,
+        now_ns: int,
+        *,
+        cause: Cause | None = None,
     ) -> None:
-        """Its stop begins. Asked again for the same lease (a retried stop) nothing changes."""
+        """Its stop begins. Asked again for the same lease (a retried stop) nothing changes,
+        so the first cause stays."""
         if lease_id in self._by_lease:
             return
         cooldown = 0.0
@@ -69,7 +94,7 @@ class Evictions:
             cooldown = max(self._cooldown_s, _LONGEST_S)
             if row < 32:
                 cooldown = min(self._cooldown_s * 2.0 ** (row - 1), cooldown)
-        found = Evicted(workload_id, spec_name, lease_id, reason, now_ns, cooldown)
+        found = Evicted(workload_id, spec_name, lease_id, reason, now_ns, cooldown, cause)
         self._by_lease[lease_id] = found
         if cooldown:
             self._last[spec_name] = (found, row)

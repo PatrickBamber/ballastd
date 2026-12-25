@@ -597,8 +597,10 @@ def _human_status(data: dict[str, Any]) -> str:
 def _evicted_line(ending: dict[str, Any]) -> str:
     after = ending.get("retry_after_s")
     wait = "" if after is None else f"; retry after {math.ceil(after)}s, or once it fits"
+    cause = ending.get("evicted_for") or {}
+    whom = f"{cause['kind']} {cause['id']}" if cause.get("id") else "other work"
     return (
-        f"evicted: {ending['workload_id']} was stopped to free memory for other work, "
+        f"evicted: {ending['workload_id']} was stopped to free memory for {whom}, "
         f"{ending['age_s']:.0f}s ago{wait}"
     )
 
