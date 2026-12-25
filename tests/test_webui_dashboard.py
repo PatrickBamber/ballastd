@@ -1012,3 +1012,58 @@ def test_the_warning_names_the_changed_figures(tmp_path: Path) -> None:
     assert "below 12.5% for 45 s" in asked
     assert "up to 3 idle workloads" in asked
     assert "at least 10 min" in asked
+
+
+def test_an_answer_for_an_ended_session_does_not_touch_the_next_one(tmp_path: Path) -> None:
+    result = advanced(
+        tmp_path,
+        ["tune", ["tune", "cooldown_s", "60"]],
+        ["heldBack", True],
+        ["tuned", "save"],
+        ["click", "clear-token"],
+        ["login", "a" * 24],
+        ["advanced"],
+        ["tune", ["tune", "stops_per_pass", "4"]],
+        ["heldBack", False],
+        replies=[[200, tuning(cooldown_s=60)]],
+    )
+    shown = text(result["seen"][-1]["areas"]["auto-tuning"])
+    assert "Save 1 change" in shown
+    assert "Back to 120 s" not in shown
+
+
+def test_a_value_put_back_by_hand_is_no_draft_and_new_figures_are_read(tmp_path: Path) -> None:
+    result = advanced(
+        tmp_path,
+        ["tune", ["tune", "cooldown_s", "60"]],
+        ["tune", ["tune", "cooldown_s", "120"]],
+        ["tuningBecomes", tuning(cooldown_s=77)],
+        ["advanced"],
+    )
+    assert "Back to 120 s" in text(result["seen"][-1]["areas"]["auto-tuning"])
+
+
+@pytest.mark.parametrize(("button", "names"), [("reset", ["cooldown_s"]), ("all", list(SETTINGS))])
+def test_a_reset_asks_for_the_file_or_the_default(
+    tmp_path: Path, button: str, names: list[str]
+) -> None:
+    result = advanced(
+        tmp_path,
+        ["tuningBecomes", tuning(cooldown_s=60)],
+        ["advanced"],
+        ["tuned", button],
+        replies=[[200, tuning()]],
+    )
+    assert [c["body"] for c in result["calls"]] == [dict.fromkeys(names)]
+    assert "Back to" not in text(result["seen"][-1]["areas"]["auto-tuning"])
+
+
+def test_an_older_daemon_has_no_advanced_settings_but_still_a_warning(tmp_path: Path) -> None:
+    result = show(
+        tmp_path,
+        about={"access": "control"},
+        status={"auto_optimise": "off"},
+        steps=[["autoMode", "balanced"]],
+    )
+    assert not result["seen"][0]["areas"]["auto-tuning"]["children"]
+    assert "below 10% for 45 s" in result["seen"][1]["dialog"]["text"]

@@ -354,6 +354,7 @@ globalThis.fetch = async (path, { method, headers, body }) => {
   };
   if (scenario === "scripted") {
     world.calls.push({ method, ...call });
+    if (world.late) await world.late.promise;
     return reply(...(replies.shift() ?? [200, {}]));
   }
   world.calls.push(call);
@@ -626,6 +627,14 @@ const steps = {
     const button = $("auto-tuning").querySelector(`[data-key=${key}]`);
     $("auto-tuning").emit(button.getAttribute("type") === "submit" ? "submit" : "click", button);
     await settle();
+  },
+  async heldBack(hold) {
+    if (!hold) world.late?.resolve();
+    world.late = hold ? deferred() : null;
+    await settle();
+  },
+  async tuningBecomes(change) {
+    given.tuning = change;
   },
   async open([area, key, how = "click"]) {
     const card = $(area)
