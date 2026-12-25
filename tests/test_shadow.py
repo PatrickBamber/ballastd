@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,9 @@ from ballastd.shadow import Rule, Shadow, Sight
 from tests.asgi import AsgiClient
 from tests.test_dashboard_api import GIB, start, state
 from tests.test_optimise import Server, ask, serve, servers, until_idle
+
+CLOCK_STEP_S = 0.05
+"""More than one step of the clock of Windows, which has 64 in a second."""
 
 __all__ = ["servers"]
 
@@ -202,6 +206,7 @@ def test_the_daemon_only_writes_down_what_it_would_stop(
         assert (await state(c))["workloads"][0]["state"] == "running"
         assert (await state(c))["auto_optimise"] == "off"
         assert "event=optimise.shadow arm=balanced" in caplog.text
+        await asyncio.sleep(CLOCK_STEP_S)
         server.tokens += 5
         await runtime.optimiser.observe()
         runtime.optimiser.sample_pressure()

@@ -7,6 +7,7 @@ or writes the host's ``/sys/fs/cgroup`` or moves the test process.
 from __future__ import annotations
 
 import os
+import sys
 import tomllib
 from pathlib import Path
 from unittest.mock import Mock
@@ -35,6 +36,10 @@ from ballastd.errors import ConfigError
 from ballastd.hostsetup import render_config
 from ballastd.probes import HardwareDetector, NvmlProbe
 from tests.helpers import UMA
+
+needs_permissions = pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs enforced POSIX file modes"
+)
 
 UID = 4242
 SERVICE = service_cgroup(UID)
@@ -283,7 +288,7 @@ def test_resolve_auto_refusals(
         resolve_auto(cg, proc, pid=99)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+@needs_permissions
 def test_resolve_auto_refuses_read_only_cgroup(roots: tuple[Path, Path]) -> None:
     proc, cg = roots
     base = cgroup_dir(cg, SERVICE)
@@ -428,7 +433,7 @@ def test_doctor_auto_without_user_manager_warns(roots: tuple[Path, Path], tmp_pa
 
 
 @pytest.mark.usefixtures("simulated_linux")
-@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+@needs_permissions
 def test_doctor_auto_service_not_writable(roots: tuple[Path, Path], tmp_path: Path) -> None:
     proc, cg = roots
     base = cgroup_dir(cg, SERVICE)
@@ -473,7 +478,7 @@ def test_doctor_auto_root_without_system_slice_warns(
 
 
 @pytest.mark.usefixtures("simulated_linux")
-@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+@needs_permissions
 def test_non_writable_user_slice_is_not_delegation(
     roots: tuple[Path, Path], tmp_path: Path
 ) -> None:
