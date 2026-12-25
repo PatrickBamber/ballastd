@@ -147,7 +147,7 @@ from ballastd.orchestrator.errors import (
     UnknownSpec,
     WorkloadBusy,
 )
-from ballastd.orchestrator.evictions import ENDED_BY_US, Evicted, Evictions
+from ballastd.orchestrator.evictions import ENDED_BY_US, OPERATOR, Cause, Evicted, Evictions
 from ballastd.orchestrator.planner import (
     EvictionPlan,
     VictimInfo,
@@ -285,6 +285,7 @@ class Ending:
     outcome: Outcome
     reason: str | None
     at_ns: int
+    cause: Cause | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -474,6 +475,8 @@ class Orchestrator:
         self._end_reasons: dict[str, tuple[str | None, bool]] = {}
         self._endings: dict[str, Ending] = {}
         self._evictions = Evictions(self.config.eviction_cooldown_s)
+        self._causes: dict[str, Cause] = {}
+        """For whom a workload is being stopped, until it has ended."""
         self.history = WorkloadHistory()
         """For people only: no decision reads it."""
 
@@ -1094,12 +1097,16 @@ class Orchestrator:
                     self._store.transition_workload(victim, _S.STOPPING, now_ns=now)
 
         self._commit("begin eviction", store_ops, lambda: self._ledger.begin_eviction(wid, victims))
-        self._audit_evictions(wid, "admission", plan)
+        self._audit_evictions(Cause("workload", wid, self._spec_name(wid)), "admission", plan)
 
-    def _audit_evictions(self, requester: str, reason: str, plan: EvictionPlan) -> None:
+    def _spec_name(self, wid: str) -> str | None:
+        record = self._store.get_workload(wid)
+        return None if record is None else record.spec_name
+
+    def _audit_evictions(self, cause: Cause, reason: str, plan: EvictionPlan) -> None:
         """One ``eviction`` line per victim, with the plan's per-pool context."""
         context: dict[str, AuditValue] = {
-            "requester": requester,
+            "requester": cause.id,
             "reason": reason,
             "required": _per_pool({p.pool_id: p.required for p in plan.pools}),
             "headroom": _per_pool({p.pool_id: p.headroom for p in plan.pools}),
@@ -1116,6 +1123,7 @@ class Orchestrator:
                 **context,
             )
             if record is not None and record.state is _S.STOPPING:
+                self._causes.setdefault(victim, cause)
                 self._audit_workload(
                     "workload.stopping", victim, previous=_S.RUNNING.value, reason="evicted"
                 )
@@ -1300,7 +1308,7 @@ class Orchestrator:
             store_ops,
             lambda: self._ledger.begin_reservation_eviction(rid, pool, nbytes, plan.victims),
         )
-        self._audit_evictions(rid, "reservation", plan)
+        self._audit_evictions(Cause("reservation", rid), "reservation", plan)
         tasks = [self.stop_workload(v, _S.STOPPED) for v in plan.victims]
         # Shielded: cancelling this request must not abandon a victim mid-stop.
         results = await asyncio.gather(*(asyncio.shield(t) for t in tasks))
@@ -1816,20 +1824,30 @@ class Orchestrator:
             self._end_reasons[wid] = (why, failing)
         elif event == "workload.stopping":
             began = str(reason)
+            if began == "operator_stop":
+                self._causes.setdefault(wid, OPERATOR)
             lease = self._store.get_lease_by_workload(wid) if began in ENDED_BY_US else None
             if lease is not None:
-                self._evictions.began(wid, record.spec_name, lease.lease_id, began, self.now_ns())
+                self._evictions.began(
+                    wid,
+                    record.spec_name,
+                    lease.lease_id,
+                    began,
+                    self.now_ns(),
+                    cause=self._causes.get(wid),
+                )
             failing = began == "start_failed" or began.startswith("orphan_")
             self._end_reasons[wid] = (why, failing)
         elif event in ("workload.stopped", "workload.failed"):
             self._end_reasons.pop(wid, None)
+            cause = self._causes.pop(wid, None)
             self._evictions.ended(wid, self.now_ns())
             outcome: Outcome = "stopped"
             if event == "workload.failed" or failing:
                 outcome = "failed"
             elif why in ("evicted", "operator_stop", "idle_reclaimed"):
                 outcome = "evicted"
-            self._endings[record.spec_name] = Ending(wid, outcome, why, self.now_ns())
+            self._endings[record.spec_name] = Ending(wid, outcome, why, self.now_ns(), cause)
 
     def cooling(self, spec_name: str) -> Evicted | None:
         """The eviction because of which this profile may not evict others now."""

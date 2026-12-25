@@ -45,7 +45,11 @@ export function badge(workload, ending = null, later = 0) {
 export const reasonText = (reason) => REASONS[reason] ?? reason;
 
 export function endingText(ending) {
-  const reason = ending.reason ? `: ${reasonText(ending.reason)}` : "";
+  const by = ending.reason === "evicted" && ending.evicted_for;
+  const why = by?.id
+    ? `to make room for ${by.kind === "reservation" ? "reservation " : ""}${by.id}`
+    : reasonText(ending.reason);
+  const reason = ending.reason ? `: ${why}` : "";
   const wait =
     ending.retry_after_s == null
       ? ""
