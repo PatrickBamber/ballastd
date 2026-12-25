@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
-from benchmark import adaptive
+from benchmark import adaptive_report
 from benchmark.common import GIB, MIB, REPO, percentile, read_csv, write_json
 
 Json = dict[str, Any]
@@ -397,7 +397,7 @@ def summarise(run: Path) -> Json:
     if (raw / "speed.csv").exists():
         found["speed"] = speed(read_csv(raw / "speed.csv"), read_csv(raw / "speed_memory.csv"))
     if (raw / "adaptive.csv").exists():
-        found["adaptive"] = adaptive.summarise(raw)
+        found["adaptive"] = adaptive_report.summarise(raw)
     return found
 
 

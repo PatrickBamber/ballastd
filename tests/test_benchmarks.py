@@ -177,6 +177,7 @@ def test_every_rule_names_a_known_group() -> None:
         "lifecycle",
         "recovery",
         "speed_ab",
+        "adaptive",
     }
     assert {rule["metric"].split(".")[0] for rule in rules} <= groups
 
