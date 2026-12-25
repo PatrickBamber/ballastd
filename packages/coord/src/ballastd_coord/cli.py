@@ -12,7 +12,7 @@ from dataclasses import asdict
 from importlib.resources import files
 from pathlib import Path
 
-from ballastd_coord import __version__, host, runner, settings
+from ballastd_coord import __version__, host, platforms, runner, settings
 from ballastd_coord.config import (
     CLASSES,
     DEFAULT_TEXT,
@@ -194,36 +194,42 @@ def _config(arguments: argparse.Namespace, registry: Registry) -> int:
 def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
     with registry.locked():
         jobs = registry.jobs()
-    weighted = host.scope_prefix(100) is not None
+    platform = platforms.detect()
     ballastd = host.Ballast().status() is not None
-    free = host.free_memory()
+    memory = platform.memory()
+    classes = {kind: platform.gives(kind, config) for kind in CLASSES}
     if as_json:
         data = {
             "enabled": config.enabled,
+            "platform": platform.name,
+            "classes": classes,
             "weights": dict(config.weights),
-            "priority": "weight and nice" if weighted else "nice",
-            "limits": weighted and config.limits_allowed,
+            "limits": bool(platform.limits) and config.limits_allowed,
             "memory_from": "ballastd" if ballastd else "system",
-            "free_bytes": free,
+            "free_bytes": memory.available,
+            "memory_problem": memory.problem,
             "headroom_bytes": config.headroom_bytes,
             "jobs": [asdict(job) for job in jobs],
         }
         print(json.dumps(data, indent=2))
         return 0
     print("on" if config.enabled else "off (`bcoord enable` turns it on)")
-    if weighted:
-        shares = ", ".join(f"{name} {weight}" for name, weight in config.weights.items())
-        print(f"priority: {shares} (100 is normal); batch also runs with nice 19")
-    else:
-        print("priority: batch runs with nice 19; weights need Linux with a systemd user session")
+    print(f"platform: {platform.name}")
+    for kind, given in classes.items():
+        print(f"  {kind}: {given}")
+    limit = f"by {platform.limits}" if config.limits_allowed else "off (limits.allowed)"
+    print(f"  --cpus: {limit if platform.limits else 'not possible here'}")
     keeper = "ballastd" if ballastd else f"the system, {human(config.headroom_bytes)} stay free"
-    print(f"memory: {'unknown' if free is None else human(free)} available; checked by {keeper}")
+    free = "unknown" if memory.available is None else human(memory.available)
+    print(f"memory: {free} available; checked by {keeper}")
+    if memory.problem:
+        print(f"memory: {memory.problem}, so jobs with --mem wait")
     if not jobs:
         print("jobs: none")
     for job in jobs:
-        memory = f", {human(job.memory_bytes)}" if job.memory_bytes else ""
+        needs = f", {human(job.memory_bytes)}" if job.memory_bytes else ""
         why = f": {job.why}" if job.why else ""
-        print(f"{job.state}: {job.name} ({job.id}), {job.kind}{memory}{why}")
+        print(f"{job.state}: {job.name} ({job.id}), {job.kind}{needs}{why}")
     return 0
 
 

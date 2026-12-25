@@ -14,6 +14,7 @@ from typing import Final
 __all__ = [
     "CLASSES",
     "DEFAULT_TEXT",
+    "MACOS_BATCH",
     "Config",
     "ConfigError",
     "config_path",
@@ -24,6 +25,7 @@ __all__ = [
 ]
 
 CLASSES: Final = ("latency", "batch", "benchmark")
+MACOS_BATCH: Final = ("background", "utility", "nice")
 _SIZE_RE: Final = re.compile(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(?:iB|B)?", re.IGNORECASE)
 _UNITS: Final = {"": 0, "K": 1, "M": 2, "G": 3, "T": 4}
 
@@ -47,6 +49,10 @@ longest_s = 900
 [limits]
 # Allows `bcoord run --cpus N`, a hard limit. It costs throughput: use it for runaway jobs only.
 allowed = false
+
+[macos]
+# How batch jobs give way: "background" (efficiency cores only), "utility" or "nice".
+batch = "background"
 """
 
 
@@ -63,6 +69,7 @@ class Config:
     headroom_bytes: int = 2 * 2**30
     longest_wait_s: float = 900.0
     limits_allowed: bool = False
+    macos_batch: str = "background"
 
 
 def size(text: str) -> int:
@@ -117,7 +124,7 @@ def parse(text: str) -> Config:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"the configuration is no valid TOML: {exc}") from exc
-    if unknown := sorted(set(data) - {"weights", "memory", "wait", "limits"}):
+    if unknown := sorted(set(data) - {"weights", "memory", "wait", "limits", "macos"}):
         raise ConfigError(f"the configuration has unknown keys: {', '.join(unknown)}")
     default = Config()
     weights = {**default.weights}
@@ -128,6 +135,9 @@ def parse(text: str) -> Config:
     headroom = _table(data, "memory", frozenset({"headroom"})).get("headroom", "2G")
     longest = _table(data, "wait", frozenset({"longest_s"})).get("longest_s", 900)
     allowed = _table(data, "limits", frozenset({"allowed"})).get("allowed", False)
+    batch = _table(data, "macos", frozenset({"batch"})).get("batch", "background")
+    if batch not in MACOS_BATCH:
+        raise ConfigError(f"[macos] batch has to be one of {', '.join(MACOS_BATCH)}")
     if not isinstance(headroom, str):
         raise ConfigError('[memory] headroom has to be text, for example "2G"')
     try:
@@ -146,4 +156,5 @@ def parse(text: str) -> Config:
         headroom_bytes=headroom_bytes,
         longest_wait_s=float(longest),
         limits_allowed=allowed,
+        macos_batch=str(batch),
     )

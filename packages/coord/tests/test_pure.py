@@ -9,7 +9,8 @@ import pytest
 
 from ballastd_coord import rules, settings
 from ballastd_coord.config import DEFAULT_TEXT, Config, ConfigError, load, parse, size
-from ballastd_coord.host import parse_family, parse_vm_stat
+from ballastd_coord.host import parse_family
+from ballastd_coord.platforms import FallbackNice, LinuxCgroup, MacosQos, Memory, detect, macos
 from ballastd_coord.registry import Job
 from ballastd_coord.runner import ram_pool
 
@@ -42,6 +43,8 @@ def test_the_file_that_enable_writes_holds_the_defaults(tmp_path: Path) -> None:
         "[wait]\nlongest_s = nan",
         "[wait]\nlongest_s = -1",
         "[limits]\nallowed = 1",
+        "[macos]\nbatch = 1",
+        '[macos]\nbatch = "fast"',
         "weights = 1",
         "[",
     ],
@@ -135,16 +138,66 @@ def test_memory_that_was_promised_is_not_free() -> None:
     assert rules.memory_reason([mine, held], mine, 7 * GIB, 2 * GIB, lambda _: 0) is None
 
 
-def test_the_figures_of_the_system() -> None:
-    text = (
+def test_the_memory_of_macos() -> None:
+    pages = (
         "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
         "Pages free:                               1000.\n"
         "Pages active:                             5000.\n"
-        "Pages inactive:                           2000.\n"
+        "Pages inactive:                           4000.\n"
         "Pages speculative:                         500.\n"
+        "Pages purgeable:                           200.\n"
+        '"Translation faults":                 123456789.\n'
+        "File-backed pages:                        2000.\n"
+        "Anonymous pages:                          7000.\n"
     )
-    assert parse_vm_stat(text) == 3500 * 16384
-    assert parse_vm_stat("something else") is None
+    size = 100_000 * 16384
+    assert macos.parse_memory(pages, f"{size}\n50\n1\n") == Memory(3200 * 16384)
+    assert macos.parse_memory(pages, f"{size}\n2\n1\n") == Memory(2000 * 16384)
+    assert macos.parse_memory(pages, "") == Memory(3200 * 16384)
+    assert macos.parse_memory("something else", "") == Memory()
+    for level, word in ((2, "warning"), (4, "critical")):
+        found = macos.parse_memory(pages, f"{size}\n50\n{level}\n")
+        assert word in str(found.problem)
+
+
+def test_the_limiter_of_macos_reads_and_reckons() -> None:
+    listing = "  7   0:01.50\n  7   1:00.25\n 8 9:00.00\n  7 1:00:00.00\n 7 x\n"
+    assert macos.group_seconds(listing, 7) == 1.5 + 60.25 + 3600
+    assert macos.share(2.0, used_s=4.0, ran_s=0.5) == 0.25
+    assert macos.share(2.0, used_s=0.5, ran_s=0.5) == 1.0
+    assert macos.share(0.01, used_s=8.0, ran_s=0.5) == 0.02
+    assert macos.share(1.0, used_s=-3.0, ran_s=0.5) is None
+
+
+def test_every_platform_says_what_a_class_gets(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = Config(enabled=True)
+    assert "efficiency cores" in MacosQos().gives("batch", config)
+    assert MacosQos().gives("latency", config) == "default QoS"
+    assert MacosQos().treatment("batch", Config(macos_batch="utility")) == "utility"
+    assert "weight 35" in LinuxCgroup().gives("batch", config)
+    assert FallbackNice().gives("batch", config) == "nice 19"
+    with pytest.raises(OSError, match="needs macOS"):
+        FallbackNice().prefix(100, 1.0)
+    monkeypatch.setattr(LinuxCgroup, "works", lambda: False)
+    names = [detect(system).name for system in ("darwin", "linux", "freebsd14")]
+    assert names == ["macos-qos", "fallback-nice", "fallback-nice"]
+
+
+def test_what_a_process_does_to_itself_on_macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[int, int, int]] = []
+    monkeypatch.setattr("os.setpriority", lambda *given: calls.append(given))
+    mac = MacosQos()
+    assert mac.become("background", ["x"]) == ["x"]
+    assert calls == [(4, 0, 0x1000), (0, 0, 19)]
+    calls.clear()
+    assert mac.become("utility", ["x"])[-3:] == ["-c", "utility", "x"]
+    assert calls == [(4, 0, 0), (0, 0, 19)]
+    calls.clear()
+    assert mac.become("default", ["x"]) == ["x"]
+    assert calls == [(4, 0, 0)]
+
+
+def test_the_family_of_a_process() -> None:
     listing = " 10 1 5\n 11 10 100\n 12 11 300\n 13 1 900\n 14 14 7\n x y z\n"
     assert parse_family(listing, 10) == 300 * 1024
     assert parse_family(listing, 99) == 0
@@ -217,6 +270,7 @@ def test_a_file_that_it_cannot_change_safely_is_left_alone(text: str) -> None:
         ("wait.longest_s", "nan"),
         ("limits.allowed", "yes"),
         ("limits.allowed", "1"),
+        ("macos.batch", "fast"),
     ],
 )
 def test_a_wrong_value_is_refused_as_in_the_file(key: str, typed: str) -> None:
