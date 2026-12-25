@@ -46,7 +46,11 @@ export const reasonText = (reason) => REASONS[reason] ?? reason;
 
 export function endingText(ending) {
   const reason = ending.reason ? `: ${reasonText(ending.reason)}` : "";
-  return `${duration(ending.age_s)} ago${reason}`;
+  const wait =
+    ending.retry_after_s == null
+      ? ""
+      : `. For ${duration(ending.retry_after_s)} it starts only if it stops nothing else`;
+  return `${duration(ending.age_s)} ago${reason}${wait}`;
 }
 
 function meter(domain, charge, used) {

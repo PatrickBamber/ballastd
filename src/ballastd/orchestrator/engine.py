@@ -28,6 +28,7 @@ Formal action          Engine step
 ``HoldUse``            a sweep measuring the reservation's target (``held``)
 ``Unreserve``          reservation release, expiry or drain
 ``PressureChange``     external memory pressure observed by the probe sweep
+``CoolDown``           the cooldown of an evicted profile ends (``cooling``)
 =====================  =====================================================
 
 Concurrency model
@@ -138,12 +139,15 @@ from ballastd.orchestrator.errors import (
     EvictionFailed,
     EvictionNotApproved,
     InsufficientMemory,
+    LeaseEvicted,
     OrchestratorInconsistent,
+    RecentlyEvicted,
     ShuttingDown,
     StartFailed,
     UnknownSpec,
     WorkloadBusy,
 )
+from ballastd.orchestrator.evictions import ENDED_BY_US, Evicted, Evictions
 from ballastd.orchestrator.planner import (
     EvictionPlan,
     VictimInfo,
@@ -212,6 +216,9 @@ class OrchestratorConfig:
     """Grace period for workloads whose spec is no longer configured."""
     recovery_ready_timeout_s: float = 30.0
     """Crash recovery: how long a surviving STARTING workload may take to prove readiness."""
+    eviction_cooldown_s: float = 60.0
+    """After its eviction a profile may not evict others for this long, doubled each time in a
+    row. 0 turns it off."""
 
     def __post_init__(self) -> None:
         for name in (
@@ -222,6 +229,8 @@ class OrchestratorConfig:
             "recovery_ready_timeout_s",
         ):
             _positive(name, getattr(self, name))
+        if not (math.isfinite(self.eviction_cooldown_s) and self.eviction_cooldown_s >= 0):
+            raise ValueError("eviction_cooldown_s must be zero or more")
 
 
 @dataclass(frozen=True, slots=True)
@@ -464,6 +473,7 @@ class Orchestrator:
         self._inconsistent: str | None = None
         self._end_reasons: dict[str, tuple[str | None, bool]] = {}
         self._endings: dict[str, Ending] = {}
+        self._evictions = Evictions(self.config.eviction_cooldown_s)
         self.history = WorkloadHistory()
         """For people only: no decision reads it."""
 
@@ -995,6 +1005,8 @@ class Orchestrator:
                     unapproved = set(plan.victims) - req.approved_victims
                     if unapproved:
                         raise EvictionNotApproved(wid, unapproved)
+                if (evicted := self.cooling(req.spec_name)) is not None:
+                    raise RecentlyEvicted(evicted, plan.victims, self.now_ns())
                 return await self._evict_then_reserve(req, plan)
             if not plan.reasons and not plan.feasible and not self._relief_pending(wid, plan):
                 raise InsufficientMemory(wid, plan)
@@ -1804,16 +1816,29 @@ class Orchestrator:
             self._end_reasons[wid] = (why, failing)
         elif event == "workload.stopping":
             began = str(reason)
+            lease = self._store.get_lease_by_workload(wid) if began in ENDED_BY_US else None
+            if lease is not None:
+                self._evictions.began(wid, record.spec_name, lease.lease_id, began, self.now_ns())
             failing = began == "start_failed" or began.startswith("orphan_")
             self._end_reasons[wid] = (why, failing)
         elif event in ("workload.stopped", "workload.failed"):
             self._end_reasons.pop(wid, None)
+            self._evictions.ended(wid, self.now_ns())
             outcome: Outcome = "stopped"
             if event == "workload.failed" or failing:
                 outcome = "failed"
             elif why in ("evicted", "operator_stop", "idle_reclaimed"):
                 outcome = "evicted"
             self._endings[record.spec_name] = Ending(wid, outcome, why, self.now_ns())
+
+    def cooling(self, spec_name: str) -> Evicted | None:
+        """The eviction because of which this profile may not evict others now."""
+        return self._evictions.cooling(spec_name, self.now_ns())
+
+    def _require_not_evicted(self, lease_id: str) -> None:
+        now = self.now_ns()
+        if (evicted := self._evictions.of_lease(lease_id, now)) is not None:
+            raise LeaseEvicted(evicted, now)
 
     @property
     def endings(self) -> Mapping[str, Ending]:
@@ -2119,6 +2144,7 @@ class Orchestrator:
         self._require_consistent()
         lease = self._store.get_lease(lease_id)
         if lease is None:
+            self._require_not_evicted(lease_id)
             raise UnknownLease(lease_id)
         check_release(lease, owner=owner)
         wid = lease.workload_id
@@ -2174,7 +2200,8 @@ class Orchestrator:
         return record
 
     def renew(self, lease_id: str, owner: str) -> Lease:
-        """Owner-checked renewal (resets the idle timer)."""
+        """Owner-checked renewal (resets the idle timer). Refused as soon as an eviction begins."""
+        self._require_not_evicted(lease_id)
         with self._critical():
             now = self.now_ns()
             lease = self._store.renew_lease(

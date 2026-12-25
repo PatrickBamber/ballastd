@@ -28,6 +28,7 @@ import sys
 import time
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -704,6 +705,21 @@ def test_profiles_eviction_and_live_reaping(daemon: Daemon) -> None:
     )
     assert lost.returncode == 7, lost.stderr
     wait_for(lambda: not api.call("GET", "/leases"), 5, "expired lease cleanup")
+
+
+def test_run_ends_its_command_when_the_workload_is_evicted(daemon: Daemon) -> None:
+    api = daemon.client()
+    argv = ["run", "alpha", "--url", daemon.url, "--renew-every", "0.2", "--", "sleep", "30"]
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(ballast, *argv, timeout=20)
+        wait_for(lambda: api.call("GET", "/leases"), 10, "the lease of alpha")
+        for name in ("beta", "gamma"):
+            api.call("POST", f"/profiles/{name}/activate", {"owner": "agent"})
+        ended = running.result()
+    assert ended.returncode == 7, ended.stderr
+    assert "to free memory for other work" in ended.stderr
+    status = ballast("status", "--url", daemon.url)
+    assert "evicted: alpha" in status.stdout, status.stdout
 
 
 def test_uds_only_and_calibrate(tmp_path: Path, marker: str) -> None:
