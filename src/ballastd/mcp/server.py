@@ -36,6 +36,7 @@ from ballastd.api.schemas import (
     ReservationRenewArgs,
     ReserveRequest,
 )
+from ballastd.autosettings import AutoSettingsChange
 from ballastd.errors import BallastError
 from ballastd.strict import StrictModel
 
@@ -96,6 +97,8 @@ class Backend(Protocol):
     async def renew_reservation(self, request: ReservationRenewArgs) -> JsonObject: ...
     async def release_reservation(self, request: ReservationReleaseArgs) -> JsonObject: ...
     async def drain(self, request: DrainRequest) -> JsonObject: ...
+    async def auto_settings(self) -> JsonObject: ...
+    async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +170,14 @@ async def _release_reservation(backend: Backend, args: ReservationReleaseArgs) -
 
 async def _drain(backend: Backend, args: DrainRequest) -> JsonObject:
     return await backend.drain(args)
+
+
+async def _auto_settings(backend: Backend, _: NoArguments) -> JsonObject:
+    return await backend.auto_settings()
+
+
+async def _change_auto_settings(backend: Backend, args: AutoSettingsChange) -> JsonObject:
+    return await backend.change_auto_settings(args)
 
 
 TOOLS: tuple[Tool, ...] = (
@@ -271,6 +282,26 @@ TOOLS: tuple[Tool, ...] = (
         _drain,
         read_only=False,
         destructive=True,
+    ),
+    Tool(
+        "get_auto_optimise_settings",
+        "Auto Optimise settings",
+        "The settings of Auto Optimise (automatic stops of idle workloads when memory is low): "
+        "value, allowed range, default, and where each value comes from. Read-only.",
+        NoArguments,
+        Scope.READ,
+        _auto_settings,
+    ),
+    Tool(
+        "set_auto_optimise_settings",
+        "Change Auto Optimise settings",
+        "Change settings of Auto Optimise for everybody on this host; they stay after a restart. "
+        "Only when the user asked for it. Omit what should stay as it is; null returns a setting "
+        "to the configuration file or default. It does not turn Auto Optimise on or off.",
+        AutoSettingsChange,
+        Scope.MUTATE,
+        _change_auto_settings,
+        read_only=False,
     ),
 )
 

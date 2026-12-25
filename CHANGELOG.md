@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Advanced settings of Auto Optimise:** below which share of free memory it acts, how long the memory has to stay low, the pause between
+  stops, how many stops in a row, how long a plan stays valid, and how long to wait for a server. The defaults are the figures that were fixed before.
+  Change them in the dashboard under **Advanced**, with `ballast auto`, in `[auto_optimise]` in `ballastd.toml`, or over MCP.
+- `ballast auto mode` turns Auto Optimise on and off from the command line.
+
 ## [0.6.2] - 2026-12-25
 
 The first release on PyPI. The program is the same as 0.6.1.

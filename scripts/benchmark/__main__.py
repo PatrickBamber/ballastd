@@ -5,10 +5,10 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from benchmark import isolated, journal, live, pressure, report, speed, spikes
+from benchmark import adaptive, isolated, journal, live, pressure, report, speed, spikes
 from benchmark.common import outside
 
-SUITES = ["live", "isolated", "journal", "speed", "spikes", "pressure", "report"]
+SUITES = ["live", "isolated", "journal", "speed", "spikes", "pressure", "adaptive", "report"]
 
 
 def main() -> None:
@@ -16,7 +16,7 @@ def main() -> None:
     parser.add_argument("suite", choices=SUITES)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--quick", action="store_true", help="a trial of the harness, not scored")
-    parser.add_argument("--model", default="qwen4-35b-a3b", help="speed: the served model name")
+    parser.add_argument("--model", default="qwen4-35b-a3b", help="the served model name")
     parser.add_argument("--workload", default="vllm-qwen4", help="speed: its profile in ballastd")
     parser.add_argument(
         "--profile",
@@ -37,6 +37,8 @@ def main() -> None:
         spikes.main(args.out, args.model, quick=args.quick)
     elif args.suite == "pressure":
         pressure.main(args.out, quick=args.quick)
+    elif args.suite == "adaptive":
+        adaptive.main(args.out, args.model, quick=args.quick)
     else:
         report.main(args.out)
 

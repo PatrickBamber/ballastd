@@ -60,7 +60,7 @@ was not extended: it has no notion of requests, and for the ledger this stop is 
   before the stop signal is cut off, as with any stop. This is milliseconds, not minutes.
 - A wrong `url` in `[workloads.metrics]` that points to another vLLM server gives that one's figures.
 - After a restart of the daemon a workload counts as used at the moment of the first reading.
-- There is no MCP tool: an agent should release its own lease, not stop the work of others.
+- No MCP tool stops idle workloads or turns the automatic mode on: an agent should release its own lease, not stop the work of others.
 
 ## Not the same as `idle_ttl_s`
 
@@ -72,6 +72,19 @@ does. Optimise looks at the server and stops nothing without a confirmation.
 Built in 0.5.3 for the whole daemon, as a choice in the dashboard: Off, Balanced or Aggressive. It acts only when room for new
 work stays low, as proposed below, and is off after each restart of the daemon. The rehearsal and the setting per workload were
 not built. What follows is the first proposal.
+
+## Settings of the automatic mode
+
+Decided in December 2026: nothing about when it acts is fixed. The figures that were constants are now settings with the same
+defaults, in the dashboard under Advanced, `ballast auto`, `[auto_optimise]` and MCP. All of them read one table of names, ranges and
+texts, so they cannot differ.
+
+- **A change made while the daemon runs is kept** in the state directory and counts more than the file. The file belongs to the
+  user, with their comments, so ballastd does not write to it. Every surface says where a value comes from, and can take it back.
+- **The mode itself is not kept.** That it is off after a restart is a safety rule, not a figure.
+- **Ranges are wide, but end where the setting would lose its meaning:** a share above 50% would call half-empty memory full, and a pause below
+  10 seconds would stop the next workload before the memory of the last one shows in the measurements.
+- **Several stops in a row** are possible, one after the other, each with a verified release and a new measurement in between.
 
 ## First proposal of an automatic mode
 

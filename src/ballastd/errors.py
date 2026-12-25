@@ -279,6 +279,12 @@ class ScopeGone(ProbeError):
     code: ClassVar[str] = "scope_gone"
 
 
+class SettingsNotSaved(BallastError):
+    """The changed settings could not be written, so the old ones stay in force."""
+
+    code: ClassVar[str] = "settings_not_saved"
+
+
 # -- state store -------------------------------------------------------------
 
 

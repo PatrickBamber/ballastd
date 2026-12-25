@@ -12,6 +12,7 @@ from pydantic.types import Strict
 
 from ballastd import hostos
 from ballastd.api.auth import Origin
+from ballastd.autosettings import AutoSettings
 from ballastd.errors import ConfigError
 from ballastd.idlepolicy import PolicyName
 from ballastd.lease import CgroupPath
@@ -140,6 +141,7 @@ class DaemonConfig(StrictModel):
     path against the directory containing the config file."""
     api: ApiConfig = Field(default_factory=ApiConfig)
     daemon: DaemonOptions = Field(default_factory=DaemonOptions)
+    auto_optimise: AutoSettings = Field(default_factory=AutoSettings)
     topology: Topology
     workloads: Annotated[tuple[WorkloadSpec, ...], BeforeValidator(require_sequence)] = ()
     policies: FrozenMap[Identifier, WorkloadPolicyConfig] = Field(default_factory=dict)
