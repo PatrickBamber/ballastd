@@ -13,7 +13,8 @@ The first release on PyPI. The program is the same as 0.6.1.
 ### Added
 
 - **Install from PyPI:** `uv tool install "ballastd[links]"` or `pipx install "ballastd[links]"`. An installation from the
-  repository keeps updating from there. To change it, run `uv tool install --force "ballastd[links]"`, with the extras you use.
+  repository stays with that source, and one pinned to a tag never updates. To change to PyPI, run
+  `uv tool install --force "ballastd[links]"` or `pipx install --force "ballastd[links]"`, with the extras you use.
 - A workflow that uploads an approved release to PyPI, without any stored token. [RELEASING.md](RELEASING.md) has the steps.
 
 ## [0.6.1] - 2026-12-25

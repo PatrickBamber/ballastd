@@ -333,7 +333,7 @@ The entry holds no address and no token. The tray finds both as `ballast status`
 - Address, port, pools, safety floors (`floor_bytes`), workloads and limits are all in
   `ballastd.toml`. `ballast config check FILE` reports mistakes and unknown keys.
 - `state_dir` is relative to the config file unless it is absolute.
-- Upgrade: `uv tool upgrade ballastd`, then `ballast service install` with the same options as
+- Upgrade: `uv tool upgrade ballastd` or `pipx upgrade ballastd` (one pinned to a tag: install again with `--force`), then `ballast service install` with the same options as
   the first time (only the token file is remembered). On Windows run `ballast service stop`
   first. That ends running workloads.
 - Remove, Linux and macOS: `ballast tray autostart disable`,
