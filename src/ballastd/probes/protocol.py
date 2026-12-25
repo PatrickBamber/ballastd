@@ -298,14 +298,15 @@ class ScopeState(StrEnum):
     PINNED = "pinned"
     """No process remains, but user pages that cannot simply be dropped are
     still charged to the scope: anonymous memory, tmpfs/shmem/memfd, ramfs or
-    mlocked (unevictable) pages, dirty or under-writeback page cache, swapped
-    or zswap copies, hugetlb pages or device (``dmem``) memory. These can
+    mlocked (unevictable) pages, more than 1 MiB of dirty or under-writeback page
+    cache, swapped or zswap copies, hugetlb pages or device (``dmem``) memory. These can
     outlive every process (e.g. files left on a tmpfs) and still occupy the
     pool. No process is left to signal, so stopping cannot help either."""
     RELEASED = "released"
     """No process and no pinned user pages remain. ``memory.current`` may still
     show a kernel-only residual (slab objects such as dentries/inodes, per-CPU
-    charge caches) and clean disk-backed page cache. Both belong to no process
+    charge caches) and clean disk-backed page cache, or up to 1 MiB of it that is
+    still being written, such as the last lines of a log. All belong to no process
     and are reclaimable (``MemAvailable`` already counts clean cache as
     available); the kernel reparents them when the empty scope is removed."""
     REMOVED = "removed"
