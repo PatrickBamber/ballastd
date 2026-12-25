@@ -16,7 +16,13 @@ from ballastd.api.schemas import PlanResponse
 from ballastd.errors import StateStoreCorrupt
 from ballastd.failedoutput import keep
 from ballastd.lease import ProcessIdentity
-from ballastd.metrics import VllmReading, _vllm, vllm_max_requests, vllm_memory_share
+from ballastd.metrics import (
+    VllmReading,
+    _vllm,
+    is_vllm_command,
+    vllm_max_requests,
+    vllm_memory_share,
+)
 from ballastd.orchestrator import StartFailed
 from ballastd.orchestrator.advice import AdvisedWorkload, SeenCache, advise
 from ballastd.orchestrator.cachewatch import CacheWatch
@@ -47,6 +53,22 @@ INFO = (
 )
 def test_the_share_a_command_asks_for(argv: list[str], share: float | None) -> None:
     assert vllm_memory_share(argv) == share
+
+
+@pytest.mark.parametrize(
+    ("argv", "vllm"),
+    [
+        (["vllm", "serve", "m"], True),
+        (["/opt/venv/bin/vllm", "serve", "m"], True),
+        (["python3", "-m", "vllm.entrypoints.openai.api_server"], True),
+        (["--ipc=host", "vllm/vllm-openai:nightly", "--model", "m"], True),
+        (["nvcr.io/nvidia/vllm:25.11-py3", "m"], True),
+        (["llama-server", "-m", "/models/vllm-test/m.gguf"], False),
+        (["python3", "vllm_client.py"], False),
+    ],
+)
+def test_which_commands_run_vllm(argv: list[str], *, vllm: bool) -> None:
+    assert is_vllm_command(argv) is vllm
 
 
 def test_the_size_of_the_cache_and_of_one_conversation() -> None:
@@ -100,6 +122,17 @@ def test_the_peak_and_the_time_survive_a_restart(store: StateStore) -> None:
     assert after is not None
     assert after.peak_bytes == 2 * GIB
     assert after.watched_ns == kept.watched_ns + 300 * NS
+
+
+def test_an_extra_reading_only_raises_the_peak(store: StateStore) -> None:
+    running(store)
+    watch = CacheWatch(store, longest_gap_s=60)
+    watch.note("llm-1", reading(0.1), 0)
+    for step in range(1, 9):
+        watch.note("llm-1", reading(0.5), step * NS // 4, extra=True)
+    kept = store.cache_use("llm")
+    assert kept is not None
+    assert (kept.peak_bytes, kept.busy_readings) == (4 * GIB, 1)
 
 
 def test_another_size_starts_from_nothing(store: StateStore) -> None:
@@ -181,6 +214,10 @@ def test_the_demand_counts_what_the_victims_give_back(store: StateStore) -> None
     host.refresh()
     greedy = spec("vllm", {"gpu0": 8 * GIB}, launch={"argv": GREEDY})
     modest = spec("small", {"gpu0": 8 * GIB}, launch={"argv": [*GREEDY[:-1], "0.1"]})
+    unset = spec("unset", {"gpu0": 8 * GIB}, launch={"argv": ["vllm", "serve", "m"]})
+    source = {"kind": "vllm", "url": "http://127.0.0.1:9"}
+    told = spec("told", {"gpu0": 8 * GIB}, metrics=source)
+    other = spec("other", {"gpu0": 8 * GIB})
     on_host = spec("cpu", {"host": 8 * GIB}, launch={"argv": GREEDY})
     old = spec("old", {"gpu0": 40 * GIB})
     orch = make_orchestrator(host, store, [greedy, modest, on_host, old])
@@ -197,6 +234,12 @@ def test_the_demand_counts_what_the_victims_give_back(store: StateStore) -> None
         assert "68% or less" in warning
         assert orch.startup_warning(greedy, ["old"]) is None
         assert orch.startup_warning(modest) is None
+        assert orch.startup_warning(other) is None
+        for silent in (unset, told):
+            warning = orch.startup_warning(silent)
+            assert warning is not None
+            assert "does not set --gpu-memory-utilization" in warning
+            assert "117.8 GiB is free" in warning
         assert orch.startup_warning(on_host) is None
 
     asyncio.run(scenario())
