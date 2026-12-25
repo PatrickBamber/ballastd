@@ -257,6 +257,17 @@ def kv_spikes(rows: Rows) -> Json:
     }
 
 
+def together(rows: Rows) -> Json:
+    refused = [row for row in rows if row["answer"] != "started"]
+    return {
+        "rounds": len({row["round"] for row in rows}),
+        "starts": len(rows),
+        "failed": len(refused),
+        "rounds_with_a_failure": len({row["round"] for row in refused}),
+        "answers": ", ".join(sorted({row["answer"] for row in rows})),
+    }
+
+
 def gate(rows: Rows) -> Json:
     return {
         case: {
@@ -354,6 +365,7 @@ def summarise(run: Path) -> Json:
         ("journal", journal),
         ("spikes", spikes),
         ("kv_spikes", kv_spikes),
+        ("together", together),
         ("gate", gate),
         ("warning", warning),
         ("undeclared", undeclared),
