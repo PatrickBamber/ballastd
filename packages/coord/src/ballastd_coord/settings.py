@@ -115,8 +115,11 @@ def write(path: Path, text: str) -> None:
     """All of it or nothing, also if the computer stops now. A link stays a link."""
     try:
         path = path.resolve()
-    except RuntimeError as exc:
-        raise ConfigError("the configuration is a link that leads to itself") from exc
+        looped = path.is_symlink()
+    except RuntimeError:
+        looped = True
+    if looped:
+        raise ConfigError("the configuration is a link that leads to itself")
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=".config-", dir=path.parent)
     try:
