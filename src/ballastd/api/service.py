@@ -603,7 +603,10 @@ class BallastService:
         return None if evicted is None else evicted.retry_after_s(orch.now_ns())
 
     async def plan(self, workload: str) -> PlanResponse:
-        """Dry run. Takes a fresh observation (no workload or lease changes)."""
+        """Dry run. Takes a fresh observation (no workload or lease changes).
+
+        ``retry_after_s`` is left out next to ``reusable``: a dashboard of 0.6.0 refuses a plan
+        with it, and would not offer the reuse. The reasons still tell the time."""
         orch = self.runtime.orchestrator
         spec = orch.spec(workload)  # UnknownSpec -> 404 before touching probes
         observation_error = None
@@ -623,12 +626,15 @@ class BallastService:
             blockers.append(f"thrash guard would refuse admission: {psi.reason}")
         if observation_error is not None:
             blockers.append(f"fresh observation failed: {observation_error}")
+        reusable = (
+            None if blockers or spec.placement_group is None else self._reusable(workload, view)
+        )
         evicted = orch.cooling(workload) if view.feasible and view.needs_eviction else None
         refusal = None if evicted is None else RecentlyEvicted(evicted, view.victims, orch.now_ns())
         if refusal is not None:
             blockers.append(str(refusal))
         update: dict[str, Any] = {
-            "retry_after_s": None if refusal is None else refusal.retry_after_s,
+            "retry_after_s": None if refusal is None or reusable else refusal.retry_after_s,
             "startup_warning": orch.startup_warning(spec, view.victims),
             "thrashing": psi.thrashing,
             "thrash_reason": psi.reason,
@@ -636,8 +642,7 @@ class BallastService:
         }
         if spec.placement_group is not None:
             update["placement_group"] = spec.placement_group
-            if not blockers:
-                update["reusable"] = self._reusable(workload, view)
+            update["reusable"] = reusable
         if blockers:
             update |= {
                 "feasible": False,

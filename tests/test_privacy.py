@@ -37,7 +37,8 @@ eth0\t000200C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
 TRACE = """
 import json, sys
 seen = []
-sys.addaudithook(lambda name, args: seen.append(name) if name.startswith("socket.") else None)
+watched = ("socket.", "subprocess.", "os.exec", "os.fork", "os.posix_spawn", "os.system")
+sys.addaudithook(lambda name, args: seen.append(name) if name.startswith(watched) else None)
 from ballastd.links import own_addresses
 found = own_addresses()
 print(json.dumps([seen, found]))
@@ -45,7 +46,7 @@ print(json.dumps([seen, found]))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX")
-def test_own_addresses_opens_no_socket_and_asks_no_name_server() -> None:
+def test_own_addresses_opens_no_socket_and_starts_no_program() -> None:
     done = subprocess.run(  # noqa: S603
         [sys.executable, "-c", TRACE], capture_output=True, text=True, timeout=30, check=True
     )

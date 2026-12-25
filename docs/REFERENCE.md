@@ -237,7 +237,8 @@ ballastd is not in the path of a request, so a client in the middle of an answer
 connection close. A streamed answer that ends without `[DONE]` or a `finish_reason` is cut off, not
 finished. What happened is told elsewhere:
 
-- Renewing or releasing the lease answers 410 `lease_evicted` for an hour, not `unknown_lease`. `details`
+- Renewing or releasing the lease answers 410 `lease_evicted` for an hour, not `unknown_lease`. Only its
+  owner is told, anyone else gets 409 `lease_owner_mismatch`. `details`
   has the `reason` (`evicted`: other work needed the memory, `operator_stop` or `idle_reclaimed`)
   and, after an eviction, `retry_after_s`, which is also the header `Retry-After`. A release while the workload is still
   stopping waits for that and succeeds.
@@ -245,14 +246,15 @@ finished. What happened is told elsewhere:
   `{"kind": "reservation", "id"}` or `{"kind": "operator"}`. It is `null` if nobody asked for the memory (Optimise). It never
   holds an owner, a label or a lease. The one named may have ended since, or failed to start.
 - `endings` in `GET /status` and MCP `get_status` say the same. `ballast status` lists those that were evicted for other work.
-- `ballast run` ends its command with exit code 7, within 10 seconds by default.
+- `ballast run` ends its command with exit code 7, within 10 seconds unless `--renew-every` is longer.
 
-**Cooldown.** For 60 seconds after its eviction a workload starts only if it fits without evicting
-another one. Otherwise `POST /leases` answers 409 `recently_evicted`, also with `approved_victims`, and
-the plan says so. Two agents thus cannot go on stopping each other's model. The time doubles
-with each eviction within an hour of the one before, up to 15 minutes. To start it sooner, stop the other
-workload yourself. `eviction_cooldown_s` in `[daemon]` changes the time, and `0.0` turns it off. The
-daemon forgets evictions when it restarts.
+**Cooldown.** From the start of its eviction until 60 seconds after it has stopped, a workload starts only if
+it fits without evicting another one. Otherwise `POST /leases` answers 409 `recently_evicted`, also with
+`approved_victims`, and the plan says so. A running instance of a profile with a `placement_group` can still
+be reused, and the plan names it (`reusable`). Two agents thus cannot go on stopping each other's model. The
+time doubles with each eviction within an hour of the one before, up to 15 minutes. Instances that stop at the
+same time count as one. To start it sooner, stop the other workload yourself. `eviction_cooldown_s` in
+`[daemon]` changes the time, and `0.0` turns it off. The daemon forgets evictions when it restarts.
 
 ## Audit log and state
 

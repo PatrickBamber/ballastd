@@ -26,8 +26,9 @@ old workload would require a fresh admission and is outside this model.
 
 Either client may be *cooling* from the start: its profile was evicted a moment ago. It is then
 admitted like any other if it fits, but stops nobody (`CoolDown` ends that at any time while the
-daemon is up). This is kept in memory only, so a crash forgets it. The model omits its length
-and that it doubles.
+daemon is up). The evicted instance may still be stopping (`ending`): the cooldown cannot end before
+that instance is verified gone (`Ended`). Both are kept in memory only, so a crash forgets them. The
+model omits the length of the cooldown, that it doubles, and the memory of the evicted instance.
 
 One memory reservation of two units may be held in either pool for a job the
 daemon does not launch. It starts *flat* (unattributed: owed in full, whatever
@@ -56,7 +57,8 @@ as an evicting workload and is not modelled a second time.
   and excludes every uncommitted switch.
 - **LeaseRecovery** checks the live index against durable active rows whenever
   online. A crash clears the index and recovery rebuilds it before serving.
-- **CoolEvictsNobody**: a cooling request never holds an eviction switch.
+- **CoolEvictsNobody**: a cooling request, and one whose evicted instance is still stopping,
+  never holds an eviction switch.
 - **CanAdvance** checks each unfinished online request has an enabled action,
   even if pressure changes could mask a deadlock. TLC deadlock checking is on.
 - **Progress** requires every unfinished request eventually to run or close.
@@ -113,12 +115,12 @@ done
 
 TLC2 2.19 (5a47802), OpenJDK 8, one worker, breadth-first
 search. The reference run passed all invariants and temporal checks with
-760,124 states generated, 88,344 distinct, zero queued and depth 20.
+1,290,568 states generated, 137,976 distinct, zero queued and depth 20.
 
 ## Failure demonstrations
 
 Each configuration selects one faulty transition or calculation in the same
-module and retains all checks. All seventeen produced invariant violations
+module and retains all checks. All eighteen produced invariant violations
 (exit 12). Trace lengths include the initial state. Check the invariant name
 as well as the exit code.
 
@@ -140,4 +142,5 @@ as well as the exit code.
 | overHold | ExactLedger | 4 | Use more than an attributed reservation and credit the excess |
 | doubleStart | ExactLedger | 4 | Measure a STARTING request and still owe its full charge |
 | ignoreCool | CoolEvictsNobody | 3 | Raise pressure and stop the resident for a cooling request |
+| earlyCool | CoolEvictsNobody | 4 | Raise pressure, end a cooldown while the evicted instance still stops, stop the resident |
 | assumeStart | ExactLedger | 3 | Enter STARTING and take its unmeasured charge as used |

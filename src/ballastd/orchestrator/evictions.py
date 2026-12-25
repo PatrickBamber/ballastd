@@ -6,7 +6,7 @@ Pure: the clock is an argument. Kept in memory only, so a restart of the daemon 
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
 __all__ = ["COOLED", "ENDED_BY_US", "OPERATOR", "Cause", "Evicted", "Evictions"]
@@ -50,8 +50,14 @@ class Evicted:
     """When its stop began, and once it has ended, when it ended."""
     cooldown_s: float
     cause: Cause | None = None
+    ended: bool = False
+    owner: str = field(default="", repr=False)
+    """Who held the lease, only to check who asks: never shown."""
 
     def retry_after_s(self, now_ns: int) -> float | None:
+        """While it is still stopping, the whole cooldown is ahead."""
+        if not self.ended:
+            return self.cooldown_s or None
         left = self.cooldown_s - (now_ns - self.at_ns) / _NS
         return left if left > 0 else None
 
@@ -69,7 +75,7 @@ class Evictions:
         self._cooldown_s = cooldown_s
         self._by_lease: OrderedDict[str, Evicted] = OrderedDict()
         self._last: dict[str, tuple[Evicted, int]] = {}
-        """Per profile the latest one that cools, and how many came in a row."""
+        """Per profile the one that cools longest, and how many came in a row."""
 
     def began(
         self,
@@ -79,42 +85,64 @@ class Evictions:
         reason: str,
         now_ns: int,
         *,
+        owner: str,
         cause: Cause | None = None,
     ) -> None:
         """Its stop begins. Asked again for the same lease (a retried stop) nothing changes,
-        so the first cause stays."""
+        so the first cause stays. Instances of a profile that stop together count as one."""
         if lease_id in self._by_lease:
             return
         cooldown = 0.0
         row = 1
         if reason == COOLED and self._cooldown_s > 0:
             before = self._last.get(spec_name)
-            if before is not None and now_ns - before[0].at_ns < _REMEMBERED_NS:
+            if before is not None and not before[0].ended:
+                row = before[1]
+            elif before is not None and now_ns - before[0].at_ns < _REMEMBERED_NS:
                 row = before[1] + 1
             cooldown = max(self._cooldown_s, _LONGEST_S)
             if row < 32:
                 cooldown = min(self._cooldown_s * 2.0 ** (row - 1), cooldown)
-        found = Evicted(workload_id, spec_name, lease_id, reason, now_ns, cooldown, cause)
+        found = Evicted(
+            workload_id, spec_name, lease_id, reason, now_ns, cooldown, cause, owner=owner
+        )
         self._by_lease[lease_id] = found
         if cooldown:
             self._last[spec_name] = (found, row)
-        while len(self._by_lease) > _KEPT:
-            self._by_lease.popitem(last=False)
+        self._forget()
+
+    def _forget(self) -> None:
+        """The oldest go first, but never one that is still stopping: its end is awaited."""
+        excess = len(self._by_lease) - _KEPT
+        if excess > 0:
+            over = [lease_id for lease_id, found in self._by_lease.items() if found.ended]
+            for lease_id in over[:excess]:
+                del self._by_lease[lease_id]
 
     def ended(self, workload_id: str, now_ns: int) -> None:
         """Its memory is free: the cooldown counts from now, not from the start of a slow stop."""
         for lease_id, found in self._by_lease.items():
             if found.workload_id == workload_id:
-                done = replace(found, at_ns=now_ns)
+                done = replace(found, at_ns=now_ns, ended=True)
                 self._by_lease[lease_id] = done
-                last = self._last.get(found.spec_name)
-                if last is not None and last[0].lease_id == lease_id:
-                    self._last[found.spec_name] = (done, last[1])
+                if done.cooldown_s:
+                    others = (
+                        other
+                        for other in self._by_lease.values()
+                        if other.spec_name == done.spec_name
+                        and other.cooldown_s
+                        and not other.ended
+                    )
+                    row = self._last[done.spec_name][1]
+                    self._last[done.spec_name] = (next(others, done), row)
+                self._forget()
                 return
 
     def of_lease(self, lease_id: str, now_ns: int) -> Evicted | None:
         found = self._by_lease.get(lease_id)
-        return None if found is None or now_ns - found.at_ns > _REMEMBERED_NS else found
+        if found is None or (found.ended and now_ns - found.at_ns > _REMEMBERED_NS):
+            return None
+        return found
 
     def cooling(self, spec_name: str, now_ns: int) -> Evicted | None:
         """The eviction because of which a profile may not push others out now."""

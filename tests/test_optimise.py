@@ -153,6 +153,28 @@ def test_an_idle_workload_is_planned_then_stopped_and_its_memory_is_free(
     serve(tmp_path, scenario, {"idle": model, "busy": busy_model})
 
 
+def test_the_lease_of_an_idle_workload_says_so_and_nothing_cools(
+    tmp_path: Path, servers: Callable[[], Server]
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        idle, _ = await start(c, "idle")
+        (lease,) = (await c.request("GET", "/leases")).data
+        await until_idle(c, idle)
+        plan = await ask(c, "plan")
+        assert (await ask(c, "apply", {"plan_id": plan["plan_id"]}))["stopped"] == [idle]
+        body = {"owner": lease["owner"]}
+        gone = await c.request("POST", f"/leases/{lease['lease_id']}/renew", body)
+        assert gone.status == 410
+        assert "retry-after" not in gone.headers
+        assert gone.data["error"]["code"] == "lease_evicted"
+        (facts,) = gone.data["error"]["details"]
+        assert facts["reason"] == "idle_reclaimed"
+        assert facts["evicted_for"] is None
+        assert facts["retry_after_s"] is None
+
+    serve(tmp_path, scenario, {"idle": servers()})
+
+
 @pytest.mark.parametrize("change", ["running", "finished", "renewed", "silent"])
 def test_what_was_used_since_the_plan_is_skipped(
     tmp_path: Path, servers: Callable[[], Server], change: str

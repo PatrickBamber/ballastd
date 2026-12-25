@@ -11,12 +11,14 @@ Targets == <<"resident", "resident">>
 \* wal is the durable request table. The live lease index is volatile.
 \* hold is one memory reservation for a job the daemon does not launch: "flat"
 \* while nothing says which memory is the job's, "scoped" once it is attributed.
-\* cool marks a request whose profile was evicted a moment ago. Volatile, like live.
+\* cool marks a request whose profile was evicted a moment ago, and ending that the
+\* evicted instance is still stopping. The daemon forgets both when it crashes, like live.
 \* used is what a launched request's process has allocated and a sweep measured.
 VARIABLES pool, wal, live, daemon, pressure, victim, credit, timers, unsafe,
-          hold, holdPool, holdUse, used, cool
+          hold, holdPool, holdUse, used, cool, ending
 holdVars == <<hold, holdPool, holdUse>>
-vars == <<pool, wal, live, daemon, pressure, victim, credit, timers, unsafe, holdVars, used, cool>>
+coolVars == <<cool, ending>>
+vars == <<pool, wal, live, daemon, pressure, victim, credit, timers, unsafe, holdVars, used, coolVars>>
 
 Active == {i \in Clients : wal[i] \in {"admitted", "starting", "running"}}
 InPool(d) == {i \in Active : pool[i] = d}
@@ -69,6 +71,7 @@ Init ==
     /\ hold = "none" /\ holdPool \in Pools /\ holdUse = 0
     /\ used = [i \in Clients |-> 0]
     /\ cool \in [Clients -> BOOLEAN]
+    /\ ending \in {e \in [Clients -> BOOLEAN] : \A i \in Clients : e[i] => cool[i]}
 
 SetPhase(i, p) == wal' = [wal EXCEPT ![i] = p]
 Unlocked(i) == pool[i] # "ram" \/ Switchers \subseteq {i}
@@ -124,31 +127,36 @@ Close(i, owner) ==
 LoadUse(i) ==
     /\ Up /\ wal[i] \in {"starting", "running"}
     /\ used' = [used EXCEPT ![i] = (used[i] + 1) % (Charge + 1)]
-    /\ UNCHANGED <<pool, wal, live, daemon, pressure, victim, credit, timers, unsafe, holdVars, cool>>
+    /\ UNCHANGED <<pool, wal, live, daemon, pressure, victim, credit, timers, unsafe, holdVars, coolVars>>
 
 Step(i) ==
-    /\ Up /\ UNCHANGED <<daemon, pool, pressure, holdVars, cool>>
+    /\ Up /\ UNCHANGED <<daemon, pool, pressure, holdVars, coolVars>>
     /\ Admit(i) \/ BeginSwitch(i) \/ Verify(i) \/ Start(i) \/ FinishStart(i)
        \/ (\E owner \in Clients : Close(i, owner))
 
 Crash ==
     /\ daemon = "up" /\ daemon' = "down" /\ live' = {}
-    /\ cool' = [i \in Clients |-> FALSE]
+    /\ cool' = [i \in Clients |-> FALSE] /\ ending' = [i \in Clients |-> FALSE]
     /\ UNCHANGED <<pool, wal, pressure, victim, credit, timers, unsafe, holdVars, used>>
 Recover ==
     /\ daemon = "down" /\ daemon' = "recovered"
     /\ live' = IF Fault = "lose" THEN {} ELSE Active
-    /\ UNCHANGED <<pool, wal, pressure, victim, credit, timers, unsafe, holdVars, used, cool>>
+    /\ UNCHANGED <<pool, wal, pressure, victim, credit, timers, unsafe, holdVars, used, coolVars>>
 PressureChange ==
     /\ pressure' = 2 - pressure
-    /\ UNCHANGED <<pool, wal, live, daemon, victim, credit, timers, unsafe, holdVars, used, cool>>
+    /\ UNCHANGED <<pool, wal, live, daemon, victim, credit, timers, unsafe, holdVars, used, coolVars>>
+\* The evicted instance of a profile is verified gone: only now its cooldown runs.
+Ended(i) ==
+    /\ Up /\ ending[i] /\ ending' = [ending EXCEPT ![i] = FALSE]
+    /\ UNCHANGED <<pool, wal, live, daemon, pressure, victim, credit, timers, unsafe, holdVars, used, cool>>
 \* The cooldown of an evicted profile ends. Until then it may start, but evicts nobody.
 CoolDown(i) ==
     /\ Up /\ cool[i] /\ cool' = [cool EXCEPT ![i] = FALSE]
-    /\ UNCHANGED <<pool, wal, live, daemon, pressure, victim, credit, timers, unsafe, holdVars, used>>
+    /\ ~ending[i] \/ Fault = "earlyCool"
+    /\ UNCHANGED <<pool, wal, live, daemon, pressure, victim, credit, timers, unsafe, holdVars, used, ending>>
 
 \* Everything but the reservation (and the verdict on the decision to make it).
-HoldStep == UNCHANGED <<pool, wal, live, daemon, pressure, victim, credit, timers, holdPool, used, cool>>
+HoldStep == UNCHANGED <<pool, wal, live, daemon, pressure, victim, credit, timers, holdPool, used, coolVars>>
 Reserve ==
     /\ Up /\ hold = "none" /\ (holdPool # "ram" \/ Switchers = {})
     /\ Headroom(holdPool) >= Floor + Hold
@@ -165,7 +173,7 @@ Unreserve ==
     /\ Up /\ hold \in {"flat", "scoped"} /\ hold' = "gone" /\ holdUse' = 0
     /\ HoldStep /\ UNCHANGED unsafe
 
-Next == Crash \/ Recover \/ PressureChange \/ Reserve \/ Attribute \/ HoldUse \/ Unreserve \/ (\E i \in Clients : LoadUse(i) \/ CoolDown(i) \/ Step(i))
+Next == Crash \/ Recover \/ PressureChange \/ Reserve \/ Attribute \/ HoldUse \/ Unreserve \/ (\E i \in Clients : LoadUse(i) \/ Ended(i) \/ CoolDown(i) \/ Step(i))
 Spec == Init /\ [][Next]_vars /\ WF_vars(Recover)
         /\ (\A i \in Clients : WF_vars(Step(i)))
 
@@ -179,7 +187,7 @@ LeaseRecovery == IF Up THEN live = Active ELSE live = {}
 VerifiedCredit == victim = "gone" \/ credit = 0
 UniqueCredit == credit <= Charge
 VerifiedTimers == timers = Active /\ (timers \cap Switchers = {})
-CoolEvictsNobody == \A i \in Clients : cool[i] => i \notin Switchers
+CoolEvictsNobody == \A i \in Clients : (cool[i] \/ ending[i]) => i \notin Switchers
 CanAdvance == \A i \in Clients : (Up /\ wal[i] # "done") => ENABLED Step(i)
 Progress == \A i \in Clients : (wal[i] # "done") ~> (wal[i] \in {"running","done"})
 Recovery == (daemon = "down") ~> Up

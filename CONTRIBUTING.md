@@ -34,6 +34,9 @@ Every change must pass all gates with zero warnings:
 python3 scripts/check_hygiene.py
 ```
 
+Tests marked `hardware` read a real DGX Spark. They are left out unless you ask for them with
+`pytest -m hardware`.
+
 For longer Hypothesis runs, set `HYPOTHESIS_PROFILE=ci`.
 
 Tests must never touch host services: use the `fake` or `demo` drivers,
