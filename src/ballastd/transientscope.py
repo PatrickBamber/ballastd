@@ -39,14 +39,21 @@ def new_unit() -> str:
     return f"ballast-reserve-{uuid.uuid4().hex}"
 
 
-def scope_prefix(unit: str, *, runner: Runner = subprocess.run) -> tuple[str, ...] | None:
+def scope_prefix(
+    unit: str, *, properties: tuple[str, ...] = (), runner: Runner = subprocess.run
+) -> tuple[str, ...] | None:
     """The argv to put before a command so that it runs in ``<unit>.scope``.
+
+    ``properties`` are left out if systemd does not let this user set them.
 
     ``None`` if this user cannot create transient scopes here.
     """
     if not hostos.is_linux():
         return None
-    for options in ((*_BASE, _LITERAL), _BASE):
+    wanted = tuple(part for each in properties for part in ("-p", each))
+    kinds = [(*_BASE, _LITERAL), _BASE]
+    tries = [(*kind, *wanted) for kind in kinds] + (kinds if wanted else [])
+    for options in tries:
         check = [*options, f"--unit={new_unit()}", "--", "true"]
         try:
             result = runner(

@@ -20,6 +20,8 @@ while you use them, and release it afterwards.
 | Admission fails for no clear reason, or the host looks unhealthy | `doctor` |
 | See when Auto Optimise acts | `get_auto_optimise_settings` |
 | Change that | `set_auto_optimise_settings`, only when the user asks for it |
+| See how commands under `ballast reserve` give way | `get_job_settings` |
+| Change that | `set_job_settings`, only when the user asks for it |
 | Tear everything down | `drain`, only when the user asks for it |
 
 Choose one `owner` per task, such as `claude-render-42`, and use it in every
@@ -94,11 +96,12 @@ set. Say so and run `doctor`. When `psi.thrashing` is true, do not start work.
 ## Reserve memory for an external job
 
 For a command you run yourself, prefer the shell wrapper. It reserves, measures,
-renews and releases on its own. Leave out `--no-evict` only if the user accepts
-that other workloads may be stopped:
+renews and releases on its own. The command gets a low processor priority, and waits
+until its memory is free. Add `--evict` only if the user accepts that other workloads
+may be stopped, and `--priority normal` if the command has to answer quickly:
 
 ```sh
-ballast reserve 12GiB --no-evict --label render -- ./render.sh
+ballast reserve 12GiB --label render -- ./render.sh
 ```
 
 For a job that something else starts:

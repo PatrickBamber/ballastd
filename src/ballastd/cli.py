@@ -43,7 +43,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
@@ -69,9 +69,11 @@ from ballastd.config import (
     load_config,
     windows_problem,
 )
+from ballastd.cpupriority import cgroup_properties, command_prefix
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
 from ballastd.hostsetup import detected_config, render_config
+from ballastd.jobsettings import JOB_SETTINGS, JobSettings, JobSettingsChange
 from ballastd.links import link
 from ballastd.transientscope import docker_path, new_unit, scope_prefix, wait_for_scope
 
@@ -852,19 +854,27 @@ def auto() -> None:
     """
 
 
-def _human_auto(found: dict[str, Any]) -> str:
+def _setting_lines(found: dict[str, Any]) -> list[str]:
     came = {"saved": "changed here", "config": "from ballastd.toml", "default": "default"}
     unit = {"percent": "%", "seconds": " s", "count": ""}
-    lines = [f"Auto Optimise: {found['mode']}"]
-    if found["problem"]:
-        lines.append(f"warning: {found['problem']}")
+    switch = {True: "on", False: "off"}
+    lines = [f"warning: {found['problem']}"] if found["problem"] else []
     for each in found["settings"]:
-        value = f"{each['value']:g}{unit[each['unit']]}"
-        lines.append(
-            f"  {each['name']:<24} {value:>8}  {each['minimum']:g} to {each['maximum']:g}, "
-            f"{came[each['source']]}"
-        )
-    return "\n".join(lines)
+        if each["unit"] == "switch":
+            value, allowed = switch[each["value"]], "on or off"
+        else:
+            value = f"{each['value']:g}{unit[each['unit']]}"
+            allowed = f"{each['minimum']:g} to {each['maximum']:g}"
+        lines.append(f"  {each['name']:<24} {value:>8}  {allowed}, {came[each['source']]}")
+    return lines
+
+
+def _human_auto(found: dict[str, Any]) -> str:
+    return "\n".join([f"Auto Optimise: {found['mode']}", *_setting_lines(found)])
+
+
+def _human_jobs(found: dict[str, Any]) -> str:
+    return "\n".join(["Jobs (ballast reserve SIZE -- COMMAND):", *_setting_lines(found)])
 
 
 def _auto_call(client: BallastClient, method: str, path: str, body: Any, as_json: bool) -> Any:
@@ -876,14 +886,38 @@ def _auto_call(client: BallastClient, method: str, path: str, body: Any, as_json
         _fail(EXIT_REFUSED, "not_supported", "this daemon is too old for this", as_json=as_json)
 
 
-def _change_auto(client: BallastClient, values: dict[str, Any], as_json: bool) -> None:
+def _parse_changes(changes: tuple[str, ...]) -> dict[str, Any]:
+    """``NAME=VALUE`` as numbers and switches. What a value may be is checked afterwards."""
+    values: dict[str, Any] = {}
+    for change in changes:
+        name, _, text = change.partition("=")
+        values[name] = text
+        if text.lower() in ("on", "off", "true", "false"):
+            values[name] = text.lower() in ("on", "true")
+            continue
+        for kind in (int, float):
+            with suppress(ValueError):
+                values[name] = kind(text)
+                break
+    return values
+
+
+def _change_settings(
+    client: BallastClient, group: str, values: dict[str, Any], as_json: bool
+) -> None:
+    """``group``: ``auto`` or ``jobs``, as in ``ballast auto`` and ``ballast jobs``."""
+    body_of: type[AutoSettingsChange | JobSettingsChange] = (
+        AutoSettingsChange if group == "auto" else JobSettingsChange
+    )
+    path = "/optimise/settings" if group == "auto" else "/jobs/settings"
+    human = _human_auto if group == "auto" else _human_jobs
     try:
-        change = AutoSettingsChange.model_validate(values)
+        change = body_of.model_validate(values)
     except ValidationError as exc:
         problems = [
             f"{'.'.join(map(str, e['loc']))} "
             + (
-                "is no setting; `ballast auto show` lists them"
+                f"is no setting; `ballast {group} show` lists them"
                 if e["type"] == "extra_forbidden"
                 else e["msg"].removeprefix("Value error, ")
             )
@@ -891,10 +925,8 @@ def _change_auto(client: BallastClient, values: dict[str, Any], as_json: bool) -
         ]
         _fail(EXIT_INVALID, "invalid_setting", "; ".join(problems), as_json=as_json)
     body = change.model_dump(exclude_unset=True)
-    found = _client_errors(
-        as_json, lambda: _auto_call(client, "POST", "/optimise/settings", body, as_json)
-    )
-    _emit(as_json, found, lambda: _human_auto(found))
+    found = _client_errors(as_json, lambda: _auto_call(client, "POST", path, body, as_json))
+    _emit(as_json, found, lambda: human(found))
 
 
 @auto.command("show")
@@ -924,18 +956,8 @@ def auto_set(
     as_json: bool,
 ) -> None:
     """Change settings, for example: ballast auto set cooldown_s=60 stops_per_pass=2"""
-    values: dict[str, Any] = {}
-    for change in changes:
-        name, _, text = change.partition("=")
-        try:
-            values[name] = int(text)
-        except ValueError:
-            try:
-                values[name] = float(text)
-            except ValueError:
-                values[name] = text
     client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
-    _change_auto(client, values, as_json)
+    _change_settings(client, "auto", _parse_changes(changes), as_json)
 
 
 @auto.command("reset")
@@ -956,7 +978,7 @@ def auto_reset(
     if bool(names) == everything:
         _fail(EXIT_INVALID, "invalid_arguments", "name settings, or use --all", as_json=as_json)
     client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
-    _change_auto(client, dict.fromkeys(SETTINGS if everything else names), as_json)
+    _change_settings(client, "auto", dict.fromkeys(SETTINGS if everything else names), as_json)
 
 
 @auto.command("mode")
@@ -973,6 +995,67 @@ def auto_mode(
         as_json, lambda: _auto_call(client, "POST", "/optimise/auto", body, as_json)
     )
     _emit(as_json, done, lambda: f"Auto Optimise: {done['mode']}")
+
+
+@main.group()
+def jobs() -> None:
+    """How jobs (ballast reserve SIZE -- COMMAND) give way to other work.
+
+    The processor priority of a job, and how long it waits for its memory. Changes count for jobs
+    that start from now on, stay after a restart, and count more than [jobs] in ballastd.toml.
+    """
+
+
+@jobs.command("show")
+@_connection_options
+@json_option
+def jobs_show(
+    url: str | None, uds: str | None, token: str | None, timeout: float, as_json: bool
+) -> None:
+    """Show each setting: value, allowed range, and where it comes from."""
+    client = _resolve_client("read", url, uds, token, timeout, as_json=as_json)
+    found = _client_errors(
+        as_json, lambda: _auto_call(client, "GET", "/jobs/settings", None, as_json)
+    )
+    _emit(as_json, found, lambda: _human_jobs(found))
+
+
+@jobs.command("set")
+@click.argument("changes", nargs=-1, required=True, metavar="NAME=VALUE...")
+@_connection_options
+@json_option
+def jobs_set(
+    changes: tuple[str, ...],
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Change settings, for example: ballast jobs set nice=10 memory_wait_s=60"""
+    client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+    _change_settings(client, "jobs", _parse_changes(changes), as_json)
+
+
+@jobs.command("reset")
+@click.argument("names", nargs=-1, metavar="[NAME...]")
+@click.option("--all", "everything", is_flag=True, help="Every setting.")
+@_connection_options
+@json_option
+def jobs_reset(
+    names: tuple[str, ...],
+    everything: bool,
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Forget changes: back to ballastd.toml or the defaults."""
+    if bool(names) == everything:
+        _fail(EXIT_INVALID, "invalid_arguments", "name settings, or use --all", as_json=as_json)
+    client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+    _change_settings(client, "jobs", dict.fromkeys(JOB_SETTINGS if everything else names), as_json)
 
 
 # -- run / reserve (held lease or reservation around a command) ------------------------
@@ -1319,6 +1402,8 @@ def default_renew_interval(ttl_s: float) -> float:
 
 #: How long ``ballast reserve`` waits for the daemon to accept its command's cgroup.
 ATTRIBUTE_TIMEOUT_S = 15.0
+MEMORY_POLL_S = 2.0
+"""How often a job that waits for its memory asks again."""
 CONTAINER_WAIT_S = 60.0
 """After this a reservation says that its container is not there yet, and goes on looking."""
 
@@ -1355,8 +1440,12 @@ class _ReservationSession(_HeldSession):
         docker: DockerDriver | None = None,
         scoped: bool = True,
         boot_id: str | None = None,
+        priority: JobSettings | None = None,
+        wait_s: float = 0.0,
     ) -> None:
         super().__init__(client, owner, body)
+        self.priority = priority
+        self.wait_s = wait_s
         self.reservation: dict[str, Any] = {}
         self.docker = docker
         self.scoped = docker is None and scoped and "cgroup" not in body and "pid" not in body
@@ -1379,10 +1468,27 @@ class _ReservationSession(_HeldSession):
         if self.child_path:
             self.discovery = directory
 
+    def _create(self) -> Any:
+        """Asks for the memory again until it is free or ``wait_s`` is over."""
+        deadline = time.monotonic() + self.wait_s
+        told = False
+        while True:
+            try:
+                return self.client.call("POST", "/reservations", self.body)
+            except ApiError as exc:
+                left = deadline - time.monotonic()
+                if exc.code not in ("insufficient_memory", "admission_timeout") or left <= 0:
+                    raise
+                if not told:
+                    spared = "" if self.body["evict"] else "; stops nothing (--evict would)"
+                    size = _gib(self.body["bytes"])
+                    self._say(f"waits at most {left:.0f} s until {size} are free{spared}")
+                    told = True
+            if self.stop_holding.wait(min(MEMORY_POLL_S, left)):
+                raise SystemExit(self._interrupted())
+
     def _acquire(self, as_json: bool) -> float:
-        created = _client_errors(
-            as_json, lambda: self.client.call("POST", "/reservations", self.body)
-        )
+        created = _client_errors(as_json, self._create)
         res = self.reservation = created["reservation"]
         self.held_id = res["reservation_id"]
         if as_json:
@@ -1407,9 +1513,15 @@ class _ReservationSession(_HeldSession):
             return command
         # Finding out whether scopes work can take seconds, so do it before reserving.
         # A command that does not exist is not worth a scope: Popen reports it best.
-        if self.scoped and command and shutil.which(command[0]) is not None:
+        if not command or shutil.which(command[0]) is None:
+            return command
+        properties: tuple[str, ...] = ()
+        if self.priority is not None:
+            properties = cgroup_properties(self.priority)
+            command = (*command_prefix(self.priority), *command)
+        if self.scoped:
             unit = new_unit()
-            prefix = scope_prefix(unit)
+            prefix = scope_prefix(unit, properties=properties)
             if prefix is not None:
                 self.unit = unit
                 return (*prefix, *command)
@@ -1534,6 +1646,15 @@ def parse_size(text: str) -> int:
     return value
 
 
+def _job_settings(client: BallastClient) -> JobSettings:
+    """Those of the daemon. An older one has none, and an unreachable one says so in a moment."""
+    try:
+        found = client.call("GET", "/jobs/settings")
+        return JobSettings.model_validate({e["name"]: e["value"] for e in found["settings"]})
+    except (ApiError, DaemonUnreachable, ValueError, KeyError, TypeError):
+        return JobSettings()
+
+
 def _reservation_docker(
     docker_container: str | None,
     command: tuple[str, ...],
@@ -1582,9 +1703,25 @@ def _reservation_docker(
 )
 @click.option("--label", default=None, help="What the memory is for (shown in status).")
 @click.option(
-    "--no-evict",
-    is_flag=True,
-    help="Fail instead of evicting lower-priority evictable workloads.",
+    "--evict/--no-evict",
+    default=None,
+    help="Whether lower-priority evictable workloads may be stopped for it. Either one decides at "
+    "once. Without them COMMAND waits as set in `ballast jobs`.",
+)
+@click.option(
+    "--wait",
+    "wait_s",
+    type=click.FloatRange(0, 86400),
+    default=None,
+    metavar="SECONDS",
+    help="How long to wait until the memory is free.",
+)
+@click.option(
+    "--priority",
+    type=click.Choice(["low", "normal"]),
+    default="low",
+    show_default=True,
+    help="Whether COMMAND gives way when the processor is busy (`ballast jobs`).",
 )
 @click.option(
     "--cgroup",
@@ -1623,7 +1760,9 @@ def reserve(
     ttl_s: float,
     renew_every: float | None,
     label: str | None,
-    no_evict: bool,
+    evict: bool | None,
+    wait_s: float | None,
+    priority: str,
     cgroup: str | None,
     pid: int | None,
     docker_container: str | None,
@@ -1642,6 +1781,10 @@ def reserve(
     COMMAND's memory is measured through its own systemd scope (or --cgroup /
     --pid), and only what it does not use yet stays held. Where that is not
     possible the reservation is "unattributed" and held in full throughout.
+
+    COMMAND gives way to other work: it has a low processor priority, and it waits
+    until its memory is free instead of having a workload stopped. `ballast jobs show`
+    has the settings.
     """
     from ballastd.reservation import MAX_RESERVATION_TTL_S  # noqa: PLC0415
     from ballastd.strict import MIN_SECONDS  # noqa: PLC0415
@@ -1674,7 +1817,11 @@ def reserve(
             as_json=as_json,
         )
     owner = owner or f"reserve-{os.getpid()}"
-    body: dict[str, Any] = {"bytes": nbytes, "owner": owner, "ttl_s": ttl_s, "evict": not no_evict}
+    body: dict[str, Any] = {"bytes": nbytes, "owner": owner, "ttl_s": ttl_s}
+    settings = _job_settings(client) if command else None
+    body["evict"] = evict if evict is not None else not settings or settings.may_stop_workloads
+    if wait_s is None:
+        wait_s = settings.memory_wait_s if settings and evict is None else 0.0
     if pool is not None:
         body["pool"] = pool
     if label is not None:
@@ -1693,7 +1840,14 @@ def reserve(
             body["boot_id"] = boot_id
     docker = _reservation_docker(docker_container, command, target, boot_id, as_json)
     session = _ReservationSession(
-        client, owner, body, scoped=scoped, boot_id=boot_id, docker=docker
+        client,
+        owner,
+        body,
+        scoped=scoped,
+        boot_id=boot_id,
+        docker=docker,
+        priority=settings if priority == "low" else None,
+        wait_s=wait_s,
     )
     with ExitStack() as stack:
         if command:

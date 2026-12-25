@@ -33,6 +33,14 @@ from tests.test_optimise import MUTATE, READ, Server, ask, serve, servers, until
 __all__ = ["servers"]
 
 PATH = "/optimise/settings"
+
+
+def book_of(
+    configured: AutoSettings, folder: Path
+) -> SettingsBook[AutoSettings, AutoSettingsChange]:
+    return SettingsBook(configured, AutoSettingsChange, folder / FILE_NAME)
+
+
 DEFAULTS = {
     "balanced_room_percent": 10.0,
     "balanced_pressure_s": 45.0,
@@ -99,9 +107,9 @@ def test_the_schema_for_agents_names_the_ranges() -> None:
 
 def test_a_change_counts_more_than_the_file_and_can_be_taken_back(tmp_path: Path) -> None:
     configured = AutoSettings.model_validate({"cooldown_s": 60})
-    book = SettingsBook(configured, tmp_path)
+    book = book_of(configured, tmp_path)
     book.change(AutoSettingsChange.model_validate({"cooldown_s": 30, "stops_per_pass": 2}))
-    again = SettingsBook(configured, tmp_path)
+    again = book_of(configured, tmp_path)
     assert (again.current.cooldown_s, again.current.stops_per_pass) == (30, 2)
     assert [again.source(n) for n in ("cooldown_s", "stops_per_pass", "plan_lifetime_s")] == [
         "saved",
@@ -119,15 +127,15 @@ def test_a_change_counts_more_than_the_file_and_can_be_taken_back(tmp_path: Path
 @pytest.mark.parametrize("text", ["{", "[]", '{"cooldown_s": 0}', '{"other": 1}', "\xff"])
 def test_a_damaged_file_never_stops_the_daemon(tmp_path: Path, text: str) -> None:
     (tmp_path / FILE_NAME).write_text(text, encoding="latin-1")
-    book = SettingsBook(AutoSettings(), tmp_path)
+    book = book_of(AutoSettings(), tmp_path)
     assert book.current == AutoSettings()
     assert book.problem is not None
     book.change(AutoSettingsChange(cooldown_s=20.0))
-    assert SettingsBook(AutoSettings(), tmp_path).current.cooldown_s == 20
+    assert book_of(AutoSettings(), tmp_path).current.cooldown_s == 20
 
 
 def test_what_cannot_be_saved_does_not_apply(tmp_path: Path) -> None:
-    book = SettingsBook(AutoSettings(), tmp_path / "missing")
+    book = book_of(AutoSettings(), tmp_path / "missing")
     with pytest.raises(SettingsNotSaved, match="nothing changed"):
         book.change(AutoSettingsChange(cooldown_s=20.0))
     assert book.current == AutoSettings()

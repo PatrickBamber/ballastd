@@ -581,7 +581,8 @@ def test_cli_reserve_runs_command_and_releases(stub: Stub, tmp_path: Path) -> No
     assert out.read_text() == f"rsv-1 {12 * 2**30}"
     assert "reserved 12.00GiB on unified as rsv-1" in result.stderr
     assert "released rsv-1" in result.stderr
-    create = stub.seen[0]
+    assert stub.seen[0][:2] == ("GET", "/jobs/settings")
+    create = stub.seen[1]
     assert create[:2] == ("POST", "/reservations")
     assert create[3] == {
         "bytes": 12 * 2**30,
@@ -602,7 +603,9 @@ def test_cli_reserve_refused_and_not_executable(stub: Stub) -> None:
         409,
         {"error": {"code": "insufficient_memory", "message": "no room", "details": None}},
     )
-    refused = CliRunner().invoke(main, ["reserve", "1GiB", "--url", stub.url, "--", "true"])
+    refused = CliRunner().invoke(
+        main, ["reserve", "1GiB", "--url", stub.url, "--no-evict", "--", "true"]
+    )
     assert refused.exit_code == EXIT_REFUSED
     assert stub.calls("DELETE") == []
 

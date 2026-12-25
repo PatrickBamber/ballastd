@@ -32,7 +32,8 @@ from pathlib import Path
 from ballastd import failedoutput, hostos
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed, ensure_origins_allowed
 from ballastd.audit import audit
-from ballastd.autosettings import AutoSettingsChange, SettingsBook
+from ballastd.autosettings import FILE_NAME as AUTO_FILE
+from ballastd.autosettings import AutoSettings, AutoSettingsChange, SettingsBook
 from ballastd.config import DEFAULT_PORT, DaemonConfig, DriverKind, concrete_cgroup_parent
 from ballastd.drivers.dispatch import DispatchDriver
 from ballastd.drivers.docker import DockerDriver, container_id_of
@@ -42,6 +43,8 @@ from ballastd.drivers.protocol import Driver
 from ballastd.drivers.windows_process import WindowsProcessDriver
 from ballastd.errors import BallastError, ConfigError
 from ballastd.idlepolicy import POLICIES, IdleRules
+from ballastd.jobsettings import FILE_NAME as JOBS_FILE
+from ballastd.jobsettings import JobSettings, JobSettingsChange
 from ballastd.lifecycle import WorkloadState
 from ballastd.metrics import read_metrics
 from ballastd.orchestrator import (
@@ -249,7 +252,8 @@ class DaemonRuntime:
         self._orchestrator: Orchestrator | None = None
         self.on_shutdown: list[Callable[[], None]] = []
         self._optimiser: Optimiser | None = None
-        self._auto_settings: SettingsBook | None = None
+        self._auto_settings: SettingsBook[AutoSettings, AutoSettingsChange] | None = None
+        self._job_settings: SettingsBook[JobSettings, JobSettingsChange] | None = None
         self._store: StateStore | None = None
         self._lock: StateDirLock | None = None
         self.components: Components | None = None
@@ -277,7 +281,7 @@ class DaemonRuntime:
         return self._optimiser
 
     @property
-    def auto_settings(self) -> SettingsBook:
+    def auto_settings(self) -> SettingsBook[AutoSettings, AutoSettingsChange]:
         if self._auto_settings is None:
             raise RuntimeError("daemon runtime not started")
         return self._auto_settings
@@ -286,6 +290,17 @@ class DaemonRuntime:
         """Saved, and in force from the next sample on."""
         self.optimiser.configure(self.auto_settings.change(change))
         audit("optimise.settings", **change.model_dump(exclude_unset=True))
+
+    @property
+    def job_settings(self) -> SettingsBook[JobSettings, JobSettingsChange]:
+        if self._job_settings is None:
+            raise RuntimeError("daemon runtime not started")
+        return self._job_settings
+
+    def change_job_settings(self, change: JobSettingsChange) -> None:
+        """Saved, and in force for every job that starts from now on."""
+        self.job_settings.change(change)
+        audit("jobs.settings", **change.model_dump(exclude_unset=True))
 
     @property
     def store(self) -> StateStore:
@@ -416,10 +431,14 @@ class DaemonRuntime:
                 action.outcome.value,
                 action.detail,
             )
-        book = SettingsBook(cfg.auto_optimise, Path(cfg.state_dir))
+        state = Path(cfg.state_dir)
+        book = SettingsBook(cfg.auto_optimise, AutoSettingsChange, state / AUTO_FILE)
+        jobs = self._job_settings = SettingsBook(cfg.jobs, JobSettingsChange, state / JOBS_FILE)
         self._auto_settings = book
         if book.problem is not None:
             log.warning("auto optimise: %s; the configuration is used instead", book.problem)
+        if jobs.problem is not None:
+            log.warning("jobs: %s; the configuration is used instead", jobs.problem)
         idle_after = cfg.daemon.idle_after_s
         self._optimiser = Optimiser(
             orchestrator,

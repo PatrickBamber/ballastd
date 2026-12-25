@@ -107,6 +107,7 @@ from ballastd.errors import (
     UnknownReservation,
     UnknownWorkload,
 )
+from ballastd.jobsettings import JobSettingsChange
 from ballastd.links import Links
 from ballastd.mcp.server import (
     FORBIDDEN,
@@ -450,6 +451,16 @@ def _optimise_routes(app: FastAPI) -> None:
         body: AutoSettingsChange, _: Mutate, request: Request
     ) -> JSONResponse:
         return _json(_service(request).change_auto_settings(body))
+
+    @app.get("/jobs/settings")
+    async def job_settings(_: Read, request: Request) -> JSONResponse:
+        return _json(_service(request).job_settings())
+
+    @app.post("/jobs/settings")
+    async def change_job_settings(
+        body: JobSettingsChange, _: Mutate, request: Request
+    ) -> JSONResponse:
+        return _json(_service(request).change_job_settings(body))
 
     @app.post("/optimise/plan")
     async def optimise_plan(_: Read, request: Request) -> JSONResponse:

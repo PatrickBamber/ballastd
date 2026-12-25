@@ -228,6 +228,7 @@ MUTATING = [
     ("POST", "/optimise/plan", {}),
     ("POST", "/optimise/auto", {"mode": "balanced"}),
     ("POST", "/optimise/settings", {"cooldown_s": 60}),
+    ("POST", "/jobs/settings", {"nice": 5}),
     ("POST", "/optimise/apply", {"plan_id": "opt-x"}),
     ("POST", "/placement", {"environment": "local", "workload": "small"}),
     ("POST", f"/environments/{'a' * 64}/drain", {}),
@@ -543,15 +544,15 @@ def test_scope_is_probed_before_anything_is_reserved(
     _reserve_routes(stub)
     probe, seen = transientscope.scope_prefix, []
 
-    def watched(unit: str) -> tuple[str, ...] | None:
+    def watched(unit: str, **_: Any) -> tuple[str, ...] | None:
         seen.append(list(stub.calls()))
         return probe(unit)
 
     monkeypatch.setattr(cli_module, "scope_prefix", watched)
     result = CliRunner().invoke(main, ["reserve", "1GiB", "--url", stub.url, "--", "true"])
     assert result.exit_code == 0, result.output
-    assert seen == [[]]
-    assert stub.calls()[0] == ("POST", "/reservations")
+    assert seen == [[("GET", "/jobs/settings")]]
+    assert stub.calls()[1] == ("POST", "/reservations")
 
 
 @linux_only
@@ -560,7 +561,7 @@ def test_signal_while_probing_reserves_nothing(
 ) -> None:
     _fake_systemd_run(tmp_path, monkeypatch, EXEC)
 
-    def interrupted(_unit: str) -> None:
+    def interrupted(_unit: str, **_: Any) -> None:
         signal.raise_signal(signal.SIGTERM)
 
     monkeypatch.setattr(cli_module, "scope_prefix", interrupted)
@@ -569,7 +570,7 @@ def test_signal_while_probing_reserves_nothing(
         main, ["reserve", "1GiB", "--url", stub.url, "--", "touch", str(out)]
     )
     assert result.exit_code == 128 + signal.SIGTERM
-    assert stub.calls() == []
+    assert stub.calls("POST") == []
     assert not out.exists()
 
 
@@ -606,7 +607,7 @@ def test_reserve_names_an_explicit_target(stub: Stub, monkeypatch: pytest.Monkey
             ["reserve", "1GiB", "--url", stub.url, flag, value, "--", sys.executable, "-c", ""],
         )
         assert result.exit_code == 0, result.output
-        body = stub.seen[0][3]
+        body = stub.seen[1][3]
         assert (body[flag[2:]], body["boot_id"]) == (sent, BOOT)
         assert "unattributed" not in result.stderr
     both = CliRunner().invoke(
@@ -754,7 +755,7 @@ def test_existing_container_refused_before_reserving(
     )
     assert result.exit_code == 2
     assert "unused Docker container name" in result.output
-    assert not stub.seen
+    assert stub.calls("POST") == []
 
 
 @linux_only

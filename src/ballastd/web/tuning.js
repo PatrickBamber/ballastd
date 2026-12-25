@@ -12,17 +12,24 @@ const GROUPS = [
   },
   { key: "pace", title: "Pace", names: ["cooldown_s", "stops_per_pass"] },
   { key: "checks", title: "Plans and checks", names: ["plan_lifetime_s", "answer_timeout_s"] },
+  {
+    key: "jobs",
+    title: "Jobs with ballast reserve",
+    names: ["cpu_weight", "nice", "macos_background", "memory_wait_s", "may_stop_workloads"],
+  },
 ];
 
 const SOURCES = { saved: "Changed", config: "From ballastd.toml", default: "Default" };
 
-const spread = ({ unit, minimum, maximum }) => unit === "seconds" && maximum / minimum > 20;
+const spread = ({ unit, minimum, maximum }) => unit === "seconds" && maximum > 20 * minimum;
+const bend = ({ minimum }) => (minimum > 0 ? 0 : 60);
 
 export function position(setting, value) {
   const { minimum, maximum } = setting;
   const inside = Math.min(maximum, Math.max(minimum, value));
   const share = spread(setting)
-    ? Math.log(inside / minimum) / Math.log(maximum / minimum)
+    ? Math.log((inside + bend(setting)) / (minimum + bend(setting))) /
+      Math.log((maximum + bend(setting)) / (minimum + bend(setting)))
     : (inside - minimum) / (maximum - minimum);
   return Math.round(share * STEPS);
 }
@@ -34,10 +41,16 @@ export function valueAt(setting, place) {
   if (share >= 1) return maximum;
   if (unit === "count") return Math.round(minimum + share * (maximum - minimum));
   if (!spread(setting)) return Number((minimum + share * (maximum - minimum)).toFixed(1));
-  return Number((minimum * (maximum / minimum) ** share).toPrecision(2));
+  const by = bend(setting);
+  return Number(((minimum + by) * ((maximum + by) / (minimum + by)) ** share - by).toPrecision(2));
 }
 
+const parsed = ({ unit }, text) => (unit === "switch" ? text === "true" : Number(text));
+
+export const same = (setting, text) => parsed(setting, text) === setting.value;
+
 export function problemOf(setting, text) {
+  if (setting.unit === "switch") return null;
   const { minimum, maximum, unit } = setting;
   const value = Number(text);
   const whole = unit === "count";
@@ -60,7 +73,7 @@ export function pending(settings, draft) {
     const text = draft[setting.name];
     if (text === undefined) continue;
     if (problemOf(setting, text)) wrong = true;
-    else if (Number(text) !== setting.value) changes[setting.name] = Number(text);
+    else if (!same(setting, text)) changes[setting.name] = parsed(setting, text);
   }
   return { changes, wrong, any: wrong || Object.keys(changes).length > 0 };
 }
@@ -99,7 +112,41 @@ const shortLabel = (label) => {
   return words.charAt(0).toUpperCase() + words.slice(1);
 };
 
+function toggle(setting, text, locked) {
+  const { name, label, help, source } = setting;
+  const on = text === undefined ? setting.value : text === "true";
+  const dirty = on !== setting.value;
+  return h(
+    "div",
+    { class: "tune", "data-key": name },
+    h(
+      "div",
+      { class: "tune-head" },
+      h(
+        "label",
+        { class: "tune-switch" },
+        h("input", {
+          type: "checkbox",
+          role: "switch",
+          checked: on,
+          "data-tune": name,
+          "aria-describedby": `tune-${name}-help`,
+          disabled: locked,
+        }),
+        label,
+      ),
+      h(
+        "span",
+        { class: "tag", "data-source": dirty ? "draft" : source },
+        dirty ? "Not saved" : SOURCES[source],
+      ),
+    ),
+    h("p", { id: `tune-${name}-help`, class: "soft" }, help),
+  );
+}
+
 function row(setting, text, locked) {
+  if (setting.unit === "switch") return toggle(setting, text, locked);
   const { name, label, help, unit, minimum, maximum, source, fallback } = setting;
   const value = text ?? String(setting.value);
   const problem = problemOf(setting, value);
@@ -174,7 +221,7 @@ export function tuningView(found, draft, { locked, lockedText, rooms }) {
     h(
       "p",
       { class: "soft", "data-key": "intro" },
-      "When Auto Optimise acts, and how fast. Changes apply at once and stay after a restart. " +
+      "When Auto Optimise acts and how fast, and how jobs give way to other work. Changes apply at once and stay after a restart. " +
         "The defaults suit most computers.",
     ),
     problem
@@ -183,7 +230,7 @@ export function tuningView(found, draft, { locked, lockedText, rooms }) {
     h(
       "div",
       { class: "tune-groups", "data-key": "groups" },
-      GROUPS.map((group) =>
+      GROUPS.filter(({ names }) => settings.some(({ name }) => names.includes(name))).map((group) =>
         h(
           "fieldset",
           { "data-key": group.key, "data-group": group.key },
@@ -218,7 +265,7 @@ export function tuningView(found, draft, { locked, lockedText, rooms }) {
       h(
         "p",
         { class: "soft", "data-key": "note" },
-        locked ? lockedText : "The same settings: ballast auto, [auto_optimise] in ballastd.toml, or MCP.",
+        locked ? lockedText : "The same settings: ballast auto and ballast jobs, [auto_optimise] and [jobs] in ballastd.toml, or MCP.",
       ),
     ),
   ].filter(Boolean);

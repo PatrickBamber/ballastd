@@ -38,6 +38,7 @@ from ballastd.api.schemas import (
 )
 from ballastd.autosettings import AutoSettingsChange
 from ballastd.errors import BallastError
+from ballastd.jobsettings import JobSettingsChange
 from ballastd.strict import StrictModel
 
 __all__ = [
@@ -99,6 +100,8 @@ class Backend(Protocol):
     async def drain(self, request: DrainRequest) -> JsonObject: ...
     async def auto_settings(self) -> JsonObject: ...
     async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject: ...
+    async def job_settings(self) -> JsonObject: ...
+    async def change_job_settings(self, change: JobSettingsChange) -> JsonObject: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +181,14 @@ async def _auto_settings(backend: Backend, _: NoArguments) -> JsonObject:
 
 async def _change_auto_settings(backend: Backend, args: AutoSettingsChange) -> JsonObject:
     return await backend.change_auto_settings(args)
+
+
+async def _job_settings(backend: Backend, _: NoArguments) -> JsonObject:
+    return await backend.job_settings()
+
+
+async def _change_job_settings(backend: Backend, args: JobSettingsChange) -> JsonObject:
+    return await backend.change_job_settings(args)
 
 
 TOOLS: tuple[Tool, ...] = (
@@ -301,6 +312,28 @@ TOOLS: tuple[Tool, ...] = (
         AutoSettingsChange,
         Scope.MUTATE,
         _change_auto_settings,
+        read_only=False,
+    ),
+    Tool(
+        "get_job_settings",
+        "Settings of jobs",
+        "How commands under `ballast reserve SIZE -- COMMAND` give way to other work: their "
+        "processor priority, and how long they wait for memory. Value, allowed range, default, "
+        "and where each value comes from. Read-only.",
+        NoArguments,
+        Scope.READ,
+        _job_settings,
+    ),
+    Tool(
+        "set_job_settings",
+        "Change the settings of jobs",
+        "Change how commands under `ballast reserve` give way, for everybody on this host; it "
+        "stays after a restart and counts for jobs that start from now on. Only when the user "
+        "asked for it. Omit what should stay as it is; null returns a setting to the "
+        "configuration file or default.",
+        JobSettingsChange,
+        Scope.MUTATE,
+        _change_job_settings,
         read_only=False,
     ),
 )
