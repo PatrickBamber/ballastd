@@ -621,7 +621,7 @@ function strains(pool, { psi }) {
   const found = [];
   if (swap) {
     const moving = Math.max(swap.in_bytes_per_s ?? 0, swap.out_bytes_per_s ?? 0) >= MOVING;
-    const share = swap.used_bytes / swap.total_bytes;
+    const share = swap.total_bytes ? swap.used_bytes / swap.total_bytes : 0;
     const tone = moving ? "warning" : "calm";
     found.push(gauge("swap", "Swap in use", gib(swap.used_bytes), share, tone, movement(swap)));
   }
@@ -632,6 +632,12 @@ function strains(pool, { psi }) {
     const value = `${most.value.toFixed(1)}%`;
     const note = `of the time ${who}. Starts stop at ${limit}%`;
     found.push(gauge("pressure", "Memory pressure", value, share, tone, note));
+  }
+  if (psi?.level) {
+    const tone = { normal: "calm", warning: "warning" }[psi.level] ?? "critical";
+    const free = psi.available_percent;
+    const note = `the system counts ${free}% as available`;
+    found.push(gauge("pressure", "Memory pressure", psi.level, 1 - free / 100, tone, note));
   }
   return found;
 }

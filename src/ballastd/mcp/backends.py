@@ -147,7 +147,10 @@ class RemoteBackend:
         return {"reservations": data}
 
     async def reserve_memory(self, request: ReserveRequest) -> JsonObject:
-        return await self._call("POST", "/reservations", request.model_dump(exclude_none=True))
+        """``POST /reservations``, waiting for ``wait_s`` longer than for any other call."""
+        timeout = None if request.wait_s is None else self._client.timeout + request.wait_s
+        body = request.model_dump(exclude_none=True)
+        return await self._call("POST", "/reservations", body, timeout=timeout)
 
     async def renew_reservation(self, request: ReservationRenewArgs) -> JsonObject:
         body = request.model_dump(exclude_none=True, exclude={"reservation_id"})

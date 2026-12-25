@@ -652,6 +652,21 @@ def test_the_pressure_nearest_to_its_limit_is_the_one_shown(tmp_path: Path) -> N
         assert "15.0%of the time with everything waiting. Starts stop at 20%" in shown
 
 
+@pytest.mark.parametrize(
+    ("level", "tone"), [("normal", "calm"), ("warning", "warning"), ("critical", "critical")]
+)
+def test_the_pressure_of_a_mac_is_shown_in_its_own_words(
+    tmp_path: Path, level: str, tone: str
+) -> None:
+    psi = {"enabled": False, "thrashing": None, "level": level, "available_percent": 52}
+    empty = {**SWAP, "total_bytes": 0, "used_bytes": 0, "out_bytes_per_s": 0.0}
+    found = page(tmp_path, pool=measured(swap=empty), status={"psi": psi})
+    shown = keyed(found, "pressure", "pools")[0]
+    assert f"Memory pressure{level}the system counts 52% as available" in text(shown)
+    assert shown["attrs"]["data-tone"] == tone
+    assert "NaN" not in everything(found)
+
+
 def test_swapped_memory_is_named_and_not_drawn_as_taken(tmp_path: Path) -> None:
     swapped = model()
     swapped["usage"]["host"] += 3 * GIB

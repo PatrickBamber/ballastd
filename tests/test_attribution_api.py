@@ -41,6 +41,7 @@ from tests.test_unified_usage import GIB, JOB, SPARK, SparkHost, spark
 
 __all__ = ["spark", "stub", "xdg"]  # fixtures
 
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a shell script")
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="systemd scopes")
 
 Scenario = Callable[[AsgiClient], Awaitable[None]]
@@ -499,25 +500,94 @@ def test_reserve_attributes_its_command(
     assert "--user --scope" in real
 
 
-@linux_only
+@posix_only
 @pytest.mark.parametrize(
     ("scope", "why"),
     [
-        ("1", "no transient systemd scope available"),
+        ("1", "this host's boot id cannot be read"),
         ("0", "no scope requested"),
     ],
 )
-def test_reserve_without_a_scope_says_it_is_held_in_full(
+def test_reserve_without_a_target_says_it_is_held_in_full(
     stub: Stub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, why: str
 ) -> None:
     _fake_systemd_run(tmp_path, monkeypatch, "exit 1")
     monkeypatch.setenv("BALLAST_SCOPE", scope)
+    monkeypatch.setattr(cli_module, "_local_boot_id", lambda: None)
     _reserve_routes(stub)
     result = CliRunner().invoke(main, ["reserve", "1GiB", "--url", stub.url, "--", "true"])
     assert result.exit_code == 0, result.output  # the command still ran
     assert f"rsv-1 is unattributed ({why}" in result.stderr
     assert "held in full" in result.stderr
     assert not [p for _, p in stub.calls() if p.endswith("/attribution")]
+
+
+@posix_only
+def test_reserve_without_a_scope_names_the_process(
+    stub: Stub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_systemd_run(tmp_path, monkeypatch, "exit 1")
+    monkeypatch.setattr(cli_module, "_local_boot_id", lambda: BOOT)
+    monkeypatch.setattr(hostos, "has_host_pids", lambda: True)
+    _reserve_routes(stub)
+    out = tmp_path / "pid"
+    script = "import os, sys; open(sys.argv[1], 'w').write(str(os.getpid()))"
+    result = CliRunner().invoke(
+        main,
+        ["reserve", "1GiB", "--url", stub.url, "--owner", "me", "--wait", "5", "--",
+         sys.executable, "-c", script, str(out)],
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    pid = int(out.read_text())
+    (sent,) = [b for _, p, _, b in stub.seen if p.endswith("/attribution")]
+    assert sent == {"owner": "me", "pid": pid, "boot_id": BOOT}
+    assert f"attributed rsv-1 to process {pid}" in result.stderr
+    assert stub.seen[0][3]["wait_s"] == 5
+
+
+@posix_only
+def test_a_process_of_a_container_is_never_named(
+    stub: Stub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its number may be that of another process on the daemon's host."""
+    _fake_systemd_run(tmp_path, monkeypatch, "exit 1")
+    monkeypatch.setattr(cli_module, "_local_boot_id", lambda: BOOT)
+    monkeypatch.setattr(hostos, "has_host_pids", lambda: False)
+    _reserve_routes(stub)
+    result = CliRunner().invoke(main, ["reserve", "1GiB", "--url", stub.url, "--", "true"])
+    assert result.exit_code == 0, result.output
+    assert "process IDs in this container" in result.stderr
+    assert not [p for _, p in stub.calls() if p.endswith("/attribution")]
+
+
+@pytest.mark.parametrize(
+    ("link", "host"), [("pid:[4026531836]", True), ("pid:[4026532201]", False), (None, False)]
+)
+def test_the_process_ids_of_a_container_are_not_those_of_the_host(
+    monkeypatch: pytest.MonkeyPatch, link: str | None, host: bool
+) -> None:
+    def readlink(_path: str) -> str:
+        if link is None:
+            raise FileNotFoundError
+        return link
+
+    monkeypatch.setattr(hostos, "is_linux", lambda: True)
+    monkeypatch.setattr("os.readlink", readlink)
+    assert hostos.has_host_pids() is host
+
+
+@posix_only
+def test_a_process_the_daemon_cannot_measure_is_held_in_full(
+    stub: Stub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_systemd_run(tmp_path, monkeypatch, "exit 1")
+    monkeypatch.setattr(cli_module, "_local_boot_id", lambda: BOOT)
+    monkeypatch.setattr(hostos, "has_host_pids", lambda: True)
+    error = {"code": "invalid_reservation", "message": "cannot measure", "details": None}
+    _reserve_routes(stub, (422, {"error": error}))
+    result = CliRunner().invoke(main, ["reserve", "1GiB", "--url", stub.url, "--", "sleep", "0.5"])
+    assert result.exit_code == 0, result.output
+    assert "rsv-1 is unattributed" in result.stderr
 
 
 @linux_only

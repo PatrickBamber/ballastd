@@ -29,9 +29,11 @@ from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator.advice import AdviceKind, Level
 from ballastd.orchestrator.optimise import AutoMode, KeptCode
+from ballastd.probes.protocol import PressureLevel
 from ballastd.readiness import ReadinessProbe
 from ballastd.reservation import (
     DEFAULT_RESERVATION_TTL_S,
+    MAX_RESERVE_WAIT_S,
     Attribution,
     ReservationLabel,
     ReservationTtl,
@@ -170,6 +172,9 @@ PositiveBytes = Annotated[int, Strict(), Field(gt=0, le=MAX_BYTES)]
 SizeText = Annotated[str, Strict(), StringConstraints(min_length=2, max_length=32)]
 
 
+ReserveWait = Annotated[float, Strict(), Field(ge=0, le=MAX_RESERVE_WAIT_S)]
+
+
 class ReserveRequest(StrictModel):
     """Body of ``POST /reservations`` (and the ``reserve_memory`` MCP tool).
 
@@ -191,9 +196,14 @@ class ReserveRequest(StrictModel):
     and ``pid``). The reservation then owes only what that scope does not use yet;
     with neither it is held in full for its whole life."""
     pid: Pid | None = None
-    """The one process (not its children) that uses this memory."""
+    """The process that uses this memory: on macOS with everything it started, elsewhere
+    without its children."""
     boot_id: BootId | None = None
     """Boot id of the host ``cgroup``/``pid`` was read on; refused if it is not the daemon's."""
+    wait_s: ReserveWait | None = None
+    """Wait up to this many seconds for room, instead of failing at once, if other work
+    holds the memory now. The check and the reservation stay one step, so between them
+    nobody else can take the room, unlike between ``GET /status`` and this request."""
 
     @model_validator(mode="after")
     def _one_target(self) -> Self:
@@ -441,7 +451,7 @@ class EndingView(StrictModel):
 
 
 class SwapView(StrictModel):
-    """Swap of the whole host (Linux)."""
+    """Swap of the whole host (Linux and macOS)."""
 
     total_bytes: ByteCount
     used_bytes: ByteCount
@@ -493,7 +503,8 @@ class PoolHeadroomView(StrictModel):
     (the host pool on Linux only)."""
     level: Level = "unknown"
     swap: SwapView | None = None
-    """Only of the pool of the host's memory, and only if there is swap."""
+    """Only of the pool of the host's memory, and only if there is swap. macOS makes swap
+    files as it needs them, so there it may be 0 of 0."""
 
     @classmethod
     def from_ledger(
@@ -636,6 +647,7 @@ class OptimiseApplyResponse(StrictModel):
 
 class PsiView(StrictModel):
     enabled: StrictBool
+    """Whether pressure can stop new starts (the PSI guard, Linux only)."""
     thrashing: StrictBool | None = None
     reason: StrictStr | None = None
     some_avg10: StrictFloat | None = None
@@ -643,6 +655,10 @@ class PsiView(StrictModel):
     some_limit: StrictFloat | None = None
     """New starts stop at this ``some_avg10``."""
     full_limit: StrictFloat | None = None
+    level: PressureLevel | None = None
+    """The kernel's own memory pressure (macOS only). It stops nothing."""
+    available_percent: Annotated[StrictInt, Field(ge=0, le=100)] | None = None
+    """The share of memory that the kernel counts as available (macOS only)."""
     errors: tuple[StrictStr, ...] = ()
 
 

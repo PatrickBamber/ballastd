@@ -28,6 +28,9 @@ compared to a cgroup:
   from RSS. It then stays charged, which is the safe side;
 * a process that starts a session or process group of its own leaves the scope,
   and is neither measured nor stopped.
+
+A reservation's process is measured with everything it started
+(:meth:`ProcessGroupProbe.read_trees`), whatever group that is in.
 """
 
 from __future__ import annotations
@@ -38,13 +41,16 @@ import os
 import re
 import subprocess
 import threading
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
 from ballastd.errors import ProbeError, ScopeGone
 from ballastd.lease import ProcessIdentity
 from ballastd.probes.linux_uma import count, reading
+from ballastd.probes.macos_private import PrivateMemoryReader
 from ballastd.probes.macos_uma import MacosUnifiedMemoryProbe, Runner, run_tool
 from ballastd.probes.protocol import ScopeMemory, ScopeState, WorkloadUsage
+from ballastd.reservation import PidTarget
 
 __all__ = [
     "SCOPE_ROOT",
@@ -55,6 +61,8 @@ __all__ = [
     "parse_group_scope",
     "parse_lstart",
     "parse_ps",
+    "parse_ps_tree",
+    "trees",
 ]
 
 log = logging.getLogger("ballastd")
@@ -64,6 +72,7 @@ SCOPE_ROOT = "/ballast-pgrp"
 _PS = "/bin/ps"
 _COLUMNS = ("-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "rss=", "-o", "lstart=")
 """One ``-o`` per column: in ``-o pid=,rss=`` BSD ps takes ``,rss=`` as the title of ``pid``."""
+_TREE_COLUMNS = ("-o", "pid=", "-o", "ppid=", *_COLUMNS[2:])
 _SCOPE_RE = re.compile(re.escape(SCOPE_ROOT) + r"/([1-9][0-9]*)-([0-9]+)")
 _LSTART_RE = re.compile(
     r"[A-Z][a-z]{2} ([A-Z][a-z]{2}) +([0-9]{1,2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) ([0-9]{4})"
@@ -132,14 +141,80 @@ def parse_ps(text: str) -> tuple[GroupMember, ...]:
         return rows
 
 
+def parse_ps_tree(text: str) -> dict[int, tuple[int, GroupMember]]:
+    """``{pid: (parent, process)}`` of a list of every process on the host.
+
+    A row that cannot be read is left out: what descends from it then has no known
+    origin and is credited to nobody.
+    """
+    found: dict[int, tuple[int, GroupMember]] = {}
+    for line in text.splitlines():
+        fields = line.split(maxsplit=2)
+        if len(fields) != 3:
+            continue
+        try:
+            member = _parse_row(f"{fields[0]} {fields[2]}")
+            found[member.pid] = (count(fields[1]), member)
+        except (ProbeError, ValueError, IndexError):
+            continue
+    return found
+
+
+def trees(
+    processes: Mapping[int, tuple[int, GroupMember]],
+    targets: Mapping[str, PidTarget],
+    groups: Collection[int],
+) -> dict[str, tuple[GroupMember, ...]]:
+    """Each target's process, first, and the live processes that descend from it.
+
+    A process belongs to its nearest target only, so nested targets share nothing. One in
+    a process group of ``groups`` (the workloads') belongs to none, nor does what it
+    started. A target that has ended is absent.
+    """
+    owners: dict[int, str] = {}
+    for key, target in targets.items():
+        found = processes.get(target.pid)
+        if found is None or found[1].zombie or found[1].started != target.start_time_ticks:
+            continue
+        if found[1].pgid not in groups:
+            owners[target.pid] = key
+
+    def owner(pid: int) -> str | None:
+        seen: set[int] = set()
+        while pid in processes and pid not in seen:
+            parent, member = processes[pid]
+            if member.pgid in groups:
+                return None
+            if pid in owners:
+                return owners[pid]
+            seen.add(pid)
+            pid = parent
+        return None
+
+    members: dict[str, list[GroupMember]] = {
+        key: [processes[pid][1]] for pid, key in owners.items()
+    }
+    for pid, (_, member) in processes.items():
+        if pid in owners or member.zombie:
+            continue
+        if (nearest := owner(pid)) is not None:
+            members[nearest].append(member)
+    return {key: tuple(rows) for key, rows in members.items()}
+
+
 class ProcessGroupProbe:
     """Scope, usage and reservation-target probe over process groups."""
 
     def __init__(
-        self, host: MacosUnifiedMemoryProbe | None = None, *, runner: Runner = subprocess.run
+        self,
+        host: MacosUnifiedMemoryProbe | None = None,
+        *,
+        runner: Runner = subprocess.run,
+        private: PrivateMemoryReader | None = None,
     ) -> None:
         self.host = host or MacosUnifiedMemoryProbe(runner)
         self._runner = runner
+        self._private = private
         self._lock = threading.Lock()
         self._anchored: set[str] = set()
         self._seen: dict[str, frozenset[tuple[int, int | None]]] = {}
@@ -155,13 +230,17 @@ class ProcessGroupProbe:
         with self._lock:
             self._anchored.discard(scope)
 
-    def _ps(self, *selection: str) -> tuple[GroupMember, ...]:
-        """Selected processes. ``ps`` exits 1 without a message when nothing matches."""
-        done = run_tool([_PS, *_COLUMNS, *selection], self._runner)
+    def _list(self, *arguments: str) -> str:
+        """Output of ``ps``, which exits 1 without a message when nothing matches."""
+        done = run_tool([_PS, *arguments], self._runner)
         nothing = not done.stdout.strip() and not done.stderr.strip()
         if done.returncode != 0 and not (done.returncode == 1 and nothing):
             raise ProbeError(f"ps exited with {done.returncode}")
-        return parse_ps(done.stdout)
+        return done.stdout
+
+    def _ps(self, *selection: str) -> tuple[GroupMember, ...]:
+        """Selected processes."""
+        return parse_ps(self._list(*_COLUMNS, *selection))
 
     @staticmethod
     def group_exists(pgid: int) -> bool:
@@ -354,3 +433,35 @@ class ProcessGroupProbe:
         if row is None or row.started != start_time_ticks:
             raise ScopeGone(f"process {pid} no longer exists")
         return row.rss_bytes
+
+    def read_trees(
+        self, targets: Mapping[str, PidTarget], scopes: Collection[str]
+    ) -> dict[str, int]:
+        """Memory of each target's process and its descendants, from one list of processes.
+
+        It is the sum of what each process holds alone, so all targets are credited. Where
+        that cannot be read (a process of another user), only resident memory is left,
+        which may include shared pages: of all such targets the one with the largest
+        process gets the size of that process, and the others are absent.
+        """
+        if not targets:
+            return {}
+        groups = {parse_group_scope(scope)[0] for scope in scopes}
+        processes = parse_ps_tree(self._list("-A", *_TREE_COLUMNS))
+        exact: dict[str, int] = {}
+        shared: dict[str, int] = {}
+        for key, members in trees(processes, targets, groups).items():
+            alone = [self._held_alone(member) for member in members]
+            if alone[0] is None:
+                shared[key] = max(member.rss_bytes for member in members)
+            else:
+                exact[key] = sum(amount or 0 for amount in alone)
+        if shared:
+            largest = max(shared, key=lambda key: (shared[key], key))
+            exact[largest] = shared[largest]
+        return exact
+
+    def _held_alone(self, member: GroupMember) -> int | None:
+        if self._private is None or member.started is None:
+            return None
+        return self._private.private_bytes(member.pid, member.started)
