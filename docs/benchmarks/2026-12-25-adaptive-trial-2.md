@@ -59,7 +59,7 @@ SHA-256 of the private raw data: `7e4a5e3fb727e976168ca8844791e4eb0d46a8cb1b6b3c
 | T10 | The learner decides within 1 ms, as the highest mean of any run | <= 1000 | 8.2 | pass |
 | T11 | The learner keeps at most 16 KiB | <= 16384 | 1098 | pass |
 
-Not measured in this run: K1, K2, K3, A1, A2, O1, O2, P1, P2, P3, L1, L2, L3, L4, L5, R1, R2, S1, S2, S3, S4, S5, M1, M2, M3, G1, G2, G3, G4, G5, W1, W2, W3.
+Not measured in this run: K1, K2, K3, A1, A2, O1, O2, P1, P2, P3, L1, L2, L3, L4, L5, R1, R2, S1, S2, S3, S4, S5, M1, M2, M3, G1, G2, G3, G4, G5, W1, W2, W3, U1, U2, U3.
 
 ## Figures
 
