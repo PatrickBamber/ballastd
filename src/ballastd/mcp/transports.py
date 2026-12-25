@@ -59,7 +59,13 @@ async def run_stdio(
 
 def create_mcp_app(server: McpServer, auth: AuthConfig) -> FastAPI:
     """A standalone app exposing only ``/mcp`` (tools proxy to the daemon)."""
-    app = FastAPI(title="ballastd-mcp", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(
+        title="ballastd-mcp",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        telemetry={"auto_configure": False, "tracing": False, "metrics": False, "logs": False},
+    )
     install_gates(app, auth)
     install_error_handlers(app)
 

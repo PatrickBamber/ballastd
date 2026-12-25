@@ -786,7 +786,8 @@ class ProfileView(StrictModel):
     driver: WorkloadDriver = "process"
     charges: FrozenMap[Identifier, ByteCount]
     argv: tuple[StrictStr, ...]
-    """The command. Values that look like secrets are replaced (:mod:`ballastd.masking`)."""
+    """The command, for people: what looks like a secret is replaced, and a home folder is ``~``
+    (:mod:`ballastd.masking`)."""
     startup_timeout_s: PositiveSeconds
     stop_grace_s: PositiveSeconds
     ttl_s: PositiveSeconds | None

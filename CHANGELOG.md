@@ -28,8 +28,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The daemon calls the NVIDIA library itself and keeps it open, instead of starting `nvidia-smi` four times per sweep. That
   was most of its CPU time.
 
+- ballastd learns its own addresses from the system's list of interfaces. Before, it opened a UDP socket towards two outside
+  addresses every few seconds. Nothing was sent, but it looked as if something could be.
+- The telemetry export built into FastAPI is switched off in the code. It was off by default, but the environment could turn it on.
+
 ### Fixed
 
+- `GET /profiles` and the dashboard no longer show the path of a home folder, which holds a user's name, but `~`.
 - Workloads started at the same moment no longer fail each other with `probe_error`.
 - A stop no longer waits up to half a minute for the kernel to write the last lines of a log. Up to 1 MiB of file pages that
   are not on disk yet does not block a verified release.
