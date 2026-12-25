@@ -50,8 +50,9 @@ S = 1_000_000_000
 
 
 @pytest.fixture
-def store(tmp_path: Path) -> StateStore:
-    return make_store(tmp_path)
+def store(tmp_path: Path) -> Iterator[StateStore]:
+    with make_store(tmp_path) as opened:
+        yield opened
 
 
 def two(
