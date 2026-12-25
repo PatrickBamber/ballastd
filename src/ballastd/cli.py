@@ -61,7 +61,7 @@ from ballastd.client import (
     profile_acquire_timeout,
     quote_segment,
 )
-from ballastd.clientconf import Role, resolve_connection, without_other_daemon
+from ballastd.clientconf import Role, local_url, resolve_connection, without_other_daemon
 from ballastd.config import (
     DaemonConfig,
     DriverKind,
@@ -2253,9 +2253,9 @@ def mcp(
 @click.option(
     "--url",
     envvar="BALLAST_URL",
-    default=DEFAULT_URL,
-    show_default=True,
-    help="Daemon base URL (env BALLAST_URL).",
+    default=None,
+    help="Daemon base URL (env BALLAST_URL). Without one the entry is for the daemon of this "
+    "machine: `ballast mcp` finds its address and token file. A URL never gets that token.",
 )
 @click.option("--name", default="ballastd", show_default=True, help="Server name in the client.")
 @click.option(
@@ -2275,7 +2275,7 @@ def mcp(
 def mcp_config(
     mcp_client: str,
     transport: str,
-    url: str,
+    url: str | None,
     name: str,
     token_env: str,
     no_token: bool,
@@ -2296,6 +2296,9 @@ def mcp_config(
             transport,  # type: ignore[arg-type]
             executable=exe,
             url=url,
+            local_url=local_url(
+                warn=lambda text: click.echo(f"ballast: warning: {text}", err=True)
+            ),
             name=name,
             token_env=None if no_token else token_env,
         )

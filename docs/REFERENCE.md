@@ -53,7 +53,9 @@ Details behind the [README](../README.md). Step-by-step instructions are in
   `release_reservation`, `drain`, `get_auto_optimise_settings`, `set_auto_optimise_settings`.
   `ballast mcp config --client claude-code|codex|cursor|generic
   [--transport stdio|streamable-http]` prints a client entry. It refers to `BALLASTD_TOKEN`
-  (change with `--token-env`) and never contains the secret.
+  (change with `--token-env`) and never contains the secret. It names an address only if you give `--url` or
+  `BALLAST_URL`; without one, stdio finds the daemon of this machine and its token file, and streamable HTTP gets
+  the address from its `ballastd.toml`.
 
 ```sh
 ballast serve --config ballastd.toml          # foreground, instead of the service
