@@ -311,7 +311,8 @@ class Optimiser:
     def _best(self, pool: PoolId) -> Candidate | None:
         """The idle workload that closes the gap of this pool with the least left over."""
         gap = self._shortfalls().get(pool)
-        choices = [c for c in self._options()[0] if c.frees.get(pool, 0)]
+        spared = self.settings.protect_recent_s
+        choices = [c for c in self._options()[0] if c.frees.get(pool, 0) and c.idle_s >= spared]
         if gap is None or not choices:
             return None
 

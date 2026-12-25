@@ -5,10 +5,20 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from benchmark import adaptive, isolated, journal, live, pressure, report, speed, spikes
+from benchmark import adaptive, isolated, journal, live, pressure, protect, report, speed, spikes
 from benchmark.common import outside
 
-SUITES = ["live", "isolated", "journal", "speed", "spikes", "pressure", "adaptive", "report"]
+SUITES = [
+    "live",
+    "isolated",
+    "journal",
+    "speed",
+    "spikes",
+    "pressure",
+    "adaptive",
+    "protect",
+    "report",
+]
 
 
 def main() -> None:
@@ -39,6 +49,8 @@ def main() -> None:
         pressure.main(args.out, quick=args.quick)
     elif args.suite == "adaptive":
         adaptive.main(args.out, args.model, quick=args.quick)
+    elif args.suite == "protect":
+        protect.main(args.out, quick=args.quick)
     else:
         report.main(args.out)
 

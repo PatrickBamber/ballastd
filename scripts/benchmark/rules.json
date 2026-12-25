@@ -46,6 +46,9 @@
     {"id": "T8", "metric": "adaptive.learner.ooms_more_per_day", "op": "<=", "limit": 0, "claim": "The learner: no more kills for lack of memory than the arm it is compared with"},
     {"id": "T9", "metric": "adaptive.advisor.ooms_more_per_day", "op": "<=", "limit": 0, "claim": "The advisor's settings: no more kills for lack of memory than the arm it is compared with"},
     {"id": "T10", "metric": "adaptive.learner.decision_us_max", "op": "<=", "limit": 1000, "claim": "The learner decides within 1 ms, as the highest mean of any run"},
-    {"id": "T11", "metric": "adaptive.learner.state_bytes_max", "op": "<=", "limit": 16384, "claim": "The learner keeps at most 16 KiB"}
+    {"id": "T11", "metric": "adaptive.learner.state_bytes_max", "op": "<=", "limit": 16384, "claim": "The learner keeps at most 16 KiB"},
+    {"id": "U1", "metric": "protect.careful.missed_ratio", "op": "<=", "limit": 0.5, "claim": "Careful settings make at most half as many wrongful stops as Balanced (needed again within an hour)"},
+    {"id": "U2", "metric": "protect.careful.cost_high", "op": "<=", "limit": 1.0, "claim": "They do not cost more waiting and kills than Balanced: the 95% interval of the ratio stays at or below 1"},
+    {"id": "U3", "metric": "protect.careful.ooms_more_per_day", "op": "<=", "limit": 0, "claim": "They do not run out of memory more often than Balanced"}
   ]
 }

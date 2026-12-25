@@ -36,6 +36,7 @@ CAPACITY_GIB: Final = 120.0
 FLOOR_GIB: Final = 8.0
 REGRET_S: Final = 1800
 LONGEST_WAIT_S: Final = 600.0
+MISSED_MIN: Final = (5, 15, 60)
 TUNING_SEEDS: Final = range(1000, 1008)
 CHECK_SEEDS: Final = range(2000, 2010)
 SCORED_SEEDS: Final = range(4000, 4020)
@@ -196,6 +197,7 @@ class Policy:
         self.pressure_s = found.aggressive_pressure_s if aggressive else found.balanced_pressure_s
         self.cooldown_s = found.cooldown_s
         self.stops = found.stops_per_pass
+        self.protect_s = found.protect_recent_s
 
     @property
     def active(self) -> bool:
@@ -300,6 +302,8 @@ class Outcome:
     evicted: int = 0
     stops: int = 0
     regretted: int = 0
+    missed_after_s: list[float] = field(default_factory=list)
+    """How long after each automatic stop its workload was needed again."""
     ooms: int = 0
     tight_ticks: int = 0
     room_sum: float = 0.0
@@ -322,6 +326,10 @@ class Outcome:
             "evicted": self.evicted / DAYS,
             "stops": self.stops / DAYS,
             "regretted": self.regretted / DAYS,
+            **{
+                f"missed_{minutes}_min": sum(s <= 60 * minutes for s in self.missed_after_s) / DAYS
+                for minutes in MISSED_MIN
+            },
             "ooms": self.ooms / DAYS,
             "tight_pct": 100 * self.tight_ticks / self.ticks,
             "room_mean_gib": self.room_sum / self.ticks,
@@ -408,9 +416,11 @@ class Machine:
         self.loaded[need.name] = fresh = Loaded(model, begin)
         self.out.loads += 1
         stopped = self.stopped_at.pop(need.name, None)
-        if stopped is not None and need.at_s - stopped <= REGRET_S:
-            self.out.regretted += 1
-            self.policy.regretted()
+        if stopped is not None:
+            self.out.missed_after_s.append(need.at_s - stopped)
+            if need.at_s - stopped <= REGRET_S:
+                self.out.regretted += 1
+                self.policy.regretted()
         self._note(need, begin - need.at_s, begin, fresh)
         return True
 
@@ -433,7 +443,7 @@ class Machine:
         found = []
         for each in self._idle(now):
             since = max(each.busy_until_s, each.ready_at_s)
-            if now - since < self.RULES.idle_after_s:
+            if now - since < max(self.RULES.idle_after_s, self.policy.protect_s):
                 continue
             uses = tuple(at * 10**9 for at in self.uses[each.model.name] if at <= now)[-100:]
             asked = IdleWorkload(

@@ -76,7 +76,7 @@ SETTINGS: Final = {
             "Room for new work, as a share of the memory. Below it, Balanced may stop idle work.",
             "percent",
             10.0,
-            1.0,
+            0.5,
             50.0,
         ),
         Setting(
@@ -94,7 +94,7 @@ SETTINGS: Final = {
             "The same share for Aggressive.",
             "percent",
             20.0,
-            1.0,
+            0.5,
             50.0,
         ),
         Setting(
@@ -124,6 +124,16 @@ SETTINGS: Final = {
             1,
             1,
             10,
+        ),
+        Setting(
+            "protect_recent_s",
+            "Protect after use",
+            "It never stops a workload that was used within this time. 0 leaves it to idle_after_s "
+            "and to what was used several times lately.",
+            "seconds",
+            0.0,
+            0.0,
+            86400.0,
         ),
         Setting(
             "plan_lifetime_s",
@@ -161,6 +171,7 @@ class AutoSettings(StrictModel):
     aggressive_pressure_s: Annotated[float, Strict()] = 15.0
     cooldown_s: Annotated[float, Strict()] = 120.0
     stops_per_pass: Annotated[int, Strict()] = 1
+    protect_recent_s: Annotated[float, Strict()] = 0.0
     plan_lifetime_s: Annotated[float, Strict()] = 300.0
     answer_timeout_s: Annotated[float, Strict()] = 1.5
 
@@ -188,6 +199,7 @@ class AutoSettingsChange(StrictModel):
     aggressive_pressure_s: Annotated[float, _range("aggressive_pressure_s")] | None = None
     cooldown_s: Annotated[float, _range("cooldown_s")] | None = None
     stops_per_pass: Annotated[int, _range("stops_per_pass")] | None = None
+    protect_recent_s: Annotated[float, _range("protect_recent_s")] | None = None
     plan_lifetime_s: Annotated[float, _range("plan_lifetime_s")] | None = None
     answer_timeout_s: Annotated[float, _range("answer_timeout_s")] | None = None
 
