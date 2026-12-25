@@ -13,7 +13,7 @@ memory pools. CLI: `ballast`. Python ≥ 3.11, Apache-2.0.
 .venv/bin/mypy src tests             # strict
 python3 scripts/check_hygiene.py     # tracked-file OSS hygiene scan
 python3 scripts/check_benchmarks.py  # docs/benchmarks: summaries only, no raw data or names; --data DIR --this-machine before a push
-python3 scripts/check_release_package.py   # build wheel + sdist, inspect, install in a clean venv; never uploads
+python3 scripts/check_release_package.py   # build wheel + sdist, inspect, install in a clean venv; never uploads. --dist DIR checks built files, --tag TAG a release (RELEASING.md)
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--env-file F]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
 ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [--cgroup P | --pid N] [--no-scope] [-- CMD…]

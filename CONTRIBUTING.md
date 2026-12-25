@@ -47,6 +47,10 @@ temporary directories, loopback addresses, and marker-tagged child processes.
 - End-to-end daemon verification runbook: [docs/verify-ballastd.md](docs/verify-ballastd.md)
 - TLA+ ledger and recovery specification (requires Java 17): [formal/README.md](formal/README.md)
 
+## Releases
+
+[RELEASING.md](RELEASING.md) has the steps. Only the maintainer releases.
+
 ## Commit style
 
 Use short Conventional Commit subjects matching existing history, e.g.:

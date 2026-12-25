@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- A workflow that uploads an approved release to PyPI, without any stored token. [RELEASING.md](RELEASING.md) has the steps.
+
 ## [0.6.1] - 2026-12-25
 
 An evicted workload says why and for whom, and two agents no longer stop each other's model in turn. Swap and memory

@@ -110,7 +110,8 @@ and without tokens, and the page works offline.
 
 ## Phase E: PyPI distribution
 
-The packaging checks exist (`scripts/check_release_package.py`). Nothing is published yet.
+The packaging checks (`scripts/check_release_package.py`) and the publishing workflow
+([RELEASING.md](../RELEASING.md)) exist. Nothing is published yet.
 
 - Wheel and sdist checks in CI: metadata, contents (including the GUI files) and a
   build from the sdist. CI already builds both.
