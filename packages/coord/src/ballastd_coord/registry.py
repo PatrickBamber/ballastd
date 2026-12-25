@@ -84,7 +84,8 @@ class Registry:
         self._jobs = directory / "jobs"
 
     def _prepare(self) -> None:
-        self._jobs.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._jobs.mkdir(mode=0o700, exist_ok=True)
         for path in (self.directory, self._jobs):
             found = path.stat()
             if found.st_uid != os.geteuid():

@@ -107,14 +107,14 @@ def _enable(skills: Sequence[str]) -> int:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(DEFAULT_TEXT, encoding="utf-8")
         print(f"on: {path}")
-    text = files("ballastd_coord").joinpath("SKILL.md").read_text(encoding="utf-8")
+    text = files("ballastd_coord").joinpath("SKILL.md").read_bytes()
     for name in skills:
         target = Path.home() / _SKILLS[name]
-        if target.exists() and target.read_text(encoding="utf-8") != text:
+        if target.is_symlink() or (target.exists() and target.read_bytes() != text):
             print(f"left alone, as it was changed: {target}")
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        target.write_bytes(text)
         print(f"skill for {name}: {target}")
     return 0
 
@@ -122,7 +122,7 @@ def _enable(skills: Sequence[str]) -> int:
 def _disable() -> int:
     path = config_path()
     if path.exists():
-        changed = path.read_text(encoding="utf-8") != DEFAULT_TEXT
+        changed = path.read_bytes() != DEFAULT_TEXT.encode()
         path.replace(path.with_suffix(".toml.off")) if changed else path.unlink()
         print(
             "off"
@@ -130,12 +130,12 @@ def _disable() -> int:
         )
     else:
         print("it was off")
-    text = files("ballastd_coord").joinpath("SKILL.md").read_text(encoding="utf-8")
+    text = files("ballastd_coord").joinpath("SKILL.md").read_bytes()
     for relative in _SKILLS.values():
         target = Path.home() / relative
         if not target.is_file():
             continue
-        if target.read_text(encoding="utf-8") != text:
+        if target.is_symlink() or target.read_bytes() != text:
             print(f"left alone, as it was changed: {target}")
             continue
         target.unlink()
@@ -209,7 +209,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if given[:1] == ["_child"]:
         return runner.child(given[1:])
     at = given.index("--") if "--" in given else len(given)
-    arguments = _parser().parse_args(given[:at])
+    parser = _parser()
+    arguments = parser.parse_args(given[:at])
+    if arguments.action != "run" and at < len(given):
+        parser.error(f"{arguments.action} takes no command")
     registry = Registry(state_directory())
     actions: dict[str, Callable[[], int]] = {
         "enable": lambda: _enable(arguments.skill),
