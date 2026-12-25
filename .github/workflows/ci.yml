@@ -58,6 +58,9 @@ jobs:
       - name: OSS hygiene check
         run: uv run python scripts/check_hygiene.py
 
+      - name: Benchmark log check
+        run: uv run python scripts/check_benchmarks.py
+
   formal:
     name: TLA+ Model Check (TLC)
     runs-on: ubuntu-latest
