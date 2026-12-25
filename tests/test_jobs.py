@@ -13,14 +13,20 @@ from click.testing import CliRunner
 from pydantic import ValidationError
 
 from ballastd import cli, cpupriority, hostos, transientscope
+from ballastd.api.auth import AuthConfig
 from ballastd.autosettings import SettingsBook
 from ballastd.client import BallastClient
 from ballastd.config import DaemonConfig
 from ballastd.cpupriority import cgroup_properties, command_prefix
 from ballastd.jobsettings import FILE_NAME, JOB_SETTINGS, JobSettings, JobSettingsChange
+from tests.asgi import AsgiClient
+from tests.test_autosettings import by_name, daemon
 from tests.test_clientconf import Stub, _reservation, stub
+from tests.test_optimise import MUTATE, READ
 
 __all__ = ["stub"]
+
+PATH = "/jobs/settings"
 
 NO_ROOM = (409, {"error": {"code": "insufficient_memory", "message": "no room", "details": None}})
 MADE = (201, {"reservation": _reservation(), "evicted": []})
@@ -80,6 +86,8 @@ def test_a_mac_gets_the_background_too(monkeypatch: pytest.MonkeyPatch, tmp_path
     monkeypatch.setattr(hostos, "is_windows", lambda: False)
     monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
     assert command_prefix(JobSettings(nice=10)) == (str(policy), "-b", "/usr/bin/nice", "-n", "10")
+    milder = (str(policy), "-c", "utility", "/usr/bin/nice", "-n", "19")
+    assert command_prefix(JobSettings(macos_background=False)) == milder
     assert command_prefix(JobSettings(macos_background=False, nice=0)) == ()
 
 
@@ -127,12 +135,13 @@ def test_a_job_waits_until_its_memory_is_free_and_stops_nothing(
     assert done.stderr.count("waits at most 600 s until 1.00GiB are free; stops nothing") == 1
 
 
-def test_a_job_gives_up_in_the_end(stub: Stub) -> None:
+def test_a_job_gives_up_in_the_end(stub: Stub, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "MEMORY_POLL_S", 0.01)
     stub.routes[("POST", "/reservations")] = NO_ROOM
-    done = reserve(stub, "--wait", "0.05")
+    done = reserve(stub, "--wait", "0.3")
     assert done.exit_code == cli.EXIT_REFUSED
     assert "no room" in done.stderr
-    assert len(bodies(stub)) == 2
+    assert len(bodies(stub)) >= 2
 
 
 @pytest.mark.parametrize(
@@ -141,6 +150,7 @@ def test_a_job_gives_up_in_the_end(stub: Stub) -> None:
         (("--evict",), {}, True),
         (("--no-evict",), {"may_stop_workloads": True}, False),
         ((), {"may_stop_workloads": True, "memory_wait_s": 0.0}, True),
+        ((), {"may_stop_workloads": True}, True),
         ((), {"memory_wait_s": 0.0}, False),
     ],
 )
@@ -151,6 +161,55 @@ def test_who_names_it_decides_at_once(
     stub.routes[("POST", "/reservations")] = NO_ROOM
     assert reserve(stub, *options).exit_code == cli.EXIT_REFUSED
     assert [each["evict"] for each in bodies(stub)] == [evict]
+
+
+@pytest.mark.parametrize(("status", "code"), [(401, cli.EXIT_AUTH), (500, cli.EXIT_UNAVAILABLE)])
+def test_settings_that_cannot_be_read_are_not_guessed(stub: Stub, status: int, code: int) -> None:
+    error = {"error": {"code": "no", "message": "not now", "details": None}}
+    stub.routes[("GET", PATH)] = (status, error)
+    assert reserve(stub).exit_code == code
+    assert bodies(stub) == []
+
+
+def test_the_api_keeps_changes_and_checks_who_asks(tmp_path: Path) -> None:
+    async def first(c: AsgiClient) -> None:
+        found = await c.request("GET", PATH, token=READ)
+        assert {n: e["value"] for n, e in by_name(found.data).items()} == JobSettings().model_dump()
+        assert (await c.request("POST", PATH, {"nice": 5}, token=READ)).status == 403
+        for body in ({"nice": 20}, {"nice": 1.5}, {"other": 1}, {"macos_background": 1}):
+            assert (await c.request("POST", PATH, body, token=MUTATE)).status == 422
+        done = await c.request("POST", PATH, {"nice": 5, "cpu_weight": 20}, token=MUTATE)
+        assert [by_name(done.data)[n]["value"] for n in ("nice", "cpu_weight")] == [5, 20]
+
+    async def second(c: AsgiClient) -> None:
+        found = by_name((await c.request("GET", PATH, token=READ)).data)
+        assert (found["nice"]["value"], found["nice"]["source"]) == (5, "saved")
+        back = await c.request("POST", PATH, {"nice": None}, token=MUTATE)
+        assert by_name(back.data)["nice"]["value"] == 19
+        assert by_name(back.data)["cpu_weight"]["value"] == 20
+
+    auth = AuthConfig(read_tokens=(READ.encode(),), mutate_tokens=(MUTATE.encode(),))
+    daemon(tmp_path, first, auth=auth)
+    daemon(tmp_path, second, auth=auth)
+
+
+def test_agents_get_and_change_the_same(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        async def call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            params = {"name": name, "arguments": arguments}
+            body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+            result: dict[str, Any] = (await c.request("POST", "/mcp", body)).data["result"]
+            return result
+
+        done = await call("set_job_settings", {"may_stop_workloads": True})
+        assert by_name(done["structuredContent"])["may_stop_workloads"]["value"] is True
+        found = await call("get_job_settings", {})
+        assert found["structuredContent"] == (await c.request("GET", PATH)).data
+        refused = await call("set_job_settings", {"nice": 99})
+        assert refused["isError"]
+        assert "0 to 19" in json.dumps(refused)
+
+    daemon(tmp_path, scenario)
 
 
 def test_the_command_line_shows_and_changes_them(stub: Stub) -> None:

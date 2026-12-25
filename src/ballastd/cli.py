@@ -1510,7 +1510,6 @@ class _ReservationSession(_HeldSession):
                 self.docker.reservation_scope(before_launch=True)
             except BallastError as exc:
                 _fail(EXIT_INVALID, "invalid_argument", str(exc))
-            return command
         # Finding out whether scopes work can take seconds, so do it before reserving.
         # A command that does not exist is not worth a scope: Popen reports it best.
         if not command or shutil.which(command[0]) is None:
@@ -1647,12 +1646,15 @@ def parse_size(text: str) -> int:
 
 
 def _job_settings(client: BallastClient) -> JobSettings:
-    """Those of the daemon. An older one has none, and an unreachable one says so in a moment."""
+    """Those of the daemon, or the defaults if it is an older one that has none."""
     try:
         found = client.call("GET", "/jobs/settings")
-        return JobSettings.model_validate({e["name"]: e["value"] for e in found["settings"]})
-    except (ApiError, DaemonUnreachable, ValueError, KeyError, TypeError):
+    except ApiError as exc:
+        if exc.response.status not in (404, 405):
+            raise
         return JobSettings()
+    known = {e["name"]: e["value"] for e in found["settings"] if e["name"] in JOB_SETTINGS}
+    return JobSettings.model_validate(known)
 
 
 def _reservation_docker(
@@ -1818,10 +1820,6 @@ def reserve(
         )
     owner = owner or f"reserve-{os.getpid()}"
     body: dict[str, Any] = {"bytes": nbytes, "owner": owner, "ttl_s": ttl_s}
-    settings = _job_settings(client) if command else None
-    body["evict"] = evict if evict is not None else not settings or settings.may_stop_workloads
-    if wait_s is None:
-        wait_s = settings.memory_wait_s if settings and evict is None else 0.0
     if pool is not None:
         body["pool"] = pool
     if label is not None:
@@ -1839,6 +1837,11 @@ def reserve(
         if boot_id is not None:
             body["boot_id"] = boot_id
     docker = _reservation_docker(docker_container, command, target, boot_id, as_json)
+    settings = _client_errors(as_json, lambda: _job_settings(client)) if command else None
+    if evict is None:
+        evict = settings is None or settings.may_stop_workloads
+        wait_s = settings.memory_wait_s if settings and wait_s is None and not evict else wait_s
+    body["evict"] = evict
     session = _ReservationSession(
         client,
         owner,
@@ -1847,7 +1850,7 @@ def reserve(
         boot_id=boot_id,
         docker=docker,
         priority=settings if priority == "low" else None,
-        wait_s=wait_s,
+        wait_s=wait_s or 0.0,
     )
     with ExitStack() as stack:
         if command:

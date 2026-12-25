@@ -20,14 +20,18 @@ _TASKPOLICY: Final = "/usr/sbin/taskpolicy"
 
 
 def command_prefix(settings: JobSettings) -> tuple[str, ...]:
-    """``nice``, and on macOS the background state (``PRIO_DARWIN_BG``) of ``taskpolicy``."""
+    """``nice``, and on macOS a quality of service, as ``nice`` alone hardly helps there: the
+    background state (``PRIO_DARWIN_BG``), or else the milder ``utility`` together with ``nice``."""
     if hostos.is_windows():
         return ()
-    background: tuple[str, ...] = ()
-    if hostos.is_macos() and settings.macos_background and Path(_TASKPOLICY).exists():
-        background = (_TASKPOLICY, "-b")
+    quality: tuple[str, ...] = ()
+    if hostos.is_macos() and Path(_TASKPOLICY).exists():
+        if settings.macos_background:
+            quality = (_TASKPOLICY, "-b")
+        elif settings.nice:
+            quality = (_TASKPOLICY, "-c", "utility")
     nice = shutil.which("nice") if settings.nice else None
-    return background if nice is None else (*background, nice, "-n", str(settings.nice))
+    return quality if nice is None else (*quality, nice, "-n", str(settings.nice))
 
 
 def cgroup_properties(settings: JobSettings) -> tuple[str, ...]:

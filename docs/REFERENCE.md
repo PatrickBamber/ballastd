@@ -202,8 +202,8 @@ may_stop_workloads = false
 | Setting | Default | Range | Meaning |
 | --- | --- | --- | --- |
 | `cpu_weight` | 35 | 1 to 100 | Linux with a systemd user session: the weight of the job's scope. Everything else has 100, so 100 turns it off |
-| `nice` | 19 | 0 to 19 | Linux and macOS: the nice value of the job. 0 turns it off |
-| `macos_background` | on | | macOS: `taskpolicy -b`. The job runs on the efficiency cores with slower disk access, and takes much longer, also on an idle Mac |
+| `nice` | 19 | 0 to 19 | Linux and macOS: the nice value of the job. 0 turns it off, and on a Mac the `utility` level too |
+| `macos_background` | on | | macOS: `taskpolicy -b`. The job runs on the efficiency cores with slower disk access, and takes much longer, also on an idle Mac. Off: `taskpolicy -c utility`, which uses every core |
 | `memory_wait_s` | 600 | 0 to 86400 | How long a job waits until its memory is free. Then it ends with exit code 4, and CMD never ran |
 | `may_stop_workloads` | off | | Stop workloads of lower priority for a job instead of waiting |
 
