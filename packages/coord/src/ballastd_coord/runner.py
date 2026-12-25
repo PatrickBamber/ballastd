@@ -16,7 +16,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Final
 
-from ballastd_coord import host, rules
+from ballastd_coord import host, platforms, rules
 from ballastd_coord.config import Config
 from ballastd_coord.registry import Entry, Job, Registry
 
@@ -85,6 +85,8 @@ class _Signals:
 
     def __init__(self) -> None:
         self.process: subprocess.Popen[bytes] | None = None
+        self.own_group = False
+        """Whether the command has a process group of its own, which Ctrl+C does not reach."""
         self.received: int | None = None
         self.starting = False
         self._before = {
@@ -98,8 +100,14 @@ class _Signals:
         self.process = process
         self.starting = False
         if self.received is not None:
-            with suppress(ProcessLookupError):
-                process.send_signal(self.received)
+            self._pass_on(process, self.received)
+
+    def _pass_on(self, process: subprocess.Popen[bytes], number: int) -> None:
+        with suppress(ProcessLookupError):
+            if self.own_group and process.poll() is None:
+                os.killpg(process.pid, number)
+            else:
+                process.send_signal(number)
 
     def _handle(self, number: int, _: FrameType | None) -> None:
         self.received = number
@@ -107,9 +115,8 @@ class _Signals:
             return
         if self.process is None:
             raise KeyboardInterrupt
-        if number != signal.SIGINT or not sys.stdin.isatty():
-            with suppress(ProcessLookupError):
-                self.process.send_signal(number)
+        if number != signal.SIGINT or self.own_group or not sys.stdin.isatty():
+            self._pass_on(self.process, number)
 
     def restore(self) -> None:
         for number, handler in self._before.items():
@@ -127,6 +134,7 @@ class _Run:
         self.registry = registry
         self.weight = config.weights[request.kind]
         self.ballast = host.Ballast()
+        self.platform = platforms.detect()
         self.signals = _Signals()
 
     def execute(self) -> int:
@@ -180,23 +188,29 @@ class _Run:
             jobs = self.registry.jobs()
             reason = rules.turn_reason(jobs, entry.job)
             if reason is None and self.request.memory_bytes:
-                if pool is None:
-                    free, headroom = host.free_memory(), self.config.headroom_bytes
-                    if free is None:
-                        say("the free memory cannot be read here, so --mem is not checked")
-                    else:
-                        reason = rules.memory_reason(
-                            jobs, entry.job, free, headroom, host.used_below
-                        )
-                elif self.request.memory_bytes > room:
-                    needed = rules.human(self.request.memory_bytes)
-                    reason = (
-                        f"it needs {needed}, but ballastd has room for {rules.human(max(0, room))}"
-                    )
+                reason = self._memory(jobs, entry.job) if pool is None else self._beyond(room)
             if reason != entry.job.why or reason is None:
                 state = "waiting" if reason else "running"
                 entry.update(state=state, why=reason or "", held_by_ballastd=pool is not None)
         return reason, pool
+
+    def _memory(self, jobs: Sequence[Job], mine: Job) -> str | None:
+        """What the system says about the memory, without ballastd."""
+        memory = self.platform.memory()
+        if memory.problem is not None:
+            return memory.problem
+        if memory.available is None:
+            say("the free memory cannot be read here, so --mem is not checked")
+            return None
+        headroom = self.config.headroom_bytes
+        return rules.memory_reason(jobs, mine, memory.available, headroom, host.used_below)
+
+    def _beyond(self, room: int) -> str | None:
+        needed = self.request.memory_bytes
+        if needed <= room:
+            return None
+        has = rules.human(max(0, room))
+        return f"it needs {rules.human(needed)}, but ballastd has room for {has}"
 
     def _start(self, entry: Entry, pool: str | None) -> int | None:
         """The exit code, or ``None`` if ballastd refused before the command began."""
@@ -206,23 +220,31 @@ class _Run:
         if pool is not None:
             weight = str(self.weight)
             cpus = "-" if request.cpus is None else str(request.cpus)
-        inner = [sys.executable, "-m", "ballastd_coord", "_child", str(marker), request.kind]
+        treatment = self.platform.treatment(request.kind, self.config)
+        inner = [sys.executable, "-m", "ballastd_coord", "_child", str(marker), treatment]
         inner += [weight, cpus, *request.command]
+        limiter = None if request.cpus is None else self.platform.limiter(request.cpus)
         if pool is None:
-            prefix = host.scope_prefix(self.weight, request.cpus)
-            if prefix is None and request.cpus is not None:
-                say("--cpus needs Linux with a systemd user session; nothing was started")
+            try:
+                argv = [*self.platform.prefix(self.weight, request.cpus), *inner]
+            except OSError as exc:
+                say(f"{exc}; nothing was started")
                 return 2
-            argv = [*(prefix or []), *inner]
         else:
             argv = self.ballast.reserve(request.memory_bytes, entry.job.name, inner)
             argv[2:2] = ["--pool", pool]
         environment = {**os.environ, "BCOORD_JOB": entry.job.id}
         try:
             self.signals.starting = True
-            process = subprocess.Popen(argv, env=environment)  # noqa: S603
+            self.signals.own_group = limiter is not None
+            process = subprocess.Popen(  # noqa: S603
+                argv,
+                env=environment,
+                stdin=subprocess.DEVNULL if limiter and sys.stdin.isatty() else None,
+                process_group=None if limiter is None else 0,
+            )
             self.signals.started(process)
-            code = process.wait()
+            code = process.wait() if limiter is None else limiter.watch(process)
             refused = pool is not None and not marker.exists() and code in _REFUSED
             if self.signals.received is None and refused:
                 self.signals.process = None
@@ -245,17 +267,13 @@ def execute(request: Request, config: Config, registry: Registry) -> int:
 def child(arguments: Sequence[str]) -> int:
     """Runs in place of the command: takes its priority, and becomes it. ``-`` as the weight
     means that its scope already has it; otherwise ``ballast reserve`` made the scope."""
-    marker, kind, weight, cpus, *command = arguments
+    marker, treatment, weight, cpus, *command = arguments
     Path(marker).touch(mode=0o600)
-    if weight != "-":
-        scope = host.own_scope()
-        limit = None if cpus == "-" else float(cpus)
-        weighted = scope is not None and host.set_weight(scope, int(weight), limit)
-        if not weighted and limit is not None:
-            say("the limit of --cpus could not be set; nothing was started")
-            return 2
-    if kind == "batch":
-        host.lower_priority()
+    platform = platforms.detect()
+    if weight != "-" and not platform.adopt(int(weight), None if cpus == "-" else float(cpus)):
+        say("the limit of --cpus could not be set; nothing was started")
+        return 2
+    command = platform.become(treatment, command)
     try:
         os.execvp(command[0], command)  # noqa: S606
     except OSError as exc:

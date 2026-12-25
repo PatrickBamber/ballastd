@@ -92,6 +92,14 @@ check "change a setting" 0 "weights.batch = 50" bcoord config set weights.batch 
 check "the change is in the file" 0 "50" bcoord config get weights.batch
 check "a wrong value is refused" 2 "whole number" bcoord config set weights.batch 0
 check "the default again" 0 "weights.batch = 35" bcoord config reset weights.batch
+if [ "$(uname -s)" = Darwin ]; then
+    check "the platform" 0 "platform: macos-qos" bcoord status
+    check "a batch job is in the background" 0 "1" \
+        bcoord run -- "$PYTHON" -c 'import os; print(os.getpriority(4, 0))'
+    bcoord config set limits.allowed true >/dev/null
+    check "a limited job runs" 5 "" bcoord run --cpus 0.5 -- sh -c 'exit 5'
+    bcoord config reset limits.allowed >/dev/null
+fi
 check "a batch job is nice" 0 "19" bcoord run -- sh -c 'ps -o ni= -p $$'
 check "the exit code of the command" 7 "" bcoord run -- sh -c 'exit 7'
 check "memory that fits" 0 "ran" bcoord run --mem 1M -- echo ran

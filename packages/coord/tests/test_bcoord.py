@@ -16,6 +16,7 @@ import pytest
 
 BCOORD = [sys.executable, "-m", "ballastd_coord"]
 LINUX = sys.platform.startswith("linux")
+MAC = sys.platform == "darwin"
 
 
 class Home:
@@ -106,7 +107,7 @@ def test_batch_gives_way_and_the_exit_code_is_that_of_the_command(home: Home) ->
 
 
 def test_with_systemd_each_class_has_its_weight(home: Home) -> None:
-    if json.loads(home.run("status", "--json").stdout)["priority"] != "weight and nice":
+    if json.loads(home.run("status", "--json").stdout)["platform"] != "linux-cgroup":
         pytest.skip("no systemd user session here")
     code = (
         "p = open('/proc/self/cgroup').read().strip().split('::')[1];"
@@ -124,6 +125,48 @@ def test_a_hard_limit_needs_the_configuration_and_the_means(home: Home) -> None:
     possible = json.loads(home.run("status", "--json").stdout)["limits"]
     done = home.run("run", "--cpus", "1", *python("print('ran')"))
     assert (done.returncode, done.stdout) == ((0, "ran\n") if possible else (2, ""))
+
+
+@pytest.mark.skipif(not MAC, reason="quality of service is of macOS")
+def test_on_macos_batch_is_in_the_background_and_so_is_what_it_starts(home: Home) -> None:
+    look = "import os; print(os.getpriority(4, 0), os.nice(0))"
+    nested = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {look!r}])"
+    assert home.run("run", *python(nested)).stdout.split() == ["1", "19"]
+    for kind in ("latency", "benchmark"):
+        assert home.run("run", "--class", kind, *python(nested)).stdout.split() == ["0", "0"]
+    inner = [*BCOORD, "run", "--class", "latency", *python(look)]
+    lifted = f"import subprocess; subprocess.run({inner!r})"
+    assert home.run("run", *python(lifted)).stdout.split()[0] == "0"
+    for level, wanted in (("utility", "0"), ("nice", "0")):
+        assert home.run("config", "set", "macos.batch", level).returncode == 0
+        assert home.run("run", *python(nested)).stdout.split() == [wanted, "19"]
+
+
+@pytest.mark.skipif(not MAC, reason="the limiter is for macOS")
+def test_on_macos_a_limit_holds_for_all_processes_of_a_job(home: Home) -> None:
+    home.run("config", "set", "limits.allowed", "true")
+    home.run("config", "set", "macos.batch", "nice")
+    code = (
+        "import os, time, subprocess, sys;"
+        "burn = 'import time\\ne = time.monotonic() + 6\\nwhile time.monotonic() < e: pass';"
+        "many = [subprocess.Popen([sys.executable, '-c', burn]) for _ in range(2)];"
+        "[each.wait() for each in many];"
+        "used = os.times(); print(used.children_user + used.children_system)"
+    )
+    free = float(home.run("run", *python(code)).stdout)
+    held = float(home.run("run", "--cpus", "0.5", *python(code)).stdout)
+    assert held < 0.7 * free
+    assert held < 6
+
+
+@pytest.mark.skipif(not MAC, reason="the limiter is for macOS")
+def test_on_macos_a_limited_job_still_gets_signals(home: Home) -> None:
+    home.run("config", "set", "limits.allowed", "true")
+    process = home.start("run", "--cpus", "0.1", "--label", "x", *python("while True: pass"))
+    until(in_state(home, "x", "running"))
+    time.sleep(1.5)
+    process.terminate()
+    assert process.wait(timeout=10) == 128 + signal.SIGTERM
 
 
 def test_a_command_that_is_missing_or_was_not_given(home: Home) -> None:
@@ -276,6 +319,7 @@ def test_status_in_plain_words(home: Home) -> None:
     text = home.run("status").stdout
     assert text.startswith("on\n")
     assert "jobs: none" in text
+    assert "  batch: " in text
     assert "checked by the system" in text
 
 
@@ -352,6 +396,7 @@ def test_every_setting_can_be_changed_from_the_command_line(home: Home) -> None:
         "memory.headroom": "4G",
         "wait.longest_s": "1.5",
         "limits.allowed": "true",
+        "macos.batch": "utility",
     }
     shown = home.run("config", "get").stdout
     assert [line.split(" = ")[0] for line in shown.splitlines()] == list(wanted)
