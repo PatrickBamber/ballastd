@@ -100,6 +100,29 @@ that on a machine in use would stop its services, so the parts are tested one by
 
 Two real large models at once were not tested. That needs the owner's agreement.
 
+## The adaptive trial
+
+Would Auto Optimise do better if it adapted itself? The arms and the reasons:
+[decision 0012](../decisions/0012-adaptive-auto-optimise.md). Rules T1 to T11.
+
+- **Simulated, not measured.** Doing this on a machine in use would load and stop its models for weeks. A
+  simulated machine has 120 GiB, five models whose sizes and load times are of the order seen in the
+  journal, jobs, and other programs that grow. Time is virtual, in steps of 5 s.
+- **Faithful where it matters.** The settings, their ranges and the rule for recent use are ballastd's own code. A test
+  runs the real `Optimiser` on the same machine: it must stop the same workloads at the same times, in all five kinds of days.
+- **Five kinds of days:** agents that come back often, users who change models by the hour, jobs that reserve memory,
+  other programs that grow, and one that changes from day to day. Three days per seed.
+- **Three sets of seeds.** 8 to tune the fixed settings, 10 to check the advisor's proposals, 20 to score. Every arm sees the
+  same 20 x 5 x 3 = 300 days.
+- **Statistic.** The ratio of the mean cost, with a 95% interval from 4000 bootstrap samples of the seeds. Seeds differ
+  a lot, so all arms are compared on the same ones.
+- **The advisor** gets five short requests at a temperature of 0.7. An answer that is not complete, or has a value out of
+  range, counts as no proposal. It is never repaired.
+- **Known before the rules were written.** Two trials of the harness on seeds 1 to 5, which belong to no set. In the
+  second one the tuned fixed settings won.
+- **Not covered.** Real people, real programs, wrong readings, and stops that fail. A small difference here says nothing
+  about a real machine.
+
 ## Contamination
 
 - A `speed` round is repeated if vLLM counted other requests than ours, and the suite stops if
@@ -153,6 +176,7 @@ ballast reserve 8GiB --no-evict --no-scope -- .venv/bin/python -m benchmark pres
 ballast reserve 8GiB --no-evict --no-scope -- .venv/bin/python -m benchmark spikes --out $OUT
 .venv/bin/python -m benchmark journal --out $OUT
 VLLM_PORT_KEY=... .venv/bin/python -m benchmark speed --out $OUT --model NAME
+VLLM_PORT_KEY=... .venv/bin/python -m benchmark adaptive --out $OUT --model NAME
 .venv/bin/python -m benchmark report --out $OUT
 .venv/bin/python scripts/check_benchmarks.py --this-machine --data <private folder>
 ```
