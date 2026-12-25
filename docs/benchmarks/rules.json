@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "registered": "2026-12-25",
+  "percentile": "nearest rank",
+  "rules": [
+    {"id": "K1", "metric": "known.host_error_pct_max", "op": "<=", "limit": 2.0, "claim": "Host memory: the usage ballastd reports is within 2% of what the program allocated, in the worst round"},
+    {"id": "K2", "metric": "known.gpu_error_pct_max", "op": "<=", "limit": 2.0, "claim": "GPU memory on unified memory: within 2% of what the program allocated, in the worst round"},
+    {"id": "K3", "metric": "known.file_cache_counted_pct_max", "op": "<=", "limit": 2.0, "claim": "File cache is not counted as use: at most 2% of a file that was read, in the worst round"},
+    {"id": "A1", "metric": "live.agreement_error_pct_p95", "op": "<=", "limit": 3.0, "claim": "Real workloads: usage reported by ballastd is within 3% of a separate reading of the kernel and driver counters (p95)"},
+    {"id": "A2", "metric": "live.workloads_over_charge", "op": "<=", "limit": 0, "claim": "Real workloads: no workload uses more than its declared charge at any sample"},
+    {"id": "O1", "metric": "overhead.production.idle.pss_mib_max", "op": "<=", "limit": 150, "claim": "The production daemon needs at most 150 MiB (PSS)"},
+    {"id": "O2", "metric": "overhead.production.idle.cpu_pct_median", "op": "<=", "limit": 2.0, "claim": "The production daemon uses at most 2% of one core when the benchmark asks it nothing"},
+    {"id": "P1", "metric": "api.production.GET /health.p95_ms", "op": "<=", "limit": 10, "claim": "GET /health answers within 10 ms (p95)"},
+    {"id": "P2", "metric": "api.production.GET /status.p95_ms", "op": "<=", "limit": 50, "claim": "GET /status answers within 50 ms (p95)"},
+    {"id": "P3", "metric": "api.production.POST /plan.p95_ms", "op": "<=", "limit": 100, "claim": "POST /plan (a dry run) answers within 100 ms (p95)"},
+    {"id": "L1", "metric": "lifecycle.start_overhead_ms.p95", "op": "<=", "limit": 2500, "claim": "ballastd adds at most 2.5 s to the workload's own start (p95)"},
+    {"id": "L2", "metric": "lifecycle.renew_ms.p95", "op": "<=", "limit": 50, "claim": "A lease renewal takes at most 50 ms (p95)"},
+    {"id": "L3", "metric": "lifecycle.release_ms.p95", "op": "<=", "limit": 5000, "claim": "A stop with verified release takes at most 5 s (p95) for a program that exits at once"},
+    {"id": "L4", "metric": "lifecycle.evict_and_start_ms.p95", "op": "<=", "limit": 8000, "claim": "Evicting one workload and starting another takes at most 8 s (p95)"},
+    {"id": "L5", "metric": "lifecycle.violations", "op": "<=", "limit": 0, "claim": "No wrong victim, no start before the victim's process has ended, no process left after a release"},
+    {"id": "R1", "metric": "recovery.kill_to_ready_ms.p95", "op": "<=", "limit": 10000, "claim": "After SIGKILL the daemon is ready again within 10 s (p95), including systemd's restart delay"},
+    {"id": "R2", "metric": "recovery.lost", "op": "<=", "limit": 0, "claim": "No workload or lease is lost by such a crash"},
+    {"id": "S1", "metric": "speed_ab.decode_ratio", "op": ">=", "limit": 0.95, "claim": "Lean Qwen4: decode speed is at least 95% of the original configuration"},
+    {"id": "S2", "metric": "speed_ab.long_ttft_ratio", "op": "<=", "limit": 1.1, "claim": "Lean Qwen4: time to first token with a long prompt is at most 110% of the original"},
+    {"id": "S3", "metric": "speed_ab.parallel_ratio", "op": ">=", "limit": 0.95, "claim": "Lean Qwen4: total speed of 8 requests at once is at least 95% of the original"},
+    {"id": "S4", "metric": "speed_ab.memory_before_error_pct", "op": "<=", "limit": 5.0, "claim": "The original configuration measures within 5% of 62.1 GiB"},
+    {"id": "S5", "metric": "speed_ab.memory_after_error_pct", "op": "<=", "limit": 5.0, "claim": "The lean configuration measures within 5% of 33.7 GiB"}
+  ]
+}
