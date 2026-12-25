@@ -100,12 +100,13 @@ def _host_os() -> str:
 
 
 def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
+    note = plan.priority_note()
     return PlanResponse(
         workload=name,
         feasible=plan.feasible,
         needs_eviction=plan.needs_eviction,
         victims=plan.victims,
-        reasons=plan.reasons,
+        reasons=plan.reasons if note is None else (*plan.reasons, note),
         pools=tuple(
             PoolPlanView(
                 pool=p.pool_id,

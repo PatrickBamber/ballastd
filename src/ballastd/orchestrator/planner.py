@@ -12,6 +12,9 @@ observed usage, i.e. ``Σ_d max(charge(v, d), usage(v, d))`` over ``v``'s
 domains in ``p``. The plan is an *estimate*; the admission gate is re-checked
 against fresh observations after the victims' release is verified.
 
+A victim never has a higher priority than the incoming work: a lower or equal priority
+is allowed, a strictly higher one is not, however long it was idle.
+
 Candidate order is total and input-order independent:
 
 1. lowest ``priority`` first,
@@ -20,13 +23,16 @@ Candidate order is total and input-order independent:
 
 Only RUNNING workloads that are evictable (not pinned), not the target, not
 claimed by another eviction switch and sharing a short pool with the target are
-eligible: STARTING, RESERVED and STOPPING workloads are never chosen. Victims
+eligible: STARTING, RESERVED and STOPPING workloads are never chosen. Of these,
+those with a higher priority than the incoming work are left alone; an infeasible
+plan names them in :attr:`EvictionPlan.outranked`. Victims
 are taken greedily in candidate order until every deficit is covered, then
 redundant victims are pruned in reverse order (most-preferred-to-keep first),
 so a plan never stops a workload it does not need.
 
 :func:`plan_reservation` plans a pool-level memory reservation the same way:
-its "charge" is the reserved byte count on one pool.
+its "charge" is the reserved byte count on one pool. A reservation has no priority
+of its own and counts as priority 0, the default.
 """
 
 from __future__ import annotations
@@ -54,14 +60,17 @@ class WorkloadPolicy:
     """Eviction policy for a workload spec."""
 
     priority: int = 0
-    """Lower priorities are evicted first."""
+    """Lower priorities are evicted first. Work never evicts a strictly higher priority."""
     evictable: bool = True
     """``False`` pins the workload: it is never chosen as a victim."""
 
 
 @dataclass(frozen=True, slots=True)
 class VictimInfo:
-    """Policy facts about a potential victim; memory facts come from the ledger."""
+    """Policy facts about a potential victim; memory facts come from the ledger.
+
+    It is a victim only for incoming work of its own priority or a higher one.
+    """
 
     workload_id: str
     priority: int = 0
@@ -95,11 +104,21 @@ class PoolPlan:
 
 @dataclass(frozen=True, slots=True)
 class EvictionPlan:
+    """What admitting the incoming work would stop.
+
+    ``priority`` is that of the incoming work. ``outranked`` names, sorted, the
+    workloads of an infeasible plan that were left alone only because their
+    priority is higher, and that hold memory of a pool which stays short. They
+    are not in ``reasons``, which lists blockers that can pass by themselves.
+    """
+
     workload_id: str | None
     victims: tuple[str, ...]
     pools: tuple[PoolPlan, ...]
     reasons: tuple[str, ...] = ()
     """Non-capacity blockers (unobserved or switch-locked pools)."""
+    priority: int = 0
+    outranked: tuple[str, ...] = ()
 
     @property
     def feasible(self) -> bool:
@@ -108,6 +127,15 @@ class EvictionPlan:
     @property
     def needs_eviction(self) -> bool:
         return bool(self.victims)
+
+    def priority_note(self) -> str | None:
+        """Which workloads were left alone for their higher priority, or ``None``."""
+        if not self.outranked:
+            return None
+        return (
+            f"not evicted, as they have a higher priority than {self.priority}: "
+            f"{', '.join(self.outranked)}"
+        )
 
     def describe(self) -> str:
         parts = list(self.reasons)
@@ -120,6 +148,8 @@ class EvictionPlan:
                         f"{p.pool_id}: need {p.required} bytes, headroom {p.headroom}, "
                         f"evictable {p.recovered}"
                     )
+        if (note := self.priority_note()) is not None:
+            parts.append(note)
         if not parts:
             return "feasible" + (f", evicting {', '.join(self.victims)}" if self.victims else "")
         return "infeasible: " + "; ".join(parts)
@@ -145,13 +175,16 @@ def plan_eviction(
     candidates: Iterable[VictimInfo],
     *,
     workload_id: str | None = None,
+    priority: int = 0,
 ) -> EvictionPlan:
     """Plan the victims needed to admit ``charges`` (dry run: nothing is mutated).
 
     ``workload_id`` names the target if it is already registered in the ledger
     (it is then never its own victim, and its own switch lock is ignored).
+    ``priority`` is that of the target: no candidate above it is a victim.
     """
-    return _plan(ledger, _required(ledger.topology, charges), candidates, workload_id)
+    required = _required(ledger.topology, charges)
+    return _plan(ledger, required, candidates, workload_id, priority)
 
 
 def plan_reservation(
@@ -161,14 +194,16 @@ def plan_reservation(
     candidates: Iterable[VictimInfo],
     *,
     reservation_id: str | None = None,
+    priority: int = 0,
 ) -> EvictionPlan:
     """Plan the victims needed to reserve ``nbytes`` on ``pool_id`` (dry run).
 
     ``reservation_id`` names the reservation if it already switches (its own
-    switch lock is then ignored).
+    switch lock is then ignored). A reservation counts as priority 0: no
+    candidate above ``priority`` is a victim.
     """
     required = {pool_id: ledger.topology.pool(pool_id).floor_bytes + nbytes}
-    return _plan(ledger, required, candidates, reservation_id)
+    return _plan(ledger, required, candidates, reservation_id, priority)
 
 
 def _plan(
@@ -176,6 +211,7 @@ def _plan(
     required: Mapping[PoolId, int],
     candidates: Iterable[VictimInfo],
     workload_id: str | None,
+    priority: int,
 ) -> EvictionPlan:
     topology = ledger.topology
     headroom = {p: ledger.pool_headroom(p).headroom for p in required}
@@ -189,8 +225,11 @@ def _plan(
 
     deficit = {p: required[p] - h for p, h in headroom.items() if h is not None and h < required[p]}
     chosen: list[str] = []
+    above: list[VictimInfo] = []
     if deficit and not reasons:
-        chosen = _choose(ledger, deficit, candidates, workload_id)
+        eligible = _eligible(ledger, deficit, candidates, workload_id)
+        above = [i for i in eligible if i.priority > priority]
+        chosen = _choose(ledger, deficit, [i for i in eligible if i.priority <= priority])
 
     pools = tuple(
         PoolPlan(
@@ -201,7 +240,17 @@ def _plan(
         )
         for p in sorted(required)
     )
-    return EvictionPlan(workload_id, tuple(chosen), pools, tuple(reasons))
+    short = [p.pool_id for p in pools if not p.satisfied]
+    outranked = tuple(
+        sorted(
+            i.workload_id
+            for i in above
+            if any(release_gain(topology, ledger.entry(i.workload_id), p) > 0 for p in short)
+        )
+    )
+    return EvictionPlan(
+        workload_id, tuple(chosen), pools, tuple(reasons), priority=priority, outranked=outranked
+    )
 
 
 def _eligible(
@@ -237,11 +286,9 @@ def _eligible(
 def _choose(
     ledger: ChargeLedger,
     deficit: Mapping[PoolId, int],
-    candidates: Iterable[VictimInfo],
-    target: str | None,
+    ordered: list[VictimInfo],
 ) -> list[str]:
     topology = ledger.topology
-    ordered = _eligible(ledger, deficit, candidates, target)
     gains = {
         i.workload_id: {p: release_gain(topology, ledger.entry(i.workload_id), p) for p in deficit}
         for i in ordered

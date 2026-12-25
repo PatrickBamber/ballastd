@@ -56,7 +56,8 @@ do not start work.
    the model was stopped to free memory for other work. Do not start it again at once, and do
    not stop the other one: tell the user which it was (`evicted_for`), and wait `retry_after_s` from `details`, or from the
    `endings` of `get_status`. Until then `acquire_lease` fails with `recently_evicted` unless the
-   model fits without stopping anything.
+   model fits without stopping anything. If it says `insufficient_memory` and names workloads of a
+   higher priority, the wait does not help: tell the user.
 
 ## Reserve memory for an external job
 
