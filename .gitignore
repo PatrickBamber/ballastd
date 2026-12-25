@@ -32,3 +32,9 @@ dist/
 states/
 *.st
 *.fp
+
+# Raw benchmark data never belongs here: see docs/benchmarks/METHODOLOGY.md
+/bench-data/
+/docs/benchmarks/**
+!/docs/benchmarks/*.md
+*.jsonl

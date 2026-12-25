@@ -109,6 +109,7 @@ include = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["scripts"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
 xfail_strict = true
 markers = ["linux: needs a real Linux kernel (cgroup v2, pidfd, /proc)"]
@@ -138,6 +139,7 @@ ignore = [
 # Click commands receive one positional parameter per CLI option.
 "src/ballastd/cli.py" = ["PLR0917"]
 "scripts/check_release_package.py" = ["S603"]
+"scripts/benchmark/*.py" = ["PLW1510", "S310", "S311", "S603"]
 "tests/test_plugins.py" = ["S103", "S105", "S603"]
 "tests/test_webui.py" = ["S603"]
 
