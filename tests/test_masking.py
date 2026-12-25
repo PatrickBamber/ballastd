@@ -89,6 +89,25 @@ def test_a_long_argument_costs_no_time(piece: str) -> None:
         ("/homes/ada", "/homes/ada"),
         ("http://127.0.0.1/api/users/me", "http://127.0.0.1/api/users/me"),
         ("c:/@users/ada/m.gguf", "~/m.gguf"),
+        ("/@users/ada/m.gguf", "~/m.gguf"),
+        ("/@home//ada/m.gguf", "~/m.gguf"),
+        ("/@home/./ada/m.gguf", "~/m.gguf"),
+        ("C:\\@Users\\Ada Lovelace", "~"),
+        ('"C:\\\\@Users\\\\Ada Lovelace", "n"', '"~", "n"'),
+        ("-v C:\\@Users\\Ada Lovelace:/data", "-v ~:/data"),
+        ("C:\\@Users\\Ada Lovelace --port 1", "~ --port 1"),
+        ("C:\\@Users\\Ada Lovelace\nnext", "~\nnext"),
+        ("/mnt/c/@Users/Ada Lovelace/m.gguf", "~/m.gguf"),
+        ("/c/@Users/Ada Lovelace/m.gguf", "~/m.gguf"),
+        ("\\\\nas\\@Users\\Ada Lovelace\\m.gguf", "\\\\nas/~\\m.gguf"),
+        ("/srv//people/grace/x", "~/x"),
+        ("http://127.0.0.1:8000/@home/models", "http://127.0.0.1:8000/home/models"),
+        ("https://example.com/@Users/v1/chat", "https://example.com/Users/v1/chat"),
+        ("http://127.0.0.1/srv/people/grace/x", "http://127.0.0.1/~/x"),
+        ("http://127.0.0.1/?file=/@home/ada/x", "http://127.0.0.1/?file=~/x"),
+        ("http://127.0.0.1/a:/@home/ada/x", "http://127.0.0.1/a:~/x"),
+        ("file:///@home/ada/x", "file://~/x"),
+        ("sftp://host/@home/ada/x", "sftp://host/~/x"),
         ("--host", "--host"),
         ("vllm/vllm-openai:nightly", "vllm/vllm-openai:nightly"),
     ],
@@ -98,13 +117,36 @@ def test_a_home_folder_names_nobody(argument: str, shown: str) -> None:
     assert homeless([argument.replace("@", "")], "/srv/people/grace") == (shown,)
 
 
+@pytest.mark.parametrize(
+    ("argument", "home", "shown"),
+    [
+        ("C:\\@Users\\Ada Lovelace\\m.gguf", "C:\\@Users\\Ada", "~\\m.gguf"),
+        ("C:\\@Users\\Ada\\m.gguf", "C:\\@Users\\Ada", "~\\m.gguf"),
+        ("d:/people/ada/m.gguf", "D:\\people\\Ada", "~/m.gguf"),
+        ("D:\\people\\Ada --port 1", "D:\\people\\Ada", "~ --port 1"),
+        ("/@home/office/ada/m.gguf", "/@home/office/ada", "~/m.gguf"),
+        ("/@home/ada --port 1", "/@home/ada", "~ --port 1"),
+    ],
+)
+def test_the_own_home_folder_names_nobody(argument: str, home: str, shown: str) -> None:
+    assert homeless([argument.replace("@", "")], home.replace("@", "")) == (shown,)
+
+
 @pytest.mark.parametrize("home", ["", "/", "/root"])
 def test_a_home_that_names_nobody_changes_nothing(home: str) -> None:
     assert homeless(["/root/.cache:/x", "/"], home) == ("/root/.cache:/x", "/")
 
 
-@pytest.mark.parametrize("piece", ["/@home/", "/@home/a", "C:\\@Users\\a ", "/var"])
-def test_a_long_argument_with_homes_takes_linear_time(piece: str) -> None:
+@pytest.mark.parametrize(
+    "piece",
+    [
+        *("/@home/", "/@home/a", "C:\\@Users\\a ", "/var", "/", "/.", "\\", "/a/", "http://"),
+        *("http://a", "http://a/", "http://a/b", "C:\\", "/c/", "\\@Users\\a -"),
+    ],
+)
+@pytest.mark.parametrize("home", ["/a", "/a/b", "C:\\a\\b"])
+def test_a_long_argument_with_homes_takes_linear_time(piece: str, home: str) -> None:
     begun = time.perf_counter()
-    homeless([piece.replace("@", "") * 50_000], "/a")
+    homeless([piece.replace("@", "") * 50_000], home)
+    homeless(["/@home".replace("@", "") + piece.replace("@", "") * 50_000], home)
     assert time.perf_counter() - begun < 2

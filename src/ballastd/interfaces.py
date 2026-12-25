@@ -7,7 +7,6 @@ where the system answers it from its own list of adapters.
 from __future__ import annotations
 
 import ctypes
-import ctypes.util
 import ipaddress
 import re
 import socket
@@ -49,7 +48,7 @@ def _family(raw: bytes) -> int:
 
 def _listed() -> list[tuple[str, str]]:
     """``(interface, address)`` of each interface that is up, but loopback (POSIX)."""
-    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    libc = ctypes.CDLL(None, use_errno=True)
     libc.freeifaddrs.argtypes = [ctypes.c_void_p]
     libc.freeifaddrs.restype = None
     first = ctypes.POINTER(_Interface)()

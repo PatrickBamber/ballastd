@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-25
+
+An evicted workload says why and for whom, and two agents no longer stop each other's model in turn. Swap and memory
+pressure are shown, ballastd contacts nobody outside, and there is a public benchmark log.
+
 ### Added
 
 - **Swap and memory pressure are shown** in the pool's panel, `GET /status` and `ballast status`: swap in use, how fast it
@@ -18,24 +23,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `GET /status`, `ballast status` and the MCP tools say the same, and `ballast run` ends its command with exit code 7. All of them name the workload or reservation it was stopped for,
   or the operator (`evicted_for`).
 - **A cooldown after an eviction** (`eviction_cooldown_s`, 60 s): until then a workload starts only if it fits without
-  evicting another, so two agents no longer stop each other's model in turn. It doubles with each eviction in a row.
+  evicting another, so two agents no longer stop each other's model in turn. It counts from the end of the stop and doubles
+  with each eviction in a row. Instances of a profile that stop together count as one eviction. The dashboard still
+  offers to reuse a running instance of a profile with a `placement_group`.
 - **A benchmark log** in `docs/benchmarks/`: method, rules written down beforehand, and a summary per run. The harness is in
   `scripts/benchmark/`. Raw data is kept privately, and `scripts/check_benchmarks.py` fails if any gets into the repository.
 
 ### Changed
 
 - The usage shown for a workload includes what it has in swap. Its room stays held, as before.
-- A build from `main` calls itself `0.6.1.dev0`, so that it is not taken for the release 0.6.0.
 - The daemon calls the NVIDIA library itself and keeps it open, instead of starting `nvidia-smi` four times per sweep. That
   was most of its CPU time.
-
 - ballastd learns its own addresses from the system's list of interfaces. Before, it opened a UDP socket towards two outside
-  addresses every few seconds. Nothing was sent, but it looked as if something could be.
+  addresses every few seconds. Nothing was sent, but it looked as if something could be. It starts no program for this.
+- `ballast run` renews its lease at least every 10 seconds, so it learns of an eviction that soon whatever the idle TTL is.
 - The telemetry export built into FastAPI is switched off in the code. It was off by default, but the environment could turn it on.
 
 ### Fixed
 
-- `GET /profiles` and the dashboard no longer show the path of a home folder, which holds a user's name, but `~`.
+- `GET /profiles` and the dashboard no longer show the path of a home folder, which holds a user's name, but `~`. This
+  includes Windows names with spaces. The path of a web address stays as it is.
+- Renewing a lease that is over is answered only to its owner, as a release is, and not while the daemon's state is
+  inconsistent.
+- `--json` errors of the CLI include `details`, for example why a lease was evicted and how long to wait.
 - Workloads started at the same moment no longer fail each other with `probe_error`.
 - A stop no longer waits up to half a minute for the kernel to write the last lines of a log. Up to 1 MiB of file pages that
   are not on disk yet does not block a verified release.
