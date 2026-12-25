@@ -10,13 +10,13 @@ system RAM but charged to no cgroup (see :mod:`ballastd.probes.usage`).
 """
 
 import csv
-import importlib
 import math
 import subprocess
 from collections.abc import Callable
-from typing import Any
+from contextlib import suppress
 
 from ballastd.errors import ProbeError
+from ballastd.probes.libnvml import Card, LibNvml, NvmlUnavailable
 from ballastd.probes.linux_uma import count, reading
 from ballastd.probes.protocol import GpuMemory, GpuProcessMemory, GpuVendor
 
@@ -34,12 +34,6 @@ _UNAVAILABLE = frozenset(
 )
 
 
-def _text(value: Any) -> str | None:
-    if isinstance(value, bytes):
-        value = value.decode()
-    return value.strip() or None if isinstance(value, str) else None
-
-
 class NvmlProbe:
     def __init__(
         self,
@@ -52,25 +46,21 @@ class NvmlProbe:
             raise ProbeError("invalid timeout")
         self.runner = runner
         self.timeout = timeout
-        self.use_nvml = use_nvml
+        self.library = LibNvml() if use_nvml else None
 
-    def _native(self, collect: Callable[[Any, Any, int], None]) -> bool:
-        if not self.use_nvml:
-            return False
+    @property
+    def direct(self) -> bool:
+        """Readings come from the library itself, so they are cheap."""
+        return self.library is not None and self.library.loaded
+
+    def busy(self) -> bool | None:
+        """Whether a GPU computed lately. Never asks ``nvidia-smi``; ``None``: not known."""
+        if self.library is None:
+            return None
         try:
-            api = importlib.import_module("pynvml")
-            try:
-                api.nvmlInit()
-                try:
-                    for index in range(api.nvmlDeviceGetCount()):
-                        collect(api, api.nvmlDeviceGetHandleByIndex(index), index)
-                finally:
-                    api.nvmlShutdown()
-            except api.NVMLError:
-                return False
-        except (ImportError, OSError, AttributeError, TypeError):
-            return False
-        return True
+            return self.library.busy()
+        except NvmlUnavailable:
+            return None
 
     def _query(self, query: str) -> list[list[str]]:
         try:
@@ -92,36 +82,11 @@ class NvmlProbe:
         return list(csv.reader(result.stdout.splitlines(), skipinitialspace=True))
 
     def read_gpu_memory(self) -> tuple[GpuMemory, ...]:
-        cards = []
-
-        def collect(api: Any, handle: Any, index: int) -> None:
-            uuid = _text(api.nvmlDeviceGetUUID(handle))
-            try:
-                name = _text(api.nvmlDeviceGetName(handle))
-            except api.NVMLError:
-                name = None
-            try:
-                info = api.nvmlDeviceGetMemoryInfo(handle, version=api.nvmlMemory_v2)
-            except api.NVMLError_NotSupported:
-                # No dedicated framebuffer: a unified-memory GPU (e.g. GB10).
-                cards.append(_shared(index, uuid, name))
-                return
-            cards.append(
-                GpuMemory(
-                    vendor=GpuVendor.NVIDIA,
-                    index=index,
-                    uuid=uuid,
-                    name=name,
-                    vram_total=info.total,
-                    vram_reserved=info.reserved,
-                    vram_used=info.total - info.free - info.reserved,
-                )
-            )
-
         with reading("NVIDIA memory"):
-            if self._native(collect):
-                return tuple(cards)
-            cards.clear()
+            if self.library is not None:
+                with suppress(NvmlUnavailable):
+                    return tuple(_card(card) for card in self.library.cards())
+            cards = []
             for row in self._query(
                 "gpu=index,uuid,memory.total,memory.used,memory.free,memory.reserved,name"
             ):
@@ -153,16 +118,13 @@ class NvmlProbe:
         An unknown per-process figure (``[N/A]``) is a row with ``used_bytes=None``,
         never zero usage.
         """
-        rows: list[GpuProcessMemory] = []
-
-        def collect(api: Any, handle: Any, index: int) -> None:
-            for entry in api.nvmlDeviceGetComputeRunningProcesses(handle):
-                rows.append(_process_row(index, entry.pid, entry.usedGpuMemory))
-
         with reading("NVIDIA processes"):
-            if self._native(collect):
-                return tuple(rows)
-            rows.clear()
+            if self.library is not None:
+                with suppress(NvmlUnavailable):
+                    return tuple(
+                        _process_row(p.index, p.pid, p.used_bytes) for p in self.library.processes()
+                    )
+            rows: list[GpuProcessMemory] = []
             index_of = {g.uuid: g.index for g in self.read_gpu_memory() if g.uuid is not None}
             for gpu_uuid, pid, mib in self._query("compute-apps=gpu_uuid,pid,used_memory"):
                 if gpu_uuid not in index_of:
@@ -170,6 +132,21 @@ class NvmlProbe:
                 used = None if mib in _UNAVAILABLE else count(mib) * _MIB
                 rows.append(_process_row(index_of[gpu_uuid], count(pid), used))
             return tuple(rows)
+
+
+def _card(card: Card) -> GpuMemory:
+    if card.memory is None:
+        return _shared(card.index, card.uuid, card.name)
+    total, reserved, free = card.memory
+    return GpuMemory(
+        vendor=GpuVendor.NVIDIA,
+        index=card.index,
+        uuid=card.uuid,
+        name=card.name,
+        vram_total=total,
+        vram_reserved=reserved,
+        vram_used=total - free - reserved,
+    )
 
 
 def _shared(index: int, uuid: str | None, name: str | None) -> GpuMemory:
