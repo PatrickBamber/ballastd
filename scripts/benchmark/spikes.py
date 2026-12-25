@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ballastd import __version__
+from ballastd.client import ApiError
 from benchmark import speed
 from benchmark.common import (
     GIB,
@@ -30,6 +31,7 @@ SPIKE_MIB = 512
 HOST_MS = (50, 200, 1000, 3000)
 CUDA_MS = (200, 1000)
 TRACE_S = 0.02
+STARTS = threading.Lock()
 
 
 def profiles(work: Path) -> str:
@@ -51,8 +53,29 @@ def usage_of(host: Daemon, workload: str) -> tuple[int, int]:
     raise LookupError(workload)
 
 
+def together(host: Daemon, tries: int) -> list[Row]:
+    """Four small programs asked for at the same moment, with far more memory than they need."""
+    rows: list[Row] = []
+    names = [f"host-{ms}" for ms in HOST_MS]
+
+    def start(name: str) -> tuple[str, dict[str, object] | None]:
+        try:
+            return "started", host.acquire(name)
+        except ApiError as error:
+            return error.code, None
+
+    with ThreadPoolExecutor(len(names)) as pool:
+        for number in range(1, tries + 1):
+            for answer, lease in list(pool.map(start, names)):
+                rows.append({"round": number, "answer": answer})
+                if lease is not None:
+                    host.release(lease)
+    return rows
+
+
 def one_spike(host: Daemon, name: str, delay: float) -> Row:
-    lease = host.acquire(name)
+    with STARTS:
+        lease = host.acquire(name)
     pid, ms = lease["pid"], int(name.partition("-")[2])
     group, on_gpu = cgroup_of(pid), name.startswith("cuda")
     time.sleep(4.5 + delay)
@@ -93,14 +116,14 @@ def one_spike(host: Daemon, name: str, delay: float) -> Row:
     }
 
 
-def memory(rounds: int) -> list[Row]:
+def memory(rounds: int) -> tuple[list[Row], list[Row]]:
     order, rows = random.Random(3), []
     names = [f"host-{ms}" for ms in HOST_MS] + [f"cuda-{ms}" for ms in CUDA_MS]
     with daemon(profiles) as host, ThreadPoolExecutor(len(names)) as pool:
         for number in range(1, rounds + 1):
             jobs = [pool.submit(one_spike, host, name, order.uniform(0, 2)) for name in names]
             rows += [{"round": number, **job.result()} for job in jobs]
-    return rows
+        return rows, together(host, 2 * rounds)
 
 
 def cache(model: str, rounds: int) -> list[Row]:
@@ -134,7 +157,9 @@ def cache(model: str, rounds: int) -> list[Row]:
 
 def main(out: Path, model: str, *, quick: bool) -> None:
     started = now()
-    write_csv(out / "raw" / "spikes.csv", memory(1 if quick else 10))
+    found, starts = memory(1 if quick else 10)
+    write_csv(out / "raw" / "spikes.csv", found)
+    write_csv(out / "raw" / "together.csv", starts)
     if "VLLM_PORT_KEY" in os.environ:
         write_csv(out / "raw" / "kv_spikes.csv", cache(model, 1 if quick else 5))
     record_run(out, "spikes", started, ballastd_version=__version__)
