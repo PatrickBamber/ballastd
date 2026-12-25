@@ -5,10 +5,12 @@ in the [README](README.md).
 
 ## Order of work
 
-1. The pass/fail rules are in [`rules.json`](rules.json). They were committed before the
-   harness ran for the first time, so the git history shows that they came first.
+1. The pass/fail rules are in [`rules.json`](../../scripts/benchmark/rules.json). Each was
+   committed before its suite ran for the first time: K to S first, M, G and W later, before the
+   suites that they judge.
 2. A short trial run finds faults in the harness. Its figures are not kept or scored.
-3. The scored run writes raw files. Every table and verdict is computed from those files.
+3. The scored run writes raw files to a private place. Every table and verdict is computed from
+   those files.
 4. A rule that turns out to be badly chosen stays, with its result. A better one gets a new ID
    and applies from the next run.
 
@@ -26,6 +28,8 @@ A rule whose data was not collected is **not measured**, never passed.
 | `recovery` | What does a crash cost? | `SIGKILL` to the daemon while a workload runs | Isolated daemon |
 | `journal` | How long do real models take to start and stop? | Read from the audit log that the production daemon already wrote | Production history |
 | `speed` | How fast is the model that is running now, and what does it use? | Streamed requests to vLLM: three short prompts, two of about 9,000 tokens, then eight requests at once, per round | Production model |
+| `spikes` | Which cheap method sees a short memory spike? | A program takes 512 MiB more for 50 ms to 3 s. Compared: ballastd's own sampled peak, the kernel's `memory.peak` after a reset, and a reading every 20 ms. For the KV cache, `/metrics` of the running model is read all along one prompt of about 9,000 tokens | Isolated daemon, production model |
+| `pressure` | Does ballastd keep a second model from pushing the machine into swap, does it notice swap, and does it warn as vLLM would? | See [below](#swap-and-the-second-model) | Isolated daemon |
 | `speed_ab` | Does the lean Qwen4 configuration save the memory at about the same speed? | See [below](#the-qwen4-comparison) | Needs a model swap |
 
 **ballastd does not predict memory.** The operator declares a charge for each workload, and
@@ -78,6 +82,32 @@ in use, so it runs only with the owner's agreement. Design, rules S1 to S5:
   round is thrown away and repeated.
 - **Not covered.** The quality of answers, and contexts so long that a 4 GiB cache is full.
 
+## Swap and the second model
+
+On unified memory a second large model may not fail: the machine swaps, and both crawl. Doing
+that on a machine in use would stop its services, so the parts are tested one by one:
+
+- **The gate** (G1, G2). A reservation in the isolated daemon takes the rest of the ledger. A
+  second program that does not fit is asked for at rest, and while the first one is still loading
+  and the memory looks free.
+- **A wrong declaration** (G3). A program that takes 1 GiB declares 256 MiB. It is admitted, as
+  ballastd can only trust the declaration. Is it named afterwards?
+- **Swap itself** (G4, G5). `memory.high` of one 768 MiB program is lowered to 384 MiB, so that
+  only its own cgroup swaps. It then touches its pages slowly. This stays far below the pressure
+  at which admissions stop, so it shows what is *visible*, not that the guard trips.
+- **vLLM's own demand** (W1 to W3). The real command line plans programs whose command carries
+  `--gpu-memory-utilization`. The same is looked at once in the real dashboard.
+
+Two real large models at once were not tested. That needs the owner's agreement.
+
+## Contamination
+
+- A `speed` round is repeated if vLLM counted other requests than ours, and the suite stops if
+  the model stays busy. The number of repeated rounds is in `run.json`.
+- `live`, `overhead` and `api` run whatever the machine is doing, as the daemon has to work then
+  too. An answer other than 200 ends the run without a result.
+- A file round counts only if the file's pages were charged to the program that read them.
+
 ## Known limits
 
 - One machine, one GPU, one operating system. Nothing here says anything about discrete GPUs,
@@ -99,25 +129,35 @@ in use, so it runs only with the owner's agreement. Design, rules S1 to S5:
 
 ## Raw data and privacy
 
-Raw files hold sizes, times, counts, states and profile names. They hold no host names, user
-names, addresses, paths, process IDs, lease owners, prompts or answers.
-`scripts/check_benchmarks.py` runs in CI. It scans everything under `docs/benchmarks/`,
-computes each summary and results table from the raw files again, and fails if one differs or if
-a report quotes a decimal figure that the run's data does not contain.
+Raw data, logs and details of the environment are kept, but privately. This repository holds the
+harness, this page and one summary per run with aggregates only: medians, percentiles, extremes,
+pass counts and the class of the hardware. A summary carries a SHA-256 over its raw files, so
+that the data can later be shown to be the one that was summarised.
+
+`scripts/check_benchmarks.py` runs in CI. It fails if anything but a summary is added to
+`docs/benchmarks/`, if raw data is pasted into a page or tracked anywhere in the repository, and
+if a page holds a host or user name, a private address or path, or a secret. With `--data` it
+also computes the results again from the private data and fails if they differ, or if a page
+quotes a decimal figure that the data does not contain. It can't tell whether a whole number is
+right, or whether a figure stands next to the right words: that takes a reader.
 
 ## Running it
 
 ```sh
 uv sync --extra dev
 export PYTHONPATH=scripts
-OUT=docs/benchmarks/runs/<date>-<name>
+OUT=<private folder>/<date>-<name>
 .venv/bin/python -m benchmark live --out $OUT
 ballast reserve 8GiB --no-evict --no-scope -- .venv/bin/python -m benchmark isolated --out $OUT
+ballast reserve 8GiB --no-evict --no-scope -- .venv/bin/python -m benchmark pressure --out $OUT
+ballast reserve 8GiB --no-evict --no-scope -- .venv/bin/python -m benchmark spikes --out $OUT
 .venv/bin/python -m benchmark journal --out $OUT
 VLLM_PORT_KEY=... .venv/bin/python -m benchmark speed --out $OUT --model NAME
 .venv/bin/python -m benchmark report --out $OUT
-.venv/bin/python scripts/check_benchmarks.py --this-machine
+.venv/bin/python scripts/check_benchmarks.py --this-machine --data <private folder>
 ```
 
-`isolated` needs Linux with systemd 254 or later. `live` needs a running daemon that `ballast
-status` can reach. Add `--quick` for a trial run, into a directory outside the repository.
+`isolated`, `pressure` and `spikes` need Linux with systemd 254 or later, and `spikes` a kernel
+that can reset `memory.peak` (6.12). `live` needs a running daemon that `ballast status` can
+reach. Add `--quick` for a trial run. `report` writes the results into
+`docs/benchmarks/<run-id>.md`.
