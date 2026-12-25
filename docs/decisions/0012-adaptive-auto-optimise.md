@@ -1,6 +1,16 @@
 # 0012: Should Auto Optimise adapt itself?
 
-Status: trial, December 2026. The rules below were committed before the scored run.
+Status: decided by a trial, December 2026: **no adaptive mode**. The rules below were committed before the scored run.
+
+## Outcome
+
+Fixed settings, tuned once, beat the controller by 9.7%, the learner by 22.8%, and all five proposals of the language model
+([the run](../benchmarks/2026-12-25-adaptive-trial.md)). By the rules nothing further is built: no adaptive mode, no
+telemetry, no advisor. The settings under Advanced are the answer for whoever wants to tune.
+
+Two things could reopen this: figures of real days that contradict the simulated ones, or a controller that beats tuned settings
+by these rules. The harness stays for that. Whether the defaults should move towards the tuned settings is a separate question, to be
+answered on a real machine.
 
 ## Question
 
@@ -53,11 +63,11 @@ on the scored days themselves, which favours the fixed ones. The rules are T1 to
 [rules.json](../../scripts/benchmark/rules.json). The simplest arm that nothing beats by these rules wins, and
 then nothing further is built.
 
-## Whatever wins
+## Had one of them won
 
 - Off, Balanced, Aggressive and the settings under Advanced stay, and an adaptive mode is off until a user turns it on.
-- An adaptive mode may only move the settings within their ranges. Every safety check of 0004 stays: proven idle, not
+- An adaptive mode could only move the settings within their ranges. Every safety check of 0004 stays: proven idle, not
   pinned, asked again right before the stop, release verified.
-- It keeps what it learns only if the user agreed to that: counts per workload, in the state directory, in a
+- It would keep what it learns only if the user agreed to that: counts per workload, in the state directory, in a
   file that only the user can read. No prompt, address, name of a holder or time of day. Nothing leaves the machine.
 - A language model proposes at most. A person applies the proposal, as with any other change.
