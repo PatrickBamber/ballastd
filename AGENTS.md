@@ -205,6 +205,8 @@ All must pass with zero warnings before committing. Verification runbook:
   run-loop mode and Windows changes on the thread that owns the menu, so a menu never changes while it is open.
 - A profile that was evicted starts, until its cooldown ends, only if that evicts nobody (`Orchestrator.cooling`, formal
   `CoolEvictsNobody`), whatever `approved_victims` says. Only an eviction for other work starts one, not a stop by the operator or Optimise.
+  It never runs out while the evicted instance is still stopping (formal `Ended`), and instances of a profile that stop together are one eviction.
+- What became of an ended lease is told only to its owner (`Evicted.owner`, never shown), and never while the store is inconsistent.
 - `evicted_for` (`Cause`) holds only ids that `GET /status` shows anyway: never an owner, a label or a lease ID, and nothing for a stop
   that nobody asked for.
 - `approved_victims` is checked against the plan in the same synchronous step that begins
