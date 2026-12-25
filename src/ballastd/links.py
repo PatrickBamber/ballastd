@@ -15,7 +15,6 @@ import logging
 import platform
 import re
 import secrets
-import socket
 import ssl
 import sys
 import time
@@ -34,6 +33,7 @@ from ballastd.audit import AUDIT_LOGGER, audit
 from ballastd.clientconf import CONFIG_FILENAME, user_config_dir
 from ballastd.config import links_directory, load_config
 from ballastd.errors import BallastError
+from ballastd.interfaces import own_addresses
 from ballastd.link_scope import message, operation
 from ballastd.link_store import (
     MAX_PER_INTRODUCER,
@@ -108,25 +108,6 @@ _WAITING_S = 10.0
 _BACKOFF_S = 2.0
 _LONGEST_BACKOFF_S = 60.0
 DEFAULT_LINK_PORT = 7435
-_ELSEWHERE = ("192.0.2.1", str(ipaddress.IPv4Address(0x64646464)))
-"""Some address of the internet, and the one of Tailscale's own name server."""
-
-
-def own_addresses() -> list[str]:
-    """Addresses at which another machine may reach this one, the likeliest first.
-
-    Connecting a UDP socket sends nothing: the system only says which address it would use,
-    towards the internet and towards a Tailscale network.
-    """
-    found: list[str] = []
-    for there in _ELSEWHERE:
-        with suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.connect((there, 9))
-            found.append(probe.getsockname()[0])
-    with suppress(OSError):
-        named = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
-        found += [str(info[4][0]) for info in named]
-    return [a for a in dict.fromkeys(found) if not a.startswith("127.")]
 
 
 def _host(address: str) -> str:

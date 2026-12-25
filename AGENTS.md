@@ -66,6 +66,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `demo.py`, `demo.toml`, `demo_machines.toml` | `ballast demo`: `fake` driver with made-up measurements (`DemoHost`), linked to two more daemons in the same process if the extra `links` is there; loopback, temporary state directory, no tokens or configuration; shows no path, user or host name |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
+| `interfaces.py` | This machine's own addresses, from `getifaddrs` and `/proc/net/route` (on Windows its own list): opens no socket to the outside, asks no DNS server |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
 | `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`/`require_workload_host`/`require_daemon_host`, file lock via `flock` or `msvcrt`, `geteuid`) → `PlatformUnsupportedError` |
 | `win32.py` | ctypes wrapper for kernel32 and ntdll (jobs, completion ports, processes, memory); loadable only on Windows, faked by `tests/windows_fakes.py` |
@@ -151,7 +152,8 @@ All must pass with zero warnings before committing. Verification runbook:
   use of a workload is read separately, in the background, for `optimise` only). What was
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
   loopback `http://` address, bounded in time and size, with a key only if `api_key_env` names a variable
-  (never one of ballastd's); without a usable key nothing is sent. Rates come from `tokens_since`: per series, none after a restart of the server. An `argv` leaves the API only through `masked`.
+  (never one of ballastd's); without a usable key nothing is sent. Rates come from `tokens_since`: per series, none after a restart of the server. An `argv` leaves the API only through `masked` and `homeless` (a home folder is `~`).
+- ballastd sends nothing about itself to anybody. FastAPI's own telemetry is switched off where an app is made, whatever the environment says.
 - The GUI is static and has no privileges: only the exact `UI_PATHS` (and the two `OPEN_SIGN_IN_PATHS`) skip `AuthGate`, and
   its script uses the public API. Its colours, spacing and type
   sizes are the variables at the top of `style.css`; every animation stops with
