@@ -13,8 +13,7 @@ from what happens on the machine? And how much machinery does that need?
 Figures are those the authors report.
 
 - **Learning when something is used again works for cloud functions.** A histogram of the pauses of each
-  application decides how long it stays loaded: a third fewer cold starts for the worst-hit quarter of the
-  applications, with less memory than a fixed time
+  application decides how long it stays loaded: fewer cold starts, with less memory, than a fixed time
   ([Serverless in the Wild](https://arxiv.org/abs/2003.03423)). It is cheap, and it needs many uses.
 - **A plain feedback controller works at scale.** Senpai lowers the memory of a program until the
   kernel reports a little pressure, then backs off, and saved 20 to 32% of the memory

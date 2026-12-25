@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from benchmark import adaptive
+from benchmark import adaptive, adaptive_report
 from benchmark.adaptive import GIB, Machine, make_days, make_policy
 
 from ballastd.autosettings import AutoSettings
@@ -75,7 +75,7 @@ class RealMachine(Machine):
             self.loop.run_until_complete(self.real.automatic())
 
 
-@pytest.mark.parametrize("scenario", adaptive.SCENARIOS)
+@pytest.mark.parametrize("scenario", adaptive_report.SCENARIOS)
 @pytest.mark.parametrize(
     ("mode", "changes"),
     [
@@ -161,5 +161,5 @@ def test_the_advisor_reads_totals_and_the_ratio_is_paired_by_seed() -> None:
         for seed in range(4)
         for name, cost, ooms in (("one", 50.0 + seed, 0.0), ("other", 100.0 + 2 * seed, 0.0))
     ]
-    found = adaptive.compare(rows, "one", "other")
+    found = adaptive_report.compare(rows, "one", "other")
     assert found == pytest.approx({"ratio": 0.5, "low": 0.5, "high": 0.5})
