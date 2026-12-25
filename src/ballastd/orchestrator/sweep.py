@@ -25,8 +25,12 @@ from ballastd.probes.protocol import (
     GpuMemoryProbe,
     GpuProcessProbe,
     GpuVendor,
+    MemInfo,
     MemInfoProbe,
+    SwapCounters,
+    SwapProbe,
     TargetProbe,
+    WorkloadUsage,
     WorkloadUsageProbe,
 )
 from ballastd.probes.usage import (
@@ -50,7 +54,7 @@ from ballastd.topology import (
     normalize_device,
 )
 
-__all__ = ["MemorySplit", "ProbeSweepSource", "SweepReading", "SweepSource"]
+__all__ = ["MemorySplit", "ProbeSweepSource", "SwapReading", "SweepReading", "SweepSource"]
 
 _NO_HOLDS: Mapping[str, AttributedHold] = FrozenDict()
 
@@ -81,6 +85,17 @@ class MemorySplit:
     """The working set of its cgroup."""
     mapped_file_bytes: int = 0
     """File pages it has mapped, which are not part of its usage."""
+    swapped_bytes: int | None = None
+    """Host memory of it that is in swap. Not in ``host_bytes``."""
+
+
+@dataclass(frozen=True, slots=True)
+class SwapReading:
+    """Swap of the whole host. The counters only grow; ``None``: not known."""
+
+    total_bytes: int
+    used_bytes: int
+    moved: SwapCounters | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +111,8 @@ class SweepReading:
     """Why unified-memory GPU usage may be missing from ``usage`` (``None``: complete)."""
     cache: Mapping[PoolId, int] = field(default_factory=_empty_cache)
     """File cache that is part of a pool's ``available``, for people only."""
+    swap: SwapReading | None = None
+    """For people only (``None``: this host has none, or it is not known)."""
     file_pages_in_usage: bool = False
     """``usage`` may include file pages that are available as well (macOS: ``ps`` cannot tell
     them apart), so it may not pay for what a workload that is loading still owes."""
@@ -200,6 +217,7 @@ class ProbeSweepSource:
         amd_gpus: AmdGpuUsage | None = None,
         targets: TargetProbe | None = None,
         targets_share_pages: bool = False,
+        swap: SwapProbe | None = None,
     ) -> None:
         self._topology = topology
         self._meminfo = meminfo
@@ -212,6 +230,7 @@ class ProbeSweepSource:
         self._amd_gpus = amd_gpus
         self._targets = targets
         self._targets_share_pages = targets_share_pages
+        self._swap = swap
         # Device usage is reported in one domain of its pool; the engine maps it
         # onto whichever domain of that physical pool the workload is charged in.
         self._device_domain: dict[PoolId, DomainId] = {}
@@ -233,23 +252,23 @@ class ProbeSweepSource:
         workloads: Mapping[str, ProcessIdentity | None],
         holds: Mapping[str, AttributedHold] = _NO_HOLDS,
     ) -> SweepReading:
-        before, devices, cached = self._observe()
+        before, devices, meminfo = self._observe()
         scopes = {w: p.cgroup_path for w, p in workloads.items() if p is not None}
         shared = SharedGpuReading()
-        mapped: dict[str, int] = {}
+        pages: dict[str, WorkloadUsage] = {}
         if self._shared_gpus is not None and self._host_pool is not None and (scopes or holds):
             shared, (usage, held) = self._shared_gpus.around(
-                lambda: self._host_usage(workloads, holds, scopes, devices, mapped)
+                lambda: self._host_usage(workloads, holds, scopes, devices, pages)
             )
         else:
-            usage, held = self._host_usage(workloads, holds, scopes, devices, mapped)
+            usage, held = self._host_usage(workloads, holds, scopes, devices, pages)
         host = {w: sum(used.values()) for w, used in usage.items() if used}
         gpu = self._gpu_figures(scopes, shared, devices)
         self._add_shared_usage(scopes, holds, shared, usage, held, gpu=gpu)
         self._add_device_usage(scopes, holds, devices, usage, held, gpu=gpu)
         amd = self._read_amd(scopes, holds, devices, held)
         self._add_amd_split(amd, scopes, gpu)
-        after, devices_after, cached_after = self._observe()
+        after, devices_after, meminfo_after = self._observe()
         available = {pool: min(free, after[pool]) for pool, free in before.items()}
         in_use = {
             pool: max(gpu.vram_used, devices_after[pool].vram_used)
@@ -264,9 +283,16 @@ class ProbeSweepSource:
             available[pool] = min(available[pool], unused)
         confirmed = {rid: n for rid, n in held.items() if self._is_current(holds[rid])}
         cache = {}
-        if self._host_pool is not None and cached is not None and cached_after is not None:
-            cache[self._host_pool] = min(cached, cached_after, available[self._host_pool])
-        split = {w: MemorySplit(gpu.get(w), host.get(w), mapped.get(w, 0)) for w in workloads}
+        if self._host_pool is not None and meminfo is not None and meminfo_after is not None:
+            cached, cached_after = meminfo.file_cache, meminfo_after.file_cache
+            if cached is not None and cached_after is not None:
+                cache[self._host_pool] = min(cached, cached_after, available[self._host_pool])
+        split = {
+            w: MemorySplit(gpu.get(w), host.get(w))
+            if (seen := pages.get(w)) is None
+            else MemorySplit(gpu.get(w), host.get(w), seen.mapped_file_bytes, seen.swapped_bytes)
+            for w in workloads
+        }
         return SweepReading(
             available,
             usage,
@@ -274,19 +300,27 @@ class ProbeSweepSource:
             split,
             shared.problem,
             cache,
+            self._swap_reading(meminfo_after),
             file_pages_in_usage=self._targets_share_pages,
         )
 
+    def _swap_reading(self, meminfo: MemInfo | None) -> SwapReading | None:
+        if self._swap is None or meminfo is None or not meminfo.swap_total:
+            return None
+        try:
+            moved: SwapCounters | None = self._swap.read_swap_counters()
+        except ProbeError:
+            moved = None
+        return SwapReading(meminfo.swap_total, meminfo.swap_total - meminfo.swap_free, moved)
+
     def _observe(
         self,
-    ) -> tuple[dict[PoolId, int], dict[PoolId, GpuMemory], int | None]:
+    ) -> tuple[dict[PoolId, int], dict[PoolId, GpuMemory], MemInfo | None]:
         """What every pool has available now, the GPU behind each VRAM pool, and the
-        file cache."""
+        figures of the host."""
         gpus = self._gpus.read_gpu_memory() if self._gpus is not None else ()
-        host, cache = 0, None
-        if self._host_pool is not None:
-            meminfo = self._meminfo.read_meminfo()
-            host, cache = meminfo.mem_available, meminfo.file_cache
+        meminfo = None if self._host_pool is None else self._meminfo.read_meminfo()
+        host = 0 if meminfo is None else meminfo.mem_available
         available: dict[PoolId, int] = {}
         devices: dict[PoolId, GpuMemory] = {}
         for pool in self._topology.pools:
@@ -295,7 +329,7 @@ class ProbeSweepSource:
                 devices[pool.id] = gpu = self._match(pool, gpus)
                 free = gpu.vram_available
             available[pool.id] = min(free, pool.capacity_bytes)
-        return available, devices, cache
+        return available, devices, meminfo
 
     def _gpu_figures(
         self,
@@ -319,7 +353,7 @@ class ProbeSweepSource:
         holds: Mapping[str, AttributedHold],
         scopes: Mapping[str, str],
         devices: Mapping[PoolId, GpuMemory],
-        mapped: dict[str, int],
+        pages: dict[str, WorkloadUsage],
     ) -> tuple[dict[str, dict[DomainId, int]], dict[str, int]]:
         """Host memory of every workload and of every hold that can be measured now."""
         usage: dict[str, dict[DomainId, int]] = {}
@@ -332,7 +366,7 @@ class ProbeSweepSource:
             except ScopeGone:
                 continue
             usage[workload_id].update(reading.usage)
-            mapped[workload_id] = reading.mapped_file_bytes
+            pages[workload_id] = reading
         return usage, self._held(scopes, holds, devices)
 
     def _is_current(self, hold: AttributedHold) -> bool:

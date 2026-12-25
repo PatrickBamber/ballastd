@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Swap and memory pressure are shown** in the pool's panel, `GET /status` and `ballast status`: swap in use, how fast it
+  moves, and how close pressure is to the point where new starts stop. The dashboard warns before that.
+- **`ballast lease acquire` and `ballast run` warn like `ballast plan`** if vLLM may find too little free memory. All of them
+  now also do so for a vLLM command without `--gpu-memory-utilization`, with vLLM's default of 92%.
+- **Short peaks of a busy vLLM server are seen.** While it has requests, its memory and KV cache are read every 250 ms
+  (Linux with an NVIDIA GPU). Admission still uses full sweeps only.
+
+### Changed
+
+- The usage shown for a workload includes what it has in swap. Its room stays held, as before.
+- The daemon calls the NVIDIA library itself and keeps it open, instead of starting `nvidia-smi` four times per sweep. That
+  was most of its CPU time.
+
+### Fixed
+
+- Workloads started at the same moment no longer fail each other with `probe_error`.
+- A stop no longer waits up to half a minute for the kernel to write the last lines of a log. Up to 1 MiB of file pages that
+  are not on disk yet does not block a verified release.
+
 ## [0.6.0] - 2026-12-24
 
 Memory that manages itself if you let it, advice from what vLLM really uses, and a demo with three machines. It includes

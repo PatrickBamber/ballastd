@@ -16,7 +16,7 @@ import { suggestions } from "./suggestions.js";
 import { signIn, takeSignIn } from "./signin.js";
 import { introduction } from "./tour.js";
 import { duration, gib, gibAvailable, h, patch } from "./dom.js";
-import { levelOf, pick, poolCard, unpick } from "./memory.js";
+import { levelOf, pick, poolCard, STRAINED, strain, unpick } from "./memory.js";
 import { chip, holderText, ownerFor } from "./owners.js";
 import { readinessText, startingSoon } from "./starting.js";
 import {
@@ -425,6 +425,11 @@ function alerts({ status, ready }) {
   }
   if (status.psi.thrashing) {
     add("warning", `Memory pressure is blocking new starts: ${status.psi.reason}`);
+  } else if (strain(status.psi) >= STRAINED) {
+    add(
+      "warning",
+      "Memory is getting tight: programs keep waiting for it. New starts stop if this goes on.",
+    );
   }
   for (const pool of status.pools) {
     if (levelOf(pool, status) !== "over") continue;
