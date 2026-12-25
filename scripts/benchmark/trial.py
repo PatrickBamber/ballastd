@@ -31,10 +31,13 @@ from benchmark.common import GIB, meminfo, now, record_run, write_csv, write_jso
 from benchmark.isolated import OWNER, PORT, Daemon, Row, daemon
 
 SPEED: Final = 10
-RUN_S: Final = 900.0
 MAIN, OTHER = "vllm-qwen4", "glimmer"
 PORTS: Final = {MAIN: 17601, OTHER: 17602}
-SEEDS: Final = (9101, 9102, 9103)
+SEED: Final = 9101
+MOST_PAIRS: Final = 8
+ENOUGH: Final = 5
+"""Pairs that differ. If all point the same way, chance does that in 1 of 32 trials."""
+DEEP: Final = ("runaway", "deep")
 ARMS: Final[dict[str, dict[str, float]]] = {
     "default": {},
     "tuned": {"balanced_room_percent": 3.0, "balanced_pressure_s": 15.0, "cooldown_s": 30.0},
@@ -54,39 +57,34 @@ SENTENCES: Final = (
 )
 
 
-def plan(seed: int, seconds: float = RUN_S) -> dict[str, list[Row]]:
-    """What happens in one run. Drawn before it, so that all arms get the same."""
+def plan(seed: int) -> list[Row]:
+    """The blocks of the trial, drawn before it. All arms of a block get the same.
+
+    A model is used, memory gets short while it is idle, and somebody wants it again. In a
+    ``shallow`` block 4 to 9% of the memory stays free, where only the defaults act. In the others
+    all settings act, so only there protection after use can make a difference.
+    """
     rng = random.Random(seed)
-    talks: list[Row] = []
-    at = rng.uniform(5, 20)
-    while at < seconds - 60:
-        talks.append({"at_s": round(at, 1), "model": MAIN, "requests": rng.choice([1, 1, 2])})
-        at += rng.uniform(40, 120) if rng.random() < 0.35 else rng.uniform(150, 330)
-    if len(talks) > 2:
-        talks[rng.randrange(1, len(talks) - 1)]["model"] = OTHER
-    memory: list[Row] = []
-    at = rng.uniform(60, 150)
-    kinds = ["shallow", "shallow", "deep", "runaway"]
-    rng.shuffle(kinds)
-    while at < seconds - 120:
-        kind = kinds[len(memory) % len(kinds)]
+    blocks: list[Row] = []
+    for number, kind in enumerate(["shallow"] * MOST_PAIRS + list(DEEP), 1):
         low, high = {"shallow": (4, 9), "deep": (0.5, 2.5), "runaway": (-10, -7)}[kind]
-        lasts = rng.uniform(90, 200)
-        memory.append(
+        arms = ["default", "tuned"] if kind == "shallow" else list(ARMS)
+        turn = number % len(arms)
+        at = rng.uniform(55, 80)
+        blocks.append(
             {
-                "at_s": round(at, 1),
-                "until_s": round(at + lasts, 1),
+                "block": number,
                 "kind": kind,
+                "arms": arms[turn:] + arms[:turn],
                 "room_pct": round(rng.uniform(low, high), 2),
+                "at_s": round(at, 1),
+                "until_s": round(at + rng.uniform(85, 100), 1),
+                "again_s": round(rng.uniform(190, 225), 1),
+                "speech_s": round(rng.uniform(15, 150), 1),
+                "sentences": rng.randint(1, 3),
             }
         )
-        at += lasts + rng.uniform(40, 120)
-    speech: list[Row] = []
-    at = rng.uniform(10, 60)
-    while at < seconds - 30:
-        speech.append({"at_s": round(at, 1), "sentences": rng.randint(1, 3)})
-        at += rng.uniform(60, 180)
-    return {"talks": talks, "memory": memory, "speech": speech}
+    return blocks
 
 
 def toml(value: object) -> str:
@@ -384,38 +382,32 @@ class Trial:
                 }
             )
 
-    def one(self, repeat: int, seed: int, arm: str, seconds: float) -> None:
-        run: Row = {"repeat": repeat, "seed": seed, "arm": arm}
+    def one(self, block: Row, arm: str) -> bool:
+        """One arm of a block. Whether the model was stopped, though it was wanted again."""
+        run: Row = {"repeat": block["block"], "kind": block["kind"], "arm": arm}
         print(f"{now()} {run}", flush=True)
-        script = plan(seed, seconds)
-        for lease in self.running().values():
-            self.host.release(lease)
         if not self.ready(MAIN):
             raise RuntimeError("the model of the trial does not start")
         talk(PORTS[MAIN], self.names[MAIN], 8)
-        time.sleep(15)
-        pool = self.status()["pools"][0]
-        room, capacity = pool["admissible_bytes"] / GIB, pool["capacity_bytes"] / GIB
+        begun, over = time.monotonic(), threading.Event()
         settings = {name: ARMS[arm].get(name) for name in KNOBS}
         self.host.client.call("POST", "/optimise/settings", settings)
         self.host.client.call("POST", "/optimise/auto", {"mode": "balanced"})
-        begun, over = time.monotonic(), threading.Event()
-        rng = random.Random(seed)
 
-        def until(at: float) -> None:
-            time.sleep(max(0.0, begun + at - time.monotonic()))
+        def until(key: str) -> None:
+            time.sleep(max(0.0, begun + float(str(block[key])) - time.monotonic()))
 
         def memory() -> None:
-            for each in script["memory"]:
-                until(float(str(each["at_s"])))
-                self.hog.hold(room - float(str(each["room_pct"])) / 100 * capacity)
-                until(float(str(each["until_s"])))
-                self.hog.hold(0)
+            until("at_s")
+            pool = self.status()["pools"][0]
+            share = float(str(block["room_pct"])) / 100
+            self.hog.hold((pool["admissible_bytes"] - share * pool["capacity_bytes"]) / GIB)
+            until("until_s")
+            self.hog.hold(0)
 
         def speech() -> None:
-            for each in script["speech"]:
-                until(float(str(each["at_s"])))
-                self._speak(run, begun, rng, int(str(each["sentences"])))
+            until("speech_s")
+            self._speak(run, begun, random.Random(SEED), int(str(block["sentences"])))
 
         def watch() -> None:
             self._sample(run, begun, over)
@@ -424,21 +416,18 @@ class Trial:
         for each in helpers:
             each.start()
         try:
-            for wish in script["talks"]:
-                until(float(str(wish["at_s"])))
-                for _ in range(int(str(wish["requests"]))):
-                    self.ask(run, begun, str(wish["model"]))
-                    time.sleep(3)
-            until(seconds)
+            until("again_s")
+            self.ask(run, begun, MAIN)
         finally:
             self.host.client.call("POST", "/optimise/auto", {"mode": "off"})
             self.hog.hold(0)
             over.set()
         for each in helpers:
             each.join(timeout=300)
-        ended = time.monotonic() - begun
+        ended, stopped = time.monotonic() - begun, False
         for stop in self.host.client.call("GET", "/optimise/shadow")["recent"]:
             if stop["arm"] == "real" and stop["ago_s"] <= ended:
+                stopped = True
                 self.rows["stops"].append(
                     {
                         **run,
@@ -449,6 +438,28 @@ class Trial:
                         "frees_bytes": stop["frees_bytes"],
                     }
                 )
+        return stopped
+
+    def switch(self) -> None:
+        """To the other model and back, once. It reports no use, so it is never stopped."""
+        run: Row = {"repeat": 0, "kind": "switch", "arm": "none"}
+        begun = time.monotonic()
+        for name in (OTHER, MAIN):
+            self.ask(run, begun, name)
+
+    def run(self, blocks: list[Row], check: Callable[[], None]) -> None:
+        """Pairs until enough of them differ, then the other model, then the deeper shortages."""
+        differ = 0
+        for block in blocks:
+            if block["kind"] == "shallow" and differ >= ENOUGH:
+                continue
+            if block["kind"] == DEEP[0]:
+                self.switch()
+            stopped = {}
+            for arm in list(block["arms"]):  # type: ignore[call-overload]
+                check()
+                stopped[arm] = self.one(block, arm)
+            differ += stopped.get("default") != stopped.get("tuned")
 
 
 @contextmanager
@@ -466,25 +477,26 @@ def without_model(production: Production) -> Iterator[None]:
 
 
 def main(out: Path, *, quick: bool) -> None:
-    """Three rounds, each with other requests. The order of the arms moves by one each round."""
+    """``quick``: one pair and one runaway block, to see that all of it works. Not scored."""
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended from outside"))
     started, config = now(), config_file()
     production = Production()
     write_json(out / "raw" / "production_before.json", production.before)
-    seeds, seconds = ((1,), 300.0) if quick else (SEEDS, RUN_S)
-    write_json(out / "raw" / "trial_plans.json", {str(seed): plan(seed, seconds) for seed in seeds})
-    names = list(ARMS)
+    seed = 1 if quick else SEED
+    blocks = [each for each in plan(seed) if not quick or each["block"] in (1, MOST_PAIRS + 1)]
+    write_json(out / "raw" / "trial_plan.json", blocks)
     key = "EnvironmentFile=" + str(config.parent / "vllm-metrics.env")
+
+    def undisturbed() -> None:
+        if MAIN in production.leases():
+            raise RuntimeError("the model in daily use was started by somebody")
+
     hog = Hog()
     try:
         with without_model(production), daemon(profiles(config), (key,)) as host:
             trial = Trial(host, hog, served(config))
             try:
-                for repeat, seed in enumerate(seeds):
-                    for place in range(len(names)):
-                        if MAIN in production.leases():
-                            raise RuntimeError("the model in daily use was started by somebody")
-                        trial.one(repeat + 1, seed, names[(place + repeat) % len(names)], seconds)
+                trial.run(blocks, undisturbed)
             finally:
                 hog.hold(0)
                 for name, rows in trial.rows.items():
@@ -492,4 +504,4 @@ def main(out: Path, *, quick: bool) -> None:
                         write_csv(out / "raw" / f"trial_{name}.csv", rows)
     finally:
         hog.end()
-    record_run(out, "trial", started, seeds=list(seeds), run_s=seconds, speed=SPEED, quick=quick)
+    record_run(out, "trial", started, seed=seed, speed=SPEED, quick=quick)

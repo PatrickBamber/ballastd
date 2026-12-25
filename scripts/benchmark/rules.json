@@ -55,6 +55,7 @@
     {"id": "V3", "metric": "trial.tuned.out_of_memory_more", "op": "<=", "limit": 0, "claim": "With real models, memory runs out no more often with the tuned settings than with the defaults"},
     {"id": "V4", "metric": "trial.guarded.missed_ratio", "op": "<=", "limit": 1.0, "claim": "With real models, protection after use makes no more wrongful stops than the tuned settings alone"},
     {"id": "V5", "metric": "trial.guarded.out_of_memory_more", "op": "<=", "limit": 0, "claim": "With real models, memory runs out no more often with protection than with the tuned settings alone"},
-    {"id": "V6", "metric": "trial.errors", "op": "<=", "limit": 0, "claim": "No request fails because Auto Optimise stopped its model while it was asked"}
+    {"id": "V6", "metric": "trial.errors", "op": "<=", "limit": 0, "claim": "No request fails because Auto Optimise stopped its model while it was asked"},
+    {"id": "V7", "metric": "trial.tuned.chance", "op": "<=", "limit": 0.05, "claim": "In the pairs of the live trial that differ, the tuned settings make fewer wrongful stops, more clearly than chance would (sign test)"}
   ]
 }
