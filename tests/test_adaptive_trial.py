@@ -30,7 +30,11 @@ class RealMachine(Machine):
         host = SimpleNamespace(
             closing=False,
             last_sweep_error=None,
-            store=None,
+            store=SimpleNamespace(
+                get_workload=lambda name: SimpleNamespace(spec_name=name),
+                start_times=lambda _: (),
+            ),
+            ledger=SimpleNamespace(entries=list, topology=SimpleNamespace(pool_ids=())),
             sweep_age_s=lambda: 0.0,
             now_ns=lambda: round(self.now * _NS),
             status=self._status,
