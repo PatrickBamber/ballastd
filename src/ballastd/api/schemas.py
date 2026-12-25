@@ -398,6 +398,9 @@ class EndingView(StrictModel):
     outcome: Literal["stopped", "evicted", "failed"]
     """``evicted``: stopped for another workload or by the operator, whoever held it."""
     reason: StrictStr | None = None
+    """``evicted`` means that other work needed the memory."""
+    retry_after_s: Annotated[float, Strict(), Field(ge=0)] | None = None
+    """Until then it starts only if it fits without evicting another."""
     age_s: Annotated[float, Strict(), Field(ge=0)]
 
 
@@ -528,11 +531,16 @@ class PlanResponse(StrictModel):
     """Why its own server may refuse to start although the plan fits. Left out if there is
     nothing to say: a linked dashboard before 0.6.0 refuses a plan with a field it does not know."""
 
+    retry_after_s: Annotated[float, Strict(), Field(ge=0)] | None = None
+    """It was evicted itself a moment ago and may not evict others before. Left out likewise."""
+
     @model_serializer(mode="wrap")
     def _without_empty_warning(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
         if self.startup_warning is None:
             data.pop("startup_warning", None)
+        if self.retry_after_s is None:
+            data.pop("retry_after_s", None)
         return data
 
 
