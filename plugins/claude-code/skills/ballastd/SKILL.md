@@ -85,7 +85,7 @@ set. Say so and run `doctor`. When `psi.thrashing` is true, do not start work.
    ```
 6. **After an eviction, wait.** If an answer breaks off, or a lease is gone with `lease_evicted`,
    the model was stopped to free memory for other work. Do not start it again at once, and do
-   not stop the other one: tell the user, and wait `retry_after_s` from `details`, or from the
+   not stop the other one: tell the user which it was (`evicted_for`), and wait `retry_after_s` from `details`, or from the
    `endings` of `get_status`. Until then `acquire_lease` fails with `recently_evicted` unless the
    model fits without stopping anything.
 

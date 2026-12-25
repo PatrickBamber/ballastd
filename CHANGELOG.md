@@ -15,7 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Short peaks of a busy vLLM server are seen.** While it has requests, its memory and KV cache are read every 250 ms
   (Linux with an NVIDIA GPU). Admission still uses full sweeps only.
 - **An evicted workload says why.** Its lease answers `lease_evicted` with a reason and a time to wait, not `unknown_lease`.
-  `GET /status`, `ballast status` and the MCP tools say the same, and `ballast run` ends its command with exit code 7.
+  `GET /status`, `ballast status` and the MCP tools say the same, and `ballast run` ends its command with exit code 7. All of them name the workload or reservation it was stopped for,
+  or the operator (`evicted_for`).
 - **A cooldown after an eviction** (`eviction_cooldown_s`, 60 s): until then a workload starts only if it fits without
   evicting another, so two agents no longer stop each other's model in turn. It doubles with each eviction in a row.
 - **A benchmark log** in `docs/benchmarks/`: method, rules written down beforehand, and a summary per run. The harness is in

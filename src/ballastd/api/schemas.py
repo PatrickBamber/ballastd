@@ -65,6 +65,7 @@ __all__ = [
     "DrainResponse",
     "DrainedLeaseView",
     "EndingView",
+    "EvictedForView",
     "HostActivityView",
     "LeaseView",
     "LoadedModelView",
@@ -390,6 +391,14 @@ class WorkloadDetail(StrictModel):
     events: tuple[WorkloadEventView, ...]
 
 
+class EvictedForView(StrictModel):
+    """For whom a workload was stopped: the ids that ``GET /status`` shows anyway, no owner."""
+
+    kind: Literal["workload", "reservation", "operator"]
+    id: Identifier | None = None
+    spec_name: Identifier | None = None
+
+
 class EndingView(StrictModel):
     """How the last workload of a profile ended, since the daemon started."""
 
@@ -399,6 +408,8 @@ class EndingView(StrictModel):
     """``evicted``: stopped for another workload or by the operator, whoever held it."""
     reason: StrictStr | None = None
     """``evicted`` means that other work needed the memory."""
+    evicted_for: EvictedForView | None = None
+    """That other work, or the operator. It may have ended since."""
     retry_after_s: Annotated[float, Strict(), Field(ge=0)] | None = None
     """Until then it starts only if it fits without evicting another."""
     age_s: Annotated[float, Strict(), Field(ge=0)]

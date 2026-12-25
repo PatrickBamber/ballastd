@@ -195,6 +195,32 @@ def test_it_shows_the_end_of_its_workload(tmp_path: Path) -> None:
     assert [e["attrs"]["data-action"] for e in found] == ["start"]
 
 
+@pytest.mark.parametrize(
+    ("cause", "shown"),
+    [
+        ({"kind": "workload", "id": "big-7", "spec_name": "big"}, "to make room for big-7"),
+        ({"kind": "reservation", "id": "rsv-7"}, "to make room for reservation rsv-7"),
+        ({"kind": "workload", "id": HOSTILE}, f"to make room for {HOSTILE}"),
+        (None, "to make room for another workload"),
+    ],
+)
+def test_an_evicted_one_says_for_whom(tmp_path: Path, cause: object, shown: str) -> None:
+    ending = {
+        "spec_name": "db",
+        "workload_id": "db-1",
+        "outcome": "evicted",
+        "reason": "evicted",
+        "evicted_for": cause,
+        "age_s": 4.0,
+    }
+    over = detail(running_for_s=None, memory=[], peak={})
+    over["workload"]["state"] = "stopped"
+    steps = [OPEN, ["statusBecomes", {"workloads": [], "endings": [ending]}], ["click", "refresh"]]
+    page = show(tmp_path, steps=steps, **daemon(details={"db-1": over}))["seen"][-1]
+    assert shown in parts(page)["about"]
+    assert not [e for e in elements(page, BODY) if e["tag"] == "IMG"]
+
+
 def test_the_drawer_ends_with_the_session(tmp_path: Path) -> None:
     page = show(tmp_path, steps=[OPEN, ["click", "clear-token"]], **daemon())["seen"][-1]
     assert page["detail"]["open"] is False

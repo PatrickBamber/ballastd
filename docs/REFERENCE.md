@@ -241,6 +241,9 @@ finished. What happened is told elsewhere:
   has the `reason` (`evicted`: other work needed the memory, `operator_stop` or `idle_reclaimed`)
   and, after an eviction, `retry_after_s`, which is also the header `Retry-After`. A release while the workload is still
   stopping waits for that and succeeds.
+- `evicted_for` in the same `details` names whom it was stopped for: `{"kind": "workload", "id", "spec_name"}`,
+  `{"kind": "reservation", "id"}` or `{"kind": "operator"}`. It is `null` if nobody asked for the memory (Optimise). It never
+  holds an owner, a label or a lease. The one named may have ended since, or failed to start.
 - `endings` in `GET /status` and MCP `get_status` say the same. `ballast status` lists those that were evicted for other work.
 - `ballast run` ends its command with exit code 7, within 10 seconds by default.
 

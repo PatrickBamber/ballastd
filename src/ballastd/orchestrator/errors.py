@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Collection, Iterable
+from dataclasses import asdict
 from typing import TYPE_CHECKING, ClassVar
 
 from ballastd.errors import BallastError, LeaseError
@@ -88,6 +89,7 @@ def _facts(evicted: Evicted, retry_after_s: float | None) -> list[dict[str, obje
             "workload_id": evicted.workload_id,
             "reason": evicted.reason,
             "retry_after_s": retry_after_s,
+            "evicted_for": None if evicted.cause is None else asdict(evicted.cause),
         }
     ]
 

@@ -30,6 +30,7 @@ from ballastd.api.schemas import (
     DrainErrorView,
     DrainResponse,
     EndingView,
+    EvictedForView,
     KeptView,
     LeaseView,
     MemorySampleView,
@@ -73,6 +74,7 @@ from ballastd.orchestrator.advice import (
     pool_level,
     worst_level,
 )
+from ballastd.orchestrator.evictions import Cause
 from ballastd.orchestrator.optimise import Kept, metrics_sources
 from ballastd.probes.activity import read_host_counters
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
@@ -114,6 +116,12 @@ def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
         ),
         summary=plan.describe(),
     )
+
+
+def _evicted_for(cause: Cause | None) -> EvictedForView | None:
+    if cause is None:
+        return None
+    return EvictedForView(kind=cause.kind, id=cause.id, spec_name=cause.spec_name)
 
 
 def _kept(found: Iterable[Kept]) -> tuple[KeptView, ...]:
@@ -433,6 +441,7 @@ class BallastService:
                     workload_id=e.workload_id,
                     outcome=e.outcome,
                     reason=e.reason,
+                    evicted_for=_evicted_for(e.cause),
                     age_s=max(0, orch.now_ns() - e.at_ns) / _NS,
                     retry_after_s=self._retry_after(name),
                 )
