@@ -72,6 +72,7 @@ def sample(status: dict[str, Any], at: float) -> dict[str, Any]:
                 "last_used_s": each["use"] and each["use"]["last_used_s"],
                 "reclaimable": bool(each["use"] and each["use"]["reclaimable"]),
                 "reason": each["use"] and each["use"]["reason"],
+                "charges": each["charges"],
                 "usage": each["usage"],
                 "start_s": each["typical_start_s"],
             }

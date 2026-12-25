@@ -146,6 +146,7 @@ const ARMS = {
   aggressive: "Aggressive, as set",
   careful: "Careful",
   default: "Balanced, defaults",
+  real: "Really stopped",
 };
 
 function armView(arm) {
@@ -156,7 +157,7 @@ function armView(arm) {
     { "data-key": arm.name, "data-missed": String(arm.missed_60_min > 0) },
     h("strong", null, ARMS[arm.name] ?? arm.name),
     h("span", { class: "soft" }, `Below ${Number(arm.room_percent.toFixed(1))}% for ${arm.pressure_s} s`),
-    h("span", { class: "shadow-count" }, `Would have stopped: ${arm.stops}`),
+    h("span", { class: "shadow-count" }, `${arm.name === "real" ? "Stopped" : "Would have stopped"}: ${arm.stops}`),
     h("span", { class: "shadow-missed" }, arm.stops ? `${missed} ${sooner}` : "Nothing to miss"),
   );
 }
@@ -181,12 +182,12 @@ export function shadowView(shadow) {
     "div",
     { class: "shadow", "data-key": "shadow-report" },
     h("p", { class: "soft" }, `Watched for ${time}. Nothing was stopped for this.`),
-    h("ul", { class: "shadow-arms" }, shadow.arms.map(armView)),
+    h("ul", { class: "shadow-arms" }, [shadow.real?.stops ? shadow.real : null, ...shadow.arms].filter(Boolean).map(armView)),
     shadow.recent.length
       ? h(
           "details",
           { class: "shadow-stops", "data-key": "shadow-stops" },
-          h("summary", null, "What it would have stopped"),
+          h("summary", null, "Each stop"),
           h("ol", null, shadow.recent.slice(0, 10).map(stopView)),
         )
       : null,

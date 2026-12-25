@@ -292,7 +292,7 @@ Count = Annotated[int, Strict(), Field(ge=0)]
 
 
 class ShadowStopView(StrictModel):
-    """A stop that did not happen."""
+    """A stop that did not happen, or with the arm ``real`` one that Auto Optimise made."""
 
     arm: StrictStr
     workload_id: StrictStr
@@ -330,13 +330,15 @@ class ShadowArmView(StrictModel):
 
 
 class ShadowResponse(StrictModel):
-    """What Auto Optimise would have stopped. It never stopped anything for this."""
+    """What Auto Optimise would have stopped, for which nothing was stopped, and what it did."""
 
     on: StrictBool
     watched_s: Age = 0.0
     without_room_s: Age = 0.0
     """Time without room for new work as it was."""
     arms: tuple[ShadowArmView, ...] = ()
+    real: ShadowArmView | None = None
+    """What Auto Optimise really stopped since the daemon started. Also if ``on`` is false."""
     recent: tuple[ShadowStopView, ...] = ()
 
 

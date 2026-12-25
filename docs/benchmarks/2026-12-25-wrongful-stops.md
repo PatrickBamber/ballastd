@@ -21,9 +21,8 @@ within an hour. 180 settings were tried on tuning days; the choice was then scor
 ## What this can't show
 
 - The use of the models is made up. Real use is recorded separately and gets a report of its own.
-- 0.5% of this machine is 0.6 GiB. On a real one a single model can take that faster than any
-  sample sees it, and the simulator knows only the spikes it was given. That is a reason to be
-  careful with a limit this low, not a recommendation of it.
+- The limit counts from above the safety floor, so at 0.5% there are still 8.6 GiB of real memory
+  left. But then no new work is admitted, and the simulator knows only the spikes it was given.
 
 <!-- results: written by `python -m benchmark report`, do not edit -->
 

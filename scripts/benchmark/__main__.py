@@ -28,6 +28,7 @@ SUITES = [
     "pressure",
     "adaptive",
     "protect",
+    "shadow",
     "report",
 ]
 

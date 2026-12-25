@@ -106,6 +106,72 @@ def test_a_new_instance_of_the_same_profile_says_that_it_was_needed() -> None:
     assert shadow.recent[0].needed_after_s == 20
 
 
+def test_a_new_instance_counts_as_soon_as_it_starts_but_not_one_that_was_there_before() -> None:
+    shadow = Shadow([Rule("a", AutoSettings())], longest_gap_s=11)
+    pools: dict[str, tuple[int, int | None]] = {"p": (100 * GIB, 5 * GIB)}
+    old = Sight("m-1", "m", 0, True, {"p": 20 * GIB}, 60.0)
+    twin = Sight("m-2", "m", None, False, {"p": 20 * GIB})
+    for now in range(1000, 1050, 5):
+        shadow.note(now * _NS, pools, [old, twin], settled=True)
+    assert shadow.arms[0].stops == 1
+    shadow.note(1050 * _NS, pools, [twin], settled=True)
+    assert shadow.recent[0].needed_after_s is None
+    starting = Sight("m-3", "m", None, False, {"p": 20 * GIB})
+    shadow.note(1055 * _NS, pools, [twin, starting], settled=False)
+    assert shadow.recent[0].needed_after_s == 10
+
+
+def test_after_a_start_the_memory_has_to_be_low_for_the_whole_time_again() -> None:
+    shadow = play(1200, lambda _: -30, {"m": [0, 950], "n": [0]})
+    first, second = sorted(stop.at_ns / _NS - 10_000 for stop in shadow.recent)
+    assert first == 900
+    assert second == 950 + 60 + 45
+
+
+def test_a_failed_sample_or_a_clock_set_back_breaks_the_time() -> None:
+    pools: dict[str, tuple[int, int | None]] = {"p": (100 * GIB, 5 * GIB)}
+    idle = Sight("m", "m", 0, True, {"p": 20 * GIB})
+    for breaks in ("failed", "clock"):
+        shadow = Shadow([Rule("a", AutoSettings())], longest_gap_s=11)
+        for now in range(1000, 1045, 5):
+            shadow.note(now * _NS, pools, [idle], settled=True)
+        watched = shadow.watched_s
+        if breaks == "failed":
+            shadow.broke()
+        shadow.note((1045 if breaks == "failed" else 990) * _NS, pools, [idle], settled=True)
+        assert shadow.arms[0].stops == 0
+        assert shadow.watched_s == watched
+
+
+def test_what_was_really_stopped_is_judged_too(
+    tmp_path: Path, servers: Callable[[], Server], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        wid, _ = await start(c, "one")
+        await until_idle(c, wid)
+        filler = {"owner": "t", "bytes": 48 * GIB, "ttl_s": 60}
+        held = (await c.request("POST", "/reservations", filler)).data["reservation"]
+        optimiser = c.app.state.runtime.optimiser
+        monkeypatch.setattr(AutoSettings, "pressure_s", lambda *_: 0.0)
+        await ask(c, "settings", {"balanced_room_percent": 50})
+        await ask(c, "auto", {"mode": "balanced"})
+        optimiser.sample_pressure()
+        await optimiser.automatic()
+        found = (await c.request("GET", "/optimise/shadow")).data
+        assert (found["on"], found["real"]["stops"], found["real"]["pending"]) == (False, 1, 1)
+        assert (found["recent"][0]["arm"], found["recent"][0]["workload_id"]) == ("real", wid)
+        await ask(c, "auto", {"mode": "off"})
+        path = f"/reservations/{held['reservation_id']}"
+        await c.request("DELETE", path, {"owner": "t"})
+        await start(c, "one")
+        optimiser.sample_pressure()
+        found = (await c.request("GET", "/optimise/shadow")).data
+        assert found["real"]["missed_5_min"] == 1
+        assert found["recent"][0]["needed_after_s"] is not None
+
+    serve(tmp_path, scenario, {"one": servers()})
+
+
 def test_the_daemon_only_writes_down_what_it_would_stop(
     tmp_path: Path,
     servers: Callable[[], Server],
