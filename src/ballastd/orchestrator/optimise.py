@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Final, Literal
 
 from ballastd.audit import audit
+from ballastd.autosettings import AutoSettings
 from ballastd.errors import UnknownPlan
 from ballastd.idlepolicy import (
     IdleRules,
@@ -50,14 +51,11 @@ __all__ = [
     "metrics_sources",
 ]
 
-PLAN_LIFETIME_S: Final = 300.0
 _PLANS: Final = 32
-_TIMEOUT_S: Final = 1.5
 
 _NS: Final = 1_000_000_000
 
 AutoMode = Literal["off", "balanced", "aggressive"]
-_PRESSURE_S = {"balanced": 45, "aggressive": 15}
 
 Reader = Callable[[MetricsSource, float], Reading | None]
 
@@ -152,11 +150,14 @@ class Optimiser:
         policy: OptimisePolicy | None = None,
         read: Reader = read_metrics,
         max_age_s: float = 11,
+        settings: AutoSettings | None = None,
     ) -> None:
+        self.settings = settings or AutoSettings()
         self.auto_mode: AutoMode = "off"
         self.auto_history: list[str] = []
         self._pressure: dict[PoolId, int] = {}
-        self._revision = self._cooldown = self._last_sample = 0
+        self._revision = self._last_sample = 0
+        self._stopped_at: int | None = None
         self._max_age = max_age_s
         self._orch = orchestrator
         self.cache = CacheWatch(orchestrator.store, longest_gap_s=60)
@@ -179,7 +180,7 @@ class Optimiser:
 
     async def _observe(self, workload_id: str, source: MetricsSource) -> int:
         asked = self._orch.now_ns()
-        reading = await asyncio.to_thread(self._read, source, _TIMEOUT_S)
+        reading = await asyncio.to_thread(self._read, source, self.settings.answer_timeout_s)
         self._tracker.observe(
             workload_id, reading, asked_at_ns=asked, answered_at_ns=self._orch.now_ns()
         )
@@ -193,7 +194,8 @@ class Optimiser:
         lease = self._running(workload_id)
         if lease is None:
             return None
-        lately = self._orch.now_ns() - round((3 * self.interval_s + _TIMEOUT_S) * _NS)
+        longest_s = 3 * self.interval_s + self.settings.answer_timeout_s
+        lately = self._orch.now_ns() - round(longest_s * _NS)
         return self._use(lease, read_since_ns=lately)
 
     def protection(self, workload_id: str, idle: Idle) -> str | None:
@@ -221,6 +223,23 @@ class Optimiser:
             self._pressure.clear()
             self._revision += 1
 
+    def configure(self, settings: AutoSettings) -> None:
+        """Pressure is measured anew, and a pass under way begins no further stop."""
+        if settings != self.settings:
+            self.settings = settings
+            self._pressure.clear()
+            self._revision += 1
+
+    def _rest(self) -> None:
+        """The pause counts from the end of a stop: a slow one must not use it up."""
+        self._stopped_at = self._orch.now_ns()
+        self._pressure.clear()
+
+    def _cooling(self) -> bool:
+        if self._stopped_at is None:
+            return False
+        return self._orch.now_ns() < self._stopped_at + round(self.settings.cooldown_s * _NS)
+
     def _shortfalls(self) -> dict[PoolId, int]:
         if self.auto_mode == "off" or self._orch.closing:
             return {}
@@ -238,11 +257,14 @@ class Optimiser:
             or any(st.starting.values())
         ):
             return {}
-        fraction = 10 if self.auto_mode == "balanced" else 5
-        return {
-            pool: ph.capacity // fraction - room
+        wanted = {
+            pool: self.settings.room(self.auto_mode, ph.capacity)
             for pool, ph in st.headroom.items()
-            if (room := ph.admissible) is not None and room < ph.capacity // fraction
+        }
+        return {
+            pool: wanted[pool] - room
+            for pool, ph in st.headroom.items()
+            if (room := ph.admissible) is not None and room < wanted[pool]
         }
 
     def sample_pressure(self) -> None:
@@ -254,48 +276,74 @@ class Optimiser:
         self._pressure = {p: self._pressure.get(p, now) for p in self._shortfalls()}
 
     async def automatic(self) -> None:
-        """One verified stop per pass. Neither create nor consume a manual plan."""
-        now = self._orch.now_ns()
-        if not self._pressure or now < self._cooldown:
+        """Verified stops for one pool, one after the other, at most ``stops_per_pass``. Neither
+        creates nor consumes a manual plan."""
+        mode = self.auto_mode
+        if not self._pressure or mode == "off" or self._cooling():
             return
-        mode, revision = self.auto_mode, self._revision
-        gaps = self._shortfalls()
+        revision, wait = self._revision, round(self.settings.pressure_s(mode) * _NS)
         for pool, since in sorted(self._pressure.items()):
-            if self._last_sample - since < _PRESSURE_S[mode] * _NS or pool not in gaps:
+            if self._last_sample - since < wait:
                 continue
-            choices = [c for c in self._options()[0] if c.frees.get(pool, 0)]
-            if not choices:
-                continue
-            gap = gaps[pool]
 
-            def rank(c: Candidate, pool: PoolId = pool, gap: int = gap) -> tuple[bool, int, float]:
-                gain = c.frees[pool]
-                return gain < gap, abs(gain - gap), -c.idle_s
+            def held(pool: PoolId = pool, since: int = since) -> bool:
+                return self._pressure.get(pool) == since and not self._cooling()
 
-            candidate = min(choices, key=rank)
+            done = 0
+            low_s = (self._orch.now_ns() - since) / _NS
+            while done < self.settings.stops_per_pass:
+                candidate = self._best(pool)
+                if candidate is None:
+                    break
 
-            def still_low(pool: PoolId = pool, since: int = since) -> bool:
-                return (
-                    revision == self._revision
-                    and self._pressure.get(pool) == since
-                    and pool in self._shortfalls()
-                    and self._orch.now_ns() >= self._cooldown
-                )
+                def still_low(pool: PoolId = pool, first: bool = done == 0) -> bool:
+                    current = revision == self._revision and pool in self._shortfalls()
+                    return current and (not first or held())
 
-            stop = await self._stop(candidate, f"auto-{mode}", guard=still_low)
-            if stop.task is None:
+                if not await self._stop_one(candidate, pool, mode, low_s, still_low):
+                    return
+                done += 1
+                if revision != self._revision:
+                    return
+            if done:
                 return
-            self._cooldown = self._orch.now_ns() + 120 * _NS
-            self._pressure.clear()
-            ok = await asyncio.shield(stop.task)
-            outcome = "release verified" if ok else "release unverified, charge held"
-            self.auto_history.insert(
-                0,
-                f"{mode} · {pool} below target for {(now - since) / _NS:.0f}s · "
-                f"{candidate.workload_id} idle for {candidate.idle_s:.0f}s · {outcome}",
-            )
-            del self.auto_history[10:]
-            return
+
+    def _best(self, pool: PoolId) -> Candidate | None:
+        """The idle workload that closes the gap of this pool with the least left over."""
+        gap = self._shortfalls().get(pool)
+        choices = [c for c in self._options()[0] if c.frees.get(pool, 0)]
+        if gap is None or not choices:
+            return None
+
+        def rank(c: Candidate) -> tuple[bool, int, float]:
+            gain = c.frees[pool]
+            return gain < gap, abs(gain - gap), -c.idle_s
+
+        return min(choices, key=rank)
+
+    async def _stop_one(
+        self,
+        candidate: Candidate,
+        pool: PoolId,
+        mode: AutoMode,
+        low_s: float,
+        guard: Callable[[], bool],
+    ) -> bool:
+        """Whether its memory is proven to be free again."""
+        stop = await self._stop(candidate, f"auto-{mode}", guard=guard)
+        if stop.task is None:
+            return False
+        self._rest()
+        ok = await asyncio.shield(stop.task)
+        self._rest()
+        outcome = "release verified" if ok else "release unverified, charge held"
+        self.auto_history.insert(
+            0,
+            f"{mode} · {pool} below target for {low_s:.0f}s · "
+            f"{candidate.workload_id} idle for {candidate.idle_s:.0f}s · {outcome}",
+        )
+        del self.auto_history[10:]
+        return ok
 
     def _options(self) -> tuple[list[Candidate], list[Kept]]:
         now = self._orch.now_ns()
@@ -334,7 +382,7 @@ class Optimiser:
     def _ticket(self, candidates: list[Candidate], now_ns: int) -> tuple[str, int]:
         """Id and end of the plan. While half of its time is left the same proposal keeps both,
         so that asking often pushes out nobody's plan and prolongs none."""
-        lifetime = round(PLAN_LIFETIME_S * _NS)
+        lifetime = round(self.settings.plan_lifetime_s * _NS)
         proposal = [c.identity for c in candidates]
         for plan_id, stored in self._plans.items():
             same = [c.identity for c in stored.plan.candidates] == proposal

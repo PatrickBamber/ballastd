@@ -485,6 +485,8 @@ def test_mcp_stdio(auth_daemon: Daemon) -> None:
         "renew_reservation",
         "release_reservation",
         "drain",
+        "get_auto_optimise_settings",
+        "set_auto_optimise_settings",
     }
     assert replies[3]["result"]["structuredContent"]["pools"][0]["pool"] == "unified"
     assert replies[4]["result"]["isError"] is True  # unknown field rejected

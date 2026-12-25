@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from ballastd.api.auth import browser_refusal
+from ballastd.autosettings import SETTINGS, AutoSettings
 from ballastd.tray.desktop import _COLOURS
 from ballastd.tray.model import Readiness, Snapshot
 from tests.test_tray import status as tray_status
@@ -906,3 +907,163 @@ def test_a_server_that_is_still_loading_does_not_look_broken(
     cards = text(result["seen"][0]["areas"]["cards"])
     assert ("ConnectionResetError" in cards) is shown
     assert ("normal while it loads" in cards) is not shown
+
+
+def tuning(**values: Any) -> dict[str, Any]:
+    current = {**AutoSettings().model_dump(), **values}
+    rows = [
+        {
+            "name": name,
+            "label": each.label,
+            "help": each.help,
+            "unit": each.unit,
+            "value": current[name],
+            "source": "saved" if name in values else "default",
+            "fallback": each.default,
+            "default": each.default,
+            "minimum": each.low,
+            "maximum": each.high,
+        }
+        for name, each in SETTINGS.items()
+    ]
+    return {"mode": "off", "problem": None, "settings": rows}
+
+
+def advanced(tmp_path: Path, *steps: Any, access: str = "control", **more: Any) -> Any:
+    return show(
+        tmp_path,
+        about={"access": access},
+        status={"auto_optimise": "off", "auto_settings": AutoSettings().model_dump()},
+        tuning=tuning(),
+        steps=[["advanced"], *steps],
+        **more,
+    )
+
+
+def test_every_setting_is_under_advanced_with_its_range(tmp_path: Path) -> None:
+    closed, opened = advanced(tmp_path)["seen"]
+    assert "Act below" not in text(closed["areas"]["auto-tuning"])
+    inputs = {
+        e["attrs"]["data-tune"]: e["attrs"]
+        for e in elements(opened, "auto-tuning")
+        if "data-tune" in e["attrs"]
+    }
+    assert set(inputs) == set(SETTINGS)
+    for name, each in SETTINGS.items():
+        assert (float(inputs[name]["min"]), float(inputs[name]["max"])) == (each.low, each.high)
+        assert each.help in text(opened["areas"]["auto-tuning"])
+    (save,) = keyed(opened, "save", "auto-tuning")
+    assert "disabled" in save["attrs"]
+
+
+def test_a_changed_setting_is_saved_and_only_that_one(tmp_path: Path) -> None:
+    result = advanced(
+        tmp_path,
+        ["tune", ["tune", "cooldown_s", "60"]],
+        ["tune", ["slide", "stops_per_pass", "200"]],
+        ["tuned", "save"],
+        replies=[[200, tuning(cooldown_s=60, stops_per_pass=10)]],
+    )
+    _, _, _, changed, saved = result["seen"]
+    assert "Save 2 changes" in text(changed["areas"]["auto-tuning"])
+    assert [(c["path"], c["body"]) for c in result["calls"]] == [
+        ("optimise/settings", {"cooldown_s": 60, "stops_per_pass": 10})
+    ]
+    assert "Back to 120 s" in text(saved["areas"]["auto-tuning"])
+    assert "Not saved" not in text(saved["areas"]["auto-tuning"])
+
+
+@pytest.mark.parametrize("value", ["", "5", "86401", "soon"])
+def test_a_value_that_is_not_allowed_cannot_be_saved(tmp_path: Path, value: str) -> None:
+    result = advanced(tmp_path, ["tune", ["tune", "cooldown_s", value]], ["tuned", "save"])
+    page = result["seen"][2]
+    assert "Use a number from 10 to 86400 seconds." in text(page["areas"]["auto-tuning"])
+    assert "disabled" in keyed(page, "save", "auto-tuning")[0]["attrs"]
+    assert result["calls"] == []
+
+
+def test_a_draft_outlasts_a_refresh_and_undo_drops_it(tmp_path: Path) -> None:
+    result = advanced(
+        tmp_path, ["tune", ["tune", "cooldown_s", "60"]], ["click", "refresh"], ["tuned", "undo"]
+    )
+    assert "Not saved" in text(result["seen"][3]["areas"]["auto-tuning"])
+    assert "Not saved" not in text(result["seen"][4]["areas"]["auto-tuning"])
+    assert result["calls"] == []
+
+
+def test_a_read_token_sees_the_settings_but_changes_nothing(tmp_path: Path) -> None:
+    result = advanced(tmp_path, ["tuned", "save"], access="read")
+    page = result["seen"][1]
+    for element in elements(page, "auto-tuning"):
+        if element["tag"] in ("INPUT", "BUTTON"):
+            assert "disabled" in element["attrs"]
+    assert result["calls"] == []
+
+
+def test_the_warning_names_the_changed_figures(tmp_path: Path) -> None:
+    settings = AutoSettings(balanced_room_percent=12.5, cooldown_s=600, stops_per_pass=3)
+    result = show(
+        tmp_path,
+        about={"access": "control"},
+        status={"auto_optimise": "off", "auto_settings": settings.model_dump()},
+        steps=[["autoMode", "balanced"]],
+    )
+    asked = result["seen"][1]["dialog"]["text"]
+    assert "below 12.5% for 45 s" in asked
+    assert "up to 3 idle workloads" in asked
+    assert "at least 10 min" in asked
+
+
+def test_an_answer_for_an_ended_session_does_not_touch_the_next_one(tmp_path: Path) -> None:
+    result = advanced(
+        tmp_path,
+        ["tune", ["tune", "cooldown_s", "60"]],
+        ["heldBack", True],
+        ["tuned", "save"],
+        ["click", "clear-token"],
+        ["login", "a" * 24],
+        ["advanced"],
+        ["tune", ["tune", "stops_per_pass", "4"]],
+        ["heldBack", False],
+        replies=[[200, tuning(cooldown_s=60)]],
+    )
+    shown = text(result["seen"][-1]["areas"]["auto-tuning"])
+    assert "Save 1 change" in shown
+    assert "Back to 120 s" not in shown
+
+
+def test_a_value_put_back_by_hand_is_no_draft_and_new_figures_are_read(tmp_path: Path) -> None:
+    result = advanced(
+        tmp_path,
+        ["tune", ["tune", "cooldown_s", "60"]],
+        ["tune", ["tune", "cooldown_s", "120"]],
+        ["tuningBecomes", tuning(cooldown_s=77)],
+        ["advanced"],
+    )
+    assert "Back to 120 s" in text(result["seen"][-1]["areas"]["auto-tuning"])
+
+
+@pytest.mark.parametrize(("button", "names"), [("reset", ["cooldown_s"]), ("all", list(SETTINGS))])
+def test_a_reset_asks_for_the_file_or_the_default(
+    tmp_path: Path, button: str, names: list[str]
+) -> None:
+    result = advanced(
+        tmp_path,
+        ["tuningBecomes", tuning(cooldown_s=60)],
+        ["advanced"],
+        ["tuned", button],
+        replies=[[200, tuning()]],
+    )
+    assert [c["body"] for c in result["calls"]] == [dict.fromkeys(names)]
+    assert "Back to" not in text(result["seen"][-1]["areas"]["auto-tuning"])
+
+
+def test_an_older_daemon_has_no_advanced_settings_but_still_a_warning(tmp_path: Path) -> None:
+    result = show(
+        tmp_path,
+        about={"access": "control"},
+        status={"auto_optimise": "off"},
+        steps=[["autoMode", "balanced"]],
+    )
+    assert not result["seen"][0]["areas"]["auto-tuning"]["children"]
+    assert "below 10% for 45 s" in result["seen"][1]["dialog"]["text"]
