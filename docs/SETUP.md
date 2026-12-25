@@ -27,15 +27,16 @@ Just looking? `ballast demo` runs made-up machines with no configuration.
 
 ## 1. Install
 
-You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/). ballastd is not on PyPI
-yet, so it is installed from the repository:
+You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/):
 
 ```sh
-uv tool install "ballastd[links,tray] @ git+https://github.com/PatrickBamber/ballastd"
+uv tool install "ballastd[links,tray]"
 ```
 
 `links` lets you link machines and `tray` adds the icon next to the clock. Leave out what you
-do not want. If `ballast` is not found afterwards, run `uv tool update-shell` and open a new
+do not want. `pipx install "ballastd[links,tray]"` works too. To install a tagged version from the repository
+instead of PyPI, with Git: `uv tool install "ballastd[links,tray] @ git+https://github.com/PatrickBamber/ballastd@v0.6.2"`.
+If `ballast` is not found afterwards, run `uv tool update-shell` and open a new
 terminal.
 
 `ballast init --detect` only reads your hardware and writes a configuration that fits it.
@@ -47,8 +48,7 @@ Daemon and GPU verified on Windows 11 with a Radeon RX 9070 XT.
 
 1. Use a Python from python.org or one that uv installs. **Not the Microsoft Store's**:
    ballastd refuses to run workloads on it. `uv python install 3.12` gets one, and
-   `uv tool install --python 3.12 "ballastd[links,tray] @ git+https://github.com/PatrickBamber/ballastd"`
-   uses it. Git must be installed.
+   `uv tool install --python 3.12 "ballastd[links,tray]"` uses it.
 2. In PowerShell:
 
    ```powershell
@@ -311,8 +311,7 @@ environment that sees the system's Python packages (3.11 or newer). On Debian an
 ```sh
 sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1
 python3 -m venv --system-site-packages ~/.local/share/ballast-tray
-~/.local/share/ballast-tray/bin/pip install \
-  "ballastd[tray] @ git+https://github.com/PatrickBamber/ballastd"
+~/.local/share/ballast-tray/bin/pip install "ballastd[tray]"
 ~/.local/share/ballast-tray/bin/ballast tray
 ```
 
@@ -334,7 +333,7 @@ The entry holds no address and no token. The tray finds both as `ballast status`
 - Address, port, pools, safety floors (`floor_bytes`), workloads and limits are all in
   `ballastd.toml`. `ballast config check FILE` reports mistakes and unknown keys.
 - `state_dir` is relative to the config file unless it is absolute.
-- Upgrade: `uv tool upgrade ballastd`, then `ballast service install` with the same options as
+- Upgrade: `uv tool upgrade ballastd` or `pipx upgrade ballastd` (one pinned to a tag: install again with `--force`), then `ballast service install` with the same options as
   the first time (only the token file is remembered). On Windows run `ballast service stop`
   first. That ends running workloads.
 - Remove, Linux and macOS: `ballast tray autostart disable`,
