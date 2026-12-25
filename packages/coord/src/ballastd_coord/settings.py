@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import stat
 import tempfile
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
 
 from ballastd_coord.config import DEFAULT_TEXT, ConfigError, parse
 
-__all__ = ["DEFAULTS", "KEYS", "literal", "replaced", "show", "values", "write"]
+__all__ = ["DEFAULTS", "KEYS", "literal", "locked", "replaced", "show", "values", "write"]
 
 Value = str | int | float | bool
 
@@ -54,6 +56,21 @@ def values(text: str) -> dict[str, Value]:
     return {**DEFAULTS, **_flat(tomllib.loads(text))}
 
 
+@contextmanager
+def locked(path: Path) -> Iterator[None]:
+    """One change of the file at a time. The lock is on its directory, so it leaves nothing."""
+    try:
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        yield
+        return
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def replaced(text: str, key: str, value: str) -> str:
     """The file with one value changed, and checked: everything else has to mean the same."""
     table, _, name = key.partition(".")
@@ -61,11 +78,13 @@ def replaced(text: str, key: str, value: str) -> str:
         before = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"the configuration is no valid TOML: {exc}") from exc
-    line = f"{name} = {value}"
-    header = re.compile(rf"^[ \t]*\[[ \t]*{table}[ \t]*\][ \t]*(?:#.*)?$", re.MULTILINE)
+    line, eol = f"{name} = {value}", "\r\n" if "\r\n" in text else "\n"
+    header = re.compile(
+        rf"^[ \t]*\[[ \t]*{table}[ \t]*\][ \t]*(?:#[^\r\n]*)?(?=\r?$)", re.MULTILINE
+    )
     if (found := header.search(text)) is None:
-        gap = "" if not text else "\n" if text.endswith("\n") else "\n\n"
-        changed = f"{text}{gap}[{table}]\n{line}\n"
+        gap = "" if not text else eol if text.endswith("\n") else eol * 2
+        changed = f"{text}{gap}[{table}]{eol}{line}{eol}"
     else:
         following = re.compile(r"^[ \t]*\[", re.MULTILINE).search(text, found.end())
         end = following.start() if following else len(text)
@@ -74,10 +93,12 @@ def replaced(text: str, key: str, value: str) -> str:
         if old.search(body):
             body = old.sub(lambda match: match[1] + line, body, count=1)
         else:
-            body = f"\n{line}{body or chr(10)}"
+            body = f"{eol}{line}{body or eol}"
         changed = text[: found.end()] + body + text[end:]
-    parse(changed)
-    after = tomllib.loads(changed)
+    try:
+        after = tomllib.loads(changed)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(_BY_HAND) from exc
     new = after[table].pop(name, None)
     old_table = before.get(table)
     if isinstance(old_table, dict):
@@ -86,12 +107,16 @@ def replaced(text: str, key: str, value: str) -> str:
         before[table] = {}
     if after != before or new != tomllib.loads(f"x = {value}")["x"]:
         raise ConfigError(_BY_HAND)
+    parse(changed)
     return changed
 
 
 def write(path: Path, text: str) -> None:
     """All of it or nothing, also if the computer stops now. A link stays a link."""
-    path = path.resolve()
+    try:
+        path = path.resolve()
+    except RuntimeError as exc:
+        raise ConfigError("the configuration is a link that leads to itself") from exc
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=".config-", dir=path.parent)
     try:
