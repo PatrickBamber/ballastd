@@ -50,7 +50,7 @@ jobs:
 
       - name: Check that the web GUI is packaged
         run: |
-          for name in index.html app.js dom.js charts.js visual.js detail.js environments.js style.css status-green.png status-amber.png status-red.png; do
+          for name in index.html app.js dom.js charts.js tuning.js visual.js detail.js environments.js style.css status-green.png status-amber.png status-red.png; do
             python3 -m zipfile -l dist/*.whl | grep -F "ballastd/web/$name"
             tar -tzf dist/*.tar.gz | grep -F "src/ballastd/web/$name"
           done

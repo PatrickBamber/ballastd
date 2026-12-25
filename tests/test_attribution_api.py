@@ -227,6 +227,7 @@ MUTATING = [
     ("POST", "/plan", {"workload": "small"}),
     ("POST", "/optimise/plan", {}),
     ("POST", "/optimise/auto", {"mode": "balanced"}),
+    ("POST", "/optimise/settings", {"cooldown_s": 60}),
     ("POST", "/optimise/apply", {"plan_id": "opt-x"}),
     ("POST", "/placement", {"environment": "local", "workload": "small"}),
     ("POST", f"/environments/{'a' * 64}/drain", {}),

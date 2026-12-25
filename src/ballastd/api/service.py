@@ -25,6 +25,8 @@ from ballastd.api.schemas import (
     AcquireResponse,
     ActivityResponse,
     AdviceView,
+    AutoSettingsResponse,
+    AutoSettingView,
     CheckView,
     DrainedLeaseView,
     DrainErrorView,
@@ -58,6 +60,7 @@ from ballastd.api.schemas import (
     WorkloadEventView,
     WorkloadSummary,
 )
+from ballastd.autosettings import SETTINGS, AutoSettingsChange
 from ballastd.buildinfo import build_commit
 from ballastd.errors import BallastError, UnknownReservation, UnknownWorkload
 from ballastd.lease import Lease, TimerChoice, expires_at_ns, is_expired
@@ -429,6 +432,7 @@ class BallastService:
         return StatusResponse(
             auto_optimise=rt.optimiser.auto_mode,
             auto_history=tuple(rt.optimiser.auto_history),
+            auto_settings=rt.optimiser.settings,
             display_name=rt.settings.config.daemon.display_name
             or platform.node()
             or "Unnamed host",
@@ -525,6 +529,34 @@ class BallastService:
                 return UseView(state="unknown", reason=reason)
             case None:
                 return None
+
+    def auto_settings(self) -> AutoSettingsResponse:
+        """The settings of Auto Optimise, where each comes from and what it may be."""
+        book = self.runtime.auto_settings
+        now, then = book.current.model_dump(), book.configured.model_dump()
+        return AutoSettingsResponse(
+            mode=self.runtime.optimiser.auto_mode,
+            settings=tuple(
+                AutoSettingView(
+                    name=name,
+                    label=each.label,
+                    help=each.help,
+                    unit=each.unit,
+                    value=now[name],
+                    source=book.source(name),
+                    fallback=then[name],
+                    default=each.default,
+                    minimum=each.low,
+                    maximum=each.high,
+                )
+                for name, each in SETTINGS.items()
+            ),
+            problem=book.problem,
+        )
+
+    def change_auto_settings(self, change: AutoSettingsChange) -> AutoSettingsResponse:
+        self.runtime.change_auto_settings(change)
+        return self.auto_settings()
 
     def optimise_plan(self) -> OptimisePlanResponse:
         """Which idle workloads could be stopped, and what that frees."""

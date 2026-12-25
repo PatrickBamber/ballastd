@@ -81,6 +81,7 @@ from ballastd.api.schemas import (
 from ballastd.api.service import BallastService
 from ballastd.api.signin import OPEN_SIGN_IN_PATHS, SignInRefused, SignIns, register_sign_in
 from ballastd.api.webui import UI_PATHS, install_ui
+from ballastd.autosettings import AutoSettingsChange
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.errors import (
     BallastError,
@@ -97,6 +98,7 @@ from ballastd.errors import (
     ReservationExpired,
     ReservationInvalid,
     ReservationOwnerMismatch,
+    SettingsNotSaved,
     StateStoreError,
     TopologyError,
     UnknownLease,
@@ -174,6 +176,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (ShuttingDown, 503),
     (Draining, 503),
     (StateStoreError, 503),
+    (SettingsNotSaved, 503),
     (ProbeError, 503),
     (StartFailed, 502),
     (DriverError, 502),
@@ -437,6 +440,16 @@ def _optimise_routes(app: FastAPI) -> None:
             raise ApiError(409, "optimise_disabled", "Optimise is disabled by daemon policy.")
         runtime.optimiser.set_auto(body.mode)
         return _json(body)
+
+    @app.get("/optimise/settings")
+    async def auto_settings(_: Read, request: Request) -> JSONResponse:
+        return _json(_service(request).auto_settings())
+
+    @app.post("/optimise/settings")
+    async def change_auto_settings(
+        body: AutoSettingsChange, _: Mutate, request: Request
+    ) -> JSONResponse:
+        return _json(_service(request).change_auto_settings(body))
 
     @app.post("/optimise/plan")
     async def optimise_plan(_: Read, request: Request) -> JSONResponse:

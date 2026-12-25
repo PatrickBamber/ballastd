@@ -52,6 +52,7 @@ import click
 from pydantic import ValidationError
 
 from ballastd import __version__, hostos
+from ballastd.autosettings import SETTINGS, AutoSettingsChange
 from ballastd.client import (
     DEFAULT_URL,
     ApiError,
@@ -840,6 +841,138 @@ def optimise(
     _emit(as_json, {"plan": plan, "result": done}, lambda: _human_optimised(done))
     if done["failed"]:
         raise SystemExit(EXIT_FAILED)
+
+
+@main.group()
+def auto() -> None:
+    """Auto Optimise: turn it on or off, and change when it acts.
+
+    Changes apply at once and stay after a restart. They count more than [auto_optimise]
+    in ballastd.toml. Whether it is on does not stay: it is off after each start.
+    """
+
+
+def _human_auto(found: dict[str, Any]) -> str:
+    came = {"saved": "changed here", "config": "from ballastd.toml", "default": "default"}
+    unit = {"percent": "%", "seconds": " s", "count": ""}
+    lines = [f"Auto Optimise: {found['mode']}"]
+    if found["problem"]:
+        lines.append(f"warning: {found['problem']}")
+    for each in found["settings"]:
+        value = f"{each['value']:g}{unit[each['unit']]}"
+        lines.append(
+            f"  {each['name']:<24} {value:>8}  {each['minimum']:g} to {each['maximum']:g}, "
+            f"{came[each['source']]}"
+        )
+    return "\n".join(lines)
+
+
+def _auto_call(client: BallastClient, method: str, path: str, body: Any, as_json: bool) -> Any:
+    try:
+        return client.call(method, path, body)
+    except ApiError as exc:
+        if exc.status not in (404, 405):
+            raise
+        _fail(EXIT_REFUSED, "not_supported", "this daemon is too old for this", as_json=as_json)
+
+
+def _change_auto(client: BallastClient, values: dict[str, Any], as_json: bool) -> None:
+    try:
+        change = AutoSettingsChange.model_validate(values)
+    except ValidationError as exc:
+        problems = [
+            f"{'.'.join(map(str, e['loc']))} "
+            + (
+                "is no setting; `ballast auto show` lists them"
+                if e["type"] == "extra_forbidden"
+                else e["msg"].removeprefix("Value error, ")
+            )
+            for e in exc.errors()
+        ]
+        _fail(EXIT_INVALID, "invalid_setting", "; ".join(problems), as_json=as_json)
+    body = change.model_dump(exclude_unset=True)
+    found = _client_errors(
+        as_json, lambda: _auto_call(client, "POST", "/optimise/settings", body, as_json)
+    )
+    _emit(as_json, found, lambda: _human_auto(found))
+
+
+@auto.command("show")
+@_connection_options
+@json_option
+def auto_show(
+    url: str | None, uds: str | None, token: str | None, timeout: float, as_json: bool
+) -> None:
+    """Show the mode and each setting: value, allowed range, and where it comes from."""
+    client = _resolve_client("read", url, uds, token, timeout, as_json=as_json)
+    found = _client_errors(
+        as_json, lambda: _auto_call(client, "GET", "/optimise/settings", None, as_json)
+    )
+    _emit(as_json, found, lambda: _human_auto(found))
+
+
+@auto.command("set")
+@click.argument("changes", nargs=-1, required=True, metavar="NAME=VALUE...")
+@_connection_options
+@json_option
+def auto_set(
+    changes: tuple[str, ...],
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Change settings, for example: ballast auto set cooldown_s=60 stops_per_pass=2"""
+    values: dict[str, Any] = {}
+    for change in changes:
+        name, _, text = change.partition("=")
+        try:
+            values[name] = int(text)
+        except ValueError:
+            try:
+                values[name] = float(text)
+            except ValueError:
+                values[name] = text
+    client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+    _change_auto(client, values, as_json)
+
+
+@auto.command("reset")
+@click.argument("names", nargs=-1, metavar="[NAME...]")
+@click.option("--all", "everything", is_flag=True, help="Every setting.")
+@_connection_options
+@json_option
+def auto_reset(
+    names: tuple[str, ...],
+    everything: bool,
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Forget changes: back to ballastd.toml or the defaults."""
+    if bool(names) == everything:
+        _fail(EXIT_INVALID, "invalid_arguments", "name settings, or use --all", as_json=as_json)
+    client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+    _change_auto(client, dict.fromkeys(SETTINGS if everything else names), as_json)
+
+
+@auto.command("mode")
+@click.argument("mode", type=click.Choice(["off", "balanced", "aggressive"]))
+@_connection_options
+@json_option
+def auto_mode(
+    mode: str, url: str | None, uds: str | None, token: str | None, timeout: float, as_json: bool
+) -> None:
+    """Turn Auto Optimise on or off, until the daemon stops."""
+    client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+    body = {"mode": mode}
+    done = _client_errors(
+        as_json, lambda: _auto_call(client, "POST", "/optimise/auto", body, as_json)
+    )
+    _emit(as_json, done, lambda: f"Auto Optimise: {done['mode']}")
 
 
 # -- run / reserve (held lease or reservation around a command) ------------------------
