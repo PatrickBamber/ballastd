@@ -208,9 +208,10 @@ def test_the_journal_gives_durations_without_ids() -> None:
     text = "\n".join(
         [
             "ballastd 0.6.0 listening on http://127.0.0.1:1",
-            f"2026-12-24 10:00:00,000 {at}ready workload_id=a-1 spec=a elapsed_s=12.5",
+            f"2026-12-24 10:00:00,000 {at}ready workload_id=a-1 spec=a elapsed_s=12.5 readiness=http://127.0.0.1:1/x",
             f"2026-12-24 10:01:00,000 {at}stopping workload_id=a-1 spec=a owner=me",
             f"2026-12-24 10:01:02,500 {at}stopped workload_id=a-1 spec=a release=verified",
+            f"2026-12-24 10:01:30,000 {at}ready workload_id=a-2 spec=a elapsed_s=0.0",
             f"2026-12-24 10:02:00,000 {at}ready workload_id=b-1 spec=b elapsed_s=1.0",
         ]
     )

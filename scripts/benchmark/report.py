@@ -268,6 +268,20 @@ def together(rows: Rows) -> Json:
     }
 
 
+def stops(rows: Rows) -> Json:
+    times = [float(row["seconds"]) for row in rows]
+    return {
+        "seconds": spread(times, 2),
+        "over_2_s": sum(value > 2 for value in times),
+        "over_20_s": sum(value > 20 for value in times),
+    }
+
+
+def dashboard(rows: Rows) -> Json:
+    keys = ("dialog_shown", "dialog_warns", "swap_or_pressure_named")
+    return {row["case"]: {key: int(row[key]) for key in keys} for row in rows}
+
+
 def gate(rows: Rows) -> Json:
     return {
         case: {
@@ -366,6 +380,8 @@ def summarise(run: Path) -> Json:
         ("spikes", spikes),
         ("kv_spikes", kv_spikes),
         ("together", together),
+        ("stops", stops),
+        ("dashboard", dashboard),
         ("gate", gate),
         ("warning", warning),
         ("undeclared", undeclared),

@@ -32,7 +32,7 @@ def durations(text: str, names: set[str]) -> list[dict[str, object]]:
         seconds: float | None = None
         if event == "stopping":
             stopping[workload] = at
-        elif event == "ready" and float(fields["elapsed_s"]) > 0:
+        elif event == "ready" and fields.get("readiness", "-") != "-":
             seconds = float(fields["elapsed_s"])
         elif event == "stopped" and workload in stopping and fields.get("release") == "verified":
             seconds = round((at - stopping.pop(workload)).total_seconds(), 3)

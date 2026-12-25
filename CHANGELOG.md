@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **A benchmark log** in `docs/benchmarks/`: method, rules written down beforehand, and a summary per run. The harness is in
+  `scripts/benchmark/`. Raw data is kept privately, and `scripts/check_benchmarks.py` fails if any gets into the repository.
+
 ## [0.6.0] - 2026-12-24
 
 Memory that manages itself if you let it, advice from what vLLM really uses, and a demo with three machines. It includes
