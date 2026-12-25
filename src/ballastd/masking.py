@@ -25,7 +25,7 @@ _VALUE_RE = re.compile(rf"({_WORD}\\*[\"']?\s*[=:]\s*|\bbearer\s).*", re.IGNOREC
 _USER_RE = re.compile(r"(?<=://)[^\s/]+@")
 _HOMES = (
     r"(?:/var)?/(?:home|Users)/[^/\\\s:\"',;]+"
-    r"|[A-Za-z]:[\\/]+Users[\\/]+(?:[^/\\:\"',;]+(?=[/\\])|[^/\\\s:\"',;]+)"
+    r"|(?i:[A-Za-z]:[\\/]+Users[\\/]+(?:[^/\\:\"',;]+(?=[/\\])|[^/\\\s:\"',;]+))"
 )
 _FLAG_RE = re.compile(r"--[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)*(?:=.*)?|-[A-Za-z]", re.DOTALL)
 
@@ -56,7 +56,7 @@ def homeless(argv: Iterable[str], home: str | None = None) -> tuple[str, ...]:
     process (``home``), and whatever lies where systems keep them. ``/root`` names nobody."""
     own = (_own_home() if home is None else home).rstrip("/\\")
     known = "" if own in {"", "/root"} else rf"{re.escape(own)}(?![\w.-])|"
-    pattern = re.compile(known + _HOMES, re.IGNORECASE)
+    pattern = re.compile(known + _HOMES)
 
     def short(found: re.Match[str]) -> str:
         nested = found.start() > 0 and re.match(r"[\w.-]", found.string[found.start() - 1])

@@ -87,6 +87,8 @@ def test_a_long_argument_costs_no_time(piece: str) -> None:
         ("/srv/people/grace-2/x", "/srv/people/grace-2/x"),
         ("/@home/ada", "~"),
         ("/homes/ada", "/homes/ada"),
+        ("http://127.0.0.1/api/users/me", "http://127.0.0.1/api/users/me"),
+        ("c:/@users/ada/m.gguf", "~/m.gguf"),
         ("--host", "--host"),
         ("vllm/vllm-openai:nightly", "vllm/vllm-openai:nightly"),
     ],
