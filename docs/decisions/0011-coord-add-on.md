@@ -1,6 +1,6 @@
 # 0011: An opt-in add-on for sharing the processor
 
-Status: proposed, December 2026. Nothing of it is published.
+Status: accepted as a separate package, December 2026. Nothing of it is published.
 
 ## Question
 
@@ -41,6 +41,12 @@ It is not part of `ballastd`, and not an extra of it.
 **Versions and releases.** It has its own version, from 0.1.0, and its own changelog. Its releases need tags
 of their own (`coord-v0.1.0`), a workflow of their own and another publisher on PyPI, as the workflow of ballastd
 refuses any tag that is not its version. None of that exists yet. Until then it installs from a checkout.
+
+*To do later, on its own:* the release workflow for `coord-v*` tags, with the same approval step as that of ballastd, and a
+trusted publisher for `ballastd-coord` on PyPI.
+
+**Settings.** Every setting can be changed in the file and with `bcoord config set`. The command edits the text, so comments
+stay, and has no TOML writer to depend on. It then reads the result again and writes it only if exactly that one value changed.
 
 **Off until asked for.** Without `bcoord enable`, `bcoord run` starts the command as it is and says so.
 `bcoord disable` removes what `enable` wrote.

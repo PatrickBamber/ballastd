@@ -11,7 +11,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
-__all__ = ["CLASSES", "DEFAULT_TEXT", "Config", "ConfigError", "config_path", "load", "size"]
+__all__ = [
+    "CLASSES",
+    "DEFAULT_TEXT",
+    "Config",
+    "ConfigError",
+    "config_path",
+    "load",
+    "parse",
+    "read",
+    "size",
+]
 
 CLASSES: Final = ("latency", "batch", "benchmark")
 _SIZE_RE: Final = re.compile(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(?:iB|B)?", re.IGNORECASE)
@@ -85,14 +95,24 @@ def _table(data: Mapping[str, object], name: str, known: frozenset[str]) -> Mapp
     return table
 
 
-def load(path: Path | None = None) -> Config:
-    """The configuration, which is off if there is no file. Unknown keys are refused."""
+def read(path: Path | None = None) -> str | None:
+    """The text of the file with its own line ends, or ``None`` if there is no file."""
     try:
-        text = (path or config_path()).read_text(encoding="utf-8")
+        return (path or config_path()).read_bytes().decode("utf-8")
     except FileNotFoundError:
-        return Config()
+        return None
     except (OSError, UnicodeDecodeError) as exc:
         raise ConfigError(f"the configuration cannot be read: {type(exc).__name__}") from exc
+
+
+def load(path: Path | None = None) -> Config:
+    """The configuration, which is off if there is no file."""
+    text = read(path)
+    return Config() if text is None else parse(text)
+
+
+def parse(text: str) -> Config:
+    """What the text of the file means. Unknown keys and wrong values are refused."""
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:

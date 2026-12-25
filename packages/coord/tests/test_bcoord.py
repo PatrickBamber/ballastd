@@ -340,3 +340,56 @@ def test_a_link_to_a_skill_is_left_alone(home: Home) -> None:
 def test_only_run_takes_a_command(home: Home) -> None:
     assert home.run("disable", "--", "--help").returncode == 2
     assert (home.root / ".config" / "bcoord" / "config.toml").exists()
+
+
+def test_every_setting_can_be_changed_from_the_command_line(home: Home) -> None:
+    path = home.root / ".config/bcoord/config.toml"
+    default = path.read_bytes()
+    wanted = {
+        "weights.latency": "400",
+        "weights.batch": "50",
+        "weights.benchmark": "200",
+        "memory.headroom": "4G",
+        "wait.longest_s": "1.5",
+        "limits.allowed": "true",
+    }
+    shown = home.run("config", "get").stdout
+    assert [line.split(" = ")[0] for line in shown.splitlines()] == list(wanted)
+    for key, value in wanted.items():
+        done = home.run("config", "set", key, value)
+        assert (done.returncode, done.stderr) == (0, "")
+        assert home.run("config", "get", key).stdout == f"{value}\n"
+    status = json.loads(home.run("status", "--json").stdout)
+    assert status["weights"] == {"latency": 400, "batch": 50, "benchmark": 200}
+    assert status["headroom_bytes"] == 4 * 2**30
+    assert "weights.batch = 50  # default: 35" in home.run("config", "get").stdout
+    for key in wanted:
+        assert home.run("config", "reset", key).returncode == 0
+    assert path.read_bytes() == default
+
+
+def test_a_refused_change_leaves_the_file(home: Home) -> None:
+    path = home.root / ".config/bcoord/config.toml"
+    before = path.read_bytes()
+    for arguments in (("weights.batch", "0"), ("wait.longest_s", "-1"), ("weights.other", "5")):
+        assert home.run("config", "set", *arguments).returncode == 2
+    assert path.read_bytes() == before
+    path.write_text("[weights]\nbatch = 0\n")
+    assert home.run("config", "get").returncode == 2
+    assert home.run("config", "set", "weights.batch", "60").returncode == 0
+    assert home.run("config", "get", "weights.batch").stdout == "60\n"
+
+
+def test_a_change_does_not_turn_it_on(tmp_path: Path) -> None:
+    home = Home(tmp_path)
+    done = home.run("config", "set", "weights.batch", "50")
+    assert (done.returncode, "bcoord enable" in done.stderr) == (2, True)
+    assert not (tmp_path / ".config/bcoord").exists()
+    assert "off" in home.run("config", "get").stdout
+
+
+def test_changes_at_the_same_time_are_all_kept(home: Home) -> None:
+    keys = ("weights.latency", "weights.batch", "weights.benchmark", "wait.longest_s")
+    changes = [home.start("config", "set", key, "77") for key in keys]
+    assert [change.wait(timeout=30) for change in changes] == [0] * len(keys)
+    assert [home.run("config", "get", key).stdout for key in keys] == ["77\n"] * len(keys)
