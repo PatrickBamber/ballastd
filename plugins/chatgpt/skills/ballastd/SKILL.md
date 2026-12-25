@@ -82,7 +82,7 @@ do not start work.
 
 ## Auto Optimise
 
-`get_auto_optimise_settings` shows when ballastd stops idle workloads by itself, with the
+`get_shadow_report` shows what it would have stopped, if shadow mode is on. `get_auto_optimise_settings` shows when ballastd stops idle workloads by itself, with the
 allowed range of each value. Call `set_auto_optimise_settings` only when the user asks for a
 change: it applies to everybody on that machine and stays after a restart. `null` takes a change
 back. Neither tool turns Auto Optimise on or off.

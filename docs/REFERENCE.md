@@ -50,7 +50,7 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 - **MCP**: `ballast mcp --transport stdio` (a proxy to the daemon), or streamable HTTP served
   by the daemon at `/mcp`. Tools: `get_status`, `plan_workload`, `acquire_lease`,
   `release_lease`, `doctor`, `list_reservations`, `reserve_memory`, `renew_reservation`,
-  `release_reservation`, `drain`, `get_auto_optimise_settings`, `set_auto_optimise_settings`.
+  `release_reservation`, `drain`, `get_auto_optimise_settings`, `get_shadow_report`, `set_auto_optimise_settings`.
   `ballast mcp config --client claude-code|codex|cursor|generic
   [--transport stdio|streamable-http]` prints a client entry. It refers to `BALLASTD_TOKEN`
   (change with `--token-env`) and never contains the secret.
@@ -463,17 +463,29 @@ cooldown_s = 120
 
 | Setting | Default | Range | Meaning |
 | --- | --- | --- | --- |
-| `balanced_room_percent`, `aggressive_room_percent` | 10, 20 | 1 to 50 | Acts below this room for new work |
+| `balanced_room_percent`, `aggressive_room_percent` | 10, 20 | 0.5 to 50 | Acts below this room for new work |
 | `balanced_pressure_s`, `aggressive_pressure_s` | 45, 15 | 5 to 3600 | The room has to stay that low for this long |
 | `cooldown_s` | 120 | 10 to 86400 | Pause after stopping something |
 | `stops_per_pass` | 1 | 1 to 10 | Stops before that pause. Each needs a verified release and a new measurement |
+| `protect_recent_s` | 0 | 0 to 86400 | Never stops what was used within this time. Counts on top of `idle_after_s` and of recent use |
 | `plan_lifetime_s` | 300 | 30 to 3600 | How long a plan of the Optimise button can be confirmed |
 | `answer_timeout_s` | 1.5 | 0.2 to 10 | How long a model server may take to report its use |
+| `shadow` | off | on or off | Writes down what it would stop. See below |
 
 A change from the dashboard, the command line or MCP applies at once, is kept in `auto-optimise.json` in the state
 directory, and counts more than the file. `ballast auto show` says where each value comes from, and `ballast auto reset`
 goes back to the file or the default. A value outside its range is refused with the range. `ballast auto mode
 off|balanced|aggressive` is the control itself, which no restart keeps.
+
+**Shadow mode** shows what Auto Optimise would do on your machine before you turn it on: `ballast auto set shadow=on`, or
+the switch under **Advanced**. It stops nothing, also while Auto Optimise is on. Several sets of settings are
+judged side by side on the same measurements: Balanced and Aggressive as you set them, the defaults, and one that acts late (below 3%).
+For each stop it notes the workload, the reason and the free memory, and then looks when that workload was used again: within
+5, 15 or 60 minutes means that the stop would have been a mistake. `ballast auto shadow`, `GET /optimise/shadow` and the MCP tool
+`get_shadow_report` show the result, and each stop is an `event=optimise.shadow` line in the log. The figures are kept in memory: they
+start again with the daemon and after each change of these settings. Workloads whose server reports no figures of its use are
+never stopped, so they do not appear. A request that began since the last reading of a server (up to 15 s) counts as a mistake, though the
+real Auto Optimise asks again right before a stop and would have seen it.
 
 The dashboard shows measured usage, the largest sampled usage in each pool since
 monitoring began and what the ledger still holds. A sampled peak can miss short

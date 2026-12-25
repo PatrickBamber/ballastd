@@ -53,6 +53,9 @@ from ballastd.api.schemas import (
     ReserveRequest,
     ReserveResponse,
     ReusableInstance,
+    ShadowArmView,
+    ShadowResponse,
+    ShadowStopView,
     StatusResponse,
     SwapView,
     UseView,
@@ -557,6 +560,52 @@ class BallastService:
     def change_auto_settings(self, change: AutoSettingsChange) -> AutoSettingsResponse:
         self.runtime.change_auto_settings(change)
         return self.auto_settings()
+
+    def shadow(self) -> ShadowResponse:
+        found = self.runtime.optimiser.shadow
+        if found is None:
+            return ShadowResponse(on=False)
+        now = self.runtime.orchestrator.now_ns()
+        days = found.watched_s / 86400
+        return ShadowResponse(
+            on=True,
+            watched_s=found.watched_s,
+            without_room_s=found.idle_without_room_s,
+            arms=tuple(
+                ShadowArmView(
+                    name=arm.rule.name,
+                    room_percent=arm.rule.settings.percent(arm.rule.mode),
+                    pressure_s=arm.rule.settings.pressure_s(arm.rule.mode),
+                    cooldown_s=arm.rule.settings.cooldown_s,
+                    protect_recent_s=arm.rule.settings.protect_recent_s,
+                    stops=arm.stops,
+                    missed_5_min=arm.missed[300],
+                    missed_15_min=arm.missed[900],
+                    missed_60_min=arm.missed[3600],
+                    pending=arm.pending(now),
+                    missed_per_day=arm.missed[3600] / days if found.watched_s >= 3600 else None,
+                    waited_s=arm.waited_s,
+                    without_room_s=arm.without_room_s,
+                )
+                for arm in found.arms
+            ),
+            recent=tuple(
+                ShadowStopView(
+                    arm=stop.arm,
+                    workload_id=stop.workload_id,
+                    spec_name=stop.spec_name,
+                    ago_s=max(0, now - stop.at_ns) / _NS,
+                    pool=stop.pool,
+                    reason=stop.reason,
+                    room_bytes=stop.room_bytes,
+                    wanted_bytes=stop.wanted_bytes,
+                    frees_bytes=stop.frees_bytes,
+                    idle_s=max(0.0, stop.idle_s),
+                    needed_after_s=stop.needed_after_s,
+                )
+                for stop in found.recent
+            ),
+        )
 
     def optimise_plan(self) -> OptimisePlanResponse:
         """Which idle workloads could be stopped, and what that frees."""

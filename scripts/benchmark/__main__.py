@@ -5,7 +5,18 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from benchmark import adaptive, isolated, journal, live, pressure, protect, report, speed, spikes
+from benchmark import (
+    adaptive,
+    isolated,
+    journal,
+    live,
+    pressure,
+    protect,
+    report,
+    shadow_replay,
+    speed,
+    spikes,
+)
 from benchmark.common import outside
 
 SUITES = [
@@ -51,6 +62,8 @@ def main() -> None:
         adaptive.main(args.out, args.model, quick=args.quick)
     elif args.suite == "protect":
         protect.main(args.out, quick=args.quick)
+    elif args.suite == "shadow":
+        shadow_replay.main(args.out)
     else:
         report.main(args.out)
 

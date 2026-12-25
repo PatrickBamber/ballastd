@@ -855,15 +855,17 @@ def auto() -> None:
 def _human_auto(found: dict[str, Any]) -> str:
     came = {"saved": "changed here", "config": "from ballastd.toml", "default": "default"}
     unit = {"percent": "%", "seconds": " s", "count": ""}
+    switch = {True: "on", False: "off"}
     lines = [f"Auto Optimise: {found['mode']}"]
     if found["problem"]:
         lines.append(f"warning: {found['problem']}")
     for each in found["settings"]:
-        value = f"{each['value']:g}{unit[each['unit']]}"
-        lines.append(
-            f"  {each['name']:<24} {value:>8}  {each['minimum']:g} to {each['maximum']:g}, "
-            f"{came[each['source']]}"
-        )
+        if each["unit"] == "switch":
+            value, allowed = switch[each["value"]], "on or off"
+        else:
+            value = f"{each['value']:g}{unit[each['unit']]}"
+            allowed = f"{each['minimum']:g} to {each['maximum']:g}"
+        lines.append(f"  {each['name']:<24} {value:>8}  {allowed}, {came[each['source']]}")
     return "\n".join(lines)
 
 
@@ -927,6 +929,9 @@ def auto_set(
     values: dict[str, Any] = {}
     for change in changes:
         name, _, text = change.partition("=")
+        if text.lower() in ("on", "off", "true", "false"):
+            values[name] = text.lower() in ("on", "true")
+            continue
         try:
             values[name] = int(text)
         except ValueError:
@@ -973,6 +978,45 @@ def auto_mode(
         as_json, lambda: _auto_call(client, "POST", "/optimise/auto", body, as_json)
     )
     _emit(as_json, done, lambda: f"Auto Optimise: {done['mode']}")
+
+
+def _human_shadow(found: dict[str, Any]) -> str:
+    if not found["on"]:
+        return "Shadow mode is off. Turn it on: ballast auto set shadow=on"
+    hours = found["watched_s"] / 3600
+    lines = [
+        f"Shadow mode: watched for {hours:.1f} h. Nothing was stopped for this.",
+        "                          stops   needed again within        wait",
+        "  arm         acts below  would   5 min  15 min  60 min   it cost",
+    ]
+    lines += [
+        f"  {arm['name']:<12}{arm['room_percent']:>8g}%  {arm['stops']:>5}   "
+        f"{arm['missed_5_min']:>5}  {arm['missed_15_min']:>6}  {arm['missed_60_min']:>6}"
+        f"   {arm['waited_s']:>5.0f} s"
+        for arm in found["arms"]
+    ]
+    for stop in found["recent"][:10]:
+        after = stop["needed_after_s"]
+        then = "not used since" if after is None else f"used again after {after:.0f} s"
+        lines.append(
+            f"  {stop['ago_s'] / 60:.0f} min ago, {stop['arm']}: {stop['spec_name']}. "
+            f"{stop['reason']}; {then}"
+        )
+    return "\n".join(lines)
+
+
+@auto.command("shadow")
+@_connection_options
+@json_option
+def auto_shadow(
+    url: str | None, uds: str | None, token: str | None, timeout: float, as_json: bool
+) -> None:
+    """Show what Auto Optimise would have stopped, and what was needed again soon."""
+    client = _resolve_client("read", url, uds, token, timeout, as_json=as_json)
+    found = _client_errors(
+        as_json, lambda: _auto_call(client, "GET", "/optimise/shadow", None, as_json)
+    )
+    _emit(as_json, found, lambda: _human_shadow(found))
 
 
 # -- run / reserve (held lease or reservation around a command) ------------------------

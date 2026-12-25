@@ -19,6 +19,7 @@ while you use them, and release it afterwards.
 | See who holds memory outside workloads | `list_reservations` |
 | Admission fails for no clear reason, or the host looks unhealthy | `doctor` |
 | See when Auto Optimise acts | `get_auto_optimise_settings` |
+| See what it would have stopped (shadow mode) | `get_shadow_report` |
 | Change that | `set_auto_optimise_settings`, only when the user asks for it |
 | Tear everything down | `drain`, only when the user asks for it |
 

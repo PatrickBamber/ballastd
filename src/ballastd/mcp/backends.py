@@ -81,6 +81,9 @@ class LocalBackend:
     async def auto_settings(self) -> JsonObject:
         return self._service().auto_settings().model_dump(mode="json")
 
+    async def shadow(self) -> JsonObject:
+        return self._service().shadow().model_dump(mode="json")
+
     async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject:
         return self._service().change_auto_settings(change).model_dump(mode="json")
 
@@ -163,6 +166,9 @@ class RemoteBackend:
 
     async def auto_settings(self) -> JsonObject:
         return await self._call("GET", "/optimise/settings")
+
+    async def shadow(self) -> JsonObject:
+        return await self._call("GET", "/optimise/shadow")
 
     async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject:
         body = change.model_dump(exclude_unset=True)

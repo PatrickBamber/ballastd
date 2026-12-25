@@ -10,19 +10,22 @@ const GROUPS = [
     title: "Aggressive",
     names: ["aggressive_room_percent", "aggressive_pressure_s"],
   },
-  { key: "pace", title: "Pace", names: ["cooldown_s", "stops_per_pass"] },
+  { key: "pace", title: "Pace", names: ["cooldown_s", "stops_per_pass", "protect_recent_s"] },
   { key: "checks", title: "Plans and checks", names: ["plan_lifetime_s", "answer_timeout_s"] },
+  { key: "shadow", title: "Try without stopping", names: ["shadow"] },
 ];
 
 const SOURCES = { saved: "Changed", config: "From ballastd.toml", default: "Default" };
 
-const spread = ({ unit, minimum, maximum }) => unit === "seconds" && maximum / minimum > 20;
+const spread = ({ unit, minimum, maximum }) => unit === "seconds" && maximum > 20 * minimum;
+const bend = ({ minimum }) => (minimum > 0 ? 0 : 60);
 
 export function position(setting, value) {
   const { minimum, maximum } = setting;
   const inside = Math.min(maximum, Math.max(minimum, value));
   const share = spread(setting)
-    ? Math.log(inside / minimum) / Math.log(maximum / minimum)
+    ? Math.log((inside + bend(setting)) / (minimum + bend(setting))) /
+      Math.log((maximum + bend(setting)) / (minimum + bend(setting)))
     : (inside - minimum) / (maximum - minimum);
   return Math.round(share * STEPS);
 }
@@ -34,10 +37,16 @@ export function valueAt(setting, place) {
   if (share >= 1) return maximum;
   if (unit === "count") return Math.round(minimum + share * (maximum - minimum));
   if (!spread(setting)) return Number((minimum + share * (maximum - minimum)).toFixed(1));
-  return Number((minimum * (maximum / minimum) ** share).toPrecision(2));
+  const by = bend(setting);
+  return Number(((minimum + by) * ((maximum + by) / (minimum + by)) ** share - by).toPrecision(2));
 }
 
+const parsed = ({ unit }, text) => (unit === "switch" ? text === "true" : Number(text));
+
+export const same = (setting, text) => parsed(setting, text) === setting.value;
+
 export function problemOf(setting, text) {
+  if (setting.unit === "switch") return null;
   const { minimum, maximum, unit } = setting;
   const value = Number(text);
   const whole = unit === "count";
@@ -60,7 +69,7 @@ export function pending(settings, draft) {
     const text = draft[setting.name];
     if (text === undefined) continue;
     if (problemOf(setting, text)) wrong = true;
-    else if (Number(text) !== setting.value) changes[setting.name] = Number(text);
+    else if (!same(setting, text)) changes[setting.name] = parsed(setting, text);
   }
   return { changes, wrong, any: wrong || Object.keys(changes).length > 0 };
 }
@@ -99,7 +108,93 @@ const shortLabel = (label) => {
   return words.charAt(0).toUpperCase() + words.slice(1);
 };
 
+function toggle(setting, text, locked) {
+  const { name, label, help, source } = setting;
+  const on = text === undefined ? setting.value : text === "true";
+  const dirty = on !== setting.value;
+  return h(
+    "div",
+    { class: "tune", "data-key": name },
+    h(
+      "div",
+      { class: "tune-head" },
+      h(
+        "label",
+        { class: "tune-switch" },
+        h("input", {
+          type: "checkbox",
+          role: "switch",
+          checked: on,
+          "data-tune": name,
+          "aria-describedby": `tune-${name}-help`,
+          disabled: locked,
+        }),
+        label,
+      ),
+      h(
+        "span",
+        { class: "tag", "data-source": dirty ? "draft" : source },
+        dirty ? "Not saved" : SOURCES[source],
+      ),
+    ),
+    h("p", { id: `tune-${name}-help`, class: "soft" }, help),
+  );
+}
+
+const ARMS = {
+  balanced: "Balanced, as set",
+  aggressive: "Aggressive, as set",
+  careful: "Careful",
+  default: "Balanced, defaults",
+};
+
+function armView(arm) {
+  const missed = `Needed again within an hour: ${arm.missed_60_min}`;
+  const sooner = `(5 min: ${arm.missed_5_min}, 15 min: ${arm.missed_15_min})`;
+  return h(
+    "li",
+    { "data-key": arm.name, "data-missed": String(arm.missed_60_min > 0) },
+    h("strong", null, ARMS[arm.name] ?? arm.name),
+    h("span", { class: "soft" }, `Below ${Number(arm.room_percent.toFixed(1))}% for ${arm.pressure_s} s`),
+    h("span", { class: "shadow-count" }, `Would have stopped: ${arm.stops}`),
+    h("span", { class: "shadow-missed" }, arm.stops ? `${missed} ${sooner}` : "Nothing to miss"),
+  );
+}
+
+function stopView(stop) {
+  const after = stop.needed_after_s;
+  const time = after == null ? null : (readable(after) ?? `${Math.round(after)} s`);
+  return h(
+    "li",
+    null,
+    h("strong", null, stop.spec_name),
+    ` ${ARMS[stop.arm] ?? stop.arm}. ${stop.reason}. `,
+    time ? `Used again after ${time}.` : "Not used since.",
+  );
+}
+
+export function shadowView(shadow) {
+  if (!shadow?.on) return null;
+  const minutes = Math.floor(shadow.watched_s / 60);
+  const time = minutes < 60 ? `${minutes} min` : `${(minutes / 60).toFixed(1)} h`;
+  return h(
+    "div",
+    { class: "shadow", "data-key": "shadow-report" },
+    h("p", { class: "soft" }, `Watched for ${time}. Nothing was stopped for this.`),
+    h("ul", { class: "shadow-arms" }, shadow.arms.map(armView)),
+    shadow.recent.length
+      ? h(
+          "details",
+          { class: "shadow-stops", "data-key": "shadow-stops" },
+          h("summary", null, "What it would have stopped"),
+          h("ol", null, shadow.recent.slice(0, 10).map(stopView)),
+        )
+      : null,
+  );
+}
+
 function row(setting, text, locked) {
+  if (setting.unit === "switch") return toggle(setting, text, locked);
   const { name, label, help, unit, minimum, maximum, source, fallback } = setting;
   const value = text ?? String(setting.value);
   const problem = problemOf(setting, value);
@@ -165,7 +260,7 @@ function row(setting, text, locked) {
   );
 }
 
-export function tuningView(found, draft, { locked, lockedText, rooms }) {
+export function tuningView(found, draft, { locked, lockedText, rooms, shadow }) {
   if (!found) return [h("p", { class: "soft", "data-key": "loading" }, "Loading…")];
   const { settings, problem } = found;
   const { any, wrong, changes } = pending(settings, draft);
@@ -183,7 +278,7 @@ export function tuningView(found, draft, { locked, lockedText, rooms }) {
     h(
       "div",
       { class: "tune-groups", "data-key": "groups" },
-      GROUPS.map((group) =>
+      GROUPS.filter(({ names }) => settings.some(({ name }) => names.includes(name))).map((group) =>
         h(
           "fieldset",
           { "data-key": group.key, "data-group": group.key },
@@ -193,6 +288,7 @@ export function tuningView(found, draft, { locked, lockedText, rooms }) {
             const setting = settings.find((each) => each.name === name);
             return setting ? row(setting, draft[name], locked) : null;
           }),
+          group.key === "shadow" ? shadowView(shadow) : null,
         ),
       ),
     ),
