@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -66,6 +67,7 @@ __all__ = [
     "Connection",
     "Role",
     "client_host",
+    "local_url",
     "resolve_connection",
     "resolve_installed",
     "role_token_vars",
@@ -81,6 +83,7 @@ ENV_FILENAME = "ballastd.env"
 #: Client-side token variables, in precedence order.
 CLIENT_TOKEN_ENV = ("BALLAST_TOKEN", "BALLASTD_TOKEN")
 _ENDPOINT_ENV = ("BALLAST_UDS", "BALLAST_URL")
+_REFERENCE = re.compile(r"\$\{[^{}]*\}")
 _READ_VAR = "BALLASTD_READ_TOKEN"
 _MUTATE_VAR = "BALLASTD_MUTATE_TOKEN"
 
@@ -133,8 +136,11 @@ class Connection:
 
 
 def _first_token(value: str | None) -> str | None:
-    """First non-empty entry of a (possibly comma-separated) token variable."""
-    if not value:
+    """First non-empty entry of a (possibly comma-separated) token variable.
+
+    ``${NAME}`` is no token: an MCP client that expands no variables passes it on as it is.
+    """
+    if not value or _REFERENCE.fullmatch(value.strip()):
         return None
     for part in value.split(","):
         if part.strip():
@@ -161,6 +167,14 @@ def _config_endpoint(path: Path, warn: Callable[[str], None]) -> str | None:
         warn(f"ignoring {exc}")
         return None
     return f"http://{client_host(api.host)}:{api.port}"
+
+
+def local_url(
+    environ: Mapping[str, str] | None = None, warn: Callable[[str], None] = lambda _: None
+) -> str:
+    """The address of this machine's own daemon, whatever the environment names."""
+    config = user_config_dir(environ=environ) / CONFIG_FILENAME
+    return _config_endpoint(config, warn) or DEFAULT_URL
 
 
 def _env_file_tokens(path: Path, warn: Callable[[str], None]) -> dict[str, str]:
