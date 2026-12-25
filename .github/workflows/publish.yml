@@ -1,0 +1,100 @@
+name: Publish
+
+# Uploads a published GitHub release to PyPI, after approval in the environment `pypi`.
+# Started by hand it only builds and checks. See RELEASING.md.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The released commit is on main
+        if: github.event_name == 'release'
+        run: git merge-base --is-ancestor HEAD origin/main
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.12"
+          enable-cache: false
+
+      - name: Build
+        run: >-
+          uv build --out-dir dist
+          --build-constraints .github/release/requirements.txt --require-hashes
+
+      # Before anything else is installed or run, so that no check can change what is published.
+      - name: Keep the files
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Metadata and README as PyPI reads them
+        run: |
+          uv venv --quiet "$RUNNER_TEMP/twine"
+          uv pip install --quiet --python "$RUNNER_TEMP/twine" --only-binary :all: \
+            --require-hashes -r .github/release/requirements.txt
+          "$RUNNER_TEMP/twine/bin/twine" check --strict dist/*.whl dist/*.tar.gz
+
+      - name: Contents, licence files, clean install
+        run: uv run --no-project python scripts/check_release_package.py --dist dist
+
+      - name: The tag matches the version, and the README names PyPI
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: uv run --no-project python scripts/check_release_package.py --tag "$TAG"
+
+  publish:
+    name: Publish to PyPI
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/ballastd/
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Get the checked files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: dist
+          merge-multiple: true
+
+      - name: Upload with Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          attestations: true
+          print-hash: true

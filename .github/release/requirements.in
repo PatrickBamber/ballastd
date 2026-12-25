@@ -1,0 +1,3 @@
+# What the publish workflow builds and checks with. Runtime dependencies are in pyproject.toml.
+hatchling
+twine
