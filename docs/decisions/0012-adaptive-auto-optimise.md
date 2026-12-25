@@ -4,9 +4,11 @@ Status: decided by a trial, December 2026: **no adaptive mode**. The rules below
 
 ## Outcome
 
-Fixed settings, tuned once, beat the controller by 9.7%, the learner by 22.8%, and all five proposals of the language model
-([the run](../benchmarks/2026-12-25-adaptive-trial.md)). By the rules nothing further is built: no adaptive mode, no
-telemetry, no advisor. The settings under Advanced are the answer for whoever wants to tune.
+Nothing that adapts itself beat fixed settings that were tuned once. The controller cost 11% more and the learner 29% more. Started
+from the tuned settings themselves, the controller cost 6% more and the learner the same. None of the five proposals of the
+language model beat even the defaults ([second run](../benchmarks/2026-12-25-adaptive-trial-2.md); the
+[first one](../benchmarks/2026-12-25-adaptive-trial.md) had faults that a review found, and the same outcome). By the rules nothing
+further is built: no adaptive mode, no telemetry, no advisor. The settings under Advanced are the answer for whoever wants to tune.
 
 Two things could reopen this: figures of real days that contradict the simulated ones, or a controller that beats tuned settings
 by these rules. The harness stays for that. Whether the defaults should move towards the tuned settings is a separate question, to be
@@ -47,7 +49,7 @@ All arms see the same simulated days, on the same machine ([the harness](../../s
 | `off`, `balanced`, `aggressive` | What ballastd has |
 | `tuned` | The best of 72 fixed settings, chosen on days that are not scored |
 | `controller` | Balanced, but a stop that was regretted halves the share below which it acts, and a shortage adds two points |
-| `learner` | Twelve counters per workload for the length of its pauses, which fade. It stops what is least likely to be missed |
+| `learner` | Twelve counters per workload for the length of its pauses, which fade. It stops what is least likely to be missed. It starts from the figures of Aggressive |
 | `advisor` | A local language model reads totals of days with the defaults and proposes fixed settings, five times. The best proposal is adopted only if it beats the defaults on days of its own. It is never in the loop |
 
 A stop is *regretted* if the workload is needed again within 30 minutes. The score is the time people and
