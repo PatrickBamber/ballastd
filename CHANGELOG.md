@@ -33,16 +33,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [0.6.0] - 2026-12-24
 
 Memory that manages itself if you let it, advice from what vLLM really uses, and a demo with three machines. It includes
-0.5.3, which had no release of its own. Everything since 0.4.0 in one text: [release notes](docs/release-notes/v0.6.0.md).
-
-### Upgrading from 0.5.3
-
-- Links, tokens and the configuration stay as they are.
-- Update the machine whose dashboard you use first. An older dashboard cannot offer a 0.6.0 machine under "Where should it
-  run?" while that one has a start warning.
-- Names given to linked machines before 0.6.0 count as not chosen by you, so the next share-back from there can change them.
-- The state database moves to schema 6 at the first start. An older daemon cannot open it afterwards, and cannot read links
-  that were paired by hand with 0.6.0. Keep a copy of the state and links directories if you may want to go back.
+0.5.3. The first public release: [release notes](docs/release-notes/v0.6.0.md). The versions below it were steps on the
+way, and are kept here as history only.
 
 ### Added
 
@@ -82,14 +74,7 @@ Memory that manages itself if you let it, advice from what vLLM really uses, and
 ## [0.5.3] - not released
 
 Every linked machine can see all the others, memory figures that explain themselves, and suggestions you can act on.
-0.4.1, 0.5.0 and 0.5.2 were steps on the way without a release of their own. Its changes are part of 0.6.0.
-
-### Upgrading from 0.5.2
-
-- Links, tokens and the configuration stay as they are. One-way links become two-way with one confirmation, once
-  both machines run 0.5.3.
-- The state database moves to schema 5 at the first start. A daemon before 0.5.3 cannot open it afterwards, so keep a
-  copy of the state directory if you may want to go back.
+Its changes are part of 0.6.0.
 
 ### Added
 
@@ -132,7 +117,7 @@ Every linked machine can see all the others, memory figures that explain themsel
 ## [0.5.2] - not released
 
 Several machines in one dashboard, a daemon that comes back by itself, and sign-in from the tray. It includes
-everything since 0.4.0; 0.4.1 and 0.5.0 were steps on the way without a release of their own.
+everything since 0.4.0.
 
 ### Added
 
@@ -185,14 +170,6 @@ everything since 0.4.0; 0.4.1 and 0.5.0 were steps on the way without a release 
 
 A tray icon, a new dashboard with the details of each workload, and `ballast optimise`, which frees
 the memory of idle workloads after you agree.
-
-### Upgrading from 0.3.0
-
-- The configuration, the state and the tokens stay as they are. Install the new version and restart the
-  daemon; on Linux running workloads are kept.
-- Update the daemon before the tray: the tray does not ask a daemon of 0.3.0 to drain, and that one does
-  not say which workloads are idle.
-- Optimise and live figures need `[workloads.metrics]` below a vLLM workload. Without it nothing changes.
 
 ### Added
 
@@ -281,20 +258,6 @@ the memory of idle workloads after you agree.
 ballastd now runs workloads on macOS and Windows as well as Linux, and has a web GUI
 and agent plugins.
 
-### Upgrading from 0.2.0
-
-- **Run `ballast service install` once after the upgrade**, before you ever use
-  `ballast service uninstall --drain`. Give it the same `--scope`, `--config`, `--host`
-  and `--port` as when you installed the service: of the old options only the token file
-  is kept. It restarts the daemon. A daemon of 0.2.0 that is
-  still running can't confirm that it is the installed one, so the drain is refused and
-  nothing is uninstalled.
-- **If you use `serve --uds PATH`, delete the old socket file once**, with the daemon
-  stopped. 0.2.0 left it behind at every stop, and `serve` now refuses to start over a
-  socket that it can't prove to be its own.
-- The lowest accepted versions of FastAPI, Starlette and Click are higher (see Security).
-  An installer takes care of that by itself.
-
 ### Known limits
 
 - **Microsoft Store Python (Windows)**: ballastd refuses to run workloads on it; use a
@@ -325,8 +288,7 @@ and agent plugins.
   of running without tokens.
 - `ballast serve --uds PATH` records in `PATH.lock` which socket it made, and after a crash
   replaces only that one, now also on macOS. SIGTERM removes the socket, as it always should
-  have. `serve` refuses to start over any other socket: 0.2.0 left its own behind at every
-  stop, so **after updating from 0.2.0 delete that file once**, with the daemon stopped.
+  have. `serve` refuses to start over any other socket.
 - `ballast mcp --token-env NAME` with an explicit endpoint no longer sends the token of
   another variable such as `BALLASTD_TOKEN` if `NAME` is a variable of your own and is empty.
   `ballast mcp --no-token` sends none at all; `ballast mcp config --no-token` now writes it.
