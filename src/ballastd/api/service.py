@@ -64,7 +64,7 @@ from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
 from ballastd.masking import masked
 from ballastd.metrics import kv_cache_reservation, vllm_max_requests
-from ballastd.orchestrator import EvictionPlan, UnknownSpec, WorkloadBusy
+from ballastd.orchestrator import EvictionPlan, RecentlyEvicted, UnknownSpec, WorkloadBusy
 from ballastd.orchestrator.advice import (
     AdvisedPool,
     AdvisedWorkload,
@@ -434,6 +434,7 @@ class BallastService:
                     outcome=e.outcome,
                     reason=e.reason,
                     age_s=max(0, orch.now_ns() - e.at_ns) / _NS,
+                    retry_after_s=self._retry_after(name),
                 )
                 for name, e in sorted(orch.endings.items())
             ),
@@ -587,6 +588,11 @@ class BallastService:
                 )
         return None
 
+    def _retry_after(self, spec_name: str) -> float | None:
+        orch = self.runtime.orchestrator
+        evicted = orch.cooling(spec_name)
+        return None if evicted is None else evicted.retry_after_s(orch.now_ns())
+
     async def plan(self, workload: str) -> PlanResponse:
         """Dry run. Takes a fresh observation (no workload or lease changes)."""
         orch = self.runtime.orchestrator
@@ -608,7 +614,12 @@ class BallastService:
             blockers.append(f"thrash guard would refuse admission: {psi.reason}")
         if observation_error is not None:
             blockers.append(f"fresh observation failed: {observation_error}")
+        evicted = orch.cooling(workload) if view.feasible and view.needs_eviction else None
+        refusal = None if evicted is None else RecentlyEvicted(evicted, view.victims, orch.now_ns())
+        if refusal is not None:
+            blockers.append(str(refusal))
         update: dict[str, Any] = {
+            "retry_after_s": None if refusal is None else refusal.retry_after_s,
             "startup_warning": orch.startup_warning(spec, view.victims),
             "thrashing": psi.thrashing,
             "thrash_reason": psi.reason,

@@ -377,7 +377,10 @@ class DaemonRuntime:
                 policies=policies,
                 guard=components.guard,
                 attributor=components.attributor,
-                config=OrchestratorConfig(admission_timeout_s=cfg.daemon.admission_timeout_s),
+                config=OrchestratorConfig(
+                    admission_timeout_s=cfg.daemon.admission_timeout_s,
+                    eviction_cooldown_s=cfg.daemon.eviction_cooldown_s,
+                ),
                 migration=self.migration,
             )
         except BaseException:
