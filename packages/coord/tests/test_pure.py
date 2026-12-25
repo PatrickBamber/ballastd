@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -184,8 +184,30 @@ def test_the_limiter_of_macos_reads_and_reckons() -> None:
     assert macos.share(0.1, used_s=0.0, ran_s=0.01) == pytest.approx(0.1)
 
 
+class Simulated:
+    """A clock that only moves when somebody waits, and a job that ends at a set time."""
+
+    pid = 7
+
+    def __init__(self, lasts: float) -> None:
+        self.now, self.lasts = 0.0, lasts
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    def wait(self, timeout: float) -> int:
+        self.now += timeout
+        if self.now < self.lasts:
+            raise subprocess.TimeoutExpired("job", timeout)
+        return 0
+
+
 def limited(monkeypatch: pytest.MonkeyPatch, per_look: float, lasts: float) -> list[object]:
     """What a limiter of half a processor does with a job that uses so much between two looks."""
+    job = Simulated(lasts)
     did: list[object] = []
     used = iter(each * per_look for each in range(1000))
 
@@ -195,8 +217,8 @@ def limited(monkeypatch: pytest.MonkeyPatch, per_look: float, lasts: float) -> l
 
     monkeypatch.setattr("os.cpu_count", lambda: 8)
     monkeypatch.setattr(macos.DutyCycle, "_send", staticmethod(lambda _, sent: did.append(sent)))
-    with subprocess.Popen(["/bin/sleep", str(lasts)]) as process:  # noqa: S603
-        assert macos.DutyCycle(0.5, look).watch(process) == 0
+    monkeypatch.setattr(macos, "time", job)
+    assert macos.DutyCycle(0.5, look).watch(cast("subprocess.Popen[bytes]", job)) == 0
     return did
 
 
@@ -214,8 +236,9 @@ def test_the_limiter_pauses_a_busy_job_and_looks_while_it_is_paused(
 
 def test_the_limiter_leaves_an_idle_job_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     did = limited(monkeypatch, 0.0, 1.8)
+    assert did.count(signal.SIGSTOP) == did.count(signal.SIGCONT) > 0
     assert did[-2:] == ["look", "look"]
-    assert did.count(signal.SIGSTOP) == did.count(signal.SIGCONT)
+    assert signal.SIGSTOP not in did[did.index("look", 1) + 1 :]
 
 
 def test_a_limit_never_pauses_ballast_reserve(
