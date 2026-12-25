@@ -51,8 +51,8 @@ longest_s = 900
 allowed = false
 
 [macos]
-# How batch jobs give way: "background" (efficiency cores only), "utility" or "nice".
-batch = "background"
+# How batch jobs give way: "utility", "background" (efficiency cores only, much slower) or "nice".
+batch = "utility"
 """
 
 
@@ -69,7 +69,7 @@ class Config:
     headroom_bytes: int = 2 * 2**30
     longest_wait_s: float = 900.0
     limits_allowed: bool = False
-    macos_batch: str = "background"
+    macos_batch: str = "utility"
 
 
 def size(text: str) -> int:
@@ -135,7 +135,7 @@ def parse(text: str) -> Config:
     headroom = _table(data, "memory", frozenset({"headroom"})).get("headroom", "2G")
     longest = _table(data, "wait", frozenset({"longest_s"})).get("longest_s", 900)
     allowed = _table(data, "limits", frozenset({"allowed"})).get("allowed", False)
-    batch = _table(data, "macos", frozenset({"batch"})).get("batch", "background")
+    batch = _table(data, "macos", frozenset({"batch"})).get("batch", "utility")
     if batch not in MACOS_BATCH:
         raise ConfigError(f"[macos] batch has to be one of {', '.join(MACOS_BATCH)}")
     if not isinstance(headroom, str):

@@ -69,11 +69,16 @@ Each platform is one class behind the same interface (`ballastd_coord/platforms`
 | | Priority | Limits | Memory |
 | --- | --- | --- | --- |
 | `linux-cgroup`: a systemd user session | Weight of a scope, and `nice` | A quota | `MemAvailable` |
-| `macos-qos` | Background QoS (`PRIO_DARWIN_BG`), or the utility clamp of `taskpolicy`, and `nice` | Pausing the process group for part of the time | `vm_stat`, and the pressure of the kernel |
+| `macos-qos` | The utility clamp of `taskpolicy`, or background QoS (`PRIO_DARWIN_BG`), and `nice` | Pausing the process group for part of the time | `vm_stat`, and the pressure of the kernel |
 | `fallback-nice` | `nice` | Refused, with the reason | `MemAvailable` |
 
-On macOS a process puts itself in the background and then becomes the command, so all it starts inherits that. No permission is
+On macOS a process sets its own level and then becomes the command, so all it starts inherits that. No permission is
 needed. The percentage of free memory that the kernel gives also counts memory in active use, so it is only an upper bound.
+
+Batch jobs on macOS get `utility` by default. On a MacBook Pro (M2 Pro), next to 24 busy processes, the slowest 5% of answers of another task
+took 7.0 ms with it, 5.8 ms with `background` and 36.4 ms with neither. A batch job did 82% of its work with `utility`, and 11% with
+`background`. The rule fixed before that trial was: the most batch work among the levels within 1.25 times the best delay.
+`utility` is at 1.22 times. `background` stays a setting, for who wants the least disturbance.
 
 A weight counts only among the scopes of the same user. It does not reach containers and services of the
 system. Windows is left out until its job weights were measured.
