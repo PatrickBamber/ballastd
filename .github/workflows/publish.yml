@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build and check
+    name: Build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -37,6 +37,7 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.14.0"
+          checksum: "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
           python-version: "3.12"
           enable-cache: false
 
@@ -45,7 +46,6 @@ jobs:
           uv build --out-dir dist
           --build-constraints .github/release/requirements.txt --require-hashes
 
-      # Before anything else is installed or run, so that no check can change what is published.
       - name: Keep the files
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -55,7 +55,42 @@ jobs:
             dist/*.whl
             dist/*.tar.gz
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
+
+  # A job of its own, as it installs and runs what the build did not need. It cannot change the
+  # files that are published.
+  check:
+    name: Check
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          checksum: "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
+          python-version: "3.12"
+          enable-cache: false
+
+      - name: Get the built files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: dist
+          merge-multiple: true
+
+      - name: The tag matches the version, and the texts name PyPI
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: uv run --no-project python scripts/check_release_package.py --tag "$TAG"
 
       - name: Metadata and README as PyPI reads them
         run: |
@@ -67,16 +102,10 @@ jobs:
       - name: Contents, licence files, clean install
         run: uv run --no-project python scripts/check_release_package.py --dist dist
 
-      - name: The tag matches the version, and the README names PyPI
-        if: github.event_name == 'release'
-        env:
-          TAG: ${{ github.event.release.tag_name }}
-        run: uv run --no-project python scripts/check_release_package.py --tag "$TAG"
-
   publish:
     name: Publish to PyPI
     if: github.event_name == 'release'
-    needs: build
+    needs: [build, check]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
@@ -86,7 +115,7 @@ jobs:
       id-token: write
 
     steps:
-      - name: Get the checked files
+      - name: Get the built files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build.outputs.artifact-id }}

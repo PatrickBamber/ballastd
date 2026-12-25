@@ -33,15 +33,16 @@ uploads by hand.
 
 1. Tag the merged commit on `main` as `v` and the version, and publish a GitHub release for that tag.
    For the first release for PyPI, have the approval below follow soon, as the README already names PyPI.
-2. The workflow builds the wheel and the sdist and checks them: tag and version, metadata, README, licence files,
+2. The workflow builds the wheel and the sdist, and checks them in a job of its own: tag and version, metadata, README, licence files,
    contents, and an installation in a clean environment.
-3. It then waits for approval in the environment `pypi`. Look at the result of **Build and check** first.
-   Approve to upload. Reject, and nothing reaches PyPI.
+3. It then waits for approval in the environment `pypi`. Look at the results of **Build** and **Check** first,
+   and that the commit of the run is the one on `main` that you tagged. Approve to upload. Reject, and nothing reaches PyPI.
 4. Check it from a clean machine: `uvx --refresh --from ballastd ballast --version`. The page on PyPI
    shows the attestations next to each file.
 
 A version on PyPI cannot be replaced. If something is wrong, yank it there and release a new version.
-If the workflow failed before the upload, fix the cause, and run it again or release a new version.
+If the workflow failed before the upload for a passing reason, run the failed jobs again. That uses the same commit, so
+a fix in the repository needs a new version.
 
 ## Dry run
 
@@ -50,14 +51,15 @@ anything but a tag `v*`.
 
 ```sh
 gh workflow run publish.yml --ref main
+sleep 10
 gh run watch "$(gh run list --workflow publish.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
 ```
 
-GitHub offers this only once `publish.yml` is on `main`. In the result, **Build and check** is green, **Publish to PyPI** is
+GitHub offers this only once `publish.yml` is on `main`. In the result, **Build** and **Check** are green, **Publish to PyPI** is
 skipped, and the artifact `dist` holds one wheel and one sdist.
 
 ## The tools of the build
 
-Actions are pinned to full commit IDs. The build backend and `twine` are pinned with hashes in
-`.github/release/requirements.txt`. Dependabot proposes updates of both. To renew the file by hand, run
+Actions are pinned to full commit IDs, and `uv` to a version and its checksum in `publish.yml` (renew both by hand). The build backend and `twine` are pinned with hashes in
+`.github/release/requirements.txt`. Dependabot proposes updates of the actions and of this file. To renew the file by hand, run
 the command in its first lines.

@@ -80,7 +80,11 @@ _FORBIDDEN_NAMES = re.compile(
 )
 PYPI_INSTALL = 'uv tool install "ballastd[links]"'
 _INSTALL_TEXTS = ("README.md", "docs/SETUP.md", "llms.txt")
-_NOT_ON_PYPI = re.compile(r"(\bnot|n[\'\u2019]t)\s+(yet\s+)?on\s+PyPI", re.IGNORECASE)
+_NOT_ON_PYPI = re.compile(
+    r"(\bnot|\bnothing|n[\'\u2019]t)\b[\s*_>]+(?:[\w*_]+[\s*_>]+){0,3}(?:on|from)[\s*_>]+PyPI",
+    re.IGNORECASE,
+)
+_INSTALLS = re.compile(r"uv tool install \"ballastd(\[[a-z,]+\])?\"")
 _MARKDOWN_LINK = re.compile(r"\]\(\s*<?([^)\s>]+)")
 
 
@@ -282,6 +286,15 @@ def single_artifact(directory: Path, pattern: str) -> Path:
     return found[0]
 
 
+def check_bytes(files: Mapping[str, bytes], root: Path, label: str) -> list[str]:
+    """Every file that comes from the repository must be the one in it."""
+    return [
+        f"{label}: {name} differs from the repository"
+        for name, data in sorted(files.items())
+        if (root / name).is_file() and (root / name).read_bytes() != data
+    ]
+
+
 def check_tag(tag: str, version: str, texts: Mapping[str, str]) -> list[str]:
     """Check that a release for PyPI is tagged with its version and its texts name PyPI."""
     problems = []
@@ -289,6 +302,11 @@ def check_tag(tag: str, version: str, texts: Mapping[str, str]) -> list[str]:
         problems.append(f"tag: {tag!r} is not 'v{version}'")
     if PYPI_INSTALL not in texts["README.md"]:
         problems.append(f"README.md: {PYPI_INSTALL} is missing")
+    problems += [
+        f"{name}: does not install it from PyPI"
+        for name, text in texts.items()
+        if not _INSTALLS.search(text)
+    ]
     problems += [
         f"{name}: says that ballastd is not on PyPI"
         for name, text in texts.items()
@@ -312,6 +330,10 @@ def check_release(out_dir: Path, work: Path, *, build: bool = True) -> list[str]
     print(f"built {sdist.name} ({len(sdist_files)} files, {sdist.stat().st_size} bytes)")
     problems = check_wheel(wheel_files, project, package_files)
     problems += check_sdist(sdist_files, project, tracked)
+    problems += check_bytes(wheel_files, REPO_ROOT / "src", "wheel")
+    problems += check_bytes(sdist_files, REPO_ROOT, "sdist")
+    others = {path.name for path in out_dir.iterdir()} - {wheel.name, sdist.name, ".gitignore"}
+    problems += [f"{name}: neither the wheel nor the sdist" for name in sorted(others)]
     print("clean environment, wheel only:")
     return problems + check_install(wheel, project["version"], work)
 
