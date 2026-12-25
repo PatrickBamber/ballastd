@@ -180,6 +180,7 @@ def test_every_rule_names_a_known_group() -> None:
         "speed_ab",
         "adaptive",
         "protect",
+        "trial",
     }
     assert {rule["metric"].split(".")[0] for rule in rules} <= groups
 
