@@ -60,9 +60,14 @@ def _listed() -> list[tuple[str, str]]:
         entry = first
         while entry:
             item = entry.contents
-            if item.address and item.flags & _IFF_UP and not item.flags & _IFF_LOOPBACK:
-                raw = ctypes.string_at(item.address, 8)
-                if _family(raw) == socket.AF_INET:
+            if (
+                item.name
+                and item.address
+                and item.flags & _IFF_UP
+                and not item.flags & _IFF_LOOPBACK
+            ):
+                if _family(ctypes.string_at(item.address, 2)) == socket.AF_INET:
+                    raw = ctypes.string_at(item.address, 8)
                     found.append((item.name.decode(errors="replace"), socket.inet_ntoa(raw[4:])))
             entry = item.next
     finally:
