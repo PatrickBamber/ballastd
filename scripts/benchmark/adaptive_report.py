@@ -16,7 +16,14 @@ DAYS: Final = 3
 OOM_COST_S: Final = 600.0
 SCENARIOS: Final = ("agents", "rotation", "batch", "growth", "shift")
 FIXED: Final = ("off", "balanced", "aggressive", "tuned")
-ADAPTIVE: Final = ("controller", "learner", "advisor")
+ADAPTIVE: Final = (
+    "controller",
+    "learner",
+    "advisor",
+    "learner-balanced",
+    "controller-tuned",
+    "learner-tuned",
+)
 
 
 def mean_cost(rows: Iterable[dict[str, Any]]) -> float:
@@ -88,6 +95,14 @@ def typed(rows: Iterable[dict[str, str]]) -> list[dict[str, Any]]:
     ]
 
 
+def cheapest(means: dict[str, Any], oom_s: float) -> str:
+    """The best fixed arm if a kill counts ``oom_s`` seconds."""
+    return min(
+        (name for name in FIXED if name in means),
+        key=lambda name: means[name]["waited_s"] + oom_s * means[name]["ooms"],
+    )
+
+
 def summarise(raw: Path) -> dict[str, Any]:
     """The public figures. The best fixed arm is chosen on the scored days themselves, which
     favours the fixed arms."""
@@ -95,7 +110,7 @@ def summarise(raw: Path) -> dict[str, Any]:
     means = summary(rows)
     advice = json.loads((raw / "adaptive_advice.json").read_text())
     tuned = json.loads((raw / "adaptive_tuning.json").read_text())
-    best = min((name for name in FIXED if name in means), key=lambda name: means[name]["cost_s"])
+    best = cheapest(means, OOM_COST_S)
     rivals: dict[str, str] = {name: best for name in ADAPTIVE if name in means}
     if "learner" in rivals and means["controller"]["cost_s"] < means[best]["cost_s"]:
         rivals["learner"] = "controller"
@@ -107,7 +122,7 @@ def summarise(raw: Path) -> dict[str, Any]:
                 "cost_s_per_day": round(m["cost_s"]),
                 "cost_sd_of_seeds": round(m["cost_sd"]),
                 "waited_s_per_day": round(m["waited_s"]),
-                "wait_p95_s": round(m["wait_p95_s"]),
+                "mean_of_p95_waits_s": round(m["wait_p95_s"]),
                 "evictions_per_day": round(m["evicted"], 2),
                 "stops_per_day": round(m["stops"], 2),
                 "regretted_per_day": round(m["regretted"], 2),
@@ -139,7 +154,7 @@ def summarise(raw: Path) -> dict[str, Any]:
             "state_bytes_max": round(max(r["state_bytes"] for r in rows if r["policy"] == name)),
             **{
                 f"ratio_if_oom_{seconds}_s": round(
-                    compare(rows, name, other, float(seconds))["ratio"], 3
+                    compare(rows, name, cheapest(means, seconds), float(seconds))["ratio"], 3
                 )
                 for seconds in (0, 1800, 3600)
             },

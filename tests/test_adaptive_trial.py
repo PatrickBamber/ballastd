@@ -22,7 +22,8 @@ class RealMachine(Machine):
     def __init__(self, days: adaptive.Days, settings: AutoSettings, mode: AutoMode) -> None:
         super().__init__(days, make_policy("off"))
         self.policy.settings = settings
-        self.now = 0
+        self.now: float = 0
+        self.tick = 0
         self.outside = 0.0
         self.loop = asyncio.new_event_loop()
         host = SimpleNamespace(
@@ -30,7 +31,7 @@ class RealMachine(Machine):
             last_sweep_error=None,
             store=None,
             sweep_age_s=lambda: 0.0,
-            now_ns=lambda: self.now * _NS,
+            now_ns=lambda: round(self.now * _NS),
             status=self._status,
         )
         machine = self
@@ -39,14 +40,14 @@ class RealMachine(Machine):
             def _options(self) -> tuple[list[Candidate], list[Kept]]:
                 return [
                     Candidate(o.name, o.name, 0, o.idle_s, {"uma": round(o.gib * GIB)})
-                    for o in machine.options(machine.now)
+                    for o in machine.options(machine.tick)
                 ], []
 
             async def _stop(self, candidate: Candidate, plan_id: str, *, guard: Any = None) -> Any:
                 if not guard():
                     return _Stop(candidate, skipped=("busy", ""))
-                machine._unload(candidate.workload_id, machine.now)
-                machine.out.log.append((machine.now, candidate.workload_id))
+                machine.now += machine._unload(candidate.workload_id, machine.tick)
+                machine.out.log.append((machine.tick, candidate.workload_id))
                 return _Stop(candidate, asyncio.create_task(asyncio.sleep(0, True)))
 
         self.real = Real(cast(Any, host), {}, idle_after_s=900.0, settings=settings)
@@ -64,12 +65,13 @@ class RealMachine(Machine):
             inflight=0,
             stopping=0,
             reserving=0,
-            starting={"uma": ("x",) if self.now < self.settling_until else ()},
+            starting={"uma": ("x",) if self.settling(self.tick) else ()},
             headroom={"uma": pool},
         )
 
     def _optimise(self, now: int, outside: float) -> None:
-        self.now, self.outside = now, outside
+        self.now = self.tick = now
+        self.outside = outside
         self.real.sample_pressure()
         if self.real._pressure:
             self.loop.run_until_complete(self.real.automatic())
@@ -147,6 +149,7 @@ _GOOD = (
         (_GOOD.replace("cooldown_s", "command"), False),
         ("I would not change anything.", False),
         ("{broken}", False),
+        (f"{_GOOD} or {_GOOD}", False),
     ],
 )
 def test_only_complete_settings_in_their_ranges_are_taken_from_the_advisor(

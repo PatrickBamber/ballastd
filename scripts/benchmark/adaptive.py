@@ -38,7 +38,8 @@ REGRET_S: Final = 1800
 LONGEST_WAIT_S: Final = 600.0
 TUNING_SEEDS: Final = range(1000, 1008)
 CHECK_SEEDS: Final = range(2000, 2010)
-SCORED_SEEDS: Final = range(3000, 3020)
+SCORED_SEEDS: Final = range(4000, 4020)
+"""The first run, before the review, scored 3000 to 3019."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,8 +172,6 @@ class Loaded:
     model: Model
     ready_at_s: float
     busy_until_s: float = 0.0
-    used_s: float = 0.0
-    """End of its last use."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,8 +229,8 @@ class Controller(Policy):
     """Additive increase, multiplicative decrease of the share below which it acts. Shortage
     raises it slowly, a regretted stop halves it."""
 
-    def __init__(self) -> None:
-        super().__init__("controller", AutoSettings())
+    def __init__(self, name: str = "controller", settings: AutoSettings | None = None) -> None:
+        super().__init__(name, settings or AutoSettings())
         self._limits = SETTINGS["balanced_room_percent"]
 
     def regretted(self) -> None:
@@ -254,8 +253,13 @@ class Learner(Policy):
     FADE = 0.97
     URGENT = 0.03
 
-    def __init__(self) -> None:
-        super().__init__("learner", AutoSettings(), "aggressive")
+    def __init__(
+        self,
+        name: str = "learner",
+        settings: AutoSettings | None = None,
+        mode: str = "aggressive",
+    ) -> None:
+        super().__init__(name, settings or AutoSettings(), mode)
         self._pauses: dict[str, list[float]] = {}
 
     @staticmethod
@@ -343,7 +347,6 @@ class Machine:
         self.stopped_at: dict[str, float] = {}
         self.low_since: int | None = None
         self.quiet_until = -math.inf
-        self.settling_until = -math.inf
         self.out = Outcome()
         self._recent = RecentUse()
 
@@ -353,9 +356,14 @@ class Machine:
     def room(self, outside: float) -> float:
         return CAPACITY_GIB - FLOOR_GIB - outside - self.held()
 
+    def settling(self, now: int) -> bool:
+        return any(x.ready_at_s > now for x in self.loaded.values())
+
     def _unload(self, name: str, now: int) -> float:
+        """What is loaded again later is a new workload: ballastd forgets its recent use."""
         gone = self.loaded.pop(name)
-        self.last_use[name] = max(gone.used_s, gone.busy_until_s if gone.busy_until_s < now else 0)
+        self.last_use[name] = min(gone.busy_until_s, float(now))
+        self.uses[name] = []
         return gone.model.stop_s
 
     def _idle(self, now: int) -> list[Loaded]:
@@ -363,10 +371,11 @@ class Machine:
 
     def _serve(self, need: Need, now: int, outside: float) -> bool:
         waited = now - need.at_s
+        asked = float(need.at_s if waited < TICK_S else now)
         size = need.gib if need.gib else self.models[need.name].gib
         found = self.loaded.get(need.name)
         if found is not None:
-            begin = max(float(now), found.ready_at_s)
+            begin = max(asked, found.ready_at_s)
             self._note(need, begin - need.at_s, begin, found)
             return True
         delay = 0.0
@@ -387,7 +396,7 @@ class Machine:
             self.out.evicted += 1
         if delay:
             self.policy.short()
-        begin = now + delay
+        begin = asked + delay
         if need.gib:
             self.jobs.append((begin + need.lasts_s, need.gib))
             self.out.needs += 1
@@ -398,7 +407,6 @@ class Machine:
         begin += model.load_s
         self.loaded[need.name] = fresh = Loaded(model, begin)
         self.out.loads += 1
-        self.settling_until = max(self.settling_until, begin)
         stopped = self.stopped_at.pop(need.name, None)
         if stopped is not None and need.at_s - stopped <= REGRET_S:
             self.out.regretted += 1
@@ -413,10 +421,12 @@ class Machine:
         before = max(where.busy_until_s, self.last_use.get(need.name, 0.0))
         if before and need.at_s > before:
             self.policy.used(need.name, need.at_s - before)
+        uses = self.uses[need.name]
+        if uses and need.at_s <= where.busy_until_s:
+            uses.pop()
         where.busy_until_s = max(where.busy_until_s, begin + need.lasts_s)
-        where.used_s = where.busy_until_s
         self.last_use[need.name] = where.busy_until_s
-        self.uses[need.name].append(round(where.busy_until_s))
+        uses.append(round(where.busy_until_s))
 
     def options(self, now: int) -> list[Option]:
         """Idle for long enough, and not recently active: ballastd's own rule."""
@@ -437,13 +447,14 @@ class Machine:
     def _optimise(self, now: int, outside: float) -> None:
         policy = self.policy
         wanted = policy.percent / 100 * CAPACITY_GIB
-        if now < self.settling_until or self.room(outside) >= wanted:
+        if self.settling(now) or self.room(outside) >= wanted:
             self.low_since = None
             return
         if self.low_since is None:
             self.low_since = now
         if now - self.low_since < policy.pressure_s or now < self.quiet_until:
             return
+        ended = float(now)
         for _ in range(policy.stops):
             room = self.room(outside)
             if room >= wanted:
@@ -454,22 +465,21 @@ class Machine:
             self.out.decisions += 1
             if chosen is None:
                 break
-            self._unload(chosen.name, now)
+            ended += self._unload(chosen.name, now)
             self.out.stops += 1
             self.out.log.append((now, chosen.name))
             self.stopped_at[chosen.name] = now
-            self.quiet_until = now + policy.cooldown_s
+            self.quiet_until = ended + policy.cooldown_s
             self.low_since = None
 
     def _pressure(self, now: int, outside: float) -> None:
-        """If memory runs out, the system kills the largest model."""
-        free = CAPACITY_GIB - outside - self.held()
-        if free < 0 and self.loaded:
+        """If memory runs out, the system kills the largest model, until it is enough."""
+        while CAPACITY_GIB - outside - self.held() < 0 and self.loaded:
             largest = max(self.loaded.values(), key=lambda x: x.model.gib)
             self._unload(largest.model.name, now)
             self.out.ooms += 1
             self.policy.short()
-        elif free < 0.02 * CAPACITY_GIB and now % 300 == 0:
+        if CAPACITY_GIB - outside - self.held() < 0.02 * CAPACITY_GIB and now % 300 == 0:
             self.policy.short()
 
     def run(self) -> Outcome:
@@ -517,10 +527,12 @@ def make_policy(name: str, settings: dict[str, float] | None = None) -> Policy:
         return Policy("off", None)
     if name == "aggressive":
         return Policy("aggressive", AutoSettings(), "aggressive")
-    if name == "controller":
-        return Controller()
+    if name.startswith("controller"):
+        return Controller(name, AutoSettings.model_validate(settings or {}))
     if name == "learner":
         return Learner()
+    if name.startswith("learner"):
+        return Learner(name, AutoSettings.model_validate(settings or {}), "balanced")
     return fixed(name, **(settings or {}))
 
 
@@ -614,9 +626,9 @@ def question(summary_of_days: dict[str, Any]) -> str:
 def proposal(text: str) -> dict[str, float] | None:
     """The settings in an answer. ``None`` if it is not one object with exactly these keys, or a
     value is out of its range: nothing is repaired."""
-    found = re.search(r"\{[^{}]*\}", text)
+    found = re.findall(r"\{[^{}]*\}", text)
     try:
-        data = json.loads(found.group(0)) if found else None
+        data = json.loads(found[0]) if len(found) == 1 else None
         if not isinstance(data, dict) or set(data) != set(SETTINGS_ASKED):
             return None
         AutoSettings.model_validate(data)
@@ -644,7 +656,8 @@ def ask(model: str, text: str, seed: int) -> dict[str, Any]:
         },
     )
     began = time.monotonic()
-    with urllib.request.urlopen(request, timeout=120) as answer:
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with direct.open(request, timeout=120) as answer:
         data = json.load(answer)
     said = data["choices"][0]["message"]["content"] or ""
     return {
@@ -687,6 +700,8 @@ def advise(
 
 def main(out: Path, model: str, *, workers: int = 6, quick: bool = False) -> None:
     """Tune, ask the advisor, then score. A quick run uses seeds that belong to no set."""
+    if not os.environ.get("VLLM_PORT_KEY"):
+        raise SystemExit("VLLM_PORT_KEY is not set: the advisor cannot be asked")
     started = clock()
     tuning, check, scored = TUNING_SEEDS, CHECK_SEEDS, SCORED_SEEDS
     if quick:
@@ -695,9 +710,10 @@ def main(out: Path, model: str, *, workers: int = 6, quick: bool = False) -> Non
     best, tried = tune(workers, tuning)
     advised, record, checked = advise(model, best, (tuning, check), workers)
     arms: dict[str, dict[str, float] | None] = dict.fromkeys(
-        ("off", "balanced", "aggressive", "controller", "learner")
+        ("off", "balanced", "aggressive", "controller", "learner", "learner-balanced")
     )
     arms["tuned"], arms["advisor"] = best, advised
+    arms["controller-tuned"] = arms["learner-tuned"] = best
     tasks: list[Task] = [
         (name, settings, scenario, seed)
         for name, settings in arms.items()

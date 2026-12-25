@@ -1,4 +1,12 @@
-# Should Auto Optimise adapt itself? (simulated)
+# Should Auto Optimise adapt itself? (simulated, first run)
+
+**A review found faults in this run. [The second run](2026-12-25-adaptive-trial-2.md) corrects them, on new days and with the
+adaptive arms also starting from the tuned settings.** The figures below stay as they were scored:
+
+- The learner started from the figures of Aggressive, the worst fixed arm, and the controller from Balanced. So part of the
+  learner's cost is not its own.
+- Every use waited up to 4 s for the next step of the simulation, in all arms alike. That moves all ratios towards 1.
+- The time a stop takes was left out, and what was loaded again was still taken for recently used.
 
 25 December 2026, on the branch for the settings under Advanced. The question, the arms and the reasons:
 [decision 0012](../decisions/0012-adaptive-auto-optimise.md). How it is done:
@@ -9,9 +17,9 @@
 **No. Well chosen fixed settings beat everything that adapts itself, so no adaptive mode is built.**
 
 - **The feedback controller** cost 1.097 times as much as the tuned fixed settings, where the rule asked for nine tenths at most. It was a little better
-  than Balanced as it is now, 877 against 903 s of waiting per day, which is far from the margin it needed.
-- **The learner** cost 1.228 times as much. It stops more often, and even a good guess of when something is needed again is
-  wrong often enough.
+  than Balanced as it is now, 877 against 903 s of cost per day, which is far from the margin it needed.
+- **The learner** cost 1.228 times as much. It stops more often than the tuned settings, 6.3 against
+  2.3 times a day.
 - **The local language model** gave five valid proposals. All five were worse than the present defaults on the days that check
   them, by 4 to 31%, so none was adopted. The check did its work. Its arm therefore shows the defaults.
 - **Memory** ran out about as often with every arm but `off`: 0.06 to 0.08 times a day, against 0.67 without Auto Optimise. The
@@ -27,13 +35,13 @@ made up. The defaults stay until it is measured on a real machine. To try it now
 
 ## What this can't show
 
-- The days and the machine are simulated. A test shows that the simulated Auto Optimise stops the same
-  workloads at the same time as the real one. Nothing shows that the days are like yours.
+- The days and the machine are simulated. A test shows that the simulated trigger, pause and choice
+  give the same stops as the real ones. Nothing shows that the days are like yours.
 - The tuned settings were chosen on days of the same five kinds. A machine whose use is of another kind would lose some of that
   advantage, and there the controller may do better.
 - One controller and one learner were tried, with constants chosen by hand. Better ones may exist.
 - The model answered five times to one summary, with thinking switched off. Another prompt or model may do better.
-- 600 s for a kill is a judgement. With 0, 1800 or 3600 s the order stays the same.
+- 600 s for a kill is a judgement. Counted as 0 s, `off` is the best arm. In all four cases a fixed arm wins.
 
 <!-- results: written by `python -m benchmark report`, do not edit -->
 
@@ -66,9 +74,9 @@ Not measured in this run: K1, K2, K3, A1, A2, O1, O2, P1, P2, P3, L1, L2, L3, L4
 
 |  | against | ratio | low | high | ooms_more_per_day | decision_us_max | state_bytes_max | ratio_if_oom_0_s | ratio_if_oom_1800_s | ratio_if_oom_3600_s |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| advisor | tuned | 1.13 | 1.11 | 1.151 | 0.007 | 10.5 | 2 | 1.132 | 1.128 | 1.126 |
-| controller | tuned | 1.097 | 1.083 | 1.113 | 0.013 | 11.7 | 18 | 1.092 | 1.107 | 1.119 |
-| learner | tuned | 1.228 | 1.202 | 1.254 | 0.007 | 12.6 | 1093 | 1.234 | 1.217 | 1.205 |
+| advisor | tuned | 1.13 | 1.11 | 1.151 | 0.007 | 10.5 | 2 | 1.181 | 1.128 | 1.126 |
+| controller | tuned | 1.097 | 1.083 | 1.113 | 0.013 | 11.7 | 18 | 1.139 | 1.107 | 1.119 |
+| learner | tuned | 1.228 | 1.202 | 1.254 | 0.007 | 12.6 | 1093 | 1.288 | 1.217 | 1.205 |
 
 |  | balanced | proposal-0 | proposal-1 | proposal-2 | proposal-3 | proposal-4 | tuned |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -76,7 +84,7 @@ Not measured in this run: K1, K2, K3, A1, A2, O1, O2, P1, P2, P3, L1, L2, L3, L4
 
 ### adaptive: policies
 
-|  | cost_s_per_day | cost_sd_of_seeds | waited_s_per_day | wait_p95_s | evictions_per_day | stops_per_day | regretted_per_day | ooms_per_day | room_mean_gib | below_floor_pct |
+|  | cost_s_per_day | cost_sd_of_seeds | waited_s_per_day | mean_of_p95_waits_s | evictions_per_day | stops_per_day | regretted_per_day | ooms_per_day | room_mean_gib | below_floor_pct |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | off | 1133 | 169 | 729 | 71 | 4.96 | 0.0 | 0.0 | 0.673 | 38.1 | 1.39 |
 | balanced | 903 | 101 | 861 | 76 | 3.21 | 5.18 | 1.93 | 0.07 | 44.0 | 0.07 |
