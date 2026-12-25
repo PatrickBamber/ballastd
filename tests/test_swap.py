@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from ballastd.orchestrator.sweep import MemorySplit, ProbeSweepSource, SwapReadi
 from ballastd.probes.cgroup_v2 import CgroupV2Probe
 from ballastd.probes.linux_uma import LinuxUMAProbe
 from ballastd.probes.protocol import SwapCounters
+from ballastd.store import StateStore
 from tests.helpers import UMA
 from tests.test_orchestrator_harness import GIB, SimHost, make_orchestrator, make_store, spec
 from tests.test_release_semantics import put, scope, with_stat
@@ -69,9 +71,15 @@ def test_a_rate_needs_two_readings() -> None:
     assert watch.state is None
 
 
-def test_swapped_memory_is_shown_but_stays_owed(tmp_path: Path) -> None:
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[StateStore]:
+    with make_store(tmp_path) as opened:
+        yield opened
+
+
+def test_swapped_memory_is_shown_but_stays_owed(store: StateStore) -> None:
     host = SimHost(UMA, usage={"a": {"host": 4 * GIB}})
-    orch = make_orchestrator(host, make_store(tmp_path), [spec("a", {"host": 10 * GIB})])
+    orch = make_orchestrator(host, store, [spec("a", {"host": 10 * GIB})])
 
     class Swapping:
         def read(self, *args: Any) -> SweepReading:

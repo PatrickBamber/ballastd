@@ -107,7 +107,7 @@ By default only this computer can reach the daemon.
 | Linux, NVIDIA DGX Spark (GB10, unified memory) | Verified on hardware | GPU memory is read per process from NVIDIA's tools |
 | Linux, NVIDIA graphics card | Supported, tested in CI only | Not verified on hardware |
 | Linux, AMD graphics card | Tested with synthetic fixtures only | **No real AMD hardware yet** |
-| macOS, Apple Silicon | Verified on an M2 Pro | No Docker workloads or `calibrate`. Metal memory outside resident memory stays charged |
+| macOS, Apple Silicon | Verified on an M2 Pro; tested on macOS in CI | No Docker workloads or `calibrate`. Metal memory outside resident memory stays charged |
 | Windows 11, AMD card | Daemon and GPU verified on a Radeon RX 9070 XT | Workloads end when the daemon stops. No Docker workloads. Not the Microsoft Store's Python |
 | Windows, NVIDIA or Intel card | Tested in CI only | Not verified on hardware |
 

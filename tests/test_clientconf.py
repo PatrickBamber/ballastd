@@ -1128,18 +1128,18 @@ def test_reserve_rejects_ttl_below_minimum(stub: Stub) -> None:
 def test_reserve_short_ttl_default_renewal_keeps_it_alive(stub: Stub) -> None:
     stub.routes[("POST", "/reservations")] = (
         201,
-        {"reservation": _reservation(ttl_s=0.06), "evicted": []},
+        {"reservation": _reservation(ttl_s=0.3), "evicted": []},
     )
-    stub.routes[("POST", "/reservations/rsv-1/renew")] = (200, _reservation(ttl_s=0.06))
-    stub.routes[("DELETE", "/reservations/rsv-1")] = (200, _reservation(ttl_s=0.06))
+    stub.routes[("POST", "/reservations/rsv-1/renew")] = (200, _reservation(ttl_s=0.3))
+    stub.routes[("DELETE", "/reservations/rsv-1")] = (200, _reservation(ttl_s=0.3))
     result = CliRunner().invoke(
         main,
-        ["reserve", "1GiB", "--ttl", "0.06", "--url", stub.url, "--",
-         sys.executable, "-c", "import time; time.sleep(0.4)"],
+        ["reserve", "1GiB", "--ttl", "0.3", "--url", stub.url, "--",
+         sys.executable, "-c", "import time; time.sleep(1.8)"],
     )  # fmt: skip
     assert result.exit_code == 0, result.output
     renewals = stub.calls().count(("POST", "/reservations/rsv-1/renew"))
-    assert renewals >= 0.4 / 0.06  # every 0.03s, i.e. well within the TTL
+    assert renewals >= 1.8 / 0.3  # every 0.15s, i.e. well within the TTL
 
 
 # -- _Renewer --------------------------------------------------------------------------
