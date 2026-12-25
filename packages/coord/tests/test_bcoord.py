@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import signal
@@ -430,6 +431,7 @@ def test_a_change_does_not_turn_it_on(tmp_path: Path) -> None:
     done = home.run("config", "set", "weights.batch", "50")
     assert (done.returncode, "bcoord enable" in done.stderr) == (2, True)
     assert not (tmp_path / ".config/bcoord").exists()
+    assert not (tmp_path / ".local").exists()
     assert "off" in home.run("config", "get").stdout
 
 
@@ -438,3 +440,26 @@ def test_changes_at_the_same_time_are_all_kept(home: Home) -> None:
     changes = [home.start("config", "set", key, "77") for key in keys]
     assert [change.wait(timeout=30) for change in changes] == [0] * len(keys)
     assert [home.run("config", "get", key).stdout for key in keys] == ["77\n"] * len(keys)
+
+
+def test_a_change_never_undoes_a_disable(home: Home) -> None:
+    path = home.root / ".config/bcoord/config.toml"
+    holder = os.open(path.parent, os.O_RDONLY)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    waiting = [home.start("config", "set", "weights.batch", "50"), home.start("disable")]
+    time.sleep(1)
+    assert [each.poll() for each in waiting] == [None, None]
+    os.close(holder)
+    codes = [each.wait(timeout=20) for each in waiting]
+    assert codes[1] == 0
+    assert codes[0] in (0, 2)
+    assert not path.exists()
+
+
+def test_a_link_that_leads_to_itself_is_an_error_in_words(tmp_path: Path) -> None:
+    home = Home(tmp_path)
+    path = tmp_path / ".config/bcoord/config.toml"
+    path.parent.mkdir(parents=True)
+    path.symlink_to(path)
+    done = home.run("enable")
+    assert (done.returncode, "Traceback" in done.stderr) == (2, False)

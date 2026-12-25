@@ -52,17 +52,28 @@ a protection against others.
 
 ## Linux and macOS
 
-| | Linux with a systemd user session | Other Linux | macOS |
+`bcoord status` says which platform it found and what each class gets there. Nothing needs root.
+
+| | `linux-cgroup` (systemd user session) | `macos-qos` | `fallback-nice` (any other) |
 | --- | --- | --- | --- |
-| Batch jobs give way | cgroup weight and nice 19 | nice 19 | nice 19 |
-| `latency` and `benchmark` get more | cgroup weight | no | no |
+| `batch` | low cgroup weight and nice 19 | background QoS and nice 19 | nice 19 |
+| `latency`, `benchmark` | high cgroup weight | default QoS | normal priority |
 | `--mem`, benchmarks, checkpoints | yes | yes | yes |
-| `--cpus` | yes, if allowed | refused | refused |
+| `--cpus`, if allowed | a quota of the cgroup | pauses the job for part of the time | refused |
+
+**Background QoS** on a Mac with Apple silicon keeps a job on the efficiency cores and slows its disk access, also when nothing else
+runs. So a batch job takes longer there even on an idle Mac. `bcoord config set macos.batch utility` is milder: the job may use every
+core, but goes after other work. `nice` changes only the nice value.
+
+**`--cpus` on macOS** lets the job run and pause ten times a second, so that it uses about that many processors on average. It
+is meant for jobs that run out of control. The job gets a process group of its own and no keyboard input. What moves to another
+process group is not limited. If `bcoord` itself is killed with `kill -9`, the job can stay paused: `kill -CONT -- -<process group>` lets it go on.
 
 ## Memory
 
 `--mem` is a promise of the job, not a limit. `bcoord` compares it with the memory that is available,
-less what other jobs were promised and do not use yet, less a reserve (`headroom`).
+less what other jobs were promised and do not use yet, less a reserve (`headroom`). On macOS, available means free, purgeable
+and file-backed pages, and never more than the kernel itself counts as free. While macOS reports memory pressure, no job with `--mem` starts.
 
 If a ballastd daemon runs and the `ballast` command is on the `PATH`, ballastd decides instead: the job
 runs inside `ballast reserve --no-evict`. It counts together with the models that ballastd
@@ -87,6 +98,9 @@ longest_s = 900
 
 [limits]
 allowed = false
+
+[macos]
+batch = "background"
 ```
 
 Change it in the file or with the command:
@@ -98,8 +112,8 @@ bcoord config set memory.headroom 4G
 bcoord config reset weights.batch
 ```
 
-The settings are `weights.latency`, `weights.batch`, `weights.benchmark` (1 to 10000), `memory.headroom`, `wait.longest_s` and
-`limits.allowed`. The command refuses what the file would refuse, changes only that one value and keeps your comments. It counts for
+The settings are `weights.latency`, `weights.batch`, `weights.benchmark` (1 to 10000), `memory.headroom`, `wait.longest_s`,
+`limits.allowed` and `macos.batch` (`background`, `utility` or `nice`). The command refuses what the file would refuse, changes only that one value and keeps your comments. It counts for
 jobs that start afterwards.
 
 `bcoord run --cpus N` is a hard limit and works only with `allowed = true`. It also slows the job down

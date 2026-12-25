@@ -64,11 +64,16 @@ stay, and has no TOML writer to depend on. It then reads the result again and wr
 
 ## Platforms
 
+Each platform is one class behind the same interface (`ballastd_coord/platforms`). The rest of the program does not ask where it runs.
+
 | | Priority | Limits | Memory |
 | --- | --- | --- | --- |
-| Linux with a systemd user session | Weight of a scope, and `nice` | Yes | Yes |
-| Other Linux | `nice` | Refused, with the reason | Yes |
-| macOS | `nice` | Refused, with the reason | Yes |
+| `linux-cgroup`: a systemd user session | Weight of a scope, and `nice` | A quota | `MemAvailable` |
+| `macos-qos` | Background QoS (`PRIO_DARWIN_BG`), or the utility clamp of `taskpolicy`, and `nice` | Pausing the process group for part of the time | `vm_stat`, and the pressure of the kernel |
+| `fallback-nice` | `nice` | Refused, with the reason | `MemAvailable` |
+
+On macOS a process puts itself in the background and then becomes the command, so all it starts inherits that. No permission is
+needed. The percentage of free memory that the kernel gives also counts memory in active use, so it is only an upper bound.
 
 A weight counts only among the scopes of the same user. It does not reach containers and services of the
 system. Windows is left out until its job weights were measured.

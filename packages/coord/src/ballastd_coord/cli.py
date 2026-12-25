@@ -110,12 +110,14 @@ def _parser() -> argparse.ArgumentParser:
 
 def _enable(skills: Sequence[str]) -> int:
     path = config_path()
-    if path.exists():
-        print(f"already on: {path}")
-        load()
-    else:
-        settings.write(path, DEFAULT_TEXT)
-        print(f"on: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with settings.locked(path):
+        if path.exists():
+            print(f"already on: {path}")
+            load()
+        else:
+            settings.write(path, DEFAULT_TEXT)
+            print(f"on: {path}")
     text = files("ballastd_coord").joinpath("SKILL.md").read_bytes()
     for name in skills:
         target = Path.home() / _SKILLS[name]
@@ -130,15 +132,14 @@ def _enable(skills: Sequence[str]) -> int:
 
 def _disable() -> int:
     path = config_path()
-    if path.exists():
-        changed = path.read_bytes() != DEFAULT_TEXT.encode()
-        path.replace(path.with_suffix(".toml.off")) if changed else path.unlink()
-        print(
-            "off"
-            + (f"; your changes are kept in {path.with_suffix('.toml.off')}" if changed else "")
-        )
-    else:
-        print("it was off")
+    with settings.locked(path):
+        if path.exists():
+            kept = path.with_suffix(".toml.off")
+            changed = path.read_bytes() != DEFAULT_TEXT.encode()
+            path.replace(kept) if changed else path.unlink()
+            print(f"off; your changes are kept in {kept}" if changed else "off")
+        else:
+            print("it was off")
     text = files("ballastd_coord").joinpath("SKILL.md").read_bytes()
     for relative in _SKILLS.values():
         target = Path.home() / relative
@@ -170,11 +171,11 @@ def _get(key: str | None) -> int:
     return 0
 
 
-def _change(key: str, typed: str | None, registry: Registry) -> int:
+def _change(key: str, typed: str | None) -> int:
     """Set a value, or without one go back to the default. Jobs that run keep what they have."""
     default = settings.show(settings.DEFAULTS[key])
     value = default if typed is None else settings.literal(key, typed)
-    with registry.locked():
+    with settings.locked(config_path()):
         text = read()
         if text is None:
             raise ConfigError("it is off, so there is no configuration: run `bcoord enable` first")
@@ -185,10 +186,10 @@ def _change(key: str, typed: str | None, registry: Registry) -> int:
     return 0
 
 
-def _config(arguments: argparse.Namespace, registry: Registry) -> int:
+def _config(arguments: argparse.Namespace) -> int:
     if arguments.deed == "get":
         return _get(arguments.key)
-    return _change(arguments.key, getattr(arguments, "value", None), registry)
+    return _change(arguments.key, getattr(arguments, "value", None))
 
 
 def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
@@ -269,7 +270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     actions: dict[str, Callable[[], int]] = {
         "enable": lambda: _enable(arguments.skill),
         "disable": _disable,
-        "config": lambda: _config(arguments, registry),
+        "config": lambda: _config(arguments),
         "checkpoint": lambda: runner.checkpoint(registry),
         "status": lambda: _status(load(), registry, as_json=arguments.as_json),
         "run": lambda: _run(arguments, given[at + 1 :], load(), registry),

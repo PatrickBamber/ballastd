@@ -227,6 +227,10 @@ def test_a_setting_changes_and_all_else_stays() -> None:
         "# only a comment",
         "[weights]",
         "[weights]\n# batch = 1\nlatency = 5",
+        "[weights]\r\nbatch = 7\r\n",
+        "[weights]\r\nlatency = 7\r\n",
+        "[weights] # c\r\nlatency = 7\r\n",
+        "[wait]\r\nlongest_s = 1\r\n",
         "[ weights ] # x\r\nbatch = 7\r\n\r\n[wait]\r\nlongest_s = 1\r\n",
         "[wait]\nlongest_s = 1\n[weights]\n\tbatch=7#x",
     ],
@@ -235,7 +239,7 @@ def test_a_setting_finds_its_place_in_any_file(text: str) -> None:
     before = settings.values(text)
     changed = settings.replaced(text, "weights.batch", "50")
     assert settings.values(changed) == {**before, "weights.batch": 50}
-    assert ("\r\n" in changed) == ("\r\n" in text)
+    assert "\n" not in changed.replace("\r\n", "") or "\r\n" not in text
 
 
 @pytest.mark.parametrize(
@@ -244,13 +248,13 @@ def test_a_setting_finds_its_place_in_any_file(text: str) -> None:
         "weights = { batch = 7 }",
         "weights.batch = 7",
         '[weights]\n"batch" = 7',
-        "[",
+        '["weights"]\nbatch = 35',
         '[memory]\nheadroom = """\n2G"""',
     ],
 )
 def test_a_file_that_it_cannot_change_safely_is_left_alone(text: str) -> None:
     key = "memory.headroom" if "memory" in text else "weights.batch"
-    with pytest.raises(ConfigError):
+    with pytest.raises(ConfigError, match="edit it by hand"):
         settings.replaced(text, key, '"3G"' if "memory" in text else "50")
 
 
