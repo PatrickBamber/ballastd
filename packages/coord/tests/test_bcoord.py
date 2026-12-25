@@ -128,22 +128,57 @@ def test_a_hard_limit_needs_the_configuration_and_the_means(home: Home) -> None:
     assert (done.returncode, done.stdout) == ((0, "ran\n") if possible else (2, ""))
 
 
+LEVEL = """
+import ctypes, os, time
+def look():
+    found = (ctypes.c_uint64 * 40)()
+    assert ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 3, found) == 0
+    return found[20:27]
+before = look()
+end = time.process_time() + 0.2
+while time.process_time() < end: pass
+names = "default maintenance background utility legacy user_initiated user_interactive".split()
+used = {name: new - old for name, new, old in zip(names, look(), before)}
+print(max(used, key=used.get), os.nice(0))
+"""
+"""Prints for which quality of service macOS counted the processor time of a process, and its nice
+value. After an ID of 16 bytes and 18 numbers, ``rusage_info_v3`` has the time of each level. What
+came before does not count, as ``bcoord`` itself runs in the same process first."""
+
+
+def outside() -> str:
+    """The level without ``bcoord``. On the Macs of GitHub that is ``utility`` already."""
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", LEVEL], capture_output=True, text=True, timeout=60, check=True
+    )
+    return done.stdout.split()[0]
+
+
 @pytest.mark.skipif(not MAC, reason="quality of service is of macOS")
-def test_on_macos_batch_is_in_the_background_and_so_is_what_it_starts(home: Home) -> None:
-    look = "import os; print(os.getpriority(4, 0), os.nice(0))"
-    nested = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {look!r}])"
-    assert home.run("run", *python(nested)).stdout.split() == ["1", "19"]
+def test_on_macos_a_batch_job_and_what_it_starts_get_the_level_that_is_set(home: Home) -> None:
+    nested = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {LEVEL!r}])"
+
+    def level(*options: str) -> list[str]:
+        return home.run("run", *options, *python(nested)).stdout.split()
+
+    assert level() == ["utility", "19"]
+    plain = outside()
     for kind in ("latency", "benchmark"):
-        assert home.run("run", "--class", kind, *python(nested)).stdout.split() == [
-            "0",
-            str(os.nice(0)),
-        ]
-    inner = [*BCOORD, "run", "--class", "latency", *python(look)]
-    lifted = f"import subprocess; subprocess.run({inner!r})"
-    assert home.run("run", *python(lifted)).stdout.split()[0] == "0"
-    for level, wanted in (("utility", "0"), ("nice", "0")):
-        assert home.run("config", "set", "macos.batch", level).returncode == 0
-        assert home.run("run", *python(nested)).stdout.split() == [wanted, "19"]
+        assert level("--class", kind) == [plain, str(os.nice(0))]
+    for name, wanted in (("background", "background"), ("nice", plain), ("utility", "utility")):
+        assert home.run("config", "set", "macos.batch", name).returncode == 0
+        assert level() == [wanted, "19"]
+
+
+@pytest.mark.skipif(not MAC, reason="quality of service is of macOS")
+@pytest.mark.parametrize(("outer", "stays"), [("background", False), ("utility", True)])
+def test_on_macos_a_latency_job_leaves_the_background_but_not_utility_around_it(
+    home: Home, outer: str, stays: bool
+) -> None:
+    home.run("config", "set", "macos.batch", outer)
+    inner = [*BCOORD, "run", "--class", "latency", *python(LEVEL)]
+    found = home.run("run", *python(f"import subprocess; subprocess.run({inner!r})"))
+    assert found.stdout.split()[0] == (outer if stays else outside())
 
 
 @pytest.mark.skipif(not MAC, reason="the limiter is for macOS")
@@ -405,7 +440,7 @@ def test_every_setting_can_be_changed_from_the_command_line(home: Home) -> None:
         "memory.headroom": "4G",
         "wait.longest_s": "1.5",
         "limits.allowed": "true",
-        "macos.batch": "utility",
+        "macos.batch": "background",
     }
     shown = home.run("config", "get").stdout
     assert [line.split(" = ")[0] for line in shown.splitlines()] == list(wanted)
