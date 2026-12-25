@@ -337,6 +337,10 @@ Measured with 0.6.2 on a Radeon RX 9070 XT, with llama.cpp (Vulkan) and a 4B mod
 | Two models that don't fit together, 9 switches | 5.6 to 6.3 s until the new one is ready, no errors |
 | Daemon killed with a model loaded | Model gone after 1.1 s, nothing left after a restart |
 
+Shadow mode was tested there afterwards, before its release. With little room it wrote down three stops of an idle test server and stopped
+nothing. A model on llama.cpp, whose use is not known, was never on that list, and Auto Optimise left it alone in
+`aggressive` too, while it did stop the idle test server. In 1,252 samples during six switches, the card never held both models.
+
 What doesn't work yet:
 
 - **Auto Optimise can't judge llama-server or Ollama.** Their use is "not known", so it never
