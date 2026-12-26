@@ -98,7 +98,7 @@ SHA-256 of the private raw data: `70ed1d76fad0c50f00463ac7b5cd4c49efc44ea1046a9e
 | W2 | It does not warn if enough will be free | <= 0 | 0 | pass |
 | W3 | `ballast lease acquire` gives the same warning | >= 1 | 0 | FAIL |
 
-Not measured in this run: K1, K2, K3, A1, A2, O1, O2, P1, P2, P3, L1, L2, L3, L4, L5, R1, R2, S1, S2, S3, S4, S5, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, U1, U2, U3, V1, V2, V3, V4, V5, V6, V7.
+Not measured in this run: K1, K2, K3, A1, A2, O1, O2, P1, P2, P3, L1, L2, L3, L4, L5, R1, R2, S1, S2, S3, S4, S5, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, U1, U2, U3, V1, V2, V3, V4, V5, V6, V7, N1, N2, N3, N4, N5, N6, N7.
 
 ## Figures
 
