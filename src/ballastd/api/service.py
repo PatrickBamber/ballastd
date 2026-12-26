@@ -597,6 +597,7 @@ class BallastService:
                     waited_s=max(0.0, item.waited_s),
                     gives_up_in_s=item.gives_up_in_s,
                     is_turn=is_turn,
+                    passed=ticket.id in state.passed,
                 )
                 for ticket, item, is_turn in state.waiting
             ),

@@ -132,6 +132,26 @@ def ram_pool(status: dict[str, object]) -> tuple[str, int] | None:
     return None
 
 
+def largest(status: Mapping[str, object]) -> int | None:
+    """The most that one job can ever have of the pool of :func:`ram_pool`, if that is known."""
+    pools = status.get("pools")
+    kinds = ("unified", "ram")
+    pool = next(
+        (p for p in pools if isinstance(p, dict) and p.get("kind") in kinds)
+        if isinstance(pools, list)
+        else iter(()),
+        {},
+    )
+    found = [(pool.get("capacity_bytes"), pool.get("floor_bytes"))]
+    commit = status.get("commit")
+    if isinstance(commit, dict) and commit.get("enforced") is True:
+        found.append((commit.get("limit_bytes"), commit.get("floor_bytes")))
+    known = [
+        most - floor for most, floor in found if isinstance(most, int) and isinstance(floor, int)
+    ]
+    return min(known, default=None)
+
+
 def _ending(*names: str) -> list[int]:
     """The signals of these names that this system has."""
     return [number for name in names if (number := getattr(signal, name, None)) is not None]
@@ -336,6 +356,7 @@ class _Run:
                     turns=turns,
                     now=time.time(),
                     fits=lambda job: why(job) is None,
+                    largest=None if status is None else largest(status),
                 ) or why(entry.job)
                 if reason is None:
                     self.registry.note_turn(self.request.thread)

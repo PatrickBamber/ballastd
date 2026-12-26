@@ -24,7 +24,7 @@ but for an eviction it stays priority 0: otherwise any caller could stop other w
 would have been stopped for nothing.
 
 **What cannot fit waits behind all others.** A request above the commit limit of Windows may wait for a larger page file, but it
-never holds others up.
+never holds others up. bcoord does the same with its own jobs, also for one that is larger than the pool.
 
 **Ageing is a threshold, for every policy.** After `queue_ageing_s` an item goes first. That is easier to explain and to test than a
 priority that grows, and it works with policies that have no priority.

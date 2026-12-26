@@ -18,6 +18,7 @@ from ballastd.orchestrator import (
     QueuedBehind,
     WorkloadPolicy,
 )
+from ballastd.orchestrator.queue import AdmissionQueue, Ticket
 from ballastd.ownership import OwnerIdentity
 from ballastd.queuepolicy import POLICIES, Rules
 from ballastd.store import StateStore
@@ -314,3 +315,27 @@ def test_a_request_above_the_commit_limit_holds_nobody_up(
         await asyncio.gather(big, return_exceptions=True)
 
     run(scenario())
+
+
+def test_the_state_says_who_holds_nobody_up() -> None:
+    """The middle one waits behind the first, does not fit, and is passed in its other pool."""
+    room: list[int | None] = [None]
+    queue = AdmissionQueue(lambda: 100, dict, lambda: room[0])
+
+    def ticket(name: str, pools: set[str], fits: bool, amount: int = 1) -> Ticket:
+        since = queue.arrival_ns()
+        needs = frozenset(pools)
+        return Ticket(name, "reservation", name, needs, amount, since, lambda: fits)
+
+    queue.join(ticket("a", {"gpu"}, True))
+    queue.join(ticket("b", {"gpu", "ram"}, False, 9))
+    queue.join(ticket("c", {"ram"}, True))
+    queue.configure(Rules("fifo", 30.0, True))
+    assert [turn for _, _, turn in queue.state().waiting] == [True, False, True]
+    assert queue.state().passed == {"b"}
+    queue.configure(Rules("fifo", 30.0, False))
+    assert queue.state().passed == frozenset()
+    room[0] = 5
+    queue.changed()
+    assert queue.state().passed == {"b"}
+    assert [each.id for each, _, _ in queue.state().waiting] == ["a", "c", "b"]

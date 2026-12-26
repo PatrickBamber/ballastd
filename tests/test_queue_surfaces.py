@@ -283,14 +283,12 @@ def test_a_fair_share_counts_what_is_held_where_another_policy_rules() -> None:
     assert [each.owner for each in order] == ["bob", "ann"]
 
 
-def test_placement_does_not_count_who_is_passed_by_backfill() -> None:
-    stuck = queued("big", 5.0, is_turn=True)
+def test_placement_does_not_count_who_is_passed() -> None:
+    stuck = queued("big", 5.0, passed=True)
     behind = queued("next", 4.0)
     profile = _profile(charges={"host": GIB}, priority=0)
-    assert ahead_of(status("fifo", stuck, behind), profile) == 2
-    assert ahead_of(status("fifo", stuck, behind, backfill=True), profile) == 1
-    aged = {**stuck, "waited_s": 31.0}
-    assert ahead_of(status("fifo", aged, behind, backfill=True), profile) == 2
+    assert ahead_of(status("fifo", stuck, behind), profile) == 1
+    assert ahead_of(status("fifo", {**stuck, "passed": False}, behind), profile) == 2
 
 
 def test_an_amount_over_several_pools_can_be_larger_than_one_pool() -> None:
@@ -313,3 +311,42 @@ def test_a_slow_look_at_the_queue_does_not_lose_a_machine(monkeypatch: pytest.Mo
     profile = _profile(name="one", charges={"host": GIB}, priority=0)
     found = asyncio.run(placement.compare_target(request, "there", profile, original=True))
     assert [each.environment for each in found] == ["there"]
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "-1", "1e999"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["run", "one", "--wait"],
+        ["run", "one", "--estimate"],
+        ["lease", "acquire", "one", "--wait"],
+        ["lease", "acquire", "one", "--estimate"],
+        ["reserve", "1GiB", "--estimate"],
+        ["reserve", "1GiB", "--priority"],
+    ],
+)
+def test_a_figure_that_is_no_number_is_refused_before_anything_is_sent(
+    monkeypatch: pytest.MonkeyPatch, command: list[str], value: str
+) -> None:
+    def call(*_: object, **__: object) -> None:
+        raise AssertionError("it was sent")
+
+    monkeypatch.setattr(BallastClient, "call", call)
+    if command[-1] == "--priority" and value == "-1":
+        value = "-1001"
+    command = [*command, value, "--url", "http://127.0.0.1:1"]
+    done = CliRunner().invoke(main, command)
+    assert (done.exit_code, type(done.exception)) == (2, SystemExit), done.output
+
+
+def test_the_daemon_refuses_what_is_no_number_as_well(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        for value in (float("nan"), float("inf"), -1.0, 10**400, True, "5"):
+            for name in ("wait_s", "estimate_s", "queue_priority"):
+                body = {"size": "1GiB", "owner": "a", name: value}
+                wrong = not (name == "queue_priority" and value == -1.0)
+                status = (await c.request("POST", "/reservations", body)).status
+                assert status == 422 or not wrong, (name, value)
+            assert (await c.request("POST", PATH, {"queue_ageing_s": value})).status == 422
+
+    daemon(tmp_path, scenario)

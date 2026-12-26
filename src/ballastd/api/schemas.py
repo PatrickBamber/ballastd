@@ -875,6 +875,8 @@ class QueuedView(StrictModel):
     waited_s: StrictFloat
     gives_up_in_s: StrictFloat | None = None
     is_turn: StrictBool
+    passed: StrictBool = False
+    """It holds nobody up now: it does not fit, and the settings let others pass it."""
 
 
 class ShareView(StrictModel):
