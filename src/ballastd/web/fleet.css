@@ -1946,6 +1946,10 @@ main,
     font-size: var(--text-l);
   }
 
+  select {
+    height: var(--hit);
+  }
+
   button:not(.mem-seg, .mem-cache),
   :is(.card, .chain) button.opener,
   button.square,
