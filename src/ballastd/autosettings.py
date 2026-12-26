@@ -32,6 +32,7 @@ __all__ = [
     "SettingsBook",
     "Source",
     "Value",
+    "write_saved",
 ]
 
 FILE_NAME: Final = "auto-optimise.json"
@@ -213,6 +214,28 @@ def _read(path: Path) -> tuple[dict[str, Value], str | None]:
     return change.model_dump(exclude_unset=True, exclude_none=True), None
 
 
+def write_saved(path: Path, saved: Mapping[str, object]) -> None:
+    """All of it or nothing. Without changes there is no file."""
+    temporary: str | None = None
+    try:
+        if not saved:
+            path.unlink(missing_ok=True)
+            return
+        descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".auto-")
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            json.dump(saved, file, indent=2, sort_keys=True)
+            file.flush()
+            os.fsync(file.fileno())
+        Path(temporary).replace(path)
+    except OSError as exc:
+        if temporary is not None:
+            with suppress(OSError):
+                Path(temporary).unlink(missing_ok=True)
+        raise SettingsNotSaved(
+            f"the settings could not be saved, so nothing changed ({type(exc).__name__})"
+        ) from exc
+
+
 class SettingsBook:
     """The settings in force, where each comes from, and the file with the changes."""
 
@@ -236,26 +259,6 @@ class SettingsBook:
         saved = {k: v for k, v in {**self._saved, **asked}.items() if v is not None}
         merged = self._merge(saved)
         if saved != self._saved or self.problem is not None:
-            self._write(saved)
+            write_saved(self._path, saved)
         self._saved, self.current, self.problem = saved, merged, None
         return merged
-
-    def _write(self, saved: Mapping[str, Value]) -> None:
-        temporary: str | None = None
-        try:
-            if not saved:
-                self._path.unlink(missing_ok=True)
-                return
-            descriptor, temporary = tempfile.mkstemp(dir=self._path.parent, prefix=".auto-")
-            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-                json.dump(saved, file, indent=2, sort_keys=True)
-                file.flush()
-                os.fsync(file.fileno())
-            Path(temporary).replace(self._path)
-        except OSError as exc:
-            if temporary is not None:
-                with suppress(OSError):
-                    Path(temporary).unlink(missing_ok=True)
-            raise SettingsNotSaved(
-                f"the settings could not be saved, so nothing changed ({type(exc).__name__})"
-            ) from exc

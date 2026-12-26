@@ -61,6 +61,7 @@ from ballastd.orchestrator.attribution import HostAttributor, ReservationAttribu
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
 from ballastd.orchestrator.optimise import Optimiser, Reader
 from ballastd.orchestrator.quickwatch import CALM_S, LoadSensor, QuickWatch
+from ballastd.ownership import OwnershipBook, OwnershipChange
 from ballastd.probes import (
     AllGpus,
     AmdGpuUsage,
@@ -261,6 +262,7 @@ class DaemonRuntime:
         self.on_shutdown: list[Callable[[], None]] = []
         self._optimiser: Optimiser | None = None
         self._auto_settings: SettingsBook | None = None
+        self._ownership: OwnershipBook | None = None
         self._store: StateStore | None = None
         self._lock: StateDirLock | None = None
         self.components: Components | None = None
@@ -292,6 +294,21 @@ class DaemonRuntime:
         if self._auto_settings is None:
             raise RuntimeError("daemon runtime not started")
         return self._auto_settings
+
+    @property
+    def ownership(self) -> OwnershipBook:
+        if self._ownership is None:
+            raise RuntimeError("daemon runtime not started")
+        return self._ownership
+
+    def change_ownership(self, change: OwnershipChange) -> None:
+        """Saved, and in force from the next reservation on."""
+        self.ownership.change(change)
+        asked = change.model_dump(mode="json", exclude_unset=True)
+        audit(
+            "ownership.settings",
+            **{k: ",".join(v) if isinstance(v, list) else v for k, v in asked.items()},
+        )
 
     def change_auto_settings(self, change: AutoSettingsChange) -> None:
         """Saved, and in force from the next sample on."""
@@ -431,6 +448,9 @@ class DaemonRuntime:
         self._auto_settings = book
         if book.problem is not None:
             log.warning("auto optimise: %s; the configuration is used instead", book.problem)
+        self._ownership = OwnershipBook(cfg.ownership, Path(cfg.state_dir))
+        if self._ownership.problem is not None:
+            log.warning("ownership: %s; the configuration is used instead", self._ownership.problem)
         idle_after = cfg.daemon.idle_after_s
         self._optimiser = Optimiser(
             orchestrator,

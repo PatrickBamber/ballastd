@@ -92,6 +92,7 @@ from ballastd.errors import (
     LeaseExpired,
     LeaseOwnerMismatch,
     LedgerError,
+    OwnerIdentityRequired,
     ProbeError,
     ReservationConflict,
     ReservationError,
@@ -131,6 +132,7 @@ from ballastd.orchestrator import (
     UnknownSpec,
     WorkloadBusy,
 )
+from ballastd.ownership import OwnershipChange
 
 __all__ = [
     "ApiError",
@@ -165,6 +167,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (LeaseEvicted, 410),
     (ReservationExpired, 410),
     (ReservationInvalid, 422),
+    (OwnerIdentityRequired, 422),
     (ReservationConflict, 409),
     (InsufficientMemory, 409),
     (EvictionFailed, 409),
@@ -451,6 +454,16 @@ async def mcp_endpoint(request: Request, server: McpServer, auth: AuthConfig) ->
 # -- application -----------------------------------------------------------------------
 
 
+def _ownership_routes(app: FastAPI) -> None:
+    @app.get("/ownership")
+    async def ownership(_: Read, request: Request) -> JSONResponse:
+        return _json(_service(request).ownership())
+
+    @app.post("/ownership")
+    async def change_ownership(body: OwnershipChange, _: Mutate, request: Request) -> JSONResponse:
+        return _json(_service(request).change_ownership(body))
+
+
 def _optimise_routes(app: FastAPI) -> None:
     @app.post("/optimise/auto")
     async def auto_optimise(body: AutoOptimiseRequest, _: Mutate, request: Request) -> JSONResponse:
@@ -704,6 +717,7 @@ def _install_extras(app: FastAPI) -> None:
     """The web GUI, the reads that only it needs, and ``ballast optimise``."""
     install_ui(app)
     _optimise_routes(app)
+    _ownership_routes(app)
 
     @app.get("/about")
     async def about(_: Read, request: Request) -> JSONResponse:

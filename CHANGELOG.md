@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Who a reservation is for.** A reservation can name the agent's thread, its run and its job (`identity`), and the program behind it, never its
+  arguments. `ballast reserve` and the stdio MCP server find the thread by themselves where the app of the agent
+  names it in the environment, as T3 Code does with `T3CODE_THREAD_ID`. `--thread`, `--run-id` and `--job-id`, or `identity` over HTTP and MCP, come first.
+  It is in `ballast status`, `ballast reservations`, `GET /status`, `GET /reservations`, the MCP tools, the dashboard and the audit log. It is a claim: ballastd shows it, and decides nothing from it.
+- **`ballast ownership`**, `GET|POST /ownership`, `[ownership]`, two MCP tools and **Advanced** next to the reservations in the dashboard: which
+  variables are read, and whether a reservation has to say who it is for (`required`, off by default).
+- **Why a reservation is held in full** (`attribution_problem`), and how many say who they are for and have their memory measured
+  (`reservation_coverage`). A cgroup or process that was refused is also in the audit log.
+- `pid_start` next to `pid`: a request is refused if that process ID belongs to a later process by now.
+
+### Changed
+
+- The state database has schema version 7. It is updated at the first start; an older ballastd then no longer opens it.
+- `ballast mcp config --client codex` also names the variables with the thread, as Codex passes on only those that are named. Print the entry again to get them.
+
 ## [0.6.3] - 2026-12-26
 
 ### Added

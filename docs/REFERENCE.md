@@ -38,7 +38,7 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 ## Command line, HTTP API and MCP
 
 - **CLI** `ballast` (also installed as `ballastd`): `serve`, `demo`, `status`, `plan`, `run`,
-  `lease acquire|renew|release|list`, `reserve`, `reservations`, `drain`, `optimise`,
+  `lease acquire|renew|release|list`, `reserve`, `reservations`, `ownership`, `drain`, `optimise`,
   `init --detect`, `doctor`, `calibrate`, `config check`, `state check`,
   `service install|uninstall|start|stop|status|print`, `link`, `tray`, `mcp`, `mcp config`.
   Most commands accept `--json`.
@@ -50,7 +50,8 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 - **MCP**: `ballast mcp --transport stdio` (a proxy to the daemon), or streamable HTTP served
   by the daemon at `/mcp`. Tools: `get_status`, `plan_workload`, `acquire_lease`,
   `release_lease`, `doctor`, `list_reservations`, `reserve_memory`, `renew_reservation`,
-  `release_reservation`, `drain`, `get_auto_optimise_settings`, `set_auto_optimise_settings`.
+  `release_reservation`, `drain`, `get_auto_optimise_settings`, `set_auto_optimise_settings`,
+  `get_ownership_settings`, `set_ownership_settings`.
   `ballast mcp config --client claude-code|codex|cursor|generic
   [--transport stdio|streamable-http]` prints a client entry. It refers to `BALLASTD_TOKEN`
   (change with `--token-env`) and never contains the secret. It names an address only if you give `--url` or
@@ -187,9 +188,49 @@ signalled.
   reservation. Labels are for display and never select a container.
 - Without a target, or when it cannot be measured, the reservation is `unattributed` and held
   in full. See [Reservations and headroom](#reservations-and-headroom).
-- HTTP: `GET|POST /reservations` (optional `cgroup` or `pid`, plus `boot_id`),
+- HTTP: `GET|POST /reservations` (optional `identity`, `cgroup` or `pid`, plus `boot_id` and `pid_start`),
   `POST /reservations/{id}/attribution`, `POST /reservations/{id}/renew`,
   `DELETE /reservations/{id}`.
+
+### Who a reservation is for
+
+`owner` is the key that renews and releases a reservation, and by default only names a process that is soon gone.
+`identity` says which agent the memory is for:
+
+| Field | Flag of `ballast reserve` | Variables, in this order |
+| --- | --- | --- |
+| `thread_id` | `--thread` | `BALLAST_OWNER_THREAD`, then `thread_env`: `T3CODE_THREAD_ID` |
+| `run_id` | `--run-id` | `BALLAST_OWNER_RUN`, then `run_env`: none |
+| `job_id` | `--job-id` | `BALLAST_OWNER_JOB`, then `job_env`: `BCOORD_ASYNC_JOB`, `BCOORD_JOB` |
+| `command` | | the name of the program, never its path or arguments |
+| `pid` | | the process that asked |
+
+A flag, or a field in the request, comes before a variable. `source` says which it was: `explicit`, `environment` or `mixed`.
+IDs are 1 to 512 printable ASCII characters without spaces; a variable with anything else is skipped and named in a warning.
+
+- **It is a claim.** ballastd checks its form, keeps it and shows it. It gives no access and changes no decision about memory. Do not put a secret there.
+- **It is not the attribution.** That is the cgroup or process whose memory is measured, and ballastd verifies it. A reservation can have
+  either, both or none. `reservation_coverage` in `GET /status` counts them separately, and `attribution_problem` says why a
+  reservation is held in full.
+- **T3 Code** sets `T3CODE_THREAD_ID` for the shells of its agents (seen with Claude, Codex and Antigravity). It sets no variable for
+  the run, so that stays empty unless you pass it.
+- **MCP.** `ballast mcp` over stdio is started by one agent, and reads its own environment if a call names nothing. Codex passes on only the variables that the
+  entry names: `ballast mcp config --client codex` includes them. An endpoint that several agents share (`/mcp`, or `ballast mcp --transport
+  streamable-http`) cannot know who calls: the agent has to pass `identity`.
+- **Older versions.** The client asks `GET /ownership` first and sends no `identity` to a daemon that does not know it.
+
+Change the settings with `ballast ownership set NAME=VALUE`, under **Advanced** next to the reservations in the dashboard, over MCP, with `POST /ownership`, or in
+`ballastd.toml`. What was changed while the daemon ran counts more than the file, until `ballast ownership reset`.
+
+```toml
+[ownership]
+detect = true                       # clients read the variables
+thread_env = ["T3CODE_THREAD_ID"]   # the first one that is set counts
+run_env = []
+job_env = ["BCOORD_ASYNC_JOB", "BCOORD_JOB"]
+record_command = true               # send the name of the program
+required = false                    # refuse a reservation without a thread, run or job
+```
 
 `ballast drain [--close]` (`POST /drain`) releases all reservations and stops all leased
 workloads with verified release. It reports anything it could not release and exits 1.

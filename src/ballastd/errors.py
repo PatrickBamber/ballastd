@@ -248,6 +248,12 @@ class ReservationInvalid(ReservationError):
     code: ClassVar[str] = "invalid_reservation"
 
 
+class OwnerIdentityRequired(ReservationError):
+    """This daemon only holds memory for a caller that names its thread, run or job."""
+
+    code: ClassVar[str] = "owner_identity_required"
+
+
 class ReservationConflict(ReservationError):
     """A concurrent or stale writer changed the reservation first."""
 

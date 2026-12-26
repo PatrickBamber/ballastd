@@ -2,6 +2,7 @@ import { replay, sparkline } from "./charts.js";
 import { capitalize, duration, gib, h } from "./dom.js";
 import { breakdown, hueOf, splitBar } from "./memory.js";
 import { chip, holder } from "./owners.js";
+import { identityFacts } from "./ownership.js";
 import { isStarting, progress, readinessText, startRing, startWords } from "./starting.js";
 import { badge, endingText, rate, reasonText, sources, useLine } from "./visual.js";
 
@@ -388,7 +389,9 @@ function reservationPart(entry, { later, who, release }) {
       "About",
       facts([
         ["Held by", chip(entry.owner, who)],
+        ...identityFacts(entry.identity),
         ["Measured from", measured[entry.attribution] ?? "Nothing, so it is held in full"],
+        ["Why held in full", entry.attribution_problem ?? null],
         ["Ends", left == null ? "When released" : `in ${duration(left)}, unless renewed`],
         ["Reservation", entry.reservation_id],
       ]),

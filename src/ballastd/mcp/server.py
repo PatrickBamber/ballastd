@@ -38,6 +38,7 @@ from ballastd.api.schemas import (
 )
 from ballastd.autosettings import AutoSettingsChange
 from ballastd.errors import BallastError
+from ballastd.ownership import OwnershipChange
 from ballastd.strict import StrictModel
 
 __all__ = [
@@ -99,6 +100,8 @@ class Backend(Protocol):
     async def drain(self, request: DrainRequest) -> JsonObject: ...
     async def auto_settings(self) -> JsonObject: ...
     async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject: ...
+    async def ownership(self) -> JsonObject: ...
+    async def change_ownership(self, change: OwnershipChange) -> JsonObject: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +179,14 @@ async def _auto_settings(backend: Backend, _: NoArguments) -> JsonObject:
     return await backend.auto_settings()
 
 
+async def _ownership(backend: Backend, _: NoArguments) -> JsonObject:
+    return await backend.ownership()
+
+
+async def _change_ownership(backend: Backend, args: OwnershipChange) -> JsonObject:
+    return await backend.change_ownership(args)
+
+
 async def _change_auto_settings(backend: Backend, args: AutoSettingsChange) -> JsonObject:
     return await backend.change_auto_settings(args)
 
@@ -235,7 +246,8 @@ TOOLS: tuple[Tool, ...] = (
     Tool(
         "list_reservations",
         "List memory reservations",
-        "Active memory reservations (pool, bytes, owner, expiry, attribution). Read-only.",
+        "Active memory reservations: pool, bytes, owner, who each is for (identity), expiry, "
+        "whether its memory is measured (attribution), and if not, why. Read-only.",
         NoArguments,
         Scope.READ,
         _list_reservations,
@@ -250,7 +262,9 @@ TOOLS: tuple[Tool, ...] = (
         "measured and only the rest stays held; otherwise the reservation is unattributed and "
         "held in full. If others hold the memory now, it fails with `insufficient_memory`, "
         "`admissible_bytes` and `retry_after_s`; with `wait_s` (up to 60) it first waits that "
-        "long for room. Always release_reservation when done.",
+        "long for room. Say who it is for in `identity`: your `thread_id` (in T3 Code the value of "
+        "T3CODE_THREAD_ID in your shell), and `run_id` or `job_id` if there is one. "
+        "Always release_reservation when done.",
         ReserveRequest,
         Scope.MUTATE,
         _reserve,
@@ -305,6 +319,26 @@ TOOLS: tuple[Tool, ...] = (
         AutoSettingsChange,
         Scope.MUTATE,
         _change_auto_settings,
+        read_only=False,
+    ),
+    Tool(
+        "get_ownership_settings",
+        "Ownership settings",
+        "How clients find out who a reservation is for (thread, run, job), which variables they "
+        "read for that, and whether a reservation has to say it. Read-only.",
+        NoArguments,
+        Scope.READ,
+        _ownership,
+    ),
+    Tool(
+        "set_ownership_settings",
+        "Change ownership settings",
+        "Change them for everybody on this host; they stay after a restart. Only when the user "
+        "asked for it. Omit what should stay as it is; null returns a setting to the "
+        "configuration file or default.",
+        OwnershipChange,
+        Scope.MUTATE,
+        _change_ownership,
         read_only=False,
     ),
 )
