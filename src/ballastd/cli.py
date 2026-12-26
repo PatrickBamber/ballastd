@@ -1159,7 +1159,7 @@ def ownership_set(
     timeout: float,
     as_json: bool,
 ) -> None:
-    """Change settings: ballast ownership set required=true thread_env=T3CODE_THREAD_ID,MY_ID"""
+    """Change settings: ballast ownership set required=true thread_env=MY_ID,T3CODE_THREAD_ID"""
     values: dict[str, Any] = {}
     for change in changes:
         name, given, text = change.partition("=")

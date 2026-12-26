@@ -10,7 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Who a reservation is for.** A reservation can name the agent's thread, its run and its job (`identity`), and the program behind it, never its
   arguments. `ballast reserve` and the stdio MCP server find the thread by themselves where the app of the agent
-  names it in the environment, as T3 Code does with `T3CODE_THREAD_ID`. `--thread`, `--run-id` and `--job-id`, or `identity` over HTTP and MCP, come first.
+  names it in the environment: `BALLAST_OWNER_THREAD` first, then the variables of the settings (by default that of T3 Code,
+  `T3CODE_THREAD_ID`). `--thread`, `--run-id` and `--job-id`, or `identity` over HTTP and MCP, come first.
   It is in `ballast status`, `ballast reservations`, `GET /status`, `GET /reservations`, the MCP tools, the dashboard and the audit log. It is a claim: ballastd shows it, and decides nothing from it.
 - **`ballast ownership`**, `GET|POST /ownership`, `[ownership]`, two MCP tools and **Advanced** next to the reservations in the dashboard: which
   variables are read, and whether a reservation has to say who it is for (`required`, off by default).

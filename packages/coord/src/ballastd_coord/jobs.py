@@ -95,6 +95,8 @@ class Record:
     request: str = ""
     """Hashes: of the idempotency key, and with ``salt`` of what was asked for."""
     notifications: tuple[dict[str, Any], ...] = field(default=())
+    wake: bool = False
+    """Whether the thread is woken when the job ends. If not, somebody has to ask."""
 
     @property
     def finished(self) -> bool:

@@ -679,26 +679,27 @@ echo released >> "{log}"; exit $code""",
 
 
 def test_a_job_belongs_to_the_thread_that_submitted_it(home: Home) -> None:
-    mine = home.submit("--", "sleep", "30", T3CODE_THREAD_ID=THREAD)
+    mine = home.submit("--", "sleep", "30", BALLAST_OWNER_THREAD=THREAD)
     named = home.submit(
-        "--thread", "other", "--run-id", "r1", "--", "true", T3CODE_THREAD_ID=THREAD
+        "--thread", "other", "--run-id", "r1", "--", "true", BALLAST_OWNER_THREAD=THREAD
     )
-    wrong = home.submit("--", "true", T3CODE_THREAD_ID="not an identifier")
+    wrong = home.submit("--", "true", BALLAST_OWNER_THREAD="not an identifier")
     assert home.record(mine)["thread"] == THREAD
     assert (home.record(named)["thread"], home.record(named)["run_id"]) == ("other", "r1")
     assert home.record(wrong)["thread"] == ""
-    listed = json.loads(home.run("jobs", "--mine", "--json", T3CODE_THREAD_ID=THREAD).stdout)
+    listed = json.loads(home.run("jobs", "--mine", "--json", BALLAST_OWNER_THREAD=THREAD).stdout)
     assert [each["id"] for each in listed] == [mine]
     until(lambda: THREAD in home.run("status").stdout)
-    refused = home.run("cancel", mine, T3CODE_THREAD_ID="other")
+    refused = home.run("cancel", mine, BALLAST_OWNER_THREAD="other")
     assert refused.returncode == 2
     assert "--force" in refused.stderr
-    assert home.run("cancel", mine, T3CODE_THREAD_ID=THREAD).returncode == 0
+    assert home.run("cancel", mine, BALLAST_OWNER_THREAD=THREAD).returncode == 0
 
 
 def test_waking_a_thread_uses_the_command_of_the_settings(home: Home, tmp_path: Path) -> None:
     said = tmp_path / "said"
     home.script("t3", f'for each in "$@"; do echo "$each"; done > "{said}"')
+    home.run("config", "set", "jobs.harness", "t3-code")
     job = home.submit("--wake", "--label", "tests", "--", "false", T3CODE_THREAD_ID=THREAD)
     found = home.finished(job)
     assert found["notifications"][0] | {"at": 0} == {
@@ -712,7 +713,9 @@ def test_waking_a_thread_uses_the_command_of_the_settings(home: Home, tmp_path: 
     assert lines[:3] == ["thread", "send", THREAD]
     assert f"bcoord job {job} (tests) ended: failed, exit code 1" in lines[3]
     without = home.run("submit", "--wake", "--", "true")
-    assert (without.returncode, without.stdout) == (2, "")
+    assert without.returncode == 0, without.stderr
+    assert "nobody is woken" in without.stderr
+    assert home.finished(without.stdout.strip())["notifications"] == []
 
 
 def test_a_failed_notification_is_tried_again_and_does_not_change_the_job(home: Home) -> None:
