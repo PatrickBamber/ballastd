@@ -634,3 +634,13 @@ def test_a_record_never_holds_text_outside_the_allowlist(
     )
     for record in records:
         assert set(_strings(dict(record.fields))) <= _ALLOWED
+
+
+def test_switched_off_there_is_no_problem_any_more(tmp_path: Path) -> None:
+    (tmp_path / "file").write_bytes(b"")
+    log = TelemetryLog(tmp_path / "file" / "telemetry", AdvancedSettings())
+    log.note(marked(1))
+    log.flush()
+    assert problem(log) is not None
+    log.configure(limits(telemetry_log=False))
+    assert problem(log) is None

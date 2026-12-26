@@ -146,13 +146,13 @@ class MacosPressureProbe:
         self._geometry: tuple[int, int] | None = None
 
     def _sysctl(self) -> SysctlRows | None:
-        """``None``: the call as a whole failed. Exit status 1 only says that a key does not
-        exist; the others are printed all the same."""
+        """``None``: the call as a whole failed. The exit status is the number of keys that
+        this macOS does not know; it prints the others all the same."""
         try:
             done = run_tool([_SYSCTL, *SYSCTL_KEYS], self._runner)
-            if done.returncode not in (0, 1):
-                return None
-            return parse_sysctl(done.stdout)
+            rows = parse_sysctl(done.stdout)
+            missing = sum(1 for key in SYSCTL_KEYS if key not in rows.values)
+            return rows if done.returncode == missing else None
         except ProbeError:
             return None
 

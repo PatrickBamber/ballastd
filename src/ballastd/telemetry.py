@@ -316,6 +316,7 @@ class TelemetryLog:
             if not settings.telemetry_log:
                 self._queue.clear()
                 self._dropped = 0
+                self.problem = None
                 return
         if not self._io.acquire(blocking=False):
             return

@@ -145,7 +145,7 @@ def test_only_the_command_name_is_asked_for() -> None:
 
 @pytest.mark.parametrize(
     "text",
-    ["", "\n", "1 0 1 10\n", "x 0 1 10 a\n", "1 0 1 -5 a\n", "1 0 1 1 a\n1 0 1 1 b\n"],
+    ["", "\n", "1 0 1\n", "x 0 1 10 a\n", "1 0 1 -5 a\n", "1 0 1 1 a\n1 0 1 1 b\n"],
 )
 def test_malformed_or_empty_listing(text: str) -> None:
     with pytest.raises(ProbeError):
@@ -168,3 +168,15 @@ def test_real_programs() -> None:
     found = ProgramList().read_programs()
     assert found
     assert all(p.processes > 0 and len(p.name) <= 48 for p in found)
+
+
+def test_a_process_without_a_name_does_not_hide_the_others() -> None:
+    assert programs("10 1 10 2048\n11 1 11 1024 node\n") == [
+        (REDACTED, 2048, 1),
+        ("node", 1024, 1),
+    ]
+
+
+def test_hidden_names_are_not_added_up_unless_the_command_is_the_same() -> None:
+    text = "10 1 10 300 a@b\n11 1 11 200 c@d\n12 1 12 100 a@b\n"
+    assert programs(text) == [(REDACTED, 400, 2), (REDACTED, 200, 1)]

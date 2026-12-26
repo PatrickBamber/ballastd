@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -17,12 +17,14 @@ from pydantic import ValidationError
 from ballastd.advancedsettings import SETTINGS, AdvancedSettings, AdvancedSettingsChange
 from ballastd.api.runtime import Components, ServerSettings, build_components
 from ballastd.api.server import create_app
+from ballastd.audit import listen
 from ballastd.cli import _human_status, main
 from ballastd.client import BallastClient
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.errors import ProbeError
 from ballastd.orchestrator.host_guard import HostGuard
-from ballastd.probes.protocol import HostPressure
+from ballastd.probes.protocol import HostPressure, ProgramUsage
+from ballastd.reservation import CgroupTarget, PidTarget
 from ballastd.telemetry import read_records
 from tests.asgi import AsgiClient, running
 from tests.test_dashboard_api import parse, workload
@@ -44,18 +46,33 @@ class Mac:
         return self.now
 
 
+class Processes:
+    """Every process ID is that of a process."""
+
+    def resolve_cgroup(self, path: str) -> CgroupTarget:
+        raise AssertionError(path)
+
+    def resolve_pid(self, pid: int) -> PidTarget:
+        return PidTarget(pid=pid, start_time_ticks=1)
+
+    def group_of(self, target: object) -> str | None:
+        return None
+
+
 def daemon(
     tmp_path: Path,
     mac: Mac,
     scenario: Callable[[AsgiClient], Awaitable[None]],
+    *,
     advanced: dict[str, Any] | None = None,
     driver: DriverKind = "fake",
+    programs: Programs | None = None,
 ) -> None:
     config = parse(tmp_path, workload("one", 4), advanced=advanced or {})
 
     def factory(config: DaemonConfig, _: DriverKind) -> Components:
-        guard = HostGuard(mac, Programs(), config.advanced)
-        return replace(build_components(config, "fake"), guard=guard)
+        guard = HostGuard(mac, programs or Programs(), config.advanced)
+        return replace(build_components(config, "fake"), guard=guard, attributor=Processes())
 
     async def run() -> None:
         app = create_app(ServerSettings(config=config, driver=driver), components_factory=factory)
@@ -146,8 +163,8 @@ def test_limits_of_the_file_and_saved_ones_hold_from_the_first_admission(tmp_pat
         row = next(r for r in rows if r["name"] == "macos_swapfiles")
         assert (row["value"], row["source"], row["fallback"]) == (4, "saved", 3)
 
-    daemon(tmp_path, mac, refused, {"macos_swapfiles": 3})
-    daemon(tmp_path, mac, admitted, {"macos_swapfiles": 3})
+    daemon(tmp_path, mac, refused, advanced={"macos_swapfiles": 3})
+    daemon(tmp_path, mac, admitted, advanced={"macos_swapfiles": 3})
 
 
 def test_every_row_goes_round_at_both_ends_of_its_range_and_not_beyond(tmp_path: Path) -> None:
@@ -252,7 +269,7 @@ def test_the_crash_log_has_the_figures_and_the_refusal_and_no_names(
         mac.now = reading()
         assert (await reserve(c)).status in (200, 201)
 
-    daemon(tmp_path, mac, scenario, {"telemetry_interval_s": 1.0}, driver="process")
+    daemon(tmp_path, mac, scenario, advanced={"telemetry_interval_s": 1.0}, driver="process")
     files = list(tmp_path.rglob("host*.jsonl"))
     assert files
     records = read_records(files[0].parent)
@@ -263,3 +280,46 @@ def test_the_crash_log_has_the_figures_and_the_refusal_and_no_names(
     assert len(refusals) == 1
     assert "cli-someone" not in json.dumps(records)
     assert "cli-someone" not in files[0].read_text(encoding="utf-8")
+
+
+def test_each_refusal_by_the_cap_of_programs_is_told_and_so_is_its_end(tmp_path: Path) -> None:
+    mac = Mac()
+    big = ProgramUsage(name="llama-server", rss_bytes=12 * 2**30, processes=1)
+    small = ProgramUsage(name="vim", rss_bytes=1, processes=1)
+    others = Programs(big)
+    told: list[tuple[str, object]] = []
+
+    async def scenario(c: AsgiClient) -> None:
+        for found, refused in ((big, True), (big, True), (small, False), (big, True)):
+            others.programs = (found,)
+            assert ((await reserve(c)).status == 503) is refused
+
+    def heard(event: str, fields: Mapping[str, object]) -> None:
+        if event.startswith("guard."):
+            told.append((event, fields.get("signals")))
+
+    stop = listen(heard)
+    try:
+        limits = {"heavy_watch": True, "heavy_enforce": True, "telemetry_interval_s": 3600}
+        daemon(tmp_path, mac, scenario, advanced=limits, programs=others)
+    finally:
+        stop()
+    assert told == [
+        ("guard.refuse", "processes"),
+        ("guard.clear", None),
+        ("guard.refuse", "processes"),
+    ]
+
+
+def test_a_process_that_was_just_reserved_is_no_other_program(tmp_path: Path) -> None:
+    others = Programs(ProgramUsage(name="vim", rss_bytes=1, processes=1))
+
+    async def scenario(c: AsgiClient) -> None:
+        body = {"size": "1GiB", "owner": "cli-someone", "pid": 4242}
+        made = await c.request("POST", "/reservations", body)
+        assert made.status in (200, 201)
+        await reserve(c)
+        assert others.managed == {4242}
+
+    limits = {"heavy_watch": True, "telemetry_interval_s": 3600}
+    daemon(tmp_path, Mac(), scenario, advanced=limits, programs=others)

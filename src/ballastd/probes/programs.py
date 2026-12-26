@@ -105,15 +105,20 @@ class ProcessRow:
 
 
 def parse_programs(text: str) -> tuple[ProcessRow, ...]:
-    """``pid ppid pgid rss command`` lines; ``rss`` is in KiB and the command may hold spaces."""
+    """``pid ppid pgid rss command`` lines; ``rss`` is in KiB. The command may hold spaces, and
+    a process may have given itself an empty one."""
     rows: dict[int, ProcessRow] = {}
     with reading("ps"):
         for line in text.splitlines():
             if not line.strip():
                 continue
-            pid, parent, group, rss, command = line.split(maxsplit=4)
+            pid, parent, group, rss, *command = line.split(maxsplit=4)
             row = ProcessRow(
-                count(pid), count(parent), count(group), count(rss) * 1024, command.rstrip()
+                count(pid),
+                count(parent),
+                count(group),
+                count(rss) * 1024,
+                "".join(command).rstrip(),
             )
             if row.pid in rows:
                 raise ValueError("duplicate pid")
@@ -139,7 +144,8 @@ def _excluded(rows: tuple[ProcessRow, ...], own: int, managed: Collection[int]) 
 
 
 class ProgramList:
-    """``ProgramProbe`` of macOS."""
+    """``ProgramProbe`` of macOS. Processes are added up by the name that is shown, but those
+    whose name is hidden only with others of the very same command."""
 
     def __init__(self, runner: Runner = subprocess.run, *, own_pid: int | None = None) -> None:
         self._runner = runner
@@ -151,16 +157,17 @@ class ProgramList:
             raise ProbeError(f"ps exited with {done.returncode}")
         rows = parse_programs(done.stdout)
         left_out = _excluded(rows, self._own_pid, managed)
-        totals: dict[str, tuple[int, int]] = {}
+        totals: dict[tuple[str, str], tuple[int, int]] = {}
         for row in rows:
             if row.pid in left_out:
                 continue
             name = safe_name(row.command)
-            size, processes = totals.get(name, (0, 0))
-            totals[name] = (size + row.rss_bytes, processes + 1)
+            key = (name, row.command if name == REDACTED else "")
+            size, processes = totals.get(key, (0, 0))
+            totals[key] = (size + row.rss_bytes, processes + 1)
         return tuple(
             ProgramUsage(name=name, rss_bytes=size, processes=processes)
-            for name, (size, processes) in sorted(
+            for (name, _), (size, processes) in sorted(
                 totals.items(), key=lambda item: (-item[1][0], item[0])
             )
         )

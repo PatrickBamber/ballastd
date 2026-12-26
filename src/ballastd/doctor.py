@@ -305,13 +305,18 @@ def _check_state(db: Path, system: str) -> list[DoctorCheck]:
     return checks
 
 
-def _check_pressure_guard(probe: HostPressureProbe) -> DoctorCheck:
+def _check_pressure_guard(probe: HostPressureProbe, limits: AdvancedSettings) -> DoctorCheck:
     """What holds admissions back on macOS, and whether its figures can be read."""
 
     def check(status: CheckStatus, detail: str) -> DoctorCheck:
         return DoctorCheck("pressure_guard", status, detail)
 
-    limits = AdvancedSettings()
+    if not limits.macos_guard:
+        return check(
+            CheckStatus.WARN,
+            "macOS has no PSI, and the macOS memory pressure guard is off "
+            "([advanced] macos_guard): nothing refuses new work while this Mac is short of memory",
+        )
     levels = " and ".join(
         f"'{level}'"
         for level, refused in (
@@ -321,7 +326,7 @@ def _check_pressure_guard(probe: HostPressureProbe) -> DoctorCheck:
         if refused
     )
     said = (
-        "macOS has no PSI; the macOS memory pressure guard is active instead. Default limits: "
+        "macOS has no PSI; the macOS memory pressure guard is active instead. Configured limits: "
         f"refuse at the kernel's pressure level {levels}, "
         f"compressor segments {limits.macos_segments_percent:g}%, swap "
         f"{limits.macos_swap_used_percent:g}% of memory, {limits.macos_swapfiles} swap files, "
@@ -410,7 +415,6 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
         ]
         if system == "darwin":
             del absent[0]
-            checks.append(_check_pressure_guard(pressure or MacosPressureProbe()))
         for name, what in absent:
             detail = f"{what} is Linux-only; unavailable on {system}"
             if name == "psi" and system == "win32":
@@ -451,6 +455,10 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
             cfg = load_config(config_path)
         except (BallastError, ValidationError) as exc:
             checks.append(DoctorCheck("config", CheckStatus.FAIL, _config_error(exc)))
+
+    if system == "darwin":
+        limits = cfg.advanced if cfg is not None else AdvancedSettings()
+        checks.append(_check_pressure_guard(pressure or MacosPressureProbe(), limits))
 
     options = cfg.daemon if cfg is not None else DaemonOptions()
     if system == "win32" and hostos.is_packaged_windows_python():
