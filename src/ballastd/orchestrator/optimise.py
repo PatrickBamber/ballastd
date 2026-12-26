@@ -458,9 +458,8 @@ class Optimiser:
         record = self._orch.store.get_workload(workload_id)
         if record is None or record.state is not WorkloadState.RUNNING:
             return None
-        return None if self._orch.is_busy(workload_id) else self._lease(workload_id)
-
-    def _lease(self, workload_id: str) -> Lease | None:
+        if self._orch.is_busy(workload_id):
+            return None
         return self._orch.store.get_lease_by_workload(workload_id)
 
     def _configured(self, workload_id: str) -> tuple[str, IdleRules]:
