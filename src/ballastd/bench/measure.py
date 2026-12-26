@@ -34,7 +34,7 @@ from ballastd.bench.result import (
     output_folder,
 )
 from ballastd.bench.timing import Call, milliseconds, timed_requests
-from ballastd.client import BallastClient, DaemonUnreachable, quote_segment
+from ballastd.client import ApiError, BallastClient, DaemonUnreachable, quote_segment
 from ballastd.config import DaemonConfig
 from ballastd.errors import BallastError, BenchFailed, BenchOutputRefused
 from ballastd.masking import homeless
@@ -68,6 +68,10 @@ class _OutOfTime(Exception):
     pass
 
 
+class _NotWritten(Exception):
+    """The raw data cannot be kept, so there is no point in going on."""
+
+
 @dataclass
 class _Run:
     raw: IO[str]
@@ -86,8 +90,11 @@ class _Run:
         time.sleep(min(seconds, self.left()))
 
     def write(self, row: dict[str, object]) -> None:
-        self.raw.write(json.dumps(row, sort_keys=True) + "\n")
-        self.raw.flush()
+        try:
+            self.raw.write(json.dumps(row, sort_keys=True) + "\n")
+            self.raw.flush()
+        except OSError as exc:
+            raise _NotWritten(type(exc).__name__) from exc
 
     def add(self, name: FigureName, ms: float, *, warmup: bool = False, **more: object) -> None:
         self.write({"figure": name, "ms": ms, "warmup": warmup, **more})
@@ -182,7 +189,7 @@ def _requests(run: _Run, client: BallastClient, settings: AdvancedSettings) -> N
             run.left()
 
 
-def _cycles(run: _Run, client: BallastClient, settings: AdvancedSettings) -> None:
+def _cycles(run: _Run, client: BallastClient, settings: AdvancedSettings, pool: str) -> None:
     run.say("timing admissions and reservations of a private daemon")
 
     def timed(name: FigureName, warmup: bool, method: str, path: str, body: object) -> object:
@@ -192,7 +199,6 @@ def _cycles(run: _Run, client: BallastClient, settings: AdvancedSettings) -> Non
         run.add(name, milliseconds(begun), warmup=warmup)
         return answer
 
-    pool = client.call("GET", "/status")["pools"][0]["pool"]
     owner = {"owner": _OWNER}
     hold = {**owner, "bytes": CHARGE_BYTES, "pool": pool, "evict": False}
     for number in range(settings.bench_cycles + 1):
@@ -234,7 +240,7 @@ def _daemon(run: _Run, job: BenchJob, folder: Path) -> None:
             run.add("daemon_start", round(seconds * 1000, 3))
             if number == 0:
                 _requests(run, client, settings)
-                _cycles(run, client, settings)
+                _cycles(run, client, settings, job.topology.domains[0].pool)
 
 
 def _summary(
@@ -284,12 +290,13 @@ def run_bench(job: BenchJob, say: Say = _nothing) -> tuple[BenchResult, Path]:
                     measure()
                 except _OutOfTime:
                     run.problems.append(f"{name}: cut short by bench_time_limit_s")
-                except (BallastError, DaemonUnreachable, RuntimeError) as exc:
+                except (BallastError, ApiError, DaemonUnreachable, RuntimeError, OSError) as exc:
                     run.problems.append(f"{name}: {_reason(exc)}")
         result = _summary(run, found, job.topology, run_id=run_id, begun=begun, raw=raw)
-        with (folder / RESULT_NAME).open("x", encoding="utf-8") as stream:
-            stream.write(result.model_dump_json(indent=2) + "\n")
-    except OSError as exc:
+        partial = folder / f"{RESULT_NAME}.partial"
+        partial.write_text(result.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        partial.replace(folder / RESULT_NAME)
+    except (OSError, _NotWritten) as exc:
         raise BenchOutputRefused(
             f"the benchmark could not be written ({type(exc).__name__})"
         ) from exc
@@ -297,4 +304,6 @@ def run_bench(job: BenchJob, say: Say = _nothing) -> tuple[BenchResult, Path]:
 
 
 def _reason(exc: Exception) -> str:
+    if isinstance(exc, ApiError):
+        return f"the private daemon answered {exc.code}"
     return homeless([str(exc)])[0] if isinstance(exc, BallastError) else type(exc).__name__

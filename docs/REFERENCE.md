@@ -500,7 +500,8 @@ daemon listens on loopback with a random token, and ends when the benchmark does
 
 **Where data goes.** Each run has a folder `<output>/<run_id>/` with `raw.jsonl`, `result.json` and `daemon.log`. The default
 output folder is `%LOCALAPPDATA%\ballastd\bench` (Windows), `~/Library/Application Support/ballastd/bench` (macOS) or
-`$XDG_DATA_HOME/ballastd/bench` (Linux, default `~/.local/share`); `bench_output_dir` names another one. A folder in a checkout of
+`$XDG_DATA_HOME/ballastd/bench` (Linux, default `~/.local/share`); `bench_output_dir` names another one. Whoever may read the settings sees
+that folder, with your home as `~`. A folder in a checkout of
 ballastd and a `\\host\share` path are refused. ballastd never overwrites or deletes a run. `raw.jsonl` and `result.json` name
 neither the machine nor its user; `daemon.log` is error output as it is, so read it before you share it.
 

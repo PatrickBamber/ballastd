@@ -74,7 +74,7 @@ from ballastd.api.schemas import (
 )
 from ballastd.autosettings import SETTINGS, AutoSettingsChange, Setting, Value
 from ballastd.bench.result import BenchResult
-from ballastd.bench.tune import TunePlan, propose
+from ballastd.bench.tune import TunePlan, configured_pools, propose
 from ballastd.buildinfo import build_commit
 from ballastd.errors import (
     BallastError,
@@ -161,9 +161,10 @@ def _shown(value: Value) -> Value:
     if not isinstance(value, str) or not value or value.startswith("~"):
         return value
     try:
-        return str("~" / Path(value).relative_to(Path.home()))
+        inside = Path(value).relative_to(Path.home())
     except (ValueError, RuntimeError):
         return value
+    return str("~" / inside) if inside.parts else "~/"
 
 
 def _limits(each: Setting) -> tuple[Value | None, Value | None]:
@@ -710,11 +711,10 @@ class BallastService:
         found = await asyncio.to_thread(
             kept_result, self.runtime.advanced_settings.current, request.run_id
         )
-        floors = {pool.id: pool.floor_bytes for pool in self.runtime.config.topology.pools}
         return propose(
             found.result,
             self.runtime.advanced_settings.current,
-            floors,
+            configured_pools(self.runtime.config),
             here=found.here,
             at=datetime.now(UTC),
         )
