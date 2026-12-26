@@ -53,7 +53,8 @@ adopts or safely stops it; `ballast doctor` passes with the new driver.
 ## Phase B: Windows daemon and GPU probes
 
 Implemented in v0.3.0. The daemon was verified on Windows 11 with a discrete AMD
-GPU (RX 9070 XT) and standard Python; a discrete NVIDIA GPU is still pending. The
+GPU (RX 9070 XT) and standard Python; full verification on a discrete NVIDIA GPU is pending after
+[issues on an RTX 3080 laptop](SETUP.md#windows-with-an-nvidia-card). The
 `process` driver is refused on the Microsoft Store's (MSIX) Python. One item was built
 differently from the plan below: jobs use `KILL_ON_JOB_CLOSE`, so workloads end with the
 daemon instead of surviving its restart.
@@ -157,8 +158,8 @@ Status on the way to v0.3.0. Update a row only when the check has been run.
 | Service install and lifecycle | Verified, systemd | Verified, launchd | Verified, Task Scheduler (without a restart of the PC) | CI only |
 | Real workload launch and verified release | Verified | Verified | Verified, AMD GPU | CI only |
 | Host or unified memory probe | Verified | Verified | Verified | CI only |
-| Pool-level GPU memory | – (unified pool) | – (unified pool) | Verified, AMD; NVIDIA CI only | CI only |
-| Per-process GPU memory | Verified, NVML | – (Metal memory outside RSS stays held) | Verified, AMD; NVIDIA CI only | CI only, **hardware unverified** |
+| Pool-level GPU memory | – (unified pool) | – (unified pool) | Verified, AMD; NVIDIA verification pending | CI only |
+| Per-process GPU memory | Verified, NVML | – (Metal memory outside RSS stays held) | Verified, AMD; NVIDIA verification pending | CI only, **hardware unverified** |
 
 **Linux AMD hardware is unverified throughout.** Nothing in that column has been run
 on a real Linux AMD host. Linux with a discrete NVIDIA GPU has no column of its own:

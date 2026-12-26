@@ -6,7 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-26
+
 ### Added
+
+- **Optional job coordination (#28, #34).** On Linux and macOS, `bcoord` lets batch jobs give way to
+  interactive work and queues benchmarks so they run one at a time. With a running daemon, jobs
+  that declare memory use `ballast reserve --no-evict`. Batch jobs on Apple Silicon now use
+  utility QoS by default. See the [separate installation instructions](packages/coord/README.md).
 
 - CI also runs the test suite on macOS (Apple Silicon, Python 3.12 and 3.14). Before, it tested the macOS code only on Linux.
 - `scripts/mac_smoke.sh` installs ballastd into a temporary directory on a Mac and checks it end to end.
@@ -14,24 +21,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stops, how many stops in a row, how long a plan stays valid, and how long to wait for a server. The defaults are the figures that were fixed before.
   Change them in the dashboard under **Advanced**, with `ballast auto`, in `[auto_optimise]` in `ballastd.toml`, or over MCP.
 - `ballast auto mode` turns Auto Optimise on and off from the command line.
-- **A reservation can wait for room:** `ballast reserve --wait S`, or `wait_s` over HTTP and MCP, up to 60 seconds. Before, a caller that saw enough
+- **A reservation can wait for room (#36):** `ballast reserve --wait S`, or `wait_s` over HTTP and MCP, up to 60 seconds. Before, a caller that saw enough
   room in `GET /status` could still be refused because another one was faster. A refusal now has details: what
   would fit (`admissible_bytes`) and when to ask again (`retry_after_s`).
-- **Swap and memory pressure on macOS** in `GET /status`, `ballast status`, MCP `get_status` and the dashboard. They are only shown.
+- **Swap and memory pressure on macOS (#36)** in `GET /status`, `ballast status`, MCP `get_status` and the dashboard. They are only shown.
 
 ### Fixed
 
-- **macOS counted the memory of `ballast reserve` twice:** the reservation stayed held in full on top of what the command used, so about half as
+- **macOS counted the memory of `ballast reserve` twice (#36):** the reservation stayed held in full on top of what the command used, so about half as
   many jobs ran at once. It is now attributed to the command's process and everything that starts, and all reservations are
   credited, not only the largest. Pages that forked processes share, and pages of mapped files, still stay held. `--pid` on macOS now includes descendants. On Linux
   without a systemd user manager the command's own process is measured.
-- A workload could stop a running one of a higher priority: priority only sorted the victims. Now a workload
+- **Higher-priority workloads are protected (#35).** Previously, priority only sorted the victims. Now a workload
   stops only those of the same or a lower priority, and a reservation only those of priority 0 or lower. If that
   does not make enough room, the request fails with `insufficient_memory`, and the message and the plan
   name the workloads that were left alone. This is also
   the answer, instead of `recently_evicted`, to an evicted workload that asks again while only higher priorities
   are in its way. **A request that stopped a higher priority before is now refused.**
-- `ballast mcp config` printed an entry with `--url http://127.0.0.1:7433`, whatever port the daemon has, and
+- **Local MCP setup (#33).** `ballast mcp config` printed an entry with `--url http://127.0.0.1:7433`, whatever port the daemon has, and
   an address that is given never gets the local token: a daemon with tokens answered 401. The entry for the daemon of this machine now has
   no address, so `ballast mcp` finds it and its token file. **Print an existing entry again, or remove `--url` from it.**
 - An MCP client that passes on `${BALLASTD_TOKEN}` as it is, instead of its value, no longer sends that text as the token.

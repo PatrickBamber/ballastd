@@ -8,7 +8,7 @@ Interfaces: `ballast` CLI (also installed as `ballastd`), loopback HTTP API (def
 
 With `$XDG_CONFIG_HOME` set, use it instead of `~/.config` throughout.
 
-1. `uv tool install "ballastd[links]"` from PyPI, or `pipx install "ballastd[links]"` (optional extras: `links` for linked machines, `tray` for the tray icon; from the repository: `uv tool install "ballastd[links] @ git+https://github.com/PatrickBamber/ballastd@v0.6.2"`; from a checkout: `uv tool install .`)
+1. `uv tool install "ballastd[links]"` from PyPI, or `pipx install "ballastd[links]"` (optional extras: `links` for linked machines, `tray` for the tray icon; from the repository: `uv tool install "ballastd[links] @ git+https://github.com/PatrickBamber/ballastd@v0.6.3"`; from a checkout: `uv tool install .`)
 2. `ballast init --detect -o ~/.config/ballastd/ballastd.toml` - read-only detection; sets `cgroup_parent = "auto"` when systemd user cgroup delegation is available
 3. `ballast doctor --config ~/.config/ballastd/ballastd.toml` - read-only; on Linux `cgroup_delegation` must be `ok`
 4. `ballast service install` - systemd user unit (`Delegate=yes`, `Restart=always`) on Linux, LaunchAgent (`KeepAlive`) on macOS, Task Scheduler task with a supervisor on Windows; `ballast service start|stop|status`; `--dry-run` / `ballast service print` preview it; `status` exits 0 only when running
