@@ -147,6 +147,11 @@ arm would have stopped, and looks when that workload was used next.
 - All arms see the same records, so they differ only in their settings.
 - After a stop in the shadow the workload counts as gone and its memory as free, until it is used again. Then it
   counts as loaded again, and the wait is the usual time of its start.
+- Each stop is listed with its time, the free memory and when its workload was used again. A window that the record does not
+  cover to its end counts as *not judged*, never as "not needed". `--hours` leaves out what came later.
+- *Balanced* and *aggressive* are the defaults, as the record does not hold the settings of the machine. *Always-low* acts as if memory
+  were always short: it tests the choice of the moment, and is no proposal.
+- When a workload counts as idle was decided by the recorded daemon, so other limits for that can't be tried on a record.
 - **Limits.** People do not notice the shadow, so nobody waits less because of the memory it would have freed. The use of
   a server is read every 15 s, so a request that begins just before a stop is counted as missed, though the real daemon asks
   again right before a stop. One machine and a few days are few.
