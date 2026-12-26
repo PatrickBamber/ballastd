@@ -138,3 +138,17 @@ def test_every_real_setting_has_its_group_and_its_default_is_accepted(tmp_path: 
     )
     assert "Other" not in groups
     assert not any(wrong)
+
+
+def test_a_size_that_is_shown_is_the_same_size_when_it_is_typed(tmp_path: Path) -> None:
+    sizes = [2**16, 4 * 2**20, 100 * 2**20, GIB, 3]
+    rows = [setting("telemetry_file_bytes", "bytes", size, 0, 2**40) for size in sizes]
+    again = "given.map((row) => form.valueOf(row, form.typed(row, row.value)))"
+    assert evaluate(tmp_path, again, rows) == sizes
+    assert evaluate(tmp_path, "given.map(form.sizeText)", [2**16]) == ["64 KiB"]
+
+
+def test_a_reset_of_one_setting_keeps_the_other_edits(tmp_path: Path) -> None:
+    draft = {"macos_swapfiles": "9", "macos_vm_free_bytes": "2"}
+    kept = evaluate(tmp_path, 'form.draftWithout(given, ["macos_vm_free_bytes"])', draft)
+    assert kept == {"macos_swapfiles": "9"}

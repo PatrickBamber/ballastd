@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -302,8 +303,9 @@ class DaemonRuntime:
         self.listener: Callable[[], ListenerState] | None = None
         """How the listener for other machines does (``None``: there are no links)."""
         self.telemetry: TelemetryLog | None = None
-        self._unlisten: Callable[[], None] | None = None
-        self._refused: tuple[str, ...] = ()
+        self._unlisten: list[Callable[[], None]] = []
+        self._refused: frozenset[str] = frozenset()
+        self._refused_lock = threading.Lock()
         self._noted = asyncio.Event()
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
@@ -555,11 +557,19 @@ class DaemonRuntime:
 
     def _start_telemetry(self, settings: AdvancedSettings, boot_id: str) -> None:
         """The crash log, for real hosts only, and what the guard and the ledger tell it."""
-        if self.host_guard is not None:
-            self.host_guard.on_refusal = self._guard_refused
+        loop = asyncio.get_running_loop()
+        if (guard := self.host_guard) is not None:
+            guard.on_admission = self._guard_judged
+            self._know_managed(guard)
+
+            def changed(event: AuditEvent, _: Mapping[str, AuditValue]) -> None:
+                if event.startswith(("lease.", "reservation.", "workload.")):
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(self._know_managed, guard)
+
+            self._unlisten.append(listen(changed))
         if self.settings.driver != "process":
             return
-        loop = asyncio.get_running_loop()
         telemetry = TelemetryLog(
             Path(self.config.state_dir) / "telemetry", settings, boot_id=boot_id
         )
@@ -570,34 +580,36 @@ class DaemonRuntime:
             with suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._noted.set)
 
-        self.telemetry, self._unlisten = telemetry, listen(decided)
+        self.telemetry = telemetry
+        self._unlisten.append(listen(decided))
 
     async def _stop_telemetry(self) -> None:
-        if self._unlisten is not None:
-            self._unlisten()
-            self._unlisten = None
+        while self._unlisten:
+            self._unlisten.pop()()
         if self.telemetry is not None:
             telemetry, self.telemetry = self.telemetry, None
             telemetry.note(stop_record())
             await asyncio.to_thread(telemetry.flush)
             await asyncio.to_thread(telemetry.close)
 
-    def _guard_refused(self, verdict: HostVerdict) -> None:
-        """Said once for each set of reasons, however often a client asks again."""
-        names = tuple(sorted({s.name for s in verdict.signals if s.refuses}))
-        if names != self._refused:
-            self._refused = names
-            audit("guard.refuse", signals=",".join(names))
-
-    def _guard_looked(self, verdict: HostVerdict) -> None:
-        if verdict.refusing:
-            self._guard_refused(verdict)
-        elif self._refused and self._refused != ("processes",):
-            self._refused = ()
-            audit("guard.clear")
+    def _guard_judged(self, verdict: HostVerdict, *, programs: bool = True) -> None:
+        """Said once for each set of reasons, however often a client asks again. A verdict
+        without a look at the other ``programs`` leaves what was said of them as it is."""
+        names = {s.name for s in verdict.signals if s.refuses} if verdict.refusing else set()
+        with self._refused_lock:
+            before = self._refused
+            unseen = not programs and verdict.enforced
+            found = frozenset(names | (before & {"processes"}) if unseen else names)
+            self._refused = found
+            if found and found != before:
+                audit("guard.refuse", signals=",".join(sorted(found)))
+            elif before and not found:
+                audit("guard.clear")
 
     def _know_managed(self, guard: HostGuard) -> None:
-        """What the ledger counts already is no other program."""
+        """What the ledger counts already is no other program. Asked again after each change."""
+        if self._stop.is_set():
+            return
         leases = (lease.process for lease in self.store.list_leases())
         targets = (r.target for r in self.store.list_reservations())
         guard.managed = frozenset(
@@ -613,7 +625,7 @@ class DaemonRuntime:
         if guard is not None:
             self._know_managed(guard)
             verdict = await asyncio.to_thread(partial(guard.check, programs=False))
-            self._guard_looked(verdict)
+            self._guard_judged(verdict, programs=False)
         if telemetry is not None:
             ledger = self.orchestrator.ledger
             rooms = ((p.kind, ledger.pool_headroom(p.id)) for p in ledger.topology.pools)

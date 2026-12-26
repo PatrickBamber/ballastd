@@ -275,7 +275,8 @@ class HostGuard:
         self._rate: float | None = None
         self.managed: frozenset[int] = frozenset()
         """Process groups and processes that the ledger already counts."""
-        self.on_refusal: Callable[[HostVerdict], None] | None = None
+        self.on_admission: Callable[[HostVerdict], None] | None = None
+        """Told every verdict on an admission, from the thread that asked."""
 
     @property
     def settings(self) -> AdvancedSettings:
@@ -332,8 +333,8 @@ class HostGuard:
         if not self._settings.macos_guard:
             return HostVerdict(False, (), None)
         verdict = self.check()
+        if self.on_admission is not None:
+            self.on_admission(verdict)
         if verdict.refusing:
-            if self.on_refusal is not None:
-                self.on_refusal(verdict)
             raise ThrashDetected(verdict)
         return verdict

@@ -178,12 +178,12 @@ def test_a_switched_off_guard_still_says_what_it_sees() -> None:
 def test_the_guard_refuses_and_recovers_and_tells() -> None:
     told: list[HostVerdict] = []
     guard = HostGuard(Probe(reading(level="warning"), reading()))
-    guard.on_refusal = told.append
+    guard.on_admission = told.append
     with pytest.raises(ThrashDetected, match=r"memory pressure \(warning\)") as refused:
         guard.require_admission_safe()
     assert refused.value.code == "memory_thrashing"
-    assert len(told) == 1
     assert not guard.require_admission_safe().refusing
+    assert [v.refusing for v in told] == [True, False]
 
 
 def test_a_probe_that_fails_refuses_until_the_guard_is_turned_off() -> None:

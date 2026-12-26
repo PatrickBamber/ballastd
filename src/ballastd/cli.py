@@ -619,7 +619,10 @@ def _pressure_lines(data: dict[str, Any]) -> list[str]:
     if problem := data.get("telemetry_problem"):
         lines.append(f"crash log: cannot be written ({problem})")
     if (pressure := psi.get("level")) is not None:
-        lines.append(f"memory pressure: {pressure} ({psi['available_percent']}% available)")
+        free = psi.get("available_percent")
+        lines.append(
+            f"memory pressure: {pressure}" + ("" if free is None else f" ({free}% available)")
+        )
     return lines
 
 

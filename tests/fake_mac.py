@@ -88,11 +88,12 @@ class FakeMac:
         return self.run(argv, **kwargs)
 
     def _named(self, names: list[str]) -> subprocess.CompletedProcess[str]:
-        """``sysctl`` without ``-n``."""
+        """``sysctl`` without ``-n``. It exits with the number of unknown names."""
         rows = "".join(f"{n}: {self.sysctl[n]}\n" for n in names if n in self.sysctl)
         missing = [n for n in names if n not in self.sysctl]
         if missing:
-            return done(rows, rc=1, stderr=f"sysctl: unknown oid '{missing[0]}'")
+            said = "".join(f"sysctl: unknown oid '{name}'\n" for name in missing)
+            return done(rows, rc=len(missing), stderr=said)
         return done(rows)
 
     def disk(self, path: str) -> Disk:

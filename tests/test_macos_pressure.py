@@ -10,6 +10,8 @@ from typing import Any
 
 import pytest
 
+from ballastd.advancedsettings import AdvancedSettings
+from ballastd.config import DaemonConfig
 from ballastd.doctor import CheckStatus, run_doctor
 from ballastd.errors import ProbeError
 from ballastd.hostsetup import calibrate, recommend_floor, render_config
@@ -319,3 +321,32 @@ def test_doctor_on_windows_names_the_commit_limit(tmp_path: Path) -> None:
     by_name = {c.name: c for c in report.checks}
     assert "commit limit" in by_name["psi"].detail
     assert "pressure_guard" not in by_name
+
+
+def test_a_macos_without_any_segment_key_only_loses_that_signal() -> None:
+    host = mac()
+    del host.sysctl[SEGMENTS], host.sysctl[LIMIT]
+    found = host.pressure().read_host_pressure()
+    assert found.unsupported == ("segments",)
+    assert found.errors == {}
+    assert found.level == "normal"
+
+
+def test_doctor_says_that_the_configuration_turned_the_guard_off(tmp_path: Path) -> None:
+    host = mac()
+    detector = HardwareDetector(
+        tmp_path / "proc",
+        tmp_path / "sys",
+        apple=AppleGpuProbe(host),
+        system="darwin",
+        total_memory=lambda: 16 * GIB,
+    )
+    config = DaemonConfig(
+        state_dir=str(tmp_path / "state"),
+        topology=Topology.unified(capacity_bytes=16 * GIB, floor_bytes=0),
+        advanced=AdvancedSettings(macos_guard=False),
+    )
+    report = run_doctor(detector, system="darwin", config=config, pressure=host.pressure())
+    guard = next(c for c in report.checks if c.name == "pressure_guard")
+    assert guard.status is CheckStatus.WARN
+    assert "guard is off" in guard.detail
