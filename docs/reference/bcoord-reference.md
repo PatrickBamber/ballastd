@@ -6,7 +6,7 @@ machine. It works standalone or alongside `ballastd`.
 
 For design rationale, see [ADR 0011](../decisions/0011-coord-add-on.md),
 [ADR 0017](../decisions/0017-bcoord-scheduling-and-coordination.md) and
-[ADR 0018](../decisions/0018-harness-adapters.md).
+[ADR 0020](../decisions/0020-harness-adapters.md).
 
 ## Commands
 

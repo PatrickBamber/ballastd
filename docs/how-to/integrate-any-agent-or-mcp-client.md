@@ -144,4 +144,4 @@ Use `--key` to make submissions idempotent across agent retries.
 An agent without a shell can use `bcoord mcp` (stdio). It looks at jobs, waits for them and cancels
 them; it starts commands only with `bcoord mcp --allow-submit`. `bcoord skill` prints instructions
 for the agent. See the [package README](../../packages/coord/README.md#any-agent-harness) and
-[ADR 0018](../decisions/0018-harness-adapters.md).
+[ADR 0020](../decisions/0020-harness-adapters.md).
