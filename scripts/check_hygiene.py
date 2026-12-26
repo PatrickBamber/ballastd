@@ -40,7 +40,9 @@ _DISALLOWED_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
 )
 
 _IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.\d)")
-_IPV6_RE = re.compile(r"(?<![\w:])(?:[a-fA-F0-9]{0,4}:){2,8}[a-fA-F0-9]{0,4}(?![\w:])")
+_IPV6_RE = re.compile(
+    r"(?i)(?<!\w)f(?:[cd][0-9a-f]{2}|e[89ab][0-9a-f])(?::[0-9a-f]{0,4}){2,8}(?!\w)"
+)
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 # Patterns are assembled from segments so this script does not match its own source.
@@ -49,7 +51,9 @@ _PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("personal_home_path", re.compile(r"(?<![A-Za-z0-9_])/" + r"Users" + r"/[A-Za-z0-9._-]+")),
     (
         "windows_user_path",
-        re.compile(r"(?i)(?<!\w)[a-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+\S+"),
+        re.compile(
+            r"(?i)(?<!\w)[a-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+[^\s\\/\"'<>|:*?]"
+        ),
     ),
 )
 
@@ -166,7 +170,10 @@ def scan_text(
         findings.extend(_check_ipv4(line, path, lineno))
         for match in _IPV6_RE.finditer(line):
             try:
-                address = ipaddress.IPv6Address(match[0])
+                candidate = match[0]
+                if not candidate.endswith("::"):
+                    candidate = candidate.removesuffix(":")
+                address = ipaddress.IPv6Address(candidate)
             except ValueError:
                 continue
             if address.is_link_local or address.packed[0] in (252, 253):

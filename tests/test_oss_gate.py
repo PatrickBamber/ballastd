@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from check_hygiene import scan_text
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -88,3 +89,24 @@ def test_gate(tmp_path: Path, rule: str, value: str | None) -> None:
         assert f"[{rule}]" in result.stderr
         assert "1 finding(s)" in result.stderr
         assert (change if rule.endswith("_email") else filename) in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("sample", "expected"),
+    [
+        ("fe80" + "::1", ["private_ipv6"]),
+        ("fe80" + "::1: down", ["private_ipv6"]),
+        ("gateway:fe80" + "::1", ["private_ipv6"]),
+        ("addr=fd00" + "::1: x", ["private_ipv6"]),
+        ("fe80" + "::1%eth0", ["private_ipv6"]),
+        ("fc00" + "::", ["private_ipv6"]),
+        ("std::vector::x", []),
+        ("12:30:45", []),
+        ('"C:' + '\\\\Users\\\\"', []),
+        ("C:" + "\\Users\\", []),
+        ("C:" + r"\\Users\\fixture", ["windows_user_path"]),
+        ("C:" + r"\Users\fixture", ["windows_user_path"]),
+    ],
+)
+def test_address_and_path_boundaries(sample: str, expected: list[str]) -> None:
+    assert [finding.rule for finding in scan_text(sample)] == expected
