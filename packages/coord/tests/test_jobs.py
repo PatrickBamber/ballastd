@@ -281,7 +281,8 @@ def test_a_command_that_ends_while_it_is_looked_for_is_not_cancelled(
     )
     home.script(
         "ps",
-        f'if [ "$1" = -A ] && [ -f "{ready}" ] && [ ! -f "{go}" ]; then : > "{go}"\n'
+        f'if [ "$1" = -A ] && [ -f "{home.store.root}"/*/cancel ] && [ ! -f "{go}" ]; then\n'
+        f': > "{go}"\n'
         f'while [ ! -f "{tmp_path}/ended" ]; do sleep 0.02; done; fi\nexec /bin/ps "$@"',
     )
     home.run("config", "set", "jobs.grace_s", "0.2")
@@ -382,9 +383,9 @@ def test_what_a_command_leaves_running_ends_with_the_job(home: Home, tmp_path: P
     os.kill(left, signal.SIGKILL)
 
 
-@pytest.mark.parametrize("moment", ["signal", "list"])
+@pytest.mark.parametrize(("moment", "grace_s"), [("signal", 0.3), ("list", 0.3), ("signal", 0.0)])
 def test_a_leftover_that_starts_another_one_as_it_ends_leaves_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str, grace_s: float
 ) -> None:
     child = tmp_path / "child"
     script = f'trap "" TERM; read go; sleep 60 & echo $! > "{child}"'
@@ -401,8 +402,6 @@ def test_a_leftover_that_starts_another_one_as_it_ends_leaves_nothing(
     os.kill(runner.pid, signal.SIGKILL)
     runner.wait()
     (leftover,) = jobs.members(runner.pid)
-    supervising = supervisor._Supervisor.__new__(supervisor._Supervisor)
-    supervising._spec = {"grace_s": 0.3}
     real, listed, asked = jobs._signal, jobs._ps, []
 
     def go() -> None:
@@ -426,7 +425,10 @@ def test_a_leftover_that_starts_another_one_as_it_ends_leaves_nothing(
 
     monkeypatch.setattr(jobs, "_signal", send)
     monkeypatch.setattr(jobs, "_ps", look)
-    supervising._end_leftovers(runner.pid)
+    if grace_s:
+        supervisor._clear(runner.pid, grace_s)
+    else:
+        supervisor._Ending(tmp_path, runner.pid, 1).rest()
     assert gone(int(child.read_text()))
 
 
