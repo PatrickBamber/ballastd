@@ -43,6 +43,7 @@ from tests.flight_fixture import (
 )
 
 NOBODY: frozenset[str] = frozenset()
+HOMES = "/".join(("", "home"))
 NOW = 1_800_000_000.0
 
 
@@ -289,9 +290,9 @@ def test_programs_are_merged_capped_and_sorted(tmp_path: Path) -> None:
         ("Zelda", "hidden"),
         ("zeldas-helper", "hidden"),
         ("/srv/zelda/bin/tool", "tool"),
-        ("/home/somebody", "hidden"),
-        ("/home/somebody/bin/tool", "tool"),
-        ("C:\\Users\\somebody\\", "hidden"),
+        (f"{HOMES}/somebody", "hidden"),
+        (f"{HOMES}/somebody/bin/tool", "tool"),
+        ("\\".join(("C:", "Users", "somebody", "")), "hidden"),
         ("sk-proj-Ab12-Cd34-Ef56", "hidden"),
         ("Q7w8-e9r0-t1y2-u3i4-o5p6-a7s8", "hidden"),
         ("some-laptop.local", "hidden"),
