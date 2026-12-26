@@ -8,8 +8,9 @@ Of a command that surely is vLLM's, everything counts but what is known to chang
 memory nor context: ``_IGNORED_VALUED``, ``_IGNORED_SWITCHES``, ``_IGNORED_ENV`` and the
 ``_IGNORED_DOCKER`` options. An option nobody here has heard of makes another launch. The
 options in ``_OPTIONS`` are read as vLLM reads them (``_`` or ``-``, sizes as numbers, in any
-order, the last one of several); all others count as written and in their order. So does the
-path of the program or interpreter, as each may have a vLLM of its own.
+order, the last one of several); all others count as written and in their order. An option that
+is irrelevant but may have taken more than one value counts too. So does the path of the
+program or interpreter, as each may have a vLLM of its own.
 
 vLLM is recognised only where the program of the launch stands, after ``env NAME=VALUE`` at
 most. Of any other command, such as a script around vLLM, nobody can say what an argument
@@ -36,7 +37,7 @@ from ballastd.workload import LaunchSpec
 
 __all__ = ["LaunchFingerprint"]
 
-_RULES: Final = 3
+_RULES: Final = 4
 """Part of every digest. Raise it if the same launch is to be read differently: what was
 kept under the old rules then matches nothing."""
 
@@ -226,7 +227,9 @@ _DOCKER_VALUED: Final = (
 """Options of ``docker run`` that take the next argument, whatever it starts with."""
 _DOCKER_SWITCHES: Final = frozenset({"--privileged", "--read-only"})
 
-_NEGATIVE_RE = re.compile(r"-[0-9.]+")
+_NEGATIVE_RE = re.compile(r"-[0-9]+(?:\.[0-9]+)?")
+_UNCLEAR_RE = re.compile(r"--?|-[^=]*\s.*|-(?![0-9]+(?:\.[0-9]+)?\Z)[0-9.].*", re.DOTALL)
+"""``--``, a single dash, a name with a blank in it, or what only looks like a negative number."""
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 _ENV_RE = re.compile(r"(?:.*/)?env")
 _SERVER_RE = re.compile(r"(?:.*[\\/])?vllm(?:\.exe)?")
@@ -300,16 +303,22 @@ def _served(
 def _read(arguments: Sequence[str]) -> tuple[dict[str, str], list[list[str]]]:
     """The options that are understood, by name, and all others that count, in their order.
 
-    If one may be another name of an option that is understood, the last of the two counts, so
+    Some options take several values, so one that is followed by more than one argument counts
+    with all of them as written, also if it is irrelevant: the next may be its value or the
+    model. Only a value joined by ``=`` is surely the only one. With an argument that may be an
+    option or a value (``_UNCLEAR_RE``) all of them count as written.
+
+    If one of the others may name an option that is understood, the last of the two counts, so
     then all are given in their order."""
+    if any(_UNCLEAR_RE.fullmatch(argument) for argument in arguments):
+        return {}, [list(arguments)]
     known: dict[str, str] = {}
     others: list[list[str]] = []
     counted: list[list[str]] = []
-    end = arguments.index("--") if "--" in arguments else len(arguments)
-    flags = [_split(argument) for argument in arguments[:end]]
+    flags = [_split(argument) for argument in arguments]
     nested = {flag.partition(".")[0] for flag, _ in flags if "." in flag}
     index = 0
-    while index < end:
+    while index < len(arguments):
         flag, joined = flags[index]
         index += 1
         if not flag:
@@ -318,7 +327,6 @@ def _read(arguments: Sequence[str]) -> tuple[dict[str, str], list[list[str]]]:
             continue
         name = flag.removeprefix("--")
         positive = name.removeprefix("no-")
-        single = name in _IGNORED_VALUED or (name in _OPTIONS and flag not in nested)
         if joined is None and positive in _IGNORED_SWITCHES:
             continue
         if joined is None and positive in _SWITCHES:
@@ -326,34 +334,32 @@ def _read(arguments: Sequence[str]) -> tuple[dict[str, str], list[list[str]]]:
             counted.append([flag])
             continue
         values = [] if joined is None else [joined]
-        while joined is None and index < end and not flags[index][0]:
+        while joined is None and index < len(arguments) and not flags[index][0]:
             values.append(arguments[index])
             index += 1
-            if single:
-                break
-        if name in _IGNORED_VALUED:
+        single = len(values) == 1
+        if single and name in _IGNORED_VALUED:
             continue
-        if single and values:
+        if single and name in _OPTIONS and flag not in nested:
             known[name] = _OPTIONS[name](values[0])
             counted.append([flag, known[name]])
         else:
             others.append([flag, *values])
             counted.append(others[-1])
-    rest = [list(arguments[end:])] if end < len(arguments) else []
-    if any(_may_be_another_name(flag) for flag, *_ in others):
-        return {}, counted + rest
-    return known, others + rest
+    if any(_may_name_an_option(flag) for flag, *_ in others):
+        return {}, counted
+    return known, others
 
 
-def _may_be_another_name(flag: str) -> bool:
-    """A short option, or a long one that is cut short."""
+def _may_name_an_option(flag: str) -> bool:
+    """Whether this may set one of our options: by a short name, or a long one, also cut short."""
     if not flag.startswith("--"):
         return flag != ""
-    return any(name.startswith(flag) and name != flag for name in _NAMES)
+    return any(name.startswith(flag) for name in _NAMES)
 
 
 def _split(argument: str) -> tuple[str, str | None]:
-    """An option in its usual spelling and the value joined to it. No option: ``""``."""
+    """An option in its usual spelling and the value joined to it. ``""`` if it is none."""
     if not argument.startswith("-") or _NEGATIVE_RE.fullmatch(argument):
         return "", None
     flag, joined, value = argument.partition("=")

@@ -608,6 +608,8 @@ The figures belong to one launch configuration, so another one starts from nothi
 - Of a `vllm` command everything counts but what is known to change neither memory nor context: addresses and ports, the
   served name, API keys and tokens, TLS and logging. An option that ballastd does not know makes another configuration.
   The environment, the working directory, the container image and the options of `docker run` count by the same rule.
+- An option that would not count does if more than one argument follows it, as with several served names, since the next
+  one may be the model. `--served-model-name=NAME` avoids that for a single name.
 - Equal spellings of the common options are equal: `--max-model-len 4096` and `--max_model_len=4K`, or the same options in
   another order. All others count as written, in their order. An option left out is not the same as its default written out.
 - This needs `vllm serve`, `python -m vllm.entrypoints...` or options right after a vLLM image, at most after

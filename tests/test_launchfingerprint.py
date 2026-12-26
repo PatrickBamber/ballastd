@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any
+import argparse
+import itertools
+from typing import Any, NoReturn
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
-from ballastd.launchfingerprint import LaunchFingerprint
+from ballastd.launchfingerprint import _IGNORED_DOCKER, _IGNORED_VALUED, LaunchFingerprint
 from ballastd.workload import LaunchSpec
 
 SERVE = ["vllm", "serve", "org/model"]
@@ -115,6 +117,83 @@ def test_a_value_of_vllm_that_begins_with_a_dash_counts(flag: str, prefix: str) 
     for one, other in (("prod x", "preview x"), ("p1", "p2"), ("host x", "port x")):
         assert serve(flag, prefix + one) != serve(flag, prefix + other)
         assert serve(f"{flag}={prefix}{one}") != serve(f"{flag}={prefix}{other}")
+
+
+VALUED = sorted(_IGNORED_VALUED)
+
+
+@pytest.mark.parametrize("name", VALUED)
+def test_an_irrelevant_option_hides_no_model(name: str) -> None:
+    def ran(*options: str) -> str:
+        return digest(["vllm", "serve", *options])
+
+    flag = f"--{name}"
+    assert ran(flag, "a", "m") != ran(f"{flag}=a", "m")
+    assert ran(flag, "a", "m") != ran(flag, "a", "other")
+    assert ran(f"{flag}=a", "m") != ran(f"{flag}=a", "other")
+    assert ran(flag, "a", "-m x") != ran(f"{flag}=a", "-m x")
+    assert ran(flag, "a", "--", "m") != ran(f"{flag}=a", "--", "m")
+    assert ran(flag, "--", "m") != ran("--", "m")
+    assert ran(flag, "a") == ran(f"{flag}=b") == ran()
+    assert ran(f"{flag}=a", "m") == ran(f"{flag}=b", "m")
+    assert ran("m", flag, "a") == ran("m", f"{flag}=b") == ran("m")
+
+
+@pytest.mark.parametrize("flag", sorted(_IGNORED_DOCKER))
+def test_an_irrelevant_option_of_docker_hides_nothing(flag: str) -> None:
+    def ran(*args: str) -> str:
+        return docker("--model", "m", docker_args=args)
+
+    assert ran(flag, "a", "--gpus", "1") == ran(f"{flag}=a", "--gpus", "1") == ran("--gpus", "1")
+    assert ran(flag, "a", "b") != ran(flag, "a")
+    assert ran(flag, "a", "b") != ran(flag, "a", "c")
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise ValueError(message)
+
+
+def like_vllm(several: str | None) -> _Parser:
+    """The kinds of options that vLLM has, read by the library that vLLM reads them with."""
+    parser = _Parser(add_help=False)
+    parser.add_argument("model_tag", nargs="?")
+    parser.add_argument("--model")
+    parser.add_argument("--quantization", "-q")
+    parser.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--lora-modules", nargs="+", action="append")
+    parser.add_argument("--served-model-name", nargs=several)
+    parser.add_argument("--enable-log-requests", action=argparse.BooleanOptionalAction)
+    return parser
+
+
+WORDS = (
+    *("a", "b", "-q", "-qa", "-q b", "--quant", "--quantization=b", "--", "-", "-1"),
+    *("--served-model-name", "--served-model-name=a", "--enable-log-requests"),
+    *("--lora-modules", "--lora-modules=a", "--model", "--enforce-eager", "--no-enforce-eager"),
+)
+
+
+@pytest.mark.parametrize("several", [None, "?", "*", "+"])
+def test_launches_with_one_digest_are_read_alike(several: str | None) -> None:
+    """Of every short command line: what argparse makes of it, but for what is irrelevant."""
+    parser = like_vllm(several)
+    read: dict[str, tuple[dict[str, object], tuple[str, ...]]] = {}
+    for length in range(4):
+        for words in itertools.product(WORDS, repeat=length):
+            try:
+                found = vars(parser.parse_args(words))
+            except ValueError:
+                continue
+            del found["served_model_name"], found["enable_log_requests"]
+            found["model"] = found.pop("model_tag") or found["model"]
+            same = read.setdefault(serve_only(words), (found, words))
+            assert found == same[0], (words, same[1])
+    assert len(read) > 500
+
+
+def serve_only(words: tuple[str, ...]) -> str:
+    return digest(["vllm", "serve", *words])
 
 
 def test_what_follows_the_end_of_the_options_counts() -> None:
@@ -331,7 +410,7 @@ def test_of_a_script_every_argument_and_variable_counts(change: dict[str, Any]) 
 
 def test_the_rules_are_pinned() -> None:
     found = serve("--max-model-len", "8K", "--gpu-memory-utilization", "0.5", "--enforce-eager")
-    assert found == "5bb64a9220eb725eeac639ad92eadbeb19d665ea5e8b8c966953ef5f4b11ac79"
+    assert found == "638eae9fae665f3178cd5841ebf9489dc94ef4277a530df59983b1f6209d7b5d"
 
 
 @pytest.mark.parametrize("value", ["", "a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, None])
