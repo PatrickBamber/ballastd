@@ -17,7 +17,7 @@ from ballastd_coord.config import Config
 __all__ = ["AS_IT_IS", "Backend", "Limiter", "Memory", "linux_memory", "output", "very_nice"]
 
 AS_IT_IS: Final = "-"
-_TIMEOUT_S: Final = 45.0
+_TIMEOUT_S: Final = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,8 +63,9 @@ class Backend(Protocol):
     def memory(self) -> Memory: ...
 
 
-def output(argv: Sequence[str]) -> str | None:
-    """What a program of the system prints in the plain ``C`` locale, or ``None`` if it fails."""
+def output(argv: Sequence[str], timeout_s: float = _TIMEOUT_S) -> str | None:
+    """What a program of the system prints in the plain ``C`` locale, or ``None`` if it fails or
+    takes longer than ``timeout_s``."""
     try:
         done = subprocess.run(  # noqa: S603
             argv,
@@ -72,7 +73,7 @@ def output(argv: Sequence[str]) -> str | None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=_TIMEOUT_S,
+            timeout=timeout_s,
             check=False,
         )
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):

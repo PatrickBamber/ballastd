@@ -50,7 +50,7 @@ def run_native(full: bool) -> list[SuiteResult]:
     python = _venv_python()
     results: list[SuiteResult] = []
 
-    ballast_targets = ["tests/test_e2e_cross_platform.py"]
+    ballast_targets = ["tests/test_e2e_cross_platform.py", "tests/test_winloop.py"]
     if sys.platform.startswith("linux"):
         ballast_targets.append("tests/test_e2e_daemon.py")
     if full:
@@ -76,9 +76,53 @@ def run_native(full: bool) -> list[SuiteResult]:
     return results
 
 
+def run_docker_cgroup(image: str) -> SuiteResult:
+    """Run the cgroup process-tree test in a fresh container with a cgroup v2 of its own.
+
+    That needs ``--privileged``. ``--cgroupns=private`` keeps the test inside the container's own
+    part of the tree: its processes move into a leaf so that memory can be delegated.
+    """
+    script = (
+        "set -eu; "
+        "mkdir -p /tmp/work; "
+        "cp -a /src/pyproject.toml /src/README.md /src/LICENSE /src/NOTICE "
+        "/src/src /src/tests /src/scripts /tmp/work/; "
+        "cd /tmp/work; "
+        "mkdir /sys/fs/cgroup/harness; "
+        "for pid in $(cat /sys/fs/cgroup/cgroup.procs); do "
+        "echo $pid 2>/dev/null > /sys/fs/cgroup/harness/cgroup.procs "
+        "|| test ! -e /proc/$pid; done; "
+        "echo +memory > /sys/fs/cgroup/cgroup.subtree_control; "
+        "python -m venv /tmp/venv; "
+        "/tmp/venv/bin/pip install -q --no-cache-dir -e '.[dev]'; "
+        "BALLASTD_E2E_NEEDS_CGROUP=1 /tmp/venv/bin/pytest -ra "
+        "tests/test_e2e_cross_platform.py -k cgroup"
+    )
+    options = ["--privileged", "--cgroupns=private"]
+    return _run_step(f"docker-linux-cgroup-{image}", _docker(image, script, options))
+
+
+def _docker(image: str, script: str, options: list[str]) -> list[str]:
+    name = f"ballastd-e2e-{uuid.uuid4().hex[:10]}"
+    mount = f"{ROOT.resolve()}:/src:ro"
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        name,
+        *options,
+        "-v",
+        mount,
+        image,
+        "sh",
+        "-c",
+        script,
+    ]
+
+
 def run_docker(image: str, full: bool) -> list[SuiteResult]:
-    """Run the Linux E2E suite inside a fresh, self-removing Docker container."""
-    container_name = f"ballastd-e2e-{uuid.uuid4().hex[:10]}"
+    """Run the Linux E2E suites inside fresh, self-removing Docker containers."""
     ballast_targets = (
         "tests" if full else "tests/test_e2e_cross_platform.py tests/test_e2e_daemon.py"
     )
@@ -94,10 +138,10 @@ def run_docker(image: str, full: bool) -> list[SuiteResult]:
         "/src/AGENTS.md /src/CHANGELOG.md /src/CONTRIBUTING.md /src/RELEASING.md "
         "/src/SCOPE.md /src/SECURITY.md /src/llms.txt "
         "/src/src /src/tests /src/packages /src/scripts /src/docs /src/formal /src/plugins "
-        "/tmp/work/ 2>/dev/null || true; "
+        "/tmp/work/; "
         "cd /tmp/work; "
         "if ! command -v ps >/dev/null 2>&1; then "
-        "apt-get update -qq && apt-get install -y -qq procps >/dev/null 2>&1 || true; "
+        "apt-get update -qq; apt-get install -y -qq procps >/dev/null; "
         "fi; "
         "python -m venv /tmp/venv; "
         "/tmp/venv/bin/pip install -q --no-cache-dir -e '.[dev]' -e packages/coord; "
@@ -107,21 +151,10 @@ def run_docker(image: str, full: bool) -> list[SuiteResult]:
         'echo "DOCKER_BALLASTD_RC=$rc1 DOCKER_BCOORD_RC=$rc2"; '
         "test $rc1 -eq 0 && test $rc2 -eq 0"
     )
-    mount_src = str(ROOT.resolve())
-    argv = [
-        "docker",
-        "run",
-        "--rm",
-        "--name",
-        container_name,
-        "-v",
-        f"{mount_src}:/src:ro",
-        image,
-        "sh",
-        "-c",
-        container_script,
+    return [
+        _run_step(f"docker-linux-{image}", _docker(image, container_script, [])),
+        run_docker_cgroup(image),
     ]
-    return [_run_step(f"docker-linux-{image}", argv)]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

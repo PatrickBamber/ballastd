@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -25,6 +26,8 @@ ON_WINDOWS: bool = sys.platform == "win32"
 ON_LINUX: bool = sys.platform.startswith("linux")
 BCOORD_CMD = [sys.executable, "-m", "ballastd_coord"]
 BALLAST_CMD = [sys.executable, "-m", "ballastd"]
+NO_DAEMON = "http://127.0.0.1:1"
+BALLASTD_REQUIRED = os.environ.get("BCOORD_E2E_NEEDS_BALLASTD") == "1"
 
 _TREE_SCRIPT = """
 import json, os, subprocess, sys, time
@@ -91,7 +94,11 @@ def _linux_pid_dead(pid: int) -> bool:
 
 
 class IsolatedHome:
-    """Isolated HOME / XDG config and state directory for ``bcoord`` tests."""
+    """Isolated HOME / XDG config and state directory for ``bcoord`` tests.
+
+    ``BALLAST_URL`` names a loopback port that refuses connections unless a test names its own
+    daemon, so ``bcoord`` never asks a ballastd that already runs on this computer.
+    """
 
     def __init__(self, root: Path, extra_env: dict[str, str] | None = None) -> None:
         self.root = root
@@ -108,6 +115,7 @@ class IsolatedHome:
                 "XDG_CONFIG_HOME": str(self.config_dir),
                 "XDG_STATE_HOME": str(self.state_dir),
                 "PATH": f"{bin_dir}{os.pathsep}{current_path}",
+                "BALLAST_URL": NO_DAEMON,
             }
         )
         if extra_env:
@@ -206,9 +214,16 @@ def _start_fake_ballastd(root: Path) -> tuple[subprocess.Popen[bytes], str]:
 
 
 def test_bcoord_ballastd_integration_reservation_lifecycle(tmp_path: Path) -> None:
-    """Verify bcoord reserves and releases memory through a live ballastd daemon."""
-    if shutil.which("ballast") is None:
-        pytest.skip("ballast CLI is not on PATH")
+    """Verify bcoord reserves and releases memory through a live ballastd daemon.
+
+    Skipped only where ballastd is not installed. CI sets ``BCOORD_E2E_NEEDS_BALLASTD=1`` in a job
+    that installs it, and a missing ballastd is then a failure.
+    """
+    if importlib.util.find_spec("ballastd") is None:
+        assert not BALLASTD_REQUIRED, "ballastd has to be installed for this run"
+        pytest.skip("ballastd is not installed")
+    search = IsolatedHome(tmp_path / "home").env["PATH"]
+    assert shutil.which("ballast", path=search) is not None, "ballastd has no ballast command"
     proc, url = _start_fake_ballastd(tmp_path)
     try:
         home = IsolatedHome(tmp_path / "home", extra_env={"BALLAST_URL": url})
@@ -270,6 +285,17 @@ def test_bcoord_ballastd_integration_reservation_lifecycle(tmp_path: Path) -> No
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=10.0)
+
+
+def test_bcoord_isolated_home_reaches_no_running_daemon(tmp_path: Path) -> None:
+    """Without a daemon of its own, a test home names an address where nothing listens."""
+    home = IsolatedHome(tmp_path)
+    assert home.env["BALLAST_URL"] == NO_DAEMON
+    assert [key for key in home.env if key.startswith("BALLAST")] == ["BALLAST_URL"]
+    assert home.run("enable").returncode == 0
+    status = home.run("status")
+    assert status.returncode == 0, status.stderr
+    assert "checked by ballastd" not in status.stdout
 
 
 def test_bcoord_linux_submit_cancel_process_tree_teardown(tmp_path: Path) -> None:

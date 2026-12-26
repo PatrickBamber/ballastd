@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -33,19 +34,22 @@ from ballastd import hostos
 from ballastd.client import BallastClient, DaemonUnreachable
 from ballastd.config import load_config
 from ballastd.drivers.demo import DemoDriver, demo_cgroup
-from ballastd.drivers.process import ProcessDriver
 from ballastd.errors import ConfigError
 from ballastd.lease import ProcessIdentity
-from ballastd.probes import CgroupV2Probe
 from ballastd.probes.windows_jobs import WindowsJobProbe
 from ballastd.strict import MAX_BYTES
 from ballastd.win32 import Kernel32
-from ballastd.workload import LaunchSpec
 
 ON_WINDOWS: bool = sys.platform == "win32"
 ON_LINUX: bool = sys.platform.startswith("linux")
 GIB = 2**30
 MIB = 2**20
+STRESS_STEPS = 3
+STRESS_API = 6
+STRESS_MCP = 4
+IDLE_CONNECTIONS = 700
+RESET_ROUNDS = 3
+RESETS_PER_ROUND = 200
 READ_TOKEN = "cross-e2e-read-token-" + "r" * 16
 MUTATE_TOKEN = "cross-e2e-mutate-token-" + "m" * 16
 BALLAST_CMD = [sys.executable, "-m", "ballastd"]
@@ -172,6 +176,7 @@ def _write_daemon_config(
     floor: str = "4GiB",
     policies: dict[str, dict[str, Any]] | None = None,
     extra_top: str = "",
+    daemon_extra: str = "",
 ) -> Path:
     lines = [
         'state_dir = "state"',
@@ -182,6 +187,7 @@ def _write_daemon_config(
         "reap_interval_s = 0.4",
         "admission_timeout_s = 60.0",
         "psi_guard = false",
+        daemon_extra,
         "[topology]",
         "[[topology.pools]]",
         'id = "unified"',
@@ -314,6 +320,7 @@ def fake_daemon(tmp_path: Path) -> Iterator[CrossPlatformDaemon]:
             {"name": "alpha", "charge": "10GiB", "argv": sleeper},
             {"name": "beta", "charge": "12GiB", "argv": sleeper},
             {"name": "gamma", "charge": "20GiB", "argv": sleeper},
+            {"name": "small", "charge": "1GiB", "argv": sleeper},
         ],
         policies={"beta": {"evictable": False}},
     )
@@ -372,7 +379,12 @@ def _kill_pid_fallback(pid: int) -> None:
 
 
 def test_process_tree_teardown_on_lease_release(tmp_path: Path) -> None:
-    """Verify root, child, and grandchild processes are torn down on release."""
+    """Releasing a lease tears down the workload: on Windows the whole process tree.
+
+    On Linux this uses the ``demo`` driver, which by design stops only the process it started, so
+    only the root is checked. The whole tree on Linux is the subject of
+    :func:`test_linux_cgroup_process_tree_teardown_if_writable`.
+    """
     _skip_if_packaged_windows_python()
     driver = _native_real_driver()
     marker = f"ballast-tree-{uuid.uuid4().hex}"
@@ -433,41 +445,56 @@ def test_process_tree_teardown_on_lease_release(tmp_path: Path) -> None:
 
 
 def test_linux_cgroup_process_tree_teardown_if_writable(tmp_path: Path) -> None:
-    """When running on Linux with writable cgroup v2, verify full cgroup tree teardown."""
+    """A real daemon with the ``process`` driver tears down a whole tree through its cgroup.
+
+    Needs a writable cgroup v2 whose memory controller can be delegated, so an ordinary user or
+    container skips it. ``scripts/run_e2e_suite.py --mode docker`` runs it in a container that
+    has one, with ``BALLASTD_E2E_NEEDS_CGROUP=1``, which turns the skip into a failure.
+    """
+    required = os.environ.get("BALLASTD_E2E_NEEDS_CGROUP") == "1"
     if not ON_LINUX:
         pytest.skip("cgroup v2 teardown test is Linux-only")
-    cgroup_root = Path("/sys/fs/cgroup")
-    if not os.access(cgroup_root, os.W_OK):
-        pytest.skip("cgroup v2 root is read-only in this environment")
+    control = Path("/sys/fs/cgroup/cgroup.subtree_control")
+    if not os.access(control, os.W_OK) or "memory" not in control.read_text().split():
+        assert not required, "this run has to have a writable cgroup v2 with memory delegated"
+        pytest.skip("cgroup v2 is not writable with memory delegated in this environment")
 
-    parent = f"/ballast-e2e-{uuid.uuid4().hex[:8]}"
-    probe = CgroupV2Probe()
-    driver = ProcessDriver(parent=parent, probe=probe)
     pids_file = tmp_path / "cg_tree.json"
-    marker = f"cg-tree-{uuid.uuid4().hex}"
+    parent = f"/ballast-e2e-{uuid.uuid4().hex[:8]}"
+    cfg = _write_daemon_config(
+        tmp_path,
+        driver="process",
+        capacity="2GiB",
+        floor="0B",
+        daemon_extra=f'cgroup_parent = "{parent}"',
+        workloads=[
+            {"name": "tree", "charge": "128MiB", "argv": _tree_workload_argv(pids_file, "cg")}
+        ],
+    )
+    daemon = CrossPlatformDaemon(tmp_path, cfg, driver="process")
     pids: dict[str, int] = {}
-    parent_dir = probe.path(parent)
-    parent_dir.mkdir(parents=True, exist_ok=True)
     try:
-        proc = driver.launch(
-            "tree-cg",
-            LaunchSpec(argv=tuple(_tree_workload_argv(pids_file, marker))),
-        )
+        daemon.start()
+        api = daemon.client()
+        lease = api.call("POST", "/leases", {"workload": "tree", "owner": "cg"})["lease"]
         _wait_for(pids_file.exists, timeout=30.0, what="cgroup tree PIDs file")
         pids = json.loads(pids_file.read_text(encoding="utf-8"))
+        assert len(set(pids.values())) == 3
         for role, pid in pids.items():
             assert _pid_alive(pid), f"{role} pid {pid} should be alive in cgroup"
-        driver.kill(proc)
-        _wait_for(lambda: driver.is_drained(proc), timeout=20.0, what="cgroup drain")
+            assert parent in Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii")
+
+        api.call("DELETE", f"/leases/{lease['lease_id']}", {"owner": "cg", "wait": True})
         for role, pid in pids.items():
-            assert not _pid_alive(pid), f"{role} pid {pid} orphaned after cgroup kill"
-        driver.finalize(proc)
+            assert _pid_dead(pid), f"{role} pid {pid} outlived the verified release"
+        assert api.call("GET", "/status")["pools"][0]["debt_bytes"] == 0
     finally:
+        daemon.stop()
         for pid in pids.values():
             if _pid_alive(pid):
                 _kill_pid_fallback(pid)
         with suppress(OSError):
-            parent_dir.rmdir()
+            Path(f"/sys/fs/cgroup{parent}").rmdir()
 
 
 def _verify_recovery_state(
@@ -778,103 +805,93 @@ def test_config_schema_validation_rejects_invalid_configs(
         assert cli_res.returncode != 0, f"expected CLI failure for {name}"
 
 
-def _stress_api_worker(url: str, idx: int, errors: list[str]) -> None:
+@dataclass
+class StressLog:
+    """How many operations of the stress test succeeded, by kind, and every other answer."""
+
+    done: Counter[str] = field(default_factory=Counter)
+    errors: list[str] = field(default_factory=list)
+
+    def response(self, kind: str, status: int, data: Any) -> bool:
+        """Count a response and say whether it was a success."""
+        if 200 <= status < 300:
+            self.done[kind] += 1
+            return True
+        self.errors.append(f"{kind}: {status} {data!r}")
+        return False
+
+
+def _stress_api_worker(url: str, idx: int, log: StressLog) -> None:
     client = BallastClient(url, timeout=60.0)
     owner = f"stress-api-{idx}"
-    for step in range(3):
-        status = client.call("GET", "/status")
-        assert "pools" in status
+
+    def ask(kind: str, method: str, path: str, body: object) -> Any:
+        found = client.request(method, path, body)
+        return found.data if log.response(kind, found.status, found.data) else None
+
+    for step in range(STRESS_STEPS):
+        assert "pools" in client.call("GET", "/status")
         client.call("POST", "/plan", {"workload": "alpha"})
 
-        res = client.request(
+        held = ask(
+            "api reserve",
             "POST",
             "/reservations",
             {"owner": owner, "size": "1GiB", "ttl_s": 60, "label": f"r-{idx}-{step}"},
         )
-        if res.status >= 500:
-            errors.append(f"api reservation 5xx: {res.status} {res.data}")
-        elif res.status == 201:
-            rid = res.data["reservation"]["reservation_id"]
-            client.request("POST", f"/reservations/{rid}/renew", {"owner": owner})
-            rel = client.request("DELETE", f"/reservations/{rid}", {"owner": owner})
-            if rel.status >= 500:
-                errors.append(f"api release reservation 5xx: {rel.status}")
+        if held is not None:
+            rid = held["reservation"]["reservation_id"]
+            ask("api renew", "POST", f"/reservations/{rid}/renew", {"owner": owner})
+            ask("api release", "DELETE", f"/reservations/{rid}", {"owner": owner})
 
-        lease = client.request("POST", "/leases", {"workload": "alpha", "owner": owner})
-        if lease.status >= 500:
-            errors.append(f"api lease 5xx: {lease.status} {lease.data}")
-        elif lease.status in (200, 201):
-            lid = lease.data["lease"]["lease_id"]
-            client.request("POST", f"/leases/{lid}/renew", {"owner": owner})
-            rel = client.request("DELETE", f"/leases/{lid}", {"owner": owner, "wait": True})
-            if rel.status >= 500:
-                errors.append(f"api release lease 5xx: {rel.status}")
+        got = ask("lease", "POST", "/leases", {"workload": "small", "owner": owner})
+        if got is not None:
+            lid = got["lease"]["lease_id"]
+            ask("lease renew", "POST", f"/leases/{lid}/renew", {"owner": owner})
+            ask("lease release", "DELETE", f"/leases/{lid}", {"owner": owner, "wait": True})
 
 
-def _stress_mcp_worker(url: str, idx: int, errors: list[str]) -> None:
+def _mcp_call(url: str, tool: str, arguments: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Call a tool; the status is that of HTTP, or 409 if the tool reported an error."""
+    payload = {
+        "jsonrpc": "2.0",
+        "id": tool,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments},
+    }
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
         "MCP-Protocol-Version": "2025-03-26",
     }
+    code, raw = _raw_http(f"{url}/mcp", "POST", json.dumps(payload).encode("utf-8"), headers)
+    body = json.loads(raw)
+    result = body.get("result")
+    if code != 200 or result is None:
+        return max(code, 400), body
+    content: dict[str, Any] = result.get("structuredContent") or {"result": result}
+    return (409 if result.get("isError") else 200), content
+
+
+def _stress_mcp_worker(url: str, idx: int, log: StressLog) -> None:
     owner = f"stress-mcp-{idx}"
-    for step in range(3):
-        for tool_name, arguments in (
+    for _ in range(STRESS_STEPS):
+        for tool, arguments in (
             ("get_status", {}),
             ("list_reservations", {}),
             ("plan_workload", {"workload": "alpha"}),
         ):
-            payload = json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": f"{idx}-{step}-{tool_name}",
-                    "method": "tools/call",
-                    "params": {"name": tool_name, "arguments": arguments},
-                }
-            ).encode("utf-8")
-            code, raw = _raw_http(f"{url}/mcp", "POST", payload, headers)
-            if code != 200:
-                errors.append(f"mcp {tool_name} status {code}: {raw!r}")
-                continue
-            body = json.loads(raw)
-            if body.get("result", {}).get("isError"):
-                errors.append(f"mcp {tool_name} error: {body}")
-
-        reserve_payload = json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "id": f"{idx}-{step}-reserve",
-                "method": "tools/call",
-                "params": {
-                    "name": "reserve_memory",
-                    "arguments": {"owner": owner, "size": "512MiB", "ttl_s": 60},
-                },
-            }
-        ).encode("utf-8")
-        code, raw = _raw_http(f"{url}/mcp", "POST", reserve_payload, headers)
-        if code != 200:
-            errors.append(f"mcp reserve status {code}")
-            continue
-        result = json.loads(raw).get("result", {})
-        if not result.get("isError"):
-            rid = result["structuredContent"]["reservation"]["reservation_id"]
-            release_payload = json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": f"{idx}-{step}-release",
-                    "method": "tools/call",
-                    "params": {
-                        "name": "release_reservation",
-                        "arguments": {"reservation_id": rid, "owner": owner},
-                    },
-                }
-            ).encode("utf-8")
-            rel_code, _ = _raw_http(f"{url}/mcp", "POST", release_payload, headers)
-            if rel_code != 200:
-                errors.append(f"mcp release status {rel_code}")
+            log.response(f"mcp {tool}", *_mcp_call(url, tool, arguments))
+        code, held = _mcp_call(
+            url, "reserve_memory", {"owner": owner, "size": "512MiB", "ttl_s": 60}
+        )
+        if log.response("mcp reserve", code, held):
+            rid = held["reservation"]["reservation_id"]
+            arguments = {"reservation_id": rid, "owner": owner}
+            log.response("mcp release", *_mcp_call(url, "release_reservation", arguments))
 
 
-def _stress_cli_worker(url: str, idx: int, errors: list[str]) -> None:
+def _stress_cli_worker(url: str, idx: int, log: StressLog) -> None:
     for cmd in (
         ("status", "--url", url, "--json"),
         ("reservations", "--url", url, "--json"),
@@ -882,26 +899,39 @@ def _stress_cli_worker(url: str, idx: int, errors: list[str]) -> None:
     ):
         done = _ballast(*cmd, timeout=90.0)
         if done.returncode != 0:
-            errors.append(f"cli[{idx}] {cmd} rc={done.returncode}: {done.stderr}")
+            log.errors.append(f"cli[{idx}] {cmd} rc={done.returncode}: {done.stderr}")
         else:
             json.loads(done.stdout)
+            log.done["cli"] += 1
 
 
 def test_concurrent_client_stress_api_cli_mcp(fake_daemon: CrossPlatformDaemon) -> None:
-    """Stress a live daemon with concurrent API, CLI, and MCP streamable-http clients."""
+    """Stress a live daemon with concurrent API, CLI, and MCP streamable-http clients.
+
+    All leases and reservations of one moment fit into the pool, so every operation has to
+    succeed: a refusal is as much a failure as a 5xx.
+    """
     url = fake_daemon.url
-    errors: list[str] = []
+    log = StressLog()
 
     with ThreadPoolExecutor(max_workers=12) as pool:
         futures = [
-            *[pool.submit(_stress_api_worker, url, i, errors) for i in range(6)],
-            *[pool.submit(_stress_mcp_worker, url, i, errors) for i in range(4)],
-            *[pool.submit(_stress_cli_worker, url, i, errors) for i in range(2)],
+            *[pool.submit(_stress_api_worker, url, i, log) for i in range(STRESS_API)],
+            *[pool.submit(_stress_mcp_worker, url, i, log) for i in range(STRESS_MCP)],
+            *[pool.submit(_stress_cli_worker, url, i, log) for i in range(2)],
         ]
         for fut in futures:
             fut.result()
 
-    assert errors == [], f"concurrent stress errors: {errors}"
+    assert log.errors == [], f"concurrent stress errors: {log.errors}"
+    api_ops, mcp_ops = STRESS_API * STRESS_STEPS, STRESS_MCP * STRESS_STEPS
+    assert log.done == {
+        **dict.fromkeys(("api reserve", "api renew", "api release"), api_ops),
+        **dict.fromkeys(("lease", "lease renew", "lease release"), api_ops),
+        **dict.fromkeys(("mcp get_status", "mcp list_reservations"), mcp_ops),
+        **dict.fromkeys(("mcp plan_workload", "mcp reserve", "mcp release"), mcp_ops),
+        "cli": 6,
+    }
 
     api = fake_daemon.client()
     _wait_for(lambda: api.call("GET", "/leases") == [], timeout=15.0, what="all leases released")
@@ -1008,6 +1038,71 @@ def test_adversarial_malformed_requests_auth_csrf_and_mcp(
     assert json.loads(raw)["result"]["isError"] is True
 
 
+def _assert_serving(daemon: CrossPlatformDaemon) -> None:
+    """The process lives, answers a new connection and never lost its listener."""
+
+    def healthy() -> bool:
+        try:
+            return daemon.client().request("GET", "/health").status == 200
+        except DaemonUnreachable:
+            return False
+
+    try:
+        _wait_for(healthy, timeout=15.0, what="daemon /health")
+    except AssertionError as exc:
+        assert daemon.proc is not None
+        raise AssertionError(f"{exc}; exit={daemon.proc.poll()}\n{daemon.log()[-3000:]}") from None
+    assert daemon.proc is not None
+    assert daemon.proc.poll() is None
+    assert "Accept failed on a socket" not in daemon.log()
+
+
+def test_adversarial_resets_before_accept_keep_the_listener(
+    fake_daemon: CrossPlatformDaemon,
+) -> None:
+    """Clients that reset their connection before it is accepted must not end the service.
+
+    On Windows a reset fails the pending ``AcceptEx`` with error 64. asyncio of Python 3.11 and
+    3.12 then closes the listener for good, so the daemon ran on but nobody could reach it.
+    """
+
+    def reset(_: int) -> None:
+        with suppress(OSError):
+            sock = socket.create_connection(("127.0.0.1", fake_daemon.port), timeout=5.0)
+            sock.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if ON_WINDOWS else "ii", 1, 0)
+            )
+            sock.close()
+
+    for _ in range(RESET_ROUNDS):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(reset, range(RESETS_PER_ROUND)))
+        _assert_serving(fake_daemon)
+    assert "Traceback" not in fake_daemon.log()
+
+
+@pytest.mark.skipif(not ON_WINDOWS, reason="select() takes 512 sockets on Windows only")
+def test_windows_many_idle_connections_do_not_end_the_daemon(
+    fake_daemon: CrossPlatformDaemon,
+) -> None:
+    """Connections that send nothing, more than ``select()`` can watch, leave the daemon serving."""
+    held: list[socket.socket] = []
+    try:
+        for _ in range(IDLE_CONNECTIONS):
+            try:
+                held.append(socket.create_connection(("127.0.0.1", fake_daemon.port), timeout=10.0))
+            except OSError as exc:
+                raise AssertionError(
+                    f"connection {len(held) + 1} failed: {exc!r}\n{fake_daemon.log()[-3000:]}"
+                ) from None
+        _assert_serving(fake_daemon)
+        assert fake_daemon.client().call("GET", "/status")["pools"][0]["headroom_bytes"] == 64 * GIB
+    finally:
+        for sock in held:
+            sock.close()
+    _assert_serving(fake_daemon)
+
+
 def test_adversarial_abrupt_client_disconnects(fake_daemon: CrossPlatformDaemon) -> None:
     """Abrupt TCP disconnects and RSTs mid-request must not crash or hang the daemon."""
     port = fake_daemon.port
@@ -1037,15 +1132,8 @@ def test_adversarial_abrupt_client_disconnects(fake_daemon: CrossPlatformDaemon)
             with suppress(OSError):
                 fut.result()
 
+    _assert_serving(fake_daemon)
     api = fake_daemon.client()
-
-    def healthy_after_rst() -> bool:
-        try:
-            return api.request("GET", "/health").status == 200
-        except DaemonUnreachable:
-            return False
-
-    _wait_for(healthy_after_rst, timeout=15.0, what="daemon /health after client RST burst")
     acquired = api.call("POST", "/leases", {"workload": "alpha", "owner": "post-rst"})
     lid = acquired["lease"]["lease_id"]
     api.call("DELETE", f"/leases/{lid}", {"owner": "post-rst", "wait": True})
@@ -1068,6 +1156,7 @@ def test_adversarial_duplicate_daemon_start_fails_closed(
         timeout=90.0,
     )
     assert second.returncode != 0
+    assert "another ballastd already owns" in second.stderr
     assert fake_daemon.client().request("GET", "/health").status == 200
     assert fake_daemon.client().call("GET", "/status")["pools"][0]["headroom_bytes"] == 64 * GIB
 
@@ -1122,6 +1211,8 @@ def test_adversarial_permission_and_bind_errors(tmp_path: Path) -> None:
         timeout=90.0,
     )
     assert bad_state.returncode != 0
+    assert "FileExistsError" in bad_state.stderr
+    assert "Application startup failed" in bad_state.stderr
 
     good_dir = tmp_path / "good"
     good_dir.mkdir()
@@ -1159,7 +1250,8 @@ def test_adversarial_permission_and_bind_errors(tmp_path: Path) -> None:
             str(_free_port()),
             timeout=90.0,
         )
-        assert bad_env.returncode != 0
+        assert bad_env.returncode == 2
+        assert "has mode 0644" in bad_env.stderr
         assert MUTATE_TOKEN not in (bad_env.stdout + bad_env.stderr)
 
 
