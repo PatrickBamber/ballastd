@@ -45,10 +45,12 @@ ASSETS = {
     "memory.js": "text/javascript",
     "owners.js": "text/javascript",
     "starting.js": "text/javascript",
+    "advanced.js": "text/javascript",
     "advise.js": "text/javascript",
     "tuning.js": "text/javascript",
     "ownership.js": "text/javascript",
     "memory.css": "text/css",
+    "advanced.css": "text/css",
     "status-green.png": "image/png",
     "status-amber.png": "image/png",
     "status-red.png": "image/png",
@@ -62,6 +64,7 @@ SCRIPTS = (
     "memory.js",
     "advise.js",
     "tuning.js",
+    "advanced.js",
     "ownership.js",
     "visual.js",
     "detail.js",
@@ -74,7 +77,7 @@ SCRIPTS = (
     "suggestions.js",
     "app.js",
 )
-STYLES = ("style.css", "memory.css", "fleet.css")
+STYLES = ("style.css", "memory.css", "fleet.css", "advanced.css")
 HARNESS = Path(__file__).with_name("webui_harness.mjs")
 NODE = shutil.which("node")
 TOKENS = AuthConfig.from_tokens(read=[READ], mutate=[MUTATE])
