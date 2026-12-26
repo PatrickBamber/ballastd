@@ -22,10 +22,6 @@ from ballastd.probes.linux_uma import count, reading
 from ballastd.probes.protocol import GpuMemory, GpuProcessMemory, GpuVendor
 
 _MIB = 1024**2
-MISSING_FOR_S = 30.0
-"""How long ``nvidia-smi`` counts as not installed once it was not found. Looking for it goes
-through all of ``PATH``, several times per sweep on a host without an NVIDIA card. A probe that
-has ever run it looks each time."""
 #: ``nvidia-smi`` spellings of a counter the device does not have.
 _UNAVAILABLE = frozenset(
     {
@@ -40,12 +36,16 @@ _UNAVAILABLE = frozenset(
 
 
 class NvmlProbe:
+    """``missing_for_s``: how long ``nvidia-smi`` counts as not installed once it was not found.
+    Looking for it goes through all of ``PATH``. A probe that has ever run it looks each time."""
+
     def __init__(
         self,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         timeout: float = 5,
         *,
         use_nvml: bool = True,
+        missing_for_s: float = 0,
         clock: Callable[[], float] = time.monotonic,
     ):
         if not math.isfinite(timeout) or timeout <= 0:
@@ -53,6 +53,7 @@ class NvmlProbe:
         self.runner = runner
         self.timeout = timeout
         self.library = LibNvml() if use_nvml else None
+        self._missing_for_s = missing_for_s
         self._clock = clock
         self._ran = False
         self._missing_until = -math.inf
@@ -94,7 +95,7 @@ class NvmlProbe:
             )
         except FileNotFoundError:
             if not self._ran:
-                self._missing_until = self._clock() + MISSING_FOR_S
+                self._missing_until = self._clock() + self._missing_for_s
             return []
         except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
             raise ProbeError("NVIDIA inspection failed") from exc

@@ -9,7 +9,7 @@ import pytest
 
 from ballastd.errors import ProbeError
 from ballastd.probes.libnvml import LibNvml, NvmlUnavailable
-from ballastd.probes.nvml import MISSING_FOR_S, NvmlProbe
+from ballastd.probes.nvml import NvmlProbe
 
 UNKNOWN = 2**64 - 1
 
@@ -157,20 +157,28 @@ ONE_CARD = "0, GPU-a, 100, 60, 30, 10, Card"
 def test_a_missing_nvidia_smi_is_looked_for_again_only_after_a_while() -> None:
     now = 0.0
     smi = Smi(None)
-    probe = NvmlProbe(smi, use_nvml=False, clock=lambda: now)
+    probe = NvmlProbe(smi, use_nvml=False, missing_for_s=30, clock=lambda: now)
     assert probe.read_gpu_process_memory() == ()
     assert probe.read_gpu_memory() == ()
     assert smi.asked == 1
     smi.answer = ONE_CARD
-    now = MISSING_FOR_S - 0.1
+    now = 29.9
     assert probe.read_gpu_memory() == ()
-    now = MISSING_FOR_S
+    now = 30.0
+    assert len(probe.read_gpu_memory()) == 1
+
+
+def test_unless_told_otherwise_a_missing_nvidia_smi_is_looked_for_each_time() -> None:
+    smi = Smi(None)
+    probe = NvmlProbe(smi, use_nvml=False, clock=lambda: 0.0)
+    assert probe.read_gpu_memory() == ()
+    smi.answer = ONE_CARD
     assert len(probe.read_gpu_memory()) == 1
 
 
 def test_an_nvidia_smi_that_ran_once_is_looked_for_each_time() -> None:
     smi = Smi(ONE_CARD)
-    probe = NvmlProbe(smi, use_nvml=False, clock=lambda: 0.0)
+    probe = NvmlProbe(smi, use_nvml=False, missing_for_s=30, clock=lambda: 0.0)
     assert len(probe.read_gpu_memory()) == 1
     smi.answer = None
     assert probe.read_gpu_memory() == ()
@@ -181,7 +189,7 @@ def test_an_nvidia_smi_that_ran_once_is_looked_for_each_time() -> None:
 @pytest.mark.parametrize("error", [PermissionError("denied"), subprocess.TimeoutExpired("x", 5)])
 def test_no_other_failure_counts_as_not_installed(error: Exception) -> None:
     smi = Smi(error)
-    probe = NvmlProbe(smi, use_nvml=False, clock=lambda: 0.0)
+    probe = NvmlProbe(smi, use_nvml=False, missing_for_s=30, clock=lambda: 0.0)
     for _ in range(2):
         with pytest.raises(ProbeError):
             probe.read_gpu_memory()
@@ -189,7 +197,7 @@ def test_no_other_failure_counts_as_not_installed(error: Exception) -> None:
 
 
 def test_the_library_is_tried_also_while_nvidia_smi_counts_as_missing(library: Library) -> None:
-    probe = NvmlProbe(Smi(None), clock=lambda: 0.0)
+    probe = NvmlProbe(Smi(None), missing_for_s=30, clock=lambda: 0.0)
     library.broken = True
     probe.library = LibNvml(lambda: library)
     assert probe.read_gpu_memory() == ()

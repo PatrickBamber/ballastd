@@ -81,6 +81,9 @@ PROCESS_DEDICATED: Final = r"\GPU Process Memory(*)\Dedicated Usage"
 MIN_DISCRETE_VRAM: Final = 1024**3
 """Integrated GPUs reserve a small carve-out of RAM; less than this is not a VRAM pool."""
 
+NVIDIA_SMI_MISSING_FOR_S: Final = 30.0
+"""A PC without an NVIDIA card would otherwise look for ``nvidia-smi`` several times per sweep."""
+
 PDH_FMT_LARGE: Final = 0x0000_0400
 PDH_OK: Final = 0
 PDH_VALID_DATA: Final = frozenset({0x0000_0000, 0x0000_0001})
@@ -458,8 +461,10 @@ class WindowsGpuProbe:
     ) -> None:
         self._registry = registry
         self._counters = counters or PdhCounters()
-        self._nvidia = nvidia or NvmlProbe()
-        self._nvidia_processes = nvidia_processes or NvmlProbe()
+        self._nvidia = nvidia or NvmlProbe(missing_for_s=NVIDIA_SMI_MISSING_FOR_S)
+        self._nvidia_processes = nvidia_processes or NvmlProbe(
+            missing_for_s=NVIDIA_SMI_MISSING_FOR_S
+        )
         self._driver = nvidia_driver or NvmlProbe().read_direct
         self._reserved: dict[str, int] = {}
 
