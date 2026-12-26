@@ -443,6 +443,8 @@ const areas = [
   "fleet-suggestions",
   "about-facts",
   "activity",
+  "live",
+  "recorder",
   "alerts",
   "cards",
   "confirm-items",

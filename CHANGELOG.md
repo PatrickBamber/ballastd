@@ -22,6 +22,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `GET /status`, `POST /plan`, `ballast status` and MCP show it (`commit`). **A start that was admitted before can now be refused.**
 - **Advanced settings:** `commit_guard` (on) and `commit_floor_bytes` (1 GiB) decide whether that limit counts and how much of it stays
   free. Change them with `ballast advanced`, in `[advanced]` in `ballastd.toml`, over `/settings/advanced` or MCP.
+- **Memory guard in the dashboard.** Live cards for RAM, swap, compressor segments, memory stalls, commit charge and free disk, as far as the
+  system has them, with the current pressure (`GET /host/live`).
+- **Flight recorder in the dashboard.** A timeline of the recorder log, also from before a reboot: pressure, refused work, throttling, and how the
+  run ended (`GET /flight-recorder`). Both routes only read, need a token as every other one does, and do not cross a link. Programs appear by
+  name only, never with a path or arguments.
+- **`[advanced]` in the dashboard:** every setting with its range, where its value comes from, and a way back to the default.
 - `ballast init --detect --include-integrated-gpus` also makes a pool for an integrated GPU on Windows.
 - CI runs the Windows tests on Windows. Before, those that need the real system ran nowhere.
 
