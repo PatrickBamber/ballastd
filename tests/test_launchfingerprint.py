@@ -64,9 +64,62 @@ def test_the_same_configuration_has_one_digest(one: list[str], other: list[str])
 def test_the_model_may_be_named_in_any_of_the_ways_of_vllm() -> None:
     named = serve()
     assert digest(["vllm", "serve", "--model", "org/model"]) == named
-    assert digest([*MODULE, "--model", "org/model"]) == named
-    assert digest(["/opt/venv/bin/vllm", "serve", "org/model"]) == named
     assert serve("--model", "org/ignored") == named
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (["python3.11", *MODULE[1:]], ["python3.14", *MODULE[1:]]),
+        (["/venvA/bin/python", *MODULE[1:]], ["/venvB/bin/python", *MODULE[1:]]),
+        (["/venvA/bin/vllm", "serve"], ["/venvB/bin/vllm", "serve"]),
+        (["env", "/venvA/bin/vllm", "serve"], ["env", "/venvB/bin/vllm", "serve"]),
+    ],
+)
+def test_another_installation_is_another_digest(one: list[str], other: list[str]) -> None:
+    options = ["--model", "m"]
+    assert digest([*one, *options]) != digest([*other, *options])
+    assert digest([*one, *options]) == digest([*one, "--port", "1", *options])
+    assert docker(*one, *options) != docker(*other, *options)
+
+
+@pytest.mark.parametrize("flag", ["--config", "--model", "--dtype", "--revision", "--new"])
+def test_blanks_of_a_text_count(flag: str) -> None:
+    options = ["vllm", "serve", flag]
+    assert digest([*options, "a"]) != digest([*options, "a "])
+    assert digest([*options, "a"]) != digest([*options, " a"])
+    assert digest(["vllm", "serve", "m"]) != digest(["vllm", "serve", "m "])
+
+
+def test_blanks_around_a_number_do_not_count() -> None:
+    assert serve("--max-model-len", " 4K ") == serve("--max-model-len", "4096")
+    assert serve("--gpu-memory-utilization", " 0.5") == serve("--gpu-memory-utilization", "0.5")
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (["-qawq"], ["-q", "gptq"]),
+        (["--max-model", "1"], ["--max-model-len", "2"]),
+        (["--enforce"], ["--no-enforce-eager"]),
+    ],
+)
+def test_the_last_of_two_names_of_one_option_counts(one: list[str], other: list[str]) -> None:
+    assert serve(*one, *other) != serve(*other, *one)
+    assert serve(*one, *other) == serve(*one, "--port", "1", *other)
+
+
+@pytest.mark.parametrize("flag", ["--config", "--chat-template", "--new", "--max-model-len"])
+@pytest.mark.parametrize("prefix", ["-", "--"])
+def test_a_value_of_vllm_that_begins_with_a_dash_counts(flag: str, prefix: str) -> None:
+    for one, other in (("prod x", "preview x"), ("p1", "p2"), ("host x", "port x")):
+        assert serve(flag, prefix + one) != serve(flag, prefix + other)
+        assert serve(f"{flag}={prefix}{one}") != serve(f"{flag}={prefix}{other}")
+
+
+def test_what_follows_the_end_of_the_options_counts() -> None:
+    assert digest(["vllm", "serve", "--", "--host"]) != digest(["vllm", "serve", "--", "--port"])
+    assert serve("--", "--enable-log-requests") != serve("--", "--disable-log-stats")
 
 
 def test_of_the_environment_of_a_server_only_what_is_irrelevant_does_not_count() -> None:
@@ -128,12 +181,41 @@ def test_a_launcher_in_a_container_counts_in_full() -> None:
         (("--new-option", "1"), ("--new-option", "2")),
         (("-p", "1:1", "-w", "/a"), ("-p", "1:1", "-w", "/b")),
         (("-w", "/a"), ()),
+        (("-w=", "-p1:1"), ("-w=", "-w/a")),
+        (("--unknown", "-p", "-w", "/a"), ("--unknown", "-p", "-w", "/b")),
+        (("--unknown", "-p1"), ("--unknown", "-p2")),
+        (("-itv", "-prod:/m"), ("-itv", "-preview:/m")),
     ],
 )
 def test_an_option_of_docker_counts_unless_it_is_irrelevant(
     one: tuple[str, ...], other: tuple[str, ...]
 ) -> None:
     assert docker("--model", "./m", docker_args=one) != docker("--model", "./m", docker_args=other)
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        *("--env-file", "--volume", "-v", "--mount", "--workdir", "-w", "--env", "-e", "--gpus"),
+        *("--shm-size", "--memory", "-m", "--ipc", "--runtime", "--device", "--user", "--unknown"),
+    ],
+)
+def test_a_value_of_docker_that_begins_with_a_dash_is_no_option(flag: str) -> None:
+    def ran(*args: str) -> str:
+        return docker("--model", "m", docker_args=args)
+
+    assert ran(flag, "-prod.env") != ran(flag, "-preview.env")
+    assert ran(flag, "-it") != ran(flag, "-t")
+    assert ran(flag, "-p", "-w", "/a") != ran(flag, "-p", "-w", "/b")
+    assert ran(flag, "--publish", "--gpus", "1") != ran(flag, "--publish", "--gpus", "2")
+
+
+def test_an_irrelevant_option_of_docker_takes_one_value_only() -> None:
+    def ran(*args: str) -> str:
+        return docker("--model", "m", docker_args=args)
+
+    assert ran("--log-opt", "-w", "--gpus", "1") == ran("--gpus", "1")
+    assert ran("--log-opt", "-w", "-w", "/a") != ran("--log-opt", "-w", "-w", "/b")
 
 
 @pytest.mark.parametrize(
@@ -249,7 +331,7 @@ def test_of_a_script_every_argument_and_variable_counts(change: dict[str, Any]) 
 
 def test_the_rules_are_pinned() -> None:
     found = serve("--max-model-len", "8K", "--gpu-memory-utilization", "0.5", "--enforce-eager")
-    assert found == "f1ab33b3f40eaf167ab4b6b1eb88ce7a74ac97741d3f67e3d0dbc894085e3bd7"
+    assert found == "5bb64a9220eb725eeac639ad92eadbeb19d665ea5e8b8c966953ef5f4b11ac79"
 
 
 @pytest.mark.parametrize("value", ["", "a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, None])

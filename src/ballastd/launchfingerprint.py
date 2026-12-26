@@ -8,7 +8,8 @@ Of a command that surely is vLLM's, everything counts but what is known to chang
 memory nor context: ``_IGNORED_VALUED``, ``_IGNORED_SWITCHES``, ``_IGNORED_ENV`` and the
 ``_IGNORED_DOCKER`` options. An option nobody here has heard of makes another launch. The
 options in ``_OPTIONS`` are read as vLLM reads them (``_`` or ``-``, sizes as numbers, in any
-order, the last one of several); all others count as written and in their order.
+order, the last one of several); all others count as written and in their order. So does the
+path of the program or interpreter, as each may have a vLLM of its own.
 
 vLLM is recognised only where the program of the launch stands, after ``env NAME=VALUE`` at
 most. Of any other command, such as a script around vLLM, nobody can say what an argument
@@ -35,7 +36,7 @@ from ballastd.workload import LaunchSpec
 
 __all__ = ["LaunchFingerprint"]
 
-_RULES: Final = 2
+_RULES: Final = 3
 """Part of every digest. Raise it if the same launch is to be read differently: what was
 kept under the old rules then matches nothing."""
 
@@ -114,6 +115,9 @@ _OPTIONS: Final[Mapping[str, Callable[[str], str]]] = {
 _SWITCHES: Final = frozenset({"enable-lora", "enable-prefix-caching", "enforce-eager"})
 """``--name`` or ``--no-name``, of which the last one counts."""
 
+_NAMES: Final = tuple(
+    f"--{name}" for name in (*_OPTIONS, *_SWITCHES, *(f"no-{name}" for name in _SWITCHES))
+)
 _SHORT: Final = {
     "-dp": "--data-parallel-size",
     "-pp": "--pipeline-parallel-size",
@@ -176,18 +180,51 @@ _IGNORED_ENV: Final = frozenset(
 _IGNORED_DOCKER: Final = frozenset(
     {"--add-host", "--expose", "--hostname", "--label", "--log-driver", "--log-opt", "--publish"}
 )
-_DOCKER_SHORT: Final = {
-    "-e": "--env",
-    "-h": "--hostname",
-    "-l": "--label",
-    "-p": "--publish",
-    "-v": "--volume",
-    "-w": "--workdir",
-}
-_VALUED_DOCKER: Final = _IGNORED_DOCKER | frozenset(_DOCKER_SHORT.values())
 _IGNORED_DOCKER_SWITCHES: Final = frozenset(
     {"-P", "-i", "-it", "-t", "-ti", "--init", "--interactive", "--publish-all", "--tty"}
 )
+_DOCKER_SHORT: Final = {
+    "-c": "--cpu-shares",
+    "-e": "--env",
+    "-h": "--hostname",
+    "-l": "--label",
+    "-m": "--memory",
+    "-p": "--publish",
+    "-u": "--user",
+    "-v": "--volume",
+    "-w": "--workdir",
+}
+_DOCKER_VALUED: Final = (
+    _IGNORED_DOCKER
+    | frozenset(_DOCKER_SHORT.values())
+    | {
+        "--cap-add",
+        "--cap-drop",
+        "--cpus",
+        "--cpuset-cpus",
+        "--cpuset-mems",
+        "--device",
+        "--env-file",
+        "--gpus",
+        "--group-add",
+        "--ipc",
+        "--memory-reservation",
+        "--memory-swap",
+        "--mount",
+        "--network",
+        "--pid",
+        "--platform",
+        "--pull",
+        "--runtime",
+        "--security-opt",
+        "--shm-size",
+        "--tmpfs",
+        "--ulimit",
+        "--volumes-from",
+    }
+)
+"""Options of ``docker run`` that take the next argument, whatever it starts with."""
+_DOCKER_SWITCHES: Final = frozenset({"--privileged", "--read-only"})
 
 _NEGATIVE_RE = re.compile(r"-[0-9.]+")
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
@@ -198,8 +235,9 @@ _PYTHON_RE = re.compile(r"(?:.*[\\/])?python(?:3(?:\.[0-9]+)?)?(?:\.exe)?")
 
 @dataclass(frozen=True, slots=True)
 class _Server:
-    """The arguments of vLLM's server, and the variables that ``env`` sets for it."""
+    """What starts vLLM's server, its arguments, and the variables that ``env`` sets for it."""
 
+    program: Sequence[str]
     arguments: Sequence[str]
     env: Mapping[str, str]
 
@@ -213,6 +251,7 @@ def _described(launch: LaunchSpec) -> dict[str, object]:
     return {
         "driver": launch.driver,
         "image": launch.argv[0] if launch.driver == "docker" else None,
+        "program": server.program,
         "options": options,
         "others": others,
         "env": {name: value for name, value in env.items() if name not in _IGNORED_ENV},
@@ -229,43 +268,53 @@ def _server(launch: LaunchSpec) -> _Server | None:
             return None
         image, command = command[0], command[1:]
         if is_vllm_command([image]) and command and command[0].startswith("-"):
-            return _Server(command, {})
+            return _Server((), command, {})
     env: dict[str, str] = {}
     if command and _ENV_RE.fullmatch(command[0]):
         assigned = list(itertools.takewhile(_ASSIGNMENT_RE.fullmatch, command[1:]))
         env = dict(assignment.split("=", 1) for assignment in assigned)
         command = command[1 + len(assigned) :]
     if len(command) > 1 and _SERVER_RE.fullmatch(command[0]):
-        return _served(command[1:], env)
+        return _served(command[:1], command[1:], env)
     if len(command) > 2 and _PYTHON_RE.fullmatch(command[0]) and command[1] == "-m":
         if command[2] == "vllm.entrypoints.cli.main":
-            return _served(command[3:], env)
+            return _served(command[:3], command[3:], env)
         if command[2] == "vllm.entrypoints.openai.api_server":
-            return _Server(command[3:], env)
+            return _Server(command[:3], command[3:], env)
     return None
 
 
-def _served(arguments: Sequence[str], env: Mapping[str, str]) -> _Server | None:
+def _served(
+    program: Sequence[str], arguments: Sequence[str], env: Mapping[str, str]
+) -> _Server | None:
     """Of ``vllm serve``. ``MODEL`` right after it counts more than ``--model``."""
     if arguments[:1] != ("serve",):
         return None
     if len(arguments) > 1 and not arguments[1].startswith("-"):
-        return _Server((*arguments[2:], "--model", arguments[1]), env)
-    return _Server(arguments[1:], env)
+        if "--" in arguments:
+            return None
+        return _Server(program, (*arguments[2:], "--model", arguments[1]), env)
+    return _Server(program, arguments[1:], env)
 
 
 def _read(arguments: Sequence[str]) -> tuple[dict[str, str], list[list[str]]]:
-    """The options that are understood, by name, and all others that count, in their order."""
+    """The options that are understood, by name, and all others that count, in their order.
+
+    If one may be another name of an option that is understood, the last of the two counts, so
+    then all are given in their order."""
     known: dict[str, str] = {}
     others: list[list[str]] = []
-    flags = [_split(argument) for argument in arguments]
+    counted: list[list[str]] = []
+    end = arguments.index("--") if "--" in arguments else len(arguments)
+    flags = [_split(argument) for argument in arguments[:end]]
     nested = {flag.partition(".")[0] for flag, _ in flags if "." in flag}
     index = 0
-    while index < len(arguments):
+    while index < end:
         flag, joined = flags[index]
         index += 1
         if not flag:
             others.append(["", arguments[index - 1]])
+            counted.append(others[-1])
             continue
         name = flag.removeprefix("--")
         positive = name.removeprefix("no-")
@@ -274,9 +323,10 @@ def _read(arguments: Sequence[str]) -> tuple[dict[str, str], list[list[str]]]:
             continue
         if joined is None and positive in _SWITCHES:
             known[positive] = str(name == positive)
+            counted.append([flag])
             continue
         values = [] if joined is None else [joined]
-        while joined is None and index < len(arguments) and not flags[index][0]:
+        while joined is None and index < end and not flags[index][0]:
             values.append(arguments[index])
             index += 1
             if single:
@@ -284,10 +334,22 @@ def _read(arguments: Sequence[str]) -> tuple[dict[str, str], list[list[str]]]:
         if name in _IGNORED_VALUED:
             continue
         if single and values:
-            known[name] = _OPTIONS[name](values[0].strip())
+            known[name] = _OPTIONS[name](values[0])
+            counted.append([flag, known[name]])
         else:
             others.append([flag, *values])
-    return known, others
+            counted.append(others[-1])
+    rest = [list(arguments[end:])] if end < len(arguments) else []
+    if any(_may_be_another_name(flag) for flag, *_ in others):
+        return {}, counted + rest
+    return known, others + rest
+
+
+def _may_be_another_name(flag: str) -> bool:
+    """A short option, or a long one that is cut short."""
+    if not flag.startswith("--"):
+        return flag != ""
+    return any(name.startswith(flag) and name != flag for name in _NAMES)
 
 
 def _split(argument: str) -> tuple[str, str | None]:
@@ -303,23 +365,26 @@ def _split(argument: str) -> tuple[str, str | None]:
 
 
 def _docker(arguments: Sequence[str]) -> Iterator[str]:
-    """The options of ``docker run`` that count, in their order."""
+    """The options of ``docker run`` that count, in their order. After one that is not known,
+    nobody can say what is an option and what is a value, so all that follows counts."""
     index = 0
     while index < len(arguments):
         argument = arguments[index]
-        index += 1
-        if argument in _IGNORED_DOCKER_SWITCHES:
-            continue
         flag, joined, value = argument.partition("=")
         if (short := _DOCKER_SHORT.get(argument[:2])) is not None:
-            flag, value = short, argument[2:].removeprefix("=")
-            joined = value
-        if not argument.startswith("-") or (not joined and flag not in _VALUED_DOCKER):
-            yield argument
-            continue
-        if not joined and index < len(arguments):
-            value = arguments[index]
+            flag, joined, value = short, argument[2:], argument[2:].removeprefix("=")
+        if argument in _IGNORED_DOCKER_SWITCHES or argument in _DOCKER_SWITCHES:
             index += 1
+            if argument in _DOCKER_SWITCHES:
+                yield argument
+            continue
+        if flag not in _DOCKER_VALUED or (not joined and index + 1 == len(arguments)):
+            yield from arguments[index:]
+            return
+        if not joined:
+            index += 1
+            value = arguments[index]
+        index += 1
         if flag in _IGNORED_DOCKER or (flag == "--env" and value.partition("=")[0] in _IGNORED_ENV):
             continue
         yield flag

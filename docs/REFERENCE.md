@@ -612,6 +612,7 @@ The figures belong to one launch configuration, so another one starts from nothi
   another order. All others count as written, in their order. An option left out is not the same as its default written out.
 - This needs `vllm serve`, `python -m vllm.entrypoints...` or options right after a vLLM image, at most after
   `env NAME=VALUE`. Of any other command, such as a script around vLLM, everything counts, also the port.
+- The path of `vllm` or of the Python interpreter counts, as each may have a vLLM of its own.
 - Not seen: a new vLLM version under the same command or image name, and a change inside a file, such as that of `--config`
   or a script.
 - Up to 8 configurations per profile are kept, so going back to one finds its figures.
