@@ -39,6 +39,7 @@ _GO: Final = b"go\n"
 _TICK_S: Final = 0.2
 _STARTS_WITHIN_S: Final = 30.0
 _DRAINS_WITHIN_S: Final = 1.0
+_FORCES_WITHIN_S: Final = 5.0
 _GAVE_UP: Final = 75
 
 
@@ -350,17 +351,20 @@ class _Supervisor:
 
     def _end_leftovers(self, runner: int) -> None:
         """What the command started and left behind in its session: it would use memory that nobody
-        holds any more. Asked first, then forced. No later process can have the ID of the runner
+        holds any more. Asked first, then forced, also those that were started
+        in the meantime. No later process can have the ID of the runner
         as long as somebody is left in its session."""
         if jobs.began(runner):
             return
         until = time.monotonic() + self._spec["grace_s"]
-        left = jobs.end(runner, 0, signal.SIGTERM, spare=False)
-        while left and time.monotonic() < until:
+        left = jobs.members(runner)
+        if left:
+            jobs.end(runner, 0, signal.SIGTERM, spare=False)
+        while left and time.monotonic() < until + _FORCES_WITHIN_S:
             time.sleep(_TICK_S)
             left = jobs.members(runner)
-        if left:
-            jobs.end(runner, 0, signal.SIGKILL, spare=False)
+            if left and time.monotonic() >= until:
+                jobs.end(runner, 0, signal.SIGKILL, spare=False)
 
     def _cancelled(self) -> bool:
         asked = self._stop or self._store.cancel_requested(self.record.id)

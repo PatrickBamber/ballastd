@@ -87,7 +87,7 @@ shell, but does not make a job faster; the agent hears of the end a few seconds 
   `bcoord` command that looks at the jobs asks what is left to end, one after `jobs.grace_s` forces it, and once it is gone the job is `lost`. `bcoord wait ID` does
   all of that. Nobody is told in this case. If only processes without the environment of the job are left, they stay: nothing proves whose they are.
 - *the supervisor is killed while it starts the command:* the command never begins, as it waits for a word of the supervisor.
-- *a cancel arrives as the job ends:* the record says what really happened first.
+- *a cancel arrives as the job ends:* the record says what really happened first. If the request reaches a command in the very moment in which it ends, the job counts as `cancelled`; its `exit_code` still says how the command ended.
 - *a notification fails:* it is tried `notify_attempts` times. A receiver that got the message but answered too late gets it again. `bcoord status ID` shows why it failed. The state of the job does not change.
 - *the same command is submitted twice:* two jobs, unless both have the same `--key`. Then there is one, also if both
   arrive at once. The same key with another command, other options or in another directory is refused. A repeated submission does not change who is told. A key counts for as long as the record is kept.
