@@ -78,11 +78,12 @@ bcoord cancel ID                             # asks it to end, and forces it aft
 **What happens if**
 
 - *the shell, the turn or the app of the agent ends:* the job goes on. With systemd it is also outside the service that started it. It does not survive a restart of the computer.
-- *the command ends but leaves processes in the background:* those in its process group are asked to end, and forced after `jobs.grace_s`. `jobs.end_leftovers = false` leaves them alone. A process that made a session of its own is not found.
+- *the command ends but leaves processes in the background:* those in its session are asked to end, and forced after `jobs.grace_s`. `jobs.end_leftovers = false` leaves them alone. A process that made a session of its own is not found.
 - *the supervisor of the job is killed:* a second process ends the job, gives its memory back, records `lost` and still tells you.
 - *both are killed at the same moment:* the command goes on and gives its memory back when it ends. The next
   `bcoord` command that looks at the jobs asks what is left to end, one after `jobs.grace_s` forces it, and once it is gone the job is `lost`. `bcoord wait ID` does
   all of that. Nobody is told in this case.
+- *the supervisor is killed while it starts the command:* the command never begins, as it waits for a word of the supervisor.
 - *a cancel arrives as the job ends:* the record says what really happened first.
 - *a notification fails:* it is tried `notify_attempts` times. `bcoord status ID` shows why it failed. The state of the job does not change.
 - *the same command is submitted twice:* two jobs, unless both have the same `--key`. Then there is one, also if both
@@ -94,7 +95,7 @@ you, T3 Code takes the message as that answer, so do not use it in a thread that
 input and in `BCOORD_JOB_ID`, `_NAME`, `_STATE`, `_EXIT_CODE` and `_THREAD`. `--webhook URL` sends the same JSON with `POST`. It has to be on this computer,
 unless `jobs.webhook_remote` allows others, and then only with `https`. Redirects are not followed. Being told twice is possible, so use the ID.
 
-**Whose job it is.** A job belongs to the thread in the first variable of `jobs.thread_env` that is set, or in `--thread`. Another thread
+**Whose job it is.** `jobs.thread_env` may not name a variable that can hold a secret, such as one with `TOKEN` in its name. A job belongs to the thread in the first variable of `jobs.thread_env` that is set, or in `--thread`. Another thread
 needs `--force` to cancel it. That prevents mistakes, not misuse: all jobs run as the same user. With `--mem` and ballastd, the
 thread and the job are also shown at the reservation.
 

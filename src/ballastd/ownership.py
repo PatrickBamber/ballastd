@@ -25,7 +25,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Final, Literal, Self
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import AfterValidator, Field, StringConstraints, model_validator
 from pydantic.types import Strict, StrictBool
 
 from ballastd.autosettings import Book
@@ -57,9 +57,25 @@ ProgramName = Annotated[
 ]
 """The name of a program, never its path or arguments, which can hold secrets."""
 
+_SECRET: Final = re.compile(
+    r"TOKEN|SECRET|PASSW|CREDENTIAL|AUTHORIZ|COOKIE|API_?KEY|(?:^|_)(?:KEY|PASS|AUTH|PAT)(?:_|$)",
+    re.IGNORECASE,
+)
+
+
+def _no_secret(name: str) -> str:
+    if _SECRET.search(name):
+        raise ValueError("the name of a variable that can hold a secret is not allowed")
+    return name
+
+
 VariableName = Annotated[
-    str, Strict(), StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+    str,
+    Strict(),
+    StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$"),
+    AfterValidator(_no_secret),
 ]
+"""The daemon refuses to name a variable like ``BALLAST_TOKEN``, and a client refuses to read it."""
 VariableNames = Annotated[tuple[VariableName, ...], Field(max_length=16)]
 
 ClaimSource = Literal["explicit", "environment", "mixed"]

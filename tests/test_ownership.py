@@ -450,10 +450,25 @@ def test_an_older_daemon_gets_no_field_that_it_would_refuse(stub: Stub, answer: 
     assert "identity" not in sent(stub)
 
 
+PRYING = {**SETTINGS, "thread_env": ["BALLAST_TOKEN"]}
+
+
+@pytest.mark.parametrize("name", ["BALLAST_TOKEN", "OPENAI_API_KEY", "db_password", "MY_PAT"])
+def test_no_variable_that_can_hold_a_secret_is_read(name: str) -> None:
+    with pytest.raises(ValidationError):
+        OwnershipChange(thread_env=(name,))
+    OwnershipChange(thread_env=("KEYBOARD_ID", "BUILDKITE_JOB_ID", "PATCH_RUN"))
+
+
 def test_settings_of_a_newer_daemon_still_turn_detection_off(stub: Stub) -> None:
     reserving(stub)
     off = {"detect": False, "record_command": False}
-    for settings in ({**off, "added_later": True}, {**SETTINGS, "thread_env": 7}, "nothing"):
+    for settings in (
+        {**off, "added_later": True},
+        {**SETTINGS, "thread_env": 7},
+        "nothing",
+        PRYING,
+    ):
         stub.routes[("GET", "/ownership")] = (200, {"settings": settings})
         stub.seen.clear()
         result = reserve(stub, "--", "true", env={"T3CODE_THREAD_ID": THREAD})

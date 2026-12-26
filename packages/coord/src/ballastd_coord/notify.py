@@ -142,33 +142,35 @@ def _post(url: str, record: Record, timeout_s: float, *, remote: bool) -> str | 
     check_webhook(url, remote=remote)
     parts = urlsplit(url)
     host = parts.hostname or ""
-    if host == "localhost" and not _all_loopback(host):
-        return "localhost is not this computer here"
     kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     headers = {"Content-Type": "application/json", "Host": parts.netloc}
     connection = kind(host, parts.port, timeout=timeout_s)
-    late = threading.Event()
+    result: list[int | str] = []
 
-    def give_up() -> None:
-        late.set()
-        if connection.sock is not None:
+    def ask() -> None:
+        try:
+            if host == "localhost" and not _all_loopback(host):
+                result.append("localhost is not this computer here")
+                return
+            connection.request("POST", path, json.dumps(record.shown()).encode(), headers)
+            result.append(connection.getresponse().status)
+        except (OSError, http.client.HTTPException) as exc:
+            result.append(f"no answer ({type(exc).__name__})")
+        finally:
+            connection.close()
+
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    asking.join(timeout_s)
+    if not result:
+        if (open_socket := connection.sock) is not None:
             with suppress(OSError):
-                connection.sock.shutdown(socket.SHUT_RDWR)
-
-    timer = threading.Timer(timeout_s, give_up)
-    timer.daemon = True
-    timer.start()
-    try:
-        connection.request("POST", path, json.dumps(record.shown()).encode(), headers)
-        status = connection.getresponse().status
-    except (OSError, http.client.HTTPException) as exc:
-        return f"no answer ({type(exc).__name__})"
-    finally:
-        timer.cancel()
-        connection.close()
-    if late.is_set():
+                open_socket.shutdown(socket.SHUT_RDWR)
         return f"took longer than {timeout_s:g} s"
+    status = result[0]
+    if isinstance(status, str):
+        return status
     if 300 <= status < 400:
         return f"HTTP {status}: a redirect is not followed"
     return None if 200 <= status < 300 else f"HTTP {status}"

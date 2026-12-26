@@ -208,6 +208,7 @@ signalled.
 
 A flag, or a field in the request, comes before a variable. `source` says which it was: `explicit`, `environment` or `mixed`.
 IDs are 1 to 512 printable ASCII characters without spaces; a variable with anything else is skipped and named in a warning.
+`thread_env`, `run_env` and `job_env` may not name a variable that can hold a secret, such as one with `TOKEN` in its name: the daemon refuses it, and so does a client.
 
 - **It is a claim.** ballastd checks its form, keeps it and shows it. It gives no access and changes no decision about memory. Do not put a secret there.
 - **It is not the attribution.** That is the cgroup or process whose memory is measured, and ballastd verifies it. A reservation can have

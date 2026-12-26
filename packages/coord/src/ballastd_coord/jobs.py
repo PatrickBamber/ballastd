@@ -17,6 +17,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import sys
 import tempfile
@@ -346,11 +347,17 @@ class Output:
         os.close(self._descriptor)
 
 
+def _ps(*arguments: str) -> str:
+    """What ``ps`` prints, also if ``PATH`` does not lead to it."""
+    places = f"{os.environ.get('PATH', os.defpath)}{os.pathsep}/bin{os.pathsep}/usr/bin"
+    return output([shutil.which("ps", path=places) or "ps", *arguments]) or ""
+
+
 def began(pid: int) -> str:
     """When a process started, in the words of ``ps``, or nothing if there is none. One that has
     ended and that its parent did not look at yet counts as none."""
-    text = output(["ps", "-o", "stat=", "-o", "lstart=", "-p", str(pid)]) if pid > 0 else None
-    state, _, start = (text or "").strip().partition(" ")
+    text = _ps("-o", "stat=", "-o", "lstart=", "-p", str(pid)) if pid > 0 else ""
+    state, _, start = text.strip().partition(" ")
     return "" if state.startswith("Z") else start.strip()
 
 
@@ -363,15 +370,21 @@ def command_pid(directory: Path) -> int:
     return int(text) if text.isdigit() else 0
 
 
+def _session(pid: int) -> int:
+    try:
+        return os.getsid(pid)
+    except OSError:
+        return 0
+
+
 def _processes() -> dict[int, tuple[int, int]]:
-    """Parent and group of every process."""
-    text = output(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat="]) or ""
+    """Parent and session of every process that has not ended."""
+    text = _ps("-A", "-o", "pid=", "-o", "ppid=", "-o", "stat=")
     rows = [line.split() for line in text.splitlines()]
-    rows = [row[:3] for row in rows if len(row) == 4 and not row[3].startswith("Z")]
     return {
-        int(row[0]): (int(row[1]), int(row[2]))
+        int(row[0]): (int(row[1]), _session(int(row[0])))
         for row in rows
-        if len(row) == 3 and all(cell.isdigit() for cell in row)
+        if len(row) == 3 and row[0].isdigit() and row[1].isdigit() and not row[2].startswith("Z")
     }
 
 
@@ -389,8 +402,8 @@ def targets(processes: Mapping[int, tuple[int, int]], runner: int, command: int)
     command has begun it is ``bcoord run`` itself."""
     members = {
         pid
-        for pid, (_, group) in processes.items()
-        if runner in {pid, group} or runner in _above(processes, pid)
+        for pid, (_, session) in processes.items()
+        if runner in {pid, session} or runner in _above(processes, pid)
     }
     if command not in members:
         return {runner} & members
@@ -398,8 +411,8 @@ def targets(processes: Mapping[int, tuple[int, int]], runner: int, command: int)
 
 
 def members(runner: int) -> set[int]:
-    """Who is still in the process group of a job."""
-    return {pid for pid, (_, group) in _processes().items() if group == runner}
+    """Who is still in the session of a job."""
+    return {pid for pid, (_, session) in _processes().items() if session == runner}
 
 
 def end(runner: int, command: int, number: signal.Signals, *, spare: bool = True) -> set[int]:
@@ -407,7 +420,7 @@ def end(runner: int, command: int, number: signal.Signals, *, spare: bool = True
     processes = _processes()
     chosen = targets(processes, runner, command if spare else 0)
     if not spare:
-        chosen |= {pid for pid, (_, group) in processes.items() if group == runner}
+        chosen |= {pid for pid, (_, session) in processes.items() if session == runner}
     for pid in chosen:
         with suppress(ProcessLookupError, PermissionError):
             os.kill(pid, number)
