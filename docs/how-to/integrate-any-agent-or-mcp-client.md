@@ -1,0 +1,140 @@
+# How to integrate any agent or MCP client
+
+`ballastd` and `bcoord` are harness-agnostic. Any coding agent, orchestrator, script, or
+MCP-compatible client can coordinate memory and CPU through standard interfaces:
+
+- **MCP (JSON-RPC 2.0)** over stdio or streamable HTTP (`ballast mcp`)
+- **CLI** (`ballast` and `bcoord`)
+- **Local HTTP API** (`http://127.0.0.1:7433` or Unix domain socket)
+
+For ready-made client marketplace plugins (Claude Code, Codex, ChatGPT), see
+[docs/PLUGINS.md](../PLUGINS.md).
+
+---
+
+## 1. Connect an MCP client
+
+### Local stdio transport (recommended for single-machine agents)
+
+Start the daemon (see [Setup guide](../SETUP.md)) and generate a generic MCP client entry:
+
+```sh
+ballast mcp config --client generic --transport stdio
+```
+
+The command to configure in any MCP host is `ballast mcp` (with `--transport stdio`, the
+default). It automatically discovers the local daemon endpoint and token from
+`~/.config/ballastd/ballastd.{toml,env}` or `BALLAST_*` environment variables.
+
+Verify the connection by having the client call `get_status` (read-only).
+
+### Streamable HTTP transport (shared endpoint)
+
+When multiple agents or a remote tool share one MCP endpoint:
+
+```sh
+ballast mcp --transport streamable-http
+```
+
+Or mount `/mcp` directly on the daemon when configured. When using a shared HTTP endpoint,
+the MCP server does **not** read its own process environment for caller identity — each
+caller should pass `identity` explicitly in `reserve_memory` calls.
+
+---
+
+## 2. Standard agent workflow for managed workloads
+
+When your agent needs a configured model or service (for example `chat` or `whisper`):
+
+1. **Dry-run first:** call `plan_workload` (`{"workload": "chat"}`). Check `admissible`,
+   remaining headroom, and `victims` before disrupting other work.
+2. **Acquire a lease:** call `acquire_lease` (`{"workload": "chat", "owner": "agent-1"}`).
+   The call blocks until the workload's readiness probe passes (or returns a structured tool
+   error if refused).
+3. **Use the service** at its configured loopback endpoint.
+4. **Release when done:** call `release_lease` (`{"lease_id": "...", "owner": "agent-1"}`).
+
+If another workload evicts your lease while you are using it, `renew` or `release` returns
+`lease_evicted` with `reason`, `evicted_for`, and `retry_after_s` so the agent can back off
+instead of thrashing.
+
+---
+
+## 3. Standard workflow for external memory-heavy jobs
+
+When an agent runs a build, test suite, training script, or renderer that `ballastd` does
+not launch:
+
+### Over MCP
+
+1. Call `reserve_memory` with `size` (e.g. `"8GiB"`), `owner`, optional `wait_s` (up to 60 s
+   to wait for room instead of polling `get_status`), and optional `identity` (`thread_id`,
+   `run_id`, `job_id`, `command`). Pass `evict: false` if the job should never evict loaded
+   models.
+2. If you know the job's cgroup path or PID, pass it so `ballastd` measures actual usage
+   instead of holding the full reservation conservatively.
+3. Renew long-running reservations with `renew_reservation`.
+4. Always call `release_reservation` when the job finishes.
+
+### Over the shell (`ballast reserve` or `bcoord run`)
+
+If your agent has shell access, wrapping the command is simpler and guarantees release on
+exit:
+
+```sh
+ballast reserve 8GiB --no-evict -- pytest -q
+```
+
+Or, to also get soft CPU priority and cooperative benchmark coordination:
+
+```sh
+bcoord run --mem 8G -- pytest -q
+```
+
+---
+
+## 4. Propagate caller identity from any harness
+
+`ballastd` and `bcoord` attach caller identity claims (`thread_id`, `run_id`, `job_id`) so
+operators can see which agent or task holds each reservation.
+
+Any harness can pass these claims in three ways:
+
+1. **Standard `ballastd` environment variables** (checked first by every `ballast` client):
+   - `BALLAST_OWNER_THREAD`
+   - `BALLAST_OWNER_RUN`
+   - `BALLAST_OWNER_JOB`
+   - `BALLAST_OWNER_COMMAND` (program name only, never path or arguments)
+2. **Explicit CLI flags or MCP fields:**
+   - `ballast reserve 4GiB --thread my-thread-42 --run-id run-7 --job-id job-3 -- ...`
+   - `bcoord run --thread my-thread-42 --run-id run-7 --mem 4G -- ...`
+3. **Custom harness environment variables** configured once in `[ownership]` (and
+   `jobs.thread_env` in `bcoord`):
+   ```sh
+   ballast ownership set thread_env=MY_HARNESS_THREAD_ID run_env=MY_HARNESS_RUN_ID
+   bcoord config set jobs.thread_env MY_HARNESS_THREAD_ID
+   ```
+
+Remember: `identity` is an unverified display/audit claim, never an access-control key.
+
+---
+
+## 5. Run long jobs without blocking an agent turn (Linux and macOS)
+
+For long builds or test suites, use `bcoord submit` with a completion hook instead of
+blocking a shell call:
+
+- **Command hook (`--notify`):** runs any executable (argv-only, no shell) with the job
+  record as JSON on stdin and `BCOORD_JOB_ID`, `BCOORD_NAME`, `BCOORD_STATE`,
+  `BCOORD_EXIT_CODE`, and `BCOORD_THREAD` in the environment.
+- **Webhook (`--webhook`):** sends the same JSON via `POST` to a loopback URL (or an HTTPS
+  remote URL if `jobs.webhook_remote = true`).
+- **Wake command (`--wake`):** runs `jobs.wake_command` with `{thread}` and `{message}`
+  substituted. Configure `jobs.wake_command` to match your harness's CLI (or leave `wake = false`
+  and use `--notify` / `--webhook`).
+
+```sh
+bcoord submit --mem 4G --key build-main --notify /path/to/on-done -- make -j8
+```
+
+Use `--key` to make submissions idempotent across agent retries.
