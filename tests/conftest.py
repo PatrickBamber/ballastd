@@ -60,7 +60,16 @@ settings.register_profile(
     suppress_health_check=[HealthCheck.too_slow],
 )
 settings.register_profile("ci", parent=settings.get_profile("default"), max_examples=1000)
-settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
+_profile = os.environ.get("HYPOTHESIS_PROFILE", "default")
+if _fuzz_examples := os.environ.get("BALLASTD_FUZZ_EXAMPLES"):
+    settings.register_profile(
+        "fuzz-override",
+        parent=settings.get_profile(_profile),
+        max_examples=max(1, int(_fuzz_examples)),
+    )
+    settings.load_profile("fuzz-override")
+else:
+    settings.load_profile(_profile)
 
 
 _CLIENT_ENV = (
