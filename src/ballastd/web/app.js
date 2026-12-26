@@ -192,7 +192,14 @@ function button(action, id, label, { tone = "", disabled = false, title = null }
 }
 
 const emptyRow = (columns, text) =>
-  h("tr", { "data-key": "empty" }, h("td", { colspan: columns, class: "empty" }, text));
+  h(
+    "tr",
+    { "data-key": "empty", role: "row" },
+    h("td", { colspan: columns, class: "empty", role: "cell" }, text),
+  );
+
+const cell = (label, attributes, ...children) =>
+  h("td", { role: "cell", "data-label": label, ...attributes }, ...children);
 
 function topologyName(pools) {
   const kinds = new Set(pools.map((pool) => pool.kind));
@@ -246,10 +253,10 @@ function poolView(pool, status, profiles) {
   });
 }
 
-function memoryCell(charges, amounts, missing = "\u2013") {
+function memoryCell(label, charges, amounts, missing = "\u2013") {
   const domains = Object.keys(charges);
-  return h(
-    "td",
+  return cell(
+    label,
     { class: "num" },
     domains.map((domain) =>
       h(
@@ -295,13 +302,13 @@ function endButtons(workload) {
 function idleRow(profile, ending) {
   return h(
     "tr",
-    { "data-key": `profile:${profile.name}` },
-    h("td", null, h("div", null, profile.name)),
-    h("td", null, badge(null, ending)),
-    h("td", null, profile.driver),
-    memoryCell(profile.charges, profile.charges),
-    memoryCell(profile.charges, {}),
-    h("td", null, h("div", { class: "actions" }, startButton(profile))),
+    { "data-key": `profile:${profile.name}`, role: "row" },
+    cell("Workload", null, h("div", null, profile.name)),
+    cell("State", null, badge(null, ending)),
+    cell("Driver", null, profile.driver),
+    memoryCell("Declared memory", profile.charges, profile.charges),
+    memoryCell("Observed memory", profile.charges, {}),
+    cell("Actions", null, h("div", { class: "actions" }, startButton(profile))),
   );
 }
 
@@ -309,26 +316,26 @@ function activeRow(workload, profile, first) {
   const id = workload.workload_id;
   return h(
     "tr",
-    { "data-key": `workload:${id}` },
-    h(
-      "td",
+    { "data-key": `workload:${id}`, role: "row" },
+    cell(
+      "Workload",
       null,
       h("div", null, workload.spec_name),
       h("div", { class: "id soft" }, id),
       h("div", { class: "soft" }, `Held by ${holderText(workload.owner, who())}`),
     ),
-    h(
-      "td",
+    cell(
+      "State",
       null,
       badge(workload, null, ticking()),
       workload.readiness
         ? h("div", { class: "soft", title: workload.readiness }, readinessText(workload))
         : null,
     ),
-    h("td", null, profile?.driver ?? "Profile removed"),
-    memoryCell(workload.charges, workload.charges),
-    memoryCell(workload.charges, workload.usage, "Not measured"),
-    h("td", null, h("div", { class: "actions" }, activeButtons(workload, profile, first))),
+    cell("Driver", null, profile?.driver ?? "Profile removed"),
+    memoryCell("Declared memory", workload.charges, workload.charges),
+    memoryCell("Observed memory", workload.charges, workload.usage, "Not measured"),
+    cell("Actions", null, h("div", { class: "actions" }, activeButtons(workload, profile, first))),
   );
 }
 
@@ -352,18 +359,18 @@ function leaseRow(lease) {
   ].filter(Boolean);
   return h(
     "tr",
-    { "data-key": lease.lease_id },
-    h("td", { class: "id" }, lease.lease_id),
-    h("td", { class: "id" }, lease.workload_id),
-    h("td", null, chip(lease.owner, who())),
-    h(
-      "td",
+    { "data-key": lease.lease_id, role: "row" },
+    cell("Lease", { class: "id" }, lease.lease_id),
+    cell("Workload", { class: "id" }, lease.workload_id),
+    cell("Held by", null, chip(lease.owner, who())),
+    cell(
+      "Expires",
       null,
       h("div", { class: "expiry" }, expiry(lease.expires_in_s)),
       timers.length ? h("div", { class: "soft" }, timers.join(", ")) : null,
     ),
-    h(
-      "td",
+    cell(
+      "Actions",
       null,
       h(
         "div",
@@ -385,30 +392,30 @@ function reservationRow(reservation) {
         : `Job uses ${gib(reservation.usage_bytes)}`;
   return h(
     "tr",
-    { "data-key": id },
-    h(
-      "td",
+    { "data-key": id, role: "row" },
+    cell(
+      "Reservation",
       null,
       h("div", { class: "id" }, id),
       reservation.label ? h("div", { class: "soft" }, reservation.label) : null,
     ),
-    h("td", null, reservation.pool),
-    h(
-      "td",
+    cell("Pool", null, reservation.pool),
+    cell(
+      "Held by",
       null,
       chip(reservation.owner, who()),
       "identity" in reservation ? identityLines(reservation.identity) : null,
     ),
-    h("td", { class: "num" }, gib(reservation.bytes)),
-    h(
-      "td",
+    cell("Requested", { class: "num" }, gib(reservation.bytes)),
+    cell(
+      "Still held",
       { class: "num" },
       h("div", null, gib(reservation.debt_bytes)),
       h("div", { class: "soft" }, target),
     ),
-    h("td", { class: "expiry" }, expiry(reservation.expires_in_s)),
-    h(
-      "td",
+    cell("Expires", { class: "expiry" }, expiry(reservation.expires_in_s)),
+    cell(
+      "Actions",
       null,
       h(
         "div",
