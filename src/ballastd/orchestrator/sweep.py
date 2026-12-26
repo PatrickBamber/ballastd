@@ -61,22 +61,6 @@ __all__ = ["MemorySplit", "ProbeSweepSource", "SwapReading", "SweepReading", "Sw
 _NO_HOLDS: Mapping[str, AttributedHold] = FrozenDict()
 
 
-def _empty_usage() -> Mapping[str, Mapping[DomainId, int]]:
-    return FrozenDict()
-
-
-def _empty_held() -> Mapping[str, int]:
-    return FrozenDict()
-
-
-def _empty_split() -> Mapping[str, MemorySplit]:
-    return FrozenDict()
-
-
-def _empty_cache() -> Mapping[PoolId, int]:
-    return FrozenDict()
-
-
 @dataclass(frozen=True, slots=True)
 class MemorySplit:
     """Where a workload's measured memory is, for people only (``None``: not known)."""
@@ -103,15 +87,15 @@ class SwapReading:
 @dataclass(frozen=True, slots=True)
 class SweepReading:
     available: Mapping[PoolId, int]
-    usage: Mapping[str, Mapping[DomainId, int]] = field(default_factory=_empty_usage)
-    held: Mapping[str, int] = field(default_factory=_empty_held)
+    usage: Mapping[str, Mapping[DomainId, int]] = field(default_factory=FrozenDict)
+    held: Mapping[str, int] = field(default_factory=FrozenDict)
     """Bytes each attributed reservation's target uses in the reservation's pool.
     One that could not be measured is absent (its reservation is held in full)."""
-    split: Mapping[str, MemorySplit] = field(default_factory=_empty_split)
+    split: Mapping[str, MemorySplit] = field(default_factory=FrozenDict)
     """Per workload, for people only."""
     problem: str | None = None
     """Why unified-memory GPU usage may be missing from ``usage`` (``None``: complete)."""
-    cache: Mapping[PoolId, int] = field(default_factory=_empty_cache)
+    cache: Mapping[PoolId, int] = field(default_factory=FrozenDict)
     """File cache that is part of a pool's ``available``, for people only."""
     swap: SwapReading | None = None
     """For people only (``None``: this host has none, or it is not known)."""

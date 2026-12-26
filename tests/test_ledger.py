@@ -272,9 +272,6 @@ class TestRawStringBypass:
                 ledger.transition("a", dst)
 
 
-_OLD_USAGE = {"old": {"gpu0": 60 * GIB}, "old2": {"host": 10 * GIB}}
-
-
 class TestEvictionSwitch:
     """P1-01 (Astra): eviction is an exclusive switch with explicit victims."""
 

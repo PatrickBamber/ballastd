@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -388,6 +389,13 @@ class McpServer:
     def __init__(self, backend: Backend, *, tools: tuple[Tool, ...] = TOOLS) -> None:
         self._backend = backend
         self._tools: Mapping[str, Tool] = {t.name: t for t in tools}
+        self._descriptions: list[JsonObject] | None = None
+
+    def _describe_tools(self) -> list[JsonObject]:
+        """What ``tools/list`` shows: generated once, copied so that no caller can change it."""
+        if self._descriptions is None:
+            self._descriptions = [t.describe() for t in self._tools.values()]
+        return deepcopy(self._descriptions)
 
     async def handle(
         self, message: object, *, scopes: frozenset[Scope] | None = None
@@ -461,7 +469,7 @@ class McpServer:
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": [t.describe() for t in self._tools.values()]}
+            return {"tools": self._describe_tools()}
         if method == "tools/call":
             return await self._call(params, scopes)
         raise _RpcError(METHOD_NOT_FOUND, "Method not found", {"method": method})
