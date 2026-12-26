@@ -39,7 +39,8 @@ _DISALLOWED_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.IPv4Network((0xA9FE0000, 16)),  # RFC 3927 link-local
 )
 
-_IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
+_IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.\d)")
+_IPV6_RE = re.compile(r"(?<![\w:])(?:[a-fA-F0-9]{0,4}:){2,8}[a-fA-F0-9]{0,4}(?![\w:])")
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 # Patterns are assembled from segments so this script does not match its own source.
@@ -48,11 +49,12 @@ _PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("personal_home_path", re.compile(r"(?<![A-Za-z0-9_])/" + r"Users" + r"/[A-Za-z0-9._-]+")),
     (
         "windows_user_path",
-        re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:" + r"[\\/]Users[\\/]" + r"[^\s\"'`]+"),
+        re.compile(r"(?i)(?<!\w)[a-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+\S+"),
     ),
 )
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("gitlab_token", re.compile(r"\bgl" + r"pat-[\w-]{20,}")),
     (
         "private_key_block",
         re.compile(
@@ -162,6 +164,13 @@ def scan_text(
             if pattern.search(line):
                 findings.append(Finding(path, lineno, rule, "disallowed local user path"))
         findings.extend(_check_ipv4(line, path, lineno))
+        for match in _IPV6_RE.finditer(line):
+            try:
+                address = ipaddress.IPv6Address(match[0])
+            except ValueError:
+                continue
+            if address.is_link_local or address.packed[0] in (252, 253):
+                findings.append(Finding(path, lineno, "private_ipv6", "local IPv6 address"))
         for rule, pattern in _SECRET_PATTERNS:
             if pattern.search(line):
                 findings.append(Finding(path, lineno, rule, "potential secret or credential"))
@@ -193,24 +202,60 @@ def scan_paths(
     return findings
 
 
-def git_tracked_files(repo_root: Path) -> list[Path]:
-    """Return all git-tracked files under ``repo_root``."""
+def _git(repo_root: Path, *args: str) -> str:
     git = shutil.which("git")
     if git is None:
         raise RuntimeError("git executable not found on PATH")
     proc = subprocess.run(  # noqa: S603 - fixed git invocation without shell
-        [git, "ls-files", "-z"],
+        [git, *args],
         cwd=repo_root,
         check=True,
         capture_output=True,
     )
-    entries = [p for p in proc.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p]
+    return proc.stdout.decode("utf-8", errors="surrogateescape")
+
+
+def git_tracked_files(repo_root: Path) -> list[Path]:
+    entries = [p for p in _git(repo_root, "ls-files", "-z").split("\0") if p]
     return [repo_root / entry for entry in entries]
 
 
 def scan_repo(repo_root: Path) -> list[Finding]:
     """Scan all git-tracked files in ``repo_root``."""
     return scan_paths(git_tracked_files(repo_root), root=repo_root)
+
+
+_APACHE_2 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+_NOREPLY = re.compile(
+    r"(?:noreply@github\.com|(?:[0-9]+\+)?[a-z0-9-]+(?:\[bot\])?@users\.noreply\.github\.com)",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def check_licences(root: Path, tracked: list[Path]) -> list[Finding]:
+    findings = []
+    for name in ("LICENSE", "NOTICE"):
+        path = root / name
+        data = b""
+        if path in tracked and path.is_file() and not path.is_symlink():
+            data = path.read_bytes().replace(b"\r\n", b"\n")
+        if name == "LICENSE" and hashlib.sha256(data).hexdigest() != _APACHE_2:
+            findings.append(Finding(name, 1, "apache_license", "expected Apache-2.0 text"))
+        if name == "NOTICE" and not data.strip():
+            findings.append(Finding(name, 1, "notice", "missing or empty NOTICE"))
+    return findings
+
+
+def check_commits(root: Path, base: str | None) -> list[Finding]:
+    revision = f"{base}..HEAD" if base else "HEAD"
+    history = _git(root, "log", "--format=%H%x00%ae%x00%ce", "--end-of-options", revision, "--")
+    findings = []
+    for row in history.splitlines():
+        commit, author, committer = row.split("\0")
+        for role, email in (("author", author), ("committer", committer)):
+            if not _NOREPLY.fullmatch(email):
+                findings.append(Finding(commit, 1, f"{role}_email", "expected GitHub noreply"))
+    return findings
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -223,7 +268,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         help="Optional explicit file paths to scan (defaults to git-tracked files).",
     )
+    parser.add_argument("--base", help="Check base..HEAD identities (default: all history)")
     args = parser.parse_args(argv)
+    if args.paths and args.base:
+        parser.error("--base requires a repository scan")
     repo_root = Path(__file__).resolve().parent.parent
     try:
         if args.paths:
@@ -232,6 +280,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             tracked = git_tracked_files(repo_root)
             findings = scan_paths(tracked, root=repo_root)
+            findings.extend(check_licences(repo_root, tracked))
+            findings.extend(check_commits(repo_root, args.base))
             count = len(tracked)
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"hygiene check error: {exc}", file=sys.stderr)
