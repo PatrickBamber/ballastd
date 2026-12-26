@@ -48,6 +48,7 @@ __all__ = ["BenchJob", "Say", "run_bench"]
 Say = Callable[[str], None]
 
 _OWNER = "ballast-bench"
+_LATE = "cut short by bench_time_limit_s"
 _CALLS: Final[dict[tuple[str, str], FigureName]] = {
     ("GET", "/health"): "get_health",
     ("GET", "/ready"): "get_ready",
@@ -80,11 +81,13 @@ class _Run:
     values: dict[FigureName, list[float]] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
 
+    def over(self) -> bool:
+        return time.perf_counter() >= self.until
+
     def left(self) -> float:
-        left = self.until - time.perf_counter()
-        if left <= 0:
+        if self.over():
             raise _OutOfTime
-        return left
+        return max(0.0, self.until - time.perf_counter())
 
     def pause(self, seconds: float) -> None:
         time.sleep(min(seconds, self.left()))
@@ -289,9 +292,9 @@ def run_bench(job: BenchJob, say: Say = _nothing) -> tuple[BenchResult, Path]:
                 try:
                     measure()
                 except _OutOfTime:
-                    run.problems.append(f"{name}: cut short by bench_time_limit_s")
+                    run.problems.append(f"{name}: {_LATE}")
                 except (BallastError, ApiError, DaemonUnreachable, RuntimeError, OSError) as exc:
-                    run.problems.append(f"{name}: {_reason(exc)}")
+                    run.problems.append(f"{name}: {_LATE if run.over() else _reason(exc)}")
         result = _summary(run, found, job.topology, run_id=run_id, begun=begun, raw=raw)
         partial = folder / f"{RESULT_NAME}.partial"
         partial.write_text(result.model_dump_json(indent=2) + "\n", encoding="utf-8")
