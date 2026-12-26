@@ -17,7 +17,7 @@ from ballastd_coord.config import Config
 __all__ = ["AS_IT_IS", "Backend", "Limiter", "Memory", "linux_memory", "output", "very_nice"]
 
 AS_IT_IS: Final = "-"
-_TIMEOUT_S: Final = 10.0
+_TIMEOUT_S: Final = 45.0
 
 
 @dataclass(frozen=True, slots=True)
