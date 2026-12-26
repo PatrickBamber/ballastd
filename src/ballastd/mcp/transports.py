@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import sys
+from contextlib import suppress
 from typing import IO
 
 from fastapi import FastAPI, Request
@@ -33,8 +35,9 @@ async def run_stdio(
 
     async def answer(line: str) -> None:
         try:
+            line.encode("utf-8")
             message = json.loads(line)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             reply: object = parse_error_response(str(exc))
         else:
             reply = await server.handle(message)
@@ -43,6 +46,10 @@ async def run_stdio(
             async with write_lock:
                 writer.write(text)
                 writer.flush()
+
+    if isinstance(reader, io.TextIOWrapper):
+        with suppress(io.UnsupportedOperation, ValueError):
+            reader.reconfigure(errors="surrogateescape")
 
     while True:
         line = await asyncio.to_thread(reader.readline)
