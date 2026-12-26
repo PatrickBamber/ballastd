@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from ballastd.errors import ProbeError, ReservationInvalid
+from ballastd.errors import ProbeError, ReservationInvalid, ScopeGone
 from ballastd.lease import validate_cgroup_path
 from ballastd.probes.protocol import ScopeMemory, TargetProbe
 from ballastd.probes.usage import in_scope
@@ -79,13 +79,17 @@ def is_current(target: AttributionTarget, probe: TargetProbe) -> bool:
 
 
 def group_of(target: AttributionTarget, probe: TargetProbe) -> str | None:
-    """The cgroup to compare with others (``None``: the named process has ended)."""
+    """The cgroup to compare with others (``None``: the named process has ended).
+
+    Any other failure raises :class:`~ballastd.errors.ProbeError`: what cannot be told has
+    not ended, and its memory must not be credited.
+    """
     if isinstance(target, CgroupTarget):
         return target.cgroup_path
     group = probe.group_of_pid(target.pid)
     try:
         return group if group is not None and is_current(target, probe) else None
-    except ProbeError:  # ended meanwhile; if not, a sweep cannot credit it either
+    except ScopeGone:
         return None
 
 

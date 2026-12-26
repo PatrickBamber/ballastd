@@ -115,6 +115,8 @@ class Components:
     """For reading faster while a server works (``None``: never)."""
     pressure: SystemPressureProbe | None = None
     """What the system says about its memory, for people only (``None``: it says nothing)."""
+    commit_limited: bool = False
+    """The host has a commit limit (Windows), so the sweeper has to report it."""
 
 
 def macos_components(config: DaemonConfig, probe: ProcessGroupProbe | None = None) -> Components:
@@ -230,7 +232,14 @@ def _windows_components(config: DaemonConfig) -> Components:
         commit_limited=True,
     )
     driver = WindowsProcessDriver(jobs, parent=concrete_cgroup_parent(config.daemon))
-    return Components(driver, sweeper, jobs, jobs.boot_id, attributor=HostAttributor(jobs))
+    return Components(
+        driver,
+        sweeper,
+        jobs,
+        jobs.boot_id,
+        attributor=HostAttributor(jobs),
+        commit_limited=True,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,7 +330,11 @@ class DaemonRuntime:
 
     def change_advanced_settings(self, change: AdvancedSettingsChange) -> None:
         """Saved, and in force at once."""
-        self.orchestrator.set_commit_guard(self.advanced_settings.change(change).commit())
+        assert self.components is not None  # noqa: S101 - set before the orchestrator
+        guard = self.advanced_settings.change(change).commit(
+            host_limited=self.components.commit_limited
+        )
+        self.orchestrator.set_commit_guard(guard)
         audit("settings.advanced", **change.model_dump(exclude_unset=True))
 
     def change_auto_settings(self, change: AutoSettingsChange) -> None:
@@ -450,7 +463,9 @@ class DaemonRuntime:
         self._advanced_settings = advanced
         if advanced.problem is not None:
             log.warning("advanced: %s; the configuration is used instead", advanced.problem)
-        orchestrator.set_commit_guard(advanced.current.commit())
+        orchestrator.set_commit_guard(
+            advanced.current.commit(host_limited=components.commit_limited)
+        )
         self.recovery = report
         for rid, why in report.dropped_reservations:
             log.warning("recovery: dropped reservation %s (%s)", rid, why)

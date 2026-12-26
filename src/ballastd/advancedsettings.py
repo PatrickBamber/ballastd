@@ -65,8 +65,9 @@ class AdvancedSettings(StrictModel):
     def _allowed(cls, value: object, info: ValidationInfo) -> object:
         return SETTINGS[str(info.field_name)].check(value)
 
-    def commit(self) -> CommitGuard:
-        return CommitGuard(self.commit_guard, self.commit_floor_bytes)
+    def commit(self, *, host_limited: bool) -> CommitGuard:
+        """``host_limited``: the platform has a commit limit, which the settings do not know."""
+        return CommitGuard(self.commit_guard, self.commit_floor_bytes, host_limited)
 
 
 class AdvancedSettingsChange(StrictModel):
