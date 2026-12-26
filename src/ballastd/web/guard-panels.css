@@ -646,6 +646,11 @@
   text-align: center;
 }
 
+.rec-scroll {
+  min-width: 0;
+  overflow-x: auto;
+}
+
 .rec-quiet {
   color: var(--ink-soft);
   font-size: var(--text-s);

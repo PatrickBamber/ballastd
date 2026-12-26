@@ -718,7 +718,11 @@ function samplesView(answer) {
     "details",
     { class: "panel rec-block rec-samples", "data-key": "samples" },
     h("summary", null, "Samples"),
-    table("Samples", ["Time", ...columns.map(([, label]) => label)], rows),
+    h(
+      "div",
+      { class: "rec-scroll", role: "region", "aria-label": "Table of samples", tabindex: 0 },
+      table("Samples", ["Time", ...columns.map(([, label]) => label)], rows),
+    ),
   );
 }
 
