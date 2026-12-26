@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="ui/assets/style.css" />
     <link rel="stylesheet" href="ui/assets/memory.css" />
     <link rel="stylesheet" href="ui/assets/fleet.css" />
+    <link rel="stylesheet" href="ui/assets/advanced.css" />
     <script type="module" src="ui/assets/app.js"></script>
   </head>
   <body id="page">
@@ -223,6 +224,20 @@
       <section id="activity-section" aria-labelledby="activity-title">
         <header class="section-head"><h2 id="activity-title">This machine, live</h2></header>
         <div id="activity" class="tiles"></div>
+      </section>
+
+      <section id="advanced-settings" aria-labelledby="advanced-title" hidden>
+        <header class="section-head">
+          <h2 id="advanced-title">Memory guard settings</h2>
+        </header>
+        <p class="section-note">
+          When ballastd refuses new work to protect this machine. The defaults suit most computers.
+        </p>
+        <dl id="advanced-facts" class="advanced-facts"></dl>
+        <details id="advanced-details" class="auto-advanced">
+          <summary>Advanced<span id="advanced-changed" class="tag" hidden></span></summary>
+          <form id="advanced-form" class="tune-form" novalidate></form>
+        </details>
       </section>
 
       <section aria-labelledby="tables-title">
