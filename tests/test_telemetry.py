@@ -9,7 +9,9 @@ import os
 import stat
 import threading
 from collections.abc import Iterator
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -208,6 +210,39 @@ def test_every_flush_is_synced(place: Path, monkeypatch: pytest.MonkeyPatch) -> 
     log.note(marked(1))
     log.flush()
     assert (place / "host.jsonl").stat().st_size in synced
+
+
+@pytest.mark.parametrize("number", [None, errno.ENOTSUP, errno.EIO])
+def test_macos_also_flushes_the_cache_of_the_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, number: int | None
+) -> None:
+    asked: list[int] = []
+
+    def control(fd: int, command: int) -> None:
+        asked.append(command)
+        if number is not None:
+            raise OSError(number, "no")
+
+    fcntl = SimpleNamespace(fcntl=control, F_FULLFSYNC=51)
+    monkeypatch.setattr(hostos, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(hostos, "importlib", SimpleNamespace(import_module=lambda _: fcntl))
+    with (
+        (tmp_path / "file").open("wb") as file,
+        pytest.raises(OSError, match="no") if number == errno.EIO else nullcontext(),
+    ):
+        hostos.sync_to_disk(file.fileno())
+    assert asked == [51]
+
+
+def test_the_log_is_synced_past_the_cache_of_the_drive(
+    place: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    synced: list[int] = []
+    monkeypatch.setattr(hostos, "sync_to_disk", synced.append)
+    log = TelemetryLog(place, AdvancedSettings())
+    log.note(marked(1))
+    log.flush()
+    assert len(synced) == 1
 
 
 def test_note_does_not_wait_for_a_flush(place: Path, monkeypatch: pytest.MonkeyPatch) -> None:

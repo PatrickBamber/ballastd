@@ -18,7 +18,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from ballastd import hostos
-from ballastd.advancedsettings import AdvancedSettings
+from ballastd.advancedsettings import AdvancedBook, AdvancedSettings
 from ballastd.config import DaemonConfig, DaemonOptions, load_config, windows_problem
 from ballastd.delegation import (
     SERVICE_UNIT,
@@ -315,7 +315,7 @@ def _check_pressure_guard(probe: HostPressureProbe, limits: AdvancedSettings) ->
         return check(
             CheckStatus.WARN,
             "macOS has no PSI, and the macOS memory pressure guard is off "
-            "([advanced] macos_guard): nothing refuses new work while this Mac is short of memory",
+            "(macos_guard): nothing refuses new work while this Mac is short of memory",
         )
     levels = " and ".join(
         f"'{level}'"
@@ -326,7 +326,7 @@ def _check_pressure_guard(probe: HostPressureProbe, limits: AdvancedSettings) ->
         if refused
     )
     said = (
-        "macOS has no PSI; the macOS memory pressure guard is active instead. Configured limits: "
+        "macOS has no PSI; the macOS memory pressure guard is active instead. Limits: "
         f"refuse at the kernel's pressure level {levels}, "
         f"compressor segments {limits.macos_segments_percent:g}%, swap "
         f"{limits.macos_swap_used_percent:g}% of memory, {limits.macos_swapfiles} swap files, "
@@ -457,7 +457,9 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
             checks.append(DoctorCheck("config", CheckStatus.FAIL, _config_error(exc)))
 
     if system == "darwin":
-        limits = cfg.advanced if cfg is not None else AdvancedSettings()
+        limits = AdvancedSettings()
+        if cfg is not None:
+            limits = AdvancedBook(cfg.advanced, Path(cfg.state_dir)).current
         checks.append(_check_pressure_guard(pressure or MacosPressureProbe(), limits))
 
     options = cfg.daemon if cfg is not None else DaemonOptions()

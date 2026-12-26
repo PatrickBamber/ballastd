@@ -28,6 +28,7 @@ File-backed pages:                       500000.
 Pages copy-on-write:                   12345678.
 Pages occupied by compressor:             90000.
 Swapins:                                      0.
+Swapouts:                                     0.
 """
 AVAILABLE_PAGES = 520000
 """Free + speculative + inactive; the purgeable pages may be on the inactive list. The other
@@ -114,3 +115,14 @@ class FakeMac:
 
     def groups(self) -> ProcessGroupProbe:
         return ProcessGroupProbe(self.memory(), runner=self)
+
+
+def calm_mac() -> FakeMac:
+    """One whose memory guard sees nothing to refuse."""
+    found = FakeMac()
+    found.sysctl |= {
+        "kern.memorystatus_vm_pressure_level": "1",
+        "vm.compressor.swapper.swapfile_cnt": "0",
+        "vm.swapusage": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)",
+    }
+    return found

@@ -148,6 +148,17 @@ def test_a_size_that_is_shown_is_the_same_size_when_it_is_typed(tmp_path: Path) 
     assert evaluate(tmp_path, "given.map(form.sizeText)", [2**16]) == ["64 KiB"]
 
 
+def test_the_unit_of_a_size_follows_its_default_and_not_its_value(tmp_path: Path) -> None:
+    low, high = 2**16, 2**28
+    row = {**setting("telemetry_file_bytes", "bytes", 2**27, low, high), "default": 4 * 2**20}
+    said = "[form.typed(given, given.value), form.valueOf(given, '4'), form.wrongWith(given, '0')]"
+    assert evaluate(tmp_path, said, row) == [
+        "128",
+        4 * 2**20,
+        "Use a number from 0.0625 to 256 MiB.",
+    ]
+
+
 def test_a_reset_of_one_setting_keeps_the_other_edits(tmp_path: Path) -> None:
     draft = {"macos_swapfiles": "9", "macos_vm_free_bytes": "2"}
     kept = evaluate(tmp_path, 'form.draftWithout(given, ["macos_vm_free_bytes"])', draft)

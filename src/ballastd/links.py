@@ -632,7 +632,12 @@ class Links:
         """Listen at a new address, or put everything back. The lock is held."""
         try:
             await self._unlisten()
-            self.listen(address)
+            saving = asyncio.create_task(asyncio.to_thread(self.listen, address))
+            try:
+                await asyncio.shield(saving)
+            except asyncio.CancelledError:
+                await asyncio.wait({saving})
+                raise
             try:
                 await self._bind(handler)
             except (OSError, ValueError, _NotBound):
