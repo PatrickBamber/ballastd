@@ -55,6 +55,8 @@ All must pass with zero warnings before committing. Verification runbook:
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
 | `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `environments.js` (tabs and overview), `map.js` (map and list of all machines, the panel of one), `suggestions.js` (suggested actions, only after a confirmation), `memory.js` (the bar of a pool and what is free now; a click on a part opens `partView` of `detail.js`), `owners.js` (names of holders), `starting.js` (time of a start), `advise.js` (the Optimise dialog, the Auto Optimise bar), `machines.js` (Settings: links, why one is offline), `pairing.js` (the dialogs of both sides), `signin.js`, `tour.js` (the introduction), `dom.js`, `style.css`, `memory.css`, `fleet.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
 | `links.py`, `link_store.py`, `link_scope.py` | `ballast link`: mTLS listener and client, invitations, grants and keys on disk, the list of operations a link may carry. Why: `docs/decisions/0008-linked-environments.md`; the way back, introductions, several routes: `docs/decisions/0010-two-way-links.md` |
+| `flightlog.py`, `api/flightrecorder.py` | Reads the recorder log (`<state_dir>/telemetry/host*.jsonl`), never writes it: records, runs and how they ended, marks for a timeline; `GET /flight-recorder`. GUI: `web/recorder.js` |
+| `api/hostlive.py`, `api/hostviews.py` | `GET /host/live`: figures of this host for people, read when somebody looks, and why one is missing; the models of both routes. GUI: `web/live.js` |
 | `api/fleet.py` | `GET /fleet/suggestions`: reads this and the linked machines, suggests, never acts |
 | `orchestrator/advice.py` | Level of a pool (`roomy`, `low`, `settling`, `over`) and advice of `POST /optimise/plan` (pure, for people only) |
 | `api/environments.py`, `api/placement.py`, `web/environments.js` | `/environments`: this and the linked machines, one hop; `POST /placement`: compares dry runs, starts nothing; the tabs, the overview and the choice |
@@ -66,7 +68,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `orchestrator/evictions.py` | Which lease ended by an eviction and why, and the cooldown of its profile (pure, in memory only) |
 | `ownership.py`, `identify.py` | Who a reservation is for (`OwnerIdentity`: claims, never used in a decision), `[ownership]`, `<state_dir>/ownership.json`, `detect` (pure); how a client asks `GET /ownership` and finds it. GUI: `web/ownership.js`. Why: `docs/decisions/0013-owner-identity.md` |
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
-| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json` |
+| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json`. GUI: `web/advanced.js`, which shows every row that `GET /settings/advanced` sends |
 | `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile and launch configuration, over days (table `cache_use`, schema v8), for the `kv_cache` advice only |
 | `launchfingerprint.py` | `LaunchFingerprint`: which launches count as the same for what was measured of a server (pure). Of a proven vLLM command all but an allowlist of irrelevant options counts, of any other the whole launch |
 | `orchestrator/quickwatch.py`, `orchestrator/swapwatch.py` | Reads a busy vLLM server every 250 ms, for its peaks only; swap of the host and how fast it moves |
@@ -187,6 +189,10 @@ All must pass with zero warnings before committing. Verification runbook:
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
   loopback `http://` address, bounded in time and size, with a key only if `api_key_env` names a variable
   (never one of ballastd's); without a usable key nothing is sent. Rates come from `tokens_since`: per series, none after a restart of the server. An `argv` leaves the API only through `masked` and `homeless` (a home folder is `~`).
+- `GET /host/live` and `GET /flight-recorder` only read, never enter a decision and never cross a link. The recorder log is not trusted: only known
+  fields, numbers in range, program names (`flightlog.program_name`) and short codes leave it, never free text, a path or an argument. A damaged line
+  is left out and counted. "The computer stopped" is said only if the next record is of another boot; a crash is never claimed. A daemon with a
+  made-up host (`fake`, `demo`) shows no figure of the real one.
 - ballastd sends nothing about itself to anybody. FastAPI's own telemetry is switched off where an app is made, whatever the environment says.
 - The GUI is static and has no privileges: only the exact `UI_PATHS` (and the two `OPEN_SIGN_IN_PATHS`) skip `AuthGate`, and
   its script uses the public API. Its colours, spacing and type
@@ -381,7 +387,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /about` · `GET /activity` · `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
 `DELETE /leases/{id}` · `GET /workloads` · `GET /workloads/{id}` · `POST /workloads/{id}/stop` ·
 `GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
-`GET /environments` · `GET /fleet/suggestions` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
+`GET /host/live` · `GET /flight-recorder` · `GET /environments` · `GET /fleet/suggestions` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
 `POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` · `POST /links/targets/{fingerprint}/share-back` · `DELETE /links/machines/{fingerprint}` ·
 `POST /links/preferences` · `POST /links/introductions` · `POST /links/proposals/{id}/approve`, `/refuse` ·
 `POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET|POST /ownership` · `GET|POST /optimise/settings` · `GET|POST /settings/advanced` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.

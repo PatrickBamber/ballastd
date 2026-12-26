@@ -10,6 +10,7 @@
     <link rel="stylesheet" href="ui/assets/memory.css" />
     <link rel="stylesheet" href="ui/assets/fleet.css" />
     <link rel="stylesheet" href="ui/assets/advanced.css" />
+    <link rel="stylesheet" href="ui/assets/guard-panels.css" />
     <script type="module" src="ui/assets/app.js"></script>
   </head>
   <body id="page">
@@ -163,6 +164,12 @@
         <div id="pools" class="pools"></div>
       </section>
 
+      <section id="live-section" aria-labelledby="live-title" hidden>
+        <header class="section-head"><h2 id="live-title">Memory pressure, live</h2></header>
+        <p class="section-note">What this computer says about its memory now.</p>
+        <div id="live" class="live-grid"></div>
+      </section>
+
       <section aria-labelledby="overview-title">
         <header class="section-head">
           <h2 id="overview-title">Workloads</h2>
@@ -224,6 +231,14 @@
       <section id="activity-section" aria-labelledby="activity-title">
         <header class="section-head"><h2 id="activity-title">This machine, live</h2></header>
         <div id="activity" class="tiles"></div>
+      </section>
+
+      <section id="recorder-section" aria-labelledby="recorder-title" hidden>
+        <header class="section-head"><h2 id="recorder-title">Flight recorder</h2></header>
+        <p class="section-note">
+          What memory did before now, also before the last restart of this computer.
+        </p>
+        <div id="recorder" class="recorder"></div>
       </section>
 
       <section id="advanced-settings" aria-labelledby="advanced-title" hidden>
