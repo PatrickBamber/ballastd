@@ -1,3 +1,4 @@
+import { advancedPanel } from "./advanced.js";
 import { autoBar, autoWarning, optimiseView } from "./advise.js";
 import { forget, icon, readAt, record, sparkline } from "./charts.js";
 import { detailView, partOf, partView, recordDetail, subject } from "./detail.js";
@@ -676,6 +677,7 @@ function render() {
     status.leases.length ? status.leases.map(leaseRow) : [emptyRow(5, "No active leases.")],
   );
   renderOwnership(status);
+  renderAdvanced();
   patch(
     $("reservations"),
     status.reservations.length
@@ -740,6 +742,7 @@ const fit = (area) => {
 
 const tuning = { session: null, found: null, draft: {} };
 const owners = { session: null, panel: null };
+const advanced = { session: null, panel: null };
 
 function lockedText(saving) {
   if (saving) return "Saving\u2026";
@@ -756,6 +759,18 @@ function renderOwnership(status) {
   }
   const saving = state.pending.has("ownership");
   owners.panel.render(state.selected === "local" && status.reservation_coverage != null, {
+    locked: readOnly() || unavailable() || saving,
+    lockedText: lockedText(saving),
+  });
+}
+
+function renderAdvanced() {
+  if (advanced.session !== state.session) {
+    advanced.session = state.session;
+    advanced.panel.forget();
+  }
+  const saving = state.pending.has("advanced");
+  advanced.panel.render(state.selected === "local", {
     locked: readOnly() || unavailable() || saving,
     lockedText: lockedText(saving),
   });
@@ -1958,6 +1973,28 @@ owners.panel = ownershipPanel({
       const found = await api("POST", "ownership", changes, { environment: "local" });
       if (session === state.session) take(found);
       return "Saved. It applies to the next reservation.";
+    }),
+});
+
+advanced.panel = advancedPanel({
+  section: $("advanced-settings"),
+  facts: $("advanced-facts"),
+  details: $("advanced-details"),
+  changed: $("advanced-changed"),
+  form: $("advanced-form"),
+  async load() {
+    const { session } = state;
+    const found = await openSession()("GET", "settings/advanced", undefined, {
+      environment: "local",
+    }).catch(() => null);
+    return session === state.session ? found : null;
+  },
+  save: (changes, take) =>
+    perform("advanced", async (api) => {
+      const { session } = state;
+      const found = await api("POST", "settings/advanced", changes, { environment: "local" });
+      if (session === state.session) take(found);
+      return "Saved. The guard uses the new values now.";
     }),
 });
 
