@@ -50,6 +50,50 @@ with `bcoord run` itself, it counts as paused while one of them pauses, or waits
 program go on during a benchmark. `bcoord` is an agreement between programs that work together, not
 a protection against others.
 
+## Jobs that outlive the shell
+
+An agent that waits in its shell for a long command can do nothing else. `submit` takes the same options as `run`, but
+returns at once:
+
+```sh
+bcoord submit --mem 8G --wake -- pytest -q   # prints the ID of the job
+bcoord jobs                                  # yours and all others; --mine for those of this thread
+bcoord status ID                             # its state, and why it waits
+bcoord wait ID --timeout 60                  # the exit code of the job, or 124 if it is not done yet
+bcoord output ID --bytes 16K                 # the last part of what it printed
+bcoord cancel ID                             # asks it to end, and forces it after jobs.grace_s
+```
+
+| State | Meaning |
+| --- | --- |
+| `queued` | waits for its turn or its memory |
+| `running` | the command itself has begun |
+| `succeeded`, `failed` | it ended, with this `exit_code` |
+| `cancelled` | it was ended by `bcoord cancel` |
+| `gave_up` | it waited longer than `--max-wait`; nothing was started |
+| `lost` | nobody looked after it any more, so its end is not known |
+
+**What happens if**
+
+- *the shell, the turn or the app of the agent ends:* the job goes on. With systemd it is also outside the service that started it. It does not survive a restart of the computer.
+- *the supervisor of the job is killed:* a second process ends the job, gives its memory back, records `lost` and still tells you.
+- *both are killed at the same moment:* the command goes on and gives its memory back when it ends. The next
+  `bcoord` command that looks at the jobs records `lost` and asks what is left to end. Nobody is told in this case.
+- *a cancel arrives as the job ends:* the record says what really happened first.
+- *a notification fails:* it is tried `notify_attempts` times. `bcoord status ID` shows why it failed. The state of the job does not change.
+- *the same command is submitted twice:* two jobs, unless both have the same `--key`. Then there is one, also if both
+  arrive at once. The same key with another command is refused. A key counts for as long as the record is kept.
+
+**Being told.** `--wake` runs `jobs.wake_command` for the thread that submitted the job. The default is `t3 thread send`, which starts a new turn
+in an idle thread of T3 Code. If the thread is busy, the message is its next turn; if it waits for an answer from
+you, T3 Code takes the message as that answer, so do not use it in a thread that asks questions. `--notify COMMAND` runs a command (no shell) with the record as JSON on its standard
+input and in `BCOORD_JOB_ID`, `_NAME`, `_STATE`, `_EXIT_CODE` and `_THREAD`. `--webhook URL` sends the same JSON with `POST`. It has to be on this computer,
+unless `jobs.webhook_remote` allows others, and then only with `https`. Redirects are not followed. Being told twice is possible, so use the ID.
+
+**Whose job it is.** A job belongs to the thread in the first variable of `jobs.thread_env` that is set, or in `--thread`. Another thread
+needs `--force` to cancel it. That prevents mistakes, not misuse: all jobs run as the same user. With `--mem` and ballastd, the
+thread and the job are also shown at the reservation.
+
 ## Linux and macOS
 
 `bcoord status` says which platform it found and what each class gets there. Nothing needs root.
@@ -111,6 +155,24 @@ longest_s = 900
 [limits]
 allowed = false
 
+[jobs]
+keep_s = 259200
+keep_finished = 200
+active = 32
+output = "8M"
+shown = "64K"
+wait_s = 60
+grace_s = 10
+thread_env = "T3CODE_THREAD_ID"
+wake = false
+wake_command = "t3 thread send {thread} {message}"
+notify = ""
+webhook = ""
+webhook_remote = false
+notify_attempts = 3
+notify_timeout_s = 20
+notify_pause_s = 2
+
 [macos]
 batch = "utility"
 ```
@@ -125,7 +187,7 @@ bcoord config reset weights.batch
 ```
 
 The settings are `weights.latency`, `weights.batch`, `weights.benchmark` (1 to 10000), `memory.headroom`, `wait.longest_s`,
-`limits.allowed` and `macos.batch` (`utility`, `background` or `nice`). The command refuses what the file would refuse, changes only that one value and keeps your comments. It counts for
+`limits.allowed`, `macos.batch` (`utility`, `background` or `nice`) and those of `[jobs]`, which the file explains. The command refuses what the file would refuse, changes only that one value and keeps your comments. It counts for
 jobs that start afterwards.
 
 `bcoord run --cpus N` is a hard limit and works only with `allowed = true`. It also slows the job down
@@ -142,6 +204,11 @@ One small file for each running job in `~/.local/state/bcoord`, which only you c
 name of the program or your `--label`, the memory and the process ID. It never stores arguments or
 environment variables. The file goes when the job ends. If `bcoord` itself was killed with
 `kill -9`, the command it started goes on, but is no longer on the list.
+
+A submitted job has a directory in `~/.local/state/bcoord/async` with its record and the last part of its output (`jobs.output`). The output is
+what the command prints, so it can hold secrets if the command prints them. The record has the thread, the state, the times and the
+exit code, but no arguments, environment, hooks or webhook addresses. Both go after `jobs.keep_s` seconds (three days), or when there are more
+than `jobs.keep_finished` finished jobs, at the next `bcoord` command that looks at the jobs.
 
 ## Tests
 

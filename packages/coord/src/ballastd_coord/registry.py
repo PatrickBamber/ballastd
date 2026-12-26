@@ -19,7 +19,7 @@ from typing import Final
 
 __all__ = ["Entry", "Job", "Registry"]
 
-_LARGEST: Final = 4096
+_LARGEST: Final = 8192
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +37,9 @@ class Job:
     pid: int = 0
     """Its own process while it runs, only to measure what its children use."""
     parent: str = ""
+    thread: str = ""
+    """The agent thread it runs for, as its caller says."""
+    run_id: str = ""
     since: float = 0.0
 
 
