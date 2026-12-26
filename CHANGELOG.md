@@ -35,6 +35,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Malformed input found by the new fuzz tests ends in a clear error: very deep JSON or TOML, bytes that are not UTF-8 on the stdio MCP server, lone
+  surrogates in an MCP request, `--wait nan`, huge numbers and timeouts, and a daemon URL with spaces or control characters. A URL such as
+  `http://[::1]` without a port now reaches that host, and `bcoord` reads large sizes exactly.
 - **An integrated Intel GPU took `gpu0` on Windows laptops,** and the NVIDIA card became `gpu1`. `ballast init` now names NVIDIA cards
   first, in the order of `nvidia-smi`, and makes no pool for an integrated GPU, whose memory is RAM. An existing configuration works as before.
 - **Free VRAM on Windows was about 200 MiB too high** for NVIDIA cards: what the driver reserves was missing. It is now never above what
