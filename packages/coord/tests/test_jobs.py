@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from ballastd_coord import jobs, notify
+from ballastd_coord import jobs, notify, supervisor
 from ballastd_coord.config import ConfigError, parse
 from ballastd_coord.jobs import Jobs, Output, Record
 
@@ -317,10 +317,80 @@ def test_if_both_are_killed_the_next_command_cleans_up(home: Home, tmp_path: Pat
     os.kill(first, signal.SIGKILL)
     os.kill(second, signal.SIGKILL)
     until(lambda: not home.store.alive(job))
-    found = home.record(job)
+    found = home.finished(job)
     assert (found["state"], found["notifications"]) == ("lost", [])
-    until(lambda: gone(int(pid.read_text())))
+    assert gone(int(pid.read_text()))
     assert home.submit("--key", "k", *writes_pid(pid)) == job
+
+
+def test_a_job_that_nobody_watches_is_not_lost_before_it_has_ended(tmp_path: Path) -> None:
+    store = Jobs(tmp_path, 0.3)
+    ready = tmp_path / "ready"
+    child = subprocess.Popen(
+        ["sh", "-c", f'trap "" TERM; : > "{ready}"; while :; do sleep 0.1; done'],
+        start_new_session=True,
+    )
+    until(ready.exists)
+    record, lock = store.create(Record(id=""))
+    os.close(lock)
+    store.write(replace(record, runner=child.pid, runner_began=jobs.began(child.pid)))
+    first = store.settled(record.id)
+    assert not first.finished
+    assert "being ended" in first.reason
+    assert child.poll() is None
+    until(lambda: store.settled(record.id).finished)
+    assert child.wait(5) == -signal.SIGKILL
+    assert store.settled(record.id).state == "lost"
+
+
+@pytest.mark.parametrize("state", ["running", "succeeded"])
+def test_the_watchdog_never_ends_a_later_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    store = Jobs(tmp_path)
+    record, lock = store.create(Record(id=""))
+    os.close(lock)
+    store.write(replace(record, state=state))
+    other = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    seen = iter(["the job", *["a later process"] * 50])
+    monkeypatch.setattr(jobs, "began", lambda _: next(seen))
+    spec = {"grace_s": 0.1, "end_leftovers": True}
+    watchdog = supervisor._Watchdog(store, record.id, notify.Notifier(notify.Plan()), spec)
+    watchdog.say(str(other.pid))
+    os.close(watchdog._writer)
+    os.waitpid(watchdog.pid, 0)
+    assert other.poll() is None
+    assert store.read(record.id).state == ("lost" if state == "running" else state)
+    other.kill()
+    other.wait()
+
+
+def test_a_webhook_on_localhost_may_listen_on_ipv6_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    try:
+        server = socket.create_server(("::1", 0), family=socket.AF_INET6)
+    except OSError:
+        pytest.skip("no IPv6 here")
+    real = socket.getaddrinfo
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, *rest, **more: real("::1" if host == "localhost" else host, *rest, **more),
+    )
+
+    def answer() -> None:
+        connection, _ = server.accept()
+        with connection:
+            connection.recv(65536)
+            connection.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+
+    with server:
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        plan = notify.Plan(webhook=f"http://localhost:{server.getsockname()[1]}/", attempts=1)
+        (told,) = notify.Notifier(plan).tell(Record(id="x"))
+        assert told["delivered"], told
 
 
 def test_the_memory_is_given_back_when_a_job_is_cancelled(home: Home, tmp_path: Path) -> None:

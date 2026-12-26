@@ -44,8 +44,9 @@ const PARTS = [
 ];
 
 export function identityLines(identity) {
-  if (!identity) return [h("div", { class: "soft" }, "Did not say which agent it is for")];
-  return PARTS.filter(([name]) => identity[name]).map(([name, label]) =>
+  const said = PARTS.filter(([name]) => identity?.[name]);
+  if (!said.length) return [h("div", { class: "soft" }, "Did not say which agent it is for")];
+  return said.map(([name, label]) =>
     h("div", { class: "soft", title: `${label}: ${identity[name]}` }, `${label} ${short(identity[name])}`),
   );
 }

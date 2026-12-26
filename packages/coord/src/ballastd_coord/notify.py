@@ -62,6 +62,14 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+def _all_loopback(name: str) -> bool:
+    try:
+        found = socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    return all(_is_loopback(str(each[4][0])) for each in found)
+
+
 def check_webhook(url: str, *, remote: bool) -> None:
     """Refuses an address that is not on this computer, unless ``remote`` allows it with TLS."""
     if len(url) > _LONGEST_URL or not url.isascii() or not url.isprintable() or " " in url:
@@ -134,8 +142,8 @@ def _post(url: str, record: Record, timeout_s: float, *, remote: bool) -> str | 
     check_webhook(url, remote=remote)
     parts = urlsplit(url)
     host = parts.hostname or ""
-    if host == "localhost":
-        host = "127.0.0.1"
+    if host == "localhost" and not _all_loopback(host):
+        return "localhost is not this computer here"
     kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     headers = {"Content-Type": "application/json", "Host": parts.netloc}

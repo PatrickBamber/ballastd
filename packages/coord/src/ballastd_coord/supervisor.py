@@ -70,7 +70,7 @@ def _known(records: Sequence[Record], asked: Submission, key: str) -> Record | N
 
 def submit(asked: Submission, config: Config, registry: Registry) -> tuple[Record, bool]:
     """Returns as soon as the job has a supervisor: its record, and whether it was there before."""
-    store = Jobs(registry.directory)
+    store = Jobs(registry.directory, config.jobs.grace_s)
     limits = config.jobs
     key = jobs.fingerprint("key", asked.key) if asked.key else ""
     with registry.locked():
@@ -173,11 +173,14 @@ class _Ending:
 class _Watchdog:
     """The other process. It knows what the supervisor told it through the pipe."""
 
-    def __init__(self, store: Jobs, job_id: str, notifier: Notifier, grace_s: float) -> None:
+    def __init__(
+        self, store: Jobs, job_id: str, notifier: Notifier, spec: Mapping[str, Any]
+    ) -> None:
         self._store = store
         self._id = job_id
         self._notifier = notifier
-        self._grace_s = grace_s
+        self._grace_s: float = spec["grace_s"]
+        self._end_leftovers: bool = spec["end_leftovers"]
         reader, self._writer = os.pipe()
         self.pid = os.fork()
         if self.pid == 0:
@@ -203,20 +206,21 @@ class _Watchdog:
         nowhere = os.open(os.devnull, os.O_RDWR)
         for standard in range(3):
             os.dup2(nowhere, standard)
-        runner = 0
+        runner, since = 0, ""
         with os.fdopen(reader, "r", encoding="ascii") as told:
             for line in told:
                 word = line.strip()
                 if word == "done":
                     return
                 runner = int(word)
+                since = jobs.began(runner)
         ending = _Ending(self._store.directory(self._id), runner, self._grace_s)
-        while runner and jobs.began(runner):
+        while since and jobs.began(runner) == since:
             ending.step()
             time.sleep(_TICK_S)
-        if runner:
-            ending.rest()
         record = self._store.read(self._id)
+        if runner and (self._end_leftovers or not record.finished):
+            ending.rest()
         if not record.finished:
             reason = "its supervisor was killed, so the job was ended"
             record = self._store.lost(record, reason)
@@ -247,7 +251,7 @@ class _Supervisor:
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         for number in (signal.SIGTERM, signal.SIGINT):
             signal.signal(number, self._asked_to_stop)
-        watchdog = _Watchdog(self._store, self.record.id, self._notifier, self._spec["grace_s"])
+        watchdog = _Watchdog(self._store, self.record.id, self._notifier, self._spec)
         runner = subprocess.Popen(
             [
                 *(sys.executable, "-m", "ballastd_coord", "run"),

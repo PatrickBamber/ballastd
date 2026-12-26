@@ -81,7 +81,8 @@ bcoord cancel ID                             # asks it to end, and forces it aft
 - *the command ends but leaves processes in the background:* those in its process group are asked to end, and forced after `jobs.grace_s`. `jobs.end_leftovers = false` leaves them alone. A process that made a session of its own is not found.
 - *the supervisor of the job is killed:* a second process ends the job, gives its memory back, records `lost` and still tells you.
 - *both are killed at the same moment:* the command goes on and gives its memory back when it ends. The next
-  `bcoord` command that looks at the jobs records `lost` and asks what is left to end. Nobody is told in this case.
+  `bcoord` command that looks at the jobs asks what is left to end, one after `jobs.grace_s` forces it, and once it is gone the job is `lost`. `bcoord wait ID` does
+  all of that. Nobody is told in this case.
 - *a cancel arrives as the job ends:* the record says what really happened first.
 - *a notification fails:* it is tried `notify_attempts` times. `bcoord status ID` shows why it failed. The state of the job does not change.
 - *the same command is submitted twice:* two jobs, unless both have the same `--key`. Then there is one, also if both
