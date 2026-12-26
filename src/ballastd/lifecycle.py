@@ -33,7 +33,6 @@ from ballastd.errors import InvalidTransition
 
 __all__ = [
     "CHARGED_STATES",
-    "FULL_CHARGE_STATES",
     "LAUNCHED_STATES",
     "TERMINAL_STATES",
     "TRANSITIONS",
@@ -72,10 +71,6 @@ TRANSITIONS: Mapping[WorkloadState, frozenset[WorkloadState]] = {
 CHARGED_STATES: frozenset[WorkloadState] = frozenset(
     {_S.RESERVED, _S.STARTING, _S.RUNNING, _S.STOPPING}
 )
-
-#: Charged states whose debt is the full charge regardless of observed usage: nothing was
-#: launched, so nothing can have been used.
-FULL_CHARGE_STATES: frozenset[WorkloadState] = frozenset({_S.RESERVED})
 
 #: States with a (possibly) live process: release must be verified, usage is observed.
 LAUNCHED_STATES: frozenset[WorkloadState] = frozenset({_S.STARTING, _S.RUNNING, _S.STOPPING})
