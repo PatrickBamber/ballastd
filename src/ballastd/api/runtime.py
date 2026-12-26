@@ -68,6 +68,7 @@ from ballastd.probes import (
     CgroupV2Probe,
     DrmFdinfoProbe,
     LinuxUMAProbe,
+    MacosPrivateMemory,
     NvmlProbe,
     ProcessGroupProbe,
     RocmSysfsProbe,
@@ -76,7 +77,7 @@ from ballastd.probes import (
     WindowsJobProbe,
     WindowsMemoryProbe,
 )
-from ballastd.probes.protocol import CgroupProbe, GpuVendor
+from ballastd.probes.protocol import CgroupProbe, GpuVendor, SystemPressureProbe
 from ballastd.store import DB_FILENAME, StateStore
 from ballastd.store.lock import StateDirLock
 from ballastd.store.migrations import MigrationReport, open_store
@@ -110,26 +111,36 @@ class Components:
     """Verifies reservation targets (``None``: this host cannot measure them)."""
     sensor: LoadSensor | None = None
     """For reading faster while a server works (``None``: never)."""
+    pressure: SystemPressureProbe | None = None
+    """What the system says about its memory, for people only (``None``: it says nothing)."""
 
 
 def macos_components(config: DaemonConfig, probe: ProcessGroupProbe | None = None) -> Components:
     """The ``process`` driver on macOS: process groups, ``ps`` and ``vm_stat``.
 
-    There is no PSI, so no thrash guard. Reservations can be attributed to a
-    process, not to a cgroup. A VRAM pool cannot be observed and is refused.
+    There is no PSI, so no thrash guard; the kernel's own pressure level is only shown.
+    Reservations can be attributed to a process with its descendants, not to a cgroup.
+    A VRAM pool cannot be observed and is refused.
     """
     if any(p.kind is PoolKind.VRAM for p in config.topology.pools):
         raise ConfigError("macOS has no VRAM pools; run `ballast init --detect` on this host")
-    groups = probe or ProcessGroupProbe()
+    groups = probe or ProcessGroupProbe(private=MacosPrivateMemory())
     native = MacosProcessDriver(Path(config.state_dir) / "launches", probe=groups)
     return Components(
         DispatchDriver(native, None),
         ProbeSweepSource(
-            config.topology, groups.host, groups, targets=groups, targets_share_pages=True
+            config.topology,
+            groups.host,
+            groups,
+            targets=groups,
+            targets_share_pages=True,
+            trees=groups,
+            swap=groups.host,
         ),
         groups,
         groups.host.read_boot_id(),
         attributor=HostAttributor(groups),
+        pressure=groups.host,
     )
 
 

@@ -122,7 +122,7 @@ filterwarnings = ["error"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-src = ["src", "tests"]
+src = ["src", "tests", "packages/coord/src"]
 
 [tool.ruff.lint]
 select = [
@@ -147,6 +147,8 @@ ignore = [
 "scripts/benchmark/*.py" = ["PLW1510", "S310", "S311", "S603"]
 "tests/test_plugins.py" = ["S103", "S105", "S603"]
 "tests/test_webui.py" = ["S603"]
+"packages/coord/tests/**" = ["S101", "S103"]
+"packages/coord/scripts/*" = ["S311", "S603", "T201"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"

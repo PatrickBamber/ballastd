@@ -18,9 +18,9 @@ swapping. Coding agents make this worse, because they start things without knowi
 already runs.
 
 ballastd keeps the books. You say how much memory each program needs. Before anything
-starts, it checks that the memory is there. If it is not, it can stop something with a
-lower priority first, and it counts that memory as free only after it has checked that it
-really is free.
+starts, it checks that the memory is there. If it is not, it can stop something with the
+same or a lower priority first, and it counts that memory as free only after it has checked
+that it really is free.
 
 The daemon is `ballastd`, the command is `ballast`.
 
@@ -30,7 +30,7 @@ The daemon is `ballastd`, the command is `ballast`.
 | --- | --- |
 | Memory pools | Knows unified memory (Apple Silicon, DGX Spark) and separate VRAM and RAM (graphics cards) |
 | Leases | A program or agent holds a workload for as long as it needs it |
-| Eviction | Makes room by stopping lower-priority workloads, never ones marked `evictable = false` |
+| Eviction | Makes room by stopping workloads of equal or lower priority, never `evictable = false` ones |
 | Reservations | `ballast reserve 12GiB -- ./render.sh` holds memory for work ballastd did not start |
 | Dry run | `ballast plan NAME` says what would happen, and changes nothing |
 | Optimise | Offers to stop vLLM workloads that nobody uses, or does it itself if you turn that on. Names a KV cache that is too big |
@@ -107,7 +107,7 @@ By default only this computer can reach the daemon.
 | Linux, NVIDIA DGX Spark (GB10, unified memory) | Verified on hardware | GPU memory is read per process from NVIDIA's tools |
 | Linux, NVIDIA graphics card | Supported, tested in CI only | Not verified on hardware |
 | Linux, AMD graphics card | Tested with synthetic fixtures only | **No real AMD hardware yet** |
-| macOS, Apple Silicon | Verified on an M2 Pro | No Docker workloads or `calibrate`. Metal memory outside resident memory stays charged |
+| macOS, Apple Silicon | Verified on an M2 Pro; tested on macOS in CI | No Docker workloads or `calibrate`. Metal memory outside resident memory stays charged |
 | Windows 11, AMD card | Daemon and GPU verified on a Radeon RX 9070 XT | Workloads end when the daemon stops. No Docker workloads. Not the Microsoft Store's Python |
 | Windows, NVIDIA or Intel card | Tested in CI only | Not verified on hardware |
 
@@ -172,7 +172,7 @@ Agents can plan, take a lease, reserve memory and release it through the MCP ser
 (`ballast mcp`, or `/mcp` on the daemon). This prints the entry to paste into your client:
 
 ```sh
-ballast mcp config --client claude-code --url http://127.0.0.1:7433 --no-token   # or codex, cursor, generic
+ballast mcp config --client claude-code   # or codex, cursor, generic
 ```
 
 Plugins with a matching skill are in

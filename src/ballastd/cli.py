@@ -61,7 +61,7 @@ from ballastd.client import (
     profile_acquire_timeout,
     quote_segment,
 )
-from ballastd.clientconf import Role, resolve_connection, without_other_daemon
+from ballastd.clientconf import Role, local_url, resolve_connection, without_other_daemon
 from ballastd.config import (
     DaemonConfig,
     DriverKind,
@@ -589,6 +589,8 @@ def _human_status(data: dict[str, Any]) -> str:
         )
     else:
         lines.append("psi: guard disabled")
+    if (pressure := psi.get("level")) is not None:
+        lines.append(f"memory pressure: {pressure} ({psi['available_percent']}% available)")
     if (sweep := _sweep_line(data)) is not None:
         lines.append(sweep)
     if data.get("inconsistent"):
@@ -1392,8 +1394,9 @@ class _ReservationSession(_HeldSession):
     """Also attributes the reservation to COMMAND, so what it allocates is not held twice.
 
     COMMAND runs in a transient scope of its own, whose cgroup is reported to
-    the daemon as soon as it exists. If any of that is impossible the command
-    still runs, and the reservation is held in full, as we then say.
+    the daemon as soon as it exists. Where there are no such scopes (macOS, Linux
+    without a systemd user manager) its PID is reported instead. If that is impossible
+    too the command still runs, and the reservation is held in full, as we then say.
     """
 
     prog = "reserve"
@@ -1433,8 +1436,11 @@ class _ReservationSession(_HeldSession):
             self.discovery = directory
 
     def _acquire(self, as_json: bool) -> float:
+        waits = self.body.get("wait_s")
+        timeout = None if waits is None else self.client.timeout + waits
         created = _client_errors(
-            as_json, lambda: self.client.call("POST", "/reservations", self.body)
+            as_json,
+            lambda: self.client.call("POST", "/reservations", self.body, timeout=timeout),
         )
         res = self.reservation = created["reservation"]
         self.held_id = res["reservation_id"]
@@ -1485,13 +1491,25 @@ class _ReservationSession(_HeldSession):
         if self.discovery and self._discover(child, self.discovery):
             return
         if self.unit is None:
-            self._unattributed("no transient systemd scope available here")
+            self._attribute_process(child)
             return
         if group is None:
             if child.poll() is None:
                 self._unattributed("the command did not enter its scope")
             return
-        self._attribute(child, group)
+        self._attribute(child, {"cgroup": group}, group)
+
+    def _attribute_process(self, child: subprocess.Popen[bytes]) -> None:
+        """Without a scope. A PID says nothing on another host, so this needs the boot id."""
+        if hostos.is_windows():
+            self._unattributed("no transient systemd scope available here")
+        elif self.boot_id is None:
+            self._unattributed("this host's boot id cannot be read")
+        elif not hostos.has_host_pids():
+            self._unattributed("process IDs in this container are not those of the host")
+        else:
+            covers = "and what it starts" if hostos.is_macos() else "without its children"
+            self._attribute(child, {"pid": child.pid}, f"process {child.pid} ({covers})")
 
     def _discover(self, child: subprocess.Popen[bytes], directory: Path) -> bool:
         from ballastd.drivers.docker import DockerDriver  # noqa: PLC0415
@@ -1537,15 +1555,15 @@ class _ReservationSession(_HeldSession):
                 self._unattributed(str(exc))
                 return
             if group is not None:
-                self._attribute(child, group)
+                self._attribute(child, {"cgroup": group}, group)
                 return
             if time.monotonic() >= deadline:
                 self._unattributed("the container has not started yet, still looking")
                 deadline = math.inf
             self.stop_holding.wait(0.5)
 
-    def _attribute(self, child: subprocess.Popen[bytes], group: str) -> None:
-        body: dict[str, Any] = {"owner": self.owner, "cgroup": group}
+    def _attribute(self, child: subprocess.Popen[bytes], target: dict[str, Any], name: str) -> None:
+        body: dict[str, Any] = {"owner": self.owner, **target}
         if self.boot_id is not None:
             body["boot_id"] = self.boot_id
         try:
@@ -1556,7 +1574,7 @@ class _ReservationSession(_HeldSession):
             if child.poll() is None:  # else its scope is gone, and so is the question
                 self._unattributed(str(exc))
         else:
-            self._say(f"attributed {self.held_id} to {group}")
+            self._say(f"attributed {self.held_id} to {name}")
 
     def _resource(self) -> str:
         return f"/reservations/{quote_segment(self.held_id)}"
@@ -1637,7 +1655,7 @@ def _reservation_docker(
 @click.option(
     "--no-evict",
     is_flag=True,
-    help="Fail instead of evicting lower-priority evictable workloads.",
+    help="Fail instead of evicting evictable workloads of priority 0 or lower.",
 )
 @click.option(
     "--cgroup",
@@ -1649,7 +1667,15 @@ def _reservation_docker(
     "--pid",
     type=click.IntRange(1),
     default=None,
-    help="Attribute the memory to this one process (not its children) instead of COMMAND.",
+    help="Attribute the memory to this process instead of COMMAND: on macOS with everything "
+    "it started, elsewhere without its children.",
+)
+@click.option(
+    "--wait",
+    "wait_s",
+    type=click.FloatRange(min=0, max=60),
+    default=None,
+    help="Wait up to this many seconds for room instead of failing at once.",
 )
 @click.option(
     "--docker-container",
@@ -1679,6 +1705,7 @@ def reserve(
     no_evict: bool,
     cgroup: str | None,
     pid: int | None,
+    wait_s: float | None,
     docker_container: str | None,
     scoped: bool,
     as_json: bool,
@@ -1692,8 +1719,9 @@ def reserve(
     SIGINT/SIGTERM. Without COMMAND it is held until SIGINT/SIGTERM. Exits
     with COMMAND's exit status (7 if the reservation was lost).
 
-    COMMAND's memory is measured through its own systemd scope (or --cgroup /
-    --pid), and only what it does not use yet stays held. Where that is not
+    COMMAND's memory is measured through its own systemd scope, on macOS through its
+    process and what that starts (or --cgroup / --pid), and only what it does not use
+    yet stays held. Where that is not
     possible the reservation is "unattributed" and held in full throughout.
     """
     from ballastd.reservation import MAX_RESERVATION_TTL_S  # noqa: PLC0415
@@ -1732,6 +1760,8 @@ def reserve(
         body["pool"] = pool
     if label is not None:
         body["label"] = label
+    if wait_s is not None:
+        body["wait_s"] = wait_s
     if cgroup is not None and pid is not None:
         _fail(
             EXIT_INVALID, "invalid_argument", "give at most one of --cgroup, --pid", as_json=as_json
@@ -2306,9 +2336,9 @@ def mcp(
 @click.option(
     "--url",
     envvar="BALLAST_URL",
-    default=DEFAULT_URL,
-    show_default=True,
-    help="Daemon base URL (env BALLAST_URL).",
+    default=None,
+    help="Daemon base URL (env BALLAST_URL). Without one the entry is for the daemon of this "
+    "machine: `ballast mcp` finds its address and token file. A URL never gets that token.",
 )
 @click.option("--name", default="ballastd", show_default=True, help="Server name in the client.")
 @click.option(
@@ -2328,7 +2358,7 @@ def mcp(
 def mcp_config(
     mcp_client: str,
     transport: str,
-    url: str,
+    url: str | None,
     name: str,
     token_env: str,
     no_token: bool,
@@ -2349,6 +2379,9 @@ def mcp_config(
             transport,  # type: ignore[arg-type]
             executable=exe,
             url=url,
+            local_url=local_url(
+                warn=lambda text: click.echo(f"ballast: warning: {text}", err=True)
+            ),
             name=name,
             token_env=None if no_token else token_env,
         )

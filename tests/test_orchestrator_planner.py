@@ -11,12 +11,13 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from ballastd.ledger import ChargeLedger
 from ballastd.lifecycle import WorkloadState
-from ballastd.orchestrator import VictimInfo, plan_eviction, release_gain
+from ballastd.orchestrator import VictimInfo, plan_eviction, plan_reservation, release_gain
 from ballastd.topology import Topology
 from tests.helpers import WorkloadFixture, build_ledger, capacities
 
@@ -59,9 +60,9 @@ def test_order_priority_then_idle_then_id_and_pruning() -> None:
         VictimInfo("c", priority=1, last_active_ns=3),
         VictimInfo("d", priority=1, last_active_ns=3),
     ]
-    plan = plan_eviction(ledger, {"host": 30 * GIB}, infos)
+    plan = plan_eviction(ledger, {"host": 30 * GIB}, infos, priority=5)
     assert plan.victims == ("c",)  # lowest priority, then longest idle, then id
-    plan2 = plan_eviction(ledger, {"host": 50 * GIB}, list(reversed(infos)))
+    plan2 = plan_eviction(ledger, {"host": 50 * GIB}, list(reversed(infos)), priority=5)
     assert plan2.victims == ("c", "d")
 
 
@@ -71,9 +72,8 @@ def test_pruning_drops_victims_made_redundant_by_later_ones() -> None:
         WorkloadFixture("large", S.RUNNING, {"host": 40 * GIB}, {"host": 40 * GIB}),
     ]
     ledger = _uma(fixtures)  # headroom 55
-    plan = plan_eviction(
-        ledger, {"host": 85 * GIB}, [VictimInfo("small", 0), VictimInfo("large", 1)]
-    )
+    infos = [VictimInfo("small", 0), VictimInfo("large", 1)]
+    plan = plan_eviction(ledger, {"host": 85 * GIB}, infos, priority=1)
     assert plan.feasible
     assert plan.victims == ("large",)
 
@@ -141,6 +141,128 @@ def test_split_topology_only_touches_short_pools() -> None:
     assert plan.feasible
 
 
+def _residents(*names: str, gib: int = 30) -> ChargeLedger:
+    return _uma(
+        [WorkloadFixture(n, S.RUNNING, {"host": gib * GIB}, {"host": gib * GIB}) for n in names]
+    )
+
+
+def test_a_higher_priority_is_never_a_victim_and_the_plan_says_so() -> None:
+    ledger = _residents("important", gib=60)
+    infos = [VictimInfo("important", priority=10)]
+    for plan in (
+        plan_eviction(ledger, {"host": 60 * GIB}, infos),
+        plan_eviction(ledger, {"host": 60 * GIB}, infos, priority=9),
+        plan_reservation(ledger, "unified", 60 * GIB, infos),
+    ):
+        assert not plan.feasible
+        assert plan.victims == ()
+        assert plan.outranked == ("important",)
+        assert plan.reasons == ()
+        assert "higher priority" in plan.describe()
+        assert "important" in plan.describe()
+
+
+@pytest.mark.parametrize("priority", [0, 10, -3])
+def test_equal_priority_evicts_the_longest_idle_then_by_id(priority: int) -> None:
+    ledger = _residents("a", "b", "c")
+    infos = [
+        VictimInfo("a", priority=priority, last_active_ns=7),
+        VictimInfo("b", priority=priority, last_active_ns=2),
+        VictimInfo("c", priority=priority, last_active_ns=2),
+    ]
+    plan = plan_eviction(ledger, {"host": 20 * GIB}, infos, priority=priority)
+    assert plan.feasible
+    assert plan.victims == ("b",)
+    assert plan.outranked == ()
+    more = plan_eviction(ledger, {"host": 50 * GIB}, infos[::-1], priority=priority)
+    assert more.victims == ("b", "c")
+
+
+@pytest.mark.parametrize("evictable", [True, False])
+def test_a_higher_priority_evicts_a_lower_one_unless_it_is_pinned(evictable: bool) -> None:
+    ledger = _residents("low", gib=60)
+    infos = [VictimInfo("low", priority=0, evictable=evictable)]
+    plan = plan_eviction(ledger, {"host": 60 * GIB}, infos, priority=10)
+    assert plan.feasible is evictable
+    assert plan.victims == (("low",) if evictable else ())
+    assert plan.outranked == ()
+    assert "higher priority" not in plan.describe()
+
+
+def test_mixed_priorities_take_only_lower_and_equal_ones() -> None:
+    ledger = _residents("zero", "five", "ten")
+    infos = [VictimInfo("zero", 0), VictimInfo("five", 5), VictimInfo("ten", 10)]
+    one = plan_eviction(ledger, {"host": 30 * GIB}, infos, priority=5)
+    assert one.victims == ("zero",)
+    both = plan_eviction(ledger, {"host": 60 * GIB}, infos, priority=5)
+    assert both.feasible
+    assert both.victims == ("zero", "five")
+    assert both.outranked == ()
+    short = plan_eviction(ledger, {"host": 90 * GIB}, infos, priority=5)
+    assert not short.feasible
+    assert "ten" not in short.victims
+    assert short.outranked == ("ten",)
+
+
+def test_outranked_is_sorted_and_names_only_those_ruled_out_by_priority_alone() -> None:
+    fixtures = [
+        WorkloadFixture(w, S.RUNNING, {"host": 15 * GIB}, {"host": 15 * GIB})
+        for w in ("z", "b", "pinned", "low")
+    ]
+    fixtures.append(WorkloadFixture("start", S.STARTING, {"host": 15 * GIB}))
+    ledger = _uma(fixtures)
+    infos = [
+        VictimInfo("z", 3),
+        VictimInfo("b", 2),
+        VictimInfo("pinned", 9, evictable=False),
+        VictimInfo("start", 9),
+        VictimInfo("low", -1),
+    ]
+    plan = plan_eviction(ledger, {"host": 90 * GIB}, infos, priority=1)
+    assert not plan.feasible
+    assert plan.outranked == ("b", "z")
+
+
+def test_negative_priorities_are_compared_like_any_other() -> None:
+    ledger = _residents("lowest", "below")
+    infos = [VictimInfo("lowest", -10), VictimInfo("below", -2)]
+    none = plan_eviction(ledger, {"host": 50 * GIB}, infos, priority=-11)
+    assert none.victims == ()
+    assert none.outranked == ("below", "lowest")
+    short = plan_eviction(ledger, {"host": 80 * GIB}, infos, priority=-5)
+    assert not short.feasible
+    assert "below" not in short.victims
+    assert short.outranked == ("below",)
+    one = plan_eviction(ledger, {"host": 50 * GIB}, infos, priority=-2)
+    assert one.victims == ("lowest",)
+    assert plan_eviction(ledger, {"host": 50 * GIB}, infos).victims == ("lowest",)
+
+
+def test_split_pools_report_only_those_that_would_help_a_short_pool() -> None:
+    fixtures = [
+        WorkloadFixture("gpu-high", S.RUNNING, {"gpu0": 40 * GIB}, {"gpu0": 40 * GIB}),
+        WorkloadFixture("cpu-low", S.RUNNING, {"host": 80 * GIB}, {"host": 80 * GIB}),
+        WorkloadFixture("cpu-high", S.RUNNING, {"host": 5 * GIB}, {"host": 5 * GIB}),
+        WorkloadFixture("other-gpu", S.RUNNING, {"gpu1": 40 * GIB}, {"gpu1": 40 * GIB}),
+    ]
+    avail = {"ram": 15 * GIB, "gpu0-vram": 8 * GIB, "gpu1-vram": 8 * GIB}
+    ledger = build_ledger(SMALL_SPLIT, fixtures, avail)
+    infos = [
+        VictimInfo("gpu-high", 10),
+        VictimInfo("cpu-low", 0),
+        VictimInfo("cpu-high", 10),
+        VictimInfo("other-gpu", 10),
+    ]
+    plan = plan_eviction(ledger, {"gpu0": 20 * GIB, "host": 40 * GIB}, infos)
+    assert not plan.feasible
+    assert set(plan.victims) <= {"cpu-low"}
+    assert plan.outranked == ("gpu-high",)
+    raised = plan_eviction(ledger, {"gpu0": 20 * GIB, "host": 40 * GIB}, infos, priority=10)
+    assert raised.feasible
+    assert set(raised.victims) == {"gpu-high", "cpu-low"}
+
+
 # -- properties ------------------------------------------------------------------------------
 
 _DOMAINS = {"uma": ("host", "gpu0"), "split": ("host", "gpu0", "gpu1")}
@@ -157,6 +279,7 @@ class Scenario:
     available: dict[str, int]
     target: dict[str, int]
     infos: list[VictimInfo]
+    priority: int
 
     def ledger(self) -> ChargeLedger:
         return build_ledger(_TOPO[self.kind], self.fixtures, self.available)
@@ -204,7 +327,8 @@ def scenarios(draw: st.DrawFn) -> Scenario:
         )
         for w in fixtures
     ]
-    return Scenario(kind, fixtures, available, target, infos)
+    priority = draw(st.integers(-1, 4))
+    return Scenario(kind, fixtures, available, target, infos, priority)
 
 
 @given(scenarios(), st.randoms(use_true_random=False))
@@ -215,18 +339,22 @@ def test_plan_properties(scenario: Scenario, rnd: random.Random) -> None:
     state_of = {w.workload_id: w.state for w in fixtures}
     pinned = {i.workload_id for i in infos if not i.evictable}
 
-    plan = plan_eviction(ledger, target, infos)
+    priority = scenario.priority
+
+    plan = plan_eviction(ledger, target, infos, priority=priority)
+    priority_of = {i.workload_id: i.priority for i in infos}
 
     # Determinism: input order never matters.
     shuffled = list(infos)
     rnd.shuffle(shuffled)
-    assert plan_eviction(ledger, target, shuffled) == plan
+    assert plan_eviction(ledger, target, shuffled, priority=priority) == plan
 
     # Victims are distinct, RUNNING and evictable.
     assert len(set(plan.victims)) == len(plan.victims)
     for v in plan.victims:
         assert state_of[v] is S.RUNNING
         assert v not in pinned
+        assert priority_of[v] <= priority
 
     required = {
         p: topology.pool(p).floor_bytes + c for p, c in topology.aggregate_by_pool(target).items()
@@ -239,12 +367,20 @@ def test_plan_properties(scenario: Scenario, rnd: random.Random) -> None:
             for p in required
         }
 
-    eligible = [
-        i.workload_id for i in infos if i.evictable and state_of[i.workload_id] is S.RUNNING
-    ]
+    running = [i for i in infos if i.evictable and state_of[i.workload_id] is S.RUNNING]
+    eligible = [i.workload_id for i in running if i.priority <= priority]
     all_out = projected(eligible)
     completeness = all(all_out[p] >= required[p] for p in required)
     assert plan.feasible == completeness
+
+    short_pools = [p for p in required if all_out[p] < required[p]]
+    outranked = sorted(
+        i.workload_id
+        for i in running
+        if i.priority > priority
+        and any(release_gain(topology, ledger.entry(i.workload_id), p) > 0 for p in short_pools)
+    )
+    assert plan.outranked == tuple(outranked)
 
     if plan.feasible:
         got = projected(plan.victims)
@@ -269,7 +405,7 @@ def test_plan_properties(scenario: Scenario, rnd: random.Random) -> None:
 def test_planning_is_a_dry_run(scenario: Scenario) -> None:
     ledger = scenario.ledger()
     before = (ledger.entries(), ledger.headroom(), ledger.credits(), ledger.generation)
-    plan_eviction(ledger, scenario.target, scenario.infos)
+    plan_eviction(ledger, scenario.target, scenario.infos, priority=scenario.priority)
     assert (ledger.entries(), ledger.headroom(), ledger.credits(), ledger.generation) == before
 
 

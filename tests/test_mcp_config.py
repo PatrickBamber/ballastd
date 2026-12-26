@@ -19,10 +19,7 @@ from ballastd.mcp.clientconfig import CLIENTS, McpClient, McpTransport, render_s
 
 TRANSPORTS: tuple[McpTransport, ...] = ("stdio", "streamable-http")
 EXE = "/opt/ballast/bin/ballast"
-STDIO_ARGS = [
-    "mcp", "--transport", "stdio", "--url", "http://127.0.0.1:7433",
-    "--token-env", "BALLASTD_TOKEN",
-]  # fmt: skip
+STDIO_ARGS = ["mcp", "--transport", "stdio", "--token-env", "BALLASTD_TOKEN"]
 
 
 def load(client: McpClient, transport: McpTransport, **kw: Any) -> dict[str, Any]:
@@ -141,6 +138,28 @@ def test_cli_mcp_config() -> None:
     bad = CliRunner().invoke(main, ["mcp", "config", "--name", "a b", "--json"])
     assert bad.exit_code == EXIT_INVALID
     assert json.loads(bad.stdout)["error"]["code"] == "invalid_argument"
+
+
+def test_the_entry_follows_the_configured_daemon(tmp_path: Path) -> None:
+    conf = tmp_path / "ballastd"
+    conf.mkdir()
+    (conf / "ballastd.toml").write_text('[api]\nhost = "0.0.0.0"\nport = 8091\n')
+
+    def entry(*options: str, **env: str) -> dict[str, Any]:
+        line = ["mcp", "config", *options]
+        given = {"XDG_CONFIG_HOME": str(tmp_path), "BALLAST_URL": "", **env}
+        done = CliRunner().invoke(main, line, env=given)
+        assert done.exit_code == 0, done.output
+        found: dict[str, Any] = json.loads(done.stdout)["mcpServers"]["ballastd"]
+        return found
+
+    http = ("--transport", "streamable-http")
+    assert entry()["args"] == STDIO_ARGS
+    assert entry(*http)["url"] == "http://127.0.0.1:8091/mcp"
+    named = "https://ballast.example.com"
+    for options, env in (((), {"BALLAST_URL": named}), (("--url", named), {})):
+        assert entry(*options, **env)["args"][3:5] == ["--url", named]
+        assert entry(*options, *http, **env)["url"] == f"{named}/mcp"
 
 
 def test_cli_mcp_config_default_executable_is_absolute() -> None:

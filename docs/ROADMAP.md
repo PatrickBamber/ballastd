@@ -43,8 +43,8 @@ describes what was built.
 - **Verified release without cgroups:** a child can leave its process group, so an
   empty group alone doesn't prove release. Descendants must be tracked, and the
   charge stays held while any of them may be alive.
-- **Pressure guard:** macOS has no PSI. Use a native memory-pressure signal, or
-  report the guard as unavailable.
+- **Pressure guard:** macOS has no PSI. The native memory-pressure level is shown;
+  it does not stop starts yet.
 
 Exit criteria, on an Apple Silicon Mac: a real workload is launched, leased,
 evicted and drained; its memory is credited only after release; a daemon restart

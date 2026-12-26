@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, MutableMapping
 from contextlib import asynccontextmanager
@@ -27,6 +28,8 @@ class AsgiClient:
         self.app = app
         self.server: tuple[str, int | None] = ("127.0.0.1", 80)
         """What uvicorn reports; ``(path, None)`` for a Unix socket."""
+        self.gone = asyncio.Event()
+        """Set it to hang up while a request is being answered."""
 
     async def request(
         self,
@@ -67,6 +70,7 @@ class AsgiClient:
             if not sent:
                 sent = True
                 return {"type": "http.request", "body": payload, "more_body": False}
+            await self.gone.wait()
             return {"type": "http.disconnect"}
 
         status = 0

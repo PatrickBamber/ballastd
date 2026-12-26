@@ -17,6 +17,7 @@ from ballastd.orchestrator import (
     EvictionNotApproved,
     InsufficientMemory,
     Orchestrator,
+    OrchestratorConfig,
     StartFailed,
     ThrashDetected,
     ThrashGuard,
@@ -247,6 +248,134 @@ def test_unverifiable_victim_rolls_back_request_and_keeps_charge(store: StateSto
         low = orch.ledger.entry("low")
         assert low.state is S.STOPPING  # still charged: release never verified
         assert "low" in orch.status().unverified
+        assert orch.ledger.locked_pools() == {}
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+PATIENT = OrchestratorConfig(poll_interval_s=0.001, admission_timeout_s=60.0, kill_timeout_s=0.05)
+
+
+def _residents(
+    store: StateStore, sizes: dict[str, int], priorities: dict[str, int], **pinned: bool
+) -> tuple[Orchestrator, SimHost]:
+    host = SimHost(UMA)
+    for name, gib in sizes.items():
+        host.usage[name] = {"host": gib * GIB}
+    specs = [spec(name, {"host": gib * GIB}) for name, gib in sizes.items()]
+    policies = {
+        name: WorkloadPolicy(priority=priorities.get(name, 0), evictable=not pinned.get(name))
+        for name in sizes
+    }
+    orch = make_orchestrator(
+        host, store, specs, policies=policies, clock=ManualClock(), config=PATIENT
+    )
+    return orch, host
+
+
+def test_a_lower_priority_cannot_evict_a_higher_one(store: StateStore) -> None:
+    orch, host = _residents(store, {"important": 40, "batch": 40}, {"important": 10})
+
+    async def scenario() -> None:
+        held = await orch.acquire("important", "a", workload_id="important")
+        plan = orch.plan("batch")
+        assert not plan.feasible
+        assert plan.victims == ()
+        assert plan.outranked == ("important",)
+        assert "higher priority" in plan.describe()
+        assert "important" in plan.describe()
+        with pytest.raises(InsufficientMemory, match=r"higher priority.*important") as refused:
+            await asyncio.wait_for(orch.acquire("batch", "b", workload_id="batch"), 2.0)
+        assert refused.value.plan.outranked == ("important",)
+        assert host.fake.stop_requests == []
+        assert orch.ledger.entry("important").state is S.RUNNING
+        assert orch.ledger.locked_pools() == {}
+        assert [e.workload_id for e in orch.ledger.entries()] == ["important"]
+        assert store.get_lease_by_workload("batch") is None
+        assert [lease.lease_id for lease in store.list_leases()] == [held.lease.lease_id]
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+def test_approving_a_higher_priority_victim_does_not_evict_it(store: StateStore) -> None:
+    sizes = {"important": 30, "idle": 20, "batch": 40}
+    orch, host = _residents(store, sizes, {"important": 10})
+
+    async def scenario() -> None:
+        await orch.acquire("important", "a", workload_id="important")
+        await orch.acquire("idle", "a", workload_id="idle")
+        with pytest.raises(InsufficientMemory, match="higher priority"):
+            await asyncio.wait_for(
+                orch.acquire("batch", "b", approved_victims=("idle", "important")), 2.0
+            )
+        assert host.fake.stop_requests == []
+        assert orch.ledger.entry("important").state is S.RUNNING
+        assert orch.ledger.entry("idle").state is S.RUNNING
+        assert orch.ledger.locked_pools() == {}
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("priority", [0, 10])
+def test_equal_priority_evicts_the_longest_idle(store: StateStore, priority: int) -> None:
+    sizes = {"first": 20, "second": 20, "next": 30}
+    orch, _ = _residents(store, sizes, dict.fromkeys(sizes, priority))
+
+    async def scenario() -> None:
+        first = await orch.acquire("first", "a", workload_id="first")
+        await orch.acquire("second", "a", workload_id="second")
+        orch.renew(first.lease.lease_id, "a")
+        assert orch.plan("next").victims == ("second",)
+        result = await orch.acquire("next", "b", workload_id="next")
+        assert result.evicted == ("second",)
+        assert orch.ledger.entry("first").state is S.RUNNING
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("priority", [0, 10])
+def test_two_models_of_equal_priority_swap_back_and_forth(store: StateStore, priority: int) -> None:
+    host = SimHost(UMA)
+    specs = [spec(name, {"host": 40 * GIB}) for name in ("a", "b")]
+    policies = {name: WorkloadPolicy(priority=priority) for name in ("a", "b")}
+    clock = ManualClock()
+    orch = make_orchestrator(host, store, specs, policies=policies, clock=clock)
+
+    async def scenario() -> None:
+        running = (await orch.acquire("a", "x")).workload_id
+        for name in ("b", "a", "b", "a"):
+            result = await orch.acquire(name, "x")
+            assert result.evicted == (running,)
+            running = result.workload_id
+            clock.advance(3600)
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_a_higher_priority_takes_a_lower_one_unless_pinned(store: StateStore, pinned: bool) -> None:
+    orch, host = _residents(store, {"batch": 40, "urgent": 40}, {"urgent": 10}, batch=pinned)
+
+    async def scenario() -> None:
+        await orch.acquire("batch", "a", workload_id="batch")
+        if pinned:
+            with pytest.raises(InsufficientMemory) as refused:
+                await asyncio.wait_for(orch.acquire("urgent", "b", workload_id="urgent"), 2.0)
+            assert refused.value.plan.outranked == ()
+            assert host.fake.stop_requests == []
+            assert orch.ledger.entry("batch").state is S.RUNNING
+        else:
+            result = await orch.acquire("urgent", "b", workload_id="urgent")
+            assert result.evicted == ("batch",)
+            with pytest.raises(InsufficientMemory) as again:
+                await asyncio.wait_for(orch.acquire("batch", "a", workload_id="batch-2"), 2.0)
+            assert again.value.plan.outranked == ("urgent",)
+            assert orch.ledger.entry("urgent").state is S.RUNNING
         assert orch.ledger.locked_pools() == {}
         assert_consistent(orch)
 

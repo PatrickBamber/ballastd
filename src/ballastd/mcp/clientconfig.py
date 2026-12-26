@@ -107,14 +107,18 @@ def render_snippet(
     transport: McpTransport,
     *,
     executable: str = "ballast",
-    url: str = DEFAULT_URL,
+    url: str | None = None,
+    local_url: str = DEFAULT_URL,
     name: str = "ballastd",
     token_env: str | None = DEFAULT_TOKEN_ENV,
 ) -> McpSnippet:
     """Render the ``name`` server entry for ``client``.
 
-    ``stdio`` runs ``ballast mcp`` as a local proxy to the daemon at ``url``;
-    ``streamable-http`` connects to the daemon's own ``<url>/mcp`` endpoint.
+    ``stdio`` runs ``ballast mcp`` as a local proxy to the daemon at ``url``. Without one,
+    the entry names no address: ``ballast mcp`` then finds the daemon of this machine and its
+    token file by itself, which it never uses for an address it is given.
+    ``streamable-http`` connects to the daemon's own ``/mcp`` endpoint, at ``url`` or else
+    at ``local_url``.
     ``token_env=None`` omits authentication (loopback daemon without tokens). The proxy
     then ignores any token in the client's environment, which is for another daemon.
     """
@@ -122,8 +126,8 @@ def render_snippet(
         raise ValueError(f"invalid server name {name!r} (letters, digits, '-', '_')")
     if token_env is not None and _ENV_RE.fullmatch(token_env) is None:
         raise ValueError(f"invalid environment variable name {token_env!r}")
-    base = _check_url(url)
-    args = ["mcp", "--transport", "stdio", "--url", base]
+    base = _check_url(local_url if url is None else url)
+    args = ["mcp", "--transport", "stdio", *(() if url is None else ("--url", base))]
     args += ["--no-token"] if token_env is None else ["--token-env", token_env]
     if client == "codex":
         content = _codex(

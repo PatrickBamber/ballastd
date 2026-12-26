@@ -190,7 +190,8 @@ TOOLS: tuple[Tool, ...] = (
         "get_status",
         "Memory status",
         "Memory pools (headroom, safety floor, charges), active workloads, leases and "
-        "PSI/thrash state of this host. Read-only.",
+        "memory pressure and swap of this host. `admissible_bytes` may be gone a moment later: do "
+        "not poll it to time a reservation, use `wait_s` of reserve_memory. Read-only.",
         NoArguments,
         Scope.READ,
         _status,
@@ -207,9 +208,10 @@ TOOLS: tuple[Tool, ...] = (
     Tool(
         "acquire_lease",
         "Acquire workload lease",
-        "Start (evicting lower-priority evictable workloads if needed) a configured workload "
-        "profile and lease it to `owner`. Blocks until the workload is ready (its readiness "
-        'probe passed) or refused. `ttl_s`/`idle_ttl_s`: seconds, or "never" for no timer; '
+        "Start (evicting evictable workloads of the same or a lower priority if needed) a "
+        "configured workload profile and lease it to `owner`. Blocks until the workload is "
+        "ready (its readiness probe passed) or refused. `ttl_s`/`idle_ttl_s`: seconds, or "
+        '"never" for no timer; '
         "omit for the profile default. Release it with release_lease when done.",
         AcquireRequest,
         Scope.MUTATE,
@@ -247,11 +249,13 @@ TOOLS: tuple[Tool, ...] = (
         "reserve_memory",
         "Reserve memory",
         'Hold `bytes` (or `size`, e.g. "12GiB") of a memory pool for work ballastd does not '
-        "launch (a one-shot render or benchmark), evicting lower-priority evictable workloads "
-        "if needed (`evict`, default true). Expires after `ttl_s` unless renewed with "
+        "launch (a one-shot render or benchmark), evicting evictable workloads of priority 0 "
+        "or lower if needed (`evict`, default true). Expires after `ttl_s` unless renewed with "
         "renew_reservation. Name the job's `cgroup` or `pid` if you know it: its use is then "
         "measured and only the rest stays held; otherwise the reservation is unattributed and "
-        "held in full. Always release_reservation when done.",
+        "held in full. If others hold the memory now, it fails with `insufficient_memory`, "
+        "`admissible_bytes` and `retry_after_s`; with `wait_s` (up to 60) it first waits that "
+        "long for room. Always release_reservation when done.",
         ReserveRequest,
         Scope.MUTATE,
         _reserve,

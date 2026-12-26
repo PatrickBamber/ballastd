@@ -314,10 +314,10 @@ class TestLedger:
             VictimInfo("dear", priority=5),
             VictimInfo("pinned", priority=-10, evictable=False),
         ]
-        plan = plan_reservation(ledger, "unified", 60 * GIB, candidates)
+        plan = plan_reservation(ledger, "unified", 60 * GIB, candidates, priority=5)
         assert plan.feasible
         assert plan.victims == ("cheap",)
-        too_big = plan_reservation(ledger, "unified", 100 * GIB, candidates)
+        too_big = plan_reservation(ledger, "unified", 100 * GIB, candidates, priority=5)
         assert not too_big.feasible  # the pinned workload is never evicted
         assert set(too_big.victims) == {"cheap", "dear"}
 
@@ -508,16 +508,20 @@ POLICIES = {
 }
 
 
-def _uma_orch(store: StateStore, clock: ManualClock | None = None) -> tuple[SimHost, Orchestrator]:
+def _uma_orch(
+    store: StateStore,
+    clock: ManualClock | None = None,
+    policies: dict[str, WorkloadPolicy] = POLICIES,
+) -> tuple[SimHost, Orchestrator]:
     host = SimHost(SIM_UMA)  # 64 GiB, floor 4 GiB
     for name, gib in (("small", 20), ("big", 30), ("pinned", 10)):
         host.usage[name] = {"host": gib * GIB}
-    return host, make_orchestrator(host, store, SPECS, policies=POLICIES, clock=clock)
+    return host, make_orchestrator(host, store, SPECS, policies=policies, clock=clock)
 
 
 class TestOrchestrator:
     def test_reserve_counts_against_plan_acquire_and_reservations(self, store: StateStore) -> None:
-        _, orch = _uma_orch(store)
+        _, orch = _uma_orch(store, policies={"pinned": WorkloadPolicy(evictable=False)})
 
         async def scenario() -> None:
             res = await orch.reserve(25 * GIB, "render", ttl_s=60.0, label="4k render")
@@ -557,6 +561,117 @@ class TestOrchestrator:
             with pytest.raises(InsufficientMemory):
                 await orch.reserve(16 * GIB, "more", ttl_s=60.0)
             assert_consistent(orch)
+
+        run(scenario())
+
+    @pytest.mark.parametrize("priority", [1, 0])
+    def test_a_reservation_counts_as_priority_zero(self, store: StateStore, priority: int) -> None:
+        host, orch = _uma_orch(store, policies={"big": WorkloadPolicy(priority=priority)})
+
+        async def scenario() -> None:
+            await orch.acquire("big", "a", workload_id="big")
+            if priority:
+                with pytest.raises(InsufficientMemory, match=r"higher priority.*big"):
+                    await asyncio.wait_for(orch.reserve(40 * GIB, "render", ttl_s=60.0), 1.0)
+                assert host.fake.stop_requests == []
+                assert orch.ledger.entry("big").state is S.RUNNING
+                assert orch.ledger.locked_pools() == {}
+                assert orch.ledger.reservations() == ()
+                assert orch.store.list_reservations() == ()
+                assert [lease.owner for lease in orch.store.list_leases()] == ["a"]
+            else:
+                res = await orch.reserve(40 * GIB, "render", ttl_s=60.0)
+                assert res.evicted == ("big",)
+            assert_consistent(orch)
+
+        run(scenario())
+
+    def test_callers_that_saw_the_same_room_all_get_it_in_turn(self, store: StateStore) -> None:
+        """Eight callers see 60 GiB free and each want 25: with ``wait_s`` none fails."""
+        _, orch = _uma_orch(store)
+        held: list[int] = []
+
+        async def job(number: int) -> None:
+            made = await orch.reserve(25 * GIB, f"job-{number}", ttl_s=60.0, wait_s=20.0)
+            held.append(orch.ledger.pool_headroom("unified").reserved)
+            await asyncio.sleep(0.02)
+            orch.release_reservation(made.reservation.reservation_id, f"job-{number}")
+
+        async def scenario() -> None:
+            await orch.sweep()
+            await asyncio.wait_for(asyncio.gather(*(job(n) for n in range(8))), 15)
+            assert len(held) == 8
+            assert max(held) == 50 * GIB
+            assert orch.store.list_reservations() == ()
+            assert_consistent(orch)
+
+        run(scenario())
+
+    def test_a_refusal_says_what_fits_and_when_to_ask_again(self, store: StateStore) -> None:
+        _, orch = _uma_orch(store)
+
+        async def scenario() -> None:
+            await orch.reserve(50 * GIB, "first", ttl_s=60.0)
+            for wait_s in (None, 0.1):
+                with pytest.raises(InsufficientMemory) as refused:
+                    await orch.reserve(25 * GIB, "second", ttl_s=60.0, wait_s=wait_s)
+                (told,) = refused.value.details()
+                assert told["pool"] == "unified"
+                assert told["requested_bytes"] == 25 * GIB
+                assert told["admissible_bytes"] == 10 * GIB
+                assert told["retry_after_s"] == 1.0
+                waited = told["waited_s"]
+                assert isinstance(waited, float)
+                assert (waited >= 0.1) == (wait_s is not None)
+            assert orch.status().reserving == frozenset()
+
+        run(scenario())
+
+    def test_who_waits_for_room_measures_nothing_meanwhile(self, store: StateStore) -> None:
+        _, orch = _uma_orch(store)
+
+        async def scenario() -> None:
+            await orch.reserve(50 * GIB, "first", ttl_s=60.0)
+            before = orch.ledger.generation
+            waiting = [
+                asyncio.ensure_future(orch.reserve(25 * GIB, "next", ttl_s=60.0, wait_s=0.6))
+                for _ in range(10)
+            ]
+            found = await asyncio.gather(*waiting, return_exceptions=True)
+            assert all(isinstance(each, InsufficientMemory) for each in found)
+            assert orch.ledger.generation - before <= 2 * len(waiting)
+
+        run(scenario())
+
+    def test_a_drain_ends_the_wait_for_room(self, store: StateStore) -> None:
+        _, orch = _uma_orch(store)
+
+        async def scenario() -> None:
+            await orch.reserve(50 * GIB, "first", ttl_s=60.0)
+            waiting = asyncio.ensure_future(
+                orch.reserve(25 * GIB, "second", ttl_s=60.0, wait_s=30.0)
+            )
+            await asyncio.sleep(0.05)
+            assert orch.status().reserving == frozenset(), "it holds up nothing meanwhile"
+            await asyncio.wait_for(orch.drain_all(), 5)
+            with pytest.raises(Draining):
+                await waiting
+            assert orch.store.list_reservations() == ()
+
+        run(scenario())
+
+    def test_shutdown_ends_the_wait_for_room(self, store: StateStore) -> None:
+        _, orch = _uma_orch(store)
+
+        async def scenario() -> None:
+            await orch.reserve(50 * GIB, "first", ttl_s=60.0)
+            waiting = asyncio.ensure_future(
+                orch.reserve(25 * GIB, "second", ttl_s=60.0, wait_s=30.0)
+            )
+            await asyncio.sleep(0.05)
+            orch.begin_shutdown()
+            with pytest.raises(ShuttingDown):
+                await asyncio.wait_for(waiting, 5)
 
         run(scenario())
 
