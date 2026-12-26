@@ -1,6 +1,7 @@
-"""Total physical memory on hosts without Linux procfs (Windows, macOS).
+"""Memory of this host, whatever its system.
 
-Used only for read-only inventory (``init --detect``, ``doctor``). The daemon's
+``native_total_memory`` serves hosts without Linux procfs (Windows, macOS). It is used only for
+read-only inventory (``init --detect``, ``doctor``). The daemon's
 admission path reads ``/proc`` on Linux and
 :class:`~ballastd.probes.windows_memory.WindowsMemoryProbe` on Windows.
 """
@@ -15,10 +16,12 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
+from ballastd import hostos
 from ballastd.errors import ProbeError
+from ballastd.probes.protocol import MemInfoProbe
 from ballastd.probes.windows_memory import WindowsMemoryProbe
 
-__all__ = ["native_total_memory"]
+__all__ = ["native_memory_probe", "native_total_memory"]
 
 #: macOS ships ``sysctl`` outside the default ``PATH`` of many shells.
 _SYSCTL = "/usr/sbin/sysctl"
@@ -78,6 +81,19 @@ def _sysconf_total_memory() -> int:
     if pages <= 0 or page_size <= 0:
         raise ProbeError("cannot read physical memory size")
     return pages * page_size
+
+
+def native_memory_probe() -> MemInfoProbe:
+    """What a daemon on this system reads the memory with."""
+    if hostos.is_windows():
+        return WindowsMemoryProbe()
+    if hostos.is_macos():
+        from ballastd.probes.macos_uma import MacosUnifiedMemoryProbe  # noqa: PLC0415
+
+        return MacosUnifiedMemoryProbe()
+    from ballastd.probes.linux_uma import LinuxUMAProbe  # noqa: PLC0415
+
+    return LinuxUMAProbe()
 
 
 def native_total_memory() -> int:

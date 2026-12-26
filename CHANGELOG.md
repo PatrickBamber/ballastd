@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`ballast bench` and `ballast tune`.** `bench` times this machine's memory probes and a private daemon with the `fake` driver,
+  touches no workload, and keeps the result outside the repository. `tune` proposes a longer `sweep_interval_s` and, on Windows, a larger
+  `commit_floor_bytes`, only ever more careful than what is set; safety floors are advice. `--apply` changes the daemon's settings.
+  Also `POST /bench`, `/tune/plan`, `/tune/apply` and the MCP tools `run_benchmark`, `plan_tuning`, `apply_tuning`.
+- `[advanced]` has `sweep_interval_s`, `bench_*` and `tune_*`. A view of its settings holds numbers and text, and a folder has
+  no range (`minimum` and `maximum` are null).
 - **Who a reservation is for.** A reservation can name the agent's thread, its run and its job (`identity`), and the program behind it, never its
   arguments. `ballast reserve` and the stdio MCP server find the thread by themselves where the app of the agent
   names it in the environment, as T3 Code does with `T3CODE_THREAD_ID`. `--thread`, `--run-id` and `--job-id`, or `identity` over HTTP and MCP, come first.
@@ -27,6 +33,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `sweep_interval_s` can be changed while the daemon runs. `[daemon] sweep_interval_s` still works, but values over one hour are
+  now refused, and so is the key in both `[daemon]` and `[advanced]`.
 - The state database has schema version 8. It is updated at the first start; an older ballastd then no longer opens it.
 - `ballast mcp config --client codex` also names the variables with the thread, as Codex passes on only those that are named. Print the entry again to get them.
 - `GET /status` and MCP `get_status` answer faster on macOS: memory pressure is read with one call of `sysctl` instead of two.

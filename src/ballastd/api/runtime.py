@@ -273,6 +273,8 @@ class DaemonRuntime:
         self.migration: MigrationReport | None = None
         self.last_reap_error: str | None = None
         self._stop = asyncio.Event()
+        self._sweep_now = asyncio.Event()
+        """Set when the interval changed, so that a shorter one does not wait for the longer one."""
         self._tasks: list[asyncio.Task[None]] = []
 
     @property
@@ -322,7 +324,10 @@ class DaemonRuntime:
     def change_advanced_settings(self, change: AdvancedSettingsChange) -> None:
         """Saved, and in force at once."""
         self.orchestrator.set_commit_guard(self.advanced_settings.change(change).commit())
-        audit("settings.advanced", **change.model_dump(exclude_unset=True))
+        self.optimiser.allow_age(self.sweep_max_age_s)
+        if "sweep_interval_s" in change.model_fields_set:
+            self._sweep_now.set()
+        audit("settings.advanced", **change.audited())
 
     def change_auto_settings(self, change: AutoSettingsChange) -> None:
         """Saved, and in force from the next sample on."""
@@ -342,7 +347,9 @@ class DaemonRuntime:
     @property
     def sweep_max_age_s(self) -> float:
         """Observations older than this are stale (``/ready`` fails, ``/status`` says so)."""
-        return 3 * self.config.daemon.sweep_interval_s + 5.0
+        book = self._advanced_settings
+        settings = self.config.advanced_settings() if book is None else book.current
+        return 3 * settings.sweep_interval_s + 5.0
 
     @property
     def background_tasks(self) -> tuple[asyncio.Task[None], ...]:
@@ -446,7 +453,7 @@ class DaemonRuntime:
         self._store = store
         orchestrator.keep_output = partial(failedoutput.keep, Path(self.config.state_dir))
         self._orchestrator = orchestrator
-        advanced = AdvancedBook(cfg.advanced, Path(cfg.state_dir))
+        advanced = AdvancedBook(cfg.advanced_settings(), Path(cfg.state_dir))
         self._advanced_settings = advanced
         if advanced.problem is not None:
             log.warning("advanced: %s; the configuration is used instead", advanced.problem)
@@ -507,7 +514,6 @@ class DaemonRuntime:
             await asyncio.wait_for(self._stop.wait(), seconds)
 
     async def _sweep_loop(self) -> None:
-        interval = self.config.daemon.sweep_interval_s
         while not self._stop.is_set():
             try:
                 await self.orchestrator.sweep()
@@ -519,11 +525,15 @@ class DaemonRuntime:
                 self.optimiser.sample_pressure()
             except Exception:
                 log.exception("automatic pressure sampling failed")
-            await self._sleep(interval)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(
+                    self._sweep_now.wait(), self.advanced_settings.current.sweep_interval_s
+                )
+            self._sweep_now.clear()
 
     async def _auto_loop(self) -> None:
         while not self._stop.is_set():
-            await self._sleep(max(1.0, self.config.daemon.sweep_interval_s))
+            await self._sleep(max(1.0, self.advanced_settings.current.sweep_interval_s))
             try:
                 await self.optimiser.automatic()
             except Exception:

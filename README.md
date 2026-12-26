@@ -95,6 +95,9 @@ ballast plan my-model                  # what would happen
 ballast run my-model -- ./my-script    # keep it running while the script runs
 ```
 
+`ballast bench` measures what ballastd costs on your machine, and `ballast tune` proposes more careful settings from that
+([details](https://github.com/PatrickBamber/ballastd/blob/main/docs/REFERENCE.md#benchmark-and-tuning)).
+
 **[The setup guide](https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md)**
 goes step by step for Windows (AMD or NVIDIA), Mac, DGX Spark and other Linux.
 

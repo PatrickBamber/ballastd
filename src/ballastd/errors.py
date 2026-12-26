@@ -297,6 +297,44 @@ class SettingsNotSaved(BallastError):
     code: ClassVar[str] = "settings_not_saved"
 
 
+class BenchError(BallastError):
+    """Base for ``ballast bench`` and ``ballast tune``."""
+
+    code: ClassVar[str] = "bench_error"
+
+
+class BenchRunning(BenchError):
+    """One benchmark at a time: two would measure each other."""
+
+    code: ClassVar[str] = "bench_running"
+
+
+class BenchFailed(BenchError):
+    code: ClassVar[str] = "bench_failed"
+
+
+class BenchOutputRefused(BenchError):
+    """The folder for the results is inside a checkout of ballastd, or cannot be written to."""
+
+    code: ClassVar[str] = "bench_output_refused"
+
+
+class BenchResultMissing(BenchError):
+    code: ClassVar[str] = "no_bench_result"
+
+
+class BenchResultUnusable(BenchError):
+    """Damaged, too old, or from another kind of machine."""
+
+    code: ClassVar[str] = "bench_result_unusable"
+
+
+class TuningChanged(BenchError):
+    """What would be applied is no longer what was shown."""
+
+    code: ClassVar[str] = "tuning_changed"
+
+
 # -- state store -------------------------------------------------------------
 
 
