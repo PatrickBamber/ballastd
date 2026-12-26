@@ -24,6 +24,19 @@ __all__ = [
 ]
 
 DEFAULT_URL = f"http://127.0.0.1:{DEFAULT_PORT}"
+_MAX_TIMEOUT_S = 365 * 86400.0
+
+
+def _check_timeout(timeout: float) -> float:
+    if isinstance(timeout, bool):
+        raise ValueError("timeout must be a positive, finite number of seconds")
+    try:
+        value = float(timeout)
+    except OverflowError as exc:
+        raise ValueError("timeout must be a positive, finite number of seconds") from exc
+    if not math.isfinite(value) or value <= 0 or value > _MAX_TIMEOUT_S:
+        raise ValueError("timeout must be a positive, finite number of seconds")
+    return value
 
 
 class DaemonUnreachable(Exception):
@@ -95,14 +108,15 @@ class BallastClient:
         token: str | None = None,
         timeout: float = 600.0,
     ) -> None:
-        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("timeout must be a positive, finite number of seconds")
+        timeout = _check_timeout(timeout)
         if uds is not None and not uds:
             raise ValueError("the Unix socket path must not be empty")
         if uds is not None and not hasattr(socket, "AF_UNIX"):
             raise ValueError("Unix domain sockets are not supported on this platform; use --url")
         if token is not None and not _fits_header(token):
             raise ValueError("the bearer token has characters that an HTTP header cannot carry")
+        if uds is None and any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+            raise ValueError("invalid daemon URL: contains whitespace or control chars")
         parts = urlsplit(url)
         if uds is None:
             if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -127,16 +141,15 @@ class BallastClient:
         if self._uds is not None:
             return _UnixConnection(self._uds, timeout)
         cls = HTTPSConnection if self._parts.scheme == "https" else HTTPConnection
-        return cls(self._parts.hostname or "127.0.0.1", self._parts.port, timeout=timeout)
+        port = cls.default_port if self._parts.port is None else self._parts.port
+        return cls(self._parts.hostname or "127.0.0.1", port, timeout=timeout)
 
     def request(
         self, method: str, path: str, body: object = None, *, timeout: float | None = None
     ) -> ApiResponse:
         """One request; ``timeout`` overrides :attr:`timeout` for this call only."""
-        if timeout is not None and (
-            isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0
-        ):
-            raise ValueError("timeout must be a positive, finite number of seconds")
+        if timeout is not None:
+            timeout = _check_timeout(timeout)
         headers = {"Accept": "application/json"}
         payload: bytes | None = None
         if body is not None:
@@ -145,8 +158,9 @@ class BallastClient:
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         prefix = "" if self._uds is not None else self._parts.path.rstrip("/")
-        conn = self._connection(self.timeout if timeout is None else timeout)
+        conn: HTTPConnection | None = None
         try:
+            conn = self._connection(self.timeout if timeout is None else timeout)
             conn.request(method, prefix + path, body=payload, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
@@ -154,10 +168,11 @@ class BallastClient:
         except (OSError, HTTPException) as exc:
             raise DaemonUnreachable(f"cannot reach ballastd at {self.target}: {exc}") from exc
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
         try:
             data = json.loads(raw) if raw else None
-        except ValueError:
+        except (ValueError, RecursionError):
             data = raw.decode("utf-8", "replace")
         return ApiResponse(status, data)
 
