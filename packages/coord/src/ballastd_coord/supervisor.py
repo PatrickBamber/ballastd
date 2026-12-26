@@ -145,6 +145,24 @@ def _launch(store: Jobs, record: Record, asked: Submission, config: Config) -> s
     return "the supervisor of the job did not start"
 
 
+def _clear(runner: int, grace_s: float) -> None:
+    """Ends what a job started and left behind in its session: it would use memory that nobody holds
+    any more. Asked first if there is time for that, then forced, also those that were started in
+    the meantime. No later process can have the ID of the runner as long as somebody is left in
+    its session."""
+    if jobs.began(runner):
+        return
+    until = time.monotonic() + grace_s
+    left = jobs.members(runner)
+    if left:
+        jobs.end(runner, 0, signal.SIGTERM if grace_s else signal.SIGKILL, spare=False)
+    while left and time.monotonic() < until + _FORCES_WITHIN_S:
+        time.sleep(_TICK_S)
+        left = jobs.members(runner)
+        if left and time.monotonic() >= until:
+            jobs.end(runner, 0, signal.SIGKILL, spare=False)
+
+
 class _Ending:
     """Ends a job step by step: asks the command, then forces it, then all that is left. If the
     command has ended already, what is around it has the whole time to give the memory back."""
@@ -185,8 +203,7 @@ class _Ending:
 
     def rest(self) -> None:
         """What the command left behind in its session."""
-        if not jobs.began(self._runner):
-            jobs.end(self._runner, 0, signal.SIGKILL, spare=False)
+        _clear(self._runner, 0)
 
 
 class _Watchdog:
@@ -346,25 +363,8 @@ class _Supervisor:
         kept.close()
         finished_at = time.time()
         if self._spec["end_leftovers"]:
-            self._end_leftovers(runner.pid)
+            _clear(runner.pid, self._spec["grace_s"])
         self._finish(runner.returncode, kept, finished_at, cancelled=ending.reached)
-
-    def _end_leftovers(self, runner: int) -> None:
-        """What the command started and left behind in its session: it would use memory that nobody
-        holds any more. Asked first, then forced, also those that were started
-        in the meantime. No later process can have the ID of the runner
-        as long as somebody is left in its session."""
-        if jobs.began(runner):
-            return
-        until = time.monotonic() + self._spec["grace_s"]
-        left = jobs.members(runner)
-        if left:
-            jobs.end(runner, 0, signal.SIGTERM, spare=False)
-        while left and time.monotonic() < until + _FORCES_WITHIN_S:
-            time.sleep(_TICK_S)
-            left = jobs.members(runner)
-            if left and time.monotonic() >= until:
-                jobs.end(runner, 0, signal.SIGKILL, spare=False)
 
     def _cancelled(self) -> bool:
         asked = self._stop or self._store.cancel_requested(self.record.id)
