@@ -11,6 +11,8 @@ from typing import Any
 
 import pytest
 
+from ballastd.advancedsettings import SETTINGS, AdvancedSettings
+
 NODE = shutil.which("node")
 GIB = 2**30
 
@@ -102,7 +104,7 @@ def test_no_row_is_lost_when_its_name_is_not_known(tmp_path: Path) -> None:
     assert found == [
         ["Commit limit (Windows)", ["commit_guard", "commit_floor_bytes"]],
         ["macOS memory", ["macos_segments_percent"]],
-        ["Flight recorder", ["telemetry_files"]],
+        ["Crash log", ["telemetry_files"]],
         ["Other", ["something_new_s"]],
     ]
 
@@ -115,3 +117,38 @@ def test_values_are_said_with_their_unit(tmp_path: Path) -> None:
         "1 MiB",
         "3 TiB",
     ]
+
+
+def test_every_real_setting_has_its_group_and_its_default_is_accepted(tmp_path: Path) -> None:
+    rows = [
+        setting(
+            row.name,
+            row.unit,
+            getattr(AdvancedSettings(), row.name),
+            row.low,
+            row.high,
+        )
+        for row in SETTINGS.values()
+    ]
+    groups, wrong = evaluate(
+        tmp_path,
+        "[form.grouped(given).map((g) => g.title),"
+        " given.map((row) => form.wrongWith(row, form.typed(row, row.value)))]",
+        [row for row in rows if row["unit"] != "switch"],
+    )
+    assert "Other" not in groups
+    assert not any(wrong)
+
+
+def test_a_size_that_is_shown_is_the_same_size_when_it_is_typed(tmp_path: Path) -> None:
+    sizes = [2**16, 4 * 2**20, 100 * 2**20, GIB, 3]
+    rows = [setting("telemetry_file_bytes", "bytes", size, 0, 2**40) for size in sizes]
+    again = "given.map((row) => form.valueOf(row, form.typed(row, row.value)))"
+    assert evaluate(tmp_path, again, rows) == sizes
+    assert evaluate(tmp_path, "given.map(form.sizeText)", [2**16]) == ["64 KiB"]
+
+
+def test_a_reset_of_one_setting_keeps_the_other_edits(tmp_path: Path) -> None:
+    draft = {"macos_swapfiles": "9", "macos_vm_free_bytes": "2"}
+    kept = evaluate(tmp_path, 'form.draftWithout(given, ["macos_vm_free_bytes"])', draft)
+    assert kept == {"macos_swapfiles": "9"}

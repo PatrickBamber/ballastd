@@ -18,6 +18,7 @@ from ballastd.flightlog import (
     Programs,
     Run,
     Sample,
+    Start,
     boot_hash,
     cap_events,
     compressor_percent,
@@ -288,6 +289,15 @@ def test_programs_are_merged_capped_and_sorted(tmp_path: Path) -> None:
         ("Zelda", "hidden"),
         ("zeldas-helper", "hidden"),
         ("/srv/zelda/bin/tool", "tool"),
+        ("/home/somebody", "hidden"),
+        ("/home/somebody/bin/tool", "tool"),
+        ("C:\\Users\\somebody\\", "hidden"),
+        ("sk-proj-Ab12-Cd34-Ef56", "hidden"),
+        ("Q7w8-e9r0-t1y2-u3i4-o5p6-a7s8", "hidden"),
+        ("some-laptop.local", "hidden"),
+        ("box.tail0000.ts.net", "hidden"),
+        ("limactl", "limactl"),
+        ("disk-helper", "disk-helper"),
     ],
 )
 def test_only_a_plain_program_name_passes(raw: object, name: str) -> None:
@@ -358,6 +368,34 @@ def test_run_ends(tmp_path: Path) -> None:
     assert run_events(runs[1], "daemon")[-1].title == "The daemon stopped without a clean end"
     assert "run.ended" not in codes(run_events(runs[0], "clean"))
     assert "run.stopped" in codes(run_events(runs[0], "clean"))
+
+
+def test_only_the_newest_runs_are_kept() -> None:
+    records = [Start(1, "a", "darwin") for _ in range(20_000)]
+    runs = split_runs(records)
+    assert len(runs) == len({run.id for run in runs}) == flightlog.MAX_RUNS
+
+
+def test_a_guard_entry_joins_the_latest_run_that_began_before_it(tmp_path: Path) -> None:
+    times = (100, 300, 200, 400)
+    host = [line("start", at, f"boot-{at}") for at in times]
+    write_log(tmp_path / "telemetry", host)
+    state = guarded(tmp_path, guard_line("decision", 250.0, event="pause"))
+    held = [
+        run.started_at
+        for run in split_runs(state.records)
+        if any(isinstance(record, Decision) for record in run.records)
+    ]
+    assert held == [200]
+
+
+def test_the_name_of_this_computer_is_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
+    flightlog._private_words.cache_clear()
+    monkeypatch.setattr("socket.gethostname", lambda: "quietbox.example")
+    try:
+        assert program_name("quietbox-agent") == "hidden"
+    finally:
+        flightlog._private_words.cache_clear()
 
 
 def test_run_ids_are_unique() -> None:

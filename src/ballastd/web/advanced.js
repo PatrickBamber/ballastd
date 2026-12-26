@@ -6,6 +6,7 @@ const SIZES = [
   ["TiB", KIB ** 4],
   ["GiB", KIB ** 3],
   ["MiB", KIB ** 2],
+  ["KiB", KIB],
 ];
 const GROUPS = [
   ["commit_", "Commit limit (Windows)"],
@@ -13,7 +14,7 @@ const GROUPS = [
   ["psi_", "Memory pressure (Linux)"],
   ["guard_", "Memory guard"],
   ["heavy_", "Heavy programs"],
-  ["telemetry_", "Flight recorder"],
+  ["telemetry_", "Crash log"],
   ["", "Other"],
 ];
 const SOURCES = { saved: "Changed", config: "From ballastd.toml", default: "Default" };
@@ -32,7 +33,7 @@ export function sizeText(bytes) {
 }
 
 export const typed = (setting, value) =>
-  inBytes(setting) ? trimmed(value / KIB ** 3, 6) : String(value);
+  String(inBytes(setting) ? value / KIB ** 3 : value);
 
 export function valueOf(setting, text) {
   if (setting.unit === "switch") return text === true;
@@ -75,6 +76,9 @@ export function changesOf(settings, draft) {
   }
   return { changes, wrong };
 }
+
+export const draftWithout = (draft, names) =>
+  Object.fromEntries(Object.entries(draft).filter(([name]) => !names.includes(name)));
 
 export function grouped(settings) {
   const groups = GROUPS.map(([prefix, title]) => ({ prefix, title, rows: [] }));
@@ -275,18 +279,21 @@ export function advancedPanel({ section, facts, details, changed, form, load, sa
   const fill = () => {
     for (const input of form.querySelectorAll("[data-advanced]")) {
       const setting = settingOf(input.dataset.advanced);
-      if (setting.unit === "switch") input.checked = setting.value;
-      else input.value = typed(setting, setting.value);
+      const kept = draft[setting.name];
+      if (setting.unit === "switch") input.checked = kept ?? setting.value;
+      else input.value = kept ?? typed(setting, setting.value);
     }
     for (const input of form.querySelectorAll("[data-slide]")) {
       const setting = settingOf(input.dataset.slide);
-      input.value = String(position(setting, setting.value));
+      const kept = draft[setting.name];
+      const fine = kept !== undefined && !wrongWith(setting, kept);
+      input.value = String(position(setting, fine ? Number(kept) : setting.value));
     }
   };
 
-  const take = (next) => {
+  const take = (next, kept = {}) => {
     found = next;
-    draft = {};
+    draft = kept;
     draw();
     fill();
   };
@@ -338,7 +345,9 @@ export function advancedPanel({ section, facts, details, changed, form, load, sa
       const names = button.dataset.reset
         ? [button.dataset.reset]
         : found.settings.map(({ name }) => name);
-      save(Object.fromEntries(names.map((name) => [name, null])), take);
+      save(Object.fromEntries(names.map((name) => [name, null])), (next) =>
+        take(next, draftWithout(draft, names)),
+      );
     }
   });
 

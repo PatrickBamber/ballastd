@@ -231,6 +231,11 @@ export function recorderState() {
       state.answer = answer;
       return true;
     },
+    lost(mine, code) {
+      if (mine !== token || state.chosen == null || code !== "unknown_run") return false;
+      this.choose(null);
+      return true;
+    },
     choose(id) {
       state.chosen = id;
       state.cursor = null;
@@ -869,9 +874,17 @@ export function recorderPanel({ body, load }) {
     const { token, query } = kept.ask();
     asked = true;
     const run = (async () => {
-      const answer = await load(query).catch(() => null);
+      let code = null;
+      const answer = await load(query).catch((error) => {
+        code = error?.code;
+        return null;
+      });
       if (pending !== run) return;
       pending = null;
+      if (kept.lost(token, code)) {
+        await fetchNow();
+        return;
+      }
       if (kept.take(token, answer)) draw();
       else if (!state.answer) asked = false;
     })();

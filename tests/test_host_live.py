@@ -45,7 +45,7 @@ FIGURES = get_args(HostFigure)
 READ, MUTATE = "r" * 24, "m" * 24
 NOW = 1_000_000.0
 GIB = 2**30
-PRIVATE = "/home/somebody/private"
+PRIVATE = "/srv/somebody/private"
 
 
 def mem(**changes: Any) -> MemInfo:
