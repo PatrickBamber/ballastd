@@ -13,7 +13,7 @@ const GROUPS = [
   ["psi_", "Memory pressure (Linux)"],
   ["guard_", "Memory guard"],
   ["heavy_", "Heavy programs"],
-  ["telemetry_", "Flight recorder"],
+  ["telemetry_", "Crash log"],
   ["", "Other"],
 ];
 const SOURCES = { saved: "Changed", config: "From ballastd.toml", default: "Default" };
