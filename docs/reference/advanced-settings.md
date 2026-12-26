@@ -29,7 +29,7 @@ or invalid at startup, the daemon starts with `config`/`default` values and repo
 | --- | --- | --- | --- | --- | --- | --- |
 | Auto Optimise | `[auto_optimise]` | `auto-optimise.json` | `ballast auto show\|set\|reset` | `GET`/`POST /optimise/settings` | `get_auto_optimise_settings`, `set_auto_optimise_settings` | **Workloads > Advanced** |
 | Ownership | `[ownership]` | `ownership.json` | `ballast ownership show\|set\|reset` | `GET`/`POST /ownership` | `get_ownership_settings`, `set_ownership_settings` | **Detailed tables > Reservations > Advanced: who a reservation is for** |
-| Advanced (Windows commit guard) | `[advanced]` | `advanced.json` | `ballast advanced show\|set\|reset` | `GET`/`POST /settings/advanced` | `get_advanced_settings`, `set_advanced_settings` | *Not yet in Web UI* |
+| Advanced (sweep interval, Windows commit guard, `ballast bench` and `tune`) | `[advanced]` | `advanced.json` | `ballast advanced show\|set\|reset` | `GET`/`POST /settings/advanced` | `get_advanced_settings`, `set_advanced_settings` | *Not yet in Web UI* |
 
 Auth scopes across HTTP API and MCP:
 
@@ -89,7 +89,12 @@ Variable name validation (`VariableName`):
 
 ## 3. `[advanced]` (`src/ballastd/advancedsettings.py`)
 
-Controls the Windows commit-limit guard. On Windows, VRAM allocations also consume system
+Controls the Windows commit-limit guard, how often the daemon reads the memory, and what
+`ballast bench` and `ballast tune` do ([ADR 0018](../decisions/0018-bench-and-tune.md)).
+
+### Windows commit-limit guard
+
+On Windows, VRAM allocations also consume system
 commit space (RAM + page files), read via `K32GetPerformanceInfo`. When `commit_guard` is
 `true`, every admission gate and eviction plan also enforces:
 
@@ -97,10 +102,38 @@ commit space (RAM + page files), read via `K32GetPerformanceInfo`. When `commit_
 commit_available - all_workload_debt - all_reservation_debt >= commit_floor_bytes + total_charge
 ```
 
-On Linux and macOS, the probe reports no commit limit (`None`), so these settings are stored
-and validated but have no effect.
+On Linux and macOS, the probe reports no commit limit (`None`), so these two settings are
+stored and validated but have no effect.
 
 | Name | Type (unit) | Default | Range | Description |
 | --- | --- | --- | --- | --- |
 | `commit_guard` | `bool` (switch) | `true` | `false` or `true` (CLI: `on`/`off`/`true`/`false`) | Whether admissions and plans enforce the Windows commit limit. |
 | `commit_floor_bytes` | `int` (bytes) | `1073741824` (`1 GiB`) | `0` to `1099511627776` (`1 TiB`) | Commit space that admissions must leave free. CLI accepts raw integer bytes or IEC strings (`2GiB`, `512MiB`). |
+
+### Sweep interval, benchmark and tuning
+
+`sweep_interval_s` may be under `[daemon]` or under `[advanced]`, not under both. The `bench_*`
+and `tune_*` settings change nothing in an admission: they only steer the two commands. For one
+run, `ballast bench --set NAME=VALUE` and `ballast tune --set NAME=VALUE` replace them.
+
+| Name | Type (unit) | Default | Range | Description |
+| --- | --- | --- | --- | --- |
+| `sweep_interval_s` | `float` (seconds) | `2.0` | `0.001` to `3600.0` | The daemon looks at free memory this often. The same setting as sweep_interval_s of [daemon]. |
+| `bench_probes` | `bool` (switch) | `true` | `false` or `true` | Whether a benchmark times how long this machine's memory takes to read. |
+| `bench_daemon` | `bool` (switch) | `true` | `false` or `true` | Whether a benchmark starts a daemon of its own, with the fake driver, and times it. |
+| `bench_samples` | `int` (count) | `30` | `5` to `1000` | How often a benchmark reads the memory of this machine. |
+| `bench_sample_pause_s` | `float` (seconds) | `0.1` | `0.0` to `10.0` | How long it waits between two of them. |
+| `bench_requests` | `int` (count) | `40` | `5` to `1000` | How often it sends each request to the private daemon. |
+| `bench_cycles` | `int` (count) | `20` | `1` to `500` | How many of each it makes and releases in the private daemon. |
+| `bench_starts` | `int` (count) | `3` | `1` to `20` | How often it starts the private daemon. |
+| `bench_time_limit_s` | `float` (seconds) | `120.0` | `5.0` to `600.0` | A benchmark that takes longer is cut short, and keeps what it has. |
+| `bench_min_free_bytes` | `int` (bytes) | `1 GiB` | `0` to `1 TiB` | With less free memory than this, a benchmark starts no private daemon. |
+| `bench_output_dir` | `str` (folder) | empty | empty, or a local absolute folder (`~/x` too) | Where raw data and results go. Empty: the data folder of the user. Never in a checkout of ballastd. |
+| `tune_min_samples` | `int` (count) | `10` | `5` to `1000` | Fewer than this, and tune makes no proposal from them. |
+| `tune_max_age_days` | `int` (count) | `30` | `1` to `3650` | Tune refuses a benchmark that is older than this many days. |
+| `tune_sweep_percent` | `float` (percent) | `2.0` | `0.1` to `50.0` | Tune proposes an interval at which the looks take no more than this share of the time. |
+| `tune_sweep_max_s` | `float` (seconds) | `5.0` | `1.0` to `60.0` | Tune never proposes a longer interval than this between two looks. |
+| `tune_min_change_percent` | `float` (percent) | `20.0` | `0.0` to `100.0` | Tune leaves a value alone if it would grow by less than this share. |
+| `tune_swing_factor` | `int` (count) | `2` | `1` to `10` | Tune leaves this many times as much free as the free memory moved during the benchmark. |
+| `tune_spare_bytes` | `int` (bytes) | `256 MiB` | `0` to `1 TiB` | How much it leaves free on top of that. |
+| `tune_floor_max_percent` | `float` (percent) | `25.0` | `1.0` to `50.0` | Tune never proposes to leave a larger share of a pool or of the commit limit free. |

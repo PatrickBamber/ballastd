@@ -1,4 +1,4 @@
-# 0014: A benchmark users can run, and careful tuning from it
+# 0018: A benchmark users can run, and careful tuning from it
 
 Status: accepted, December 2026.
 
@@ -49,6 +49,9 @@ The default is `%LOCALAPPDATA%\ballastd\bench`, `~/Library/Application Support/b
 (`~/.local/share`). A folder in a checkout of ballastd is refused, and so is a network path as the setting, because opening one sends
 credentials. A run never overwrites another, and ballastd deletes none. `raw.jsonl` and `result.json` name neither the machine nor its user;
 `daemon.log` is the private daemon's error output as it is. Over HTTP and MCP a result is named by its run ID only.
+
+**This is no adaptive mode** ([0012](0012-adaptive-auto-optimise.md) stays): nothing measures or changes by itself, and no setting of Auto
+Optimise is proposed. It uses the shared settings book ([0016](0016-tunable-settings-books.md)).
 
 ## What it cannot do
 
