@@ -116,11 +116,19 @@ def summarise(raw: Path, suite: str = "trial") -> dict[str, Any]:
                 "lowest_available_gib": round(
                     min(r["lowest_available_gib"] for r in runs[name].values()), 1
                 ),
-                "speech_s_median": round(median(r["speech_s"] for r in runs[name].values()), 2),
+                **(
+                    {
+                        "speech_s_median": round(
+                            median(r["speech_s"] for r in runs[name].values()), 2
+                        )
+                    }
+                    if found["speech"]
+                    else {}
+                ),
             }
             for name in names
         },
-        "switch_s": {row["model"]: float(row["waited_s"]) for row in waits},
+        **({"switch_s": {row["model"]: float(row["waited_s"]) for row in waits}} if waits else {}),
         "tuned": against("tuned", "default"),
         "guarded": against("guarded", "tuned"),
         "errors": sum(total(name, "errors") for name in names)
