@@ -132,3 +132,67 @@ def test_no_library(probe: NvmlProbe) -> None:
     assert probe.read_gpu_memory() == ()
     with pytest.raises(NvmlUnavailable):
         LibNvml(missing).cards()
+
+
+class OldLibrary(Library):
+    """A driver that has ``nvmlDeviceGetMemoryInfo`` but answers v2 with ``code``."""
+
+    def __init__(self, code: int | None) -> None:
+        super().__init__()
+        self.code = code
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "nvmlDeviceGetMemoryInfo_v2":
+            code = object.__getattribute__(self, "code")
+            if code is None:
+                raise AttributeError(name)
+            return lambda *_: code
+        return object.__getattribute__(self, name)
+
+    def nvmlDeviceGetMemoryInfo(self, _: Any, memory: Any) -> int:
+        if self.memory is None:
+            return 3
+        total, _reserved, free = self.memory
+        memory._obj.total, memory._obj.free, memory._obj.used = total, free, total - free
+        return 0
+
+
+@pytest.mark.parametrize("code", [None, 13, 25])
+def test_an_old_driver_is_asked_the_old_way(code: int | None) -> None:
+    library = OldLibrary(code)
+    (card,) = LibNvml(lambda: library).cards()
+    assert card.memory == (100, 0, 30)
+    library.memory = None
+    assert LibNvml(lambda: library).cards()[0].memory is None
+
+
+def test_another_error_of_v2_is_not_a_reason_for_v1() -> None:
+    with pytest.raises(NvmlUnavailable):
+        LibNvml(lambda: OldLibrary(15)).cards()
+
+
+def test_windows_loads_the_library_from_system32_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    loaded: list[tuple[str, int]] = []
+
+    def load(name: str, *, winmode: int | None = None) -> Library:
+        loaded.append((name, winmode or 0))
+        return Library()
+
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr("ctypes.CDLL", load)
+    assert len(LibNvml().cards()) == 1
+    assert loaded == [("nvml.dll", 0x800)]
+
+
+def test_a_direct_reading_never_starts_nvidia_smi(library: Library) -> None:
+    def smi(*_: Any, **__: Any) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("nvidia-smi was started")
+
+    probe = NvmlProbe(smi)
+    probe.library = LibNvml(lambda: library)
+    found = probe.read_direct()
+    assert found is not None
+    assert [c.vram_reserved for c in found] == [10]
+    library.broken = True
+    assert probe.read_direct() is None
+    assert NvmlProbe(smi, use_nvml=False).read_direct() is None

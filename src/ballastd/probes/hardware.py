@@ -49,6 +49,8 @@ class AllGpus:
 
 
 class HardwareDetector:
+    """``include_integrated`` also makes a VRAM pool of an integrated GPU (an override)."""
+
     def __init__(
         self,
         proc_root: Path = Path("/proc"),
@@ -59,6 +61,7 @@ class HardwareDetector:
         windows: WindowsGpuProbe | None = None,
         system: str | None = None,
         total_memory: Callable[[], int] = native_total_memory,
+        include_integrated: bool = False,
     ):
         self.proc = LinuxUMAProbe(proc_root)
         self.groups = CgroupV2Probe(Path(sys_root) / "fs/cgroup", proc_root)
@@ -68,6 +71,7 @@ class HardwareDetector:
         self.windows = windows
         self.system = system
         self.total_memory = total_memory
+        self.include_integrated = include_integrated
 
     def detect(self) -> HardwareReport:
         system = sys.platform if self.system is None else self.system
@@ -138,15 +142,31 @@ class HardwareDetector:
         shares the host's memory.
 
         PSI, cgroup v2 and dmem are Linux-only and reported as absent.
+
+        On Windows a VRAM pool has the full size of its card. What the driver reserves
+        changes with the load, and a pool made smaller by one reading of it could later hold
+        less than is available and in use together, which the ledger refuses as impossible.
+        The reserved part is missing from what each sweep finds available instead.
         """
         ram = self.total_memory()
         cards, warnings = self._native_gpus(system)
+        pooled = [
+            card
+            for card in cards
+            if not card.shared_memory
+            and (self.include_integrated or not card.integrated)
+            and card.vram_total - card.vram_reserved
+        ]
         vram = {
-            f"gpu{i}": (card.selector, card.vram_total - card.vram_reserved, 0)
-            for i, card in enumerate(cards)
-            if not card.shared_memory and card.vram_total - card.vram_reserved
+            f"gpu{i}": (
+                card.selector,
+                card.vram_total - (0 if system == "win32" else card.vram_reserved),
+                0,
+            )
+            for i, card in enumerate(pooled)
         }
-        shared = tuple(f"gpu{i}" for i, card in enumerate(cards) if card.shared_memory)
+        unified = [card for card in cards if card.shared_memory]
+        shared = tuple(f"gpu{i}" for i in range(len(unified)))
         with reading("topology"):
             if vram:
                 topology = Topology.split(ram_bytes=ram, ram_floor_bytes=0, vram=vram)
