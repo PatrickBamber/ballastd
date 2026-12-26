@@ -1,7 +1,7 @@
 """The crash log: a small rolling record of what the memory looked like, readable after a panic.
 
 One JSON object per line in ``<directory>/host.jsonl``; older files are ``host.1.jsonl`` (newest)
-and up. Every flush opens the file, appends with one write, calls ``fsync`` and closes it again, so
+and up. Every flush opens the file, appends with one write, syncs it to the drive and closes it, so
 a kernel panic loses nothing that was flushed.
 
 A :class:`Record` is made only by the constructors below, from an allowlist of typed fields:
@@ -417,7 +417,7 @@ class TelemetryLog:
                 if chunk:
                     try:
                         _write_all(fd, start + b"".join(chunk))
-                        os.fsync(fd)
+                        hostos.sync_to_disk(fd)
                     except OSError:
                         with contextlib.suppress(OSError):
                             os.ftruncate(fd, size)

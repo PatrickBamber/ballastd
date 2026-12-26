@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from ballastd.advancedsettings import AdvancedSettings
+from ballastd.advancedsettings import AdvancedBook, AdvancedSettings, AdvancedSettingsChange
 from ballastd.config import DaemonConfig
 from ballastd.doctor import CheckStatus, run_doctor
 from ballastd.errors import ProbeError
@@ -332,7 +332,8 @@ def test_a_macos_without_any_segment_key_only_loses_that_signal() -> None:
     assert found.level == "normal"
 
 
-def test_doctor_says_that_the_configuration_turned_the_guard_off(tmp_path: Path) -> None:
+@pytest.mark.parametrize("saved", [False, True])
+def test_doctor_says_that_the_guard_is_off(tmp_path: Path, saved: bool) -> None:
     host = mac()
     detector = HardwareDetector(
         tmp_path / "proc",
@@ -344,8 +345,12 @@ def test_doctor_says_that_the_configuration_turned_the_guard_off(tmp_path: Path)
     config = DaemonConfig(
         state_dir=str(tmp_path / "state"),
         topology=Topology.unified(capacity_bytes=16 * GIB, floor_bytes=0),
-        advanced=AdvancedSettings(macos_guard=False),
+        advanced=AdvancedSettings(macos_guard=saved),
     )
+    if saved:
+        (tmp_path / "state").mkdir()
+        book = AdvancedBook(config.advanced, tmp_path / "state")
+        book.change(AdvancedSettingsChange(macos_guard=False))
     report = run_doctor(detector, system="darwin", config=config, pressure=host.pressure())
     guard = next(c for c in report.checks if c.name == "pressure_guard")
     assert guard.status is CheckStatus.WARN

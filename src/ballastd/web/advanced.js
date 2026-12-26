@@ -18,12 +18,16 @@ const GROUPS = [
   ["", "Other"],
 ];
 const SOURCES = { saved: "Changed", config: "From ballastd.toml", default: "Default" };
-const UNITS = { percent: "%", seconds: "s", count: "", bytes: "GiB" };
-const WORDS = { percent: " percent", seconds: " seconds", count: "", bytes: " GiB" };
+const UNITS = { percent: "%", seconds: "s", count: "" };
+const WORDS = { percent: " percent", seconds: " seconds", count: "" };
 const UP_FRONT = 6;
 
 const whole = (unit) => unit === "count" || unit === "bytes";
 const inBytes = ({ unit }) => unit === "bytes";
+const small = (setting) => setting.default > 0 && setting.default < KIB ** 3;
+const scale = (setting) => (small(setting) ? ["MiB", KIB ** 2] : ["GiB", KIB ** 3]);
+const suffix = (setting) => (inBytes(setting) ? scale(setting)[0] : UNITS[setting.unit]);
+const word = (setting) => (inBytes(setting) ? ` ${scale(setting)[0]}` : WORDS[setting.unit]);
 const trimmed = (value, digits) => String(Number(value.toFixed(digits)));
 
 export function sizeText(bytes) {
@@ -33,12 +37,12 @@ export function sizeText(bytes) {
 }
 
 export const typed = (setting, value) =>
-  String(inBytes(setting) ? value / KIB ** 3 : value);
+  String(inBytes(setting) ? value / scale(setting)[1] : value);
 
 export function valueOf(setting, text) {
   if (setting.unit === "switch") return text === true;
   const number = String(text).trim() === "" ? Number.NaN : Number(text);
-  return inBytes(setting) ? Math.round(number * KIB ** 3) : number;
+  return inBytes(setting) ? Math.round(number * scale(setting)[1]) : number;
 }
 
 export function wrongWith(setting, text) {
@@ -51,7 +55,7 @@ export function wrongWith(setting, text) {
     value <= maximum &&
     (!whole(unit) || Number.isInteger(value));
   if (fine) return null;
-  const range = `${typed(setting, minimum)} to ${typed(setting, maximum)}${WORDS[unit]}`;
+  const range = `${typed(setting, minimum)} to ${typed(setting, maximum)}${word(setting)}`;
   return `Use a ${unit === "count" ? "whole number" : "number"} from ${range}.`;
 }
 
@@ -112,7 +116,7 @@ function inputs(setting, text, wrong, locked) {
       "aria-invalid": String(wrong != null),
       ...common,
     }),
-    h("span", { class: "soft", "aria-hidden": "true" }, UNITS[unit]),
+    h("span", { class: "soft", "aria-hidden": "true" }, suffix(setting)),
   );
   if (!slides(setting)) return number;
   return h(
