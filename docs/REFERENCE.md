@@ -556,7 +556,7 @@ server is asked again, and one that was used since the plan is skipped.
 
 An idle workload is offered even if somebody holds its lease. Two kinds stay:
 
-- **Recently active:** used at least 3 times within the last hour.
+- **Recently active:** used at least 3 times within the last hour (`recent_uses`, `recent_within_s`).
 - **Pinned** with `reclaim_idle = false`. It may still be evicted to make room for another
   workload; `evictable = false` prevents both.
 
@@ -565,8 +565,8 @@ An idle workload is offered even if somebody holds its lease. Two kinds stay:
 ```toml
 [policies.chat]
 reclaim_idle = false                # pinned: never offered. Default: true
-idle_after_s = 1800                 # default: `idle_after_s` in [daemon], 900 seconds
-recent_uses = 3                     # this many uses ...
+idle_after_s = 1800                 # unset: the setting `idle_after_s`, see below
+recent_uses = 3                     # this many uses ... (unset: the setting)
 recent_within_s = 3600              # ... within this time: recently active. 0 uses: never
 
 [[workloads]]
@@ -610,6 +610,16 @@ cooldown_s = 120
 | `plan_lifetime_s` | 300 | 30 to 3600 | How long a plan of the Optimise button can be confirmed |
 | `answer_timeout_s` | 1.5 | 0.2 to 10 | How long a model server may take to report its use |
 | `shadow` | off | on or off | Writes down what it would stop. See below |
+| `shadow_room_percent`, `shadow_pressure_s` | 3, 15 | 0.5 to 50, 5 to 3600 | The careful settings that shadow mode compares: room and wait |
+| `shadow_cooldown_s`, `shadow_protect_recent_s` | 30, 0 | 10 to 86400, 0 to 86400 | Their pause and their protection after use |
+| `idle_after_s` | 900 | 1 to 604800 | A workload whose server reports no use for this long is idle |
+| `recent_uses`, `recent_within_s` | 3, 3600 | 0 to 100, 60 to 604800 | Used this often within that time, it is not stopped although idle. 0 uses: never held back |
+| `read_every_s` | 15 | 1 to 30 | The longest time between two readings of each server. A quarter of the shortest `idle_after_s` if that is less |
+
+For `idle_after_s`, `recent_uses` and `recent_within_s` the first of these counts: what `[policies.<workload>]` sets, a
+saved change, `[auto_optimise]`, the default. `idle_after_s` in `[daemon]` still works in place of the one in
+`[auto_optimise]`, also outside the range; setting both is a configuration error. These settings also decide what the
+Optimise button and `ballast optimise` propose.
 
 A change from the dashboard, the command line or MCP applies at once, is kept in `auto-optimise.json` in the state
 directory, and counts more than the file. `ballast auto show` says where each value comes from, and `ballast auto reset`
@@ -618,12 +628,12 @@ off|balanced|aggressive` is the control itself, which no restart keeps.
 
 **Shadow mode** shows what Auto Optimise would do on your machine before you turn it on: `ballast auto set shadow=on`, or
 the switch under **Advanced**. It stops nothing, also while Auto Optimise is on. Several sets of settings are
-judged side by side on the same measurements: Balanced and Aggressive as you set them, the defaults, and one that acts late (below 3%).
+judged side by side on the same measurements: Balanced and Aggressive as you set them, the defaults, and a careful one that acts late (below 3% unless `shadow_room_percent` says otherwise). What counts as idle is the same for all of them.
 For each stop it notes the workload, the reason and the free memory, and then looks when that workload was used again: within
 5, 15 or 60 minutes means that the stop would have been a mistake. `ballast auto shadow`, `GET /optimise/shadow` and the MCP tool
 `get_shadow_report` show the result, and each stop is an `event=optimise.shadow` line in the log. The figures are kept in memory: they
 start again with the daemon and after each change of these settings. Workloads whose server reports no figures of its use are
-never stopped, so they do not appear. What Auto Optimise did stop is judged in the same way, under the name `real`, also without shadow mode. A request that began since the last reading of a server (up to 15 s) counts as a mistake, though the
+never stopped, so they do not appear. What Auto Optimise did stop is judged in the same way, under the name `real`, also without shadow mode. A request that began since the last reading of a server (up to `read_every_s`) counts as a mistake, though the
 real Auto Optimise asks again right before a stop and would have seen it.
 
 The dashboard shows measured usage, the largest sampled usage in each pool since

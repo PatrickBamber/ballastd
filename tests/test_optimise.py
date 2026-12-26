@@ -323,9 +323,14 @@ def test_what_was_used_several_times_lately_is_not_offered(
         plan = await ask(c, "plan")
         assert {r["workload_id"] for r in plan["reclaim"]} == {recurring, rare}
         once.tokens += 1
+        tracker = c.app.state.runtime.optimiser._tracker
         for _ in range(3):
             often.tokens += 1
-            await asyncio.sleep(0.25)
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                track = tracker._tracks[recurring]
+                if track.quiet and track.counters and track.counters[0] == often.tokens:
+                    break
         await until_idle(c, recurring, rare)
         reason = "idle, but recently active: used 3 times in the last 60 min"
         uses = {w["workload_id"]: w["use"] for w in (await state(c))["workloads"]}

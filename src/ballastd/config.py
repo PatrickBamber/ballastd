@@ -113,8 +113,8 @@ class DaemonOptions(StrictModel):
     )
     """For this long after its own eviction a workload starts only if it fits without evicting
     another. Doubles with each eviction in a row, up to 15 minutes. ``0.0`` turns it off."""
-    idle_after_s: PositiveSeconds = 900.0
-    """A workload whose server reports no use for this long is idle."""
+    idle_after_s: PositiveSeconds | None = None
+    """The older place of ``auto_optimise.idle_after_s``. Only one of the two may be set."""
     optimise_policy: PolicyName = "recent-use"
     """Which idle workloads ``ballast optimise`` offers. ``"off"``: none."""
     psi_guard: StrictBool = True
@@ -131,11 +131,11 @@ class WorkloadPolicyConfig(StrictModel):
     """``ballast optimise`` offers to stop it while it is idle, although somebody holds its
     lease. ``false`` pins it: optimise leaves it, but an admission may still evict it."""
     idle_after_s: PositiveSeconds | None = None
-    """Overrides ``daemon.idle_after_s``."""
-    recent_uses: Annotated[int, Strict(), Field(ge=0, le=USES_KEPT)] = 3
+    """Overrides the setting of the same name, like the two below. Unset follows it."""
+    recent_uses: Annotated[int, Strict(), Field(ge=0, le=USES_KEPT)] | None = None
     """Used this often within ``recent_within_s``, it is recently active, and optimise does
     not offer it. ``0``: offer it as soon as it is idle."""
-    recent_within_s: PositiveSeconds = 3600.0
+    recent_within_s: PositiveSeconds | None = None
 
 
 class DaemonConfig(StrictModel):
@@ -151,6 +151,21 @@ class DaemonConfig(StrictModel):
     workloads: Annotated[tuple[WorkloadSpec, ...], BeforeValidator(require_sequence)] = ()
     policies: FrozenMap[Identifier, WorkloadPolicyConfig] = Field(default_factory=dict)
     """Eviction policy per workload name."""
+
+    @model_validator(mode="after")
+    def _idle_after_is_set_once(self) -> Self:
+        old = self.daemon.idle_after_s
+        if old is not None and "idle_after_s" in self.auto_optimise.model_fields_set:
+            raise ValueError("set daemon.idle_after_s or auto_optimise.idle_after_s, not both")
+        return self
+
+    def configured_auto_settings(self) -> AutoSettings:
+        """``[auto_optimise]``, with ``idle_after_s`` of ``[daemon]``. That one may be outside
+        the range of the setting, as it was before there was a range."""
+        old = self.daemon.idle_after_s
+        if old is None:
+            return self.auto_optimise
+        return self.auto_optimise.model_copy(update={"idle_after_s": old})
 
     @model_validator(mode="after")
     def _workloads_fit_topology(self) -> Self:

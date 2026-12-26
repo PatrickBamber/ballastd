@@ -15,14 +15,12 @@ from typing import Final
 
 from ballastd.autosettings import ActiveMode, AutoSettings
 
-__all__ = ["CAREFUL", "WINDOWS_S", "Rule", "Shadow", "ShadowArm", "ShadowStop", "Sight"]
+__all__ = ["WINDOWS_S", "Rule", "Shadow", "ShadowArm", "ShadowStop", "Sight"]
 
 _NS: Final = 1_000_000_000
 WINDOWS_S: Final = (300, 900, 3600)
 """A stop is counted as missed if its workload is used again within 5, 15 and 60 minutes."""
 STOPS_KEPT: Final = 50
-CAREFUL: Final = AutoSettings(balanced_room_percent=3.0, balanced_pressure_s=15.0, cooldown_s=30.0)
-"""Compared with what is set: act late, but then soon."""
 
 
 @dataclass(frozen=True, slots=True)
