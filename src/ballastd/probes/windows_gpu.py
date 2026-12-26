@@ -452,9 +452,11 @@ class WindowsGpuProbe:
         self._reserved: dict[str, int] = {}
 
     def read_gpu_memory(self) -> tuple[GpuMemory, ...]:
+        """Every discrete and integrated GPU now, in the order of :meth:`inventory`."""
         cards, _ = self._cards((ADAPTER_DEDICATED,))
         found = tuple(card.memory for card in cards)
-        return self._with_driver(found, self._driver_rows(found)) + self._other_nvidia(found)
+        rows = self._driver_rows(found)
+        return _ordered(self._with_driver(found, rows) + self._other_nvidia(found), rows)
 
     def read_gpu_process_memory(self) -> tuple[GpuProcessMemory, ...]:
         cards, samples = self._cards((ADAPTER_DEDICATED, PROCESS_LOCAL, PROCESS_DEDICATED))
