@@ -1198,9 +1198,6 @@ class TestEngine:
 # -- calibrate ---------------------------------------------------------------------------------
 
 
-# -- one job, several pools --------------------------------------------------------------------
-
-
 class SplitProbe(FakeProbe):
     """A :class:`FakeProbe` whose cgroups can be named as targets."""
 

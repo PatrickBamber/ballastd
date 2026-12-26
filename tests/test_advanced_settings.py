@@ -176,6 +176,9 @@ def test_the_cli_takes_sizes_and_switches(monkeypatch: pytest.MonkeyPatch) -> No
     assert sent[-1] == ("POST", PATH, {"commit_floor_bytes": 2 * GIB, "commit_guard": False})
     assert ballast("set", "commit_floor_bytes=0", "commit_guard=true")[0] == 0
     assert sent[-1][2] == {"commit_floor_bytes": 0, "commit_guard": True}
+    for zero in ("0B", "0GiB"):
+        assert ballast("set", f"commit_floor_bytes={zero}")[0] == 0
+        assert sent[-1][2] == {"commit_floor_bytes": 0}
     code, shown = ballast("show")
     assert code == 0
     assert "commit_guard" in shown
