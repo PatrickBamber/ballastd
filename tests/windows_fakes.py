@@ -14,7 +14,7 @@ import subprocess
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from ballastd.probes.windows_gpu import (
     DIRECTX_KEY,
@@ -104,6 +104,12 @@ class FakeWindows:
         self.handles: dict[int, _Target] = {}
         self.error = 0
         self.private_supported = True
+        self.performance: tuple[int, int, int] | Literal["missing"] | None = (
+            4096,
+            72 * GIB // 4096,
+            27 * GIB // 4096,
+        )
+        """Page size, commit limit and commit total in pages; ``None``: the call fails."""
         self.list_growth = 0
         self.console = True
         self.fail: dict[str, int] = {}
@@ -131,6 +137,8 @@ class FakeWindows:
 
     def library(self) -> Any:
         names = [n for n in dir(self) if n[0].isupper()]
+        if self.performance == "missing":
+            names.remove("K32GetPerformanceInfo")
         return type("Library", (), {n: Function(self._guard(n)) for n in names})
 
     def _guard(self, name: str) -> Callable[..., Any]:
@@ -251,6 +259,14 @@ class FakeWindows:
         assert status.dwLength == ctypes.sizeof(status) == 64
         status.ullTotalPhys, status.ullAvailPhys = 64 * GIB, 40 * GIB
         status.ullTotalPageFile, status.ullAvailPageFile = 72 * GIB, 45 * GIB
+        return 1
+
+    def K32GetPerformanceInfo(self, ref: Any, size: int) -> int:
+        info = ref._obj
+        assert size == info.cb == ctypes.sizeof(info)
+        if not isinstance(self.performance, tuple):
+            return 0
+        info.PageSize, info.CommitLimit, info.CommitTotal = self.performance
         return 1
 
     def GetTickCount64(self) -> int:

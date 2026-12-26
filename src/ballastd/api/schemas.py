@@ -61,7 +61,11 @@ __all__ = [
     "AcquireResponse",
     "ActivateRequest",
     "ActivityResponse",
+    "AdvancedSettingView",
+    "AdvancedSettingsResponse",
     "CheckView",
+    "CommitPlanView",
+    "CommitView",
     "DrainBody",
     "DrainErrorView",
     "DrainRequest",
@@ -299,6 +303,53 @@ class AutoSettingsResponse(StrictModel):
     """Why saved changes were left out at the start."""
 
 
+class AdvancedSettingView(StrictModel):
+    """One setting of ``[advanced]``, with all that a form needs."""
+
+    name: StrictStr
+    label: StrictStr
+    help: StrictStr
+    unit: Literal["switch", "bytes"]
+    value: StrictBool | StrictInt
+    source: Literal["saved", "config", "default"]
+    fallback: StrictBool | StrictInt
+    """The value after a reset: that of the configuration file, or the default."""
+    default: StrictBool | StrictInt
+    minimum: StrictBool | StrictInt
+    maximum: StrictBool | StrictInt
+
+
+class AdvancedSettingsResponse(StrictModel):
+    settings: tuple[AdvancedSettingView, ...]
+    problem: StrictStr | None = None
+    """Why saved changes were left out at the start."""
+
+
+class CommitView(StrictModel):
+    """The commit limit (RAM plus page files) of a Windows host."""
+
+    limit_bytes: ByteCount
+    available_bytes: ByteCount
+    """In the last sweep."""
+    debt_bytes: ByteCount
+    """Outstanding workload charges of all pools."""
+    reservation_debt_bytes: ByteCount
+    headroom_bytes: SignedBytes
+    floor_bytes: ByteCount
+    admissible_bytes: SignedBytes
+    """``headroom_bytes - floor_bytes``, unclamped."""
+    enforced: StrictBool
+
+
+class CommitPlanView(StrictModel):
+    required_bytes: ByteCount
+    """Commit floor plus the workload's whole charge."""
+    headroom_bytes: SignedBytes
+    recovered_bytes: ByteCount
+    projected_bytes: SignedBytes
+    satisfied: StrictBool
+
+
 class OptimiseApplyRequest(StrictModel):
     """Body of ``POST /optimise/apply``: a plan that the caller has seen and approves."""
 
@@ -516,6 +567,7 @@ class PoolHeadroomView(StrictModel):
         level: Level,
         cache: int | None,
         swap: SwapView | None = None,
+        commit_admissible: int | None = None,
     ) -> PoolHeadroomView:
         return cls(
             pool=ph.pool_id,
@@ -528,7 +580,9 @@ class PoolHeadroomView(StrictModel):
             debt_bytes=ph.debt,
             observed_headroom_bytes=ph.observed_headroom,
             headroom_bytes=ph.headroom,
-            admissible_bytes=ph.admissible,
+            admissible_bytes=ph.admissible
+            if ph.admissible is None or commit_admissible is None
+            else min(ph.admissible, commit_admissible),
             reserved_bytes=ph.reserved,
             reservation_debt_bytes=ph.reservation_debt,
             unattributed_reserved_bytes=ph.unattributed,
@@ -581,6 +635,9 @@ class PlanResponse(StrictModel):
     retry_after_s: Annotated[float, Strict(), Field(ge=0)] | None = None
     """It was evicted itself a moment ago and may not evict others before. Left out likewise."""
 
+    commit: CommitPlanView | None = None
+    """Only on a host with an enforced commit limit. Left out likewise."""
+
     @model_serializer(mode="wrap")
     def _without_empty_warning(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
@@ -588,6 +645,8 @@ class PlanResponse(StrictModel):
             data.pop("startup_warning", None)
         if self.retry_after_s is None:
             data.pop("retry_after_s", None)
+        if self.commit is None:
+            data.pop("commit", None)
         return data
 
 
@@ -770,6 +829,16 @@ class StatusResponse(StrictModel):
     """The last one per profile; the daemon forgets them when it restarts."""
     measurement_problem: StrictStr | None = None
     """Why the unified-memory GPU usage in the last sweep was incomplete."""
+    commit: CommitView | None = None
+    """Only on a host with a commit limit (Windows). Left out elsewhere: a linked dashboard of
+    an earlier version refuses a status with a field it does not know."""
+
+    @model_serializer(mode="wrap")
+    def _without_commit(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.commit is None:
+            data.pop("commit", None)
+        return data
 
 
 class AboutResponse(StrictModel):

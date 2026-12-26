@@ -28,7 +28,7 @@ from ballastd_coord.config import (
 from ballastd_coord.registry import Registry
 from ballastd_coord.rules import human
 
-__all__ = ["main"]
+__all__ = ["exit_status", "main"]
 
 _SKILLS = {
     "claude-code": ".claude/skills/bcoord/SKILL.md",
@@ -256,10 +256,20 @@ def _run(
     return runner.execute(request, config, registry)
 
 
+def exit_status(code: int) -> int:
+    """Exit codes of Windows are unsigned and have 32 bits, but ``sys.exit`` takes a signed
+    number: the same bits as one."""
+    return code - 2**32 if 2**31 <= code < 2**32 else code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    return exit_status(_main(argv))
+
+
+def _main(argv: Sequence[str] | None) -> int:
     given = list(sys.argv[1:] if argv is None else argv)
-    if os.name != "posix":
-        runner.say("only Linux and macOS are supported yet")
+    if os.name not in ("posix", "nt"):
+        runner.say("only Linux, macOS and Windows are supported")
         return 2
     if given[:1] == ["_child"]:
         return runner.child(given[1:])

@@ -82,7 +82,7 @@ def size(text: str) -> int:
 
 def _directory(variable: str, fallback: str) -> Path:
     given = os.environ.get(variable, "")
-    return Path(given) if given.startswith("/") else Path.home() / fallback
+    return Path(given) if Path(given).is_absolute() else Path.home() / fallback
 
 
 def config_path() -> Path:

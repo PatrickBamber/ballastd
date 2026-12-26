@@ -9,6 +9,7 @@ from typing import Any, ClassVar
 
 import pytest
 
+from ballastd.advancedsettings import AdvancedSettingsChange
 from ballastd.api.auth import Scope
 from ballastd.api.schemas import (
     AcquireRequest,
@@ -72,6 +73,12 @@ class StubBackend:
 
     async def release_reservation(self, request: ReservationReleaseArgs) -> dict[str, Any]:
         raise ToolFailure("reservation_owner_mismatch", "not yours")
+
+    async def advanced_settings(self) -> dict[str, Any]:
+        return {}
+
+    async def change_advanced_settings(self, change: AdvancedSettingsChange) -> dict[str, Any]:
+        return {}
 
     async def auto_settings(self) -> dict[str, Any]:
         self.calls.append(("auto_settings", None))
@@ -249,6 +256,8 @@ class TestTools:
             "drain",
             "get_auto_optimise_settings",
             "set_auto_optimise_settings",
+            "get_advanced_settings",
+            "set_advanced_settings",
         }
         for tool in tools:
             schema = tool["inputSchema"]
