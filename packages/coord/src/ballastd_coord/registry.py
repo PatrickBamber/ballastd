@@ -7,6 +7,7 @@ to be judged, which would go wrong between containers.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import time
@@ -22,6 +23,7 @@ from ballastd_coord import filelock
 __all__ = ["Entry", "Job", "Registry"]
 
 _LARGEST: Final = 8192
+_THREADS_KEPT: Final = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +45,11 @@ class Job:
     """The agent thread it runs for, as its caller says."""
     run_id: str = ""
     since: float = 0.0
+    priority: int = 0
+    estimate_s: float = 0.0
+    """How long it will take, as its caller says. 0: it did not say."""
+    longest_s: float = 0.0
+    """How long it waits at most."""
 
 
 def _parse(text: str) -> Job | None:
@@ -56,7 +63,7 @@ def _parse(text: str) -> Job | None:
     same = all(
         isinstance(
             getattr(job, f.name),
-            (int, float) if f.name == "since" else type(getattr(default, f.name)),
+            (int, float) if f.type == "float" else type(getattr(default, f.name)),
         )
         for f in fields(Job)
     )
@@ -164,6 +171,29 @@ class Registry:
             if stale:
                 _remove(path)
         return sorted(found, key=lambda job: (job.since, job.id))
+
+    def turns(self) -> dict[str, float]:
+        """When a job of each thread last got its turn. Only while :meth:`locked` is held."""
+        try:
+            data = json.loads((self.directory / "turns.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            thread: float(at)
+            for thread, at in data.items()
+            if isinstance(at, int | float) and not isinstance(at, bool) and math.isfinite(at)
+        }
+
+    def note_turn(self, thread: str) -> None:
+        """Only while :meth:`locked` is held. Without the file, only a tie is judged worse."""
+        latest = sorted({**self.turns(), thread: time.time()}.items(), key=lambda one: one[1])
+        path = self.directory / "turns.json"
+        fresh = self.directory / "turns.json.new"
+        with suppress(OSError):
+            fresh.write_text(json.dumps(dict(latest[-_THREADS_KEPT:])), encoding="utf-8")
+            fresh.replace(path)
 
     def pause(self, job_id: str, reason: str | None) -> None:
         """Marks a job that asks at its checkpoint. Its own process does not write meanwhile, as

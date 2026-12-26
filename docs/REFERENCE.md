@@ -38,7 +38,7 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 ## Command line, HTTP API and MCP
 
 - **CLI** `ballast` (also installed as `ballastd`): `serve`, `demo`, `status`, `plan`, `run`,
-  `lease acquire|renew|release|list`, `reserve`, `reservations`, `ownership`, `drain`, `optimise`,
+  `lease acquire|renew|release|list`, `reserve`, `reservations`, `queue`, `ownership`, `drain`, `optimise`,
   `init --detect`, `doctor`, `calibrate`, `config check`, `state check`,
   `service install|uninstall|start|stop|status|print`, `link`, `tray`, `mcp`, `mcp config`.
   Most commands accept `--json`.
@@ -436,6 +436,9 @@ that remain in 0.6.3 and are fixed after it.
 | --- | --- | --- | --- |
 | `commit_guard` | on | on or off | Admission respects the commit limit of Windows |
 | `commit_floor_bytes` | 1 GiB | 0 to 1 TiB | How much of that limit admission leaves free |
+| `queue_policy` | `first_fit` | see [Queue order](#queue-order) | Who goes first when several requests wait |
+| `queue_ageing_s` | 30 | 0 to 86400 | Whoever waited this long goes ahead of all that waited less. 0 turns it off |
+| `queue_backfill` | off | on or off | Work that fits may pass work ahead of it that does not fit |
 
 Change them with `ballast advanced set commit_floor_bytes=2GiB`, over MCP (`set_advanced_settings`), with
 `POST /settings/advanced`, or in the file:
@@ -444,11 +447,49 @@ Change them with `ballast advanced set commit_floor_bytes=2GiB`, over MCP (`set_
 [advanced]
 commit_guard = true
 commit_floor_bytes = 2147483648
+queue_policy = "priority"
+queue_ageing_s = 30.0
+queue_backfill = false
 ```
 
 A change applies at once, is kept in `advanced.json` in the state directory, and counts more than the file.
 `ballast advanced show` says where each value comes from, and `ballast advanced reset` goes back to the file or the
-default. On Linux and macOS, which have no such limit, they do nothing.
+default. On Linux and macOS, which have no such limit, the two `commit` settings do nothing.
+
+### Queue order
+
+A request with `wait_s` (`--wait`) stays in a queue until there is room. That goes for `POST /reservations` and
+`POST /leases`, `ballast reserve`, `ballast run` and `ballast lease acquire`, and the MCP tools `reserve_memory` and
+`acquire_lease`. `queue_policy` says who goes first:
+
+| Policy | Who goes first | What it looks at |
+| --- | --- | --- |
+| `first_fit` | Nobody in particular: whoever fits first. The default, and how ballastd always worked | Nothing |
+| `fifo` | Whoever waits longest | The time of arrival |
+| `priority` | The highest priority | `priority` of the profile in `[policies]`; `queue_priority` (`--priority`) of a reservation |
+| `shortest` | The shortest estimated time | `estimate_s` (`--estimate`). Without one it goes last |
+| `fair_share` | The owner that holds the least memory, then the one that was served longest ago | The thread in `identity`, else `owner` |
+| `deadline` | Whoever gives up soonest | `wait_s`. Without one it goes last |
+
+Equals go by the time of arrival. Under every policy but `first_fit`:
+
+- A request waits for those ahead of it that need the same pool, even if it would fit now. `queue_backfill` lets it pass those
+  that do not fit.
+- Whoever has waited for `queue_ageing_s` goes first, and is not passed. So nobody waits for ever.
+- A request without `wait_s` that is not first is refused at once with `queue_ahead` (409).
+
+The order never changes what fits or what may be evicted. `queue_priority` says nothing about evictions: a reservation keeps
+priority 0 there. A request that has begun to evict keeps its turn.
+
+`ballast queue` shows who waits, the next one first; so does `queue` in `GET /status`, which is there only while somebody waits or a
+policy other than the default is chosen.
+
+**Linked machines.** Every daemon orders its own queue, and a request that came over a link stands in it like any other.
+`ballast queue --fleet` (`GET /fleet/queue`) shows the queues of all linked machines in one order, by the policy of this one.
+`POST /placement` prefers a machine where fewer requests are ahead (`queued`).
+
+`bcoord` follows the policy of ballastd unless its own `queue.policy` names another. How to choose one:
+[Order waiting work](QUEUE.md). Why it is built this way: [decision 0018](decisions/0018-queue-policies.md).
 
 ## Web GUI
 

@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +17,8 @@ from types import FrameType
 from typing import Final
 
 from ballastd_coord import filelock, host, jobs, platforms, rules
-from ballastd_coord.config import Config
+from ballastd_coord.config import AUTO, Config, ConfigError, QueueSettings, load
+from ballastd_coord.queuepolicy import DEFAULT_POLICY, POLICIES, Rules
 from ballastd_coord.registry import Entry, Job, Registry
 
 __all__ = [
@@ -28,6 +29,7 @@ __all__ = [
     "checkpoint",
     "child",
     "execute",
+    "policy_of",
     "ram_pool",
     "say",
     "thread_of",
@@ -50,6 +52,17 @@ class Request:
     longest_wait_s: float | None = None
     thread: str = ""
     run_id: str = ""
+    priority: int = 0
+    estimate_s: float = 0.0
+
+
+def policy_of(queue: QueueSettings, status: Mapping[str, object] | None) -> str:
+    """The policy in force: that of the file, or with ``auto`` the one that ballastd says."""
+    if queue.policy != AUTO:
+        return queue.policy
+    said = None if status is None else status.get("queue")
+    name = said.get("policy") if isinstance(said, dict) else None
+    return name if isinstance(name, str) and name in POLICIES else DEFAULT_POLICY
 
 
 def thread_of(given: str | None, config: Config) -> str:
@@ -220,6 +233,8 @@ class _Run:
         self.ballast = host.Ballast()
         self.platform = platforms.detect()
         self.signals = _Signals()
+        self._queue = config.queue
+        self._policy = DEFAULT_POLICY
 
     def execute(self) -> int:
         request = self.request
@@ -233,6 +248,9 @@ class _Run:
             parent=os.environ.get("BCOORD_JOB", ""),
             thread=request.thread,
             run_id=request.run_id,
+            priority=request.priority,
+            estimate_s=request.estimate_s,
+            longest_s=self._longest_s,
         )
         try:
             with self.registry.locked():
@@ -247,8 +265,7 @@ class _Run:
             self.signals.restore()
 
     def _wait_and_start(self, entry: Entry) -> int:
-        longest = self.request.longest_wait_s
-        patience = _Patience(self.config.longest_wait_s if longest is None else longest)
+        patience = _Patience(self._longest_s)
         while True:
             reason, pool = self._reason(entry)
             if reason is None:
@@ -261,11 +278,28 @@ class _Run:
             if not patience.wait(reason):
                 return GAVE_UP
 
+    @property
+    def _longest_s(self) -> float:
+        longest = self.request.longest_wait_s
+        return self.config.longest_wait_s if longest is None else longest
+
+    def _rules(self, status: Mapping[str, object] | None) -> Rules:
+        """Read again each time: jobs with different ideas of the order would wait for each
+        other. While ballastd does not answer, what it said last counts."""
+        with suppress(ConfigError):
+            if (fresh := load()).enabled:
+                self._queue = fresh.queue
+        if status is not None or self._queue.policy != AUTO:
+            self._policy = policy_of(self._queue, status)
+        return Rules(self._policy, self._queue.ageing_s, self._queue.backfill)
+
     def _reason(self, entry: Entry) -> tuple[str | None, str | None]:
         """Decides, and takes the turn in the same step."""
         pool = None
         room = 0
-        if self.request.memory_bytes and (status := self.ballast.status()) is not None:
+        status = self.ballast.status() if self.request.memory_bytes else None
+        queue = self._rules(status)
+        if status is not None:
             found = ram_pool(status)
             if found is None:
                 return "ballastd cannot measure the memory now", None
@@ -274,25 +308,50 @@ class _Run:
             jobs = self.registry.jobs()
             reason = rules.turn_reason(jobs, entry.job)
             if reason is None and self.request.memory_bytes:
-                reason = self._memory(jobs, entry.job) if pool is None else self._beyond(room)
+                memory = self.platform.memory() if pool is None else None
+                if POLICIES[queue.policy].holds_back:
+                    room -= rules.promised(jobs, entry.job, self._began)
+
+                def why(job: Job) -> str | None:
+                    if memory is None:
+                        return self._beyond(job.memory_bytes, room)
+                    return self._memory(jobs, job, memory)
+
+                reason = rules.queue_reason(
+                    jobs,
+                    entry.job,
+                    queue,
+                    turns=self.registry.turns(),
+                    now=time.time(),
+                    fits=lambda job: why(job) is None,
+                ) or why(entry.job)
+                if reason is None:
+                    self.registry.note_turn(self.request.thread)
+                    if memory is not None and memory.problem is None and memory.available is None:
+                        say("the free memory cannot be read here, so --mem is not checked")
             if reason != entry.job.why or reason is None:
                 state = "waiting" if reason else "running"
                 entry.update(state=state, why=reason or "", held_by_ballastd=pool is not None)
         return reason, pool
 
-    def _memory(self, jobs: Sequence[Job], mine: Job) -> str | None:
+    def _marker(self, job: Job) -> Path:
+        """Exists while the command of the job runs, so after its memory is held."""
+        return self.registry.directory / f"started-{job.id}"
+
+    def _began(self, job: Job) -> bool:
+        return self._marker(job).exists()
+
+    def _memory(self, jobs: Sequence[Job], mine: Job, memory: platforms.Memory) -> str | None:
         """What the system says about the memory, without ballastd."""
-        memory = self.platform.memory()
         if memory.problem is not None:
             return memory.problem
         if memory.available is None:
-            say("the free memory cannot be read here, so --mem is not checked")
             return None
         headroom = self.config.headroom_bytes
         return rules.memory_reason(jobs, mine, memory.available, headroom, host.used_below)
 
-    def _beyond(self, room: int) -> str | None:
-        needed = self.request.memory_bytes
+    @staticmethod
+    def _beyond(needed: int, room: int) -> str | None:
         if needed <= room:
             return None
         has = rules.human(max(0, room))
@@ -307,7 +366,7 @@ class _Run:
             except OSError as exc:
                 say(f"{exc}; nothing was started")
                 return 2
-        marker = self.registry.directory / f"started-{entry.job.id}"
+        marker = self._marker(entry.job)
         weight, cpus = "-", "-"
         if pool is not None:
             weight = str(self.weight)

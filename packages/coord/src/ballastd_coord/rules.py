@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
+from ballastd_coord.queuepolicy import Rules, Share, Waiting, cleared, ordered
 from ballastd_coord.registry import Job
 
-__all__ = ["family", "human", "memory_reason", "must_pause", "turn_reason"]
+__all__ = ["family", "human", "memory_reason", "must_pause", "queue_reason", "turn_reason"]
 
 
 def human(amount: int) -> str:
@@ -80,6 +81,80 @@ def must_pause(jobs: Sequence[Job], job_id: str) -> str | None:
         if job.kind == "benchmark" and job.id not in own and job_id not in family(jobs, job.id)
     ]
     return f"a benchmark has its turn: {_names(waiting)}" if waiting else None
+
+
+def _queued(jobs: Sequence[Job], job: Job) -> bool:
+    """Whether a job has a place in the queue for memory. Not one that a job which is still there
+    started: that one waits for it, and whoever is ahead may wait for the memory of that one. A
+    benchmark has its own turn."""
+    nested = any(each.id in family(jobs, job.id) and each.id != job.id for each in jobs)
+    return job.memory_bytes > 0 and job.kind != "benchmark" and not nested
+
+
+def promised(jobs: Sequence[Job], mine: Job, began: Callable[[Job], bool]) -> int:
+    """The memory of jobs that had their turn and whose ``ballast reserve`` is still on its way.
+
+    ballastd does not count it yet. Without this the next job would take the same room for free,
+    and the two would race for it outside the order."""
+    return sum(
+        job.memory_bytes
+        for job in jobs
+        if job.id != mine.id
+        and job.state != "waiting"
+        and job.memory_bytes
+        and job.held_by_ballastd
+        and not began(job)
+    )
+
+
+def queue_reason(
+    jobs: Sequence[Job],
+    mine: Job,
+    queue: Rules,
+    *,
+    turns: Mapping[str, float],
+    now: float,
+    fits: Callable[[Job], bool],
+) -> str | None:
+    """Why another job of the same class that waits for memory goes first, or ``None``."""
+    if not _queued(jobs, mine):
+        return None
+    others = [job for job in jobs if job.id != mine.id]
+    waiting = {
+        job.id: job
+        for job in others
+        if job.state == "waiting" and job.kind == mine.kind and _queued(jobs, job)
+    }
+    waiting[mine.id] = mine
+    held: dict[str, int] = {}
+    for job in others:
+        if job.state != "waiting":
+            held[job.thread] = held.get(job.thread, 0) + job.memory_bytes
+    shares = {
+        thread: Share(
+            held.get(thread, 0), max(0.0, now - turns[thread]) if thread in turns else None
+        )
+        for thread in {*held, *turns}
+    }
+    items = [
+        Waiting(
+            id=job.id,
+            owner=job.thread,
+            waited_s=(waited := max(0.0, now - job.since)),
+            amount=job.memory_bytes,
+            priority=job.priority,
+            estimate_s=job.estimate_s or None,
+            gives_up_in_s=max(0.0, job.longest_s - waited) if job.longest_s else None,
+            resources=frozenset({"memory"}),
+        )
+        for job in waiting.values()
+    ]
+    order = ordered(items, queue, shares)
+    if mine.id in cleared(order, queue, lambda item: fits(waiting[item.id])):
+        return None
+    ids = [item.id for item in order]
+    ahead = [waiting[each] for each in ids[: ids.index(mine.id)]]
+    return f"others are ahead ({queue.policy}): {_names(ahead)}"
 
 
 def memory_reason(

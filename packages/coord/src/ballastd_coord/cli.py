@@ -58,6 +58,13 @@ def _positive(text: str) -> float:
     return value
 
 
+def _priority(text: str) -> int:
+    value = int(text)
+    if not -1000 <= value <= 1000:
+        raise argparse.ArgumentTypeError("has to be from -1000 to 1000")
+    return value
+
+
 def _seconds(text: str) -> float:
     value = float(text)
     if not math.isfinite(value) or value < 0:
@@ -98,6 +105,19 @@ def _run_options(run: argparse.ArgumentParser) -> None:
         "--cpus", type=_positive, metavar="N", help="hard limit, if the configuration allows it"
     )
     run.add_argument("--label", help="shown instead of the program's name; no secrets")
+    run.add_argument(
+        "--priority",
+        type=_priority,
+        default=0,
+        metavar="N",
+        help="a higher one goes first while jobs wait for memory (queue.policy priority)",
+    )
+    run.add_argument(
+        "--estimate",
+        type=_positive,
+        metavar="SECONDS",
+        help="how long it will take (queue.policy shortest)",
+    )
     run.add_argument("--max-wait", type=_seconds, metavar="SECONDS", help="give up after this")
     run.add_argument(
         "--thread",
@@ -278,7 +298,9 @@ def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
     with registry.locked():
         jobs = registry.jobs()
     platform = platforms.detect()
-    ballastd = host.Ballast().status() is not None
+    found = host.Ballast().status()
+    ballastd = found is not None
+    policy = runner.policy_of(config.queue, found)
     memory = platform.memory()
     classes = {kind: platform.gives(kind, config) for kind in CLASSES}
     if as_json:
@@ -292,6 +314,7 @@ def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
             "free_bytes": memory.available,
             "memory_problem": memory.problem,
             "headroom_bytes": config.headroom_bytes,
+            "queue": {**asdict(config.queue), "in_force": policy},
             "jobs": [asdict(job) for job in jobs],
         }
         print(json.dumps(data, indent=2))
@@ -307,6 +330,7 @@ def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
     print(f"memory: {free} available; checked by {keeper}")
     if memory.problem:
         print(f"memory: {memory.problem}, so jobs with --mem wait")
+    print(f"queue: {policy}" + (" (auto)" if config.queue.policy == "auto" else ""))
     if not jobs:
         print("jobs: none")
     for job in jobs:
@@ -335,6 +359,8 @@ def _run(
         longest_wait_s=arguments.max_wait,
         thread=runner.thread_of(arguments.thread, config),
         run_id=arguments.run_id or "",
+        priority=arguments.priority,
+        estimate_s=arguments.estimate or 0.0,
     )
     return runner.execute(request, config, registry)
 
@@ -368,6 +394,8 @@ def _options(arguments: argparse.Namespace, thread: str) -> tuple[str, ...]:
         "--mem": arguments.mem or None,
         "--cpus": arguments.cpus,
         "--label": arguments.label or None,
+        "--priority": arguments.priority or None,
+        "--estimate": arguments.estimate,
         "--max-wait": arguments.max_wait,
         "--thread": thread or None,
         "--run-id": arguments.run_id,

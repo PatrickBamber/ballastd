@@ -69,6 +69,13 @@ stop counting as soon as their deadline passes.
 admissions, releases every reservation and stops every leased workload with
 verified release, and reports anything it could not release.
 
+Queue order
+-----------
+Every request that is being admitted has a ticket (:mod:`ballastd.orchestrator.queue`).
+Under a policy that orders the queue, the gate and the eviction plan are asked only for a
+request whose turn it is, in the same synchronous step. The order never changes what fits or
+what may be evicted. By default there is no order, and whoever fits first goes first.
+
 Audit log
 ---------
 Every decision (admission, eviction, lease and reservation transitions,
@@ -145,6 +152,7 @@ from ballastd.orchestrator.errors import (
     InsufficientMemory,
     LeaseEvicted,
     OrchestratorInconsistent,
+    QueuedBehind,
     RecentlyEvicted,
     Shortage,
     ShuttingDown,
@@ -161,11 +169,13 @@ from ballastd.orchestrator.planner import (
     plan_reservation,
 )
 from ballastd.orchestrator.psi_guard import ThrashGuard
+from ballastd.orchestrator.queue import AdmissionQueue, QueueState, Ticket
 from ballastd.orchestrator.swapwatch import SwapState, SwapWatch
 from ballastd.orchestrator.sweep import MemorySplit, SweepReading, SweepSource
 from ballastd.orchestrator.verify import ReleaseVerifier
-from ballastd.ownership import CLAIMS, OwnerIdentity
+from ballastd.ownership import CLAIMS, OwnerIdentity, share_key
 from ballastd.probes.protocol import CgroupProbe, ScopeState
+from ballastd.queuepolicy import Rules
 from ballastd.readiness import ProbeOutcome, run_probe
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.reservation import is_expired as reservation_expired
@@ -324,6 +334,7 @@ class _Request:
     ttl_s: float | None
     idle_ttl_s: float | None
     approved_victims: frozenset[str] | None = None
+    wait_s: float = 0.0
 
 
 def _retrieve(future: asyncio.Future[None]) -> None:
@@ -490,7 +501,7 @@ class Orchestrator:
         #: owner release, operator stop, drain or lease expiry stops them at once.
         self._readying: set[str] = set()
         self._reserving: set[str] = set()
-        self._awaiting_room: set[str] = set()
+        self._queue = AdmissionQueue(self.now_ns, self._held_by_owner, self._commit_shared)
         #: The cgroup each reserved process was in when last looked at, by reservation
         #: id. Every stored process target has an entry once a request resolved its
         #: own target, so :meth:`_check_claim` can run without any I/O.
@@ -624,12 +635,12 @@ class Orchestrator:
             headroom=self._ledger.headroom(),
             workloads=self._ledger.entries(),
             starting={p: self._ledger.starting_in(p) for p in topology.pool_ids},
-            inflight=frozenset(self._inflight),
+            inflight=frozenset(self._inflight - self._queue.asleep),
             stopping=frozenset(self._stops),
             inconsistent=self._inconsistent,
             unverified=dict(self._unverified),
             unattributed={w: b for w, b in self._unattributed.items() if b},
-            reserving=frozenset(self._reserving - self._awaiting_room),
+            reserving=frozenset(self._reserving - self._queue.asleep),
             draining=self._draining > 0,
             readiness=dict(self._probing),
         )
@@ -774,6 +785,7 @@ class Orchestrator:
         return result
 
     def _notify(self) -> None:
+        self._queue.changed()
         self._changed.set()
         self._changed = asyncio.Event()
 
@@ -918,6 +930,8 @@ class Orchestrator:
         ttl_s: TimerChoice = None,
         idle_ttl_s: TimerChoice = None,
         approved_victims: Iterable[str] | None = None,
+        wait_s: float | None = None,
+        estimate_s: float | None = None,
     ) -> StartResult:
         """Admit (evicting if needed), start and verify readiness of a workload.
 
@@ -927,6 +941,9 @@ class Orchestrator:
         ``approved_victims``: the only workloads this request may evict. If making
         room needs any other, :class:`EvictionNotApproved` is raised before anything
         is stopped. ``None`` leaves the choice to the eviction policy.
+
+        ``wait_s``: how long it may stay in the queue for room, instead of failing at once.
+        ``estimate_s``: how long the work will take, which only the queue policy looks at.
 
         Before launch, any failure or cancellation rolls the request back: its
         reservation and charge are released, its lease is dropped and the
@@ -959,19 +976,36 @@ class Orchestrator:
         )
         self._inflight.add(wid)
         handed_over = False
+        request = _Request(
+            wid,
+            spec.name,
+            owner,
+            lid,
+            resolve_timer(ttl_s, spec.ttl_s),
+            resolve_timer(idle_ttl_s, spec.idle_ttl_s),
+            None if approved_victims is None else frozenset(approved_victims),
+            wait_s or 0.0,
+        )
+        ticket = Ticket(
+            id=wid,
+            kind="workload",
+            owner=owner,
+            pools=self._ledger.pools_of(wid),
+            amount=sum(spec.charges.values()),
+            since_ns=self._queue.arrival_ns(),
+            fits=lambda: self._could_admit(request),
+            name=spec.name,
+            priority=self._priority(spec.name),
+            estimate_s=estimate_s,
+            wait_s=wait_s or None,
+        )
         try:
-            lease, plan, evicted = await self._admit(
-                _Request(
-                    wid,
-                    spec.name,
-                    owner,
-                    lid,
-                    resolve_timer(ttl_s, spec.ttl_s),
-                    resolve_timer(idle_ttl_s, spec.idle_ttl_s),
-                    None if approved_victims is None else frozenset(approved_victims),
-                )
-            )
+            self._queue.join(ticket)
+            lease, plan, evicted = await self._admit(request)
+            self._queue.join(ticket)
+            self._queue.starts(wid, lambda: self._ledger.startup_gate(wid).allowed)
             await self._await_startup_gate(wid, lid)
+            self._queue.leave(wid)
             # From launch on, cancellation of the caller must not orphan a process:
             # the launch phase runs to completion (RUNNING or fully rolled back).
             handed_over = True
@@ -985,6 +1019,7 @@ class Orchestrator:
                 self._rollback(wid, f"{type(exc).__name__}: {exc}")
             raise
         finally:
+            self._queue.leave(wid)
             if not handed_over:
                 self._inflight.discard(wid)
                 self._notify()
@@ -1036,33 +1071,83 @@ class Orchestrator:
     async def _admit(self, req: _Request) -> tuple[Lease, EvictionPlan | None, tuple[str, ...]]:
         wid = req.workload_id
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.config.admission_timeout_s
+        began = loop.time()
+        deadline = began + max(self.config.admission_timeout_s, req.wait_s)
         while True:
             await self.sweep()
             await self._check_admission()
-            lease = self._try_reserve(req)
+            is_turn = self._queue.is_turn(wid)
+            lease = self._try_reserve(req) if is_turn else None
             if lease is not None:
                 return lease, None, ()
-            plan = plan_eviction(
-                self._ledger,
-                self._ledger.entry(wid).charges,
-                self._victim_candidates(),
-                workload_id=wid,
-                priority=self._priority(req.spec_name),
-            )
-            if plan.feasible and plan.needs_eviction:
+            plan = self._plan_request(req)
+            if is_turn and plan.feasible and plan.needs_eviction:
                 if req.approved_victims is not None:
                     unapproved = set(plan.victims) - req.approved_victims
                     if unapproved:
                         raise EvictionNotApproved(wid, unapproved)
                 if (evicted := self.cooling(req.spec_name)) is not None:
                     raise RecentlyEvicted(evicted, plan.victims, self.now_ns())
+                self._queue.leave(wid)
                 return await self._evict_then_reserve(req, plan)
-            if not plan.reasons and not plan.feasible and not self._relief_pending(wid, plan):
-                raise InsufficientMemory(wid, plan)
+            short = not plan.reasons and not plan.feasible and not self._relief_pending(wid, plan)
+            if short or not is_turn:
+                if (left := began + req.wait_s - loop.time()) > 0:
+                    await self._wait_for_room(wid, lambda: self._could_admit(req), left)
+                    continue
+                if short:
+                    raise InsufficientMemory(wid, plan)
+                raise self._queued_behind(wid)
             if loop.time() >= deadline:
                 raise AdmissionTimeout(f"{wid}: admission still blocked: {plan.describe()}")
             await self._wait_change(self.config.poll_interval_s)
+
+    def _plan_request(self, req: _Request) -> EvictionPlan:
+        return plan_eviction(
+            self._ledger,
+            self._ledger.entry(req.workload_id).charges,
+            self._victim_candidates(),
+            workload_id=req.workload_id,
+            priority=self._priority(req.spec_name),
+        )
+
+    def _could_admit(self, req: _Request) -> bool:
+        """Whether it is worth a sweep and an attempt: it fits, or may evict what is in the way."""
+        if self._ledger.admission_gate(req.workload_id).allowed:
+            return True
+        plan = self._plan_request(req)
+        if not (plan.feasible and plan.needs_eviction) or self.cooling(req.spec_name) is not None:
+            return False
+        return req.approved_victims is None or req.approved_victims.issuperset(plan.victims)
+
+    def _queued_behind(self, request_id: str) -> QueuedBehind:
+        return QueuedBehind(request_id, self._queue.rules.policy, self._queue.ahead(request_id))
+
+    def _commit_shared(self) -> bool:
+        commit = self._ledger.commit_headroom()
+        return commit is not None and commit.enforced
+
+    def _held_by_owner(self) -> Mapping[str, int]:
+        """Bytes that the work of each owner holds. Only the queue policy looks at it."""
+        held: dict[str, int] = {}
+        for lease in self._store.list_leases():
+            record = self._store.get_workload(lease.workload_id)
+            if record is not None:
+                amount = sum(record.charges.values())
+                held[lease.owner] = held.get(lease.owner, 0) + amount
+        for reservation in self._store.list_reservations():
+            owner = share_key(reservation.owner, reservation.identity)
+            held[owner] = held.get(owner, 0) + reservation.bytes
+        return held
+
+    def set_queue_rules(self, rules: Rules) -> None:
+        """In force at once: whoever waits looks again."""
+        self._queue.configure(rules)
+        self._notify()
+
+    def queue_state(self) -> QueueState:
+        """Who waits, in the order in which they are asked."""
+        return self._queue.state()
 
     def _relief_pending(self, wid: str, plan: EvictionPlan) -> bool:
         """Will capacity in a short pool change without us? (start/stop in flight)."""
@@ -1122,6 +1207,7 @@ class Orchestrator:
             lambda: self._store.reserve_workload(wid, lease, now_ns=now),
             lambda: self._ledger.reserve(wid),
         )
+        self._queue.served(req.owner)
         pools = self._ledger.pools_of(wid)
         audit(
             "lease.acquire",
@@ -1229,6 +1315,8 @@ class Orchestrator:
         pid_start: int | None = None,
         wait_s: float | None = None,
         identity: OwnerIdentity | None = None,
+        queue_priority: int = 0,
+        estimate_s: float | None = None,
     ) -> ReserveResult:
         """Reserve ``nbytes`` of a pool for ``owner`` (external / one-shot work).
 
@@ -1243,6 +1331,9 @@ class Orchestrator:
         ``cgroup`` or ``pid`` attributes it from the start (see
         :meth:`attribute_reservation`). Admission still needs room for all of
         ``nbytes``: usage only counts once a sweep measured it.
+
+        ``queue_priority`` and ``estimate_s`` are only for the order of the queue. For an
+        eviction it stays priority 0.
         """
         pool = self.resolve_pool(pool_id)
         rid = reservation_id or f"rsv-{self._new_id()}"
@@ -1256,7 +1347,21 @@ class Orchestrator:
         if rid in self._reserving:
             raise ReservationInvalid(f"reservation {rid} is already being admitted")
         self._reserving.add(rid)
+        ticket = Ticket(
+            id=rid,
+            kind="reservation",
+            owner=share_key(owner, identity),
+            pools=frozenset({pool}),
+            amount=nbytes,
+            since_ns=self._queue.arrival_ns(),
+            fits=lambda: self._could_reserve(rid, pool, nbytes, evict),
+            name=label,
+            priority=queue_priority,
+            estimate_s=estimate_s,
+            wait_s=wait_s or None,
+        )
         try:
+            self._queue.join(ticket)
             return await self._admit_reservation(
                 rid,
                 pool,
@@ -1273,6 +1378,7 @@ class Orchestrator:
             self._abandon_reservation_switch(rid)
             raise
         finally:
+            self._queue.leave(rid)
             self._reserving.discard(rid)
             self._notify()
 
@@ -1311,23 +1417,26 @@ class Orchestrator:
         while True:
             await self.sweep()
             await self._check_admission()
-            reservation = self._try_reserve_memory(build, claim)
+            is_turn = self._queue.is_turn(rid)
+            reservation = self._try_reserve_memory(build, claim) if is_turn else None
             if reservation is not None:
                 return ReserveResult(reservation, None, ())
             candidates = self._victim_candidates()
             plan = plan_reservation(
                 self._ledger, pool, nbytes, candidates if evict else (), reservation_id=rid
             )
-            if plan.feasible and plan.needs_eviction:
+            if is_turn and plan.feasible and plan.needs_eviction:
+                self._queue.leave(rid)
                 return await self._evict_then_reserve_memory(rid, plan, build, claim)
-            if not plan.reasons and not plan.feasible and not self._relief_pending(rid, plan):
+            short = not plan.reasons and not plan.feasible and not self._relief_pending(rid, plan)
+            if short or not is_turn:
                 if (left := began + wait_s - loop.time()) > 0:
-                    self._awaiting_room.add(rid)
-                    try:
-                        await self._wait_for_room(rid, pool, nbytes, left)
-                    finally:
-                        self._awaiting_room.discard(rid)
+                    await self._wait_for_room(
+                        rid, lambda: self._could_reserve(rid, pool, nbytes, evict), left
+                    )
                     continue
+                if not short:
+                    raise self._queued_behind(rid)
                 detail = None
                 if not evict:
                     could = plan_reservation(
@@ -1360,20 +1469,39 @@ class Orchestrator:
         self._ledger.set_commit_guard(guard)
         self._notify()
 
-    async def _wait_for_room(self, rid: str, pool: str, nbytes: int, timeout_s: float) -> None:
-        """Until the ledger has room, admission closes, or the time is up.
+    def _could_reserve(self, rid: str, pool: str, nbytes: int, evict: bool) -> bool:
+        """Whether it is worth a sweep and an attempt. Without an order of the queue, only room
+        ends the wait; with one, its turn can also come while an eviction would make room."""
+        if self._ledger.reservation_gate(rid, pool, nbytes).allowed:
+            return True
+        if not evict or not self._queue.holds_back:
+            return False
+        plan = plan_reservation(
+            self._ledger, pool, nbytes, self._victim_candidates(), reservation_id=rid
+        )
+        return plan.feasible and plan.needs_eviction
+
+    async def _wait_for_room(
+        self, request_id: str, ready: Callable[[], bool], timeout_s: float
+    ) -> None:
+        """Until it is its turn and ``ready``, admission closes, or the time is up.
 
         Waiting measures nothing itself: releases and the daemon's regular sweeps change
         the ledger. The caller sweeps before it decides.
         """
         loop = asyncio.get_running_loop()
         until = loop.time() + timeout_s
-        while (left := until - loop.time()) > 0:
-            if self._closing or self._draining or self._inconsistent is not None:
-                return
-            if self._ledger.reservation_gate(rid, pool, nbytes).allowed:
-                return
-            await self._wait_change(left)
+        self._queue.asleep.add(request_id)
+        try:
+            while (left := until - loop.time()) > 0:
+                if self._closing or self._draining or self._inconsistent is not None:
+                    return
+                if self._queue.is_turn(request_id) and ready():
+                    return
+                ages = self._queue.ages_in_s(request_id)
+                await self._wait_change(left if ages is None else min(left, ages))
+        finally:
+            self._queue.asleep.discard(request_id)
 
     def _try_reserve_memory(
         self, build: Callable[[], Reservation], claim: Claim | None
@@ -1392,6 +1520,7 @@ class Orchestrator:
                 rid, pool, nbytes, attributed=reservation.target is not None
             ),
         )
+        self._queue.served(share_key(reservation.owner, reservation.identity))
         counts = self._held.counts
         counts.created += 1
         counts.identified += created.identity is not None and created.identity.identified
@@ -1769,7 +1898,8 @@ class Orchestrator:
             self._require_open()
             self._require_unexpired(lease_id)
             decision = self._ledger.startup_gate(wid)
-            if decision.allowed:
+            is_turn = self._queue.is_turn(wid)
+            if decision.allowed and is_turn:
                 if recheck_guard and self._guard is not None:
                     await asyncio.to_thread(self._guard.require_admission_safe)
                     recheck_guard = False
@@ -1777,6 +1907,8 @@ class Orchestrator:
                 self._begin_start(wid)
                 return
             if loop.time() >= deadline:
+                if decision.allowed:
+                    raise self._queued_behind(wid)
                 raise AdmissionTimeout(f"startup gate still closed: {GateClosed(decision)}")
             await self._wait_change(self.config.poll_interval_s)
             recheck_guard = self._guard is not None
