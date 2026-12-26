@@ -1329,6 +1329,7 @@
 }
 
 .tune {
+  align-content: start;
   display: grid;
   gap: var(--space-2);
 }
