@@ -9,7 +9,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 __all__ = [
     "CLASSES",
@@ -17,6 +17,7 @@ __all__ = [
     "MACOS_BATCH",
     "Config",
     "ConfigError",
+    "JobSettings",
     "config_path",
     "load",
     "parse",
@@ -50,6 +51,34 @@ longest_s = 900
 # Allows `bcoord run --cpus N`, a hard limit. It costs throughput: use it for runaway jobs only.
 allowed = false
 
+[jobs]
+# Jobs of `bcoord submit`. How long a finished one is remembered, in seconds, and how many of them.
+keep_s = 259200
+keep_finished = 200
+# How many may wait or run at the same time.
+active = 32
+# How much output is kept for each job (the last part), and how much `bcoord output` shows.
+output = "8M"
+shown = "64K"
+# How long `bcoord wait` waits, and how long a cancelled job has to end by itself, in seconds.
+wait_s = 60
+grace_s = 10
+# Whether what the command started and left running in its process group is ended with the job.
+end_leftovers = true
+# The variables that say for which agent thread a job runs. The first that is set counts.
+thread_env = "T3CODE_THREAD_ID"
+# Whether the end of a job wakes that thread, and the command for it.
+wake = false
+wake_command = "t3 thread send {thread} {message}"
+# A command and a webhook that are told about the end of every job. Empty: none.
+notify = ""
+webhook = ""
+# Allows a webhook on another computer, with https only.
+webhook_remote = false
+notify_attempts = 3
+notify_timeout_s = 20
+notify_pause_s = 2
+
 [macos]
 # How batch jobs give way: "utility", "background" (efficiency cores only, much slower) or "nice".
 batch = "utility"
@@ -58,6 +87,27 @@ batch = "utility"
 
 class ConfigError(Exception):
     """The configuration cannot be used."""
+
+
+@dataclass(frozen=True, slots=True)
+class JobSettings:
+    keep_s: float = 259200.0
+    keep_finished: int = 200
+    active: int = 32
+    output_bytes: int = 8 * 2**20
+    shown_bytes: int = 64 * 2**10
+    wait_s: float = 60.0
+    grace_s: float = 10.0
+    end_leftovers: bool = True
+    thread_env: tuple[str, ...] = ("T3CODE_THREAD_ID",)
+    wake: bool = False
+    wake_command: str = "t3 thread send {thread} {message}"
+    notify: str = ""
+    webhook: str = ""
+    webhook_remote: bool = False
+    notify_attempts: int = 3
+    notify_timeout_s: float = 20.0
+    notify_pause_s: float = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +120,7 @@ class Config:
     longest_wait_s: float = 900.0
     limits_allowed: bool = False
     macos_batch: str = "utility"
+    jobs: JobSettings = field(default_factory=JobSettings)
 
 
 def size(text: str) -> int:
@@ -82,7 +133,7 @@ def size(text: str) -> int:
 
 def _directory(variable: str, fallback: str) -> Path:
     given = os.environ.get(variable, "")
-    return Path(given) if given.startswith("/") else Path.home() / fallback
+    return Path(given) if Path(given).is_absolute() else Path.home() / fallback
 
 
 def config_path() -> Path:
@@ -100,6 +151,78 @@ def _table(data: Mapping[str, object], name: str, known: frozenset[str]) -> Mapp
     if unknown := sorted(set(table) - known):
         raise ConfigError(f"[{name}] has unknown keys: {', '.join(unknown)}")
     return table
+
+
+_JOBS: Final[Mapping[str, tuple[str, float, float]]] = {
+    "keep_s": ("number", 60, 31_536_000),
+    "keep_finished": ("whole number", 1, 10_000),
+    "active": ("whole number", 1, 1000),
+    "output": ("size", 1024, 2**30),
+    "shown": ("size", 1, 2**30),
+    "wait_s": ("number", 0, 86_400),
+    "grace_s": ("number", 0.1, 3600),
+    "end_leftovers": ("true or false", 0, 0),
+    "thread_env": ("text", 0, 1000),
+    "wake": ("true or false", 0, 0),
+    "wake_command": ("text", 0, 1000),
+    "notify": ("text", 0, 4000),
+    "webhook": ("text", 0, 2048),
+    "webhook_remote": ("true or false", 0, 0),
+    "notify_attempts": ("whole number", 1, 20),
+    "notify_timeout_s": ("number", 0.1, 600),
+    "notify_pause_s": ("number", 0, 600),
+}
+"""What each setting of ``[jobs]`` is, and from where to where it may go. For text: its length."""
+
+
+def _checked(name: str, value: object) -> object:
+    kind, low, high = _JOBS[name]
+    wrong = ConfigError(f"[jobs] {name} has to be {kind}, from {low:g} to {high:g}")
+    if kind == "true or false":
+        if not isinstance(value, bool):
+            raise ConfigError(f"[jobs] {name} has to be true or false")
+        return value
+    if kind in ("text", "size"):
+        if not isinstance(value, str):
+            raise ConfigError(f"[jobs] {name} has to be text")
+        if kind == "text":
+            if len(value) > high or not value.isprintable():
+                raise ConfigError(f"[jobs] {name} is too long, or no plain text")
+            return value
+        try:
+            value = size(value)
+        except ValueError as exc:
+            raise ConfigError(f"[jobs] {name}: {exc}") from exc
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise wrong
+    if kind == "whole number" and not isinstance(value, int):
+        raise wrong
+    if not math.isfinite(value) or not low <= value <= high:
+        raise wrong
+    return float(value) if kind == "number" else value
+
+
+_SECRET: Final = re.compile(
+    r"TOKEN|SECRET|PASSW|CREDENTIAL|AUTHORIZ|COOKIE|API_?KEY|(?:^|_)(?:KEY|PASS|AUTH|PAT)(?:_|$)",
+    re.IGNORECASE,
+)
+"""Names of variables that nobody means as an identifier. ballastd refuses the same."""
+
+
+def _jobs(data: Mapping[str, object]) -> JobSettings:
+    places = {"output": "output_bytes", "shown": "shown_bytes"}
+    found: dict[str, Any] = {
+        places.get(name, name): _checked(name, value)
+        for name, value in _table(data, "jobs", frozenset(_JOBS)).items()
+    }
+    if "thread_env" in found:
+        names = tuple(each.strip() for each in str(found["thread_env"]).split(",") if each.strip())
+        if any(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", each) is None for each in names):
+            raise ConfigError("[jobs] thread_env has to be names of variables, with commas")
+        if any(_SECRET.search(each) for each in names):
+            raise ConfigError("[jobs] thread_env may not name a variable that can hold a secret")
+        found["thread_env"] = names
+    return JobSettings(**found)
 
 
 def read(path: Path | None = None) -> str | None:
@@ -124,7 +247,7 @@ def parse(text: str) -> Config:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"the configuration is no valid TOML: {exc}") from exc
-    if unknown := sorted(set(data) - {"weights", "memory", "wait", "limits", "macos"}):
+    if unknown := sorted(set(data) - {"weights", "memory", "wait", "limits", "jobs", "macos"}):
         raise ConfigError(f"the configuration has unknown keys: {', '.join(unknown)}")
     default = Config()
     weights = {**default.weights}
@@ -157,4 +280,5 @@ def parse(text: str) -> Config:
         longest_wait_s=float(longest),
         limits_allowed=allowed,
         macos_batch=str(batch),
+        jobs=_jobs(data),
     )

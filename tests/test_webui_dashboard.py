@@ -15,6 +15,7 @@ import pytest
 
 from ballastd.api.auth import browser_refusal
 from ballastd.autosettings import SETTINGS, AutoSettings
+from ballastd.ownership import OwnershipSettings
 from ballastd.tray.desktop import _COLOURS
 from ballastd.tray.model import Readiness, Snapshot
 from tests.test_tray import status as tray_status
@@ -1135,3 +1136,77 @@ def test_what_was_really_stopped_stands_first_in_the_report(tmp_path: Path) -> N
 def test_without_shadow_mode_its_report_is_not_asked_for(tmp_path: Path) -> None:
     result = advanced(tmp_path, ["click", "refresh"])
     assert "optimise/shadow" not in result["gets"]
+
+
+def ownership(**changed: Any) -> dict[str, Any]:
+    settings = OwnershipSettings().model_dump(mode="json")
+    sources = {name: "saved" if name in changed else "default" for name in settings}
+    return {"settings": {**settings, **changed}, "sources": sources, "problem": None}
+
+
+COVERAGE = {
+    "active": 1,
+    "identified": 1,
+    "attributed": 0,
+    "measured": 0,
+    "created_since_start": 1,
+    "identified_since_start": 1,
+    "attributed_since_start": 0,
+}
+
+
+def owning(tmp_path: Path, *steps: Any, access: str = "control", **more: Any) -> Any:
+    given = busy_daemon(access)
+    (held,) = given["status"]["reservations"]
+    who = {"thread_id": "t" * 60, "run_id": None, "job_id": "job-7", "command": "pytest"}
+    given["status"]["reservations"] = [{**held, "identity": who, "identified": True}]
+    given["status"]["reservation_coverage"] = COVERAGE
+    return show(tmp_path, **given, ownership=ownership(), steps=[["owners"], *steps], **more)
+
+
+def test_a_reservation_shows_who_it_is_for(tmp_path: Path) -> None:
+    page = owning(tmp_path)["seen"][0]
+    row = text(page["areas"]["reservations"])
+    assert "Job job-7" in row
+    assert "Program pytest" in row
+    assert any(
+        e["attrs"].get("title") == "Thread: " + "t" * 60 for e in elements(page, "reservations")
+    )
+    assert "1 of 1 say who they are for" in text(page["areas"]["reservations-coverage"])
+    given = busy_daemon("control")
+    given["status"]["reservations"][0]["identity"] = {"pid": 7}
+    unsaid = show(tmp_path, **given)["seen"][0]
+    assert "Did not say" in text(unsaid["areas"]["reservations"])
+    older = show(tmp_path, **busy_daemon("control"))["seen"][0]
+    assert "Did not say" not in text(older["areas"]["reservations"])
+    assert text(older["areas"]["reservations-coverage"]) == ""
+
+
+def test_owner_settings_are_changed_in_the_dashboard(tmp_path: Path) -> None:
+    result = owning(
+        tmp_path,
+        ["own", ["required", True]],
+        ["own", ["thread_env", "T3CODE_THREAD_ID, MINE"]],
+        ["owned", "save"],
+        ["owned", "all"],
+        replies=[
+            [200, ownership(required=True, thread_env=["T3CODE_THREAD_ID", "MINE"])],
+            [200, ownership()],
+        ],
+    )
+    assert "Save 2 changes" in text(result["seen"][3]["areas"]["owner-settings"])
+    assert [(c["path"], c["body"]) for c in result["calls"]] == [
+        ("ownership", {"required": True, "thread_env": ["T3CODE_THREAD_ID", "MINE"]}),
+        ("ownership", dict.fromkeys(OwnershipSettings.model_fields)),
+    ]
+    assert "Changed" in text(result["seen"][4]["areas"]["owner-settings"])
+
+
+def test_owner_settings_refuse_wrong_names_and_read_tokens(tmp_path: Path) -> None:
+    wrong = owning(tmp_path, ["own", ["run_env", "MY-RUN"]], ["owned", "save"])
+    assert "cannot be the name of a variable" in text(wrong["seen"][2]["areas"]["owner-settings"])
+    assert wrong["calls"] == []
+    page = owning(tmp_path, access="read")["seen"][1]
+    for element in elements(page, "owner-settings"):
+        if element["tag"] in ("INPUT", "BUTTON"):
+            assert "disabled" in element["attrs"]

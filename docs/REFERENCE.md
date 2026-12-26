@@ -38,7 +38,7 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 ## Command line, HTTP API and MCP
 
 - **CLI** `ballast` (also installed as `ballastd`): `serve`, `demo`, `status`, `plan`, `run`,
-  `lease acquire|renew|release|list`, `reserve`, `reservations`, `drain`, `optimise`,
+  `lease acquire|renew|release|list`, `reserve`, `reservations`, `ownership`, `drain`, `optimise`,
   `init --detect`, `doctor`, `calibrate`, `config check`, `state check`,
   `service install|uninstall|start|stop|status|print`, `link`, `tray`, `mcp`, `mcp config`.
   Most commands accept `--json`.
@@ -50,7 +50,9 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 - **MCP**: `ballast mcp --transport stdio` (a proxy to the daemon), or streamable HTTP served
   by the daemon at `/mcp`. Tools: `get_status`, `plan_workload`, `acquire_lease`,
   `release_lease`, `doctor`, `list_reservations`, `reserve_memory`, `renew_reservation`,
-  `release_reservation`, `drain`, `get_auto_optimise_settings`, `get_shadow_report`, `set_auto_optimise_settings`.
+  `release_reservation`, `drain`, `get_auto_optimise_settings`, `get_shadow_report`,
+  `set_auto_optimise_settings`, `get_ownership_settings`, `set_ownership_settings`,
+  `get_advanced_settings`, `set_advanced_settings`.
   `ballast mcp config --client claude-code|codex|cursor|generic
   [--transport stdio|streamable-http]` prints a client entry. It refers to `BALLASTD_TOKEN`
   (change with `--token-env`) and never contains the secret. It names an address only if you give `--url` or
@@ -187,9 +189,50 @@ signalled.
   reservation. Labels are for display and never select a container.
 - Without a target, or when it cannot be measured, the reservation is `unattributed` and held
   in full. See [Reservations and headroom](#reservations-and-headroom).
-- HTTP: `GET|POST /reservations` (optional `cgroup` or `pid`, plus `boot_id`),
+- HTTP: `GET|POST /reservations` (optional `identity`, `cgroup` or `pid`, plus `boot_id` and `pid_start`),
   `POST /reservations/{id}/attribution`, `POST /reservations/{id}/renew`,
   `DELETE /reservations/{id}`.
+
+### Who a reservation is for
+
+`owner` is the key that renews and releases a reservation, and by default only names a process that is soon gone.
+`identity` says which agent the memory is for:
+
+| Field | Flag of `ballast reserve` | Variables, in this order |
+| --- | --- | --- |
+| `thread_id` | `--thread` | `BALLAST_OWNER_THREAD`, then `thread_env`: `T3CODE_THREAD_ID` |
+| `run_id` | `--run-id` | `BALLAST_OWNER_RUN`, then `run_env`: none |
+| `job_id` | `--job-id` | `BALLAST_OWNER_JOB`, then `job_env`: `BCOORD_ASYNC_JOB`, `BCOORD_JOB` |
+| `command` | | the name of the program, never its path or arguments |
+| `pid` | | the process that asked |
+
+A flag, or a field in the request, comes before a variable. `source` says which it was: `explicit`, `environment` or `mixed`.
+IDs are 1 to 512 printable ASCII characters without spaces; a variable with anything else is skipped and named in a warning.
+`thread_env`, `run_env` and `job_env` may not name a variable that can hold a secret, such as one with `TOKEN` in its name: the daemon refuses it, and so does a client.
+
+- **It is a claim.** ballastd checks its form, keeps it and shows it. It gives no access and changes no decision about memory. Do not put a secret there.
+- **It is not the attribution.** That is the cgroup or process whose memory is measured, and ballastd verifies it. A reservation can have
+  either, both or none. `reservation_coverage` in `GET /status` counts them separately, and `attribution_problem` says why a
+  reservation is held in full.
+- **T3 Code** sets `T3CODE_THREAD_ID` for the shells of its agents (seen with Claude, Codex and Antigravity). It sets no variable for
+  the run, so that stays empty unless you pass it.
+- **MCP.** `ballast mcp` over stdio is started by one agent, and reads its own environment if a call names nothing. Codex passes on only the variables that the
+  entry names: `ballast mcp config --client codex` includes them. An endpoint that several agents share (`/mcp`, or `ballast mcp --transport
+  streamable-http`) cannot know who calls: the agent has to pass `identity`.
+- **Older versions.** The client asks `GET /ownership` first and sends no `identity` to a daemon that does not know it.
+
+Change the settings with `ballast ownership set NAME=VALUE`, under **Advanced** next to the reservations in the dashboard, over MCP, with `POST /ownership`, or in
+`ballastd.toml`. What was changed while the daemon ran counts more than the file, until `ballast ownership reset`.
+
+```toml
+[ownership]
+detect = true                       # clients read the variables
+thread_env = ["T3CODE_THREAD_ID"]   # the first one that is set counts
+run_env = []
+job_env = ["BCOORD_ASYNC_JOB", "BCOORD_JOB"]
+record_command = true               # send the name of the program
+required = false                    # refuse a reservation without a thread, run or job
+```
 
 `ballast drain [--close]` (`POST /drain`) releases all reservations and stops all leased
 workloads with verified release. It reports anything it could not release and exits 1.
@@ -343,7 +386,9 @@ the checkout. It installs nothing for the system.
 The daemon runs natively with the `process` driver. It was verified on Windows 11 with an
 AMD Radeon RX 9070 XT on standard Python, and so were the start, stop and return after a crash
 of the Task Scheduler service, but not a restart of the PC. NVIDIA and Intel cards are tested in CI
-against simulated Windows calls.
+against simulated Windows calls. An RTX 3080 Laptop GPU exposed
+[limitations in GPU reporting and admission](SETUP.md#windows-with-an-nvidia-card)
+that remain in 0.6.3 and are fixed after it.
 
 - Every workload runs in its own Job Object, assigned before its first instruction. A stop
   sends Ctrl+Break, then ends the job with all descendants after the grace period.
@@ -359,8 +404,51 @@ against simulated Windows calls.
   two sweeps is not noticed.
 - **Workloads end when the daemon exits**, also when it crashes.
 - RAM comes from `GlobalMemoryStatusEx`. VRAM of AMD, NVIDIA and Intel cards comes from the
-  registry and performance counters, in total and per process. Integrated GPUs get no VRAM
-  pool. If the use of two cards cannot be told apart, nothing is admitted.
+  registry and performance counters, in total and per process. For NVIDIA cards the driver's
+  library adds what it reserves for itself, so free VRAM is never above what `nvidia-smi` shows.
+  If the use of two cards cannot be told apart, nothing is admitted.
+- `ballast init` names NVIDIA cards first, in the order of `nvidia-smi`. An integrated Intel GPU
+  gets no VRAM pool, as its memory is RAM; `--include-integrated-gpus` makes one all the same.
+- **The commit limit counts too.** Windows charges every allocation, VRAM included, against RAM
+  plus page file, and a program fails when that is used up, however much RAM is free. Work starts
+  only if the limit also has room for its whole charge in all pools. `GET /status` and
+  `ballast status` show it as `commit`. If work is refused for it, a larger page file helps.
+  See [Advanced settings](#advanced-settings).
+- Ctrl+Break and Ctrl+C stop `ballast serve` cleanly.
+- Commands are argument lists, so `.bat` and `.cmd` files are refused. Name the real program.
+- Workloads get a small set of Windows variables plus the profile's `env`, never the tokens.
+- Not available: Docker workloads, the `demo` driver, `calibrate`, Unix sockets and the PSI
+  guard.
+- The daemon does not check who may write `state_dir`, `ballastd.toml` or its own program
+  files. Keep them where no other account can write.
+- Some tools give other accounts access to a whole user profile. Then the token file and
+  `links_dir` are refused. Lock the configuration directory in PowerShell:
+
+  ```powershell
+  icacls "$HOME\.config\ballastd" /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+  ```
+
+  That protects this directory only, not the program files.
+
+### Advanced settings
+
+| Setting | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `commit_guard` | on | on or off | Admission respects the commit limit of Windows |
+| `commit_floor_bytes` | 1 GiB | 0 to 1 TiB | How much of that limit admission leaves free |
+
+Change them with `ballast advanced set commit_floor_bytes=2GiB`, over MCP (`set_advanced_settings`), with
+`POST /settings/advanced`, or in the file:
+
+```toml
+[advanced]
+commit_guard = true
+commit_floor_bytes = 2147483648
+```
+
+A change applies at once, is kept in `advanced.json` in the state directory, and counts more than the file.
+`ballast advanced show` says where each value comes from, and `ballast advanced reset` goes back to the file or the
+default. On Linux and macOS, which have no such limit, they do nothing.
 
 ### Tested with an AMD card
 
@@ -388,20 +476,6 @@ What doesn't work yet:
   too early. Give each profile a port of its own, and share one copy through `placement_group`.
 - A second lease on a running profile without a `placement_group` starts a new copy. If only one
   fits, that evicts the running one and loads the model again.
-- Commands are argument lists, so `.bat` and `.cmd` files are refused. Name the real program.
-- Workloads get a small set of Windows variables plus the profile's `env`, never the tokens.
-- Not available: Docker workloads, the `demo` driver, `calibrate`, Unix sockets and the PSI
-  guard.
-- The daemon does not check who may write `state_dir`, `ballastd.toml` or its own program
-  files. Keep them where no other account can write.
-- Some tools give other accounts access to a whole user profile. Then the token file and
-  `links_dir` are refused. Lock the configuration directory in PowerShell:
-
-  ```powershell
-  icacls "$HOME\.config\ballastd" /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
-  ```
-
-  That protects this directory only, not the program files.
 
 ## Web GUI
 
@@ -567,6 +641,27 @@ over restarts. After 24 hours of readings, 100 of them with a request, Optimise 
 saved: twice the highest use, at least one and a quarter conversations of full length, and at least the blocks that some
 models need for `--max-num-seqs` requests (256 unless the command sets it). This needs
 `--kv-cache-memory-bytes` in the command. Readings are samples, so a short peak can be missed. Nothing is changed for you.
+
+The figures belong to one launch configuration, so another one starts from nothing:
+
+- Of a `vllm` command everything counts but what is known to change neither memory nor context: addresses and ports, the
+  served name, API keys and tokens, TLS and logging. An option that ballastd does not know makes another configuration.
+  The environment, the working directory, the container image and the options of `docker run` count by the same rule.
+- An option that would not count does if more than one argument follows it, as with several served names, since the next
+  one may be the model. `--served-model-name=NAME` avoids that for a single name.
+- Equal spellings of the common options are equal: `--max-model-len 4096` and `--max_model_len=4K`, or the same options in
+  another order. All others count as written, in their order. An option left out is not the same as its default written out.
+- This needs `vllm serve`, `python -m vllm.entrypoints...` or options right after a vLLM image, at most after
+  `env NAME=VALUE`. Of any other command, such as a script around vLLM, everything counts, also the port.
+- The path of `vllm` or of the Python interpreter counts, as each may have a vLLM of its own.
+- Not seen: a new vLLM version under the same command or image name, and a change inside a file, such as that of `--config`
+  or a script.
+- Up to 8 configurations per profile are kept, so going back to one finds its figures.
+- Figures from before this was introduced are dropped, as their options are not known. A workload that was running during
+  the upgrade is watched again from its next start.
+
+The largest sampled memory in the dashboard is another figure: it is kept in memory only, for one run of a workload. No
+measurement ever changes a declared charge.
 
 **A failed start.** The last output of a container is kept in `failed-starts/<profile>.log` of the state directory. Only you
 can read it, as it may hold secrets.

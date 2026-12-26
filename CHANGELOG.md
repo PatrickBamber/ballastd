@@ -8,6 +8,52 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Who a reservation is for.** A reservation can name the agent's thread, its run and its job (`identity`), and the program behind it, never its
+  arguments. `ballast reserve` and the stdio MCP server find the thread by themselves where the app of the agent
+  names it in the environment, as T3 Code does with `T3CODE_THREAD_ID`. `--thread`, `--run-id` and `--job-id`, or `identity` over HTTP and MCP, come first.
+  It is in `ballast status`, `ballast reservations`, `GET /status`, `GET /reservations`, the MCP tools, the dashboard and the audit log. It is a claim: ballastd shows it, and decides nothing from it.
+- **`ballast ownership`**, `GET|POST /ownership`, `[ownership]`, two MCP tools and **Advanced** next to the reservations in the dashboard: which
+  variables are read, and whether a reservation has to say who it is for (`required`, off by default).
+- **Why a reservation is held in full** (`attribution_problem`), and how many say who they are for and have their memory measured
+  (`reservation_coverage`). A cgroup or process that was refused is also in the audit log.
+- `pid_start` next to `pid`: a request is refused if that process ID belongs to a later process by now.
+- **Windows: admission respects the commit limit** (RAM plus page file). Windows charges every allocation against it, VRAM too, so a
+  job could fail with a memory error while gigabytes of RAM were free. Work now starts only if the limit has room as well.
+  `GET /status`, `POST /plan`, `ballast status` and MCP show it (`commit`). **A start that was admitted before can now be refused.**
+- **Advanced settings:** `commit_guard` (on) and `commit_floor_bytes` (1 GiB) decide whether that limit counts and how much of it stays
+  free. Change them with `ballast advanced`, in `[advanced]` in `ballastd.toml`, over `/settings/advanced` or MCP.
+- `ballast init --detect --include-integrated-gpus` also makes a pool for an integrated GPU on Windows.
+- CI runs the Windows tests on Windows. Before, those that need the real system ran nowhere.
+
+### Changed
+
+- The state database has schema version 8. It is updated at the first start; an older ballastd then no longer opens it.
+- `ballast mcp config --client codex` also names the variables with the thread, as Codex passes on only those that are named. Print the entry again to get them.
+- `GET /status` and MCP `get_status` answer faster on macOS: memory pressure is read with one call of `sysctl` instead of two.
+- MCP `tools/list` answers faster: the description of each tool is generated once per server.
+
+### Fixed
+
+- **An integrated Intel GPU took `gpu0` on Windows laptops,** and the NVIDIA card became `gpu1`. `ballast init` now names NVIDIA cards
+  first, in the order of `nvidia-smi`, and makes no pool for an integrated GPU, whose memory is RAM. An existing configuration works as before.
+- **Free VRAM on Windows was about 200 MiB too high** for NVIDIA cards: what the driver reserves was missing. It is now never above what
+  `nvidia-smi` shows.
+- **One process can hold a reservation in each pool it uses,** such as RAM and VRAM. The second was refused with
+  `invalid_reservation`. Two in the same pool are still refused.
+- Ctrl+Break ends `ballast serve` on Windows with exit code 0 after a clean stop, not 3.
+- **The highest use of a KV cache was kept after the launch options had changed,** such as the context length, so Optimise could
+  suggest a size from another configuration. The figures now belong to the configuration they were read under. Those kept
+  before are dropped.
+
+## [0.6.3] - 2026-12-26
+
+### Added
+
+- **Optional job coordination (#28, #34).** On Linux and macOS, `bcoord` lets batch jobs give way to
+  interactive work and queues benchmarks so they run one at a time. With a running daemon, jobs
+  that declare memory use `ballast reserve --no-evict`. Batch jobs on Apple Silicon now use
+  utility QoS by default. See the [separate installation instructions](packages/coord/README.md).
+
 - CI also runs the test suite on macOS (Apple Silicon, Python 3.12 and 3.14). Before, it tested the macOS code only on Linux.
 - `scripts/mac_smoke.sh` installs ballastd into a temporary directory on a Mac and checks it end to end.
 - **Advanced settings of Auto Optimise:** below which share of free memory it acts, how long the memory has to stay low, the pause between
@@ -17,24 +63,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Shadow mode** (`shadow`, off by default): writes down what Auto Optimise would stop and whether that was needed again within 5, 15 or
   60 minutes, for several settings side by side. It stops nothing. What Auto Optimise really stopped is judged in the same way. See it under **Advanced**, with `ballast auto shadow`, or over MCP.
 - `ballast auto mode` turns Auto Optimise on and off from the command line.
-- **A reservation can wait for room:** `ballast reserve --wait S`, or `wait_s` over HTTP and MCP, up to 60 seconds. Before, a caller that saw enough
+- **A reservation can wait for room (#36):** `ballast reserve --wait S`, or `wait_s` over HTTP and MCP, up to 60 seconds. Before, a caller that saw enough
   room in `GET /status` could still be refused because another one was faster. A refusal now has details: what
   would fit (`admissible_bytes`) and when to ask again (`retry_after_s`).
-- **Swap and memory pressure on macOS** in `GET /status`, `ballast status`, MCP `get_status` and the dashboard. They are only shown.
+- **Swap and memory pressure on macOS (#36)** in `GET /status`, `ballast status`, MCP `get_status` and the dashboard. They are only shown.
 
 ### Fixed
 
-- **macOS counted the memory of `ballast reserve` twice:** the reservation stayed held in full on top of what the command used, so about half as
+- **macOS counted the memory of `ballast reserve` twice (#36):** the reservation stayed held in full on top of what the command used, so about half as
   many jobs ran at once. It is now attributed to the command's process and everything that starts, and all reservations are
   credited, not only the largest. Pages that forked processes share, and pages of mapped files, still stay held. `--pid` on macOS now includes descendants. On Linux
   without a systemd user manager the command's own process is measured.
-- A workload could stop a running one of a higher priority: priority only sorted the victims. Now a workload
+- **Higher-priority workloads are protected (#35).** Previously, priority only sorted the victims. Now a workload
   stops only those of the same or a lower priority, and a reservation only those of priority 0 or lower. If that
   does not make enough room, the request fails with `insufficient_memory`, and the message and the plan
   name the workloads that were left alone. This is also
   the answer, instead of `recently_evicted`, to an evicted workload that asks again while only higher priorities
   are in its way. **A request that stopped a higher priority before is now refused.**
-- `ballast mcp config` printed an entry with `--url http://127.0.0.1:7433`, whatever port the daemon has, and
+- **Local MCP setup (#33).** `ballast mcp config` printed an entry with `--url http://127.0.0.1:7433`, whatever port the daemon has, and
   an address that is given never gets the local token: a daemon with tokens answered 401. The entry for the daemon of this machine now has
   no address, so `ballast mcp` finds it and its token file. **Print an existing entry again, or remove `--url` from it.**
 - An MCP client that passes on `${BALLASTD_TOKEN}` as it is, instead of its value, no longer sends that text as the token.

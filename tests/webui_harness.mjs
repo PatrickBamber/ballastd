@@ -332,6 +332,7 @@ globalThis.fetch = async (path, { method, headers, body }) => {
     if (path === "activity" && world.activityFails) return reply(500, {});
     if (path === "optimise/settings") return reply(200, given.tuning);
     if (path === "optimise/shadow") return reply(200, given.shadow);
+    if (path === "ownership") return reply(200, given.ownership);
     if (path === "links") return given.links ? reply(200, given.links) : reply(404, {});
     if (path === "fleet/suggestions") {
       const suggestions = given.suggestions;
@@ -423,6 +424,8 @@ const control = (id) => ({ disabled: $(id).disabled, title: $(id).title });
 const areas = [
   "auto-advanced",
   "auto-tuning",
+  "owner-settings",
+  "reservations-coverage",
   "about-notices",
   "machines",
   "pairing-body",
@@ -616,6 +619,24 @@ const steps = {
   async advanced() {
     $("auto-advanced").open = true;
     $("auto-advanced").emit("toggle");
+    await settle();
+  },
+  async owners() {
+    $("owner-advanced").open = true;
+    $("owner-advanced").emit("toggle");
+    await settle();
+  },
+  async own([name, value]) {
+    const input = $("owner-settings").querySelector(`[data-own=${name}]`);
+    if (typeof value === "boolean") input.checked = value;
+    else input.value = value;
+    $("owner-settings").emit("input", input);
+    await settle();
+  },
+  async owned(key) {
+    const button = $("owner-settings").querySelector(`[data-key=${key}]`);
+    const how = button.getAttribute("type") === "submit" ? "submit" : "click";
+    $("owner-settings").emit(how, button);
     await settle();
   },
   async tune([kind, name, value]) {

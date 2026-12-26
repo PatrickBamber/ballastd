@@ -23,8 +23,11 @@ from ballastd.autosettings import AutoSettings
 from ballastd.cli import main
 from ballastd.client import ApiError, ApiResponse, BallastClient
 from ballastd.idlepolicy import IdleWorkload
+from ballastd.launchfingerprint import LaunchFingerprint
 from ballastd.orchestrator import Orchestrator
 from ballastd.orchestrator.optimise import Candidate, Optimiser
+from ballastd.store.sqlite import CacheUse
+from ballastd.workload import LaunchSpec
 from tests.asgi import AsgiClient, running
 from tests.test_dashboard_api import GIB, endings, parse, start, state, workload
 
@@ -40,12 +43,14 @@ class Server:
     active: int = 0
     tokens: int = 10
     works: bool = True
+    extra: str = ""
     before_answer: Callable[[], None] = field(default=lambda: None)
 
     def metrics(self) -> bytes:
         return (
             f"vllm:num_requests_running {self.active}\nvllm:num_requests_waiting 0\n"
             f"vllm:generation_tokens_total {self.tokens}\nvllm:prompt_tokens_total {self.tokens}\n"
+            f"{self.extra}"
         ).encode()
 
 
@@ -743,3 +748,68 @@ def test_auto_honours_disabled_policy(tmp_path: Path) -> None:
         assert (await state(c))["auto_optimise"] == "off"
 
     serve(tmp_path, scenario, {}, plain=("plain",), optimise_policy="off")
+
+
+def test_cache_advice_needs_the_launch_the_workload_was_started_with(
+    tmp_path: Path, servers: Callable[[], Server], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = servers()
+    model.extra = (
+        "vllm:kv_cache_usage_perc 0.01\n"
+        'vllm:cache_config_info{engine="0",kv_cache_max_concurrency="5.0",'
+        f'kv_cache_memory_bytes="{10 * GIB}",num_gpu_blocks="640"}} 1.0\n'
+    )
+    options = {
+        "--kv-cache-memory-bytes": "10G",
+        "--max-model-len": "4096",
+        "--gpu-memory-utilization": "0.5",
+        "--port": "8000",
+    }
+
+    def argv(changed: dict[str, str]) -> list[str]:
+        words = [word for option in {**options, **changed}.items() for word in option]
+        return ["vllm", "serve", "org/model", *words]
+
+    metrics = {"kind": "vllm", "url": model.url}
+    specs = workload("llm", 16, metrics=metrics, launch={"argv": argv({})})
+    config = parse(tmp_path, specs, daemon={"idle_after_s": IDLE_AFTER})
+
+    async def run() -> None:
+        app = create_app(ServerSettings(config=config, driver="fake"))
+        async with running(app) as c:
+            orch = app.state.runtime.orchestrator
+            started = orch.spec("llm")
+            orch.store.keep_cache_use(
+                CacheUse(
+                    spec_name="llm",
+                    launch=LaunchFingerprint.of(started.launch),
+                    reserved_bytes=10 * GIB,
+                    conversation_bytes=2 * GIB,
+                    peak_bytes=GIB // 4,
+                    watched_ns=90_000 * 10**9,
+                    busy_readings=500,
+                )
+            )
+            await start(c, "llm")
+
+            async def advised() -> bool:
+                plan = await ask(c, "plan")
+                return "kv_cache" in {a["kind"] for a in plan["advice"]}
+
+            for _ in range(100):
+                if await advised():
+                    break
+                await asyncio.sleep(0.05)
+            assert await advised()
+            for flag, value, expected in (
+                ("--port", "9000", True),
+                ("--max-model-len", "8192", False),
+                ("--gpu-memory-utilization", "0.6", False),
+                ("--kv-cache-dtype", "fp8", False),
+            ):
+                launch = LaunchSpec(argv=tuple(argv({flag: value})))
+                changed = started.model_copy(update={"launch": launch})
+                monkeypatch.setattr(orch, "spec", lambda _, found=changed: found)
+                assert await advised() is expected, flag
+
+    asyncio.run(run())

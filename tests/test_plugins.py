@@ -22,6 +22,7 @@ from click.testing import CliRunner
 from ballastd import __version__
 from ballastd.cli import main
 from ballastd.clientconf import DEFAULT_URL, Connection, resolve_connection
+from ballastd.mcp.clientconfig import IDENTITY_ENV
 from ballastd.mcp.server import TOOLS
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -170,7 +171,7 @@ def test_mcp_configs_run_the_stdio_server() -> None:
         "ballastd": {
             "command": "ballast",
             "args": STDIO_ARGS,
-            "env_vars": ["BALLAST_URL", "BALLASTD_TOKEN"],
+            "env_vars": ["BALLAST_URL", "BALLASTD_TOKEN", *IDENTITY_ENV],
         }
     }
     assert load(CLAUDE / ".mcp.json")["mcpServers"] == {

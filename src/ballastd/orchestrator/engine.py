@@ -113,9 +113,11 @@ from ballastd.errors import (
     StaleObservation,
     UnknownDomain,
     UnknownLease,
+    UnknownReservation,
     UnknownWorkload,
 )
 from ballastd.history import WorkloadHistory
+from ballastd.launchfingerprint import LaunchFingerprint
 from ballastd.lease import (
     Lease,
     ProcessIdentity,
@@ -125,7 +127,7 @@ from ballastd.lease import (
     is_expired,
     resolve_timer,
 )
-from ballastd.ledger import ChargeLedger, LedgerEntry, PoolHeadroom, ProbeSweep
+from ballastd.ledger import ChargeLedger, CommitGuard, LedgerEntry, PoolHeadroom, ProbeSweep
 from ballastd.lifecycle import LAUNCHED_STATES, WorkloadState
 from ballastd.metrics import VLLM_DEFAULT_SHARE, is_vllm_command, vllm_memory_share
 from ballastd.orchestrator.attribution import (
@@ -162,6 +164,7 @@ from ballastd.orchestrator.psi_guard import ThrashGuard
 from ballastd.orchestrator.swapwatch import SwapState, SwapWatch
 from ballastd.orchestrator.sweep import MemorySplit, SweepReading, SweepSource
 from ballastd.orchestrator.verify import ReleaseVerifier
+from ballastd.ownership import CLAIMS, OwnerIdentity
 from ballastd.probes.protocol import CgroupProbe, ScopeState
 from ballastd.readiness import ProbeOutcome, run_probe
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
@@ -368,9 +371,16 @@ def audit_reservation(
         pool=pool,
         bytes=reservation.bytes,
         attribution=reservation.attribution,
+        **_claims(reservation),
         **fields,
         **{f: _per_pool({pool: None if ph is None else getattr(ph, f)}) for f in _POOL_TELEMETRY},
     )
+
+
+def _claims(reservation: Reservation) -> dict[str, AuditValue]:
+    """Who the reservation is for, as far as its caller said so."""
+    who = reservation.identity
+    return {} if who is None else {n: v for n in CLAIMS if (v := getattr(who, n)) is not None}
 
 
 def _target_text(reservation: Reservation) -> str | None:
@@ -409,6 +419,27 @@ def attribute_usage(
 def _is_vllm(spec: WorkloadSpec) -> bool:
     says_so = spec.metrics is not None and spec.metrics.kind == "vllm"
     return says_so or is_vllm_command(spec.launch.argv)
+
+
+@dataclass(slots=True)
+class ReservationCounts:
+    """Reservations made since the daemon started."""
+
+    created: int = 0
+    identified: int = 0
+    """Those that name a thread, a run or a job."""
+    attributed: int = 0
+    """Those whose cgroup or process was verified, at the start or later."""
+
+
+@dataclass(slots=True)
+class ReservationNotes:
+    """What the daemon knows of its reservations besides the ledger and the store."""
+
+    counts: ReservationCounts = field(default_factory=ReservationCounts)
+    pid_groups: dict[str, str | None] = field(default_factory=dict)
+    refused: dict[str, str] = field(default_factory=dict)
+    """Why the cgroup or process that its holder named was not accepted."""
 
 
 class Orchestrator:
@@ -463,7 +494,7 @@ class Orchestrator:
         #: The cgroup each reserved process was in when last looked at, by reservation
         #: id. Every stored process target has an entry once a request resolved its
         #: own target, so :meth:`_check_claim` can run without any I/O.
-        self._pid_groups: dict[str, str | None] = {}
+        self._held = ReservationNotes()
         self._draining = 0
         self._stops: dict[str, asyncio.Task[bool]] = {}
         self._launches: set[asyncio.Task[None]] = set()
@@ -850,6 +881,7 @@ class Orchestrator:
                     dict(reading.available),
                     usage,
                     dict(reading.held),
+                    reading.commit,
                 )
                 self._ledger.apply_sweep(sweep)
             except (InvalidSweep, StaleObservation, TypeError, ValueError) as exc:
@@ -918,6 +950,7 @@ class Orchestrator:
             charges=spec.charges,
             created_at_ns=now,
             updated_at_ns=now,
+            launch=LaunchFingerprint.of(spec.launch),
         )
         self._commit(
             "admit",
@@ -1034,6 +1067,11 @@ class Orchestrator:
     def _relief_pending(self, wid: str, plan: EvictionPlan) -> bool:
         """Will capacity in a short pool change without us? (start/stop in flight)."""
         short = {p.pool_id for p in plan.pools if not p.satisfied}
+        commit_short = plan.commit is not None and not plan.commit.satisfied
+        if plan.commit is not None and commit_short:
+            found = self._ledger.commit_headroom()
+            if found is not None and plan.commit.required > found.limit:
+                return False
         for entry in self._ledger.entries():
             if entry.workload_id == wid or entry.state not in (
                 _S.RESERVED,
@@ -1041,7 +1079,7 @@ class Orchestrator:
                 _S.STOPPING,
             ):
                 continue
-            if self._ledger.pools_of(entry.workload_id) & short:
+            if commit_short or self._ledger.pools_of(entry.workload_id) & short:
                 return True
         return False
 
@@ -1188,7 +1226,9 @@ class Orchestrator:
         cgroup: str | None = None,
         pid: int | None = None,
         boot_id: str | None = None,
+        pid_start: int | None = None,
         wait_s: float | None = None,
+        identity: OwnerIdentity | None = None,
     ) -> ReserveResult:
         """Reserve ``nbytes`` of a pool for ``owner`` (external / one-shot work).
 
@@ -1209,7 +1249,9 @@ class Orchestrator:
         self._ledger.check_reservation(rid, pool, nbytes)  # never-satisfiable sizes fail fast
         claim: Claim | None = None
         if cgroup is not None or pid is not None:
-            claim = await self._resolve_target(cgroup=cgroup, pid=pid, boot_id=boot_id)
+            claim = await self._resolve_target(
+                pool, cgroup=cgroup, pid=pid, boot_id=boot_id, pid_start=pid_start
+            )
         await self._check_admission()
         if rid in self._reserving:
             raise ReservationInvalid(f"reservation {rid} is already being admitted")
@@ -1225,6 +1267,7 @@ class Orchestrator:
                 evict=evict,
                 claim=claim,
                 wait_s=wait_s or 0.0,
+                identity=identity,
             )
         except BaseException:
             self._abandon_reservation_switch(rid)
@@ -1245,6 +1288,7 @@ class Orchestrator:
         evict: bool,
         claim: Claim | None,
         wait_s: float,
+        identity: OwnerIdentity | None,
     ) -> ReserveResult:
         loop = asyncio.get_running_loop()
         began = loop.time()
@@ -1261,6 +1305,7 @@ class Orchestrator:
                 now_ns=self.now_ns(),
                 label=label,
                 target=None if claim is None else claim.target,
+                identity=identity,
             )
 
         while True:
@@ -1293,7 +1338,7 @@ class Orchestrator:
                 shortage = Shortage(
                     pool=pool,
                     requested_bytes=nbytes,
-                    admissible_bytes=self._ledger.pool_headroom(pool).admissible,
+                    admissible_bytes=self._admissible(pool),
                     waited_s=round(loop.time() - began, 3) if wait_s else 0.0,
                     retry_after_s=RESERVE_RETRY_AFTER_S,
                 )
@@ -1301,6 +1346,19 @@ class Orchestrator:
             if loop.time() >= deadline:
                 raise AdmissionTimeout(f"{rid}: reservation still blocked: {plan.describe()}")
             await self._wait_change(self.config.poll_interval_s)
+
+    def _admissible(self, pool: str) -> int | None:
+        """The largest reservation of ``pool`` that fits without an eviction."""
+        found = self._ledger.pool_headroom(pool).admissible
+        commit = self._ledger.commit_headroom()
+        if found is None or commit is None or not commit.enforced:
+            return found
+        return min(found, commit.admissible)
+
+    def set_commit_guard(self, guard: CommitGuard) -> None:
+        """In force at once: whoever waits for room looks again."""
+        self._ledger.set_commit_guard(guard)
+        self._notify()
 
     async def _wait_for_room(self, rid: str, pool: str, nbytes: int, timeout_s: float) -> None:
         """Until the ledger has room, admission closes, or the time is up.
@@ -1334,8 +1392,12 @@ class Orchestrator:
                 rid, pool, nbytes, attributed=reservation.target is not None
             ),
         )
+        counts = self._held.counts
+        counts.created += 1
+        counts.identified += created.identity is not None and created.identity.identified
         if claim is not None:
             self._record_claim(rid, claim)
+            counts.attributed += 1
         self._audit_reservation(
             "reservation.create",
             created,
@@ -1394,7 +1456,13 @@ class Orchestrator:
         self._notify()
 
     async def _resolve_target(
-        self, *, cgroup: str | None, pid: int | None, boot_id: str | None
+        self,
+        pool_id: PoolId,
+        *,
+        cgroup: str | None,
+        pid: int | None,
+        boot_id: str | None,
+        pid_start: int | None = None,
     ) -> Claim:
         """Verify a client's cgroup or PID and see which cgroup it belongs to.
 
@@ -1413,7 +1481,15 @@ class Orchestrator:
             target = await asyncio.to_thread(attributor.resolve_pid, pid)
         else:
             raise ReservationInvalid("name either a cgroup or a pid")
-        claim = Claim(target, await asyncio.to_thread(attributor.group_of, target))
+        if (
+            pid_start is not None
+            and isinstance(target, PidTarget)
+            and target.start_time_ticks != pid_start
+        ):
+            raise ReservationInvalid(
+                f"process {pid} is another one now: it did not start when the request says"
+            )
+        claim = Claim(target, await asyncio.to_thread(attributor.group_of, target), pool_id)
         processes = {
             r.reservation_id: r.target
             for r in self._store.list_reservations()
@@ -1424,8 +1500,10 @@ class Orchestrator:
         )
         # Keep what was recorded meanwhile, drop what was released.
         stored = {r.reservation_id for r in self._store.list_reservations()}
-        self._pid_groups = {
-            rid: group for rid, group in {**self._pid_groups, **groups}.items() if rid in stored
+        self._held.pid_groups = {
+            rid: group
+            for rid, group in {**self._held.pid_groups, **groups}.items()
+            if rid in stored
         }
         return claim
 
@@ -1437,7 +1515,8 @@ class Orchestrator:
                 r.target,
                 r.target.cgroup_path
                 if isinstance(r.target, CgroupTarget)
-                else self._pid_groups.get(r.reservation_id),
+                else self._held.pid_groups.get(r.reservation_id),
+                r.pool_id,
             )
             for r in self._store.list_reservations()
             if r.target is not None and r.reservation_id != rid
@@ -1447,7 +1526,7 @@ class Orchestrator:
 
     def _record_claim(self, rid: str, claim: Claim) -> None:
         if isinstance(claim.target, PidTarget):
-            self._pid_groups[rid] = claim.group
+            self._held.pid_groups[rid] = claim.group
 
     async def attribute_reservation(
         self,
@@ -1457,15 +1536,27 @@ class Orchestrator:
         cgroup: str | None = None,
         pid: int | None = None,
         boot_id: str | None = None,
+        pid_start: int | None = None,
     ) -> Reservation:
         """Name what uses a reservation's memory (owner-checked, once).
 
         For a job that can only start after its reservation exists. From the
         next sweep on the reservation owes ``max(0, bytes - usage)``.
+
+        Nothing may be awaited between the check of the claim and the commit:
+        another one could take the same memory in between.
         """
         self._require_consistent()
-        claim = await self._resolve_target(cgroup=cgroup, pid=pid, boot_id=boot_id)
-        self._check_claim(rid, claim)  # no await from here to the commit
+        before = self._store.get_reservation(rid)
+        pool = "" if before is None else before.pool_id
+        try:
+            claim = await self._resolve_target(
+                pool, cgroup=cgroup, pid=pid, boot_id=boot_id, pid_start=pid_start
+            )
+            self._check_claim(rid, claim)
+        except ReservationInvalid as exc:
+            self._refuse_target(rid, owner, str(exc))
+            raise
         updated = self._commit(
             "attribute reservation",
             lambda: self._store.attribute_reservation(
@@ -1474,8 +1565,35 @@ class Orchestrator:
             lambda: self._ledger.attribute_reservation(rid),
         )
         self._record_claim(rid, claim)
+        self._held.refused.pop(rid, None)
+        if before is not None and before.target is None:
+            self._held.counts.attributed += 1
         self._audit_reservation("reservation.attribute", updated, target=_target_text(updated))
         return updated
+
+    @property
+    def reservation_counts(self) -> ReservationCounts:
+        return self._held.counts
+
+    def _refuse_target(self, rid: str, owner: str, why: str) -> None:
+        """Keep why the reservation stays held in full, if its own holder asked."""
+        current = self._store.get_reservation(rid)
+        if current is None or current.owner != owner or current.target is not None:
+            return
+        self._held.refused[rid] = why
+        self._audit_reservation("reservation.attribute_refused", current, reason=why)
+
+    def attribution_problem(self, reservation: Reservation) -> str | None:
+        """Why the reservation is held in full, or ``None`` if its use is measured."""
+        rid = reservation.reservation_id
+        if reservation.target is None:
+            refused = self._held.refused.get(rid)
+            return "no cgroup or process was named" if refused is None else f"refused: {refused}"
+        try:
+            measured = self._ledger.reservation(rid).usage is not None
+        except UnknownReservation:
+            return None
+        return None if measured else "not measured in the last sweep"
 
     def renew_reservation(self, rid: str, owner: str, *, ttl_s: float | None = None) -> Reservation:
         """Owner-checked renewal: the reservation now expires ``ttl_s`` from now."""
@@ -1495,6 +1613,7 @@ class Orchestrator:
             lambda: self._store.delete_reservation(rid, owner=owner),
             lambda: self._ledger.cancel_reservation(rid),
         )
+        self._held.refused.pop(rid, None)
         self._audit_reservation(
             "reservation.expire" if reason == "expired" else "reservation.release",
             released,
@@ -1661,7 +1780,8 @@ class Orchestrator:
                 raise AdmissionTimeout(f"startup gate still closed: {GateClosed(decision)}")
             await self._wait_change(self.config.poll_interval_s)
             recheck_guard = self._guard is not None
-            if decision.blocking:
+            commit_short = decision.commit is not None and not decision.commit.ok
+            if decision.blocking or commit_short:
                 await self.sweep()
 
     def _begin_start(self, wid: str) -> None:

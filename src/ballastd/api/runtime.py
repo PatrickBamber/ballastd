@@ -30,6 +30,7 @@ from functools import partial
 from pathlib import Path
 
 from ballastd import failedoutput, hostos
+from ballastd.advancedsettings import AdvancedBook, AdvancedSettingsChange
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed, ensure_origins_allowed
 from ballastd.audit import audit
 from ballastd.autosettings import AutoSettingsChange, SettingsBook
@@ -61,6 +62,7 @@ from ballastd.orchestrator.attribution import HostAttributor, ReservationAttribu
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
 from ballastd.orchestrator.optimise import Optimiser, Reader
 from ballastd.orchestrator.quickwatch import CALM_S, LoadSensor, QuickWatch
+from ballastd.ownership import OwnershipBook, OwnershipChange
 from ballastd.probes import (
     AllGpus,
     AmdGpuUsage,
@@ -225,6 +227,7 @@ def _windows_components(config: DaemonConfig) -> Components:
         process_vendors=frozenset(GpuVendor),
         cgroup_of=jobs.group_of_pid,
         targets=jobs,
+        commit_limited=True,
     )
     driver = WindowsProcessDriver(jobs, parent=concrete_cgroup_parent(config.daemon))
     return Components(driver, sweeper, jobs, jobs.boot_id, attributor=HostAttributor(jobs))
@@ -261,6 +264,8 @@ class DaemonRuntime:
         self.on_shutdown: list[Callable[[], None]] = []
         self._optimiser: Optimiser | None = None
         self._auto_settings: SettingsBook | None = None
+        self._ownership: OwnershipBook | None = None
+        self._advanced_settings: AdvancedBook | None = None
         self._store: StateStore | None = None
         self._lock: StateDirLock | None = None
         self.components: Components | None = None
@@ -292,6 +297,32 @@ class DaemonRuntime:
         if self._auto_settings is None:
             raise RuntimeError("daemon runtime not started")
         return self._auto_settings
+
+    @property
+    def ownership(self) -> OwnershipBook:
+        if self._ownership is None:
+            raise RuntimeError("daemon runtime not started")
+        return self._ownership
+
+    def change_ownership(self, change: OwnershipChange) -> None:
+        """Saved, and in force from the next reservation on."""
+        self.ownership.change(change)
+        asked = change.model_dump(mode="json", exclude_unset=True)
+        audit(
+            "ownership.settings",
+            **{k: ",".join(v) if isinstance(v, list) else v for k, v in asked.items()},
+        )
+
+    @property
+    def advanced_settings(self) -> AdvancedBook:
+        if self._advanced_settings is None:
+            raise RuntimeError("daemon runtime not started")
+        return self._advanced_settings
+
+    def change_advanced_settings(self, change: AdvancedSettingsChange) -> None:
+        """Saved, and in force at once."""
+        self.orchestrator.set_commit_guard(self.advanced_settings.change(change).commit())
+        audit("settings.advanced", **change.model_dump(exclude_unset=True))
 
     def change_auto_settings(self, change: AutoSettingsChange) -> None:
         """Saved, and in force from the next sample on."""
@@ -415,6 +446,11 @@ class DaemonRuntime:
         self._store = store
         orchestrator.keep_output = partial(failedoutput.keep, Path(self.config.state_dir))
         self._orchestrator = orchestrator
+        advanced = AdvancedBook(cfg.advanced, Path(cfg.state_dir))
+        self._advanced_settings = advanced
+        if advanced.problem is not None:
+            log.warning("advanced: %s; the configuration is used instead", advanced.problem)
+        orchestrator.set_commit_guard(advanced.current.commit())
         self.recovery = report
         for rid, why in report.dropped_reservations:
             log.warning("recovery: dropped reservation %s (%s)", rid, why)
@@ -431,6 +467,9 @@ class DaemonRuntime:
         self._auto_settings = book
         if book.problem is not None:
             log.warning("auto optimise: %s; the configuration is used instead", book.problem)
+        self._ownership = OwnershipBook(cfg.ownership, Path(cfg.state_dir))
+        if self._ownership.problem is not None:
+            log.warning("ownership: %s; the configuration is used instead", self._ownership.problem)
         idle_after = cfg.daemon.idle_after_s
         self._optimiser = Optimiser(
             orchestrator,

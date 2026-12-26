@@ -172,6 +172,12 @@ class GateClosed(LedgerError):
                 parts.append(
                     f"{check.pool_id}: need {check.required} bytes, headroom {check.headroom}"
                 )
+        commit = decision.commit
+        if commit is not None and not commit.ok:
+            parts.append(
+                f"commit limit (RAM + page file): need {commit.required} bytes, "
+                f"headroom {commit.headroom}"
+            )
         parts.extend(decision.reasons)
         super().__init__(f"{decision.workload_id} blocked: " + "; ".join(parts))
 
@@ -246,6 +252,12 @@ class ReservationInvalid(ReservationError):
     """The request cannot name a reservation target (e.g. no pool on a multi-pool host)."""
 
     code: ClassVar[str] = "invalid_reservation"
+
+
+class OwnerIdentityRequired(ReservationError):
+    """This daemon only holds memory for a caller that names its thread, run or job."""
+
+    code: ClassVar[str] = "owner_identity_required"
 
 
 class ReservationConflict(ReservationError):

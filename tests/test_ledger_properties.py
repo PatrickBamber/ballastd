@@ -232,7 +232,6 @@ class LedgerVsHost(RuleBasedStateMachine):
     """
 
     topology: Topology = BIG_UMA
-    CAPACITY_USED = 0  # unmanaged usage starts at zero
 
     workloads = Bundle("workloads")
 

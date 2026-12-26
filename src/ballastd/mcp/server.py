@@ -19,12 +19,14 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from pydantic import ValidationError
 
 from ballastd import __version__
+from ballastd.advancedsettings import AdvancedSettingsChange
 from ballastd.api.auth import Scope
 from ballastd.api.schemas import (
     AcquireRequest,
@@ -38,6 +40,7 @@ from ballastd.api.schemas import (
 )
 from ballastd.autosettings import AutoSettingsChange
 from ballastd.errors import BallastError
+from ballastd.ownership import OwnershipChange
 from ballastd.strict import StrictModel
 
 __all__ = [
@@ -100,6 +103,10 @@ class Backend(Protocol):
     async def auto_settings(self) -> JsonObject: ...
     async def shadow(self) -> JsonObject: ...
     async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject: ...
+    async def ownership(self) -> JsonObject: ...
+    async def change_ownership(self, change: OwnershipChange) -> JsonObject: ...
+    async def advanced_settings(self) -> JsonObject: ...
+    async def change_advanced_settings(self, change: AdvancedSettingsChange) -> JsonObject: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,8 +188,24 @@ async def _shadow(backend: Backend, _: NoArguments) -> JsonObject:
     return await backend.shadow()
 
 
+async def _ownership(backend: Backend, _: NoArguments) -> JsonObject:
+    return await backend.ownership()
+
+
+async def _change_ownership(backend: Backend, args: OwnershipChange) -> JsonObject:
+    return await backend.change_ownership(args)
+
+
 async def _change_auto_settings(backend: Backend, args: AutoSettingsChange) -> JsonObject:
     return await backend.change_auto_settings(args)
+
+
+async def _advanced_settings(backend: Backend, _: NoArguments) -> JsonObject:
+    return await backend.advanced_settings()
+
+
+async def _change_advanced_settings(backend: Backend, args: AdvancedSettingsChange) -> JsonObject:
+    return await backend.change_advanced_settings(args)
 
 
 TOOLS: tuple[Tool, ...] = (
@@ -240,7 +263,8 @@ TOOLS: tuple[Tool, ...] = (
     Tool(
         "list_reservations",
         "List memory reservations",
-        "Active memory reservations (pool, bytes, owner, expiry, attribution). Read-only.",
+        "Active memory reservations: pool, bytes, owner, who each is for (identity), expiry, "
+        "whether its memory is measured (attribution), and if not, why. Read-only.",
         NoArguments,
         Scope.READ,
         _list_reservations,
@@ -255,7 +279,9 @@ TOOLS: tuple[Tool, ...] = (
         "measured and only the rest stays held; otherwise the reservation is unattributed and "
         "held in full. If others hold the memory now, it fails with `insufficient_memory`, "
         "`admissible_bytes` and `retry_after_s`; with `wait_s` (up to 60) it first waits that "
-        "long for room. Always release_reservation when done.",
+        "long for room. Say who it is for in `identity`: your `thread_id` (in T3 Code the value of "
+        "T3CODE_THREAD_ID in your shell), and `run_id` or `job_id` if there is one. "
+        "Always release_reservation when done.",
         ReserveRequest,
         Scope.MUTATE,
         _reserve,
@@ -322,6 +348,47 @@ TOOLS: tuple[Tool, ...] = (
         _change_auto_settings,
         read_only=False,
     ),
+    Tool(
+        "get_ownership_settings",
+        "Ownership settings",
+        "How clients find out who a reservation is for (thread, run, job), which variables they "
+        "read for that, and whether a reservation has to say it. Read-only.",
+        NoArguments,
+        Scope.READ,
+        _ownership,
+    ),
+    Tool(
+        "set_ownership_settings",
+        "Change ownership settings",
+        "Change them for everybody on this host; they stay after a restart. Only when the user "
+        "asked for it. Omit what should stay as it is; null returns a setting to the "
+        "configuration file or default.",
+        OwnershipChange,
+        Scope.MUTATE,
+        _change_ownership,
+        read_only=False,
+    ),
+    Tool(
+        "get_advanced_settings",
+        "Advanced settings",
+        "Whether admissions respect the commit limit (RAM plus page files, Windows) and how "
+        "much of it they leave free: value, allowed range, default, and where each value comes "
+        "from. Read-only.",
+        NoArguments,
+        Scope.READ,
+        _advanced_settings,
+    ),
+    Tool(
+        "set_advanced_settings",
+        "Change advanced settings",
+        "Change the advanced settings for everybody on this host; they stay after a restart. "
+        "Only when the user asked for it. Omit what should stay as it is; null returns a setting "
+        "to the configuration file or default.",
+        AdvancedSettingsChange,
+        Scope.MUTATE,
+        _change_advanced_settings,
+        read_only=False,
+    ),
 )
 
 
@@ -371,6 +438,13 @@ class McpServer:
     def __init__(self, backend: Backend, *, tools: tuple[Tool, ...] = TOOLS) -> None:
         self._backend = backend
         self._tools: Mapping[str, Tool] = {t.name: t for t in tools}
+        self._descriptions: list[JsonObject] | None = None
+
+    def _describe_tools(self) -> list[JsonObject]:
+        """What ``tools/list`` shows: generated once, copied so that no caller can change it."""
+        if self._descriptions is None:
+            self._descriptions = [t.describe() for t in self._tools.values()]
+        return deepcopy(self._descriptions)
 
     async def handle(
         self, message: object, *, scopes: frozenset[Scope] | None = None
@@ -444,7 +518,7 @@ class McpServer:
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": [t.describe() for t in self._tools.values()]}
+            return {"tools": self._describe_tools()}
         if method == "tools/call":
             return await self._call(params, scopes)
         raise _RpcError(METHOD_NOT_FOUND, "Method not found", {"method": method})

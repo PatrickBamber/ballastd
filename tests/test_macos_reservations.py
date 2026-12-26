@@ -208,6 +208,67 @@ def test_pressure_level(raw: str, level: str | None) -> None:
     assert (found.level, found.available_percent) == (level, 52)
 
 
+LEVEL, PERCENT = "kern.memorystatus_vm_pressure_level", "kern.memorystatus_level"
+
+
+def test_pressure_is_read_with_one_sysctl() -> None:
+    mac = FakeMac()
+    mac.sysctl |= {LEVEL: "2", PERCENT: "41"}
+    found = mac.memory().read_system_pressure()
+    assert (found.level, found.available_percent) == ("warning", 41)
+    assert mac.calls == [["/usr/sbin/sysctl", "-n", LEVEL, PERCENT]]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        "\n",
+        "1\n",
+        "52\n",
+        "\n52\n",
+        "1\n\n",
+        "1 52\n",
+        "1\n52\n7\n",
+        "1\n\n52\n",
+        "1\n52\n\n",
+        "52\n1\n",
+        "normal\n52\n",
+        "1\nplenty\n",
+        "1\n-5\n",
+        "1\n5.5\n",
+    ],
+)
+def test_pressure_needs_exactly_two_valid_lines(output: str) -> None:
+    probe = MacosUnifiedMemoryProbe(lambda *_, **__: done(output))
+    with pytest.raises(ProbeError, match="macOS memory pressure"):
+        probe.read_system_pressure()
+
+
+@pytest.mark.parametrize("missing", [LEVEL, PERCENT])
+def test_pressure_is_unknown_if_one_value_does_not_exist(missing: str) -> None:
+    mac = FakeMac()
+    mac.sysctl |= {LEVEL: "1", PERCENT: "52"}
+    del mac.sysctl[missing]
+    with pytest.raises(ProbeError, match="exited with 1"):
+        mac.memory().read_system_pressure()
+
+
+def test_pressure_of_a_failed_sysctl_is_unknown_even_with_output() -> None:
+    probe = MacosUnifiedMemoryProbe(lambda *_, **__: done("1\n52\n", rc=1))
+    with pytest.raises(ProbeError, match="exited with 1"):
+        probe.read_system_pressure()
+
+
+@pytest.mark.parametrize("error", [OSError("gone"), subprocess.TimeoutExpired("sysctl", 5)])
+def test_pressure_is_unknown_if_sysctl_does_not_run(error: Exception) -> None:
+    def broken(*_: Any, **__: Any) -> subprocess.CompletedProcess[str]:
+        raise error
+
+    with pytest.raises(ProbeError, match="cannot run"):
+        MacosUnifiedMemoryProbe(broken).read_system_pressure()
+
+
 def test_private_memory_is_unknown_without_the_library(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("ballastd.hostos.is_macos", lambda: False)
     assert MacosPrivateMemory().private_bytes(os.getpid(), 0) is None

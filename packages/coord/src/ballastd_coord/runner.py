@@ -16,11 +16,22 @@ from pathlib import Path
 from types import FrameType
 from typing import Final
 
-from ballastd_coord import host, platforms, rules
+from ballastd_coord import filelock, host, jobs, platforms, rules
 from ballastd_coord.config import Config
 from ballastd_coord.registry import Entry, Job, Registry
 
-__all__ = ["GAVE_UP", "NOT_FOUND", "Request", "checkpoint", "child", "execute", "ram_pool", "say"]
+__all__ = [
+    "GAVE_UP",
+    "NOT_FOUND",
+    "Request",
+    "become",
+    "checkpoint",
+    "child",
+    "execute",
+    "ram_pool",
+    "say",
+    "thread_of",
+]
 
 GAVE_UP: Final = 75
 NOT_FOUND: Final = 127
@@ -37,6 +48,26 @@ class Request:
     cpus: float | None = None
     label: str | None = None
     longest_wait_s: float | None = None
+    thread: str = ""
+    run_id: str = ""
+
+
+def thread_of(given: str | None, config: Config) -> str:
+    """The agent thread that this runs for: the one that was named, else that of the caller."""
+    if given:
+        return given
+    values = (os.environ.get(name, "") for name in config.jobs.thread_env)
+    return next((found for value in values if (found := jobs.identifier(value))), "")
+
+
+def _begins() -> None:
+    """Tells a supervisor that this process now becomes the command. What the command starts does
+    not get that far, nor what was meant for ``ballast reserve`` alone."""
+    path = os.environ.pop("BCOORD_COMMAND_PID", "")
+    os.environ.pop("BALLAST_OWNER_COMMAND", None)
+    if path:
+        with suppress(OSError):
+            Path(path).write_text(str(os.getpid()), encoding="ascii")
 
 
 def say(text: str) -> None:
@@ -69,19 +100,35 @@ class _Patience:
 
 
 def ram_pool(status: dict[str, object]) -> tuple[str, int] | None:
-    """The pool of ballastd that ordinary programs use, and how much it would admit now."""
+    """The pool of ballastd that ordinary programs use, and how much it would admit now: no
+    more than the commit limit leaves, where ballastd enforces that."""
+    commit = status.get("commit")
+    bound = None
+    if isinstance(commit, dict) and commit.get("enforced") is True:
+        bound = commit.get("admissible_bytes")
     pools = status["pools"]
     for pool in pools if isinstance(pools, list) else ():
         if isinstance(pool, dict) and pool.get("kind") in ("unified", "ram"):
             room = pool.get("headroom_bytes")
             floor = pool.get("floor_bytes")
             if isinstance(room, int) and isinstance(floor, int):
-                return str(pool.get("pool")), room - floor
+                room -= floor
+                if isinstance(bound, int):
+                    room = min(room, bound)
+                return str(pool.get("pool")), room
     return None
 
 
+def _ending(*names: str) -> list[int]:
+    """The signals of these names that this system has."""
+    return [number for name in names if (number := getattr(signal, name, None)) is not None]
+
+
 class _Signals:
-    """Passes a request to end on to the command. Ctrl+C reaches both by itself."""
+    """Passes a request to end on to the command. Ctrl+C reaches both by itself.
+
+    On Windows the console sends Ctrl+C and Ctrl+Break to every process in it, so nothing is
+    passed on."""
 
     def __init__(self) -> None:
         self.process: subprocess.Popen[bytes] | None = None
@@ -89,9 +136,10 @@ class _Signals:
         """Whether the command has a process group of its own, which Ctrl+C does not reach."""
         self.received: int | None = None
         self.starting = False
+        names = ("SIGINT", "SIGBREAK") if filelock.on_windows() else ("SIGTERM", "SIGHUP", "SIGINT")
         self._before = {
             number: signal.signal(number, self._handle)
-            for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+            for number in _ending(*names)
             if signal.getsignal(number) is not signal.SIG_IGN
         }
 
@@ -103,8 +151,10 @@ class _Signals:
             self._pass_on(process, self.received)
 
     def _pass_on(self, process: subprocess.Popen[bytes], number: int) -> None:
+        if filelock.on_windows():
+            return
         with suppress(ProcessLookupError):
-            if self.own_group and process.poll() is None:
+            if sys.platform != "win32" and self.own_group and process.poll() is None:
                 os.killpg(process.pid, number)
             else:
                 process.send_signal(number)
@@ -146,6 +196,21 @@ def _exit_code(code: int) -> int:
     return 128 - code if code < 0 else code
 
 
+def become(command: Sequence[str]) -> int:
+    """Turns into the command. On Windows ``exec`` would return to the caller of this process at
+    once and lose the exit code, so there the command runs as a child and its code comes back."""
+    if not filelock.on_windows():
+        os.execvp(command[0], list(command))  # noqa: S606
+    program = shutil.which(command[0]) or command[0]
+    signals = _Signals()
+    try:
+        return _launch([program, *command[1:]], None, None, signals)
+    except KeyboardInterrupt:
+        return 128 + (signals.received or signal.SIGINT)
+    finally:
+        signals.restore()
+
+
 class _Run:
     def __init__(self, request: Request, config: Config, registry: Registry) -> None:
         self.request = request
@@ -166,6 +231,8 @@ class _Run:
             memory_bytes=request.memory_bytes,
             pid=os.getpid(),
             parent=os.environ.get("BCOORD_JOB", ""),
+            thread=request.thread,
+            run_id=request.run_id,
         )
         try:
             with self.registry.locked():
@@ -234,6 +301,12 @@ class _Run:
     def _start(self, entry: Entry, pool: str | None) -> int | None:
         """The exit code, or ``None`` if ballastd refused before the command began."""
         request = self.request
+        if request.cpus is not None and not self.platform.limits:
+            try:
+                self.platform.prefix(self.weight, request.cpus)
+            except OSError as exc:
+                say(f"{exc}; nothing was started")
+                return 2
         marker = self.registry.directory / f"started-{entry.job.id}"
         weight, cpus = "-", "-"
         if pool is not None:
@@ -253,7 +326,14 @@ class _Run:
         else:
             argv = self.ballast.reserve(request.memory_bytes, entry.job.name, inner)
             argv[2:2] = ["--pool", pool]
+        program = Path(request.command[0]).name
+        claims = {
+            "BALLAST_OWNER_THREAD": request.thread,
+            "BALLAST_OWNER_RUN": request.run_id,
+            "BALLAST_OWNER_COMMAND": program if pool is not None else "",
+        }
         environment = {**os.environ, "BCOORD_JOB": entry.job.id}
+        environment |= {name: value for name, value in claims.items() if value}
         try:
             code = _launch(argv, environment, limiter, self.signals)
             refused = pool is not None and not marker.exists() and code in _REFUSED
@@ -271,7 +351,8 @@ def execute(request: Request, config: Config, registry: Registry) -> int:
         return NOT_FOUND
     if not config.enabled:
         say("off, so the command runs as it is; `bcoord enable` turns it on")
-        os.execvp(request.command[0], request.command)  # noqa: S606
+        _begins()
+        return become(request.command)
     return _Run(request, config, registry).execute()
 
 
@@ -297,8 +378,9 @@ def child(arguments: Sequence[str]) -> int:
         finally:
             signals.restore()
     command = platform.become(treatment, command)
+    _begins()
     try:
-        os.execvp(command[0], command)  # noqa: S606
+        return become(command)
     except OSError as exc:
         say(f"{command[0]} cannot be started: {exc.strerror}")
         return 126
@@ -310,7 +392,7 @@ def checkpoint(registry: Registry, *, sleep: Callable[[float], None] = time.slee
     if not job_id:
         return 0
     told = ""
-    for number in (signal.SIGTERM, signal.SIGHUP):
+    for number in _ending("SIGTERM", "SIGHUP", "SIGBREAK"):
         signal.signal(number, lambda received, _: sys.exit(128 + received))
     try:
         while True:

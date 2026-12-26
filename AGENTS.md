@@ -17,7 +17,8 @@ python3 scripts/check_release_package.py   # build wheel + sdist, inspect, insta
 scripts/mac_smoke.sh [--wheel FILE|--pypi [VERSION]] [--python PATH]   # installs into a temporary directory and checks it on a real Mac
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--env-file F]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
-ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [--cgroup P | --pid N] [--no-scope] [--wait S] [-- CMD…]
+ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [--cgroup P | --pid N] [--no-scope] [--wait S] [--thread ID] [--run-id ID] [--job-id ID] [-- CMD…]
+ballast ownership show|set NAME=VALUE…|reset [NAME…|--all]   # how a reservation says who it is for
 ballast reservations|drain [--close]
 ballast lease acquire W [--owner O] [--ttl S|never] [--idle-ttl S|never]   # standing lease, waits for readiness
 ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # owner default: cli-<user>
@@ -25,6 +26,7 @@ ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
 ballast optimise [--dry-run] [--yes]   # plan, ask, evict idle workloads
 ballast auto show|shadow|set NAME=VALUE…|reset NAME…|--all|mode off|balanced|aggressive   # Auto Optimise and its settings
+ballast advanced show|set NAME=VALUE…|reset NAME…|--all   # guard for the commit limit of Windows
 ballast demo [--port N]   # three linked made-up machines for recordings (docs/DEMO.md)
 ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
 ballast service install|start|stop|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd|taskscheduler] [--dry-run]
@@ -61,11 +63,14 @@ All must pass with zero warnings before committing. Verification runbook:
 | `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
 | `usage.py`, `idlepolicy.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure); which idle ones are offered (pure, replaceable `OptimisePolicy`); and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
 | `orchestrator/evictions.py` | Which lease ended by an eviction and why, and the cooldown of its profile (pure, in memory only) |
+| `ownership.py`, `identify.py` | Who a reservation is for (`OwnerIdentity`: claims, never used in a decision), `[ownership]`, `<state_dir>/ownership.json`, `detect` (pure); how a client asks `GET /ownership` and finds it. GUI: `web/ownership.js`. Why: `docs/decisions/0013-owner-identity.md` |
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
 | `shadow.py` | Shadow mode: what Auto Optimise would stop with several settings, and when it was needed again (pure; it has no way to stop anything, and `Optimiser._sample_shadow` only feeds it) |
-| `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile, over days (table `cache_use`, schema v6), for the `kv_cache` advice only |
+| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json` |
+| `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile and launch configuration, over days (table `cache_use`, schema v8), for the `kv_cache` advice only |
+| `launchfingerprint.py` | `LaunchFingerprint`: which launches count as the same for what was measured of a server (pure). Of a proven vLLM command all but an allowlist of irrelevant options counts, of any other the whole launch |
 | `orchestrator/quickwatch.py`, `orchestrator/swapwatch.py` | Reads a busy vLLM server every 250 ms, for its peaks only; swap of the host and how fast it moves |
-| `probes/libnvml.py` | ctypes binding of `libnvidia-ml.so.1`, loaded once and kept (Linux); without it `probes/nvml.py` asks `nvidia-smi` |
+| `probes/libnvml.py` | ctypes binding of `libnvidia-ml.so.1` and, on Windows, `nvml.dll`, loaded once and kept; without it `probes/nvml.py` asks `nvidia-smi` |
 | `failedoutput.py` | What a container printed before a failed start: `<state_dir>/failed-starts/<profile>.log`, private, never in a log or an answer |
 | `buildinfo.py` | Commit of an installation from git (PEP 610), for `GET /about` |
 | `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `local` this computer's own daemon, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
@@ -76,7 +81,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
 | `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`/`require_workload_host`/`require_daemon_host`, file lock via `flock` or `msvcrt`, `geteuid`) → `PlatformUnsupportedError` |
 | `win32.py` | ctypes wrapper for kernel32 and ntdll (jobs, completion ports, processes, memory); loadable only on Windows, faked by `tests/windows_fakes.py` |
-| `probes/windows_{memory,gpu,jobs}.py` | Windows memory; registry + PDH VRAM (total, per process); job-scoped usage, reservation targets, boot id |
+| `probes/windows_{memory,gpu,jobs}.py` | Windows memory and commit limit; registry + PDH VRAM (total, per process), with NVML's reserved and free memory for NVIDIA cards; job-scoped usage, reservation targets, boot id |
 | `probes/windows_scope.py` | Which processes belong to a Job Object and whether all have ended: held handles, completion port, process list; containment and breach |
 | `drivers/windows_process.py` | Windows `process` driver: argv-only, suspended launch into a Job Object, Ctrl+Break then `TerminateJobObject` |
 | `envfile.py` | `serve --env-file`: fail-closed bearer-token file loading |
@@ -86,7 +91,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `service.py` | systemd unit / launchd plist / Windows task rendering, atomic install, start, stop, injectable `Runner` |
 | `windows_task.py`, `supervisor.py` | The Windows task (user scope, `schtasks`), and the loop it starts: runs `serve` again whenever it ends, writes `ballastd.log`. Why: `docs/decisions/0009-supervision-and-sign-in.md` |
 | `mcp/clientconfig.py` | `ballast mcp config` snippets (token via env var reference only) |
-| `reservation.py` | `Reservation` model (TTL, owner, boot) for memory held outside a workload; optional attribution target (cgroup or PID); ledger `ReservationEntry` + store table `reservations` (schema v4) |
+| `reservation.py` | `Reservation` model (TTL, owner, boot) for memory held outside a workload; optional attribution target (cgroup or PID); ledger `ReservationEntry` + store table `reservations` (schema v7 adds `identity`) |
 | `orchestrator/attribution.py` | Resolves reservation targets on the host and keeps them disjoint from workload scopes and each other |
 | `probes/usage.py` | `SharedGpuUsage`: NVML per-process memory of unified-memory GPUs, used by sweeps, reservations and `calibrate`; `AmdGpuUsage`: VRAM/GTT per process on AMD GPUs, used by sweeps and reservations |
 | `probes/drm_fdinfo.py`, `probes/amd_smi.py` | amdgpu clients from `/proc/<pid>/fdinfo`; `amd-smi process\|list --json` fallback (fixture-verified only, no real AMD hardware yet) |
@@ -94,7 +99,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `transientscope.py` | `systemd-run --user --scope` for `ballast reserve -- CMD` |
 | `readiness.py` | `[workloads.readiness]` probes (loopback HTTP GET / TCP connect, validated at load); STARTING -> RUNNING only once it passes |
 | `__init__.py` | `__version__`, the only place the version is set (`pyproject.toml` reads it; `X.Y.Z.devN` between releases; the plugin manifests must equal it, as `X.Y.Z-dev.N`) |
-| `../../packages/coord` | `ballastd-coord` (`bcoord`): a separate, optional package with its own version, tests and `scripts/smoke.sh`; neither imports the other. Why: `docs/decisions/0011-coord-add-on.md` |
+| `../../packages/coord` | `ballastd-coord` (`bcoord`): a separate, optional package with its own version, tests and `scripts/smoke.sh`; neither imports the other. `jobs.py` (records of submitted jobs), `supervisor.py` (one process and a watchdog for each), `notify.py`. Why: `docs/decisions/0011-coord-add-on.md` |
 | `audit.py` | `ballastd.audit` INFO decision log: one `event=... key=value` line per admission/eviction/lease/reservation/workload transition/drain |
 | `clientconf.py` | Client endpoint/token resolution: flags → `BALLAST_*` env → role token env → `~/.config/ballastd/ballastd.{toml,env}` → default |
 
@@ -132,9 +137,21 @@ All must pass with zero warnings before committing. Verification runbook:
 - Gates use only `headroom = observed_headroom - reservation_debt`. An attributed and
   measured reservation owes `max(0, bytes - usage)`, any other its full size.
   `observed_headroom` ignores reservations and is telemetry only.
+- `identity` is a claim of the caller: validated, stored, shown and audited, never a key and never part of a decision about memory (only
+  `[ownership] required` asks that it is there). It is not `target`. Clients find it, never the daemon: a shared MCP endpoint does not read its own
+  environment (`RemoteBackend(environ=None)`). Of a command only `program_name` is sent, never a path or an argument. Clients ask
+  `GET /ownership` first and send no `identity` to a daemon without it.
+- A refused target leaves the reservation held in full, with the reason (`Orchestrator.attribution_problem`).
+- `bcoord` never stores the arguments, environment, hooks or webhook address of a submitted job, and never starts a job again. Whoever ends one
+  spares `bcoord run` and `ballast reserve` around the command (`jobs.targets`), so the memory is given back.
+- Commit limit (Windows; `None` elsewhere): VRAM is charged against RAM + page file too. While it is enforced, every gate and
+  plan also needs `available - all workload debt - all reservation debt >= floor + the whole charge` over all pools. It is no
+  pool, has no release credit, and can only refuse more. It comes from `K32GetPerformanceInfo`: the figures of
+  `GlobalMemoryStatusEx` are also limited by the job of the calling process. Its floor and switch are settings, never constants.
 - A reservation target is set at most once, belongs to this boot, is one instance (cgroup
   inode, or PID + start time; confirmed after every measurement), and never overlaps a
-  workload scope or another target. That is checked in the same synchronous step that
+  workload scope or another target in the same pool (pools are separate memory, so one PID may have a
+  reservation in each). That is checked in the same synchronous step that
   records it (`_check_claim`, symmetric) and on every sweep; an overlapping, replaced,
   unreadable or implausible one is held in full and cannot fail a sweep.
 - A reservation with `wait_s` waits on the ledger only (`_wait_for_room`), never by sweeps of its own; it sweeps
@@ -162,6 +179,9 @@ All must pass with zero warnings before committing. Verification runbook:
   change means back to the configuration. With `stops_per_pass` above 1, the next stop begins only after the last release was verified and a
   fresh sweep still shows too little room. The mode is no setting: it is never saved, and no MCP tool changes it.
 - What vLLM demands at its start (`Orchestrator.startup_warning`) is a warning in the plan and in a failed start, never a refusal: not every version checks it.
+- Persisted figures of a model server are stored and read only with the `LaunchFingerprint` of the launch they were read
+  under, taken at admission, never from today's configuration. An unknown one means no reuse. The digest is never logged or
+  part of an answer. No measurement changes a declared charge.
 - Figures for people (`GET /activity`, `GET /workloads/{id}`, `Orchestrator.history`, `endings`, `depends_on`/`dependants`) never enter a decision (the
   use of a workload is read separately, in the background, for `optimise` only). What was
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a
@@ -349,7 +369,9 @@ All must pass with zero warnings before committing. Verification runbook:
   only if its job was empty and every member had ended *before* the list was taken. Memory is
   credited back only when the scope is empty or gone. Boot ids include the hashed
   `MachineGuid`; without one there is no boot id. A LUID belongs to one card only, and GPU indices
-  count inactive cards too, so no card takes another one's number. Per-process VRAM is PDH `Local Usage`, else `Dedicated Usage`; a card
+  count inactive cards too, so no card takes another one's number; only the names `gpuN` of `init` follow NVML's order, without
+  integrated GPUs, which the probe still reports for configurations that name them. `init` gives a pool the full size of its card:
+  what the driver reserves changes with the load and is taken off what is available. Per-process VRAM is PDH `Local Usage`, else `Dedicated Usage`; a card
   whose figures cannot be told apart fails the sweep instead of reading as 0 (only `init` and
   `doctor` show it as 0, with a warning). Never use `Win32_VideoController.AdapterRAM` (4 GiB cap).
 
@@ -362,7 +384,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /environments` · `GET /fleet/suggestions` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
 `POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` · `POST /links/targets/{fingerprint}/share-back` · `DELETE /links/machines/{fingerprint}` ·
 `POST /links/preferences` · `POST /links/introductions` · `POST /links/proposals/{id}/approve`, `/refuse` ·
-`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET /optimise/shadow` · `GET|POST /optimise/settings` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
+`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET /optimise/shadow` · `GET|POST /ownership` · `GET|POST /optimise/settings` · `GET|POST /settings/advanced` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools
@@ -375,13 +397,17 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | `release_lease` | mutate | `lease_id`, `owner` |
 | `doctor` | read | none |
 | `list_reservations` | read | none |
-| `reserve_memory` | mutate | `bytes` xor `size`, `owner`, `pool?`, `ttl_s?`, `label?`, `evict?`, `cgroup?` or `pid?`, `boot_id?`, `wait_s?` (0 to 60) |
+| `reserve_memory` | mutate | `bytes` xor `size`, `owner`, `pool?`, `ttl_s?`, `label?`, `evict?`, `cgroup?` or `pid?`, `boot_id?`, `pid_start?`, `identity?`, `wait_s?` (0 to 60) |
 | `renew_reservation` | mutate | `reservation_id`, `owner`, `ttl_s?` |
 | `release_reservation` | mutate | `reservation_id`, `owner` |
 | `drain` | mutate | `close?` |
 | `get_auto_optimise_settings` | read | none |
 | `get_shadow_report` | read | none |
+| `get_ownership_settings` | read | none |
+| `set_ownership_settings` | mutate | any setting of `[ownership]` (`null` = back to the configuration) |
 | `set_auto_optimise_settings` | mutate | any setting of `[auto_optimise]` (`null` = back to the configuration) |
+| `get_advanced_settings` | read | none |
+| `set_advanced_settings` | mutate | any setting of `[advanced]` (`null` = back to the configuration) |
 
 Plugins (`plugins/claude-code`, `plugins/chatgpt`; install: `docs/PLUGINS.md`) wrap this server.
 Their versions follow `ballastd.__version__`; the JSON tool calls in each `SKILL.md` are validated
