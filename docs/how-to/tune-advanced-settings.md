@@ -131,8 +131,10 @@ On Windows, VRAM allocations also consume system commit space (RAM + page files)
 `commit_floor_bytes` of commit headroom across all pools. On Linux and macOS these settings
 are stored and validated normally but have no effect at admission time.
 
-> **Surface note:** `[advanced]` is currently exposed on CLI, `ballastd.toml`, HTTP API, and
-> MCP. It does not yet have a Web UI panel.
+### Via Web UI
+
+Open **Settings** (the gear) and go to **Advanced**. The bar shows how full the commit limit is.
+Change the switch or the size in GiB and click **Save**.
 
 ### Via CLI
 
