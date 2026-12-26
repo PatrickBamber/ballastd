@@ -7,6 +7,7 @@ Stdlib only. Exits 0 if clean, 1 if any finding is detected, 2 on usage/git erro
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import ipaddress
 import re
@@ -52,7 +53,8 @@ _PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "windows_user_path",
         re.compile(
-            r"(?i)(?<!\w)[a-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+[^\s\\/\"'<>|:*?]"
+            r"(?i)(?<!\w)(?:[a-z]:|/mnt/[a-z]|(?<!:)[\\/]{2,}[^\\/\s]+(?:[\\/]+[^\\/\s]+)+)"
+            r"[\\/]+(?:Users|Documents and Settings)[\\/]+[^\s\\/\"'<>|:*?]"
         ),
     ),
 )
@@ -154,6 +156,53 @@ def _check_ipv4(line: str, path: str, lineno: int) -> list[Finding]:
     return findings
 
 
+def _ip_findings(line: str, path: str, lineno: int) -> list[Finding]:
+    findings = _check_ipv4(line, path, lineno)
+    for match in _IPV6_RE.finditer(line):
+        try:
+            candidate = match[0]
+            if not candidate.endswith("::"):
+                candidate = candidate.removesuffix(":")
+            address = ipaddress.IPv6Address(candidate)
+        except ValueError:
+            continue
+        if address.is_link_local or address.packed[0] in (252, 253):
+            findings.append(Finding(path, lineno, "private_ipv6", "local IPv6 address"))
+    return findings
+
+
+def _literal_value(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _literal_value(node.left)
+        right = _literal_value(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _literal_ips(text: str, path: str) -> list[Finding]:
+    """Python folds implicit concatenations while parsing. Never execute source."""
+    if not ("'" in text or '"' in text) or not ("." in text or ":" in text):
+        return []
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+    findings = []
+    pending: list[ast.AST] = [tree]
+    while pending:
+        node: ast.AST = pending.pop()
+        if isinstance(node, (ast.BinOp, ast.Constant)):
+            value = _literal_value(node)
+            if value is not None:
+                findings.extend(_ip_findings(value, path, node.lineno))
+                continue
+        pending.extend(ast.iter_child_nodes(node))
+    return findings
+
+
 def scan_text(
     text: str,
     path: str = "<memory>",
@@ -167,22 +216,13 @@ def scan_text(
         for rule, pattern in _PATH_PATTERNS:
             if pattern.search(line):
                 findings.append(Finding(path, lineno, rule, "disallowed local user path"))
-        findings.extend(_check_ipv4(line, path, lineno))
-        for match in _IPV6_RE.finditer(line):
-            try:
-                candidate = match[0]
-                if not candidate.endswith("::"):
-                    candidate = candidate.removesuffix(":")
-                address = ipaddress.IPv6Address(candidate)
-            except ValueError:
-                continue
-            if address.is_link_local or address.packed[0] in (252, 253):
-                findings.append(Finding(path, lineno, "private_ipv6", "local IPv6 address"))
+        findings.extend(_ip_findings(line, path, lineno))
         for rule, pattern in _SECRET_PATTERNS:
             if pattern.search(line):
                 findings.append(Finding(path, lineno, rule, "potential secret or credential"))
         findings.extend(_check_blocked_terms(line, path, lineno, blocked_hashes, substring_lengths))
-    return findings
+    findings.extend(_literal_ips(text, path))
+    return list(dict.fromkeys(findings))
 
 
 def _is_binary(raw: bytes) -> bool:
@@ -276,10 +316,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional explicit file paths to scan (defaults to git-tracked files).",
     )
     parser.add_argument("--base", help="Check base..HEAD identities (default: all history)")
+    parser.add_argument("--root", type=Path, help="Git checkout to inspect")
     args = parser.parse_args(argv)
     if args.paths and args.base:
         parser.error("--base requires a repository scan")
-    repo_root = Path(__file__).resolve().parent.parent
+    repo_root = args.root.resolve() if args.root else Path(__file__).resolve().parent.parent
     try:
         if args.paths:
             findings = scan_paths(args.paths)

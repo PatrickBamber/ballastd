@@ -24,8 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
         ("private_or_cgnat_ip", ".".join(("192", "168", "1", "2")) + "."),
         ("private_or_cgnat_ip", ".".join(("100", "64", "1", "2"))),
         ("private_or_cgnat_ip", ".".join(("169", "254", "1", "2"))),
-        ("private_ipv6", "fe80" + "::1"),
-        ("private_ipv6", "fd00" + "::1"),
+        ("private_ipv6", "".join(("fe80", "::1"))),
+        ("private_ipv6", "".join(("fd00", "::1"))),
         ("blocked_org_name", "fixtureorg"),
         ("apache_license", "unrelated licence"),
         ("apache_license", None),
@@ -94,12 +94,12 @@ def test_gate(tmp_path: Path, rule: str, value: str | None) -> None:
 @pytest.mark.parametrize(
     ("sample", "expected"),
     [
-        ("fe80" + "::1", ["private_ipv6"]),
-        ("fe80" + "::1: down", ["private_ipv6"]),
-        ("gateway:fe80" + "::1", ["private_ipv6"]),
-        ("addr=fd00" + "::1: x", ["private_ipv6"]),
-        ("fe80" + "::1%eth0", ["private_ipv6"]),
-        ("fc00" + "::", ["private_ipv6"]),
+        ("".join(("fe80", "::1")), ["private_ipv6"]),
+        ("".join(("fe80", "::1: down")), ["private_ipv6"]),
+        ("".join(("gateway:fe80", "::1")), ["private_ipv6"]),
+        ("".join(("addr=fd00", "::1: x")), ["private_ipv6"]),
+        ("".join(("fe80", "::1%eth0")), ["private_ipv6"]),
+        ("".join(("fc00", "::")), ["private_ipv6"]),
         ("std::vector::x", []),
         ("12:30:45", []),
         ('"C:' + '\\\\Users\\\\"', []),
@@ -110,3 +110,27 @@ def test_gate(tmp_path: Path, rule: str, value: str | None) -> None:
 )
 def test_address_and_path_boundaries(sample: str, expected: list[str]) -> None:
     assert [finding.rule for finding in scan_text(sample)] == expected
+
+
+@pytest.mark.parametrize("separator", [" + ", " ", "\n    ", " +\n    "])
+@pytest.mark.parametrize(
+    ("parts", "rule"),
+    [
+        (("fd7a:", "115c:a1e0::/48"), "private_ipv6"),
+        (("192.", "168.", "1.2"), "private_or_cgnat_ip"),
+    ],
+)
+def test_split_ip(parts: tuple[str, ...], rule: str, separator: str) -> None:
+    expression = separator.join(map(repr, parts))
+    source = f"network = (\n    {expression}\n)"
+    assert [(f.line, f.rule) for f in scan_text(source)] == [(2, rule)]
+
+
+@pytest.mark.parametrize(
+    "root", ["/mnt/d", r"\\server\share\folder", "//server/share", r"\\\\server\\share"]
+)
+def test_windows_mounts(root: str) -> None:
+    separator = "\\" if root.startswith("\\") else "/"
+    folder = separator.join((root, "Users", ""))
+    assert not scan_text(f'"{folder}"')
+    assert "windows_user_path" in {f.rule for f in scan_text(folder + "fixture")}

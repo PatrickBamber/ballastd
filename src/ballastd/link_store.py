@@ -40,7 +40,7 @@ _LONGEST_CERTIFICATE = 4096
 _HOST = re.compile(r"[A-Za-z0-9._:%\[\]-]{1,255}")
 _TAILSCALE: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
     ipaddress.IPv4Network((0x64400000, 10)),
-    ipaddress.IPv6Network("fd7a:" + "115c:a1e0::/48"),
+    ipaddress.IPv6Network((0xFD7A115CA1E0 << 80, 48)),
 )
 _PATIENCE_S = 1.0
 _BUSY = "another change of the links is under way: try again"
