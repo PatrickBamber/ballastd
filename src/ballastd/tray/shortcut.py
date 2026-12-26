@@ -26,7 +26,7 @@ from xml.parsers.expat import ExpatError
 
 from ballastd import hostos
 from ballastd.service import ServiceError, write_atomic
-from ballastd.tray.autostart import DesktopEntry, tray_command
+from ballastd.tray.autostart import UNSEEN, DesktopEntry, tray_command
 
 __all__ = ["AppBundle", "MenuEntry", "Shortcut", "StartMenu", "menu_command", "shortcut"]
 
@@ -53,7 +53,7 @@ class Shortcut(Protocol):
 
 
 def menu_command() -> tuple[str, ...]:
-    return (*tray_command(), "--from-menu")
+    return (*tray_command(), UNSEEN)
 
 
 def _icon() -> Path:

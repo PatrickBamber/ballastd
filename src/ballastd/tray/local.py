@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -24,9 +25,17 @@ from ballastd.tray.model import LinkRequest, Local
 from ballastd.tray.session import ActionFailed, Session, session_for
 from ballastd.tray.view import AnswerLink
 
-__all__ = ["LocalDaemon", "find_local"]
+__all__ = [
+    "FOREIGN_SERVICE",
+    "LocalDaemon",
+    "find_local",
+    "installed_service",
+    "is_there",
+    "service_is_there",
+]
 
 _TIMEOUT_S = 5.0
+FOREIGN_SERVICE = "Its service was not made by ballast, so the tray leaves it alone"
 _START_FAILED = "ballastd could not be started here. `ballast service status` says more"
 
 
@@ -54,13 +63,14 @@ def _place(session: Session) -> tuple[str, str | None]:
 class LocalDaemon:
     session: Session
     installed: tuple[service.Platform, service.ServicePaths] | None = field(compare=False)
+    problem: str | None = None
 
     def look(self, watched: Session | None) -> Local:
         """``watched``: the session whose figures the tray shows, perhaps of the same daemon."""
         try:
             self.session.reader.without_token().call("GET", "/health", timeout=_TIMEOUT_S)
         except DaemonUnreachable:
-            return Local(running=False, startable=self.installed is not None)
+            return Local(running=False, startable=self.installed is not None, problem=self.problem)
         except ApiError:
             return Local(running=False, startable=False)
         same = watched is not None and _place(watched) == _place(self.session)
@@ -110,17 +120,36 @@ class LocalDaemon:
 def find_local() -> LocalDaemon | None:
     """``None`` if this user has set up no daemon here. ``ValueError`` if it cannot be used."""
     directory = user_config_dir()
-    if not (directory / CONFIG_FILENAME).is_file():
+    if not os.path.isfile(directory / CONFIG_FILENAME):  # noqa: PTH113
         return None
     environ = without_other_daemon(os.environ, lambda _: None)
     reads, changes = (
         resolve_connection(role, environ=environ, config_dir=directory)
         for role in ("read", "mutate")
     )
-    return LocalDaemon(session_for(reads, changes, timeout=30.0), _installed())
+    installed = installed_service()
+    foreign = installed is None and service_is_there()
+    session = session_for(reads, changes, timeout=30.0)
+    return LocalDaemon(session, installed, FOREIGN_SERVICE if foreign else None)
 
 
-def _installed() -> tuple[service.Platform, service.ServicePaths] | None:
+def is_there(path: Path) -> bool:
+    """Also a broken link, and whatever cannot be looked at."""
+    try:
+        return os.path.lexists(path)
+    except OSError:
+        return True
+
+
+def service_is_there() -> bool:
+    """A service of this user, whoever made it and wherever its configuration is."""
+    try:
+        return is_there(service.service_paths(service.resolve_platform("auto"), "user").unit)
+    except service.ServiceError:
+        return False
+
+
+def installed_service() -> tuple[service.Platform, service.ServicePaths] | None:
     try:
         platform = service.resolve_platform("auto")
         paths = service.service_paths(platform, "user")

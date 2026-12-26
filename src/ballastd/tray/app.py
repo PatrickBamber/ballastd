@@ -13,7 +13,7 @@ from ballastd.client import ApiError, DaemonUnreachable
 from ballastd.tray.local import LocalDaemon
 from ballastd.tray.model import Health, Local, Offline, Snapshot
 from ballastd.tray.session import ActionFailed, Session
-from ballastd.tray.setup import NewComputer
+from ballastd.tray.setup import Blocked, NewComputer
 from ballastd.tray.view import (
     Action,
     AnswerLink,
@@ -33,7 +33,7 @@ __all__ = ["Desktop", "TrayApp"]
 
 log = logging.getLogger("ballastd.tray")
 
-Here = LocalDaemon | NewComputer
+Here = LocalDaemon | NewComputer | Blocked
 
 _NOTE_S = 60.0
 _CLAIM_S = 120.0

@@ -43,7 +43,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Malformed input found by the new fuzz tests ends in a clear error: very deep JSON or TOML, bytes that are not UTF-8 on the stdio MCP server, lone
   surrogates in an MCP request, `--wait nan`, huge numbers and timeouts, and a daemon URL with spaces or control characters. A URL such as
   `http://[::1]` without a port now reaches that host, and `bcoord` reads large sizes exactly.
-- **A tray that could not start from a login entry or a menu said nothing.** It now shows the reason in a dialog.
+- **A tray that could not start from a login entry or a menu said nothing.** It now shows the reason in a dialog. For a login entry that an
+  older version made, run `ballast tray autostart enable` again; until then it works as before.
+- On Linux, `ballast tray autostart enable` made an entry for a tray that cannot start without PyGObject. It now says what to install, as the tray does.
 - A second `ballast tray` for the same daemon showed the same icon twice. It now says that one is running, and ends.
 - The dashboard let you save a variable name that can hold a secret under the owners of reservations, and only the daemon refused it.
 - **An integrated Intel GPU took `gpu0` on Windows laptops,** and the NVIDIA card became `gpu1`. `ballast init` now names NVIDIA cards

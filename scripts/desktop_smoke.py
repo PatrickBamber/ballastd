@@ -126,10 +126,30 @@ def end(pid: int, environ: Mapping[str, str]) -> None:
         os.kill(pid, 9)
 
 
+def with_backend(ballast: Path, home: Path, environ: dict[str, str]) -> dict[str, str]:
+    """A new environment never sees the system's PyGObject. Without it no entry is made; what
+    is made with it is then checked with a module that stands in for it."""
+    environ = {**environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""}
+    for command in ("tray shortcut install", "tray autostart enable"):
+        said = run([ballast, *command.split()], environ)
+        check(
+            said.returncode == 2 and "no tray support" in said.stderr,
+            f"without the system packages `ballast {command}` says what the tray needs",
+        )
+    check(not [*home.rglob("*.desktop")], "and makes no entry")
+    stand_in = home / "stand-in"
+    stand_in.mkdir()
+    (stand_in / "gi.py").write_text("def require_version(name, version): pass\n", "utf-8")
+    return {**environ, "PYTHONPATH": str(stand_in)}
+
+
 def shortcut(ballast: Path, home: Path) -> None:
     environ = isolated(home)
     home.mkdir()
-    made = json.loads(must([ballast, "tray", "shortcut", "install", "--json"], environ))
+    install: list[str | Path] = [ballast, "tray", "shortcut", "install", "--json"]
+    if not (WINDOWS or MAC):
+        environ = with_backend(ballast, home, environ)
+    made = json.loads(must(install, environ))
     location = Path(made["location"])
     check(made["enabled"] and made["program_found"], "the shortcut starts a program that is there")
     check(location.is_relative_to(home), "it is in the folder of this user")
@@ -146,7 +166,7 @@ def shortcut(ballast: Path, home: Path) -> None:
             )
         finally:
             end(pid, environ)
-    elif not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+    else:
         said = run([ballast, "tray"], environ)
         check(
             said.returncode == 2 and "no tray support" in said.stderr,
@@ -169,6 +189,9 @@ def first_run(python: Path, ballast: Path) -> None:
     must([ballast, "tray", "autostart", "enable"], environ)
     on = json.loads(must([ballast, "tray", "autostart", "status", "--json"], environ))
     check(on["enabled"] and on["program_found"], "the tray would start at the next login")
+    if MAC:
+        entry = Path(on["location"]).read_bytes()
+        check(b"--from-menu" in entry, "and would show why if it could not")
     must([ballast, "tray", "autostart", "disable"], environ)
     off = json.loads(must([ballast, "tray", "autostart", "status", "--json"], environ))
     check(not off["enabled"], "and no more after it was disabled")
