@@ -47,6 +47,15 @@
   min-height: 2.75rem;
 }
 
+@media (pointer: coarse) {
+  #advanced-form label {
+    display: inline-flex;
+    align-items: center;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+}
+
 @media (max-width: 40rem) {
   .advanced-facts {
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 9rem), 1fr));
