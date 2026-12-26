@@ -47,6 +47,7 @@ MIB = 2**20
 STRESS_STEPS = 3
 STRESS_API = 6
 STRESS_MCP = 4
+STRESS_CREATED = {"api reserve": 201, "lease": 201}
 IDLE_CONNECTIONS = 700
 RESET_ROUNDS = 3
 RESETS_PER_ROUND = 200
@@ -378,11 +379,12 @@ def _kill_pid_fallback(pid: int) -> None:
             os.kill(pid, 9)
 
 
-def test_process_tree_teardown_on_lease_release(tmp_path: Path) -> None:
-    """Releasing a lease tears down the workload: on Windows the whole process tree.
+def test_workload_teardown_on_lease_release(tmp_path: Path) -> None:
+    """Releasing a lease stops the workload: its whole tree on Windows, its root with ``demo``.
 
-    On Linux this uses the ``demo`` driver, which by design stops only the process it started, so
-    only the root is checked. The whole tree on Linux is the subject of
+    The ``demo`` driver of the Linux run has no containment. It stops only the process it started
+    and leaves the descendants running, which this test pins down. That the ``process`` driver
+    ends the whole tree on Linux is shown by
     :func:`test_linux_cgroup_process_tree_teardown_if_writable`.
     """
     _skip_if_packaged_windows_python()
@@ -434,6 +436,10 @@ def test_process_tree_teardown_on_lease_release(tmp_path: Path) -> None:
                 timeout=20.0,
                 what=f"demo driver teardown of root ({pids['root']})",
             )
+            for role in ("child", "grandchild"):
+                assert _pid_alive(pids[role]), (
+                    f"the demo driver has no containment, yet {role} ended"
+                )
 
         status = api.call("GET", "/status")
         assert status["pools"][0]["debt_bytes"] == 0
@@ -448,8 +454,9 @@ def test_linux_cgroup_process_tree_teardown_if_writable(tmp_path: Path) -> None:
     """A real daemon with the ``process`` driver tears down a whole tree through its cgroup.
 
     Needs a writable cgroup v2 whose memory controller can be delegated, so an ordinary user or
-    container skips it. ``scripts/run_e2e_suite.py --mode docker`` runs it in a container that
-    has one, with ``BALLASTD_E2E_NEEDS_CGROUP=1``, which turns the skip into a failure.
+    container skips it. ``scripts/run_e2e_suite.py --mode cgroup``, also a job of the CI, runs it
+    in a container that has one, with ``BALLASTD_E2E_NEEDS_CGROUP=1``, which
+    turns the skip into a failure.
     """
     required = os.environ.get("BALLASTD_E2E_NEEDS_CGROUP") == "1"
     if not ON_LINUX:
@@ -813,8 +820,8 @@ class StressLog:
     errors: list[str] = field(default_factory=list)
 
     def response(self, kind: str, status: int, data: Any) -> bool:
-        """Count a response and say whether it was a success."""
-        if 200 <= status < 300:
+        """Count a response, and say whether it has the documented status of a success."""
+        if status == STRESS_CREATED.get(kind, 200):
             self.done[kind] += 1
             return True
         self.errors.append(f"{kind}: {status} {data!r}")
