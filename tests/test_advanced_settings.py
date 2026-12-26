@@ -57,10 +57,6 @@ def daemon(
 
 
 def test_defaults_and_ranges() -> None:
-    assert AdvancedSettings().model_dump() == {
-        "commit_guard": True,
-        "commit_floor_bytes": GIB,
-    }
     assert {n: s.default for n, s in SETTINGS.items()} == AdvancedSettings().model_dump()
     for bad in (
         {"commit_floor_bytes": -1},
@@ -186,7 +182,7 @@ def test_the_cli_takes_sizes_and_switches(monkeypatch: pytest.MonkeyPatch) -> No
     assert ballast("set", "commit_guard=maybe")[0] == 2
     assert ballast("set", "colour=1")[0] == 2
     assert ballast("reset", "--all")[0] == 0
-    assert sent[-1][2] == {"commit_guard": None, "commit_floor_bytes": None}
+    assert sent[-1][2] == dict.fromkeys(SETTINGS)
     assert ballast("reset")[0] == 2
 
 

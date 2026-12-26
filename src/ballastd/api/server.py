@@ -539,6 +539,7 @@ def create_app(
     auth = replace(settings.auth, sessions=signins)
     if links:
         runtime.on_shutdown.append(links.begin_shutdown)
+        runtime.listener = lambda: links.listening
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:

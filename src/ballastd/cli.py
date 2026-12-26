@@ -593,22 +593,91 @@ def _human_status(data: dict[str, Any]) -> str:
     reservations = data.get("reservations") or []
     lines.append(f"reservations: {len(reservations)}{_coverage_text(data)}")
     lines += [f"  {_reservation_line(r)}" for r in reservations]
-    psi = data["psi"]
-    if psi["enabled"]:
+    lines += _pressure_lines(data)
+    if (sweep := _sweep_line(data)) is not None:
+        lines.append(sweep)
+    if data.get("inconsistent"):
+        lines.append(f"INCONSISTENT: {data['inconsistent']}")
+    return "\n".join(lines)
+
+
+def _pressure_lines(data: dict[str, Any]) -> list[str]:
+    """What stops new work on this host, and what does not work now."""
+    lines, psi = [], data["psi"]
+    if guard := data.get("pressure_guard"):
+        lines += _guard_lines(guard)
+    elif psi["enabled"]:
         lines.append(
             f"psi: some.avg10={psi['some_avg10']} full.avg10={psi['full_avg10']} "
             f"thrashing={psi['thrashing']}"
             + ("" if psi.get("some_limit") is None else f" starts_stop_at={psi['some_limit']}")
         )
     else:
-        lines.append("psi: guard disabled")
+        lines.append(_no_guard_line(data))
+    if listener := data.get("link_listener"):
+        lines.append(_listener_line(listener))
+    if problem := data.get("telemetry_problem"):
+        lines.append(f"crash log: cannot be written ({problem})")
     if (pressure := psi.get("level")) is not None:
         lines.append(f"memory pressure: {pressure} ({psi['available_percent']}% available)")
-    if (sweep := _sweep_line(data)) is not None:
-        lines.append(sweep)
-    if data.get("inconsistent"):
-        lines.append(f"INCONSISTENT: {data['inconsistent']}")
-    return "\n".join(lines)
+    return lines
+
+
+def _guard_figure(value: float | None, unit: str) -> str:
+    if value is None:
+        return "-"
+    match unit:
+        case "bytes":
+            return _gib(int(value))
+        case "bytes_per_s":
+            return f"{value / 2**20:.1f} MiB/s"
+        case "percent":
+            return f"{value:.1f}%"
+        case _:
+            return f"{value:g}"
+
+
+def _guard_lines(guard: dict[str, Any]) -> list[str]:
+    """What the macOS guard looks at now, with the limits in force."""
+    if not guard["enforced"]:
+        first = "pressure guard: macOS, off (`ballast advanced set macos_guard=on`)"
+    elif guard["refusing"]:
+        first = f"pressure guard: macOS, REFUSING new work: {guard['reason']}"
+    else:
+        first = "pressure guard: macOS, on"
+    lines = [first]
+    for each in guard["signals"]:
+        now = (
+            (each["detail"] or "-")
+            if each["unit"] == "level"
+            else _guard_figure(each["value"], each["unit"])
+        )
+        limit = each["limit"]
+        side = "refuses below" if each["name"] == "disk" else "refuses from"
+        held = "" if limit is None else f", {side} {_guard_figure(limit, each['unit'])}"
+        lines.append(f"  {each['label'].rstrip(',')}: {now}{held} [{each['state']}]")
+    for each in guard["heavy_programs"]:
+        size = _gib(each["rss_bytes"])
+        lines.append(f"    {each['name']}: up to {size} in {each['processes']} process(es)")
+    return lines
+
+
+def _no_guard_line(data: dict[str, Any]) -> str:
+    if commit := data.get("commit"):
+        how = "on" if commit["enforced"] else "off (`ballast advanced set commit_guard=on`)"
+        return f"pressure guard: commit limit of Windows, {how}"
+    return "pressure guard: PSI (Linux), off or not available for this driver"
+
+
+def _listener_line(listener: dict[str, Any]) -> str:
+    why = (listener.get("reason") or "failed").replace("_", " ")
+    code = listener.get("errno_name") or listener.get("errno")
+    again = f", tried {listener['tries']} times, trying again"
+    return (
+        f"links: no other machine can connect here: {why}"
+        + ("" if code is None else f" ({code})")
+        + (again if listener["state"] == "retrying" else "")
+    )
 
 
 def _evicted_line(ending: dict[str, Any]) -> str:
@@ -780,7 +849,7 @@ def plan(client: BallastClient, workload: str, as_json: bool) -> None:
         if data.get("startup_warning"):
             lines.append(f"  warning: {data['startup_warning']}")
         if data.get("thrashing"):
-            lines.append(f"  thrash guard would refuse: {data.get('thrash_reason')}")
+            lines.append(f"  the memory guard would refuse: {data.get('thrash_reason')}")
         return "\n".join(lines)
 
     _emit(as_json, data, human)
@@ -880,11 +949,20 @@ def optimise(
 
 @main.group()
 def advanced() -> None:
-    """Advanced settings: the guard for the commit limit of Windows.
+    """Advanced settings: when admissions stop although there is room, and the crash log.
+
+    commit_* is the commit limit of Windows. macos_* and heavy_* are the limits of the guard on
+    macOS. telemetry_* is the crash log. A limit of 0 turns its check off.
 
     Changes apply at once and stay after a restart. They count more than [advanced]
     in ballastd.toml.
     """
+
+
+def _setting_text(value: float, unit: str) -> str:
+    if unit == "bytes":
+        return _gib(int(value)) if value >= 2**30 or not value else f"{value / 2**20:g}MiB"
+    return f"{value:g}" + {"percent": "%", "seconds": "s"}.get(unit, "")
 
 
 def _human_advanced(found: dict[str, Any]) -> str:
@@ -894,9 +972,11 @@ def _human_advanced(found: dict[str, Any]) -> str:
         if each["unit"] == "switch":
             value, allowed = "on" if each["value"] else "off", "on or off"
         else:
-            value = _gib(each["value"])
-            allowed = f"{_gib(each['minimum'])} to {_gib(each['maximum'])}"
-        lines.append(f"  {each['name']:<24} {value:>10}  {allowed}, {came[each['source']]}")
+            value, low, high = (
+                _setting_text(each[key], each["unit"]) for key in ("value", "minimum", "maximum")
+            )
+            allowed = f"{low} to {high}"
+        lines.append(f"  {each['name']:<30} {value:>10}  {allowed}, {came[each['source']]}")
     return "\n".join(lines)
 
 
@@ -926,6 +1006,11 @@ def _setting_value(name: str, text: str) -> object:
     each = ADVANCED_SETTINGS.get(name)
     if each is not None and each.unit == "switch":
         return {"on": True, "true": True, "off": False, "false": False}.get(text.lower(), text)
+    if each is not None and each.unit in ("percent", "seconds", "count"):
+        try:
+            return int(text) if text.isdigit() else float(text)
+        except ValueError:
+            return text
     from ballastd.strict import parse_byte_quantity  # noqa: PLC0415
 
     try:

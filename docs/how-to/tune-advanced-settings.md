@@ -144,8 +144,18 @@ ballast advanced reset commit_guard
 ballast advanced reset --all
 ```
 
-`ballast advanced set` accepts `on`/`off`/`true`/`false` for `commit_guard`, and either raw
-integer bytes or IEC quantities (`2GiB`, `512MiB`) for `commit_floor_bytes`.
+`ballast advanced set` accepts `on`/`off`/`true`/`false` for a switch, raw integer bytes or IEC
+quantities (`2GiB`, `512MiB`) for a size, and a number for the rest.
+
+On a Mac, for example:
+
+```sh
+ballast advanced set macos_segments_percent=50 macos_vm_free_bytes=16GiB
+ballast advanced set heavy_watch=on                        # only shows other heavy programs
+ballast advanced set heavy_enforce=on heavy_max_processes=16   # also refuses new work
+ballast advanced set macos_refuse_at_warning=off           # refuse at 'critical' only
+ballast advanced set telemetry_log=off                     # no crash log
+```
 
 ### Via `ballastd.toml`
 

@@ -153,6 +153,7 @@ from ballastd.orchestrator.errors import (
     WorkloadBusy,
 )
 from ballastd.orchestrator.evictions import ENDED_BY_US, OPERATOR, Cause, Evicted, Evictions
+from ballastd.orchestrator.host_guard import AdmissionGuard
 from ballastd.orchestrator.planner import (
     EvictionPlan,
     VictimInfo,
@@ -160,7 +161,6 @@ from ballastd.orchestrator.planner import (
     plan_eviction,
     plan_reservation,
 )
-from ballastd.orchestrator.psi_guard import ThrashGuard
 from ballastd.orchestrator.swapwatch import SwapState, SwapWatch
 from ballastd.orchestrator.sweep import MemorySplit, SweepReading, SweepSource
 from ballastd.orchestrator.verify import ReleaseVerifier
@@ -456,7 +456,7 @@ class Orchestrator:
         specs: Iterable[WorkloadSpec],
         boot_id: str,
         policies: Mapping[str, WorkloadPolicy] | None = None,
-        guard: ThrashGuard | None = None,
+        guard: AdmissionGuard | None = None,
         readiness: ReadinessCheck | None = None,
         attributor: ReservationAttributor | None = None,
         config: OrchestratorConfig | None = None,

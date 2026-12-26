@@ -22,10 +22,12 @@ _TIMEOUT_S: Final = 10.0
 
 @dataclass(frozen=True, slots=True)
 class Memory:
-    """What is available, in bytes, if it is known, and why nothing may start now, if so."""
+    """What is available, in bytes, if it is known. A ``problem`` holds back every job that asks
+    for memory, also when ballastd has room. A ``notice`` says what could not be checked."""
 
     available: int | None = None
     problem: str | None = None
+    notice: str | None = None
 
 
 class Limiter(Protocol):

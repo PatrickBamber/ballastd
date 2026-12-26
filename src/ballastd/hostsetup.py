@@ -8,6 +8,7 @@ so ``init`` can never emit a file that ``config check`` would reject.
 from __future__ import annotations
 
 import math
+import sys
 import time
 import tomllib
 from collections.abc import Callable, Iterable
@@ -46,17 +47,21 @@ def _clamp(value: int, low: int, high: int) -> int:
     return max(low, min(high, value))
 
 
-def recommend_floor(pool: MemoryPool) -> int:
+def recommend_floor(pool: MemoryPool, system: str | None = None) -> int:
     """Conservative static safety floor: 5% of capacity within sane bounds.
 
     Host-visible pools (unified/RAM) keep 1-8 GiB for the OS, page cache and
     the daemon itself; VRAM pools keep 256 MiB-2 GiB for driver contexts.
-    Never more than a quarter of the pool. Rounded down to whole MiB.
+    On macOS (``system="darwin"``) a unified pool keeps at least 2 GiB: with less, a
+    small Mac runs its memory compressor full. Never more than a quarter of the pool.
+    Rounded down to whole MiB.
     """
     if pool.kind is PoolKind.VRAM:
         low, high = 256 * _MIB, 2 * _GIB
     else:
         low, high = 1 * _GIB, 8 * _GIB
+    if system == "darwin" and pool.kind is PoolKind.UNIFIED:
+        low = 2 * _GIB
     floor = _clamp(pool.capacity_bytes // 20, low, high)
     floor = min(floor, pool.capacity_bytes // 4)
     return (floor // _MIB) * _MIB
@@ -78,6 +83,7 @@ def render_config(
     driver: str = "process",
     cgroup_parent: str | None = None,
     header: Iterable[str] = (),
+    system: str | None = None,
 ) -> str:
     """Render a starter ``ballastd.toml`` for ``topology`` with recommended floors."""
     lines = [f"# {h}" for h in header]
@@ -110,7 +116,7 @@ def render_config(
         ]
     lines.append("")
     for pool in topology.pools:
-        floor = recommend_floor(pool)
+        floor = recommend_floor(pool, system)
         lines += [
             "[[topology.pools]]",
             f"id = {_toml_str(pool.id)}",
@@ -178,8 +184,9 @@ def detected_config(report: HardwareReport, **kwargs: Any) -> str:
     elif report.system == "darwin" and kwargs.get("driver") == "process":
         header[2:2] = [
             "Host: darwin. Each workload runs in its own process group: usage is the resident",
-            "memory of its largest process (ps), availability comes from vm_stat, and there is",
-            "no PSI guard.",
+            "memory of its largest process (ps), availability comes from vm_stat and sysctl.",
+            "macOS has no PSI: the macOS memory pressure guard holds new work back instead.",
+            "Its limits are in [advanced] (`ballast advanced show`).",
         ]
     elif report.system == "win32":
         header.insert(
@@ -193,7 +200,7 @@ def detected_config(report: HardwareReport, **kwargs: Any) -> str:
             f"Host: {report.system}. The ballastd daemon runs on Linux; use this file as a "
             "template for a Linux host (this host can act as a client via --url).",
         )
-    return render_config(report.topology, header=header, **kwargs)
+    return render_config(report.topology, header=header, system=report.system, **kwargs)
 
 
 # -- calibration -----------------------------------------------------------------------
@@ -269,6 +276,7 @@ def calibrate(
     shared_gpus: SharedGpuUsage | None = None,
     configured: Topology | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    system: str | None = None,
 ) -> Calibration:
     """Sample availability (and optionally a workload cgroup) and recommend values.
 
@@ -282,6 +290,7 @@ def calibrate(
     """
     if samples < 1 or not math.isfinite(interval_s) or interval_s < 0:
         raise ValueError("samples must be >= 1 and interval_s finite and >= 0")
+    system = sys.platform if system is None else system
     proc = LinuxUMAProbe()
     meminfo = meminfo or proc
     pressure = pressure or proc
@@ -323,7 +332,7 @@ def calibrate(
             # Never silently drop a pool from the recommendations.
             raise ProbeError(f"pool {pool.id}: no GPU matches {pool.device!r}")
         swing = max(seen) - min(seen)
-        recommended = max(recommend_floor(pool), _round_up_mib(2 * swing + 256 * _MIB))
+        recommended = max(recommend_floor(pool, system), _round_up_mib(2 * swing + 256 * _MIB))
         recommended = min(recommended, pool.capacity_bytes // 2)
         pools.append(
             PoolRecommendation(
