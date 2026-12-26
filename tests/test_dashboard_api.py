@@ -14,9 +14,11 @@ from ballastd.api.server import create_app
 from ballastd.config import DaemonConfig
 from ballastd.drivers.fake import FakeDriver
 from ballastd.errors import DriverError
+from ballastd.orchestrator.optimise import Optimiser
 from ballastd.store import StateStore, WorkloadRecord
 from ballastd.tray.model import Status
 from ballastd.tray.view import Evict, Stop, build_menu, confirmation
+from ballastd.usage import Idle, InUse, Use
 from ballastd.workload import LaunchSpec
 from tests.asgi import AsgiClient, running
 from tests.test_tray import actions, healthy
@@ -224,10 +226,16 @@ def test_status_names_the_active_dependants(tmp_path: Path) -> None:
     )
 
 
-def test_status_reads_each_workload_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("use", [InUse(0), Idle(0)])
+def test_status_reads_each_workload_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use: Use
+) -> None:
+    monkeypatch.setattr(Optimiser, "_use", lambda *_, **__: use)
+
     async def scenario(c: AsgiClient) -> None:
         started = [await start(c, name) for name in ("one", "two")]
         read: list[str] = []
+        state_name = "idle" if isinstance(use, Idle) else "in_use"
         asking = asyncio.current_task()
         original = StateStore.get_workload
 
@@ -240,7 +248,7 @@ def test_status_reads_each_workload_once(tmp_path: Path, monkeypatch: pytest.Mon
         shown = (await c.request("GET", "/status")).data
         assert sorted(read) == sorted(wid for wid, _ in started)
         assert {lease["state"] for lease in shown["leases"]} == {"running"}
-        assert all(w["use"] is not None for w in shown["workloads"])
+        assert {w["use"]["state"] for w in shown["workloads"]} == {state_name}
 
     run(tmp_path, scenario, workload("one", 4), workload("two", 4))
 

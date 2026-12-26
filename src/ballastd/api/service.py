@@ -603,7 +603,7 @@ class BallastService:
             case InUse(last):
                 return UseView(state="in_use", last_used_s=max(0, now - last) / _NS)
             case Idle(since) as idle:
-                protection = optimiser.protection(workload_id, idle)
+                protection = optimiser.protection(workload_id, idle, record)
                 return UseView(
                     state="idle",
                     last_used_s=max(0, now - since) / _NS,
