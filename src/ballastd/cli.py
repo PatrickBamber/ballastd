@@ -1842,6 +1842,12 @@ def _identity(
     return {"identity": found.identity.model_dump(mode="json", exclude_none=True)}
 
 
+def _finite_wait(_ctx: click.Context, _param: click.Parameter, value: float | None) -> float | None:
+    if value is not None and not math.isfinite(value):
+        raise click.BadParameter("must be a finite number of seconds")
+    return value
+
+
 @main.command(context_settings={"ignore_unknown_options": True})
 @click.argument("size")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
@@ -1885,6 +1891,7 @@ def _identity(
     "wait_s",
     type=click.FloatRange(min=0, max=60),
     default=None,
+    callback=_finite_wait,
     help="Wait up to this many seconds for room instead of failing at once.",
 )
 @click.option(
@@ -2170,9 +2177,10 @@ def lease_acquire(
 @json_option
 def lease_renew(client: BallastClient, lease_id: str, owner: str | None, as_json: bool) -> None:
     """Heartbeat LEASE_ID: resets its idle timer (a hard --ttl is not extended)."""
-    path = f"/leases/{quote_segment(lease_id)}/renew"
     body = {"owner": owner or default_cli_owner()}
-    data = _client_errors(as_json, lambda: client.call("POST", path, body))
+    data = _client_errors(
+        as_json, lambda: client.call("POST", f"/leases/{quote_segment(lease_id)}/renew", body)
+    )
     _emit(as_json, data, lambda: f"renewed {_lease_line(data)}")
 
 
@@ -2191,9 +2199,10 @@ def lease_release(
     client: BallastClient, lease_id: str, owner: str | None, wait: bool, as_json: bool
 ) -> None:
     """Release LEASE_ID: the workload is stopped, then credited after verified release."""
-    path = f"/leases/{quote_segment(lease_id)}"
     body = {"owner": owner or default_cli_owner(), "wait": wait}
-    data = _client_errors(as_json, lambda: client.call("DELETE", path, body))
+    data = _client_errors(
+        as_json, lambda: client.call("DELETE", f"/leases/{quote_segment(lease_id)}", body)
+    )
     _emit(
         as_json,
         data,
