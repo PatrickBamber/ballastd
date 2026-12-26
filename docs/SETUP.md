@@ -69,8 +69,9 @@ If `ballast service` does not work for you on Windows, run
 The same steps as for AMD. Windows reads the card's memory through the registry and
 performance counters. Tests on a Windows 11 laptop with an RTX 3080 exposed limitations
 in 0.6.3. Check which GPU each pool represents and compare free VRAM with `nvidia-smi`
-before sizing a job. Free VRAM can read high. Check **Committed** in Task Manager too,
-as admission does not check the Windows commit limit. The fixes in #37 are separate.
+before sizing a job. In 0.6.3 free VRAM can read high, and admission does not check the
+Windows commit limit, so check **Committed** in Task Manager too. Both are fixed after 0.6.3 (#37);
+the fixes still have to be verified on that laptop.
 
 ### Mac (Apple Silicon)
 
@@ -174,7 +175,7 @@ export LOCAL_BALLASTD_TOKEN="$(sed -n 's/^BALLASTD_MUTATE_TOKEN=//p' \
 
 An agent that should only look needs no more than the `BALLASTD_READ_TOKEN`.
 
-### Coordinate external jobs on Linux and macOS
+### Coordinate external jobs
 
 Restart the client and call `get_status` to verify MCP. For shell jobs you can also
 install [bcoord](../packages/coord/README.md) from the root of a checkout:

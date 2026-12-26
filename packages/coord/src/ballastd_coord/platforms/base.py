@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -81,8 +82,9 @@ def output(argv: Sequence[str]) -> str | None:
 
 def very_nice() -> None:
     """``nice 19``. Lower than that is not possible, and higher needs root."""
-    with suppress(OSError):
-        os.setpriority(os.PRIO_PROCESS, 0, 19)
+    if sys.platform != "win32":
+        with suppress(OSError):
+            os.setpriority(os.PRIO_PROCESS, 0, 19)
 
 
 def linux_memory() -> Memory:

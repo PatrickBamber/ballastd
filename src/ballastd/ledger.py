@@ -62,6 +62,13 @@ first takes the pool's eviction switch exactly like an EVICTING workload (it
 owes nothing yet, its victims move to STOPPING) and becomes active only once
 every victim's release is verified.
 
+Commit limit (Windows only; ``None`` elsewhere): every allocation, VRAM too, is charged
+against RAM plus page files. Where a sweep reports it, all gates also need
+``available - Σ debt - Σ hold >= floor + charge``, with debts and holds of every pool and
+no release credit (freed commit counts from the next sweep). This can only refuse more, so
+the invariants of the formal model still hold; the model itself leaves it out. It is not a
+pool: it has no id and no charges of its own.
+
 ``headroom`` is never clamped: a negative value is a visible overcommit.
 This module has no I/O and no clock: every time value is passed in.
 """
@@ -98,6 +105,10 @@ from ballastd.topology import DomainId, PoolId, Topology
 
 __all__ = [
     "ChargeLedger",
+    "CommitCheck",
+    "CommitGuard",
+    "CommitHeadroom",
+    "CommitReading",
     "GateDecision",
     "GateKind",
     "LedgerEntry",
@@ -170,6 +181,66 @@ class ReservationEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class CommitReading:
+    """The system's commit limit and what is left of it."""
+
+    limit: int
+    available: int
+
+    def __post_init__(self) -> None:
+        _check_bytes("commit limit", self.limit)
+        _check_bytes("commit available", self.available)
+        if self.available > self.limit:
+            raise ValueError("commit available exceeds the commit limit")
+
+
+@dataclass(frozen=True, slots=True)
+class CommitGuard:
+    """Whether admissions respect the commit limit, and how much of it they leave free."""
+
+    enforced: bool = True
+    floor_bytes: int = 2**30
+
+    def __post_init__(self) -> None:
+        _check_bytes("commit floor", self.floor_bytes)
+
+
+@dataclass(frozen=True, slots=True)
+class CommitHeadroom:
+    limit: int
+    floor: int
+    observed_available: int
+    debt: int
+    """Outstanding workload charges of all pools."""
+    reservation_debt: int
+    """What active reservations of all pools still owe."""
+    enforced: bool
+
+    @property
+    def headroom(self) -> int:
+        """Unclamped: a negative value is a visible overcommit."""
+        return self.observed_available - self.debt - self.reservation_debt
+
+    @property
+    def admissible(self) -> int:
+        return self.headroom - self.floor
+
+
+@dataclass(frozen=True, slots=True)
+class CommitCheck:
+    required: int
+    headroom: int
+
+    @property
+    def ok(self) -> bool:
+        return self.headroom >= self.required
+
+    @property
+    def shortfall(self) -> int:
+        return max(0, self.required - self.headroom)
+
+
+@dataclass(frozen=True, slots=True)
 class ProbeSweep:
     """One atomic observation of the host.
 
@@ -181,6 +252,8 @@ class ProbeSweep:
     ``held`` is the measured usage of attributed reservations. It is optional
     evidence: a reservation missing from it stays held in full, and one
     released meanwhile is ignored.
+
+    ``commit`` is ``None`` where the system has no commit limit.
     """
 
     generation: int
@@ -188,6 +261,7 @@ class ProbeSweep:
     available: Mapping[PoolId, int]
     usage: Mapping[str, Mapping[DomainId, int]] = field(default_factory=FrozenDict)
     held: Mapping[str, int] = field(default_factory=FrozenDict)
+    commit: CommitReading | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.generation, bool) or not isinstance(self.generation, int):
@@ -333,10 +407,13 @@ class GateDecision:
     checks: tuple[PoolCheck, ...]
     reasons: tuple[str, ...] = ()
     """Non-capacity blockers: switch locks, unverified victims, concurrent startups."""
+    commit: CommitCheck | None = None
+    """``None``: the commit limit is not observed or not enforced."""
 
     @property
     def allowed(self) -> bool:
-        return not self.reasons and all(c.ok for c in self.checks)
+        commit_ok = self.commit is None or self.commit.ok
+        return not self.reasons and commit_ok and all(c.ok for c in self.checks)
 
     @property
     def blocking(self) -> tuple[PoolCheck, ...]:
@@ -355,6 +432,8 @@ class ChargeLedger:
         self._generation = 0
         self._observed_at_ns = 0
         self._credits: tuple[ReleaseCredit, ...] = ()
+        self._commit_reading: CommitReading | None = None
+        self._commit_guard = CommitGuard()
 
     # -- read side ------------------------------------------------------------------
 
@@ -422,6 +501,39 @@ class ChargeLedger:
     def headroom(self) -> dict[PoolId, PoolHeadroom]:
         return {p: self.pool_headroom(p) for p in self._topology.pool_ids}
 
+    @property
+    def commit_guard(self) -> CommitGuard:
+        return self._commit_guard
+
+    def set_commit_guard(self, guard: CommitGuard) -> None:
+        self._commit_guard = guard
+
+    def commit_headroom(self) -> CommitHeadroom | None:
+        """``None`` if this system has no commit limit, or none was observed."""
+        reading = self._commit_reading
+        if reading is None:
+            return None
+        debt = sum(
+            entry.debt(domain_id)
+            for entry in self._entries.values()
+            if entry.state in CHARGED_STATES
+            for domain_id in entry.charges
+        )
+        return CommitHeadroom(
+            limit=reading.limit,
+            floor=self._commit_guard.floor_bytes,
+            observed_available=reading.available,
+            debt=debt,
+            reservation_debt=sum(r.debt for r in self._reservations.values()),
+            enforced=self._commit_guard.enforced,
+        )
+
+    def _commit_check(self, charge: int) -> CommitCheck | None:
+        found = self.commit_headroom()
+        if found is None or not found.enforced:
+            return None
+        return CommitCheck(found.floor + charge, found.headroom)
+
     def locked_pools(self, *, exclude: str | None = None) -> dict[PoolId, str]:
         """Pools owned by an eviction switch, mapped to the switching workload/reservation."""
         locks: dict[PoolId, str] = {}
@@ -468,7 +580,13 @@ class ChargeLedger:
                 reasons.append(f"victims not verified released: {', '.join(pending)}")
         ph = self.pool_headroom(pool_id)
         check = PoolCheck(pool_id, (), ph.floor + nbytes, ph.headroom)
-        return GateDecision(reservation_id, GateKind.RESERVATION, (check,), tuple(reasons))
+        return GateDecision(
+            reservation_id,
+            GateKind.RESERVATION,
+            (check,),
+            tuple(reasons),
+            self._commit_check(nbytes),
+        )
 
     def starting_in(self, pool_id: PoolId) -> tuple[str, ...]:
         return tuple(
@@ -495,7 +613,13 @@ class ChargeLedger:
         if pending:
             reasons.append(f"victims not verified released: {', '.join(pending)}")
         checks = self._checks(entry, include_charge=True)
-        return GateDecision(workload_id, GateKind.ADMISSION, checks, tuple(reasons))
+        return GateDecision(
+            workload_id,
+            GateKind.ADMISSION,
+            checks,
+            tuple(reasons),
+            self._commit_check(sum(entry.charges.values())),
+        )
 
     def startup_gate(self, workload_id: str) -> GateDecision:
         """Formal ``Start`` guard for a RESERVED workload."""
@@ -510,7 +634,9 @@ class ChargeLedger:
             if (others := self.starting_in(pool_id))
         ]
         checks = self._checks(entry, include_charge=False)
-        return GateDecision(workload_id, GateKind.STARTUP, checks, tuple(reasons))
+        return GateDecision(
+            workload_id, GateKind.STARTUP, checks, tuple(reasons), self._commit_check(0)
+        )
 
     def _checks(self, entry: LedgerEntry, *, include_charge: bool) -> tuple[PoolCheck, ...]:
         by_pool: dict[PoolId, list[DomainId]] = {}
@@ -795,6 +921,7 @@ class ChargeLedger:
             rid: replace(r, usage=held.get(rid)) for rid, r in self._reservations.items()
         }
         self._credits = ()
+        self._commit_reading = sweep.commit
 
     @property
     def observed_at_ns(self) -> int | None:

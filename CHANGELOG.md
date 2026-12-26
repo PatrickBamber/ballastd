@@ -6,10 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Windows: admission respects the commit limit** (RAM plus page file). Windows charges every allocation against it, VRAM too, so a
+  job could fail with a memory error while gigabytes of RAM were free. Work now starts only if the limit has room as well.
+  `GET /status`, `POST /plan`, `ballast status` and MCP show it (`commit`). **A start that was admitted before can now be refused.**
+- **Advanced settings:** `commit_guard` (on) and `commit_floor_bytes` (1 GiB) decide whether that limit counts and how much of it stays
+  free. Change them with `ballast advanced`, in `[advanced]` in `ballastd.toml`, over `/settings/advanced` or MCP.
+- `ballast init --detect --include-integrated-gpus` also makes a pool for an integrated GPU on Windows.
+- CI runs the Windows tests on Windows. Before, those that need the real system ran nowhere.
+
 ### Changed
 
 - `GET /status` and MCP `get_status` answer faster on macOS: memory pressure is read with one call of `sysctl` instead of two.
 - MCP `tools/list` answers faster: the description of each tool is generated once per server.
+
+### Fixed
+
+- **An integrated Intel GPU took `gpu0` on Windows laptops,** and the NVIDIA card became `gpu1`. `ballast init` now names NVIDIA cards
+  first, in the order of `nvidia-smi`, and makes no pool for an integrated GPU, whose memory is RAM. An existing configuration works as before.
+- **Free VRAM on Windows was about 200 MiB too high** for NVIDIA cards: what the driver reserves was missing. It is now never above what
+  `nvidia-smi` shows.
+- **One process can hold a reservation in each pool it uses,** such as RAM and VRAM. The second was refused with
+  `invalid_reservation`. Two in the same pool are still refused.
+- Ctrl+Break ends `ballast serve` on Windows with exit code 0 after a clean stop, not 3.
 
 ## [0.6.3] - 2026-12-26
 

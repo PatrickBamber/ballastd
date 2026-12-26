@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import signal
@@ -14,6 +13,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+assert sys.platform != "win32"
+
+import fcntl  # noqa: E402
 
 BCOORD = [sys.executable, "-m", "ballastd_coord"]
 LINUX = sys.platform.startswith("linux")

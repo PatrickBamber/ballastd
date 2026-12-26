@@ -4,7 +4,7 @@
 other work on the same computer less. It is an optional add-on of
 [ballastd](https://github.com/PatrickBamber/ballastd), and it also works without it.
 
-Status: an early version, not on PyPI yet. Linux and macOS, Python 3.11 or newer, no
+Status: an early version, not on PyPI yet. Linux, macOS and Windows, Python 3.11 or newer, no
 dependencies, no root, no service in the background and no open port.
 
 ## Install
@@ -50,16 +50,21 @@ with `bcoord run` itself, it counts as paused while one of them pauses, or waits
 program go on during a benchmark. `bcoord` is an agreement between programs that work together, not
 a protection against others.
 
-## Linux and macOS
+## Platforms
 
 `bcoord status` says which platform it found and what each class gets there. Nothing needs root.
 
-| | `linux-cgroup` (systemd user session) | `macos-qos` | `fallback-nice` (any other) |
-| --- | --- | --- | --- |
-| `batch` | low cgroup weight and nice 19 | utility QoS and nice 19 | nice 19 |
-| `latency`, `benchmark` | high cgroup weight | default QoS | normal priority |
-| `--mem`, benchmarks, checkpoints | yes | yes | yes |
-| `--cpus`, if allowed | a quota of the cgroup | pauses the job for part of the time | refused |
+| | `linux-cgroup` (systemd user session) | `macos-qos` | `windows-priority` | `fallback-nice` (any other) |
+| --- | --- | --- | --- | --- |
+| `batch` | low cgroup weight and nice 19 | utility QoS and nice 19 | below normal priority | nice 19 |
+| `latency`, `benchmark` | high cgroup weight | default QoS | normal priority | normal priority |
+| `--mem`, benchmarks, checkpoints | yes | yes | yes | yes |
+| `--cpus`, if allowed | a quota of the cgroup | pauses the job for part of the time | refused | refused |
+
+**On Windows** a batch job and what it starts run below normal priority. Available memory is the lower of the free physical memory and
+what may still be committed (physical memory and page file). What running jobs already use is not measured there, so the whole `--mem`
+of each counts until it ends. The command runs as a child of `bcoord`, and Ctrl+C reaches it through the console. The settings and the
+list are in `.config\bcoord` and `.local\state\bcoord` of your user folder, with the usual access rights of that folder.
 
 **On macOS** a batch job gets the `utility` level: it may use every core, but goes after other work. `bcoord config set macos.batch
 background` disturbs others even less, but keeps the job on the efficiency cores of Apple silicon and slows its disk access, also when

@@ -18,6 +18,10 @@ still works if the host has a single adapter. Otherwise usage is *unavailable*:
 :meth:`WindowsGpuProbe.read_gpu_memory` raises instead of reporting an occupied card as
 free, because admission relies on it. :meth:`WindowsGpuProbe.inventory` serves ``init``
 and ``doctor``, which only need sizes, and reports zero usage with a warning.
+
+The one exception to "no vendor library": WDDM counters leave out what the NVIDIA driver
+reserves for itself, so where NVML answers, an NVIDIA card never has more memory
+available than NVML calls free. Without it the counters alone decide.
 """
 
 from __future__ import annotations
@@ -84,6 +88,11 @@ _VENDOR_WORDS: Final = (
     (GpuVendor.NVIDIA, re.compile(r"\bnvidia\b", re.IGNORECASE)),
     (GpuVendor.AMD, re.compile(r"\b(amd|radeon|advanced micro devices)\b", re.IGNORECASE)),
     (GpuVendor.INTEL, re.compile(r"\bintel\b", re.IGNORECASE)),
+)
+_DISCRETE_INTEL = re.compile(
+    r"\bArc(?:\(TM\))?\s+(?:Pro\s+)?[AB]\d{2,3}[A-Z]?\b|\bIris(?:\(R\))?\s+Xe\s+MAX\b"
+    r"|\bData\s+Center\s+GPU\b|\bServer\s+GPU\b|\bDG1\b",
+    re.IGNORECASE,
 )
 _PCI_VENDOR = re.compile(r"\bVEN_([0-9A-F]{4})\b", re.IGNORECASE)
 _LUID = r"luid_0x([0-9A-F]{1,8})_0x([0-9A-F]{1,8})_phys_\d+(?:#\d+)?"
@@ -422,7 +431,8 @@ class WindowsGpuProbe:
     """Discrete GPUs with their dedicated memory, in total and per process.
 
     ``nvidia`` is asked only if Windows itself lists no NVIDIA card: one in compute
-    mode (TCC) has no display adapter counters, but NVML serves it.
+    mode (TCC) has no display adapter counters, but NVML serves it. ``nvidia_driver``
+    gives NVML's own figures for the cards Windows does list, or ``None``.
     """
 
     def __init__(
@@ -432,16 +442,21 @@ class WindowsGpuProbe:
         counters: CounterSource | None = None,
         nvidia: GpuMemoryProbe | None = None,
         nvidia_processes: GpuProcessProbe | None = None,
+        nvidia_driver: Callable[[], tuple[GpuMemory, ...] | None] | None = None,
     ) -> None:
         self._registry = registry
         self._counters = counters or PdhCounters()
         self._nvidia = nvidia or NvmlProbe()
         self._nvidia_processes = nvidia_processes or NvmlProbe()
+        self._driver = nvidia_driver or NvmlProbe().read_direct
+        self._reserved: dict[str, int] = {}
 
     def read_gpu_memory(self) -> tuple[GpuMemory, ...]:
+        """Every discrete and integrated GPU now, in the order of :meth:`inventory`."""
         cards, _ = self._cards((ADAPTER_DEDICATED,))
         found = tuple(card.memory for card in cards)
-        return found + self._other_nvidia(found)
+        rows = self._driver_rows(found)
+        return _ordered(self._with_driver(found, rows) + self._other_nvidia(found), rows)
 
     def read_gpu_process_memory(self) -> tuple[GpuProcessMemory, ...]:
         cards, samples = self._cards((ADAPTER_DEDICATED, PROCESS_LOCAL, PROCESS_DEDICATED))
@@ -462,9 +477,14 @@ class WindowsGpuProbe:
         return tuple(rows)
 
     def inventory(self) -> tuple[tuple[GpuMemory, ...], tuple[str, ...]]:
-        """The installed discrete GPUs and what could not be read about them."""
+        """The installed discrete GPUs and what could not be read about them.
+
+        NVIDIA cards come first, in NVML's (and so CUDA's) order, integrated GPUs last.
+        """
         warnings: list[str] = []
         found: tuple[GpuMemory, ...] = ()
+        rows: tuple[GpuMemory, ...] = ()
+        usage = True
         try:
             adapters = read_class_adapters(self._registry())
             try:
@@ -475,15 +495,62 @@ class WindowsGpuProbe:
                     missing.remove(str(card.memory.name))
                 warnings.extend(f"{name} has a driver but is not active" for name in missing)
             except ProbeError as exc:
+                usage = False
                 warnings.append(f"{exc}; GPU usage is shown as zero")
                 found = tuple(_memory(adapter, 0) for adapter in adapters if adapter.discrete)
         except ProbeError as exc:
             warnings.append(str(exc))
+        rows = self._driver_rows(found)
+        found = self._with_driver(found, rows, usage=usage)
         try:
             found += self._other_nvidia(found)
         except ProbeError as exc:
             warnings.append(str(exc))
-        return found, tuple(warnings)
+        return _ordered(found, rows), tuple(warnings)
+
+    def _driver_rows(self, cards: tuple[GpuMemory, ...]) -> tuple[GpuMemory, ...]:
+        if not any(card.vendor is GpuVendor.NVIDIA for card in cards):
+            return ()
+        try:
+            return self._driver() or ()
+        except (ProbeError, OSError, ValueError):
+            return ()
+
+    def _with_driver(
+        self,
+        cards: tuple[GpuMemory, ...],
+        rows: tuple[GpuMemory, ...],
+        *,
+        usage: bool = True,
+    ) -> tuple[GpuMemory, ...]:
+        """NVIDIA cards with the driver's reserved memory, and no more available than it says.
+
+        Cards are matched by name. Of several with one name nothing tells which is which: all
+        get the largest reserved figure, and the one with the most counted usage gets the least
+        free memory, and so on. If the driver lists another number of them, all get the least.
+        A name the driver no longer answers for keeps the last reserved figure, so nothing is
+        freed.
+        """
+        result = []
+        for position, card in enumerate(cards):
+            if card.vendor is not GpuVendor.NVIDIA:
+                result.append(card)
+                continue
+            name = _name(card)
+            matches = [row for row in rows if _name(row) == name and not row.shared_memory]
+            if matches:
+                self._reserved[name] = max(row.vram_reserved for row in matches)
+            if name not in self._reserved:
+                result.append(card)
+                continue
+            reserved = min(self._reserved[name], card.vram_total)
+            used = card.vram_used
+            if usage and matches:
+                free = _free(cards, position, matches)
+                used = max(used, card.vram_total - reserved - free)
+            used = max(0, min(used, card.vram_total - reserved))
+            result.append(card.model_copy(update={"vram_reserved": reserved, "vram_used": used}))
+        return tuple(result)
 
     def _other_nvidia(self, found: tuple[GpuMemory, ...]) -> tuple[GpuMemory, ...]:
         if any(gpu.vendor is GpuVendor.NVIDIA for gpu in found):
@@ -520,4 +587,37 @@ def _memory(adapter: Adapter, used: int) -> GpuMemory:
         name=adapter.name,
         vram_total=adapter.vram_total,
         vram_used=used,
+        integrated=adapter.vendor is GpuVendor.INTEL
+        and _DISCRETE_INTEL.search(adapter.name) is None,
     )
+
+
+def _free(cards: tuple[GpuMemory, ...], position: int, rows: list[GpuMemory]) -> int:
+    """What the driver calls free on the card at ``position``, among those of its name."""
+    name = _name(cards[position])
+    twins = [n for n, card in enumerate(cards) if _name(card) == name]
+    free = sorted(row.vram_available for row in rows)
+    if len(twins) != len(free):
+        return free[0]
+    twins.sort(key=lambda n: -cards[n].vram_used)
+    return free[twins.index(position)]
+
+
+def _name(card: GpuMemory) -> str:
+    return (card.name or "").casefold()
+
+
+def _ordered(cards: tuple[GpuMemory, ...], rows: tuple[GpuMemory, ...]) -> tuple[GpuMemory, ...]:
+    """NVIDIA first as NVML lists them, integrated last; otherwise as they came."""
+    positions: dict[str, int] = {}
+    for position, row in enumerate(rows):
+        positions.setdefault(_name(row), position)
+
+    def key(card: GpuMemory) -> tuple[int, int]:
+        if card.integrated:
+            return 2, 0
+        if card.vendor is GpuVendor.NVIDIA:
+            return 0, positions.get(_name(card), len(rows))
+        return 1, 0
+
+    return tuple(sorted(cards, key=key))
