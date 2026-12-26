@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -585,3 +586,47 @@ def test_a_damaged_or_old_policy_is_left_out(tmp_path: Path, at: object) -> None
     text = json.dumps({"policy": "fifo", "at": at})
     (tmp_path / "policy.json").write_text(text, encoding="utf-8")
     assert registry.policy() is None
+
+
+@pytest.mark.parametrize("policy", ["fifo", "priority", "shortest", "fair_share", "deadline"])
+@pytest.mark.parametrize("limit", ["commit", "capacity"])
+def test_a_job_that_can_never_fit_holds_nobody_up(two: Any, policy: str, limit: str) -> None:
+    (_, second), old, new = two
+    old.update(memory_bytes=20 * GIB, priority=10, estimate_s=1.0, longest_s=1.0)
+    status = said(policy, 14)
+    status["pools"][0]["capacity_bytes"] = (99 if limit == "commit" else 16) * GIB
+    if limit == "commit":
+        sizes = {"limit_bytes": 16 * GIB, "admissible_bytes": 14 * GIB, "floor_bytes": GIB}
+        status["commit"] = {"enforced": True, **sizes}
+    second.ballast = SimpleNamespace(status=lambda: status)
+    assert second._reason(new)[0] is None
+
+
+def test_a_long_queue_of_long_names_does_not_hide_a_job(tmp_path: Path) -> None:
+    label = chr(0x1F600) * 60
+    jobs = [replace(waits(label, float(at)), id=str(at)) for at in range(40)]
+    reason = rules.queue_reason(
+        jobs, jobs[-1], Rules("fifo"), turns={}, now=99.0, fits=lambda _: False
+    )
+    assert reason is not None
+    assert reason.endswith(" and 36 more")
+    registry = Registry(tmp_path / "state")
+    long: dict[str, Any] = {
+        "name": label,
+        "thread": "t" * 512,
+        "run_id": "r" * 512,
+        "memory_bytes": GIB,
+    }
+    with registry.locked():
+        entry = registry.add(Job(id="", kind="batch", **long))
+        entry.update(why=reason * 9)
+        assert [job.id for job in registry.jobs()] == [entry.job.id]
+    entry.close()
+
+
+@pytest.mark.parametrize("text", ["[" * 1500 + "]" * 1500, "[" * 99999, "\xff", "[]", "3", ""])
+def test_notes_that_are_damaged_count_as_none(tmp_path: Path, text: str) -> None:
+    registry = Registry(tmp_path)
+    for name in ("turns.json", "policy.json"):
+        (tmp_path / name).write_text(text, encoding="latin-1")
+    assert (registry.turns(), registry.policy()) == ({}, None)

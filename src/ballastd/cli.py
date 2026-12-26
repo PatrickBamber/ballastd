@@ -1345,11 +1345,18 @@ def _refuse_json_with_command(as_json: bool, command: tuple[str, ...]) -> None:
         )
 
 
+def _finite_wait(_ctx: click.Context, _param: click.Parameter, value: float | None) -> float | None:
+    if value is not None and not math.isfinite(value):
+        raise click.BadParameter("must be a finite number of seconds")
+    return value
+
+
 _estimate_option = click.option(
     "--estimate",
     "estimate_s",
     type=click.FloatRange(min=0, min_open=True),
     default=None,
+    callback=_finite_wait,
     metavar="SECONDS",
     help="How long the work will take, for the queue policy `shortest`.",
 )
@@ -1361,6 +1368,7 @@ def _queue_options(func: _F) -> _F:
         "wait_s",
         type=click.FloatRange(min=0, max=60),
         default=None,
+        callback=_finite_wait,
         help="Wait in the queue for up to this many seconds instead of failing at once.",
     )
     return wait(_estimate_option(func))
@@ -1901,12 +1909,6 @@ def _identity(
     if found.identity is None:
         return {}
     return {"identity": found.identity.model_dump(mode="json", exclude_none=True)}
-
-
-def _finite_wait(_ctx: click.Context, _param: click.Parameter, value: float | None) -> float | None:
-    if value is not None and not math.isfinite(value):
-        raise click.BadParameter("must be a finite number of seconds")
-    return value
 
 
 @main.command(context_settings={"ignore_unknown_options": True})

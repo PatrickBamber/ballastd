@@ -22,7 +22,6 @@ from ballastd.queuepolicy import (
     Rules,
     Share,
     Waiting,
-    is_aged,
     ordered,
 )
 from ballastd.reservation import ReservationLabel
@@ -59,6 +58,7 @@ class _Queued(BaseModel):
     waited_s: _Seconds
     gives_up_in_s: _Seconds | None = None
     is_turn: bool = False
+    passed: bool = False
 
 
 class _Share(BaseModel):
@@ -179,11 +179,6 @@ def merged(machines: list[tuple[str, str, _Status | None]]) -> FleetQueue:
     )
 
 
-def _passed(each: _Queued, item: Waiting, rules: Rules) -> bool:
-    """With backfill, whoever has its turn and still waits does not fit, so others pass it."""
-    return rules.backfill and each.is_turn and not is_aged(item, rules)
-
-
 def ahead_of(status: _Status, profile: ProfileView) -> int:
     """How many requests on a machine a new start of ``profile`` would have to wait for."""
     rules = _rules(status.queue)
@@ -201,9 +196,7 @@ def ahead_of(status: _Status, profile: ProfileView) -> int:
         resources=pools,
     )
     room = [
-        item
-        for each in status.queue.waiting
-        if each.stage == "room" and not _passed(each, item := _item(each), rules)
+        _item(each) for each in status.queue.waiting if each.stage == "room" and not each.passed
     ]
     order = ordered([*room, new], rules, _shares([status]))
     return sum(not item.resources.isdisjoint(pools) for item in order[: order.index(new)])

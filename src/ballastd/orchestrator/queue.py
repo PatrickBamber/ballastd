@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
-from ballastd.queuepolicy import POLICIES, Rules, Share, Waiting, cleared, ordered
+from ballastd.queuepolicy import POLICIES, Rules, Share, Waiting, cleared, is_aged, ordered
 
 __all__ = ["AdmissionQueue", "QueueState", "Stage", "Ticket"]
 
@@ -55,6 +55,8 @@ class QueueState:
     waiting: tuple[tuple[Ticket, Waiting, bool], ...]
     """With whether it is its turn."""
     shares: Mapping[str, Share]
+    passed: frozenset[str] = frozenset()
+    """The ids of those that hold nobody up now."""
 
 
 class AdmissionQueue:
@@ -138,7 +140,16 @@ class AdmissionQueue:
         self.changed()
         _, order, turn = self._answer()
         waiting = tuple((self._tickets[item.id], item, item.id in turn) for item in order)
-        return QueueState(self.rules, waiting, self._shares(self._clock()))
+        passed = frozenset(item.id for item in order if self._passed(item))
+        return QueueState(self.rules, waiting, self._shares(self._clock()), passed)
+
+    def _passed(self, item: Waiting) -> bool:
+        """Whether others go on past it, as :func:`cleared` has it."""
+        most = self._commit_room()
+        if not self.holds_back or (most is not None and self._hopeless(item.id, most)):
+            return True
+        aged = is_aged(item, self.rules)
+        return self.rules.backfill and not aged and not self._tickets[item.id].fits()
 
     def _answer(self) -> tuple[int, tuple[Waiting, ...], frozenset[str]]:
         now = self._clock()

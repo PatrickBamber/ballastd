@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Final
 
 from ballastd_coord.queuepolicy import Rules, Share, Waiting, cleared, ordered
 from ballastd_coord.registry import Job
 
 __all__ = ["family", "human", "memory_reason", "must_pause", "queue_reason", "turn_reason"]
+
+_NAMED: Final = 3
+"""Of a long queue, this many jobs are named."""
 
 
 def human(amount: int) -> str:
@@ -116,8 +120,12 @@ def queue_reason(
     turns: Mapping[str, float],
     now: float,
     fits: Callable[[Job], bool],
+    largest: int | None = None,
 ) -> str | None:
-    """Why another job of the same class that waits for memory goes first, or ``None``."""
+    """Why another job of the same class that waits for memory goes first, or ``None``.
+
+    A job that needs more than ``largest``, all that there can ever be, goes behind all others: it
+    may wait for more, but must not hold them up."""
     if not _queued(jobs, mine):
         return None
     others = [job for job in jobs if job.id != mine.id]
@@ -151,11 +159,14 @@ def queue_reason(
         for job in waiting.values()
     ]
     order = ordered(items, queue, shares)
+    if largest is not None:
+        order = tuple(sorted(order, key=lambda item: item.amount > largest))
     if mine.id in cleared(order, queue, lambda item: fits(waiting[item.id])):
         return None
     ids = [item.id for item in order]
     ahead = [waiting[each] for each in ids[: ids.index(mine.id)]]
-    return f"others are ahead ({queue.policy}): {_names(ahead)}"
+    more = f" and {len(ahead) - _NAMED} more" if len(ahead) > _NAMED else ""
+    return f"others are ahead ({queue.policy}): {_names(ahead[:_NAMED])}{more}"
 
 
 def memory_reason(
