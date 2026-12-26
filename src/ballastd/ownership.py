@@ -21,16 +21,14 @@ The settings come from a change made while the daemon ran (``<state_dir>/ownersh
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Annotated, Any, Final, Literal, Self
 
-from pydantic import Field, StringConstraints, ValidationError, model_validator
+from pydantic import Field, StringConstraints, model_validator
 from pydantic.types import Strict, StrictBool
 
-from ballastd.autosettings import Source, write_saved
+from ballastd.autosettings import Book
 from ballastd.lease import Pid
 from ballastd.strict import StrictModel
 
@@ -200,43 +198,9 @@ def detect(
     )
 
 
-def _read(path: Path) -> tuple[dict[str, Any], str | None]:
-    """The saved changes and, if they cannot be used, why. Then none of them counts."""
-    try:
-        change = OwnershipChange.model_validate(json.loads(path.read_text(encoding="utf-8")))
-    except FileNotFoundError:
-        return {}, None
-    except ValidationError as exc:
-        places = ", ".join(".".join(map(str, e["loc"])) or "the file" for e in exc.errors())
-        return {}, f"the saved settings are not valid ({places})"
-    except (OSError, ValueError) as exc:
-        return {}, f"the saved settings cannot be read ({type(exc).__name__})"
-    return change.model_dump(mode="json", exclude_unset=True, exclude_none=True), None
-
-
-class OwnershipBook:
+class OwnershipBook(Book[OwnershipSettings, OwnershipChange]):
     """The settings in force, where each comes from, and the file with the changes."""
 
-    def __init__(self, configured: OwnershipSettings, state_dir: Path) -> None:
-        self.configured = configured
-        self._path = state_dir / FILE_NAME
-        self._saved, self.problem = _read(self._path)
-        self.current = self._merge(self._saved)
-
-    def _merge(self, saved: Mapping[str, Any]) -> OwnershipSettings:
-        return OwnershipSettings.model_validate({**self.configured.model_dump(), **saved})
-
-    def source(self, name: str) -> Source:
-        if name in self._saved:
-            return "saved"
-        return "config" if name in self.configured.model_fields_set else "default"
-
-    def change(self, change: OwnershipChange) -> OwnershipSettings:
-        """Save first, then use: what is in force is also what the next start finds."""
-        asked = change.model_dump(mode="json", exclude_unset=True)
-        saved = {k: v for k, v in {**self._saved, **asked}.items() if v is not None}
-        merged = self._merge(saved)
-        if saved != self._saved or self.problem is not None:
-            write_saved(self._path, saved)
-        self._saved, self.current, self.problem = saved, merged, None
-        return merged
+    file_name = FILE_NAME
+    change_model = OwnershipChange
+    temporary_prefix = ".owners-"

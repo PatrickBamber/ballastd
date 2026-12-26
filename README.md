@@ -203,7 +203,7 @@ Plugins with a matching skill are in
 
 ## Coordinate batch jobs with bcoord
 
-On Linux and macOS, install the optional [ballastd-coord add-on](https://github.com/PatrickBamber/ballastd/tree/main/packages/coord)
+On Linux, macOS and Windows, install the optional [ballastd-coord add-on](https://github.com/PatrickBamber/ballastd/tree/main/packages/coord)
 from the root of a repository checkout. It has its own version.
 
 ```sh

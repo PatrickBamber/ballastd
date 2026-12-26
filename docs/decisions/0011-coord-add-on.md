@@ -82,7 +82,10 @@ took 7.0 ms with it, 5.8 ms with `background` and 36.4 ms with neither. A batch 
 The price: a `latency` job that a batch job starts can leave the background, but not `utility`. macOS offers no way out of that clamp without root.
 
 A weight counts only among the scopes of the same user. It does not reach containers and services of the
-system. Windows is left out until its job weights were measured.
+system.
+
+On Windows a batch job runs below normal priority, which what it starts inherits. Weights and `--cpus` are left out there until
+Job Object limits were measured.
 
 ## Safety
 

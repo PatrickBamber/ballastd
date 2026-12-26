@@ -68,6 +68,7 @@ AuditEvent = Literal[
     "optimise.reclaim",
     "optimise.settings",
     "ownership.settings",
+    "settings.advanced",
 ]
 
 AuditValue = str | int | float | bool | None

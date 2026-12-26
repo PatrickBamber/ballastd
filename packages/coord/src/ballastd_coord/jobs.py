@@ -12,13 +12,13 @@ cannot be started again, and nobody is told about it: it is ``lost``, and says s
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
 import re
 import secrets
 import signal
+import sys
 import tempfile
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -28,6 +28,9 @@ from pathlib import Path
 from typing import Any, Final
 
 from ballastd_coord.platforms.base import output
+
+if sys.platform != "win32":
+    import fcntl
 
 __all__ = [
     "FINISHED",
