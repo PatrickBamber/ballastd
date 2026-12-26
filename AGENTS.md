@@ -66,7 +66,8 @@ All must pass with zero warnings before committing. Verification runbook:
 | `ownership.py`, `identify.py` | Who a reservation is for (`OwnerIdentity`: claims, never used in a decision), `[ownership]`, `<state_dir>/ownership.json`, `detect` (pure); how a client asks `GET /ownership` and finds it. GUI: `web/ownership.js`. Why: `docs/decisions/0013-owner-identity.md` |
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
 | `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json` |
-| `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile, over days (table `cache_use`, schema v6), for the `kv_cache` advice only |
+| `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile and launch configuration, over days (table `cache_use`, schema v8), for the `kv_cache` advice only |
+| `launchfingerprint.py` | `LaunchFingerprint`: which part of a launch decides what was measured of its server (pure); of a script, the whole launch |
 | `orchestrator/quickwatch.py`, `orchestrator/swapwatch.py` | Reads a busy vLLM server every 250 ms, for its peaks only; swap of the host and how fast it moves |
 | `probes/libnvml.py` | ctypes binding of `libnvidia-ml.so.1` and, on Windows, `nvml.dll`, loaded once and kept; without it `probes/nvml.py` asks `nvidia-smi` |
 | `failedoutput.py` | What a container printed before a failed start: `<state_dir>/failed-starts/<profile>.log`, private, never in a log or an answer |
@@ -177,6 +178,9 @@ All must pass with zero warnings before committing. Verification runbook:
   change means back to the configuration. With `stops_per_pass` above 1, the next stop begins only after the last release was verified and a
   fresh sweep still shows too little room. The mode is no setting: it is never saved, and no MCP tool changes it.
 - What vLLM demands at its start (`Orchestrator.startup_warning`) is a warning in the plan and in a failed start, never a refusal: not every version checks it.
+- Persisted figures of a model server are stored and read only with the `LaunchFingerprint` of the launch they were read
+  under, taken at admission, never from today's configuration. An unknown one means no reuse. The digest is never logged or
+  part of an answer. No measurement changes a declared charge.
 - Figures for people (`GET /activity`, `GET /workloads/{id}`, `Orchestrator.history`, `endings`, `depends_on`/`dependants`) never enter a decision (the
   use of a workload is read separately, in the background, for `optimise` only). What was
   not measured is `None` and left out by the GUI, never 0 or an estimate. Metrics are fetched only from a

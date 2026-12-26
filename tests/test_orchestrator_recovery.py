@@ -18,6 +18,7 @@ import pytest
 
 from ballastd.lease import Lease, ProcessIdentity
 from ballastd.lifecycle import WorkloadState
+from ballastd.metrics import VllmReading
 from ballastd.orchestrator import (
     Orchestrator,
     ProbeSweepSource,
@@ -28,6 +29,7 @@ from ballastd.orchestrator import (
     RecoveryReport,
     recover,
 )
+from ballastd.orchestrator.cachewatch import CacheWatch
 from ballastd.store import DB_FILENAME, StateStore, WorkloadRecord
 from ballastd.store.migrations import open_store
 from ballastd.topology import Topology
@@ -418,3 +420,48 @@ def test_runtime_reclaims_unbound_process_scope(tmp_path: Path) -> None:
             await second.stop()
 
     run(scenario())
+
+
+def test_observing_never_changes_a_declared_charge(tmp_path: Path) -> None:
+    path = tmp_path / DB_FILENAME
+    host = SimHost(UMA)
+    host.usage["first"] = {"host": GIB // 64}
+    argv = ["vllm", "serve", "m", "--kv-cache-memory-bytes", "4G"]
+    llm = spec("llm", {"host": 8 * GIB}, launch={"argv": argv})
+    declared = {"host": 8 * GIB}
+    idle = VllmReading(kv_cache=0.01, running=1, kv_cache_bytes=4 * GIB, conversation_bytes=GIB)
+
+    async def observe(orch: Orchestrator) -> None:
+        watch = CacheWatch(orch.store, longest_gap_s=60)
+        for turn in range(50):
+            await orch.sweep()
+            await orch.glance({"first"})
+            watch.note("first", idle, turn * 30 * 10**9)
+
+    def unchanged(orch: Orchestrator, workload_id: str) -> None:
+        record = orch.store.get_workload(workload_id)
+        assert record is not None
+        assert record.charges == declared
+        assert orch.ledger.entry(workload_id).charges == declared
+        assert orch.spec("llm").charges == declared
+
+    async def before() -> None:
+        with StateStore.create(path) as store:
+            orch = make_orchestrator(host, store, [llm])
+            await orch.acquire("llm", "agent", workload_id="first")
+            await observe(orch)
+            unchanged(orch, "first")
+
+    async def after() -> None:
+        orch, _ = await _recover(host, path, specs=[llm])
+        try:
+            unchanged(orch, "first")
+            await observe(orch)
+            unchanged(orch, "first")
+            await orch.acquire("llm", "agent", workload_id="second")
+            unchanged(orch, "second")
+        finally:
+            orch.store.close()
+
+    asyncio.run(before())
+    asyncio.run(after())

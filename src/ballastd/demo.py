@@ -28,6 +28,7 @@ from ballastd.client import BallastClient
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.drivers.demo import SyntheticHost
 from ballastd.drivers.fake import FakeDriver
+from ballastd.launchfingerprint import LaunchFingerprint
 from ballastd.lease import ProcessIdentity
 from ballastd.link_store import Address
 from ballastd.metrics import GENERATED, PROMPTED, MetricsSource, VllmReading
@@ -35,6 +36,7 @@ from ballastd.orchestrator.attribution import AttributedHold
 from ballastd.orchestrator.sweep import MemorySplit, SweepReading
 from ballastd.store.sqlite import CacheUse
 from ballastd.topology import DomainKind, PoolKind
+from ballastd.workload import WorkloadSpec
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -72,15 +74,21 @@ _GIB = 2**30
 _USED = 0.85
 _SYSTEM = {PoolKind.VRAM: 0.02, PoolKind.RAM: 0.08, PoolKind.UNIFIED: 0.05}
 _FILE_CACHE = 0.1
-_CACHE = CacheUse(
-    spec_name="llama-3.1-8b",
-    reserved_bytes=4 * _GIB,
-    conversation_bytes=_GIB,
-    peak_bytes=_GIB * 4 // 5,
-    watched_ns=60 * 3600 * 10**9,
-    busy_readings=4000,
-)
-"""What the demo's model is said to have used of its KV cache in the last days."""
+_CACHE_BYTES = 4 * _GIB
+_CONVERSATION_BYTES = _GIB
+
+
+def _cache_use(model: WorkloadSpec) -> CacheUse:
+    """What the demo's model is said to have used of its KV cache in the last days."""
+    return CacheUse(
+        spec_name=model.name,
+        launch=LaunchFingerprint.of(model.launch),
+        reserved_bytes=_CACHE_BYTES,
+        conversation_bytes=_CONVERSATION_BYTES,
+        peak_bytes=_GIB * 4 // 5,
+        watched_ns=60 * 3600 * 10**9,
+        busy_readings=4000,
+    )
 
 
 class ExampleModel:
@@ -102,8 +110,8 @@ class ExampleModel:
             running=1,
             waiting=0,
             kv_cache=0.14 + 0.05 * math.sin(turn * elapsed),
-            kv_cache_bytes=_CACHE.reserved_bytes,
-            conversation_bytes=_CACHE.conversation_bytes,
+            kv_cache_bytes=_CACHE_BYTES,
+            conversation_bytes=_CONVERSATION_BYTES,
             block_bytes=16 * 2**20,
             counters=frozenset({(GENERATED, "", generated), (PROMPTED, "", prompted)}),
         )
@@ -222,7 +230,8 @@ def demo_app(directory: Path, port: int) -> tuple[FastAPI, ServerSettings]:
             if others:
                 app.state.links.listen(_free_address())
             await stack.enter_async_context(alone(app))
-            app.state.runtime.orchestrator.store.keep_cache_use(_CACHE)
+            orchestrator = app.state.runtime.orchestrator
+            orchestrator.store.keep_cache_use(_cache_use(orchestrator.spec(INITIAL[0][0])))
             for other, machine in others:
                 await _pair(app.state.links, other.state.links, machine)
             yield

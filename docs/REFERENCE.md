@@ -603,6 +603,22 @@ saved: twice the highest use, at least one and a quarter conversations of full l
 models need for `--max-num-seqs` requests (256 unless the command sets it). This needs
 `--kv-cache-memory-bytes` in the command. Readings are samples, so a short peak can be missed. Nothing is changed for you.
 
+The figures belong to one launch configuration, so another one starts from nothing:
+
+- Of a `vllm` command the model, the options that change its memory use (such as context length, memory share, KV cache
+  size, data type, quantization and parallel sizes), the working directory and the container's mounts count. The port, the
+  served name and an API key do not.
+- Equal spellings are equal: `--max-model-len 4096` and `--max_model_len=4K`, or the same options in another order. An
+  option left out is not the same as its default written out.
+- Of a script around vLLM everything counts, with all its arguments and environment.
+- Not seen: another container image or vLLM version, and a change inside a `--config` file.
+- Up to 8 configurations per profile are kept, so going back to one finds its figures.
+- Figures from before this was introduced are dropped, as their options are not known. A workload that was running during
+  the upgrade is watched again from its next start.
+
+The largest sampled memory in the dashboard is another figure: it is kept in memory only, for one run of a workload. No
+measurement ever changes a declared charge.
+
 **A failed start.** The last output of a container is kept in `failed-starts/<profile>.log` of the state directory. Only you
 can read it, as it may hold secrets.
 
