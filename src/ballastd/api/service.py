@@ -65,7 +65,7 @@ from ballastd.api.schemas import (
 )
 from ballastd.autosettings import SETTINGS, AutoSettingsChange
 from ballastd.buildinfo import build_commit
-from ballastd.errors import BallastError, UnknownReservation, UnknownWorkload
+from ballastd.errors import BallastError, ProbeError, UnknownReservation, UnknownWorkload
 from ballastd.lease import Lease, TimerChoice, expires_at_ns, is_expired
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
@@ -83,6 +83,7 @@ from ballastd.orchestrator.advice import (
 from ballastd.orchestrator.evictions import Cause
 from ballastd.orchestrator.optimise import Kept, metrics_sources
 from ballastd.probes.activity import read_host_counters
+from ballastd.probes.protocol import SystemPressureProbe
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.shadow import Rule, ShadowArm
 from ballastd.store import DB_FILENAME, WorkloadRecord
@@ -104,12 +105,13 @@ def _host_os() -> str:
 
 
 def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
+    note = plan.priority_note()
     return PlanResponse(
         workload=name,
         feasible=plan.feasible,
         needs_eviction=plan.needs_eviction,
         victims=plan.victims,
-        reasons=plan.reasons,
+        reasons=plan.reasons if note is None else (*plan.reasons, note),
         pools=tuple(
             PoolPlanView(
                 pool=p.pool_id,
@@ -340,9 +342,10 @@ class BallastService:
         )
 
     async def _psi(self) -> PsiView:
-        guard = self.runtime.components.guard if self.runtime.components else None
+        components = self.runtime.components
+        guard = components.guard if components else None
         if guard is None:
-            return PsiView(enabled=False)
+            return await self._system_pressure(components.pressure if components else None)
         verdict = await asyncio.to_thread(guard.check)
         pressure = verdict.pressure
         return PsiView(
@@ -355,6 +358,17 @@ class BallastService:
             full_limit=guard.thresholds.full_avg10,
             errors=verdict.errors,
         )
+
+    @staticmethod
+    async def _system_pressure(probe: SystemPressureProbe | None) -> PsiView:
+        """Without a guard: what the system itself says, which stops nothing."""
+        if probe is None:
+            return PsiView(enabled=False)
+        try:
+            found = await asyncio.to_thread(probe.read_system_pressure)
+        except ProbeError as exc:
+            return PsiView(enabled=False, errors=(f"pressure: {exc}",))
+        return PsiView(enabled=False, level=found.level, available_percent=found.available_percent)
 
     def _swap(self, pool_id: str) -> SwapView | None:
         orch = self.runtime.orchestrator
@@ -890,6 +904,7 @@ class BallastService:
             cgroup=request.cgroup,
             pid=request.pid,
             boot_id=request.boot_id,
+            wait_s=request.wait_s,
         )
         rid = result.reservation.reservation_id
         return ReserveResponse(

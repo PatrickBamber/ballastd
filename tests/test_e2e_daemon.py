@@ -26,6 +26,7 @@ import socket
 import subprocess
 import sys
 import time
+import tomllib
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -829,6 +830,46 @@ def test_reservation_survives_sigkill_restart(daemon: Daemon) -> None:
     assert status["pools"][0]["reserved_bytes"] == 12 * GIB
     api.call("DELETE", f"/reservations/{rid}", {"owner": "k"})
     assert api.call("GET", "/status")["pools"][0]["reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("client", ["claude-code", "codex", "cursor", "generic"])
+def test_the_printed_mcp_entry_reaches_a_guarded_local_daemon(
+    auth_daemon: Daemon, client: str
+) -> None:
+    conf = auth_daemon.directory / "xdg" / "ballastd"
+    conf.mkdir(parents=True)
+    (conf / "ballastd.toml").write_text(f"[api]\nport = {auth_daemon.port}\n")
+    (conf / "ballastd.env").write_text(f"BALLASTD_MUTATE_TOKEN={MUTATE}\n")
+    (conf / "ballastd.env").chmod(0o600)
+    names = ("BALLAST_URL", "BALLAST_UDS", "BALLAST_TOKEN", "BALLASTD_TOKEN")
+    env = {**dict.fromkeys(names, ""), "XDG_CONFIG_HOME": str(conf.parent)}
+
+    def status(*options: str, expands: bool = True) -> dict[str, Any]:
+        printed = ballast("mcp", "config", "--client", client, "--json", *options, env=env)
+        assert printed.returncode == 0, printed.stderr
+        content = json.loads(printed.stdout)["content"]
+        assert MUTATE not in content
+        found = tomllib.loads(content) if client == "codex" else json.loads(content)
+        entry = found["mcp_servers" if client == "codex" else "mcpServers"]["ballastd"]
+        given = {name: "" if expands else text for name, text in entry.get("env", {}).items()}
+        done = subprocess.run(  # noqa: S603 - our own CLI
+            [entry["command"], *entry["args"]],
+            input=json.dumps(_rpc(1, "tools/call", {"name": "get_status", "arguments": {}})) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, **env, **given},
+            check=False,
+        )
+        result: dict[str, Any] = json.loads(done.stdout)["result"]
+        return result
+
+    for expands in (True, False):
+        found = status(expands=expands)
+        assert found["structuredContent"]["pools"][0]["pool"] == "unified"
+    refused = status("--url", auth_daemon.url)
+    assert refused["isError"]
+    assert "unauthorized" in json.dumps(refused)
 
 
 def test_client_autodiscovers_user_config_and_env_file(auth_daemon: Daemon) -> None:

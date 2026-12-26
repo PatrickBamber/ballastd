@@ -144,6 +144,7 @@ from ballastd.orchestrator.errors import (
     LeaseEvicted,
     OrchestratorInconsistent,
     RecentlyEvicted,
+    Shortage,
     ShuttingDown,
     StartFailed,
     UnknownSpec,
@@ -304,7 +305,8 @@ class OrchestratorStatus:
     unattributed: Mapping[str, int] = field(default_factory=dict)
     """Observed bytes per workload in pools it holds no charge in (blocks release)."""
     reserving: frozenset[str] = frozenset()
-    """Memory reservations still being admitted (possibly evicting)."""
+    """Memory reservations still being admitted (possibly evicting), without those that only
+    wait for room: these change nothing."""
     draining: bool = False
     readiness: Mapping[str, str] = field(default_factory=dict)
     """Last readiness result of each STARTING workload still being probed."""
@@ -335,6 +337,9 @@ def _per_pool(values: Mapping[str, int | None]) -> str:
     """``pool:bytes,...`` for audit fields (``-`` for an unknown amount)."""
     return ",".join(f"{p}:{'-' if v is None else v}" for p, v in sorted(values.items())) or "-"
 
+
+RESERVE_RETRY_AFTER_S = 1.0
+"""After how long a client may ask again for a reservation that did not fit."""
 
 #: :class:`PoolHeadroom` amounts logged with every ``reservation.*`` audit line.
 _POOL_TELEMETRY = (
@@ -454,6 +459,7 @@ class Orchestrator:
         #: owner release, operator stop, drain or lease expiry stops them at once.
         self._readying: set[str] = set()
         self._reserving: set[str] = set()
+        self._awaiting_room: set[str] = set()
         #: The cgroup each reserved process was in when last looked at, by reservation
         #: id. Every stored process target has an entry once a request resolved its
         #: own target, so :meth:`_check_claim` can run without any I/O.
@@ -592,7 +598,7 @@ class Orchestrator:
             inconsistent=self._inconsistent,
             unverified=dict(self._unverified),
             unattributed={w: b for w, b in self._unattributed.items() if b},
-            reserving=frozenset(self._reserving),
+            reserving=frozenset(self._reserving - self._awaiting_room),
             draining=self._draining > 0,
             readiness=dict(self._probing),
         )
@@ -657,7 +663,12 @@ class Orchestrator:
     def plan(self, spec_name: str) -> EvictionPlan:
         """Dry run: what admitting ``spec_name`` now would evict. Mutates nothing."""
         spec = self.spec(spec_name)
-        return plan_eviction(self._ledger, spec.charges, self._victim_candidates())
+        return plan_eviction(
+            self._ledger,
+            spec.charges,
+            self._victim_candidates(),
+            priority=self._priority(spec_name),
+        )
 
     def startup_warning(self, spec: WorkloadSpec, victims: Iterable[str] = ()) -> str | None:
         """vLLM's own demand on free memory, if less will be free. Never refuses a start: not
@@ -1004,6 +1015,7 @@ class Orchestrator:
                 self._ledger.entry(wid).charges,
                 self._victim_candidates(),
                 workload_id=wid,
+                priority=self._priority(req.spec_name),
             )
             if plan.feasible and plan.needs_eviction:
                 if req.approved_victims is not None:
@@ -1130,6 +1142,9 @@ class Orchestrator:
                     "workload.stopping", victim, previous=_S.RUNNING.value, reason="evicted"
                 )
 
+    def _priority(self, spec_name: str) -> int:
+        return self._policies.get(spec_name, WorkloadPolicy()).priority
+
     def _victim_candidates(self) -> list[VictimInfo]:
         out: list[VictimInfo] = []
         for entry in self._ledger.entries():
@@ -1173,14 +1188,17 @@ class Orchestrator:
         cgroup: str | None = None,
         pid: int | None = None,
         boot_id: str | None = None,
+        wait_s: float | None = None,
     ) -> ReserveResult:
         """Reserve ``nbytes`` of a pool for ``owner`` (external / one-shot work).
 
         Admitted like a workload: a fresh sweep, then an atomic gate check and
-        durable insert. If the pool is short and ``evict`` is set, lower-priority
-        evictable RUNNING workloads are stopped and their release verified first
-        (pinned workloads, the safety floor and other reservations are never
-        touched). Raises :class:`InsufficientMemory` when it cannot fit.
+        durable insert. If the pool is short and ``evict`` is set, evictable
+        RUNNING workloads are stopped and their release verified first. A
+        reservation counts as priority 0, so only workloads of priority 0 or
+        lower are stopped (pinned workloads, the safety floor and other
+        reservations are never touched). Raises :class:`InsufficientMemory` when it cannot
+        fit, with ``wait_s`` only once that time has passed without room for it.
 
         ``cgroup`` or ``pid`` attributes it from the start (see
         :meth:`attribute_reservation`). Admission still needs room for all of
@@ -1198,7 +1216,15 @@ class Orchestrator:
         self._reserving.add(rid)
         try:
             return await self._admit_reservation(
-                rid, pool, nbytes, owner, ttl_s=ttl_s, label=label, evict=evict, claim=claim
+                rid,
+                pool,
+                nbytes,
+                owner,
+                ttl_s=ttl_s,
+                label=label,
+                evict=evict,
+                claim=claim,
+                wait_s=wait_s or 0.0,
             )
         except BaseException:
             self._abandon_reservation_switch(rid)
@@ -1218,9 +1244,11 @@ class Orchestrator:
         label: str | None,
         evict: bool,
         claim: Claim | None,
+        wait_s: float,
     ) -> ReserveResult:
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.config.admission_timeout_s
+        began = loop.time()
+        deadline = began + max(self.config.admission_timeout_s, wait_s)
 
         def build() -> Reservation:
             return Reservation.create(
@@ -1248,6 +1276,13 @@ class Orchestrator:
             if plan.feasible and plan.needs_eviction:
                 return await self._evict_then_reserve_memory(rid, plan, build, claim)
             if not plan.reasons and not plan.feasible and not self._relief_pending(rid, plan):
+                if (left := began + wait_s - loop.time()) > 0:
+                    self._awaiting_room.add(rid)
+                    try:
+                        await self._wait_for_room(rid, pool, nbytes, left)
+                    finally:
+                        self._awaiting_room.discard(rid)
+                    continue
                 detail = None
                 if not evict:
                     could = plan_reservation(
@@ -1255,10 +1290,32 @@ class Orchestrator:
                     )
                     if could.feasible:
                         detail = f"{could.describe()}, but eviction is disabled (evict=false)"
-                raise InsufficientMemory(rid, plan, detail=detail)
+                shortage = Shortage(
+                    pool=pool,
+                    requested_bytes=nbytes,
+                    admissible_bytes=self._ledger.pool_headroom(pool).admissible,
+                    waited_s=round(loop.time() - began, 3) if wait_s else 0.0,
+                    retry_after_s=RESERVE_RETRY_AFTER_S,
+                )
+                raise InsufficientMemory(rid, plan, detail=detail, shortage=shortage)
             if loop.time() >= deadline:
                 raise AdmissionTimeout(f"{rid}: reservation still blocked: {plan.describe()}")
             await self._wait_change(self.config.poll_interval_s)
+
+    async def _wait_for_room(self, rid: str, pool: str, nbytes: int, timeout_s: float) -> None:
+        """Until the ledger has room, admission closes, or the time is up.
+
+        Waiting measures nothing itself: releases and the daemon's regular sweeps change
+        the ledger. The caller sweeps before it decides.
+        """
+        loop = asyncio.get_running_loop()
+        until = loop.time() + timeout_s
+        while (left := until - loop.time()) > 0:
+            if self._closing or self._draining or self._inconsistent is not None:
+                return
+            if self._ledger.reservation_gate(rid, pool, nbytes).allowed:
+                return
+            await self._wait_change(left)
 
     def _try_reserve_memory(
         self, build: Callable[[], Reservation], claim: Claim | None

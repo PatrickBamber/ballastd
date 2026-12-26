@@ -87,6 +87,15 @@ change the model: a STARTING request may already stay STARTING arbitrarily long
 surviving STARTING row STARTING and resuming its probe is the model's Recover,
 which preserves `wal` phases. No TLA+ or schema change was needed.
 
+Workload priority is not modelled either: the model has one resident and no
+priorities. Which running workloads a request may evict is decided in the pure
+planner, before **BeginSwitch**, and is covered by unit and property tests: never
+a pinned one, nor one with a strictly higher priority than the incoming work.
+This only removes **BeginSwitch** steps. A request that may evict nobody behaves
+like a cooling request whose cooldown never ends, which TLC already explores.
+The model does not show that the daemon refuses such a request at once instead
+of letting it wait: **Close** is always enabled here.
+
 The times of successful starts, kept for people (`typical_start_s`), are never
 part of a decision and are not modelled.
 

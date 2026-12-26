@@ -85,6 +85,21 @@ _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 
 
+_HOST_PID_NAMESPACE = "pid:[4026531836]"
+"""``PROC_PID_INIT_INO`` of Linux, which is the same on every host."""
+
+
+def has_host_pids() -> bool:
+    """Whether a PID means the same to this process and to a daemon on the host. In a
+    container it may be another process there, although the boot id is the same."""
+    if not is_linux():
+        return True
+    try:
+        return str(Path("/proc/self/ns/pid").readlink()) == _HOST_PID_NAMESPACE
+    except OSError:
+        return False
+
+
 def is_windows() -> bool:
     return sys.platform == "win32"
 

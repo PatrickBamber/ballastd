@@ -196,6 +196,8 @@ def test_health_ready_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
             "full_avg10": None,
             "some_limit": None,
             "full_limit": None,
+            "level": None,
+            "available_percent": None,
             "errors": [],
         }
 
@@ -309,6 +311,40 @@ def test_eviction_and_insufficient_memory(tmp_path: Path) -> None:
         assert unknown.data["error"]["code"] == "unknown_spec"
 
     run_app(tmp_path, scenario)
+
+
+def test_plan_and_lease_say_that_a_higher_priority_stands_in_the_way(tmp_path: Path) -> None:
+    config = make_config(tmp_path, admission_timeout_s=60.0)
+    important = config.policies["small"].model_copy(update={"priority": 10})
+    config = config.model_copy(update={"policies": {"small": important}})
+    settings = ServerSettings(config=config, driver="fake", auth=AuthConfig())
+
+    async def scenario(c: AsgiClient) -> None:
+        small = (await c.request("POST", "/leases", {"workload": "small", "owner": "a"})).data
+        plan = (await c.request("POST", "/plan", {"workload": "big"})).data
+        assert not plan["feasible"]
+        assert plan["victims"] == []
+        assert "higher priority" in plan["summary"]
+        assert small["workload_id"] in plan["summary"]
+        (reason,) = plan["reasons"]
+        assert "higher priority than 0" in reason
+        assert small["workload_id"] in reason
+        refused = await asyncio.wait_for(
+            c.request("POST", "/leases", {"workload": "big", "owner": "b"}), 5.0
+        )
+        assert refused.status == 409
+        assert refused.data["error"]["code"] == InsufficientMemory.code
+        assert "higher priority" in refused.data["error"]["message"]
+        assert small["workload_id"] in refused.data["error"]["message"]
+        assert [x["owner"] for x in (await c.request("GET", "/leases")).data] == ["a"]
+        (kept,) = (await c.request("GET", "/workloads")).data
+        assert (kept["workload_id"], kept["state"]) == (small["workload_id"], "running")
+
+    async def main() -> None:
+        async with running(create_app(settings)) as client:
+            await scenario(client)
+
+    asyncio.run(main())
 
 
 def test_profiles_and_workload_stop(tmp_path: Path) -> None:

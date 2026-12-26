@@ -7,6 +7,7 @@ from ballastd.probes.cgroup_v2 import CgroupV2Probe
 from ballastd.probes.drm_fdinfo import DrmFdinfoProbe
 from ballastd.probes.hardware import AllGpus, HardwareDetector, HardwareReport
 from ballastd.probes.linux_uma import LinuxUMAProbe
+from ballastd.probes.macos_private import MacosPrivateMemory
 from ballastd.probes.macos_uma import AppleGpuProbe, MacosUnifiedMemoryProbe
 from ballastd.probes.nvml import NvmlProbe
 from ballastd.probes.process_group import ProcessGroupProbe
@@ -51,6 +52,7 @@ __all__ = [
     "HardwareDetector",
     "HardwareReport",
     "LinuxUMAProbe",
+    "MacosPrivateMemory",
     "MacosUnifiedMemoryProbe",
     "MemInfo",
     "MemInfoProbe",

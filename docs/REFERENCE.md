@@ -53,7 +53,9 @@ Details behind the [README](../README.md). Step-by-step instructions are in
   `release_reservation`, `drain`, `get_auto_optimise_settings`, `get_shadow_report`, `set_auto_optimise_settings`.
   `ballast mcp config --client claude-code|codex|cursor|generic
   [--transport stdio|streamable-http]` prints a client entry. It refers to `BALLASTD_TOKEN`
-  (change with `--token-env`) and never contains the secret.
+  (change with `--token-env`) and never contains the secret. It names an address only if you give `--url` or
+  `BALLAST_URL`; without one, stdio finds the daemon of this machine and its token file, and streamable HTTP gets
+  the address from its `ballastd.toml`.
 
 ```sh
 ballast serve --config ballastd.toml          # foreground, instead of the service
@@ -152,14 +154,21 @@ exit or SIGINT/SIGTERM. CMD's exit status is forwarded. Without CMD it is held u
 signalled.
 
 - A reservation counts against headroom for plans, leases and other reservations. It can
-  evict lower-priority evictable workloads (verified), never `evictable = false` ones or the
-  safety floor.
+  evict evictable workloads of priority 0 or lower (verified), as a reservation counts as
+  priority 0. It never evicts `evictable = false` ones or takes the safety floor.
 - It survives daemon restarts and expires after its TTL unless renewed.
 - On Linux with a systemd user manager, CMD runs in its own transient scope and the
   reservation is *attributed* to it: only what CMD does not use yet stays held, so its memory
   is not counted twice. `--no-scope` (or `BALLAST_SCOPE=0`) turns this off.
-- For a job that already runs, use `--cgroup PATH` (Linux) or `--pid PID` (that one process,
-  without its children; the daemon's user must be able to read it).
+- On macOS it is attributed to CMD's process and everything that starts. On Linux without a
+  systemd user manager it is attributed to CMD's process alone, so what its children use
+  stays held as well. In a container with process IDs of its own, nothing is attributed.
+- For a job that already runs, use `--cgroup PATH` (Linux) or `--pid PID` (on macOS with
+  everything it started, elsewhere without its children; the daemon's user must be able to read it).
+- `--wait S` (`wait_s`, up to 60) waits for room instead of failing at once. Without it, a request that does
+  not fit fails with `insufficient_memory`. Its `details` name the `pool`, `requested_bytes`,
+  `admissible_bytes` and `retry_after_s`. Do not poll `GET /status` first: others can take the room
+  between the two calls. The daemon checks and reserves in one step.
 - On Linux, Docker starts containers outside the launcher's scope. By default,
   `ballast reserve 24GiB -- docker run --rm IMAGE` measures the container automatically.
   A private PATH entry captures the first `docker run` or `docker container run` at
@@ -232,6 +241,23 @@ interval_s = 2.0                   # defaults: 2.0 / 2.0, status 200..299
 timeout_s = 2.0
 ```
 
+## Which workloads are stopped
+
+Each profile has a `priority` in `[policies.NAME]` (-1000 to 1000, default 0). To make room,
+ballastd stops running workloads by these rules:
+
+- A workload never stops one of a strictly higher priority.
+- The lowest priority goes first. Of equal priority, the one unused longest goes first.
+- `evictable = false` pins a workload: it is not stopped, even for a higher priority.
+- A reservation has no priority of its own. It counts as priority 0, the default.
+- A running workload whose profile is no longer in the configuration counts as priority 0 too.
+
+If there is not enough room without stopping a higher priority, the request fails with
+`insufficient_memory` and nothing is stopped. The message and `ballast plan` name the running
+workloads that were left alone for their priority. It fails at once, unless another workload in that pool is
+just starting or stopping: then it waits for the outcome, up to `admission_timeout_s`. This is about making room only: `ballast optimise`, `drain` and a stop by the
+operator do not compare priorities.
+
 ## After an eviction
 
 ballastd is not in the path of a request, so a client in the middle of an answer only sees the
@@ -252,7 +278,8 @@ finished. What happened is told elsewhere:
 **Cooldown.** From the start of its eviction until 60 seconds after it has stopped, a workload starts only if
 it fits without evicting another one. Otherwise `POST /leases` answers 409 `recently_evicted`, also with
 `approved_victims`, and the plan says so. A running instance of a profile with a `placement_group` can still
-be reused, and the plan names it (`reusable`). Two agents thus cannot go on stopping each other's model. The
+be reused, and the plan names it (`reusable`). If only workloads of a higher priority are in the way, the
+answer is `insufficient_memory` without a time, as waiting for the cooldown does not help. Two agents thus cannot go on stopping each other's model. The
 time doubles with each eviction within an hour of the one before, up to 15 minutes. Instances that stop at the
 same time count as one. To start it sooner, stop the other workload yourself. `eviction_cooldown_s` in
 `[daemon]` changes the time, and `0.0` turns it off. The daemon forgets evictions when it restarts.
@@ -292,13 +319,24 @@ from Linux:
 - **Orphans after a restart:** if a main process exits while the daemon is down and leaves
   children, macOS cannot prove the group is still the workload's. The daemon warns, never
   signals it, and holds the charge until the group is gone. Stop such processes yourself.
+- **Reservations** are attributed to a process with everything it started. Counted is the resident memory
+  that each process holds alone, so several reservations add up. Memory that processes share
+  (a fork, a shared segment) and pages of mapped files stay held. So does what a process of another user holds, but for the largest one, and what a child keeps after
+  its parent has ended.
+- **Swap and pressure** in `GET /status` come from `vm.swapusage` and the kernel's own pressure
+  level. They are only shown: neither stops a start.
 - No PSI thrash guard, no `--cgroup`, no Docker workloads, no `demo` driver and no
-  `calibrate`. With several `--pid` reservations only the largest process is credited.
+  `calibrate`.
   (`ballast demo` itself works on macOS.)
 
 `driver = "fake"` admits and tracks leases without launching anything. Verified on real
 hardware: the launchd service and the `process` driver on a MacBook Pro (M2 Pro) with macOS
-27.2.1. CI covers the macOS code with canned `sysctl`/`vm_stat` output.
+27.2.1. CI runs the test suite and `scripts/mac_smoke.sh` on GitHub's `macos-latest` (Apple Silicon)
+with Python 3.12 and 3.14. Those are virtual machines: they do not test Metal memory of real models.
+
+`scripts/mac_smoke.sh` checks an installation on a Mac in a temporary directory: command line, daemon,
+a small real process, dashboard, tray and a clean end. `--pypi` tests the released package instead of
+the checkout. It installs nothing for the system.
 
 ## Windows
 
@@ -683,11 +721,12 @@ Each pool in `GET /status` and `ballast status --json` reports:
 | `unattributed_reserved_bytes` | The part of `reserved_bytes` whose use cannot be measured |
 | `headroom_bytes` | `observed_headroom - reservation_debt`: what every admission decision uses |
 | `admissible_bytes` | `headroom - floor`: the largest new charge that fits without eviction |
-| `swap` | On Linux with swap, for the pool of the host's memory: total and used bytes, and how fast it moves in and out |
+| `swap` | On Linux with swap and on macOS (0 of 0 until it makes a swap file), for the pool of the host's memory: total and used bytes, and how fast it moves in and out |
 
 `psi` in `GET /status` has the share of time that programs waited for memory, and the limits
 (`some_limit`, `full_limit`) at which new starts stop. The dashboard shows both, and warns from a
-fifth of a limit on.
+fifth of a limit on. On macOS, which has no PSI, `enabled` is `false`, and `level` (`normal`, `warning`
+or `critical`) and `available_percent` have what the kernel says.
 
 `GET /status` also reports `last_sweep_at`, `last_sweep_age_s`, `last_sweep_error` and
 `sweep_stale`. When the last sweep failed or is too old, `ballast status` prints
@@ -697,7 +736,7 @@ fifth of a limit on.
 
 An attributed reservation holds `max(0, reserved - usage)`, measured on every sweep. For
 `--pid`, usage is the process's proportional share of its anonymous memory (`Pss_Anon`) plus
-its GPU memory. When a 12 GiB reservation's job has allocated 10 GiB, 2 GiB stay held.
+its GPU memory. On macOS it is the private memory of the process and its descendants. When a 12 GiB reservation's job has allocated 10 GiB, 2 GiB stay held.
 
 An unattributed reservation is held in full, so memory its job allocates is counted twice.
 This is deliberate: assuming the job had finished allocating could admit work that runs the

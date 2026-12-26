@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Collection, Iterable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, ClassVar
 
 from ballastd.errors import BallastError, LeaseError
@@ -26,6 +26,7 @@ __all__ = [
     "OrchestratorInconsistent",
     "RecentlyEvicted",
     "RecoveryBlocked",
+    "Shortage",
     "ShuttingDown",
     "StartFailed",
     "ThrashDetected",
@@ -52,15 +53,40 @@ class ThrashDetected(OrchestratorError):
         super().__init__(f"admission blocked: {verdict.reason}")
 
 
+@dataclass(frozen=True, slots=True)
+class Shortage:
+    """Why a reservation did not fit just now. The pool is large enough for it, so the same
+    request may fit once other work gives memory back."""
+
+    pool: str
+    requested_bytes: int
+    admissible_bytes: int | None
+    """The largest reservation that would have fit without an eviction."""
+    waited_s: float
+    retry_after_s: float
+
+
 class InsufficientMemory(OrchestratorError):
     """No eviction plan can make room for the request; nothing was stopped."""
 
     code: ClassVar[str] = "insufficient_memory"
 
-    def __init__(self, workload_id: str, plan: EvictionPlan, *, detail: str | None = None) -> None:
+    def __init__(
+        self,
+        workload_id: str,
+        plan: EvictionPlan,
+        *,
+        detail: str | None = None,
+        shortage: Shortage | None = None,
+    ) -> None:
         self.workload_id = workload_id
         self.plan = plan
+        self.shortage = shortage
         super().__init__(f"{workload_id}: {detail or plan.describe()}")
+
+    def details(self) -> list[dict[str, object]]:
+        """For a reservation: what would fit now, and when to ask again."""
+        return [] if self.shortage is None else [asdict(self.shortage)]
 
 
 class EvictionFailed(OrchestratorError):

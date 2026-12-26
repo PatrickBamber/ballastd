@@ -1,0 +1,401 @@
+"""The rules, the configuration and what is read from the system, without any process."""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from ballastd_coord import rules, runner, settings
+from ballastd_coord.config import DEFAULT_TEXT, Config, ConfigError, load, parse, size
+from ballastd_coord.host import parse_family
+from ballastd_coord.platforms import (
+    FallbackNice,
+    LinuxCgroup,
+    MacosQos,
+    Memory,
+    detect,
+    macos,
+    named,
+)
+from ballastd_coord.registry import Job
+from ballastd_coord.runner import ram_pool
+
+GIB = 2**30
+
+
+def job(name: str, kind: str, state: str = "running", **more: Any) -> Job:
+    return Job(id=name, kind=kind, name=name, state=state, **more)
+
+
+def test_the_file_that_enable_writes_holds_the_defaults(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(DEFAULT_TEXT)
+    config = load(path)
+    assert config == Config(enabled=True)
+    assert config.weights["batch"] < 100 < config.weights["latency"]
+    assert not config.limits_allowed
+    assert not load(tmp_path / "none.toml").enabled
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x = 1",
+        "[weights]\nother = 1",
+        "[weights]\nbatch = 0",
+        "[weights]\nbatch = true",
+        "[memory]\nheadroom = 2",
+        '[memory]\nheadroom = "much"',
+        "[wait]\nlongest_s = nan",
+        "[wait]\nlongest_s = -1",
+        "[limits]\nallowed = 1",
+        "[macos]\nbatch = 1",
+        '[macos]\nbatch = "fast"',
+        "weights = 1",
+        "[",
+    ],
+)
+def test_a_wrong_configuration_is_refused(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigError):
+        load(path)
+
+
+def test_sizes() -> None:
+    assert [size(t) for t in ("2G", "512 MiB", "1.5g", "7", "1KB")] == [
+        2 * GIB,
+        512 * 2**20,
+        3 * 2**29,
+        7,
+        1024,
+    ]
+    for bad in ("", "G", "-1G", "1X", "1e3"):
+        with pytest.raises(ValueError, match="no size"):
+            size(bad)
+
+
+def test_a_benchmark_waits_for_batch_jobs_and_holds_back_new_ones() -> None:
+    batch, bench = job("tests", "batch"), job("bench", "benchmark", "waiting")
+    new = job("new", "batch", "waiting")
+    assert "tests" in str(rules.turn_reason([batch, bench], bench))
+    assert "bench" in str(rules.turn_reason([batch, bench, new], new))
+    assert "bench" in str(rules.must_pause([batch, bench], "tests"))
+    assert rules.turn_reason([job("tests", "batch", "paused"), bench], bench) is None
+    assert rules.turn_reason([job("chat", "latency"), bench], bench) is None
+    assert rules.turn_reason([bench, job("chat", "latency")], job("chat", "latency")) is None
+    assert rules.must_pause([batch], "tests") is None
+
+
+def test_benchmarks_take_turns_in_order() -> None:
+    first = job("one", "benchmark", "waiting", since=1.0)
+    second = job("two", "benchmark", "waiting", since=2.0)
+    assert rules.turn_reason([first, second], first) is None
+    assert "one" in str(rules.turn_reason([first, second], second))
+    running = job("two", "benchmark", since=2.0)
+    assert "two" in str(rules.turn_reason([first, running], first))
+
+
+def test_a_job_never_waits_for_what_started_it_nor_for_what_it_started() -> None:
+    bench = job("bench", "benchmark")
+    inner = job("inner", "batch", "waiting", parent="bench")
+    assert rules.turn_reason([bench, inner], inner) is None
+    script = job("script", "batch")
+    nested = job("nested", "benchmark", "waiting", parent="script")
+    assert rules.turn_reason([script, nested], nested) is None
+    assert rules.must_pause([script, nested], "script") is None
+    loop = [job("a", "batch", parent="b"), job("b", "batch", parent="a")]
+    assert rules.family(loop, "a") == {"a", "b"}
+
+
+def test_scripts_that_start_jobs_themselves_never_wait_in_a_circle() -> None:
+    script = job("script", "batch")
+    waits = job("bench", "benchmark", "waiting", since=1.0)
+    inner = job("inner", "batch", "waiting", parent="script", since=2.0)
+    assert rules.turn_reason([script, waits, inner], inner) is None
+    assert "script" in str(rules.turn_reason([script, waits, inner], waits))
+    paused = job("inner", "batch", "paused", parent="script")
+    assert rules.turn_reason([script, waits, paused], waits) is None
+    other = job("other", "batch")
+    one = job("one", "benchmark", "waiting", parent="script", since=1.0)
+    two = job("two", "benchmark", "waiting", parent="other", since=2.0)
+    assert rules.turn_reason([script, other, one, two], one) is None
+    assert "one" in str(rules.turn_reason([script, other, one, two], two))
+
+
+def test_what_belongs_to_a_benchmark_does_not_pause_for_another() -> None:
+    first, second = job("one", "benchmark"), job("two", "benchmark", "waiting")
+    inner = job("inner", "batch", parent="one")
+    assert rules.must_pause([first, second, inner], "inner") is None
+    assert rules.must_pause([first, second, inner], "one") is None
+
+
+def test_memory_that_was_promised_is_not_free() -> None:
+    mine = job("mine", "batch", "waiting", memory_bytes=4 * GIB)
+    other = job("other", "batch", memory_bytes=6 * GIB, pid=7)
+    assert rules.memory_reason([mine], mine, 7 * GIB, 2 * GIB, lambda _: 0) is None
+    reason = rules.memory_reason([mine, other], mine, 10 * GIB, 2 * GIB, lambda _: GIB)
+    assert reason == (
+        "it needs 4.0 GiB, but 10.0 GiB are free, 5.0 GiB promised to other jobs, "
+        "and 2.0 GiB stay free"
+    )
+    assert rules.memory_reason([mine, other], mine, 7 * GIB, 2 * GIB, lambda _: 9 * GIB) is None
+    held = job("other", "batch", memory_bytes=6 * GIB, held_by_ballastd=True)
+    assert rules.memory_reason([mine, held], mine, 7 * GIB, 2 * GIB, lambda _: 0) is None
+
+
+def test_the_memory_of_macos() -> None:
+    pages = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        "Pages free:                               1000.\n"
+        "Pages active:                             5000.\n"
+        "Pages inactive:                           4000.\n"
+        "Pages speculative:                         500.\n"
+        "Pages purgeable:                           200.\n"
+        '"Translation faults":                 123456789.\n'
+        "File-backed pages:                        2000.\n"
+        "Anonymous pages:                          7000.\n"
+    )
+    size = 100_000 * 16384
+    assert macos.parse_memory(pages, f"{size}\n50\n1\n") == Memory(3200 * 16384)
+    assert macos.parse_memory(pages, f"{size}\n2\n1\n") == Memory(2000 * 16384)
+    assert macos.parse_memory(pages, "") == Memory(3200 * 16384)
+    assert macos.parse_memory("something else", "") == Memory()
+    for level, word in ((2, "warning"), (4, "critical")):
+        found = macos.parse_memory(pages, f"{size}\n50\n{level}\n")
+        assert word in str(found.problem)
+
+
+def test_the_limiter_of_macos_reads_and_reckons() -> None:
+    listing = "  7   0:01.50\n  7   1:00.25\n 8 9:00.00\n  7 1:00:00.00\n 7 x\n"
+    assert macos.group_seconds(listing, 7) == 1.5 + 60.25 + 3600
+    assert macos.share(2.0, used_s=4.0, ran_s=0.5) == 0.25
+    assert macos.share(2.0, used_s=0.5, ran_s=0.5) == 1.0
+    assert macos.share(0.01, used_s=8.0, ran_s=0.5) == 0.02
+    assert macos.share(1.0, used_s=-3.0, ran_s=0.5) is None
+    assert macos.group_seconds("7 1-02:03:04\n", 7) == 86400 + 7384
+    assert macos.share(0.5, used_s=0.0, ran_s=0.03) == 1.0
+    assert macos.share(0.1, used_s=0.0, ran_s=0.01) == pytest.approx(0.1)
+
+
+class Simulated:
+    """A clock that only moves when somebody waits, and a job that ends at a set time."""
+
+    pid = 7
+
+    def __init__(self, lasts: float) -> None:
+        self.now, self.lasts = 0.0, lasts
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    def wait(self, timeout: float) -> int:
+        self.now += timeout
+        if self.now < self.lasts:
+            raise subprocess.TimeoutExpired("job", timeout)
+        return 0
+
+
+def limited(monkeypatch: pytest.MonkeyPatch, per_look: float, lasts: float) -> list[object]:
+    """What a limiter of half a processor does with a job that uses so much between two looks."""
+    job = Simulated(lasts)
+    did: list[object] = []
+    used = iter(each * per_look for each in range(1000))
+
+    def look(_: int) -> float:
+        did.append("look")
+        return next(used)
+
+    monkeypatch.setattr("os.cpu_count", lambda: 8)
+    monkeypatch.setattr(macos.DutyCycle, "_send", staticmethod(lambda _, sent: did.append(sent)))
+    monkeypatch.setattr(macos, "time", job)
+    assert macos.DutyCycle(0.5, look).watch(cast("subprocess.Popen[bytes]", job)) == 0
+    return did
+
+
+def test_the_limiter_pauses_a_busy_job_and_looks_while_it_is_paused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    did = limited(monkeypatch, 2.0, 2.2)
+    sent = [each for each in did if each != "look"]
+    assert len(sent) >= 10
+    assert sent == [signal.SIGSTOP, signal.SIGCONT] * (len(sent) // 2)
+    later = [at for at, each in enumerate(did) if each == "look"][2:]
+    assert later
+    assert all(did[at - 1] == signal.SIGSTOP for at in later)
+
+
+def test_the_limiter_leaves_an_idle_job_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    did = limited(monkeypatch, 0.0, 1.8)
+    assert did.count(signal.SIGSTOP) == did.count(signal.SIGCONT) > 0
+    assert did[-2:] == ["look", "look"]
+    assert signal.SIGSTOP not in did[did.index("look", 1) + 1 :]
+
+
+def test_a_limit_never_pauses_ballast_reserve(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    groups: list[int] = []
+
+    class Watches:
+        def watch(self, process: subprocess.Popen[bytes]) -> int:
+            groups.append(os.getpgid(process.pid))
+            return process.wait()
+
+    monkeypatch.setattr(MacosQos, "limiter", lambda *_: Watches())
+    marker = str(tmp_path / "started")
+    given = [marker, "macos-qos", "-", "100", "0.5", sys.executable, "-c", "raise SystemExit(5)"]
+    assert runner.child(given) == 5
+    assert len(groups) == 1
+    assert groups[0] != os.getpgid(0)
+    assert Path(marker).exists()
+
+
+def test_a_backend_is_found_by_its_name() -> None:
+    for backend in (LinuxCgroup, MacosQos, FallbackNice):
+        assert isinstance(named(backend.name), backend)
+
+
+def test_every_platform_says_what_a_class_gets(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = Config(enabled=True)
+    assert "utility QoS" in MacosQos().gives("batch", config)
+    assert "efficiency cores" in MacosQos().gives("batch", Config(macos_batch="background"))
+    assert MacosQos().gives("latency", config) == "default QoS"
+    assert MacosQos().treatment("batch", config) == "utility"
+    assert parse("").macos_batch == parse(DEFAULT_TEXT).macos_batch == "utility"
+    assert "weight 35" in LinuxCgroup().gives("batch", config)
+    assert FallbackNice().gives("batch", config) == "nice 19"
+    with pytest.raises(OSError, match="needs macOS"):
+        FallbackNice().prefix(100, 1.0)
+    monkeypatch.setattr(LinuxCgroup, "works", lambda: False)
+    names = [detect(system).name for system in ("darwin", "linux", "freebsd14")]
+    assert names == ["macos-qos", "fallback-nice", "fallback-nice"]
+
+
+def test_what_a_process_does_to_itself_on_macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[int, int, int]] = []
+    monkeypatch.setattr("os.setpriority", lambda *given: calls.append(given))
+    mac = MacosQos()
+    assert mac.become("background", ["x"]) == ["x"]
+    assert calls == [(4, 0, 0x1000), (0, 0, 19)]
+    calls.clear()
+    assert mac.become("utility", ["x"])[-3:] == ["-c", "utility", "x"]
+    assert calls == [(4, 0, 0), (0, 0, 19)]
+    calls.clear()
+    assert mac.become("default", ["x"]) == ["x"]
+    assert calls == [(4, 0, 0)]
+
+
+def test_the_family_of_a_process() -> None:
+    listing = " 10 1 5\n 11 10 100\n 12 11 300\n 13 1 900\n 14 14 7\n x y z\n"
+    assert parse_family(listing, 10) == 300 * 1024
+    assert parse_family(listing, 99) == 0
+
+
+def test_the_pool_of_ballastd_that_programs_use() -> None:
+    card = {"pool": "gpu0", "kind": "vram", "headroom_bytes": 9, "floor_bytes": 0}
+    ram = {"pool": "ram", "kind": "ram", "headroom_bytes": 9, "floor_bytes": 2}
+    assert ram_pool({"pools": [card, ram]}) == ("ram", 7)
+    assert ram_pool({"pools": [card]}) is None
+    assert ram_pool({"pools": [{**ram, "headroom_bytes": None}]}) is None
+
+
+def test_a_setting_changes_and_all_else_stays() -> None:
+    text = DEFAULT_TEXT.replace("batch = 35", "batch = 35  # mine")
+    changed = settings.replaced(text, "weights.batch", "50")
+    assert changed == text.replace("batch = 35  # mine", "batch = 50  # mine")
+    assert settings.replaced(changed, "weights.batch", "35") == text
+    assert parse(settings.replaced(text, "memory.headroom", '"4G"')).headroom_bytes == 4 * GIB
+    assert settings.values(changed)["weights.batch"] == 50
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "# only a comment",
+        "[weights]",
+        "[weights]\n# batch = 1\nlatency = 5",
+        "[weights]\r\nbatch = 7\r\n",
+        "[weights]\r\nlatency = 7\r\n",
+        "[weights] # c\r\nlatency = 7\r\n",
+        "[wait]\r\nlongest_s = 1\r\n",
+        "[ weights ] # x\r\nbatch = 7\r\n\r\n[wait]\r\nlongest_s = 1\r\n",
+        "[wait]\nlongest_s = 1\n[weights]\n\tbatch=7#x",
+    ],
+)
+def test_a_setting_finds_its_place_in_any_file(text: str) -> None:
+    before = settings.values(text)
+    changed = settings.replaced(text, "weights.batch", "50")
+    assert settings.values(changed) == {**before, "weights.batch": 50}
+    assert "\n" not in changed.replace("\r\n", "") or "\r\n" not in text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "weights = { batch = 7 }",
+        "weights.batch = 7",
+        '[weights]\n"batch" = 7',
+        '["weights"]\nbatch = 35',
+        '[memory]\nheadroom = """\n2G"""',
+    ],
+)
+def test_a_file_that_it_cannot_change_safely_is_left_alone(text: str) -> None:
+    key = "memory.headroom" if "memory" in text else "weights.batch"
+    with pytest.raises(ConfigError, match="edit it by hand"):
+        settings.replaced(text, key, '"3G"' if "memory" in text else "50")
+
+
+@pytest.mark.parametrize(
+    ("key", "typed"),
+    [
+        ("weights.batch", "0"),
+        ("weights.batch", "2.5"),
+        ("weights.batch", "true"),
+        ("weights.batch", "5\nlatency = 1"),
+        ("weights.batch", "5 # x"),
+        ("weights.batch", "[5]"),
+        ("weights.batch", ""),
+        ("memory.headroom", "much"),
+        ("memory.headroom", '2G"\nx = "'),
+        ("wait.longest_s", "-1"),
+        ("wait.longest_s", "nan"),
+        ("limits.allowed", "yes"),
+        ("limits.allowed", "1"),
+        ("macos.batch", "fast"),
+    ],
+)
+def test_a_wrong_value_is_refused_as_in_the_file(key: str, typed: str) -> None:
+    with pytest.raises(ConfigError):
+        settings.replaced(DEFAULT_TEXT, key, settings.literal(key, typed))
+
+
+def test_a_file_is_written_whole_or_not_at_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real, link = tmp_path / "real.toml", tmp_path / "config.toml"
+    real.write_text("old")
+    real.chmod(0o640)
+    link.symlink_to(real)
+    settings.write(link, "new")
+    assert (link.is_symlink(), real.read_text()) == (True, "new")
+    assert real.stat().st_mode & 0o777 == 0o640
+
+    def full(_: int) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("os.fsync", full)
+    with pytest.raises(OSError, match="disk full"):
+        settings.write(link, "newer")
+    assert real.read_text() == "new"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["config.toml", "real.toml"]

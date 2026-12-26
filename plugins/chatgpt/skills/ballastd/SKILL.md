@@ -56,7 +56,8 @@ do not start work.
    the model was stopped to free memory for other work. Do not start it again at once, and do
    not stop the other one: tell the user which it was (`evicted_for`), and wait `retry_after_s` from `details`, or from the
    `endings` of `get_status`. Until then `acquire_lease` fails with `recently_evicted` unless the
-   model fits without stopping anything.
+   model fits without stopping anything. If it says `insufficient_memory` and names workloads of a
+   higher priority, the wait does not help: tell the user.
 
 ## Reserve memory for an external job
 
@@ -65,8 +66,10 @@ do not start work.
    already runs on the daemon's host, add its `pid` or `cgroup`.
 
    ```json
-   {"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "codex-task-1", "ttl_s": 900, "evict": false}}
+   {"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "codex-task-1", "ttl_s": 900, "evict": false, "wait_s": 30}}
    ```
+
+   `wait_s` waits up to 60 s for room. Do not poll `get_status` for it: another caller can be faster.
 
 2. Call `renew_reservation` before `ttl_s` runs out. `list_reservations` shows the time left.
 
