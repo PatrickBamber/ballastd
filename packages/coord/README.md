@@ -82,7 +82,7 @@ bcoord cancel ID                             # asks it to end, and forces it aft
 - *the supervisor of the job is killed:* a second process ends the job, gives its memory back, records `lost` and still tells you.
 - *both are killed at the same moment:* the command goes on and gives its memory back when it ends. The next
   `bcoord` command that looks at the jobs asks what is left to end, one after `jobs.grace_s` forces it, and once it is gone the job is `lost`. `bcoord wait ID` does
-  all of that. Nobody is told in this case.
+  all of that. Nobody is told in this case. If only processes without the environment of the job are left, they stay: nothing proves whose they are.
 - *the supervisor is killed while it starts the command:* the command never begins, as it waits for a word of the supervisor.
 - *a cancel arrives as the job ends:* the record says what really happened first.
 - *a notification fails:* it is tried `notify_attempts` times. A receiver that got the message but answered too late gets it again. `bcoord status ID` shows why it failed. The state of the job does not change.
