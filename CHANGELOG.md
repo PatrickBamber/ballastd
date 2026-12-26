@@ -16,6 +16,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `ballast init --detect --include-integrated-gpus` also makes a pool for an integrated GPU on Windows.
 - CI runs the Windows tests on Windows. Before, those that need the real system ran nowhere.
 
+### Changed
+
+- `GET /status` and MCP `get_status` answer faster on macOS: memory pressure is read with one call of `sysctl` instead of two.
+- MCP `tools/list` answers faster: the description of each tool is generated once per server.
+
 ### Fixed
 
 - **An integrated Intel GPU took `gpu0` on Windows laptops,** and the NVIDIA card became `gpu1`. `ballast init` now names NVIDIA cards

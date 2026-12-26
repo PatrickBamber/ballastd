@@ -59,10 +59,11 @@ class FakeMac:
         if argv[0] == "/usr/bin/vm_stat":
             return done(self.vm_stat)
         if argv[:2] == ["/usr/sbin/sysctl", "-n"]:
-            value = self.sysctl.get(argv[2])
-            if value is None:
-                return done(rc=1, stderr=f"sysctl: unknown oid '{argv[2]}'")
-            return done(value + "\n")
+            known = "".join(f"{self.sysctl[name]}\n" for name in argv[2:] if name in self.sysctl)
+            unknown = [name for name in argv[2:] if name not in self.sysctl]
+            if unknown:
+                return done(known, rc=1, stderr=f"sysctl: unknown oid '{unknown[0]}'")
+            return done(known)
         assert argv[0] == "/bin/ps"
         if self.ps is not None:
             return self.ps
