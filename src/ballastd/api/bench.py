@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 
 from pydantic import ValidationError
@@ -118,6 +119,8 @@ def _output(child: subprocess.Popen[bytes], job: bytes, timeout_s: float) -> byt
         child.stdin.flush()
         output = child.stdout.read()
     except OSError as exc:
+        with suppress(OSError):
+            child.stdin.close()
         raise BenchFailed(f"it ended at once ({type(exc).__name__})") from exc
     finally:
         late.cancel()

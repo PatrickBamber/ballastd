@@ -29,7 +29,7 @@ from ballastd.advancedsettings import (
 )
 from ballastd.api import service as service_module
 from ballastd.api.auth import AuthConfig
-from ballastd.api.bench import Benchmarks
+from ballastd.api.bench import Benchmarks, _output
 from ballastd.api.runtime import ServerSettings
 from ballastd.api.server import create_app
 from ballastd.bench import measure
@@ -501,6 +501,15 @@ def test_a_worker_that_prints_no_result_is_a_failed_benchmark() -> None:
     job = real_job(Path.home())
     with pytest.raises(BenchFailed, match="without a result"):
         asyncio.run(benchmarks.run(job.settings, job.topology))
+
+
+def test_a_worker_that_ends_before_it_reads_its_job_is_a_failed_benchmark() -> None:
+    child = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
+    child.wait(60)
+    with pytest.raises(BenchFailed, match="ended at once"), child:
+        _output(child, b"{}", 60.0)
 
 
 def test_the_interval_follows_the_median_up_to_the_cap() -> None:
