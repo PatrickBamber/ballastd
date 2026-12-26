@@ -173,8 +173,8 @@ curl -s -X POST http://127.0.0.1:7433/settings/advanced \
 
 ## 4. Tune bcoord settings (`~/.config/bcoord/config.toml`)
 
-`bcoord` does not run a daemon or an MCP server; its settings live in one small TOML file
-and can be edited safely from the CLI while preserving comments:
+`bcoord` does not run a daemon, and `bcoord mcp` changes no settings; they live in one small TOML
+file and can be edited safely from the CLI while preserving comments:
 
 ```sh
 bcoord config get
