@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import re
+import subprocess
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -31,7 +32,9 @@ from ballastd.api.auth import AuthConfig
 from ballastd.api.bench import Benchmarks
 from ballastd.api.runtime import ServerSettings
 from ballastd.api.server import create_app
+from ballastd.bench import measure
 from ballastd.bench.measure import BenchJob, run_bench
+from ballastd.bench.private import module_command
 from ballastd.bench.result import (
     RAW_NAME,
     RESULT_NAME,
@@ -47,11 +50,13 @@ from ballastd.bench.result import (
     read_result,
     user_output_folder,
 )
-from ballastd.bench.tune import TunePlan, propose
+from ballastd.bench.tune import PoolNow, TunePlan, configured_pools, propose
 from ballastd.cli import main
-from ballastd.client import BallastClient
+from ballastd.client import ApiError, ApiResponse, BallastClient
+from ballastd.config import DaemonConfig
 from ballastd.errors import BenchFailed, BenchOutputRefused, BenchResultMissing, BenchResultUnusable
 from ballastd.link_scope import operation
+from ballastd.orchestrator.optimise import Optimiser
 from ballastd.probes.host_memory import native_total_memory
 from ballastd.topology import PoolKind, Topology
 from tests.asgi import AsgiClient, running
@@ -240,6 +245,36 @@ def test_a_folder_outside_the_home_is_shown_as_it_is(tmp_path: Path) -> None:
     serve_app(tmp_path, scenario)
 
 
+def test_the_home_itself_is_shown_as_something_the_setting_takes(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        for sent in (str(Path.home()), "~/"):
+            done = await c.request("POST", SETTINGS_PATH, {"bench_output_dir": sent})
+            assert done.status == 200
+            assert (await setting(c, "bench_output_dir"))["value"] == "~/"
+
+    serve_app(tmp_path, scenario)
+
+
+def test_auto_optimise_does_not_wait_out_the_old_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    passes = asyncio.Event()
+
+    async def automatic(_: Optimiser) -> None:
+        passes.set()
+
+    monkeypatch.setattr(Optimiser, "automatic", automatic)
+
+    async def scenario(c: AsgiClient) -> None:
+        await c.request("POST", SETTINGS_PATH, {"sweep_interval_s": 3600.0})
+        await asyncio.sleep(0.2)
+        passes.clear()
+        await c.request("POST", SETTINGS_PATH, {"sweep_interval_s": 1.0})
+        await asyncio.wait_for(passes.wait(), 30)
+
+    serve_app(tmp_path, scenario)
+
+
 def test_results_are_never_written_into_a_checkout(tmp_path: Path) -> None:
     checkout = tmp_path / "checkout"
     (checkout / "src" / "ballastd").mkdir(parents=True)
@@ -373,6 +408,64 @@ def test_the_time_limit_cuts_a_run_short_and_keeps_what_it_has(tmp_path: Path) -
     assert found.raw_sha256 == hashlib.sha256((folder / RAW_NAME).read_bytes()).hexdigest()
 
 
+def refused_by_the_daemon() -> ApiError:
+    body = {"error": {"code": "refused", "message": "no"}}
+    return ApiError(ApiResponse(status=409, data=body))
+
+
+@pytest.mark.parametrize(
+    ("failure", "said"),
+    [
+        (OSError("no"), "daemon: OSError"),
+        (refused_by_the_daemon(), "daemon: the private daemon answered refused"),
+    ],
+)
+def test_a_part_that_fails_does_not_lose_the_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception, said: str
+) -> None:
+    def fail(*_: object, **__: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(measure, "_daemon", fail)
+    found, folder = run_bench(real_job(tmp_path / "out"))
+    assert found.problems == (said,)
+    assert found.figure("sweep") is not None
+    assert read_result(folder) == found
+
+
+def test_the_private_daemon_reserves_where_its_workload_is(tmp_path: Path) -> None:
+    job = real_job(tmp_path / "out", bench_probes=False)
+    full = {
+        "id": "card",
+        "kind": "vram",
+        "capacity_bytes": GIB,
+        "floor_bytes": GIB - 1,
+        "device": "gpu0",
+    }
+    topology = job.topology.model_dump(mode="json")
+    topology["pools"].insert(0, full)
+    topology["domains"].append({"id": "gpu0", "kind": "device", "pool": "card"})
+    found, _ = run_bench(job.model_copy(update={"topology": Topology.model_validate(topology)}))
+    assert found.problems == ()
+
+
+def test_the_worker_ends_when_its_daemon_is_gone(tmp_path: Path) -> None:
+    job = real_job(
+        tmp_path / "out", bench_daemon=False, bench_samples=1000, bench_sample_pause_s=10.0
+    )
+    with subprocess.Popen(  # noqa: S603
+        module_command("ballastd.bench.worker"), stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as worker:
+        assert worker.stdin is not None
+        try:
+            worker.stdin.write(job.model_dump_json().encode() + b"\n")
+            worker.stdin.close()
+            assert worker.wait(100) == 0
+        finally:
+            worker.kill()
+    assert not list((tmp_path / "out").glob(f"*/{RESULT_NAME}"))
+
+
 def test_the_worker_process_returns_the_result_it_kept(tmp_path: Path) -> None:
     job = real_job(tmp_path / "out", bench_daemon=False)
     found = asyncio.run(Benchmarks().run(job.settings, job.topology))
@@ -396,6 +489,12 @@ def test_the_interval_follows_the_median_up_to_the_cap() -> None:
     assert slow.changes[0].proposed == AdvancedSettings().tune_sweep_max_s
 
 
+def test_a_time_too_large_to_count_with_is_only_the_cap() -> None:
+    settings = AdvancedSettings(tune_sweep_percent=0.1)
+    plan = propose(result(sweep_ms=1e308), settings, {}, here=HERE, at=NOW)
+    assert plan.changes[0].proposed == settings.tune_sweep_max_s
+
+
 @pytest.mark.parametrize(
     ("found", "settings", "name"),
     [
@@ -417,7 +516,7 @@ def test_a_safety_floor_is_advice_and_never_a_change() -> None:
     plan = propose(
         result(sweep_ms=None, pools=(pool_span(4 * GIB),)),
         AdvancedSettings(),
-        {"unified": GIB},
+        {"unified": PoolNow(floor=GIB, largest=0)},
         here=HERE,
         at=NOW,
     )
@@ -472,6 +571,29 @@ def test_a_result_that_does_not_fit_is_refused(found: BenchResult, message: str)
         propose(found, AdvancedSettings(), {}, here=HERE, at=NOW)
 
 
+@pytest.mark.parametrize(("charge", "advised"), [(60, 4 * GIB), (63, None), (4, 8 * GIB)])
+def test_a_daemon_starts_with_the_advised_floor(
+    tmp_path: Path, charge: int, advised: int | None
+) -> None:
+    unified = {"id": "ram", "kind": "ram", "capacity_bytes": "64GiB", "floor_bytes": "1GiB"}
+    topology = {"pools": [unified], "domains": [{"id": "host", "kind": "host", "pool": "ram"}]}
+    config = parse(tmp_path, workload("big", charge), topology=topology)
+    pool = config.topology.pools[0]
+    seen = PoolSpan(pool=pool.id, kind=pool.kind, **span(4 * GIB).model_dump())
+    plan = propose(
+        result(sweep_ms=None, pools=(seen,)),
+        AdvancedSettings(tune_spare_bytes=0),
+        configured_pools(config),
+        here=HERE,
+        at=NOW,
+    )
+    assert [a.proposed for a in plan.advice] == ([] if advised is None else [advised])
+    for advice in plan.advice:
+        data = config.model_dump(mode="json", exclude_unset=True)
+        data["topology"]["pools"][0]["floor_bytes"] = advice.proposed
+        DaemonConfig.model_validate_json(json.dumps(data))
+
+
 def test_a_plan_made_under_other_settings_has_another_id() -> None:
     first, second = (
         propose(result(), AdvancedSettings(sweep_interval_s=s), {}, here=HERE, at=NOW)
@@ -487,6 +609,9 @@ def test_the_newest_finished_run_is_used(tmp_path: Path) -> None:
     newer = result(run_id="bench-20260102T000000Z-00000000")
     keep(tmp_path, newer)
     (tmp_path / "bench-20260103T000000Z-00000000").mkdir()
+    damaged = tmp_path / "bench-20260104T000000Z-00000000" / RESULT_NAME
+    damaged.parent.mkdir()
+    damaged.write_text("{", encoding="utf-8")
     assert latest_run(tmp_path) == newer
     for bad in ("../x", "bench", f"{RUN_ID}/.."):
         with pytest.raises(BenchResultMissing):
@@ -639,6 +764,8 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, Any]]:
             return {"settings": [{"name": n, "value": getattr(settings, n)} for n in SETTINGS]}
         if path == "/status":
             return {"pools": []}
+        if path == "/profiles":
+            return []
         return plan.model_dump(mode="json") if path == "/tune/plan" else {}
 
     monkeypatch.setattr(BallastClient, "call", call)
@@ -659,6 +786,18 @@ def test_tune_without_apply_sends_nothing_that_changes(
     assert "change sweep_interval_s: 2 s -> 5 s" in output
     assert "nothing was changed" in output
     assert {method for method, _, _ in sent} == {"GET"}
+
+
+def test_the_interval_of_an_older_daemon_is_not_guessed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def call(*_: object, **__: object) -> Any:
+        return {"settings": [{"name": "commit_guard", "value": True}]}
+
+    monkeypatch.setattr(BallastClient, "call", call)
+    code, output = ballast("tune", "--result", str(keep(tmp_path, here_and_now())))
+    assert code == 0, output
+    assert "did not tell its settings: using the defaults" in output
 
 
 def test_tune_apply_sends_the_ids_of_the_plan_it_got(sent: list[tuple[str, str, Any]]) -> None:

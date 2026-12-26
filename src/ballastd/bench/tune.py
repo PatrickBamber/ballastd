@@ -10,7 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Annotated, Literal
 
@@ -18,13 +19,56 @@ from pydantic import Field
 
 from ballastd.advancedsettings import SETTINGS, AdvancedSettings, AdvancedSettingsChange
 from ballastd.bench.result import BenchResult, Machine, PoolSpan, RunId
+from ballastd.config import DaemonConfig
 from ballastd.errors import BenchResultUnusable
 from ballastd.strict import ByteCount, Identifier, StrictModel
 
-__all__ = ["Advice", "Change", "Kept", "TunePlan", "propose"]
+__all__ = [
+    "Advice",
+    "Change",
+    "Kept",
+    "PoolNow",
+    "TunePlan",
+    "configured_pools",
+    "pools_now",
+    "propose",
+]
 
 _MIB = 2**20
 _LATE_CLOCK = timedelta(minutes=5)
+
+
+@dataclass(frozen=True, slots=True)
+class PoolNow:
+    """What is configured for a pool."""
+
+    floor: int
+    largest: int
+    """What the workload that charges it most charges. ballastd does not start with a floor that
+    leaves less than this."""
+
+
+def pools_now(
+    floors: Mapping[str, int],
+    pool_of: Mapping[str, str],
+    workloads: Iterable[Mapping[str, int]],
+) -> dict[str, PoolNow]:
+    """From the floor of each pool, the pool of each domain and the charges of each workload."""
+    largest = dict.fromkeys(floors, 0)
+    for charges in workloads:
+        total = dict.fromkeys(floors, 0)
+        for domain, size in charges.items():
+            total[pool_of[domain]] += size
+        largest = {pool: max(size, total[pool]) for pool, size in largest.items()}
+    return {pool: PoolNow(floor, largest[pool]) for pool, floor in floors.items()}
+
+
+def configured_pools(config: DaemonConfig) -> dict[str, PoolNow]:
+    return pools_now(
+        {pool.id: pool.floor_bytes for pool in config.topology.pools},
+        {domain.id: domain.pool for domain in config.topology.domains},
+        (workload.charges for workload in config.workloads),
+    )
 
 
 class Change(StrictModel):
@@ -79,8 +123,9 @@ def _sweep(result: BenchResult, now: AdvancedSettings) -> Change | Kept:
     if found is None or found.count < now.tune_min_samples:
         return Kept(name=name, why="not measured often enough")
     share = now.tune_sweep_percent / 100
-    needed = math.ceil(found.p50_ms / 1000 / share * 10) / 10
-    proposed = min(needed, now.tune_sweep_max_s, float(SETTINGS[name].high))
+    most = min(now.tune_sweep_max_s, float(SETTINGS[name].high))
+    needed = found.p50_ms / 1000 / share
+    proposed = min(math.ceil(min(needed, most) * 10) / 10, most)
     cost = f"a look at the memory takes {found.p50_ms:g} ms (median)"
     if not _enough_more(now.sweep_interval_s, proposed, now):
         used = found.p50_ms / 10 / now.sweep_interval_s
@@ -91,7 +136,7 @@ def _sweep(result: BenchResult, now: AdvancedSettings) -> Change | Kept:
         current=now.sweep_interval_s,
         proposed=proposed,
         why=f"{cost}; this keeps it near {now.tune_sweep_percent:g}% of the time"
-        + ("" if proposed == needed else f", as far as tune_sweep_max_s allows ({needed:g} s)"),
+        + ("" if needed <= most else f", as far as tune_sweep_max_s allows ({needed:g} s)"),
     )
 
 
@@ -132,17 +177,26 @@ def _commit(result: BenchResult, now: AdvancedSettings) -> Change | Kept | None:
     )
 
 
-def _floor(span: PoolSpan, current: int | None, now: AdvancedSettings) -> Advice | Kept:
+def _floor(span: PoolSpan, pool: PoolNow | None, now: AdvancedSettings) -> Advice | Kept:
     from ballastd.hostsetup import recommend_floor_of  # noqa: PLC0415
 
     name = f"floor_bytes of {span.pool}"
     if span.samples < now.tune_min_samples:
         return Kept(name=name, why="not measured often enough")
     least = recommend_floor_of(span.kind, span.capacity_bytes)
-    proposed = _room(span.swing, span.capacity_bytes, least, now)
+    wanted = _room(span.swing, span.capacity_bytes, least, now)
     moved = f"free memory moved by {_mib(span.swing)} during the benchmark"
-    if current is not None and not _enough_more(current, proposed, now):
-        return Kept(name=name, why=f"{moved}, and what is set covers that")
+    current = None if pool is None else pool.floor
+    proposed = wanted
+    if pool is not None:
+        if not _enough_more(pool.floor, wanted, now):
+            return Kept(name=name, why=f"{moved}, and what is set covers that")
+        proposed = min(wanted, span.capacity_bytes - pool.largest)
+        if not _enough_more(pool.floor, proposed, now):
+            why = f"{moved}, but the largest workload leaves no room for {_mib(wanted)}"
+            return Kept(name=name, why=why)
+    if proposed < wanted:
+        moved += f"; the largest workload leaves no room for {_mib(wanted)}"
     return Advice(
         pool=span.pool,
         current=current,
@@ -169,12 +223,12 @@ def _check(result: BenchResult, now: AdvancedSettings, here: Machine, at: dateti
 def propose(
     result: BenchResult,
     settings: AdvancedSettings,
-    floors: Mapping[str, int],
+    pools: Mapping[str, PoolNow],
     *,
     here: Machine,
     at: datetime,
 ) -> TunePlan:
-    """What ``result`` says about ``settings`` and the configured ``floors`` of this machine.
+    """What ``result`` says about ``settings`` and the configured ``pools`` of this machine.
 
     Raises :class:`~ballastd.errors.BenchResultUnusable` if it is too old or not from here.
     """
@@ -182,7 +236,7 @@ def propose(
     found: list[Change | Advice | Kept | None] = [
         _sweep(result, settings),
         _commit(result, settings),
-        *(_floor(span, floors.get(span.pool), settings) for span in result.pools),
+        *(_floor(span, pools.get(span.pool), settings) for span in result.pools),
     ]
     changes = tuple(each for each in found if isinstance(each, Change))
     said = json.dumps([result.run_id, [[c.name, c.current, c.proposed] for c in changes]])

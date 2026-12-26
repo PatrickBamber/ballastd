@@ -26,7 +26,8 @@ floors (`GET /settings/advanced`, `GET /status`).
   `tune_sweep_percent` of the time, at most `tune_sweep_max_s`;
 - on Windows a larger `commit_floor_bytes`: the swing of the free commit times `tune_swing_factor` plus `tune_spare_bytes`;
 - safety floors of pools only as **advice**, with the line for `ballastd.toml`. A floor is part of the validated topology, the charges of
-  workloads are checked against it at load, and ballastd never rewrites the user's file.
+  workloads are checked against it at load, and ballastd never rewrites the user's file. The advice never exceeds what the largest
+  workload leaves.
 
 The floor advice uses the same function as `ballast calibrate` (`hostsetup.floor_for_swing`), and works on Windows and macOS too. The cap
 differs: `tune_floor_max_percent` (25% by default) here, 50% in `calibrate`.

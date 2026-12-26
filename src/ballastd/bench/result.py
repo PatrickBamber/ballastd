@@ -244,7 +244,8 @@ def load_run(folder: Path, run_id: str) -> BenchResult:
 
 
 def latest_run(folder: Path) -> BenchResult:
-    """The newest run that was finished. One that was interrupted has raw data only."""
+    """The newest run that was finished and can be read. One that was interrupted has raw data
+    only."""
     try:
         names = sorted(
             (
@@ -262,4 +263,11 @@ def latest_run(folder: Path) -> BenchResult:
         ) from exc
     if not names:
         raise BenchResultMissing("there is no benchmark result yet: run `ballast bench` first")
-    return load_run(folder, names[0])
+    damaged: BenchResultUnusable | None = None
+    for name in names:
+        try:
+            return load_run(folder, name)
+        except BenchResultUnusable as exc:
+            damaged = damaged or exc
+    assert damaged is not None  # noqa: S101
+    raise damaged

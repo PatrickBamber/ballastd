@@ -99,7 +99,7 @@ from ballastd.transientscope import docker_path, new_unit, scope_prefix, wait_fo
 if TYPE_CHECKING:
     from ballastd.api.schemas import DrainResponse
     from ballastd.bench.result import BenchResult
-    from ballastd.bench.tune import TunePlan
+    from ballastd.bench.tune import PoolNow, TunePlan
     from ballastd.drivers.docker import DockerDriver
     from ballastd.store import StateStore
     from ballastd.topology import Topology
@@ -2534,8 +2534,8 @@ class _BenchContext:
     source: str
     topology: Topology | None
     """``None``: no configuration was found, so the pools are detected when they are needed."""
-    floors: Mapping[str, int]
-    """The safety floor of each pool that is known."""
+    pools: Mapping[str, PoolNow]
+    """What is configured for each pool that is known."""
 
 
 def _is_here(client: BallastClient) -> bool:
@@ -2543,13 +2543,22 @@ def _is_here(client: BallastClient) -> bool:
     return client.target.startswith("unix:") or host in ("127.0.0.1", "localhost", "::1")
 
 
-def _daemon_settings(client: BallastClient) -> tuple[AdvancedSettings, dict[str, int]]:
-    """Its settings and safety floors. An older daemon has only some of the settings, and the
-    defaults stand for the rest."""
+def _daemon_settings(client: BallastClient) -> tuple[AdvancedSettings, dict[str, PoolNow]]:
+    """Its settings and pools. An older daemon, which does not tell its interval, is a
+    :class:`KeyError`: a guess could be shorter than what is in force."""
+    from ballastd.bench.tune import pools_now  # noqa: PLC0415
+
     found = client.call("GET", "/settings/advanced")
-    settings = AdvancedSettings.model_validate({e["name"]: e["value"] for e in found["settings"]})
+    values = {e["name"]: e["value"] for e in found["settings"]}
+    if "sweep_interval_s" not in values:
+        raise KeyError("sweep_interval_s")
     pools = client.call("GET", "/status")["pools"]
-    return settings, {pool["pool"]: int(pool["floor_bytes"]) for pool in pools}
+    now = pools_now(
+        {pool["pool"]: int(pool["floor_bytes"]) for pool in pools},
+        {domain: pool["pool"] for pool in pools for domain in pool["domains"]},
+        [profile["charges"] for profile in client.call("GET", "/profiles")],
+    )
+    return AdvancedSettings.model_validate(values), now
 
 
 def _bench_context(
@@ -2557,24 +2566,26 @@ def _bench_context(
 ) -> _BenchContext:
     """From ``config_path``; else the daemon of this machine; else the user's configuration file;
     else the defaults. ``changes`` count more, for this command only."""
+    from ballastd.bench.tune import configured_pools  # noqa: PLC0415
+
     usual = user_config_dir() / CONFIG_FILENAME
     file = config_path or (usual if usual.is_file() else None)
     config = None if file is None else _load_config_or_exit(file, as_json=as_json)
     topology = None if config is None else config.topology
     settings, source = AdvancedSettings(), "the defaults"
-    floors = {} if topology is None else {p.id: p.floor_bytes for p in topology.pools}
+    pools = {} if config is None else configured_pools(config)
     if config is not None:
         book = AdvancedBook(config.advanced_settings(), Path(config.state_dir))
         settings, source = book.current, f"{file} and what was saved for it"
     if config_path is None and _is_here(client):
         try:
-            settings, floors = _daemon_settings(client)
+            settings, pools = _daemon_settings(client)
             source = f"the daemon at {client.target}"
         except (ApiError, DaemonUnreachable, ValueError, KeyError, TypeError) as exc:
             if not isinstance(exc, DaemonUnreachable):
                 _warn(f"the daemon at {client.target} did not tell its settings: using {source}")
     settings = _with_changes(settings, changes, as_json)
-    return _BenchContext(settings, source, topology, floors)
+    return _BenchContext(settings, source, topology, pools)
 
 
 def _with_changes(
@@ -2818,7 +2829,7 @@ def _local_plan(
         lambda: propose(
             result,
             context.settings,
-            context.floors,
+            context.pools,
             here=machine_class(),
             at=datetime.now(UTC),
         ),

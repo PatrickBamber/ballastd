@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import tempfile
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -64,7 +65,7 @@ class Benchmarks:
             if self._child is not None:
                 self._child.kill()
 
-    def _start(self) -> subprocess.Popen[bytes]:
+    def _start(self, temporary: str) -> subprocess.Popen[bytes]:
         with self._guard:
             if self._closed:
                 raise BenchFailed("the daemon is shutting down")
@@ -73,7 +74,7 @@ class Benchmarks:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                env=clean_environ(),
+                env={**clean_environ(), **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), temporary)},
                 creationflags=no_window(),
             )
             return self._child
@@ -82,23 +83,48 @@ class Benchmarks:
         if not self._busy.acquire(blocking=False):
             raise BenchRunning("a benchmark is running already")
         try:
-            try:
-                child = self._start()
-            except OSError as exc:
-                raise BenchFailed(f"it could not be started ({type(exc).__name__})") from exc
-            with child:
+            with tempfile.TemporaryDirectory(
+                prefix="ballast-bench-", ignore_cleanup_errors=True
+            ) as temporary:
                 try:
-                    output, _ = child.communicate(job, timeout_s)
-                except subprocess.TimeoutExpired as exc:
-                    raise BenchFailed("it did not end in time") from exc
-                finally:
-                    if child.poll() is None:
-                        child.kill()
+                    child = self._start(temporary)
+                except OSError as exc:
+                    raise BenchFailed(f"it could not be started ({type(exc).__name__})") from exc
+                with child:
+                    output = _output(child, job, timeout_s)
             return _answer(output)
         finally:
             with self._guard:
                 self._child = None
             self._busy.release()
+
+
+def _output(child: subprocess.Popen[bytes], job: bytes, timeout_s: float) -> bytes:
+    """Standard input stays open meanwhile: the worker ends when it closes, so also if this
+    daemon is killed."""
+    assert child.stdin is not None  # noqa: S101
+    assert child.stdout is not None  # noqa: S101
+    ran_out = threading.Event()
+
+    def stop() -> None:
+        ran_out.set()
+        child.kill()
+
+    late = threading.Timer(timeout_s, stop)
+    late.daemon = True
+    late.start()
+    try:
+        child.stdin.write(job + b"\n")
+        child.stdin.flush()
+        output = child.stdout.read()
+    except OSError as exc:
+        raise BenchFailed(f"it ended at once ({type(exc).__name__})") from exc
+    finally:
+        late.cancel()
+        child.kill()
+    if ran_out.is_set():
+        raise BenchFailed("it did not end in time")
+    return output
 
 
 def _answer(output: bytes) -> BenchResult:

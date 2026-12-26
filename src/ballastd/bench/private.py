@@ -27,7 +27,14 @@ from ballastd.client import BallastClient, DaemonUnreachable
 from ballastd.config import DaemonConfig
 from ballastd.errors import BenchFailed
 
-__all__ = ["WORKLOAD", "clean_environ", "module_command", "private_config", "private_daemon"]
+__all__ = [
+    "WORKLOAD",
+    "clean_environ",
+    "end_with_parent",
+    "module_command",
+    "private_config",
+    "private_daemon",
+]
 
 WORKLOAD = "bench"
 CHARGE_BYTES = 2**20
@@ -142,6 +149,11 @@ def _end(child: subprocess.Popen[bytes]) -> None:
         child.wait()
 
 
+def end_with_parent() -> None:
+    """End this process as soon as whoever started it closes standard input, or is gone."""
+    threading.Thread(target=_leave_with_parent, args=(_lifeline(),), daemon=True).start()
+
+
 def _lifeline() -> int:
     """The pipe of standard input, taken away from everything else in this process.
 
@@ -167,7 +179,7 @@ def main() -> None:
     from ballastd.api.server import create_app, serve  # noqa: PLC0415
 
     job = json.loads(sys.stdin.buffer.readline())
-    threading.Thread(target=_leave_with_parent, args=(_lifeline(),), daemon=True).start()
+    end_with_parent()
     settings = ServerSettings(
         config=DaemonConfig.model_validate(job["config"]),
         driver="fake",
