@@ -438,11 +438,13 @@ def _submit(
         return 2
     if known:
         runner.say(f"this key has a job already ({record.state}); nothing was started")
-    if not record.wake and (arguments.wake or wake.problem):
-        problem = wake.problem or "the job was submitted without it"
+    problem = ""
+    if record.wake is False:
+        problem = wake.problem or ("the job was submitted without it" if wake.argv else "")
+    if problem:
         runner.say(f"nobody is woken when it ends ({problem}): use `bcoord wait {record.id}`")
     if arguments.as_json:
-        shown = {**record.shown(), "existing": known, "wake_problem": wake.problem}
+        shown = {**record.shown(), "existing": known, "wake_problem": problem}
         print(json.dumps(shown, indent=2))
     else:
         print(record.id)

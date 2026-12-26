@@ -230,7 +230,8 @@ A *harness* is the program that runs your agent. `bcoord` assumes none. `jobs.ha
 | `none` | the same | nobody |
 | `t3-code` | `T3CODE_THREAD_ID`, then `jobs.thread_env` | `t3 thread send {thread} {message}`; `jobs.wake_command` is ignored |
 
-`--thread` comes before any variable. A name that is not in the table breaks no command: nobody is woken, and `bcoord` says so.
+`--thread` comes before any variable. A name that is not in the table, such as `my-agent`, breaks no command: nobody is woken, and
+`bcoord` says so. Only a value that is no name (small letters, digits and `-`) is refused, as with every other setting.
 
 **A command of your own.** `jobs.wake_command` is a program and its arguments. No shell reads it. `{thread}`, `{message}` and `{id}`
 (the job) are filled in, also inside an argument such as `--to={thread}`. The name of the program cannot hold one. A thread is needed
@@ -257,7 +258,8 @@ exit code is 124.
 **From an earlier build.** The defaults of `jobs.thread_env` (was `T3CODE_THREAD_ID`) and `jobs.wake_command` (was
 `t3 thread send {thread} {message}`) changed. `bcoord enable` had written every default into the file, so such a `config.toml` still
 holds both T3 Code values and works as before. Only without a file, or without those keys, run
-`bcoord config set jobs.harness t3-code`. An installed skill that differs from the new text is left alone: remove the file and run
+`bcoord config set jobs.harness t3-code`, and do it before you repeat a `--key` or cancel a job that is still running: until then
+`bcoord` does not know your thread. An installed skill that differs from the new text is left alone: remove the file and run
 `bcoord enable --skill` again.
 
 ## `bcoord mcp`

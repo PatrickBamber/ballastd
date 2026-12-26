@@ -12,12 +12,13 @@ runs something in a shell, and an MCP tool can get around that. So ``submit_job`
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
 import threading
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Final
@@ -37,7 +38,9 @@ _INVALID_PARAMS: Final = -32602
 _INTERNAL_ERROR: Final = -32603
 _LONGEST_WAIT_S: Final = 300
 _MOST_BYTES: Final = 2**20
-_AT_ONCE: Final = 16
+_WAITS: Final = 16
+"""How many calls of ``wait_job`` may really wait. More are answered at once: not done yet."""
+_OTHERS: Final = 8
 _ANSWERS_WITHIN_S: Final = 90.0
 
 Json = dict[str, Any]
@@ -302,6 +305,7 @@ class Server:
     def __init__(self, *, allow_submit: bool = False) -> None:
         tools = (*_TOOLS, _SUBMIT) if allow_submit else _TOOLS
         self._tools = {tool.name: tool for tool in tools}
+        self._waits = threading.BoundedSemaphore(_WAITS)
 
     def handle(self, message: object) -> Json | None:
         """The answer to one message, or ``None`` if it wants none."""
@@ -353,23 +357,42 @@ class Server:
             raise _Protocol(_INVALID_PARAMS, f"Unknown tool: {name[:100]}")
         try:
             tool.check(given)
-            return _result(tool.run(given))
+            return _result(self._run(tool, given))
         except _Wrong as exc:
             return _result({"error": str(exc)}, is_error=True)
+        except OSError as exc:
+            why = f"bcoord cannot be started that way: {exc.strerror or type(exc).__name__}"
+            return _result({"error": why}, is_error=True)
+
+    def _run(self, tool: Tool, given: Json) -> Json:
+        if tool.name != "wait_job":
+            return tool.run(given)
+        free = self._waits.acquire(blocking=False)
+        try:
+            return tool.run(given if free else {**given, "timeout_s": 0})
+        finally:
+            if free:
+                self._waits.release()
 
 
 def serve(
     *, allow_submit: bool, reader: IO[bytes] | None = None, writer: IO[bytes] | None = None
 ) -> int:
-    """Until the input ends. A tool that waits does not hold up the others."""
+    """Until the input ends, or nobody reads the answers. Calls that wait never take the place of
+    the others, and a call that did not begin yet can be cancelled."""
     source, sink = reader or sys.stdin.buffer, writer or sys.stdout.buffer
-    server, turn = Server(allow_submit=allow_submit), threading.Lock()
+    server, turn, unread = Server(allow_submit=allow_submit), threading.Lock(), threading.Event()
+    calls: dict[object, Future[None]] = {}
 
     def say(reply: Json | None) -> None:
-        if reply is not None:
-            with turn:
+        if reply is None or unread.is_set():
+            return
+        with turn:
+            try:
                 sink.write(json.dumps(reply, separators=(",", ":")).encode() + b"\n")
                 sink.flush()
+            except BrokenPipeError:
+                unread.set()
 
     def respond(line: bytes) -> None:
         try:
@@ -377,13 +400,28 @@ def serve(
         except (ValueError, RecursionError):
             say(_error(None, _PARSE_ERROR, "Parse error"))
             return
-        if isinstance(message, dict) and message.get("method") == "tools/call":
-            pool.submit(lambda: say(server.handle(message)))
-        else:
-            say(server.handle(message))
+        method = message.get("method") if isinstance(message, dict) else None
+        if method == "tools/call":
+            for number in [number for number, call in calls.items() if call.done()]:
+                del calls[number]
+            call = pool.submit(lambda: say(server.handle(message)))
+            if isinstance(message.get("id"), str | int):
+                calls[message["id"]] = call
+            return
+        params = message.get("params") if method == "notifications/cancelled" else None
+        number = params.get("requestId") if isinstance(params, dict) else None
+        if isinstance(number, str | int) and (waiting := calls.get(number)) is not None:
+            waiting.cancel()
+        say(server.handle(message))
 
-    with ThreadPoolExecutor(_AT_ONCE) as pool:
+    with ThreadPoolExecutor(_WAITS + _OTHERS) as pool:
         for line in source:
+            if unread.is_set():
+                break
             if line.strip():
                 respond(line)
+    if unread.is_set() and writer is None:
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nowhere, sys.stdout.fileno())
+        os.close(nowhere)
     return 0
