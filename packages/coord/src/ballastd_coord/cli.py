@@ -6,14 +6,25 @@ import argparse
 import json
 import math
 import os
+import shutil
 import sys
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict
 from importlib.resources import files
 from pathlib import Path
 
-from ballastd_coord import __version__, host, platforms, runner, settings
+from ballastd_coord import (
+    __version__,
+    filelock,
+    host,
+    jobs,
+    platforms,
+    runner,
+    settings,
+    supervisor,
+)
 from ballastd_coord.config import (
     CLASSES,
     DEFAULT_TEXT,
@@ -25,11 +36,15 @@ from ballastd_coord.config import (
     size,
     state_directory,
 )
-from ballastd_coord.registry import Registry
+from ballastd_coord.jobs import Jobs, Record, UnknownJob
+from ballastd_coord.notify import Plan, check_webhook, words
+from ballastd_coord.registry import Job, Registry
 from ballastd_coord.rules import human
+from ballastd_coord.supervisor import Refused, Submission
 
 __all__ = ["exit_status", "main"]
 
+_SUBMITTED = frozenset({"submit", "jobs", "wait", "output", "cancel"})
 _SKILLS = {
     "claude-code": ".claude/skills/bcoord/SKILL.md",
     "codex": ".codex/skills/bcoord/SKILL.md",
@@ -60,6 +75,79 @@ def _size(text: str) -> int:
     return value
 
 
+def _claim(text: str) -> str:
+    if not jobs.identifier(text):
+        raise argparse.ArgumentTypeError("has to be 1 to 512 printable characters without spaces")
+    return text
+
+
+def _key(text: str) -> str:
+    if not 1 <= len(text) <= 256 or not text.isprintable():
+        raise argparse.ArgumentTypeError("has to be 1 to 256 printable characters")
+    return text
+
+
+def _run_options(run: argparse.ArgumentParser) -> None:
+    run.add_argument(
+        "--class", dest="kind", choices=CLASSES, default="batch", help="default: batch"
+    )
+    run.add_argument(
+        "--mem", type=_size, default=0, metavar="SIZE", help="wait until this fits, e.g. 2G"
+    )
+    run.add_argument(
+        "--cpus", type=_positive, metavar="N", help="hard limit, if the configuration allows it"
+    )
+    run.add_argument("--label", help="shown instead of the program's name; no secrets")
+    run.add_argument("--max-wait", type=_seconds, metavar="SECONDS", help="give up after this")
+    run.add_argument(
+        "--thread",
+        type=_claim,
+        metavar="ID",
+        help="the agent thread it runs for (default: from the variables in jobs.thread_env)",
+    )
+    run.add_argument("--run-id", type=_claim, metavar="ID", help="the run of that thread")
+
+
+def _job_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    submit = commands.add_parser(
+        "submit",
+        help="run a command in the background and return its job ID at once",
+        usage="bcoord submit [options] -- COMMAND [ARGUMENT ...]",
+        description="Like `bcoord run`, but does not wait: prints a job ID. The job goes on when "
+        "the shell or the agent's turn ends.",
+    )
+    _run_options(submit)
+    submit.add_argument(
+        "--key", type=_key, help="the same key again returns the same job and starts nothing"
+    )
+    submit.add_argument(
+        "--wake",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="send a message to the thread when the job ends (default: jobs.wake)",
+    )
+    submit.add_argument("--notify", metavar="COMMAND", help="run this when the job ends")
+    submit.add_argument("--webhook", metavar="URL", help="POST to this when the job ends")
+    submit.add_argument("--json", action="store_true", dest="as_json")
+    listed = commands.add_parser("jobs", help="the submitted jobs, also those that ended")
+    listed.add_argument("--mine", action="store_true", help="only those of this thread")
+    listed.add_argument("--json", action="store_true", dest="as_json")
+    wait = commands.add_parser(
+        "wait",
+        help="wait for a submitted job, for a limited time",
+        description="Ends with the exit code of the job, or with 124 if it is not done in time.",
+    )
+    wait.add_argument("job", metavar="ID")
+    wait.add_argument("--timeout", type=_seconds, metavar="SECONDS", help="default: jobs.wait_s")
+    wait.add_argument("--json", action="store_true", dest="as_json")
+    shown = commands.add_parser("output", help="the last output of a submitted job")
+    shown.add_argument("job", metavar="ID")
+    shown.add_argument("--bytes", type=_size, metavar="SIZE", help="default: jobs.shown")
+    cancel = commands.add_parser("cancel", help="end a submitted job; does not wait for it")
+    cancel.add_argument("job", metavar="ID")
+    cancel.add_argument("--force", action="store_true", help="also if another thread submitted it")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bcoord",
@@ -74,19 +162,11 @@ def _parser() -> argparse.ArgumentParser:
         description="Runs COMMAND in its class and ends with its exit code. 75: gave up waiting, "
         "nothing was started.",
     )
-    run.add_argument(
-        "--class", dest="kind", choices=CLASSES, default="batch", help="default: batch"
-    )
-    run.add_argument(
-        "--mem", type=_size, default=0, metavar="SIZE", help="wait until this fits, e.g. 2G"
-    )
-    run.add_argument(
-        "--cpus", type=_positive, metavar="N", help="hard limit, if the configuration allows it"
-    )
-    run.add_argument("--label", help="shown instead of the program's name; no secrets")
-    run.add_argument("--max-wait", type=_seconds, metavar="SECONDS", help="give up after this")
+    _run_options(run)
+    _job_commands(commands)
     commands.add_parser("checkpoint", help="in a batch job: pause here while a benchmark runs")
     status = commands.add_parser("status", help="what runs, what waits and why")
+    status.add_argument("job", metavar="ID", nargs="?", help="only this submitted job")
     status.add_argument("--json", action="store_true", dest="as_json")
     enable = commands.add_parser("enable", help="turn it on: write the configuration")
     enable.add_argument(
@@ -232,7 +312,8 @@ def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
     for job in jobs:
         needs = f", {human(job.memory_bytes)}" if job.memory_bytes else ""
         why = f": {job.why}" if job.why else ""
-        print(f"{job.state}: {job.name} ({job.id}), {job.kind}{needs}{why}")
+        whose = f", for thread {job.thread}" if job.thread else ""
+        print(f"{job.state}: {job.name} ({job.id}), {job.kind}{needs}{whose}{why}")
     return 0
 
 
@@ -252,8 +333,188 @@ def _run(
         cpus=arguments.cpus,
         label=arguments.label,
         longest_wait_s=arguments.max_wait,
+        thread=runner.thread_of(arguments.thread, config),
+        run_id=arguments.run_id or "",
     )
     return runner.execute(request, config, registry)
+
+
+def _plan(arguments: argparse.Namespace, config: Config, thread: str) -> Plan:
+    """Whom to tell when the job ends. Everything that is wrong with it is said now."""
+    limits = config.jobs
+    wake = limits.wake if arguments.wake is None else arguments.wake
+    if arguments.wake and not thread:
+        raise ConfigError("--wake needs a thread: use --thread, or set it in jobs.thread_env")
+    given = arguments.notify is not None
+    command = words(arguments.notify if given else limits.notify, "--notify")
+    webhook = limits.webhook if arguments.webhook is None else arguments.webhook
+    if webhook:
+        check_webhook(webhook, remote=limits.webhook_remote)
+    return Plan(
+        wake=words(limits.wake_command, "jobs.wake_command") if wake and thread else (),
+        command=command,
+        webhook=webhook,
+        webhook_remote=limits.webhook_remote,
+        attempts=limits.notify_attempts,
+        timeout_s=limits.notify_timeout_s,
+        pause_s=limits.notify_pause_s,
+    )
+
+
+def _options(arguments: argparse.Namespace, thread: str) -> tuple[str, ...]:
+    """The same for `bcoord run`, which the supervisor starts."""
+    given = {
+        "--class": arguments.kind,
+        "--mem": arguments.mem or None,
+        "--cpus": arguments.cpus,
+        "--label": arguments.label or None,
+        "--max-wait": arguments.max_wait,
+        "--thread": thread or None,
+        "--run-id": arguments.run_id,
+    }
+    return tuple(f"{name}={value}" for name, value in given.items() if value is not None)
+
+
+def _submit(
+    arguments: argparse.Namespace, command: Sequence[str], config: Config, registry: Registry
+) -> int:
+    if not command:
+        runner.say("there is no command: bcoord submit [options] -- COMMAND [ARGUMENT ...]")
+        return 2
+    if arguments.cpus is not None and config.enabled and not config.limits_allowed:
+        runner.say("--cpus is not allowed: run `bcoord config set limits.allowed true`")
+        return 2
+    if shutil.which(command[0]) is None:
+        runner.say(f"command not found: {command[0]}")
+        return runner.NOT_FOUND
+    thread = runner.thread_of(arguments.thread, config)
+    asked = Submission(
+        command=tuple(command),
+        options=_options(arguments, thread),
+        record=Record(
+            id="",
+            name=(arguments.label or Path(command[0]).name)[:60],
+            kind=arguments.kind,
+            memory_bytes=arguments.mem,
+            thread=thread,
+            run_id=arguments.run_id or "",
+        ),
+        key=arguments.key or "",
+        plan=_plan(arguments, config, thread),
+    )
+    try:
+        record, known = supervisor.submit(asked, config, registry)
+    except Refused as exc:
+        runner.say(f"{exc}; nothing was started")
+        return 2
+    if known:
+        runner.say(f"this key has a job already ({record.state}); nothing was started")
+    if arguments.as_json:
+        print(json.dumps({**record.shown(), "existing": known}, indent=2))
+    else:
+        print(record.id)
+    return 0
+
+
+def _why(record: Record, running: Sequence[Job]) -> str:
+    """Why it waits, in the words of ``bcoord run``."""
+    return next((job.why for job in running if job.pid == record.runner and record.runner), "")
+
+
+def _line(record: Record, why: str) -> str:
+    code = "" if record.exit_code is None else f", exit code {record.exit_code}"
+    whose = f", for thread {record.thread}" if record.thread else ""
+    also = why or record.reason
+    state = "cancelling" if record.cancel_requested and not record.finished else record.state
+    return f"{state}: {record.name} ({record.id}){code}{whose}{f': {also}' if also else ''}"
+
+
+def _jobs(arguments: argparse.Namespace, config: Config, registry: Registry) -> int:
+    store, limits = Jobs(registry.directory, config.jobs.grace_s), config.jobs
+    with registry.locked():
+        found = store.expire(store.all(), limits.keep_s, limits.keep_finished)
+        running = registry.jobs()
+    if arguments.mine:
+        mine = runner.thread_of(None, config)
+        if not mine:
+            raise ConfigError("this is no thread that jobs.thread_env knows")
+        found = [each for each in found if each.thread == mine]
+    if arguments.as_json:
+        print(json.dumps([{**x.shown(), "why": _why(x, running)} for x in found], indent=2))
+        return 0
+    for each in found:
+        print(_line(each, _why(each, running)))
+    if not found:
+        print("no submitted jobs")
+    return 0
+
+
+def _told(each: Mapping[str, object]) -> str:
+    result = "done" if each["delivered"] else f"FAILED ({each['problem']})"
+    return f"  {each['way']}: {result}, attempts: {each['attempts']}"
+
+
+def _show(record: Record, why: str, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps({**record.shown(), "why": why}, indent=2))
+        return
+    print(_line(record, why))
+    for each in record.notifications:
+        print(_told(each))
+
+
+def _one(job_id: str, config: Config, registry: Registry, *, as_json: bool) -> int:
+    with registry.locked():
+        record = Jobs(registry.directory, config.jobs.grace_s).settled(job_id)
+        running = registry.jobs()
+    _show(record, _why(record, running), as_json=as_json)
+    return 0
+
+
+def _wait(arguments: argparse.Namespace, config: Config, registry: Registry) -> int:
+    store = Jobs(registry.directory, config.jobs.grace_s)
+    longest = config.jobs.wait_s if arguments.timeout is None else arguments.timeout
+    until = time.monotonic() + longest
+    while True:
+        record = store.read(arguments.job)
+        if not record.finished and not store.alive(arguments.job):
+            with registry.locked():
+                record = store.settled(arguments.job)
+        left = until - time.monotonic()
+        if record.finished or left <= 0:
+            break
+        time.sleep(min(0.2, left))
+    _show(record, "", as_json=arguments.as_json)
+    if not record.finished:
+        runner.say(f"not done after {longest:g} s; it goes on")
+        return 124
+    return 0 if record.state == "succeeded" else record.exit_code or 1
+
+
+def _output(arguments: argparse.Namespace, config: Config, registry: Registry) -> int:
+    store = Jobs(registry.directory, config.jobs.grace_s)
+    store.read(arguments.job)
+    data = store.tail(arguments.job, arguments.bytes or config.jobs.shown_bytes)
+    sys.stdout.flush()
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+    return 0
+
+
+def _cancel(arguments: argparse.Namespace, config: Config, registry: Registry) -> int:
+    store = Jobs(registry.directory, config.jobs.grace_s)
+    with registry.locked():
+        record = store.settled(arguments.job)
+        if record.finished:
+            print(_line(record, ""))
+            return 0
+        mine = runner.thread_of(None, config)
+        if record.thread and mine != record.thread and not arguments.force:
+            runner.say("another thread submitted this job; use --force to end it all the same")
+            return 2
+        store.request_cancel(record.id)
+    print(f"cancelling: {record.name} ({record.id})")
+    return 0
 
 
 def exit_status(code: int) -> int:
@@ -273,22 +534,43 @@ def _main(argv: Sequence[str] | None) -> int:
         return 2
     if given[:1] == ["_child"]:
         return runner.child(given[1:])
+    if given[:1] == ["_supervise"]:
+        return supervisor.supervise(given[1:])
+    os.environ.pop("BCOORD_COMMAND_PID", None)
+    if given[:1] == ["_told"]:
+        supervisor.wait_for_word()
+        os.environ["BCOORD_COMMAND_PID"] = given[1]
+        given = given[2:]
     at = given.index("--") if "--" in given else len(given)
     parser = _parser()
     arguments = parser.parse_args(given[:at])
-    if arguments.action != "run" and at < len(given):
+    if arguments.action not in ("run", "submit") and at < len(given):
         parser.error(f"{arguments.action} takes no command")
+    if filelock.on_windows() and (
+        arguments.action in _SUBMITTED or getattr(arguments, "job", None) is not None
+    ):
+        runner.say("submitted jobs are not possible on Windows yet: use `bcoord run`")
+        return 2
     registry = Registry(state_directory())
     actions: dict[str, Callable[[], int]] = {
         "enable": lambda: _enable(arguments.skill),
         "disable": _disable,
         "config": lambda: _config(arguments),
         "checkpoint": lambda: runner.checkpoint(registry),
-        "status": lambda: _status(load(), registry, as_json=arguments.as_json),
+        "status": lambda: (
+            _one(arguments.job, load(), registry, as_json=arguments.as_json)
+            if arguments.job
+            else _status(load(), registry, as_json=arguments.as_json)
+        ),
+        "submit": lambda: _submit(arguments, given[at + 1 :], load(), registry),
+        "jobs": lambda: _jobs(arguments, load(), registry),
+        "wait": lambda: _wait(arguments, load(), registry),
+        "output": lambda: _output(arguments, load(), registry),
+        "cancel": lambda: _cancel(arguments, load(), registry),
         "run": lambda: _run(arguments, given[at + 1 :], load(), registry),
     }
     try:
         return actions[arguments.action]()
-    except (ConfigError, OSError) as exc:
+    except (ConfigError, UnknownJob, OSError) as exc:
         runner.say(str(exc))
         return 2

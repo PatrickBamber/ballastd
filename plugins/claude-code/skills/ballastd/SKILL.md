@@ -20,6 +20,8 @@ while you use them, and release it afterwards.
 | Admission fails for no clear reason, or the host looks unhealthy | `doctor` |
 | See when Auto Optimise acts | `get_auto_optimise_settings` |
 | Change that | `set_auto_optimise_settings`, only when the user asks for it |
+| See how an owner is found | `get_ownership_settings` |
+| Change that | `set_ownership_settings`, only when the user asks for it |
 | See the guard for the commit limit (Windows) | `get_advanced_settings` |
 | Change that | `set_advanced_settings`, only when the user asks for it |
 | Tear everything down | `drain`, only when the user asks for it |
@@ -130,6 +132,16 @@ For a job that something else starts:
    ```json
    {"tool": "release_reservation", "arguments": {"reservation_id": "rsv-0123abcd", "owner": "claude-task-1"}}
    ```
+
+**Say who it is for.** `owner` only decides who can renew and release. So that a person can see which agent
+holds memory, ballastd also shows an identity: the thread, run or job. The `ballast` commands and this
+server find the thread by themselves if the agent's app names it in the environment, as T3 Code does
+with `T3CODE_THREAD_ID`. If `list_reservations` shows `identified: false` for yours, pass it yourself:
+run `echo "$T3CODE_THREAD_ID"` in the shell and add it as `identity`. Never put a secret there.
+
+```json
+{"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "claude-task-1", "ttl_s": 900, "evict": false, "identity": {"thread_id": "0123abcd-thread"}}}
+```
 
 ## Drain safely
 

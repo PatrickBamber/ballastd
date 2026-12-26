@@ -74,7 +74,9 @@ from ballastd.config import (
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
 from ballastd.hostsetup import detected_config, render_config
+from ballastd.identify import find_identity
 from ballastd.links import link
+from ballastd.ownership import Detected, OwnershipChange, OwnershipSettings
 from ballastd.transientscope import docker_path, new_unit, scope_prefix, wait_for_scope
 
 if TYPE_CHECKING:
@@ -589,7 +591,7 @@ def _human_status(data: dict[str, Any]) -> str:
         )
     lines += [f"  {_evicted_line(e)}" for e in data.get("endings", ()) if e["reason"] == "evicted"]
     reservations = data.get("reservations") or []
-    lines.append(f"reservations: {len(reservations)}")
+    lines.append(f"reservations: {len(reservations)}{_coverage_text(data)}")
     lines += [f"  {_reservation_line(r)}" for r in reservations]
     psi = data["psi"]
     if psi["enabled"]:
@@ -646,18 +648,38 @@ def _sweep_line(data: dict[str, Any]) -> str | None:
     return None
 
 
+def _coverage_text(data: dict[str, Any]) -> str:
+    """Two separate figures: who the reservations are for, and whose memory is measured."""
+    found = data.get("reservation_coverage")
+    if not found or not found["active"]:
+        return ""
+    return (
+        f" ({found['identified']} say who they are for, {found['measured']} have their "
+        "memory measured)"
+    )
+
+
+def _identity_text(r: dict[str, Any]) -> str:
+    who = r.get("identity") or {}
+    names = (("thread_id", "thread"), ("run_id", "run"), ("job_id", "job"), ("command", "program"))
+    parts = [f"{name}={who[key]}" for key, name in names if who.get(key)]
+    return f" for[{' '.join(parts)}]" if parts else " for[not said]"
+
+
 def _reservation_line(r: dict[str, Any]) -> str:
     label = f" label={r['label']!r}" if r.get("label") else ""
     return (
         f"{r['reservation_id']:<18} {r['pool']:<10} {_gib(r['bytes'])} owner={r['owner']} "
-        f"expires_in={r['expires_in_s']:.0f}s{label} {_attribution_text(r)}"
+        f"expires_in={r['expires_in_s']:.0f}s{label}{_identity_text(r)} "
+        f"{_attribution_text(r)}"
     )
 
 
 def _attribution_text(r: dict[str, Any]) -> str:
     kind = r.get("attribution", "unattributed")
     if kind == "unattributed":
-        return "UNATTRIBUTED (held in full)"
+        why = r.get("attribution_problem")
+        return f"UNATTRIBUTED (held in full{f': {why}' if why else ''})"
     where = r.get("cgroup") if kind == "cgroup" else r.get("pid")
     used = r.get("usage_bytes")
     state = (
@@ -1082,6 +1104,95 @@ def auto_reset(
         _fail(EXIT_INVALID, "invalid_arguments", "name settings, or use --all", as_json=as_json)
     client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
     _change_auto(client, dict.fromkeys(SETTINGS if everything else names), as_json)
+
+
+@main.group()
+def ownership() -> None:
+    """How reservations say who they are for: thread, run and job.
+
+    Changes apply at once and stay after a restart. They count more than [ownership]
+    in ballastd.toml.
+    """
+
+
+def _human_ownership(found: dict[str, Any]) -> str:
+    came = {"saved": "changed here", "config": "from ballastd.toml", "default": "default"}
+    lines = [f"warning: {found['problem']}"] if found["problem"] else []
+    for name, value in found["settings"].items():
+        shown = ",".join(value) or "-" if isinstance(value, list) else str(value).lower()
+        lines.append(f"  {name:<15} {shown}  ({came[found['sources'][name]]})")
+    return "\n".join(lines)
+
+
+def _change_ownership(client: BallastClient, values: dict[str, Any], as_json: bool) -> None:
+    try:
+        change = OwnershipChange.model_validate(values)
+    except ValidationError as exc:
+        problems = [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()]
+        _fail(EXIT_INVALID, "invalid_setting", "; ".join(problems), as_json=as_json)
+    body = change.model_dump(mode="json", exclude_unset=True)
+    found = _client_errors(as_json, lambda: _auto_call(client, "POST", "/ownership", body, as_json))
+    _emit(as_json, found, lambda: _human_ownership(found))
+
+
+@ownership.command("show")
+@_connection_options
+@json_option
+def ownership_show(
+    url: str | None, uds: str | None, token: str | None, timeout: float, as_json: bool
+) -> None:
+    """Show each setting and where it comes from."""
+    client = _resolve_client("read", url, uds, token, timeout, as_json=as_json)
+    found = _client_errors(as_json, lambda: _auto_call(client, "GET", "/ownership", None, as_json))
+    _emit(as_json, found, lambda: _human_ownership(found))
+
+
+@ownership.command("set")
+@click.argument("changes", nargs=-1, required=True, metavar="NAME=VALUE...")
+@_connection_options
+@json_option
+def ownership_set(
+    changes: tuple[str, ...],
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Change settings: ballast ownership set required=true thread_env=T3CODE_THREAD_ID,MY_ID"""
+    values: dict[str, Any] = {}
+    for change in changes:
+        name, given, text = change.partition("=")
+        if not given:
+            _fail(EXIT_INVALID, "invalid_arguments", "use NAME=VALUE", as_json=as_json)
+        if name.endswith("_env"):
+            values[name] = [each for each in text.split(",") if each]
+        else:
+            values[name] = {"true": True, "false": False}.get(text, text)
+    client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+    _change_ownership(client, values, as_json)
+
+
+@ownership.command("reset")
+@click.argument("names", nargs=-1, metavar="[NAME...]")
+@click.option("--all", "everything", is_flag=True, help="Every setting.")
+@_connection_options
+@json_option
+def ownership_reset(
+    names: tuple[str, ...],
+    everything: bool,
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Forget changes: back to ballastd.toml or the defaults."""
+    if bool(names) == everything:
+        _fail(EXIT_INVALID, "invalid_arguments", "name settings, or use --all", as_json=as_json)
+    client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+    chosen = OwnershipSettings.model_fields if everything else names
+    _change_ownership(client, dict.fromkeys(chosen), as_json)
 
 
 @auto.command("mode")
@@ -1702,6 +1813,35 @@ def _reservation_docker(
     return DockerDriver(docker_container, timeout=3)
 
 
+def _identity(
+    client: BallastClient, given: dict[str, str | None], command: tuple[str, ...], as_json: bool
+) -> dict[str, Any]:
+    """The part of the request that says who it is for. Without the arguments of COMMAND,
+    which can hold secrets."""
+
+    def look() -> Detected | ValidationError:
+        try:
+            return find_identity(client, os.environ, given, command=command, pid=os.getpid())
+        except ValidationError as exc:
+            return exc
+
+    found = _client_errors(as_json, look)
+    if isinstance(found, ValidationError):
+        places = {str(error["loc"][0]) for error in found.errors() if error["loc"]}
+        names = ", ".join(sorted(places))
+        _fail(
+            EXIT_INVALID,
+            "invalid_argument",
+            f"{names}: has to be 1 to 512 printable ASCII characters without spaces",
+            as_json=as_json,
+        )
+    for variable in found.problems:
+        click.echo(f"ballast reserve: ignored {variable}: its value is no identifier", err=True)
+    if found.identity is None:
+        return {}
+    return {"identity": found.identity.model_dump(mode="json", exclude_none=True)}
+
+
 @main.command(context_settings={"ignore_unknown_options": True})
 @click.argument("size")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
@@ -1761,6 +1901,14 @@ def _reservation_docker(
     help="Run COMMAND in a transient systemd user scope, so its memory is not counted "
     "twice (env BALLAST_SCOPE=0 turns it off).",
 )
+@click.option(
+    "--thread",
+    "thread_id",
+    help="The agent thread it is for (default: BALLAST_OWNER_THREAD, then the variables of "
+    "`ballast ownership show`, such as T3CODE_THREAD_ID).",
+)
+@click.option("--run-id", help="The run of that thread (default: BALLAST_OWNER_RUN).")
+@click.option("--job-id", help="The job it is for (default: BALLAST_OWNER_JOB, then bcoord's).")
 @client_options("mutate")
 @json_option
 def reserve(
@@ -1778,6 +1926,9 @@ def reserve(
     wait_s: float | None,
     docker_container: str | None,
     scoped: bool,
+    thread_id: str | None,
+    run_id: str | None,
+    job_id: str | None,
     as_json: bool,
 ) -> None:
     """Reserve SIZE (e.g. 12GiB) of memory while running COMMAND (argv, after --).
@@ -1845,6 +1996,8 @@ def reserve(
         if boot_id is not None:
             body["boot_id"] = boot_id
     docker = _reservation_docker(docker_container, command, target, boot_id, as_json)
+    given = {"thread_id": thread_id, "run_id": run_id, "job_id": job_id}
+    body |= _identity(client, given, command, as_json)
     session = _ReservationSession(
         client, owner, body, scoped=scoped, boot_id=boot_id, docker=docker
     )
@@ -2371,7 +2524,7 @@ def mcp(
     from ballastd.mcp.server import McpServer  # noqa: PLC0415
     from ballastd.mcp.transports import create_mcp_app, run_stdio  # noqa: PLC0415
 
-    server = McpServer(RemoteBackend(client))
+    server = McpServer(RemoteBackend(client, os.environ if transport == "stdio" else None))
     if transport == "stdio":
         asyncio.run(run_stdio(server))
         return

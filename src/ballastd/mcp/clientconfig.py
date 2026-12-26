@@ -15,6 +15,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from ballastd.client import DEFAULT_URL
+from ballastd.ownership import CLAIMS, OwnershipSettings
 
 __all__ = [
     "CLIENTS",
@@ -29,6 +30,10 @@ McpClient = Literal["claude-code", "codex", "cursor", "generic"]
 McpTransport = Literal["stdio", "streamable-http"]
 CLIENTS: tuple[McpClient, ...] = ("claude-code", "codex", "cursor", "generic")
 DEFAULT_TOKEN_ENV = "BALLASTD_TOKEN"  # noqa: S105 - a variable name, not a secret
+
+IDENTITY_ENV: tuple[str, ...] = (*OwnershipSettings().thread_env, *CLAIMS.values())
+"""Codex passes a server only the variables that its entry names. Without these, ballastd cannot
+tell which thread a reservation is for."""
 
 _NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _ENV_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
@@ -166,8 +171,8 @@ def _codex(
             f"command = {_toml_str(executable)}",
             "args = [" + ", ".join(_toml_str(a) for a in args) + "]",
         ]
-        if token_env is not None:
-            lines.append(f"env_vars = [{_toml_str(token_env)}]")
+        passed = [*(() if token_env is None else (token_env,)), *IDENTITY_ENV]
+        lines.append("env_vars = [" + ", ".join(_toml_str(name) for name in passed) + "]")
     else:
         lines.append(f"url = {_toml_str(endpoint)}")
         if token_env is not None:

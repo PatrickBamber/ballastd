@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
 
@@ -25,7 +25,9 @@ from ballastd.client import (
     profile_acquire_timeout,
     quote_segment,
 )
+from ballastd.identify import find_identity
 from ballastd.mcp.server import JsonObject, ToolFailure
+from ballastd.ownership import OwnershipChange
 
 __all__ = ["LocalBackend", "RemoteBackend"]
 
@@ -85,6 +87,12 @@ class LocalBackend:
     async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject:
         return self._service().change_auto_settings(change).model_dump(mode="json")
 
+    async def ownership(self) -> JsonObject:
+        return self._service().ownership().model_dump(mode="json")
+
+    async def change_ownership(self, change: OwnershipChange) -> JsonObject:
+        return self._service().change_ownership(change).model_dump(mode="json")
+
     async def advanced_settings(self) -> JsonObject:
         return self._service().advanced_settings().model_dump(mode="json")
 
@@ -95,8 +103,11 @@ class LocalBackend:
 class RemoteBackend:
     """Proxies tools to a running daemon over its HTTP API (stdio / standalone MCP)."""
 
-    def __init__(self, client: BallastClient) -> None:
+    def __init__(self, client: BallastClient, environ: Mapping[str, str] | None = None) -> None:
+        """``environ``: that of the one agent this proxy works for, to find out who a reservation
+        is for. ``None`` if several agents share the proxy: it would be right for none."""
         self._client = client
+        self._environ = environ
 
     async def _raw(
         self, method: str, path: str, body: object = None, *, timeout: float | None = None
@@ -156,7 +167,19 @@ class RemoteBackend:
     async def reserve_memory(self, request: ReserveRequest) -> JsonObject:
         """``POST /reservations``, waiting for ``wait_s`` longer than for any other call."""
         timeout = None if request.wait_s is None else self._client.timeout + request.wait_s
-        body = request.model_dump(exclude_none=True)
+        body = request.model_dump(mode="json", exclude_none=True)
+        if self._environ is not None:
+            given = body.pop("identity", None)
+            try:
+                found = await asyncio.to_thread(
+                    find_identity, self._client, self._environ, given or {}
+                )
+            except ApiError as exc:
+                raise ToolFailure(exc.code, exc.message, exc.details or None) from exc
+            except DaemonUnreachable as exc:
+                raise ToolFailure("daemon_unreachable", str(exc)) from exc
+            if found.identity is not None:
+                body["identity"] = found.identity.model_dump(mode="json", exclude_none=True)
         return await self._call("POST", "/reservations", body, timeout=timeout)
 
     async def renew_reservation(self, request: ReservationRenewArgs) -> JsonObject:
@@ -177,6 +200,13 @@ class RemoteBackend:
     async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject:
         body = change.model_dump(exclude_unset=True)
         return await self._call("POST", "/optimise/settings", body)
+
+    async def ownership(self) -> JsonObject:
+        return await self._call("GET", "/ownership")
+
+    async def change_ownership(self, change: OwnershipChange) -> JsonObject:
+        body = change.model_dump(mode="json", exclude_unset=True)
+        return await self._call("POST", "/ownership", body)
 
     async def advanced_settings(self) -> JsonObject:
         return await self._call("GET", "/settings/advanced")

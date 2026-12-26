@@ -16,7 +16,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Final
 
-from ballastd_coord import filelock, host, platforms, rules
+from ballastd_coord import filelock, host, jobs, platforms, rules
 from ballastd_coord.config import Config
 from ballastd_coord.registry import Entry, Job, Registry
 
@@ -30,6 +30,7 @@ __all__ = [
     "execute",
     "ram_pool",
     "say",
+    "thread_of",
 ]
 
 GAVE_UP: Final = 75
@@ -47,6 +48,26 @@ class Request:
     cpus: float | None = None
     label: str | None = None
     longest_wait_s: float | None = None
+    thread: str = ""
+    run_id: str = ""
+
+
+def thread_of(given: str | None, config: Config) -> str:
+    """The agent thread that this runs for: the one that was named, else that of the caller."""
+    if given:
+        return given
+    values = (os.environ.get(name, "") for name in config.jobs.thread_env)
+    return next((found for value in values if (found := jobs.identifier(value))), "")
+
+
+def _begins() -> None:
+    """Tells a supervisor that this process now becomes the command. What the command starts does
+    not get that far, nor what was meant for ``ballast reserve`` alone."""
+    path = os.environ.pop("BCOORD_COMMAND_PID", "")
+    os.environ.pop("BALLAST_OWNER_COMMAND", None)
+    if path:
+        with suppress(OSError):
+            Path(path).write_text(str(os.getpid()), encoding="ascii")
 
 
 def say(text: str) -> None:
@@ -210,6 +231,8 @@ class _Run:
             memory_bytes=request.memory_bytes,
             pid=os.getpid(),
             parent=os.environ.get("BCOORD_JOB", ""),
+            thread=request.thread,
+            run_id=request.run_id,
         )
         try:
             with self.registry.locked():
@@ -303,7 +326,14 @@ class _Run:
         else:
             argv = self.ballast.reserve(request.memory_bytes, entry.job.name, inner)
             argv[2:2] = ["--pool", pool]
+        program = Path(request.command[0]).name
+        claims = {
+            "BALLAST_OWNER_THREAD": request.thread,
+            "BALLAST_OWNER_RUN": request.run_id,
+            "BALLAST_OWNER_COMMAND": program if pool is not None else "",
+        }
         environment = {**os.environ, "BCOORD_JOB": entry.job.id}
+        environment |= {name: value for name, value in claims.items() if value}
         try:
             code = _launch(argv, environment, limiter, self.signals)
             refused = pool is not None and not marker.exists() and code in _REFUSED
@@ -321,6 +351,7 @@ def execute(request: Request, config: Config, registry: Registry) -> int:
         return NOT_FOUND
     if not config.enabled:
         say("off, so the command runs as it is; `bcoord enable` turns it on")
+        _begins()
         return become(request.command)
     return _Run(request, config, registry).execute()
 
@@ -347,6 +378,7 @@ def child(arguments: Sequence[str]) -> int:
         finally:
             signals.restore()
     command = platform.become(treatment, command)
+    _begins()
     try:
         return become(command)
     except OSError as exc:

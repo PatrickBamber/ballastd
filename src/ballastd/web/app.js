@@ -29,6 +29,7 @@ import {
   throughput,
   workloadCards,
 } from "./visual.js";
+import { coverageText, identityLines, ownershipPanel } from "./ownership.js";
 import { pending as pendingTuning, position, problemOf, tuningView, valueAt } from "./tuning.js";
 
 const TOKEN_KEY = "ballastd.token";
@@ -392,7 +393,12 @@ function reservationRow(reservation) {
       reservation.label ? h("div", { class: "soft" }, reservation.label) : null,
     ),
     h("td", null, reservation.pool),
-    h("td", null, chip(reservation.owner, who())),
+    h(
+      "td",
+      null,
+      chip(reservation.owner, who()),
+      "identity" in reservation ? identityLines(reservation.identity) : null,
+    ),
     h("td", { class: "num" }, gib(reservation.bytes)),
     h(
       "td",
@@ -669,6 +675,7 @@ function render() {
     $("leases"),
     status.leases.length ? status.leases.map(leaseRow) : [emptyRow(5, "No active leases.")],
   );
+  renderOwnership(status);
   patch(
     $("reservations"),
     status.reservations.length
@@ -732,6 +739,27 @@ const fit = (area) => {
 };
 
 const tuning = { session: null, found: null, draft: {} };
+const owners = { session: null, panel: null };
+
+function lockedText(saving) {
+  if (saving) return "Saving\u2026";
+  return readOnly()
+    ? accessHelp()
+    : "No current figures from ballastd, so nothing can be changed now.";
+}
+
+function renderOwnership(status) {
+  $("reservations-coverage").textContent = coverageText(status.reservation_coverage);
+  if (owners.session !== state.session) {
+    owners.session = state.session;
+    owners.panel.forget();
+  }
+  const saving = state.pending.has("ownership");
+  owners.panel.render(state.selected === "local" && status.reservation_coverage != null, {
+    locked: readOnly() || unavailable() || saving,
+    lockedText: lockedText(saving),
+  });
+}
 
 function renderTuning(offered) {
   $("auto-advanced").hidden = !offered;
@@ -746,12 +774,7 @@ function renderTuning(offered) {
     .map((pool) => (100 * pool.admissible_bytes) / pool.capacity_bytes);
   const saving = state.pending.has("tuning");
   const locked = readOnly() || unavailable() || saving;
-  const lockedText = saving
-    ? "Saving\u2026"
-    : readOnly()
-      ? accessHelp()
-      : "No current figures from ballastd, so nothing can be changed now.";
-  const view = { locked, lockedText, rooms };
+  const view = { locked, lockedText: lockedText(saving), rooms };
   patch($("auto-tuning"), tuningView(found, draft, view));
   fit($("auto-tuning"));
   const changed = found?.settings.filter(({ source }) => source === "saved").length ?? 0;
@@ -1914,6 +1937,28 @@ $("auto-advanced").addEventListener("toggle", async () => {
   } catch (error) {
     if (session === state.session) notify("error", explain(error));
   }
+});
+
+owners.panel = ownershipPanel({
+  details: $("owner-advanced"),
+  form: $("owner-settings"),
+  async load() {
+    const { session } = state;
+    try {
+      const found = await openSession()("GET", "ownership", undefined, { environment: "local" });
+      return session === state.session ? found : null;
+    } catch (error) {
+      if (session === state.session) notify("error", explain(error));
+      return null;
+    }
+  },
+  save: (changes, take) =>
+    perform("ownership", async (api) => {
+      const { session } = state;
+      const found = await api("POST", "ownership", changes, { environment: "local" });
+      if (session === state.session) take(found);
+      return "Saved. It applies to the next reservation.";
+    }),
 });
 
 $("auto-tuning").addEventListener("input", ({ target }) => {

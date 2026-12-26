@@ -15,7 +15,7 @@ from hypothesis import strategies as st
 from ballastd import cli
 from ballastd.cli import EXIT_INVALID, main
 from ballastd.client import DaemonUnreachable
-from ballastd.mcp.clientconfig import CLIENTS, McpClient, McpTransport, render_snippet
+from ballastd.mcp.clientconfig import CLIENTS, IDENTITY_ENV, McpClient, McpTransport, render_snippet
 
 TRANSPORTS: tuple[McpTransport, ...] = ("stdio", "streamable-http")
 EXE = "/opt/ballast/bin/ballast"
@@ -65,7 +65,7 @@ def test_client_specific_forms() -> None:
     assert cursor["headers"] == {"Authorization": "Bearer ${env:BALLASTD_TOKEN}"}
     assert load("cursor", "stdio")["ballastd"]["env"] == {"BALLASTD_TOKEN": "${env:BALLASTD_TOKEN}"}
     codex = load("codex", "stdio")["ballastd"]
-    assert codex["env_vars"] == ["BALLASTD_TOKEN"]
+    assert codex["env_vars"] == ["BALLASTD_TOKEN", *IDENTITY_ENV]
     assert load("codex", "streamable-http")["ballastd"] == {
         "url": "http://127.0.0.1:7433/mcp",
         "bearer_token_env_var": "BALLASTD_TOKEN",
@@ -82,7 +82,7 @@ def test_custom_name_url_and_token_env() -> None:
         token_env="MY_TOKEN",  # noqa: S106
     )
     assert servers["gpu-box"]["args"][-3:] == ["https://127.0.0.1:9000", "--token-env", "MY_TOKEN"]
-    assert servers["gpu-box"]["env_vars"] == ["MY_TOKEN"]
+    assert servers["gpu-box"]["env_vars"] == ["MY_TOKEN", *IDENTITY_ENV]
 
 
 @pytest.mark.parametrize(
@@ -220,7 +220,7 @@ def test_custom_token_env_reaches_the_stdio_proxy(client: McpClient) -> None:
     server = load(client, "stdio", token_env="MY_TOKEN")["ballastd"]  # noqa: S106
     assert server["args"][-2:] == ["--token-env", "MY_TOKEN"]
     if client == "codex":
-        assert server["env_vars"] == ["MY_TOKEN"]
+        assert server["env_vars"] == ["MY_TOKEN", *IDENTITY_ENV]
     else:
         assert list(server["env"]) == ["MY_TOKEN"]
 
@@ -279,7 +279,7 @@ def test_cli_mcp_reads_custom_token_env(monkeypatch: pytest.MonkeyPatch) -> None
 
     monkeypatch.setattr(transports, "run_stdio", fake_stdio)
     monkeypatch.setattr(cli, "BallastClient", Recorder)
-    monkeypatch.setattr("ballastd.mcp.backends.RemoteBackend", lambda client: client)
+    monkeypatch.setattr("ballastd.mcp.backends.RemoteBackend", lambda client, _environ=None: client)
     env = {"MY_TOKEN": "m" * 16, "BALLASTD_TOKEN": "d" * 16}
     assert CliRunner().invoke(main, ["mcp", "--token-env", "MY_TOKEN"], env=env).exit_code == 0
     assert CliRunner().invoke(main, ["mcp"], env=env).exit_code == 0

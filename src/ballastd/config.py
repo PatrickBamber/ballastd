@@ -17,6 +17,7 @@ from ballastd.autosettings import AutoSettings
 from ballastd.errors import ConfigError
 from ballastd.idlepolicy import PolicyName
 from ballastd.lease import CgroupPath
+from ballastd.ownership import OwnershipSettings
 from ballastd.strict import (
     FrozenMap,
     Identifier,
@@ -144,6 +145,7 @@ class DaemonConfig(StrictModel):
     api: ApiConfig = Field(default_factory=ApiConfig)
     daemon: DaemonOptions = Field(default_factory=DaemonOptions)
     auto_optimise: AutoSettings = Field(default_factory=AutoSettings)
+    ownership: OwnershipSettings = Field(default_factory=OwnershipSettings)
     advanced: AdvancedSettings = Field(default_factory=AdvancedSettings)
     topology: Topology
     workloads: Annotated[tuple[WorkloadSpec, ...], BeforeValidator(require_sequence)] = ()

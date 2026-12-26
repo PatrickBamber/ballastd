@@ -16,8 +16,10 @@ decision, as ``pool:bytes`` values: ``observed_available``, ``debt``,
 ``reserved`` (nominal size of all reservations), ``reservation_debt`` (what they
 still owe), ``observed_headroom`` (before reservations), ``headroom`` (what every
 gate uses: ``observed_headroom - reservation_debt``) and ``floor``. ``attribution``
-is ``cgroup``, ``pid`` or ``unattributed`` (held in full). Observed amounts come from the last
-probe sweep, so memory an external job just allocated or freed shows up on a later line.
+is ``cgroup``, ``pid`` or ``unattributed`` (held in full). ``thread_id``, ``run_id`` and
+``job_id`` are there if the caller named them: claims, not verified. Observed amounts come
+from the last probe sweep, so memory an external job just allocated or freed shows up on a
+later line.
 A reservation dropped by crash recovery is logged before the first sweep, with
 every amount unknown (``pool:-``).
 
@@ -49,6 +51,7 @@ AuditEvent = Literal[
     "lease.expire",
     "reservation.create",
     "reservation.attribute",
+    "reservation.attribute_refused",
     "reservation.renew",
     "reservation.release",
     "reservation.expire",
@@ -64,6 +67,7 @@ AuditEvent = Literal[
     "drain.end",
     "optimise.reclaim",
     "optimise.settings",
+    "ownership.settings",
     "settings.advanced",
 ]
 

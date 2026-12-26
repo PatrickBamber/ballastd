@@ -260,7 +260,8 @@ def raw_post(url: str, body: bytes, headers: dict[str, str]) -> tuple[int, Any]:
             raw = resp.read()
             return resp.status, json.loads(raw) if raw else None
     except HTTPError as exc:
-        raw = exc.read()
+        with exc:
+            raw = exc.read()
         return exc.code, json.loads(raw) if raw else None
 
 
@@ -486,6 +487,8 @@ def test_mcp_stdio(auth_daemon: Daemon) -> None:
         "renew_reservation",
         "release_reservation",
         "drain",
+        "get_ownership_settings",
+        "set_ownership_settings",
         "get_auto_optimise_settings",
         "set_auto_optimise_settings",
         "get_advanced_settings",
