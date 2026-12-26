@@ -6,12 +6,14 @@ import http.server
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -264,6 +266,41 @@ def test_a_killed_supervisor_ends_its_job_and_still_tells(home: Home, tmp_path: 
     assert home.run("wait", job).returncode == 1
 
 
+def test_what_a_command_leaves_running_ends_with_the_job(home: Home, tmp_path: Path) -> None:
+    pid = tmp_path / "left"
+    script = f'(trap "" TERM; exec sleep 60) & echo $! > "{pid}"'
+    home.run("config", "set", "jobs.grace_s", "0.5")
+    assert home.finished(home.submit("--", "sh", "-c", script))["state"] == "succeeded"
+    assert gone(int(pid.read_text()))
+    home.run("config", "set", "jobs.end_leftovers", "false")
+    pid.unlink()
+    script = f'sleep 60 >/dev/null 2>&1 & echo $! > "{pid}"'
+    assert home.finished(home.submit("--", "sh", "-c", script))["state"] == "succeeded"
+    left = int(pid.read_text())
+    assert not gone(left)
+    os.kill(left, signal.SIGKILL)
+
+
+def test_a_lost_job_whose_command_had_begun_counts_as_started(tmp_path: Path) -> None:
+    store = Jobs(tmp_path)
+    for began in (False, True):
+        record, lock = store.create(Record(id=""))
+        os.close(lock)
+        if began:
+            (store.directory(record.id) / "command.pid").write_text("999999999")
+        found = store.settled(record.id)
+        assert (found.state, found.started_at is not None) == ("lost", began)
+
+
+def test_a_process_that_nobody_reaped_has_ended() -> None:
+    child = subprocess.Popen(["sleep", "60"])
+    assert jobs.began(child.pid)
+    child.kill()
+    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+    assert jobs.began(child.pid) == ""
+    child.wait()
+
+
 def test_a_killed_watchdog_changes_nothing(home: Home) -> None:
     job = home.submit("--", "sleep", "1")
     os.kill(supervisors(home, job)[1], signal.SIGKILL)
@@ -395,6 +432,27 @@ def test_a_webhook_gets_the_record_and_a_redirect_is_not_followed(
     moved = home.finished(home.submit("--webhook", f"{address}/moved", "--", "true"))
     assert "redirect" in moved["notifications"][0]["problem"]
     assert [path for path, _ in seen] == ["/done?token=t", "/moved"]
+
+
+def test_a_webhook_that_answers_drop_by_drop_is_given_up() -> None:
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        def drip() -> None:
+            connection, _ = server.accept()
+            with connection, suppress(OSError):
+                for _ in range(100):
+                    connection.sendall(b"H")
+                    time.sleep(0.05)
+
+        thread = threading.Thread(target=drip)
+        thread.start()
+        address = f"http://127.0.0.1:{server.getsockname()[1]}/"
+        plan = notify.Plan(webhook=address, attempts=1, timeout_s=0.3)
+        began = time.monotonic()
+        (told,) = notify.Notifier(plan).tell(Record(id="x"))
+        assert time.monotonic() - began < 2
+        assert not told["delivered"]
+        thread.join()
 
 
 @pytest.mark.parametrize(

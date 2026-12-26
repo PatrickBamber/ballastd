@@ -43,6 +43,7 @@ __all__ = [
     "end",
     "fingerprint",
     "identifier",
+    "members",
     "targets",
 ]
 
@@ -224,9 +225,20 @@ class Jobs:
         if record.runner and record.runner_began and began(record.runner) == record.runner_began:
             end(record.runner, command_pid(self.directory(job_id)), signal.SIGTERM)
             reason += "; what still ran was asked to end"
-        record = replace(record, state="lost", reason=reason, finished_at=time.time())
+        record = self.lost(record, reason)
         self.write(record)
         return record
+
+    def lost(self, record: Record, reason: str) -> Record:
+        """What is written down if nobody saw the end of the job. If its command had begun, that
+        too: the same key then never starts it a second time."""
+        started = record.started_at
+        if started is None:
+            with suppress(OSError):
+                started = (self.directory(record.id) / "command.pid").stat().st_mtime
+        return replace(
+            record, state="lost", reason=reason, started_at=started, finished_at=time.time()
+        )
 
     def all(self) -> list[Record]:
         """The newest first. Only while :meth:`Registry.locked` is held."""
@@ -314,9 +326,11 @@ class Output:
 
 
 def began(pid: int) -> str:
-    """When a process started, in the words of ``ps``, or nothing if there is none."""
-    text = output(["ps", "-o", "lstart=", "-p", str(pid)]) if pid > 0 else None
-    return (text or "").strip()
+    """When a process started, in the words of ``ps``, or nothing if there is none. One that has
+    ended and that its parent did not look at yet counts as none."""
+    text = output(["ps", "-o", "stat=", "-o", "lstart=", "-p", str(pid)]) if pid > 0 else None
+    state, _, start = (text or "").strip().partition(" ")
+    return "" if state.startswith("Z") else start.strip()
 
 
 def command_pid(directory: Path) -> int:
@@ -330,8 +344,9 @@ def command_pid(directory: Path) -> int:
 
 def _processes() -> dict[int, tuple[int, int]]:
     """Parent and group of every process."""
-    text = output(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="]) or ""
+    text = output(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat="]) or ""
     rows = [line.split() for line in text.splitlines()]
+    rows = [row[:3] for row in rows if len(row) == 4 and not row[3].startswith("Z")]
     return {
         int(row[0]): (int(row[1]), int(row[2]))
         for row in rows
@@ -359,6 +374,11 @@ def targets(processes: Mapping[int, tuple[int, int]], runner: int, command: int)
     if command not in members:
         return {runner} & members
     return members - set(_above(processes, command))
+
+
+def members(runner: int) -> set[int]:
+    """Who is still in the process group of a job."""
+    return {pid for pid, (_, group) in _processes().items() if group == runner}
 
 
 def end(runner: int, command: int, number: signal.Signals, *, spare: bool = True) -> set[int]:

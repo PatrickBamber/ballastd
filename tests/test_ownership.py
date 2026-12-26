@@ -450,6 +450,17 @@ def test_an_older_daemon_gets_no_field_that_it_would_refuse(stub: Stub, answer: 
     assert "identity" not in sent(stub)
 
 
+def test_settings_of_a_newer_daemon_still_turn_detection_off(stub: Stub) -> None:
+    reserving(stub)
+    off = {"detect": False, "record_command": False}
+    for settings in ({**off, "added_later": True}, {**SETTINGS, "thread_env": 7}, "nothing"):
+        stub.routes[("GET", "/ownership")] = (200, {"settings": settings})
+        stub.seen.clear()
+        result = reserve(stub, "--", "true", env={"T3CODE_THREAD_ID": THREAD})
+        assert result.exit_code == 0, result.output
+        assert "identity" not in sent(stub)
+
+
 def test_the_settings_from_the_command_line(stub: Stub) -> None:
     reply = {
         "settings": {**SETTINGS, "required": True},

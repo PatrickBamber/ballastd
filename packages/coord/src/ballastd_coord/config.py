@@ -63,6 +63,8 @@ shown = "64K"
 # How long `bcoord wait` waits, and how long a cancelled job has to end by itself, in seconds.
 wait_s = 60
 grace_s = 10
+# Whether what the command started and left running in its process group is ended with the job.
+end_leftovers = true
 # The variables that say for which agent thread a job runs. The first that is set counts.
 thread_env = "T3CODE_THREAD_ID"
 # Whether the end of a job wakes that thread, and the command for it.
@@ -96,6 +98,7 @@ class JobSettings:
     shown_bytes: int = 64 * 2**10
     wait_s: float = 60.0
     grace_s: float = 10.0
+    end_leftovers: bool = True
     thread_env: tuple[str, ...] = ("T3CODE_THREAD_ID",)
     wake: bool = False
     wake_command: str = "t3 thread send {thread} {message}"
@@ -158,6 +161,7 @@ _JOBS: Final[Mapping[str, tuple[str, float, float]]] = {
     "shown": ("size", 1, 2**30),
     "wait_s": ("number", 0, 86_400),
     "grace_s": ("number", 0.1, 3600),
+    "end_leftovers": ("true or false", 0, 0),
     "thread_env": ("text", 0, 1000),
     "wake": ("true or false", 0, 0),
     "wake_command": ("text", 0, 1000),

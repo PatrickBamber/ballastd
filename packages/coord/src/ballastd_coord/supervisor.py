@@ -106,6 +106,7 @@ def _launch(store: Jobs, record: Record, asked: Submission, config: Config) -> s
         "options": list(asked.options),
         "plan": asdict(asked.plan),
         "grace_s": config.jobs.grace_s,
+        "end_leftovers": config.jobs.end_leftovers,
         "output_bytes": config.jobs.output_bytes,
     }
     argv = [sys.executable, "-m", "ballastd_coord", "_supervise", str(store.root.parent), record.id]
@@ -165,7 +166,8 @@ class _Ending:
 
     def rest(self) -> None:
         """What the command left behind in its group."""
-        jobs.end(self._runner, 0, signal.SIGKILL, spare=False)
+        if not jobs.began(self._runner):
+            jobs.end(self._runner, 0, signal.SIGKILL, spare=False)
 
 
 class _Watchdog:
@@ -217,7 +219,7 @@ class _Watchdog:
         record = self._store.read(self._id)
         if not record.finished:
             reason = "its supervisor was killed, so the job was ended"
-            record = replace(record, state="lost", reason=reason, finished_at=time.time())
+            record = self._store.lost(record, reason)
             self._store.write(record)
         self._store.write(replace(record, notifications=self._notifier.tell(record)))
 
@@ -270,6 +272,8 @@ class _Supervisor:
         os.dup2(nowhere, 1)
         os.close(nowhere)
         self._watch(runner)
+        if self._spec["end_leftovers"]:
+            self._end_leftovers(runner.pid)
         self._save(notifications=self._notifier.tell(self.record))
         watchdog.done()
 
@@ -311,6 +315,20 @@ class _Supervisor:
         runner.stdout.close()
         kept.close()
         self._finish(runner.returncode, kept, cancelled=ending.begun)
+
+    def _end_leftovers(self, runner: int) -> None:
+        """What the command started and left behind in its group: it would use memory that nobody
+        holds any more. Asked first, then forced. No later process can have the ID of the runner
+        as long as somebody is left in its group."""
+        if jobs.began(runner):
+            return
+        until = time.monotonic() + self._spec["grace_s"]
+        left = jobs.end(runner, 0, signal.SIGTERM, spare=False)
+        while left and time.monotonic() < until:
+            time.sleep(_TICK_S)
+            left = jobs.members(runner)
+        if left:
+            jobs.end(runner, 0, signal.SIGKILL, spare=False)
 
     def _cancelled(self) -> bool:
         asked = self._stop or self._store.cancel_requested(self.record.id)

@@ -479,6 +479,7 @@ def test_every_setting_can_be_changed_from_the_command_line(home: Home) -> None:
         "jobs.shown": "1K",
         "jobs.wait_s": "5",
         "jobs.grace_s": "2.5",
+        "jobs.end_leftovers": "false",
         "jobs.thread_env": "ONE,TWO",
         "jobs.wake": "true",
         "jobs.wake_command": "tell {thread} {message}",
