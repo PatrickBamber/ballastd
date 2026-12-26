@@ -466,7 +466,8 @@ its tab is visible.
   draws owners, workloads, pools and dependencies.
 - **Memory guard, live:** how tight the memory of this computer is, with RAM, swap, the disk that swap
   grows on, and what the system adds: compressor segments (macOS), memory stalls (Linux), commit
-  charge (Windows). The heaviest programs are listed by name only. What this system does not have is
+  charge (Windows). Compressor segments, swap files and the heaviest programs come from the recorder
+  log, so they show only while something writes it. Programs are listed by name only. What this system does not have is
   named as such, and what could not be read is never shown as 0.
 - **Flight recorder:** what happened before the last stop. It reads the recorder log in
   `<state_dir>/telemetry`, also that of earlier boots, and marks pressure, refused work and
