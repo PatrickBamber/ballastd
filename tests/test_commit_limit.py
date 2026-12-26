@@ -158,6 +158,7 @@ def run(
             await scenario(orch)
         finally:
             await orch.drain()
+            orch.store.close()
 
     asyncio.run(go())
 
