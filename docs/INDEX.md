@@ -69,3 +69,4 @@ Documentation for **ballastd** and **bcoord** (`ballastd-coord`) is organised us
 | [0015](decisions/0015-admission-ledger-and-verified-release.md) | Memory-pool admission ledger, eviction, cooldowns, and 3-way verified release |
 | [0016](decisions/0016-tunable-settings-books.md) | Sensible defaults up front, enthusiast settings under Advanced (`Book`) |
 | [0017](decisions/0017-bcoord-scheduling-and-coordination.md) | `bcoord` scheduling classes, cooperative benchmarks, and lock-based coordination |
+| [0018](decisions/0018-harness-adapters.md) | No agent harness is assumed: adapters, polling as the fallback, and `bcoord mcp` |
