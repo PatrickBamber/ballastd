@@ -15,11 +15,15 @@ import hashlib
 import json
 import os
 import re
+import socket
 import stat
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
+from itertools import accumulate
 from pathlib import Path
 from typing import Any, Final, TypeVar, get_args
 
@@ -32,6 +36,7 @@ __all__ = [
     "MAX_BYTES_READ",
     "MAX_EVENTS",
     "MAX_MOMENTS",
+    "MAX_RUNS",
     "Decision",
     "Event",
     "LogRead",
@@ -63,6 +68,8 @@ MAX_BYTES_READ: Final = 32 * 1024 * 1024
 MAX_EVENTS: Final = 500
 MAX_MOMENTS: Final = 60
 """The most moments of programs in one answer."""
+MAX_RUNS: Final = 200
+"""The most runs that are kept, the newest ones."""
 
 _LATEST_BYTES: Final = 256 * 1024
 RUNNING_WITHIN_S: Final = 120.0
@@ -125,6 +132,16 @@ _BLOB = re.compile(
 _ADDRESS = re.compile(
     r"[0-9]{1,3}(?:[.-][0-9]{1,3}){3}|::|(?:[0-9a-fA-F]{1,4}:){2}",
 )
+_KEY = re.compile(
+    r"(?<![a-z0-9])(?:sk|pk|gh[a-z]|github_pat|glpat|xox[a-z]|akia)[-_]", re.IGNORECASE
+)
+_HOST = re.compile(
+    r"\.(?:local|lan|home|internal|localdomain|ts\.net)\.?(?![a-z0-9])", re.IGNORECASE
+)
+_HOME = re.compile(r"(?:^|[\\/])(?:home|users)[\\/]+[^\\/]+[\\/ ]*$", re.IGNORECASE)
+_JOINERS = re.compile(r"[-_.]")
+_HOST_WORD: Final = 5
+"""A shorter host name could be a part of the name of any program."""
 _ARGUMENTS = re.compile(
     r"""\s+(?=-{1,2}[^\s-]|["'/~]|\.{1,2}[\\/]|[A-Za-z]:[\\/]|\S*[=@:]|"""
     r"""\S*\.(?:py|js|mjs|cjs|ts|sh|rb|pl|jar|gguf|bin|safetensors|json|toml|ya?ml|txt|conf)"""
@@ -203,12 +220,25 @@ def _private_words() -> frozenset[str]:
             found.append(read())
         except (OSError, KeyError, RuntimeError, ImportError):
             continue
+    with suppress(OSError):
+        host = socket.gethostname().partition(".")[0]
+        if len(host) >= _HOST_WORD:
+            found.append(host)
     return frozenset(word.lower() for word in found)
+
+
+def _is_secret_like(text: str) -> bool:
+    joined = _JOINERS.sub("", text)
+    return any(
+        len(part) >= 24 and sum(letter.isdigit() for letter in part) >= 3 for part in joined.split()
+    )
 
 
 def _reveals(text: str, private: frozenset[str] | None) -> bool:
     """Whether ``text`` could name a user, a machine or a secret."""
-    if "@" in text or "=" in text or _ADDRESS.search(text) or _BLOB.search(text):
+    if "@" in text or "=" in text or _is_secret_like(text):
+        return True
+    if any(pattern.search(text) for pattern in (_ADDRESS, _BLOB, _KEY, _HOST)):
         return True
     lowered = text.lower()
     words = _private_words() if private is None else private
@@ -228,6 +258,8 @@ def program_name(raw: object, private: frozenset[str] | None = None) -> str:
         cut = next((i for i, word in enumerate(words) if _SEPARATOR.search(word)), None)
         if cut is not None:
             command = " ".join(words[:cut])
+    if _HOME.search(command):
+        return _HIDDEN
     base = _SEPARATOR.split(command.rstrip("\\/ "))[-1].strip()
     words = base.split()
     titled = all(word[0].isupper() or word[0] == "(" for word in words)
@@ -828,12 +860,13 @@ def _joined(host: Sequence[Record], guard: Sequence[Record]) -> list[Record]:
         return _in_order(_between_runs(guard))
     segments = _segments(_in_order(host))
     starts = [min(record.at for record in segment) for segment in segments]
+    earliest = list(accumulate(reversed(starts), min))[::-1]
     added: list[list[Record]] = [[] for _ in segments]
     for record in guard:
         if not isinstance(record, Decision | Programs):
             continue
-        index = next((i for i in range(len(starts) - 1, -1, -1) if starts[i] <= record.at), None)
-        if index is None:
+        index = bisect_right(earliest, record.at) - 1
+        if index < 0:
             continue
         last = segments[index][-1]
         if not (isinstance(last, Stop) and record.at > last.at):
@@ -1018,10 +1051,13 @@ class Run:
 
 
 def split_runs(records: Sequence[Record]) -> tuple[Run, ...]:
-    """Oldest first. An ``id`` is the time of the first record in milliseconds, made unique."""
+    """The newest ``MAX_RUNS``, oldest first.
+
+    An ``id`` is the time of the first record in milliseconds, made unique.
+    """
     runs: list[Run] = []
     taken: set[int] = set()
-    for segment in _segments(records):
+    for segment in _segments(records)[-MAX_RUNS:]:
         number = int(segment[0].at * 1000)
         while number in taken:
             number += 1
@@ -1199,7 +1235,12 @@ def _disk_events(samples: Sequence[Sample]) -> list[Event]:
 
 def _refusing_events(run: Run) -> list[Event]:
     """Changes of ``refusing`` that no decision record tells of."""
-    told = [record for record in run.records if isinstance(record, Decision)]
+    told: dict[str, list[float]] = {"guard.refuse": [], "guard.clear": []}
+    for record in run.records:
+        if isinstance(record, Decision) and record.event in told:
+            told[record.event].append(record.at)
+    for times in told.values():
+        times.sort()
     events: list[Event] = []
     refusing = False
     for sample in run.samples:
@@ -1207,10 +1248,9 @@ def _refusing_events(run: Run) -> list[Event]:
             continue
         refusing = sample.refusing
         code = "guard.refuse" if refusing else "guard.clear"
-        if not any(
-            record.event == code and abs(record.at - sample.at) <= GUARD_DECISION_WITHIN_S
-            for record in told
-        ):
+        times = told[code]
+        near = bisect_left(times, sample.at - GUARD_DECISION_WITHIN_S)
+        if near == len(times) or times[near] > sample.at + GUARD_DECISION_WITHIN_S:
             title, tone = _TITLES[code]
             reasons = sample.signals_refusing if refusing else ()
             events.append(Event(sample.at, code, title, tone, reasons=reasons))

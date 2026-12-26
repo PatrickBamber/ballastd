@@ -45,6 +45,7 @@ class _Recorder:
         self.lock = asyncio.Lock()
         self._key: tuple[Path, _Signature] | None = None
         self._read: tuple[flightlog.LogRead, tuple[flightlog.Run, ...]] | None = None
+        self._events: dict[tuple[int, RunEnd], list[flightlog.Event]] = {}
 
     def load(self, state_dir: Path) -> tuple[flightlog.LogRead, tuple[flightlog.Run, ...]]:
         directory = state_dir / flightlog.LOG_DIRECTORY
@@ -52,10 +53,31 @@ class _Recorder:
         key = None if signature is None else (state_dir, signature)
         if self._read is not None and key is not None and key == self._key:
             return self._read
+        self._events = {}
         read = flightlog.read_log(directory, guard=state_dir)
         parsed = read, flightlog.split_runs(read.records)
         self._key, self._read = (None, None) if read.failed else (key, parsed)
         return parsed
+
+    def events(self, run: flightlog.Run, end: RunEnd) -> list[flightlog.Event]:
+        """The events of a run of the last :meth:`load`, worked out once."""
+        found = self._events.get((run.id, end))
+        if found is None:
+            found = self._events[run.id, end] = flightlog.run_events(run, end)
+        return found
+
+
+def _end(
+    run: flightlog.Run,
+    following: flightlog.Run | None,
+    *,
+    now: float,
+    boot: str | None,
+    whole: bool,
+) -> RunEnd:
+    """``whole``: every file could be read. Else a clean stop may be in one that could not."""
+    end = flightlog.run_end(run, following, now=now, boot=boot)
+    return end if whole or end not in {"computer", "daemon"} else "unknown"
 
 
 def _error(
@@ -148,6 +170,7 @@ def _answer(
     read: flightlog.LogRead,
     runs: tuple[flightlog.Run, ...],
     query: FlightRecorderQuery,
+    events_of: Callable[[flightlog.Run, RunEnd], list[flightlog.Event]],
     *,
     now: float,
     boot: str | None,
@@ -162,10 +185,10 @@ def _answer(
         )
     following = [*runs[1:], None]
     ends = [
-        flightlog.run_end(run, after, now=now, boot=boot)
+        _end(run, after, now=now, boot=boot, whole=not read.failed)
         for run, after in zip(runs, following, strict=True)
     ]
-    events = [flightlog.run_events(run, end) for run, end in zip(runs, ends, strict=True)]
+    events = [events_of(run, end) for run, end in zip(runs, ends, strict=True)]
     if query.run is None:
         unclean = [i for i, end in enumerate(ends) if end in _UNCLEAN]
         index = unclean[-1] if unclean else len(runs) - 1
@@ -213,7 +236,7 @@ def register_flight_recorder(
 
     def build(where: Path, query: FlightRecorderQuery, current: str | None) -> dict[str, Any]:
         read, runs = recorder.load(where)
-        answer = _answer(read, runs, query, now=clock(), boot=current)
+        answer = _answer(read, runs, query, recorder.events, now=clock(), boot=current)
         return answer.model_dump(mode="json")
 
     @app.get("/flight-recorder", dependencies=[Depends(reader)])

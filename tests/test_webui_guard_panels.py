@@ -396,6 +396,24 @@ def test_a_late_answer_for_another_run_is_dropped(tmp_path: Path) -> None:
     ]
 
 
+def test_a_run_that_is_gone_from_the_log_is_let_go(tmp_path: Path) -> None:
+    found = evaluate(
+        tmp_path,
+        """(() => {
+          const kept = rec.recorderState();
+          const out = [kept.lost(kept.ask().token, "unknown_run")];
+          kept.choose(7);
+          const late = kept.ask().token;
+          const { token } = kept.ask();
+          out.push(kept.lost(late, "unknown_run"), kept.lost(token, "unauthorized"));
+          out.push(kept.lost(token, "unknown_run"), kept.ask().query.run === undefined);
+          return out;
+        })()""",
+        {},
+    )
+    assert found == [False, False, False, True, True]
+
+
 def test_times_values_and_thinning(tmp_path: Path) -> None:
     found = evaluate(
         tmp_path,

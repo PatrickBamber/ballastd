@@ -135,6 +135,26 @@ def test_a_listing_that_fails_is_failed(tmp_path: Path, monkeypatch: pytest.Monk
     assert tmp_path.name not in response.body.decode()
 
 
+def test_no_crash_is_claimed_while_a_file_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs = tmp_path / "telemetry"
+    write_log(logs, [line("start", NOW - 900), line("sample", NOW - 890)], "host.1.jsonl")
+    write_log(logs, [line("stop", NOW - 880), line("start", NOW - 60, "new-boot")])
+    assert [run["end"] for run in answer(app_for(tmp_path))["runs"]] == ["running", "clean"]
+    real = flightlog._read_tail
+
+    def refused(path: Path, budget: int) -> Any:
+        if path.name == "host.jsonl":
+            raise PermissionError
+        return real(path, budget)
+
+    monkeypatch.setattr(flightlog, "_read_tail", refused)
+    data = answer(app_for(tmp_path))
+    assert [run["end"] for run in data["runs"]] == ["unknown"]
+    assert "run.ended" not in [event["code"] for event in data["events"]]
+
+
 def test_the_log_is_parsed_again_only_when_it_changed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
