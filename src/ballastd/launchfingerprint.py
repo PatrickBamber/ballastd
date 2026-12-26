@@ -37,7 +37,7 @@ from ballastd.workload import LaunchSpec
 
 __all__ = ["LaunchFingerprint"]
 
-_RULES: Final = 4
+_RULES: Final = 5
 """Part of every digest. Raise it if the same launch is to be read differently: what was
 kept under the old rules then matches nothing."""
 
@@ -231,7 +231,7 @@ _NEGATIVE_RE = re.compile(r"-[0-9]+(?:\.[0-9]+)?")
 _UNCLEAR_RE = re.compile(r"--?|-[^=]*\s.*|-(?![0-9]+(?:\.[0-9]+)?\Z)[0-9.].*", re.DOTALL)
 """``--``, a single dash, a name with a blank in it, or what only looks like a negative number."""
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
-_ENV_RE = re.compile(r"(?:.*/)?env")
+_ENV_RE = re.compile(r"(?:/usr/bin/|/bin/)?env")
 _SERVER_RE = re.compile(r"(?:.*[\\/])?vllm(?:\.exe)?")
 _PYTHON_RE = re.compile(r"(?:.*[\\/])?python(?:3(?:\.[0-9]+)?)?(?:\.exe)?")
 
@@ -250,17 +250,32 @@ def _described(launch: LaunchSpec) -> dict[str, object]:
     if server is None:
         return {"launch": launch.model_dump(mode="json")}
     options, others = _read(server.arguments)
-    env = {**launch.env, **server.env}
+    env, inline = _environment(launch, server)
     return {
         "driver": launch.driver,
         "image": launch.argv[0] if launch.driver == "docker" else None,
         "program": server.program,
         "options": options,
         "others": others,
-        "env": {name: value for name, value in env.items() if name not in _IGNORED_ENV},
+        "env": env,
+        "inline_env": inline,
         "cwd": launch.cwd,
         "docker_args": list(_docker(launch.docker_args)),
     }
+
+
+def _environment(launch: LaunchSpec, server: _Server) -> tuple[dict[str, str], dict[str, str]]:
+    """The variables of the launch, and those that ``env`` sets where the two are not the same.
+
+    In a container the options of ``docker run`` come in between: they replace the variables of
+    the launch, and ``env`` replaces theirs. A ``PATH`` may decide which program is found."""
+    given, inline = (
+        {name: value for name, value in env.items() if name not in _IGNORED_ENV}
+        for env in (launch.env, server.env)
+    )
+    if launch.driver == "docker" or "PATH" in inline:
+        return given, inline
+    return {**given, **inline}, {}
 
 
 def _server(launch: LaunchSpec) -> _Server | None:

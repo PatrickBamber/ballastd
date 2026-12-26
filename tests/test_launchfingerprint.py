@@ -119,6 +119,52 @@ def test_a_value_of_vllm_that_begins_with_a_dash_counts(flag: str, prefix: str) 
         assert serve(f"{flag}={prefix}{one}") != serve(f"{flag}={prefix}{other}")
 
 
+CACHE = "VLLM_CPU_KVCACHE_SPACE"
+
+
+@pytest.mark.parametrize("option", [("--env", "{}"), ("-e", "{}"), ("--env={}",), ("-e{}",)])
+def test_the_order_in_which_a_container_gets_its_environment_counts(
+    option: tuple[str, ...],
+) -> None:
+    def ran(given: str | None, docker_env: str | None, inline: str | None) -> str:
+        args = () if docker_env is None else (f"{CACHE}={docker_env}",)
+        return digest(
+            [IMAGE, *([] if inline is None else ["env", f"{CACHE}={inline}"]), *SERVE],
+            driver="docker",
+            env={} if given is None else {CACHE: given},
+            docker_args=tuple(word.format(*args) for word in option) if args else (),
+        )
+
+    values = (None, "4", "8")
+    effective: dict[str, str | None] = {}
+    for first, docker_env, inline in itertools.product(values, repeat=3):
+        wins = next((v for v in (inline, docker_env, first) if v is not None), None)
+        assert effective.setdefault(ran(first, docker_env, inline), wins) == wins
+    assert ran("4", "8", None) != ran("4", "8", "4")
+
+
+def test_the_order_of_two_variables_of_docker_counts() -> None:
+    four, eight = ("-e", f"{CACHE}=4"), ("-e", f"{CACHE}=8")
+    assert docker("--model", "m", docker_args=(*four, *eight)) != docker(
+        "--model", "m", docker_args=(*eight, *four)
+    )
+
+
+def test_an_irrelevant_variable_before_a_server_in_a_container_does_not_count() -> None:
+    assert docker("env", "HF_TOKEN=a", *SERVE) == docker(*SERVE)
+
+
+def test_env_of_a_native_launch_replaces_its_variables() -> None:
+    replaced = digest(["env", f"{CACHE}=8", *SERVE], env={CACHE: "4"})
+    assert replaced == serve(env={CACHE: "8"})
+    assert replaced != serve(env={CACHE: "4"})
+    assert digest(["env", "PATH=/a", *SERVE]) != serve(env={"PATH": "/a"})
+
+
+def test_a_program_that_is_only_called_env_counts_in_full() -> None:
+    assert digest(["./env", *SERVE]) != digest(["./env", *SERVE, "--port", "1"])
+
+
 VALUED = sorted(_IGNORED_VALUED)
 
 
@@ -410,7 +456,7 @@ def test_of_a_script_every_argument_and_variable_counts(change: dict[str, Any]) 
 
 def test_the_rules_are_pinned() -> None:
     found = serve("--max-model-len", "8K", "--gpu-memory-utilization", "0.5", "--enforce-eager")
-    assert found == "638eae9fae665f3178cd5841ebf9489dc94ef4277a530df59983b1f6209d7b5d"
+    assert found == "555d46b807c1bd96f9c50d1fe9ecfa92ec06632cce25ebec493a15cc1a147066"
 
 
 @pytest.mark.parametrize("value", ["", "a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, None])
