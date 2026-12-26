@@ -197,8 +197,43 @@ def test_the_override_puts_the_integrated_card_last() -> None:
 
 def test_a_running_daemon_still_reads_the_integrated_card() -> None:
     cards = laptop(None).probe().read_gpu_memory()
-    assert [(c.selector, c.integrated) for c in cards] == [("intel:0", True), ("nvidia:0", False)]
+    assert [(c.selector, c.integrated) for c in cards] == [("nvidia:0", False), ("intel:0", True)]
     assert any(c.matches("intel:0") for c in cards)
+
+
+A, B = "NVIDIA A", "NVIDIA B"
+
+
+@pytest.mark.parametrize(
+    ("cards", "driver", "expected"),
+    [
+        (((UHD, 2), (RTX, 16)), (nvml(RTX, 16000),), ["nvidia:0", "intel:0"]),
+        (((UHD, 2), (RTX, 16)), None, ["nvidia:0", "intel:0"]),
+        (
+            ((UHD, 2), (ARC, 8), (A, 16), (B, 16)),
+            (nvml(B, 16000), nvml(A, 16000, index=1)),
+            ["nvidia:1", "nvidia:0", "intel:1", "intel:0"],
+        ),
+    ],
+)
+def test_live_readings_list_the_cards_in_the_order_of_the_inventory(
+    cards: tuple[tuple[str, int], ...],
+    driver: tuple[GpuMemory, ...] | None,
+    expected: list[str],
+) -> None:
+    """The registry lists the integrated card first; each card keeps its own usage."""
+    used = tuple((n + 1) * GIB for n in range(len(cards)))
+    sized = tuple((name, size * GIB) for name, size in cards)
+    probe = Host(*sized, used=used, driver=lambda: driver).probe()
+    inventory, warnings = probe.inventory()
+    live = probe.read_gpu_memory()
+    assert warnings == ()
+    assert [c.selector for c in inventory] == expected
+    assert [c.selector for c in live] == expected
+    assert live == inventory
+    assert {c.name: c.vram_used for c in live} == dict(
+        zip((name for name, _ in cards), used, strict=True)
+    )
 
 
 def test_only_an_integrated_card() -> None:
