@@ -39,8 +39,10 @@ from ballastd.api.schemas import (
     DrainResponse,
     EndingView,
     EvictedForView,
+    GuardSignalView,
     KeptView,
     LeaseView,
+    LinkListenerView,
     MemorySampleView,
     MemorySplitView,
     OptimiseApplyResponse,
@@ -49,7 +51,9 @@ from ballastd.api.schemas import (
     PlanResponse,
     PoolHeadroomView,
     PoolPlanView,
+    PressureGuardView,
     ProfileView,
+    ProgramView,
     PsiView,
     RateSampleView,
     ReadyResponse,
@@ -68,7 +72,7 @@ from ballastd.api.schemas import (
     WorkloadEventView,
     WorkloadSummary,
 )
-from ballastd.autosettings import SETTINGS, AutoSettingsChange, Value
+from ballastd.autosettings import SETTINGS, AutoSettingsChange
 from ballastd.buildinfo import build_commit
 from ballastd.errors import (
     BallastError,
@@ -93,6 +97,7 @@ from ballastd.orchestrator.advice import (
     worst_level,
 )
 from ballastd.orchestrator.evictions import Cause
+from ballastd.orchestrator.host_guard import HostGuard, HostVerdict
 from ballastd.orchestrator.optimise import Kept, metrics_sources
 from ballastd.ownership import OwnershipChange, OwnershipSettings
 from ballastd.probes.activity import read_host_counters
@@ -146,10 +151,6 @@ def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
             satisfied=plan.commit.satisfied,
         ),
     )
-
-
-def _flag_or_count(value: Value) -> bool | int:
-    return value if isinstance(value, int) else int(value)
 
 
 def _evicted_for(cause: Cause | None) -> EvictedForView | None:
@@ -386,11 +387,62 @@ class BallastService:
             memory=self._memory(record),
         )
 
+    @staticmethod
+    def _host_psi(verdict: HostVerdict) -> PsiView:
+        """The verdict of the macOS guard, in the fields that every client knows."""
+        found = verdict.pressure
+        return PsiView(
+            enabled=verdict.enforced,
+            thrashing=verdict.refusing if verdict.enforced else None,
+            reason=verdict.reason if verdict.refusing else None,
+            level=None if found is None else found.level,
+            available_percent=None if found is None else found.available_percent,
+            errors=tuple(s.detail or s.label for s in verdict.signals if s.state == "error"),
+        )
+
+    @staticmethod
+    def _guard_view(verdict: HostVerdict) -> PressureGuardView:
+        return PressureGuardView(
+            enforced=verdict.enforced,
+            refusing=verdict.refusing,
+            reason=verdict.reason if verdict.refusing else None,
+            signals=tuple(
+                GuardSignalView(
+                    name=s.name,
+                    label=s.label,
+                    unit=s.unit,
+                    state=s.state,
+                    value=None if s.value is None else float(s.value),
+                    limit=None if s.limit is None else float(s.limit),
+                    detail=s.detail,
+                )
+                for s in verdict.signals
+            ),
+            heavy_programs=tuple(
+                ProgramView(name=p.name, rss_bytes=p.rss_bytes, processes=p.processes)
+                for p in verdict.programs
+            ),
+        )
+
+    def _link_listener(self) -> LinkListenerView | None:
+        found = self.runtime.listener() if self.runtime.listener else None
+        if found is None or found.state in ("off", "open"):
+            return None
+        return LinkListenerView(
+            state=found.state,
+            reason=found.reason,
+            errno=found.errno,
+            errno_name=found.errno_name,
+            tries=found.tries,
+        )
+
     async def _psi(self) -> PsiView:
         components = self.runtime.components
         guard = components.guard if components else None
         if guard is None:
             return await self._system_pressure(components.pressure if components else None)
+        if isinstance(guard, HostGuard):
+            return self._host_psi(await asyncio.to_thread(guard.check))
         verdict = await asyncio.to_thread(guard.check)
         pressure = verdict.pressure
         return PsiView(
@@ -494,7 +546,13 @@ class BallastService:
         swept_at = orch.last_sweep_at
         commit = orch.ledger.commit_headroom()
         commit_admissible = commit.admissible if commit and commit.enforced else None
+        host = rt.host_guard
+        verdict = None if host is None else await asyncio.to_thread(host.check)
+        psi = await self._psi() if verdict is None else self._host_psi(verdict)
         return StatusResponse(
+            pressure_guard=None if verdict is None else self._guard_view(verdict),
+            link_listener=self._link_listener(),
+            telemetry_problem=None if rt.telemetry is None else rt.telemetry.problem,
             commit=None
             if commit is None
             else CommitView(
@@ -558,7 +616,7 @@ class BallastService:
             inflight=tuple(sorted(st.inflight)),
             unverified=dict(st.unverified),
             inconsistent=st.inconsistent,
-            psi=await self._psi(),
+            psi=psi,
             recovery=()
             if report is None
             else tuple(
@@ -660,13 +718,13 @@ class BallastService:
                     name=name,
                     label=each.label,
                     help=each.help,
-                    unit=cast(Literal["switch", "bytes"], each.unit),
+                    unit=each.unit,
                     value=now[name],
                     source=book.source(name),
                     fallback=then[name],
-                    default=_flag_or_count(each.default),
-                    minimum=_flag_or_count(each.low),
-                    maximum=_flag_or_count(each.high),
+                    default=each.default,
+                    minimum=each.low,
+                    maximum=each.high,
                 )
                 for name, each in ADVANCED_SETTINGS.items()
             ),
@@ -774,7 +832,7 @@ class BallastService:
         # acquire would refuse in either case, so the plan must not claim it fits.
         blockers: list[str] = []
         if psi.thrashing:
-            blockers.append(f"thrash guard would refuse admission: {psi.reason}")
+            blockers.append(f"the memory guard would refuse admission: {psi.reason}")
         if observation_error is not None:
             blockers.append(f"fresh observation failed: {observation_error}")
         reusable = (

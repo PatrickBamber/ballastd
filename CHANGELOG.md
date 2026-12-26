@@ -24,9 +24,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   free. Change them with `ballast advanced`, in `[advanced]` in `ballastd.toml`, over `/settings/advanced` or MCP.
 - `ballast init --detect --include-integrated-gpus` also makes a pool for an integrated GPU on Windows.
 - CI runs the Windows tests on Windows. Before, those that need the real system ran nowhere.
+- **macOS: a guard stops new work while the Mac itself is short of memory.** Before, ballastd only showed the pressure. It now looks at
+  the pressure level of the kernel, the segments of the memory compressor, swap, swap files, the rate of writing to swap and the free
+  space behind it. `ballast status`, `GET /status` (`pressure_guard`) and `ballast doctor` show each figure and its limit.
+  **A start that was admitted before can now be refused.** `ballast advanced set macos_guard=off` turns it off.
+- **A crash log**: the last memory figures, the largest programs by name and what ballastd decided, in `<state_dir>/telemetry`, at most 16 MiB.
+  It holds no arguments, paths, users, owners or addresses. On by default; `ballast advanced set telemetry_log=off`.
+- **Caps for programs that ballastd did not start** (macOS, off by default): `heavy_watch` shows them, `heavy_enforce` refuses new work above a cap.
+- All limits of the three are settings under **Advanced**: `ballast advanced`, `[advanced]`, `/settings/advanced`, MCP and the dashboard.
 
 ### Changed
 
+- macOS: the available memory is now the lowest of three estimates, and `ballast init` proposes a floor of at least 2 GiB (it was 1 GiB on a 16 GiB Mac).
+- `ballast status` says which guard is active on each system instead of `psi: guard disabled`.
 - The state database has schema version 8. It is updated at the first start; an older ballastd then no longer opens it.
 - `ballast mcp config --client codex` also names the variables with the thread, as Codex passes on only those that are named. Print the entry again to get them.
 - `GET /status` and MCP `get_status` answer faster on macOS: memory pressure is read with one call of `sysctl` instead of two.
@@ -37,6 +47,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Malformed input found by the new fuzz tests ends in a clear error: very deep JSON or TOML, bytes that are not UTF-8 on the stdio MCP server, lone
   surrogates in an MCP request, `--wait nan`, huge numbers and timeouts, and a daemon URL with spaces or control characters. A URL such as
   `http://[::1]` without a port now reaches that host, and `bcoord` reads large sizes exactly.
+- **"no other machine can connect here" said neither why nor when it was over.** The log line came every 15 seconds and hid the error number.
+  It now names the cause, for example an address that this machine does not have while its VPN is off, comes once per change, and says when it listens again.
+  `GET /links` and `ballast status` show the state. Two tries at the same time can no longer leave one behind that fights the listener of the daemon.
+- macOS: a swap figure that could not be read counted as 0. New work is now refused until it can be read.
 - **An integrated Intel GPU took `gpu0` on Windows laptops,** and the NVIDIA card became `gpu1`. `ballast init` now names NVIDIA cards
   first, in the order of `nvidia-smi`, and makes no pool for an integrated GPU, whose memory is RAM. An existing configuration works as before.
 - **Free VRAM on Windows was about 200 MiB too high** for NVIDIA cards: what the driver reserves was missing. It is now never above what

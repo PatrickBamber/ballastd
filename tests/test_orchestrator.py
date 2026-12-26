@@ -397,7 +397,7 @@ def test_thrash_guard_blocks_admission_but_not_release(store: StateStore) -> Non
         with pytest.raises(ThrashDetected) as info:
             await orch.acquire("a", "agent", workload_id="a2")
         assert info.value.code == "memory_thrashing"
-        assert info.value.verdict.thrashing
+        assert "psi.some.avg10" in info.value.verdict.reason
         assert store.get_workload("a2") is None
         orch.status()
         rec = await orch.release(res.lease.lease_id, "agent")

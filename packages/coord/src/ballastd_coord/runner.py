@@ -220,6 +220,7 @@ class _Run:
         self.ballast = host.Ballast()
         self.platform = platforms.detect()
         self.signals = _Signals()
+        self.noticed = False
 
     def execute(self) -> int:
         request = self.request
@@ -263,26 +264,38 @@ class _Run:
 
     def _reason(self, entry: Entry) -> tuple[str | None, str | None]:
         """Decides, and takes the turn in the same step."""
-        pool = None
+        pool = problem = None
         room = 0
         if self.request.memory_bytes and (status := self.ballast.status()) is not None:
             found = ram_pool(status)
             if found is None:
                 return "ballastd cannot measure the memory now", None
             pool, room = found
+            problem = self._read().problem
         with self.registry.locked():
             jobs = self.registry.jobs()
             reason = rules.turn_reason(jobs, entry.job)
             if reason is None and self.request.memory_bytes:
-                reason = self._memory(jobs, entry.job) if pool is None else self._beyond(room)
+                if pool is None:
+                    reason = self._memory(jobs, entry.job)
+                else:
+                    reason = problem or self._beyond(room)
             if reason != entry.job.why or reason is None:
                 state = "waiting" if reason else "running"
                 entry.update(state=state, why=reason or "", held_by_ballastd=pool is not None)
         return reason, pool
 
+    def _read(self) -> platforms.Memory:
+        """What the platform says, with its notice passed on once."""
+        memory = self.platform.memory()
+        if memory.notice is not None and not self.noticed:
+            say(memory.notice)
+            self.noticed = True
+        return memory
+
     def _memory(self, jobs: Sequence[Job], mine: Job) -> str | None:
         """What the system says about the memory, without ballastd."""
-        memory = self.platform.memory()
+        memory = self._read()
         if memory.problem is not None:
             return memory.problem
         if memory.available is None:

@@ -52,6 +52,8 @@ All must pass with zero warnings before committing. Verification runbook:
 | `orchestrator/` | Async engine (admit/evict/start/stop), planner, PSI guard, reaper, crash recovery |
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
+| `orchestrator/host_guard.py`, `probes/macos_pressure.py`, `probes/programs.py` | `HostGuard`, the admission guard of macOS: pressure level, compressor segments, swap, swap files, disk behind it; opt-in caps for programs that ballastd did not start, by name. Why: `docs/decisions/0018-macos-pressure-guard-and-crash-log.md` |
+| `telemetry.py` | The crash log `<state_dir>/telemetry/host*.jsonl`: rotated, synced, built from a list of allowed fields only |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
 | `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `environments.js` (tabs and overview), `map.js` (map and list of all machines, the panel of one), `suggestions.js` (suggested actions, only after a confirmation), `memory.js` (the bar of a pool and what is free now; a click on a part opens `partView` of `detail.js`), `owners.js` (names of holders), `starting.js` (time of a start), `advise.js` (the Optimise dialog, the Auto Optimise bar), `machines.js` (Settings: links, why one is offline), `pairing.js` (the dialogs of both sides), `signin.js`, `tour.js` (the introduction), `dom.js`, `style.css`, `memory.css`, `fleet.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
 | `links.py`, `link_store.py`, `link_scope.py` | `ballast link`: mTLS listener and client, invitations, grants and keys on disk, the list of operations a link may carry. Why: `docs/decisions/0008-linked-environments.md`; the way back, introductions, several routes: `docs/decisions/0010-two-way-links.md` |
@@ -66,7 +68,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `orchestrator/evictions.py` | Which lease ended by an eviction and why, and the cooldown of its profile (pure, in memory only) |
 | `ownership.py`, `identify.py` | Who a reservation is for (`OwnerIdentity`: claims, never used in a decision), `[ownership]`, `<state_dir>/ownership.json`, `detect` (pure); how a client asks `GET /ownership` and finds it. GUI: `web/ownership.js`. Why: `docs/decisions/0013-owner-identity.md` |
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
-| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json` |
+| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_*`), the limits of the macOS guard (`macos_*`, `heavy_*`) and the crash log (`telemetry_*`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json` |
 | `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile and launch configuration, over days (table `cache_use`, schema v8), for the `kv_cache` advice only |
 | `launchfingerprint.py` | `LaunchFingerprint`: which launches count as the same for what was measured of a server (pure). Of a proven vLLM command all but an allowlist of irrelevant options counts, of any other the whole launch |
 | `orchestrator/quickwatch.py`, `orchestrator/swapwatch.py` | Reads a busy vLLM server every 250 ms, for its peaks only; swap of the host and how fast it moves |
@@ -155,7 +157,13 @@ All must pass with zero warnings before committing. Verification runbook:
   records it (`_check_claim`, symmetric) and on every sweep; an overlapping, replaced,
   unreadable or implausible one is held in full and cannot fail a sweep.
 - A reservation with `wait_s` waits on the ledger only (`_wait_for_room`), never by sweeps of its own; it sweeps
-  before it decides. A drain or shutdown ends the wait. Swap and the pressure level of macOS never enter a decision.
+  before it decides. A drain or shutdown ends the wait. Swap never enters the ledger.
+- `HostGuard` (macOS) can only refuse an admission: it never stops, signals or evicts, and gates no release. A figure that an
+  enabled check needs and that is missing refuses; only a key that this macOS does not have (`unsupported`) and the first sample of a rate do not.
+  A swap figure that cannot be read fails the guard, never the sweep. No limit is a constant: each is a row of `[advanced]`, and 0 turns it off.
+- A crash log record is made only by the constructors in `telemetry.py`, from allowed fields: never an owner, label, id, argument, path, address or
+  free text. Program names pass `safe_name`. Its files are private; a failure to write is shown (`telemetry_problem`) and stops nothing.
+  Figures are on the disk before `ps` runs.
 - `last_sweep_error`/`sweep_age_s` live on the orchestrator and describe every sweep.
 - `ballast run|reserve` do slow work in `_prepare`, before anything is held; the
   "still held?" check stays directly before `Popen`.

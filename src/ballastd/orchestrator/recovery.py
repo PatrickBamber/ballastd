@@ -72,8 +72,8 @@ from ballastd.orchestrator.engine import (
     audit_reservation,
 )
 from ballastd.orchestrator.errors import RecoveryBlocked
+from ballastd.orchestrator.host_guard import AdmissionGuard
 from ballastd.orchestrator.planner import WorkloadPolicy
-from ballastd.orchestrator.psi_guard import ThrashGuard
 from ballastd.orchestrator.sweep import SweepSource
 from ballastd.probes.protocol import CgroupProbe, ScopeState
 from ballastd.reservation import Reservation
@@ -216,7 +216,7 @@ async def recover(
     specs: Iterable[WorkloadSpec],
     boot_id: str,
     policies: Mapping[str, WorkloadPolicy] | None = None,
-    guard: ThrashGuard | None = None,
+    guard: AdmissionGuard | None = None,
     readiness: ReadinessCheck | None = None,
     attributor: ReservationAttributor | None = None,
     config: OrchestratorConfig | None = None,

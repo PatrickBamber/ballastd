@@ -9,18 +9,22 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import hmac
 import ipaddress
 import logging
+import os
 import platform
 import re
 import secrets
+import socket
 import ssl
 import sys
 import time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import nullcontext, suppress
+from dataclasses import dataclass, replace
 from functools import wraps
 from pathlib import Path
 from typing import Annotated, Any, Concatenate, Literal, ParamSpec
@@ -70,7 +74,9 @@ __all__ = [
     "LinkDown",
     "LinkError",
     "Links",
+    "ListenerState",
     "Trouble",
+    "Unbound",
     "link",
     "own_addresses",
 ]
@@ -134,6 +140,92 @@ class LinkDown(LinkError):
     def __init__(self, reason: Trouble, message: str = "linked environment unavailable") -> None:
         super().__init__(message)
         self.reason: Trouble = reason
+
+
+Unbound = Literal["address_unavailable", "port_in_use", "not_permitted", "failed"]
+_BIND_ERRORS: tuple[tuple[Unbound, str, tuple[int, ...]], ...] = (
+    ("address_unavailable", "EADDRNOTAVAIL", (errno.EADDRNOTAVAIL, 10049)),
+    ("port_in_use", "EADDRINUSE", (errno.EADDRINUSE, 10048)),
+    ("not_permitted", "EACCES", (errno.EACCES, 10013)),
+    ("not_permitted", "EPERM", (errno.EPERM,)),
+)
+"""With the numbers that Windows Sockets uses for the same."""
+_PLAIN: dict[Unbound, str] = {
+    "address_unavailable": "this machine does not have the address now "
+    "(for example a VPN that is not up yet)",
+    "port_in_use": "another program holds the port",
+    "not_permitted": "this machine may not use the port, or the system has reserved it",
+    "failed": "the listener could not start",
+}
+
+
+@dataclass(frozen=True)
+class ListenerState:
+    """Whether other machines can connect here. No address is in it."""
+
+    state: Literal["off", "open", "retrying", "closed"]
+    reason: Unbound | None = None
+    errno: int | None = None
+    errno_name: str | None = None
+    tries: int = 0
+    """Attempts that failed since it last listened."""
+    since: float = 0.0
+    """How many seconds ago this state began."""
+
+
+class _NotBound(Exception):
+    """The system did not let the listener bind or listen."""
+
+    def __init__(self, cause: OSError, where: str) -> None:
+        super().__init__(where)
+        self.cause = cause
+        self.where = where
+
+
+def _explain(exc: Exception) -> tuple[Unbound, int | None, str | None, str]:
+    """Why the listener did not start: reason, error number, its name, and a text for the log."""
+    if not isinstance(exc, _NotBound):
+        said = str(exc) if isinstance(exc, OSError) else type(exc).__name__
+        return "failed", None, None, said
+    cause, number = exc.cause, exc.cause.errno
+    reason: Unbound = "failed"
+    name = None if number is None else errno.errorcode.get(number)
+    for code in (getattr(cause, "winerror", None), cause.errno):
+        found = next((row for row in _BIND_ERRORS if code in row[2]), None)
+        if found:
+            reason, name, number = found[0], found[1], code
+            break
+    detail = f"{name or 'no name'}, errno {number}: {cause.strerror or cause}"
+    return reason, number, name, f"{_PLAIN[reason]}, at {exc.where} ({detail})"
+
+
+def _try_bind(found: list[tuple[Any, ...]]) -> OSError | None:
+    """Bind as asyncio does, never listen, and close at once."""
+    for family, kind, protocol, _, where in found:
+        try:
+            with socket.socket(family, kind, protocol) as sock:
+                if os.name == "posix" and sys.platform != "cygwin":
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if family == socket.AF_INET6 and hasattr(socket, "IPPROTO_IPV6"):
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                sock.bind(where)
+        except OSError as exc:
+            return exc
+    return None
+
+
+async def _lost_error(host: str, port: int) -> OSError | None:
+    """asyncio drops the error number if every address is not available: bind once more to
+    learn it. If that works now, the address has only just appeared."""
+    try:
+        found = await asyncio.get_running_loop().getaddrinfo(
+            host or None, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )
+    except (OSError, UnicodeError):
+        return None
+    return await asyncio.to_thread(_try_bind, found) or OSError(
+        errno.EADDRNOTAVAIL, os.strerror(errno.EADDRNOTAVAIL)
+    )
 
 
 class Invitation(Address):
@@ -388,6 +480,13 @@ class Links:
         """When each dashboard last asked for something."""
         self.server: asyncio.Server | None = None
         self.retry: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
+        """Held by whoever opens or closes the listener, or owns its retry."""
+        self._closed = False
+        self._state = ListenerState("off")
+        self._since = time.monotonic()
+        self._tries = 0
+        self._said: str | None = None
         self.arriving: dict[asyncio.Task[None], str] = {}
         """Connections that have not proven who they are, by host."""
         self.known: dict[asyncio.Task[None], str] = {}
@@ -421,6 +520,15 @@ class Links:
     def fingerprint(self) -> str:
         listener = self.store.read().listener
         return listener.identity if listener else "local"
+
+    @property
+    def listening(self) -> ListenerState:
+        return replace(self._state, since=time.monotonic() - self._since)
+
+    def _publish(self, state: ListenerState) -> None:
+        if state.state != self._state.state:
+            self._since = time.monotonic()
+        self._state = state
 
     def peers(self) -> list[dict[str, str]]:
         return [
@@ -492,32 +600,61 @@ class Links:
         """Listen, so that another machine can come to this one. A listener that listens
         already stays where it is: what others reach may be a proxy in front of it. One that
         cannot be used leaves everything as it was."""
-        before = self.store.read().listener
-        if self.handler is not None:
+        missing = (
+            "this machine does not listen yet: name the address that the other one reaches it at"
+        )
+        if self.handler is None:
+            if self.store.read().listener:
+                return
+            if address is None:
+                raise LinkError(missing)
+            await asyncio.to_thread(self.listen, address)
+            with self.store.edit() as state:
+                state.advertise(address)
+            return
+        async with self._lock:
+            if self._ending():
+                raise LinkError("shutting down")
+            before = self.store.read().listener
             if self.server is None and before:
-                await self.reopen()
+                await self._reopen(self.handler)
             if self.server is not None:
                 return
-        elif before:
-            return
-        if address is None:
-            raise LinkError(
-                "this machine does not listen yet: name the address that the other one reaches "
-                "it at"
-            )
-        await asyncio.to_thread(self.listen, address)
-        if self.handler is not None and not await self.reopen():
-            with self.store.edit() as state:
-                made = state.listener
-                state.listener = before
-            if before is None and made is not None:
-                self.store.forget_key(made.identity)
-            raise LinkError(
-                f"cannot listen on {address.host} port {address.port}: is that an address of this "
-                "machine, and is the port free?"
-            )
+            if address is None:
+                raise LinkError(missing)
+            await self._try_address(self.handler, address, before)
         with self.store.edit() as state:
             state.advertise(address)
+
+    async def _try_address(
+        self, handler: Handler, address: Address, before: Listener | None
+    ) -> None:
+        """Listen at a new address, or put everything back. The lock is held."""
+        try:
+            await self._unlisten()
+            self.listen(address)
+            try:
+                await self._bind(handler)
+            except (OSError, ValueError, _NotBound):
+                raise LinkError(
+                    f"cannot listen on {address.host} port {address.port}: is that an address "
+                    "of this machine, and is the port free?"
+                ) from None
+            self._opened()
+        finally:
+            if self.server is None:
+                try:
+                    with self.store.edit() as state:
+                        made = state.listener
+                        state.listener = before
+                    if before is None:
+                        if made is not None:
+                            self.store.forget_key(made.identity)
+                        self._tries, self._said = 0, None
+                        self._publish(ListenerState("off"))
+                finally:
+                    if before is not None and not self._ending():
+                        self._retry_later(handler)
 
     def addresses(self) -> list[Address]:
         """Where another machine may find this one: what the user named, then the listener."""
@@ -1320,41 +1457,86 @@ class Links:
         self.stopping = True
         for call in (*self.calls, *self.background):
             call.cancel()
+        if self.retry:
+            self.retry.cancel()
+        if self._state.state == "retrying":
+            self._publish(ListenerState("closed"))
 
     async def start(self, handler: Handler) -> None:
         """Listen for dashboards. A listener that cannot start is tried again, and stops nothing."""
         self.handler = handler
+        self._closed = False
         if self.chores is None:
             self.wake = asyncio.Event()
             self.chores = asyncio.create_task(self._chores(self.wake))
-        await self._serve_at(handler)
-
-    async def _serve_at(self, handler: Handler) -> None:
-        if not await self._listen(handler):
-            self.retry = asyncio.create_task(self._keep_trying(handler))
+        async with self._lock:
+            if self.server is None and not self._ending():
+                await self._reopen(handler)
 
     async def reopen(self) -> bool:
         """Listen where the state says now. ``False`` if that failed; it is tried again."""
-        if self.handler is None or self.stopping:
+        if self.handler is None or self._ending():
             return False
-        await self._unlisten()
-        await self._serve_at(self.handler)
-        return self.server is not None
+        async with self._lock:
+            if self._ending():
+                return False
+            await self._reopen(self.handler)
+            return self.server is not None
+
+    async def _reopen(self, handler: Handler) -> None:
+        """The lock is held. Also if the caller is cancelled, somebody goes on trying."""
+        settled = False
+        try:
+            await self._unlisten()
+            settled = await self._listen(handler)
+        finally:
+            if not settled and not self._ending():
+                self._retry_later(handler)
+
+    def _ending(self) -> bool:
+        """Closed or shutting down. Asked again after every wait."""
+        return self._closed or self.stopping
+
+    def _retry_later(self, handler: Handler) -> None:
+        """The lock is held. There is never more than one retry."""
+        if self.retry is None or self.retry.done():
+            if self._state.state != "retrying":
+                self._publish(ListenerState("retrying", "failed", tries=self._tries))
+            self.retry = asyncio.create_task(self._keep_trying(handler))
 
     async def _keep_trying(self, handler: Handler) -> None:
         while True:
             await asyncio.sleep(_RETRY_S)
-            if await self._listen(handler):
-                return
+            async with self._lock:
+                if self._ending() or self.server is not None:
+                    return
+                if await self._listen(handler):
+                    return
 
     async def _listen(self, handler: Handler) -> bool:
+        """``False`` if it is worth another try."""
         try:
             await self._bind(handler)
-        except (OSError, ValueError) as exc:
-            reason = str(exc) if isinstance(exc, OSError) else type(exc).__name__
-            _log.warning("no other machine can connect here, trying again: %s", reason)
+        except (OSError, ValueError, _NotBound) as exc:
+            reason, number, name, said = _explain(exc)
+            self._tries += 1
+            if said != self._said:
+                _log.warning("no other machine can connect here, trying again: %s", said)
+                self._said = said
+            self._publish(ListenerState("retrying", reason, number, name, self._tries))
             return False
+        if self.server is None:
+            self._tries, self._said = 0, None
+            self._publish(ListenerState("off"))
+        else:
+            self._opened()
         return True
+
+    def _opened(self) -> None:
+        if self._tries:
+            _log.info("listening for other machines again, after %d failed tries", self._tries)
+        self._tries, self._said = 0, None
+        self._publish(ListenerState("open"))
 
     async def _bind(self, handler: Handler) -> None:
         state = self.store.read()
@@ -1377,7 +1559,29 @@ class Links:
             task.add_done_callback(lambda _: writer.transport.abort())
             task.add_done_callback(self._done)
 
-        self.server = await asyncio.start_server(accept, state.listener.host, state.listener.port)
+        await self._serve_on(accept, state.listener.host, state.listener.port)
+
+    async def _serve_on(
+        self,
+        accept: Callable[[asyncio.StreamReader, asyncio.StreamWriter], None],
+        host: str,
+        port: int,
+    ) -> None:
+        """Bind, then serve. The server is ``self.server`` before anything is awaited that a
+        cancellation could end, so no listening socket is ever without an owner."""
+        server: asyncio.Server | None = None
+        try:
+            server = await asyncio.start_server(accept, host, port, start_serving=False)
+            self.server = server
+            await server.start_serving()
+        except BaseException as exc:
+            self.server = None
+            if server is not None:
+                server.close()
+            if not isinstance(exc, OSError) or isinstance(exc, socket.gaierror):
+                raise
+            cause = exc if exc.errno is not None else await _lost_error(host, port) or exc
+            raise _NotBound(cause, _at(Address(host=host, port=port))) from exc
 
     def _make_room(self, host: str) -> bool:
         """Let a host in; if all is full, at the cost of the one with the most connections."""
@@ -1409,6 +1613,9 @@ class Links:
                 self.trusted.add(identity)
 
     async def close(self) -> None:
+        self._closed = True
+        if self.retry:
+            self.retry.cancel()
         work = [*self.background]
         if self.chores:
             work.append(self.chores)
@@ -1416,12 +1623,16 @@ class Links:
         for task in work:
             task.cancel()
         await asyncio.gather(*work, return_exceptions=True)
-        await self._unlisten()
+        async with self._lock:
+            await self._unlisten()
+            self._tries, self._said = 0, None
+            self._publish(ListenerState("closed"))
 
     async def _unlisten(self) -> None:
-        if self.retry:
-            self.retry.cancel()
-            self.retry = None
+        retry, self.retry = self.retry, None
+        if retry and retry is not asyncio.current_task():
+            retry.cancel()
+            await asyncio.wait({retry})
         if self.server:
             server, self.server = self.server, None
             try:

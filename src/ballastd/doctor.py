@@ -18,6 +18,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from ballastd import hostos
+from ballastd.advancedsettings import AdvancedSettings
 from ballastd.config import DaemonConfig, DaemonOptions, load_config, windows_problem
 from ballastd.delegation import (
     SERVICE_UNIT,
@@ -31,8 +32,8 @@ from ballastd.delegation import (
 )
 from ballastd.errors import BallastError
 from ballastd.lease import validate_cgroup_path
-from ballastd.probes import HardwareDetector, HardwareReport
-from ballastd.probes.protocol import GpuMemory
+from ballastd.probes import HardwareDetector, HardwareReport, MacosPressureProbe
+from ballastd.probes.protocol import GpuMemory, HostPressureProbe
 from ballastd.store import StateStore
 from ballastd.store.schema import DB_FILENAME
 from ballastd.topology import PoolKind
@@ -304,6 +305,42 @@ def _check_state(db: Path, system: str) -> list[DoctorCheck]:
     return checks
 
 
+def _check_pressure_guard(probe: HostPressureProbe) -> DoctorCheck:
+    """What holds admissions back on macOS, and whether its figures can be read."""
+
+    def check(status: CheckStatus, detail: str) -> DoctorCheck:
+        return DoctorCheck("pressure_guard", status, detail)
+
+    limits = AdvancedSettings()
+    levels = " and ".join(
+        f"'{level}'"
+        for level, refused in (
+            ("warning", limits.macos_refuse_at_warning),
+            ("critical", limits.macos_refuse_at_critical),
+        )
+        if refused
+    )
+    said = (
+        "macOS has no PSI; the macOS memory pressure guard is active instead. Default limits: "
+        f"refuse at the kernel's pressure level {levels}, "
+        f"compressor segments {limits.macos_segments_percent:g}%, swap "
+        f"{limits.macos_swap_used_percent:g}% of memory, {limits.macos_swapfiles} swap files, "
+        f"swap-out {limits.macos_swapout_bytes_per_s / 2**20:g} MiB/s, "
+        f"{limits.macos_vm_free_bytes / _GIB:g} GiB free disk for swap. "
+        "`ballast status` shows the limits in force in a running daemon."
+    )
+    try:
+        found = probe.read_host_pressure()
+    except (BallastError, OSError, ValueError) as exc:
+        return check(CheckStatus.WARN, f"{said} It cannot read this host ({type(exc).__name__}).")
+    if found.unsupported:
+        said += f" Not offered by this macOS: {', '.join(found.unsupported)}."
+    if found.errors:
+        broken = "; ".join(f"{name}: {why}" for name, why in sorted(found.errors.items()))
+        return check(CheckStatus.WARN, f"{said} Cannot be read: {broken}.")
+    return check(CheckStatus.OK, said)
+
+
 def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
     detector: HardwareDetector | None = None,
     *,
@@ -314,6 +351,7 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
     cgroup_root: Path = Path("/sys/fs/cgroup"),
     uid: int | None = None,
     system: str | None = None,
+    pressure: HostPressureProbe | None = None,
 ) -> DoctorReport:
     """Run every check. ``config`` (an already-loaded config, e.g. the daemon's own)
     takes precedence over ``config_path``. ``system`` defaults to :data:`sys.platform`;
@@ -365,14 +403,21 @@ def run_doctor(  # noqa: PLR0912, PLR0915 - a flat list of independent checks
         checks.append(DoctorCheck("gpus", CheckStatus.OK, gpus or "none detected"))
 
     if report is not None and not linux:
-        checks.extend(
-            DoctorCheck(name, CheckStatus.WARN, f"{what} is Linux-only; unavailable on {system}")
-            for name, what in (
-                ("psi", "memory PSI"),
-                ("cgroup_v2", "cgroup v2"),
-                ("dmem", "the dmem controller"),
-            )
-        )
+        absent = [
+            ("psi", "memory PSI"),
+            ("cgroup_v2", "cgroup v2"),
+            ("dmem", "the dmem controller"),
+        ]
+        if system == "darwin":
+            del absent[0]
+            checks.append(_check_pressure_guard(pressure or MacosPressureProbe()))
+        for name, what in absent:
+            detail = f"{what} is Linux-only; unavailable on {system}"
+            if name == "psi" and system == "win32":
+                detail += (
+                    ". Admission respects the commit limit of Windows ([advanced] commit_guard)"
+                )
+            checks.append(DoctorCheck(name, CheckStatus.WARN, detail))
         checks.extend(DoctorCheck("detector", CheckStatus.WARN, w) for w in report.warnings)
     elif report is not None:
         checks.append(
