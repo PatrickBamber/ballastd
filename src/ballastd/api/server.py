@@ -136,6 +136,7 @@ from ballastd.orchestrator import (
     WorkloadBusy,
 )
 from ballastd.ownership import OwnershipChange
+from ballastd.winloop import loop_factory
 
 __all__ = [
     "ApiError",
@@ -1048,9 +1049,8 @@ def serve(
             on_started(sockets)
         await task
 
-    loop_factory = asyncio.SelectorEventLoop if hostos.is_windows() else None
     try:
-        with _stopping_on_ctrl_break(server), asyncio.Runner(loop_factory=loop_factory) as runner:
+        with _stopping_on_ctrl_break(server), asyncio.Runner(loop_factory=loop_factory()) as runner:
             runner.run(main())
     finally:
         bound.close()

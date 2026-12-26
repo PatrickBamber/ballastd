@@ -115,6 +115,11 @@ jobs:
           uv run pytest -q tests/test_ctrl_break.py tests/test_commit_limit.py
           tests/test_advanced_settings.py tests/test_windows_gpu.py
           tests/test_windows_gpu_driver.py tests/test_windows_process.py
+          tests/test_winloop.py
+
+      - name: End-to-end tests with a real daemon
+        if: success() || failure()
+        run: uv run pytest -q --durations=10 tests/test_e2e_cross_platform.py
 
   formal:
     name: TLA+ Model Check (TLC)
