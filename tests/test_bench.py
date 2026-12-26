@@ -504,7 +504,7 @@ def test_a_worker_that_prints_no_result_is_a_failed_benchmark() -> None:
 
 
 def test_a_worker_that_ends_before_it_reads_its_job_is_a_failed_benchmark() -> None:
-    child = subprocess.Popen(  # noqa: S603
+    child = subprocess.Popen(
         [sys.executable, "-c", ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
     child.wait(60)
