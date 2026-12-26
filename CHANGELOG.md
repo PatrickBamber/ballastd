@@ -31,6 +31,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `ballast mcp config --client codex` also names the variables with the thread, as Codex passes on only those that are named. Print the entry again to get them.
 - `GET /status` and MCP `get_status` answer faster on macOS: memory pressure is read with one call of `sysctl` instead of two.
 - MCP `tools/list` answers faster: the description of each tool is generated once per server.
+- The daemon uses less CPU on Windows with a VRAM pool: of each graphics driver it reads five values from the registry instead of all of them.
+- A host without an NVIDIA card is searched for `nvidia-smi` once in 30 seconds instead of several times per sweep. If you install the driver while
+  the daemon runs, it can take that long until it is used. Once `nvidia-smi` has run, it is looked for each time, as before.
+- `GET /status` and MCP `get_status` read each workload from the state database once instead of four times.
+- `ballast` starts faster: the modules that only `init` needs are loaded only by `init`.
 
 ### Fixed
 
