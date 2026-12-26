@@ -154,14 +154,19 @@ def test_the_reserved_memory_is_kept_when_the_driver_stops_answering() -> None:
     assert [rtx(probe.read_gpu_memory()).vram_reserved for _ in range(3)] == [209 * MIB] * 3
 
 
-def test_cards_of_one_name_take_the_largest_reserved_and_only_pdh_usage() -> None:
-    rows = (nvml(RTX, 100, 209), nvml(RTX, 200, 300, 1))
+def twins(*rows: GpuMemory) -> list[tuple[int, int]]:
     host = Host((RTX, 16 * GIB), (RTX, 16 * GIB), used=(GIB, 2 * GIB), driver=lambda: rows)
     cards = host.probe().read_gpu_memory()
-    assert [(c.vram_reserved, c.vram_used) for c in cards] == [
-        (300 * MIB, GIB),
-        (300 * MIB, 2 * GIB),
-    ]
+    return [(c.vram_reserved // MIB, c.vram_available // MIB) for c in cards]
+
+
+def test_of_cards_of_one_name_the_busier_gets_the_least_free_memory() -> None:
+    assert twins(nvml(RTX, 100, 209), nvml(RTX, 200, 300, 1)) == [(300, 200), (300, 100)]
+    assert twins(nvml(RTX, 200, 300), nvml(RTX, 100, 209, 1)) == [(300, 200), (300, 100)]
+
+
+def test_if_the_driver_lists_another_number_of_them_all_get_the_least() -> None:
+    assert twins(nvml(RTX, 100)) == [(209, 100), (209, 100)]
 
 
 def detect(host: Host, *, include_integrated: bool = False) -> tuple[list[tuple[str, str]], str]:

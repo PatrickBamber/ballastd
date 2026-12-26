@@ -226,6 +226,7 @@ def _windows_components(config: DaemonConfig) -> Components:
         process_vendors=frozenset(GpuVendor),
         cgroup_of=jobs.group_of_pid,
         targets=jobs,
+        commit_limited=True,
     )
     driver = WindowsProcessDriver(jobs, parent=concrete_cgroup_parent(config.daemon))
     return Components(driver, sweeper, jobs, jobs.boot_id, attributor=HostAttributor(jobs))

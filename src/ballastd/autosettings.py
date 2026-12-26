@@ -8,7 +8,6 @@ file, the default. Whether Auto Optimise is on is not a setting: that is off aft
 from __future__ import annotations
 
 import json
-import math
 import os
 import tempfile
 from collections.abc import Mapping
@@ -43,6 +42,11 @@ Unit = Literal["percent", "seconds", "count", "switch", "bytes"]
 Value = int | float
 
 
+def _shown(value: Value) -> str:
+    """An integer in full, as one from a file can be too large for a float."""
+    return f"{value:g}" if isinstance(value, float) else str(value)
+
+
 @dataclass(frozen=True, slots=True)
 class Setting:
     """What a value may be, and how to say it to a person."""
@@ -64,12 +68,11 @@ class Setting:
         whole = self.unit in ("count", "bytes")
         unit = {"percent": " percent", "seconds": " seconds", "bytes": " bytes"}.get(self.unit, "")
         kind = "whole number" if whole else "number"
-        shown = str if whole else "{:g}".format
-        allowed = f"has to be a {kind} from {shown(self.low)} to {shown(self.high)}{unit}"
+        allowed = f"has to be a {kind} from {_shown(self.low)} to {_shown(self.high)}{unit}"
         if isinstance(value, bool) or not isinstance(value, int if whole else int | float):
             raise ValueError(allowed)
-        if not math.isfinite(value) or not self.low <= value <= self.high:
-            raise ValueError(f"{allowed}, not {shown(value)}")
+        if not self.low <= value <= self.high:
+            raise ValueError(f"{allowed}, not {_shown(value)}")
         return value
 
 
