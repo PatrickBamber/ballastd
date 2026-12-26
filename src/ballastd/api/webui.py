@@ -49,6 +49,7 @@ _ASSETS: Final = {
     "starting.js": "text/javascript",
     "advise.js": "text/javascript",
     "tuning.js": "text/javascript",
+    "ownership.js": "text/javascript",
     "map.js": "text/javascript",
     "suggestions.js": "text/javascript",
     "style.css": "text/css",

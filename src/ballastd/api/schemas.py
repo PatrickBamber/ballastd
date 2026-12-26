@@ -23,12 +23,13 @@ from pydantic import (
 )
 from pydantic.types import Strict
 
-from ballastd.autosettings import AutoSettings
-from ballastd.lease import BootId, CgroupPath, Pid, TimerRequest
+from ballastd.autosettings import AutoSettings, Source
+from ballastd.lease import BootId, CgroupPath, Pid, StartTimeTicks, TimerRequest
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator.advice import AdviceKind, Level
 from ballastd.orchestrator.optimise import AutoMode, KeptCode
+from ballastd.ownership import OwnerIdentity, OwnershipSettings
 from ballastd.probes.protocol import PressureLevel
 from ballastd.readiness import ReadinessProbe
 from ballastd.reservation import (
@@ -61,7 +62,11 @@ __all__ = [
     "AcquireResponse",
     "ActivateRequest",
     "ActivityResponse",
+    "AdvancedSettingView",
+    "AdvancedSettingsResponse",
     "CheckView",
+    "CommitPlanView",
+    "CommitView",
     "DrainBody",
     "DrainErrorView",
     "DrainRequest",
@@ -200,6 +205,11 @@ class ReserveRequest(StrictModel):
     without its children."""
     boot_id: BootId | None = None
     """Boot id of the host ``cgroup``/``pid`` was read on; refused if it is not the daemon's."""
+    pid_start: StartTimeTicks | None = None
+    """When ``pid`` started, as its system counts it (field 22 of ``/proc/<pid>/stat``). Refused
+    if the PID belongs to a later process by now."""
+    identity: OwnerIdentity | None = None
+    """Who the memory is for: thread, run, job. Shown to people, and not verified."""
     wait_s: ReserveWait | None = None
     """Wait up to this many seconds for room, instead of failing at once, if other work
     holds the memory now. The check and the reservation stay one step, so between them
@@ -209,6 +219,8 @@ class ReserveRequest(StrictModel):
     def _one_target(self) -> Self:
         if self.cgroup is not None and self.pid is not None:
             raise ValueError("give at most one of `cgroup` and `pid`")
+        if self.pid_start is not None and self.pid is None:
+            raise ValueError("`pid_start` needs `pid`")
         return self
 
     @model_validator(mode="after")
@@ -246,11 +258,14 @@ class ReservationAttributeBody(StrictModel):
     cgroup: CgroupPath | None = None
     pid: Pid | None = None
     boot_id: BootId | None = None
+    pid_start: StartTimeTicks | None = None
 
     @model_validator(mode="after")
     def _one_target(self) -> Self:
         if (self.cgroup is None) == (self.pid is None):
             raise ValueError("give exactly one of `cgroup` and `pid`")
+        if self.pid_start is not None and self.pid is None:
+            raise ValueError("`pid_start` needs `pid`")
         return self
 
 
@@ -351,6 +366,53 @@ class ShadowResponse(StrictModel):
     real: ShadowArmView | None = None
     """What Auto Optimise really stopped since the daemon started. Also if ``on`` is false."""
     recent: tuple[ShadowStopView, ...] = ()
+
+
+class AdvancedSettingView(StrictModel):
+    """One setting of ``[advanced]``, with all that a form needs."""
+
+    name: StrictStr
+    label: StrictStr
+    help: StrictStr
+    unit: Literal["switch", "bytes"]
+    value: StrictBool | StrictInt
+    source: Literal["saved", "config", "default"]
+    fallback: StrictBool | StrictInt
+    """The value after a reset: that of the configuration file, or the default."""
+    default: StrictBool | StrictInt
+    minimum: StrictBool | StrictInt
+    maximum: StrictBool | StrictInt
+
+
+class AdvancedSettingsResponse(StrictModel):
+    settings: tuple[AdvancedSettingView, ...]
+    problem: StrictStr | None = None
+    """Why saved changes were left out at the start."""
+
+
+class CommitView(StrictModel):
+    """The commit limit (RAM plus page files) of a Windows host."""
+
+    limit_bytes: ByteCount
+    available_bytes: ByteCount
+    """In the last sweep."""
+    debt_bytes: ByteCount
+    """Outstanding workload charges of all pools."""
+    reservation_debt_bytes: ByteCount
+    headroom_bytes: SignedBytes
+    floor_bytes: ByteCount
+    admissible_bytes: SignedBytes
+    """``headroom_bytes - floor_bytes``, unclamped."""
+    enforced: StrictBool
+
+
+class CommitPlanView(StrictModel):
+    required_bytes: ByteCount
+    """Commit floor plus the workload's whole charge."""
+    headroom_bytes: SignedBytes
+    recovered_bytes: ByteCount
+    projected_bytes: SignedBytes
+    satisfied: StrictBool
 
 
 class OptimiseApplyRequest(StrictModel):
@@ -570,6 +632,7 @@ class PoolHeadroomView(StrictModel):
         level: Level,
         cache: int | None,
         swap: SwapView | None = None,
+        commit_admissible: int | None = None,
     ) -> PoolHeadroomView:
         return cls(
             pool=ph.pool_id,
@@ -582,7 +645,9 @@ class PoolHeadroomView(StrictModel):
             debt_bytes=ph.debt,
             observed_headroom_bytes=ph.observed_headroom,
             headroom_bytes=ph.headroom,
-            admissible_bytes=ph.admissible,
+            admissible_bytes=ph.admissible
+            if ph.admissible is None or commit_admissible is None
+            else min(ph.admissible, commit_admissible),
             reserved_bytes=ph.reserved,
             reservation_debt_bytes=ph.reservation_debt,
             unattributed_reserved_bytes=ph.unattributed,
@@ -635,6 +700,9 @@ class PlanResponse(StrictModel):
     retry_after_s: Annotated[float, Strict(), Field(ge=0)] | None = None
     """It was evicted itself a moment ago and may not evict others before. Left out likewise."""
 
+    commit: CommitPlanView | None = None
+    """Only on a host with an enforced commit limit. Left out likewise."""
+
     @model_serializer(mode="wrap")
     def _without_empty_warning(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
@@ -642,6 +710,8 @@ class PlanResponse(StrictModel):
             data.pop("startup_warning", None)
         if self.retry_after_s is None:
             data.pop("retry_after_s", None)
+        if self.commit is None:
+            data.pop("commit", None)
         return data
 
 
@@ -749,6 +819,34 @@ class ReservationView(StrictModel):
     """Used by its target in the last sweep (``None``: unattributed or not measured)."""
     debt_bytes: ByteCount | None = None
     """What it still withholds from headroom: ``max(0, bytes - usage_bytes)``."""
+    attribution_problem: StrictStr | None = None
+    """Why it is held in full (``None``: its usage is measured)."""
+    identity: OwnerIdentity | None = None
+    """Who it is for, as its caller says. Not verified."""
+    identified: StrictBool = False
+    """Whether that names a thread, a run or a job."""
+
+
+class ReservationCoverage(StrictModel):
+    """How many reservations say who they are for, and of how many the memory is measured.
+    Two different questions: neither follows from the other."""
+
+    active: StrictInt
+    identified: StrictInt
+    attributed: StrictInt
+    """Those with a verified cgroup or process."""
+    measured: StrictInt
+    """Those whose usage the last sweep knows. All others are held in full."""
+    created_since_start: StrictInt
+    identified_since_start: StrictInt
+    attributed_since_start: StrictInt
+
+
+class OwnershipResponse(StrictModel):
+    settings: OwnershipSettings
+    sources: FrozenMap[StrictStr, Source]
+    problem: StrictStr | None = None
+    """Why saved changes could not be used at the start."""
 
 
 class ReserveResponse(StrictModel):
@@ -810,6 +908,7 @@ class StatusResponse(StrictModel):
     """What startup crash recovery did."""
     reservations: tuple[ReservationView, ...] = ()
     """Active memory reservations (their bytes are each pool's ``reserved_bytes``)."""
+    reservation_coverage: ReservationCoverage | None = None
     last_sweep_at: NonEmptyStr | None = None
     """When the figures above were observed (UTC, ISO 8601)."""
     last_sweep_age_s: Annotated[float, Strict(), Field(ge=0)] | None = None
@@ -824,6 +923,16 @@ class StatusResponse(StrictModel):
     """The last one per profile; the daemon forgets them when it restarts."""
     measurement_problem: StrictStr | None = None
     """Why the unified-memory GPU usage in the last sweep was incomplete."""
+    commit: CommitView | None = None
+    """Only on a host with a commit limit (Windows). Left out elsewhere: a linked dashboard of
+    an earlier version refuses a status with a field it does not know."""
+
+    @model_serializer(mode="wrap")
+    def _without_commit(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.commit is None:
+            data.pop("commit", None)
+        return data
 
 
 class AboutResponse(StrictModel):

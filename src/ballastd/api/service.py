@@ -11,12 +11,14 @@ from __future__ import annotations
 import asyncio
 import platform
 import statistics
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from ballastd import __version__, hostos
+from ballastd.advancedsettings import SETTINGS as ADVANCED_SETTINGS
+from ballastd.advancedsettings import AdvancedSettingsChange
 from ballastd.api.activity import ActivityMonitor
 from ballastd.api.auth import Scope
 from ballastd.api.runtime import DaemonRuntime
@@ -24,10 +26,14 @@ from ballastd.api.schemas import (
     AboutResponse,
     AcquireResponse,
     ActivityResponse,
+    AdvancedSettingsResponse,
+    AdvancedSettingView,
     AdviceView,
     AutoSettingsResponse,
     AutoSettingView,
     CheckView,
+    CommitPlanView,
+    CommitView,
     DrainedLeaseView,
     DrainErrorView,
     DrainResponse,
@@ -39,6 +45,7 @@ from ballastd.api.schemas import (
     MemorySplitView,
     OptimiseApplyResponse,
     OptimisePlanResponse,
+    OwnershipResponse,
     PlanResponse,
     PoolHeadroomView,
     PoolPlanView,
@@ -49,6 +56,7 @@ from ballastd.api.schemas import (
     ReclaimView,
     RecoveryActionView,
     ReservationAttributeBody,
+    ReservationCoverage,
     ReservationView,
     ReserveRequest,
     ReserveResponse,
@@ -63,9 +71,16 @@ from ballastd.api.schemas import (
     WorkloadEventView,
     WorkloadSummary,
 )
-from ballastd.autosettings import SETTINGS, AutoSettingsChange
+from ballastd.autosettings import SETTINGS, AutoSettingsChange, Value
 from ballastd.buildinfo import build_commit
-from ballastd.errors import BallastError, ProbeError, UnknownReservation, UnknownWorkload
+from ballastd.errors import (
+    BallastError,
+    OwnerIdentityRequired,
+    ProbeError,
+    UnknownReservation,
+    UnknownWorkload,
+)
+from ballastd.launchfingerprint import LaunchFingerprint
 from ballastd.lease import Lease, TimerChoice, expires_at_ns, is_expired
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
@@ -82,6 +97,7 @@ from ballastd.orchestrator.advice import (
 )
 from ballastd.orchestrator.evictions import Cause
 from ballastd.orchestrator.optimise import Kept, metrics_sources
+from ballastd.ownership import OwnershipChange, OwnershipSettings
 from ballastd.probes.activity import read_host_counters
 from ballastd.probes.protocol import SystemPressureProbe
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
@@ -124,7 +140,20 @@ def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
             for p in plan.pools
         ),
         summary=plan.describe(),
+        commit=None
+        if plan.commit is None
+        else CommitPlanView(
+            required_bytes=plan.commit.required,
+            headroom_bytes=plan.commit.headroom,
+            recovered_bytes=plan.commit.recovered,
+            projected_bytes=plan.commit.projected,
+            satisfied=plan.commit.satisfied,
+        ),
     )
+
+
+def _flag_or_count(value: Value) -> bool | int:
+    return value if isinstance(value, int) else int(value)
 
 
 def _evicted_for(cause: Cause | None) -> EvictedForView | None:
@@ -192,6 +221,21 @@ class BallastService:
             pid=target.pid if isinstance(target, PidTarget) else None,
             usage_bytes=None if entry is None else entry.usage,
             debt_bytes=None if entry is None else entry.debt,
+            attribution_problem=orch.attribution_problem(reservation),
+            identity=reservation.identity,
+            identified=reservation.identity is not None and reservation.identity.identified,
+        )
+
+    def _coverage(self, held: Sequence[ReservationView]) -> ReservationCoverage:
+        counts = self.runtime.orchestrator.reservation_counts
+        return ReservationCoverage(
+            active=len(held),
+            identified=sum(each.identified for each in held),
+            attributed=sum(each.attribution != "unattributed" for each in held),
+            measured=sum(each.usage_bytes is not None for each in held),
+            created_since_start=counts.created,
+            identified_since_start=counts.identified,
+            attributed_since_start=counts.attributed,
         )
 
     def _users(self) -> Mapping[str, tuple[str, ...]]:
@@ -280,19 +324,24 @@ class BallastService:
                     and orch.measurement_problem is None
                     and (gpu_seen or not devices & set(entry.charges)),
                     typical_start_s=self._typical_start_s(record.spec_name),
-                    cache=self._seen_cache(entry.workload_id, record.spec_name),
+                    cache=self._seen_cache(record),
                 )
             )
         return tuple(found)
 
-    def _seen_cache(self, workload_id: str, spec_name: str) -> SeenCache | None:
+    def _seen_cache(self, record: WorkloadRecord) -> SeenCache | None:
+        """``None`` also if the workload was started with another launch configuration than its
+        profile has now: advice from the one would be wrong for the other."""
         orch = self.runtime.orchestrator
-        use = orch.store.cache_use(spec_name)
         try:
-            argv = orch.spec(spec_name).launch.argv
+            launch = orch.spec(record.spec_name).launch
         except UnknownSpec:
             return None
-        block = self.runtime.optimiser.cache.block_bytes.get(workload_id)
+        if record.launch is None or record.launch != LaunchFingerprint.of(launch):
+            return None
+        argv = launch.argv
+        use = orch.store.cache_use(record.spec_name, record.launch)
+        block = self.runtime.optimiser.cache.block_bytes.get(record.workload_id)
         if use is None or block is None or kv_cache_reservation(argv) != use.reserved_bytes:
             return None
         return SeenCache(
@@ -447,7 +496,21 @@ class BallastService:
         report = rt.recovery
         age = orch.sweep_age_s()
         swept_at = orch.last_sweep_at
+        commit = orch.ledger.commit_headroom()
+        commit_admissible = commit.admissible if commit and commit.enforced else None
         return StatusResponse(
+            commit=None
+            if commit is None
+            else CommitView(
+                limit_bytes=commit.limit,
+                available_bytes=commit.observed_available,
+                debt_bytes=commit.debt,
+                reservation_debt_bytes=commit.reservation_debt,
+                headroom_bytes=commit.headroom,
+                floor_bytes=commit.floor,
+                admissible_bytes=commit.admissible,
+                enforced=commit.enforced,
+            ),
             auto_optimise=rt.optimiser.auto_mode,
             auto_history=tuple(rt.optimiser.auto_history),
             auto_settings=rt.optimiser.settings,
@@ -479,13 +542,15 @@ class BallastService:
                     level=p.level,
                     cache=p.cache,
                     swap=self._swap(p.headroom.pool_id),
+                    commit_admissible=commit_admissible,
                 )
                 for p in self._pools()
             ),
             measurement_problem=orch.measurement_problem,
             workloads=tuple(sorted(workloads, key=lambda w: w.workload_id)),
             leases=tuple(self._lease_view(lease) for lease in orch.store.list_leases()),
-            reservations=self.reservations(),
+            reservations=(held := self.reservations()),
+            reservation_coverage=self._coverage(held),
             last_sweep_at=None
             if swept_at is None
             else datetime.fromtimestamp(swept_at, UTC).isoformat(timespec="milliseconds"),
@@ -559,7 +624,7 @@ class BallastService:
                     name=name,
                     label=each.label,
                     help=each.help,
-                    unit=each.unit,
+                    unit=cast(Literal["percent", "seconds", "count"], each.unit),
                     value=now[name],
                     source=book.source(name),
                     fallback=then[name],
@@ -626,6 +691,46 @@ class BallastService:
                 for stop in sorted(stops, key=lambda each: -each.at_ns)
             ),
         )
+
+    def ownership(self) -> OwnershipResponse:
+        """How clients find out who a reservation is for, and whether they have to say it."""
+        book = self.runtime.ownership
+        return OwnershipResponse(
+            settings=book.current,
+            sources={name: book.source(name) for name in OwnershipSettings.model_fields},
+            problem=book.problem,
+        )
+
+    def change_ownership(self, change: OwnershipChange) -> OwnershipResponse:
+        self.runtime.change_ownership(change)
+        return self.ownership()
+
+    def advanced_settings(self) -> AdvancedSettingsResponse:
+        """The settings of ``[advanced]``, where each comes from and what it may be."""
+        book = self.runtime.advanced_settings
+        now, then = book.current.model_dump(), book.configured.model_dump()
+        return AdvancedSettingsResponse(
+            settings=tuple(
+                AdvancedSettingView(
+                    name=name,
+                    label=each.label,
+                    help=each.help,
+                    unit=cast(Literal["switch", "bytes"], each.unit),
+                    value=now[name],
+                    source=book.source(name),
+                    fallback=then[name],
+                    default=_flag_or_count(each.default),
+                    minimum=_flag_or_count(each.low),
+                    maximum=_flag_or_count(each.high),
+                )
+                for name, each in ADVANCED_SETTINGS.items()
+            ),
+            problem=book.problem,
+        )
+
+    def change_advanced_settings(self, change: AdvancedSettingsChange) -> AdvancedSettingsResponse:
+        self.runtime.change_advanced_settings(change)
+        return self.advanced_settings()
 
     def optimise_plan(self) -> OptimisePlanResponse:
         """Which idle workloads could be stopped, and what that frees."""
@@ -894,6 +999,13 @@ class BallastService:
 
     async def reserve(self, request: ReserveRequest) -> ReserveResponse:
         """Hold memory for external work (evicting if allowed and needed)."""
+        if self.runtime.ownership.current.required and not (
+            request.identity is not None and request.identity.identified
+        ):
+            raise OwnerIdentityRequired(
+                "this daemon holds memory only for a caller that names its thread, run or job "
+                "(`identity`, or --thread, --run-id or --job-id of `ballast reserve`)"
+            )
         result = await self.runtime.orchestrator.reserve(
             request.byte_count,
             request.owner,
@@ -904,7 +1016,9 @@ class BallastService:
             cgroup=request.cgroup,
             pid=request.pid,
             boot_id=request.boot_id,
+            pid_start=request.pid_start,
             wait_s=request.wait_s,
+            identity=request.identity,
         )
         rid = result.reservation.reservation_id
         return ReserveResponse(
@@ -925,6 +1039,7 @@ class BallastService:
                 cgroup=request.cgroup,
                 pid=request.pid,
                 boot_id=request.boot_id,
+                pid_start=request.pid_start,
             )
         )
 

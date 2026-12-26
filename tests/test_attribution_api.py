@@ -229,7 +229,9 @@ MUTATING = [
     ("POST", "/optimise/plan", {}),
     ("POST", "/optimise/auto", {"mode": "balanced"}),
     ("POST", "/optimise/settings", {"cooldown_s": 60}),
+    ("POST", "/settings/advanced", {"commit_guard": True}),
     ("POST", "/optimise/apply", {"plan_id": "opt-x"}),
+    ("POST", "/ownership", {"detect": True}),
     ("POST", "/placement", {"environment": "local", "workload": "small"}),
     ("POST", f"/environments/{'a' * 64}/drain", {}),
     ("DELETE", f"/environments/{'a' * 64}/leases", {"owner": "o"}),
@@ -542,7 +544,7 @@ def test_reserve_without_a_scope_names_the_process(
     (sent,) = [b for _, p, _, b in stub.seen if p.endswith("/attribution")]
     assert sent == {"owner": "me", "pid": pid, "boot_id": BOOT}
     assert f"attributed rsv-1 to process {pid}" in result.stderr
-    assert stub.seen[0][3]["wait_s"] == 5
+    assert stub.decisions()[0][3]["wait_s"] == 5
 
 
 @posix_only
@@ -676,7 +678,7 @@ def test_reserve_names_an_explicit_target(stub: Stub, monkeypatch: pytest.Monkey
             ["reserve", "1GiB", "--url", stub.url, flag, value, "--", sys.executable, "-c", ""],
         )
         assert result.exit_code == 0, result.output
-        body = stub.seen[0][3]
+        body = stub.decisions()[0][3]
         assert (body[flag[2:]], body["boot_id"]) == (sent, BOOT)
         assert "unattributed" not in result.stderr
     both = CliRunner().invoke(
@@ -824,7 +826,7 @@ def test_existing_container_refused_before_reserving(
     )
     assert result.exit_code == 2
     assert "unused Docker container name" in result.output
-    assert not stub.seen
+    assert not stub.decisions()
 
 
 @linux_only

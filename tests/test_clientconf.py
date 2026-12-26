@@ -277,7 +277,11 @@ class Stub:
         return self.seen[-1][2]
 
     def calls(self, method: str | None = None) -> list[tuple[str, str]]:
-        return [(m, p) for m, p, _, _ in self.seen if method in (None, m)]
+        return [(m, p) for m, p, _, _ in self.decisions() if method in (None, m)]
+
+    def decisions(self) -> list[tuple[str, str, str | None, Any]]:
+        """All requests but the look at the settings that say how to find an owner."""
+        return [each for each in self.seen if each[:2] != ("GET", "/ownership")]
 
 
 @pytest.fixture
@@ -581,7 +585,7 @@ def test_cli_reserve_runs_command_and_releases(stub: Stub, tmp_path: Path) -> No
     assert out.read_text() == f"rsv-1 {12 * 2**30}"
     assert "reserved 12.00GiB on unified as rsv-1" in result.stderr
     assert "released rsv-1" in result.stderr
-    create = stub.seen[0]
+    create = stub.decisions()[0]
     assert create[:2] == ("POST", "/reservations")
     assert create[3] == {
         "bytes": 12 * 2**30,
@@ -594,7 +598,7 @@ def test_cli_reserve_runs_command_and_releases(stub: Stub, tmp_path: Path) -> No
     released = stub.calls().index(release)
     assert renew in stub.calls()[:released]
     assert stub.calls()[released + 1 :] in ([], [renew])
-    assert stub.seen[released][3] == {"owner": "me"}
+    assert stub.decisions()[released][3] == {"owner": "me"}
 
 
 def test_cli_reserve_refused_and_not_executable(stub: Stub) -> None:
@@ -1253,7 +1257,7 @@ def test_mcp_uses_client_resolution(xdg: Path, monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(transports, "run_stdio", fake_stdio)
     monkeypatch.setattr(cli, "BallastClient", Recorder)
-    monkeypatch.setattr("ballastd.mcp.backends.RemoteBackend", lambda client: client)
+    monkeypatch.setattr("ballastd.mcp.backends.RemoteBackend", lambda client, _environ=None: client)
     _write(xdg / "ballastd.toml", '[api]\nhost = "::"\nport = 7999\n')
     _write(xdg / "ballastd.env", f"BALLASTD_MUTATE_TOKEN={SECRET}\nBALLASTD_READ_TOKEN={TOKEN_R}\n")
 

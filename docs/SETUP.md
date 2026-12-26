@@ -35,7 +35,7 @@ uv tool install "ballastd[links,tray]"
 
 `links` lets you link machines and `tray` adds the icon next to the clock. Leave out what you
 do not want. `pipx install "ballastd[links,tray]"` works too. To install a tagged version from the repository
-instead of PyPI, with Git: `uv tool install "ballastd[links,tray] @ git+https://github.com/PatrickBamber/ballastd@v0.6.2"`.
+instead of PyPI, with Git: `uv tool install "ballastd[links,tray] @ git+https://github.com/PatrickBamber/ballastd@v0.6.3"`.
 If `ballast` is not found afterwards, run `uv tool update-shell` and open a new
 terminal.
 
@@ -67,12 +67,18 @@ If `ballast service` does not work for you on Windows, run
 ### Windows with an NVIDIA card
 
 The same steps as for AMD. Windows reads the card's memory through the registry and
-performance counters. **This has not been verified on NVIDIA hardware**: it is tested in CI
-only. Compare `ballast status` with Task Manager before you rely on it.
+performance counters. Tests on a Windows 11 laptop with an RTX 3080 exposed limitations
+in 0.6.3. Check which GPU each pool represents and compare free VRAM with `nvidia-smi`
+before sizing a job. In 0.6.3 free VRAM can read high, and admission does not check the
+Windows commit limit, so check **Committed** in Task Manager too. Both are fixed after 0.6.3 (#37);
+the fixes still have to be verified on that laptop.
 
 ### Mac (Apple Silicon)
 
-Verified on a MacBook Pro (M2 Pro).
+Verified on a MacBook Pro (M2 Pro, 16 GiB). `ballast status` shows swap use and memory
+pressure for monitoring only. When you run `ballast reserve --wait 30 2GiB -- ./job`,
+the request can wait up to 30 seconds for room. The daemon credits measured private
+memory of the command and its descendants once against the hold.
 
 ```sh
 ballast init --detect -o "$HOME/.config/ballastd/ballastd.toml"
@@ -168,6 +174,23 @@ export LOCAL_BALLASTD_TOKEN="$(sed -n 's/^BALLASTD_MUTATE_TOKEN=//p' \
 ```
 
 An agent that should only look needs no more than the `BALLASTD_READ_TOKEN`.
+
+### Coordinate external jobs
+
+Restart the client and call `get_status` to verify MCP. For shell jobs you can also
+install [bcoord](../packages/coord/README.md) from the root of a checkout:
+
+```sh
+uv tool install ./packages/coord
+bcoord enable
+bcoord status
+bcoord run --class batch --mem 2G -- ./build.sh
+```
+
+Replace `./build.sh` with your command. With `ballast` on the path and the daemon
+running, `--mem` takes a reservation without eviction. Skip a separate MCP reservation
+for that same job. Without the daemon, `bcoord` checks available memory itself.
+Use `bcoord disable` to turn coordination off.
 
 ## 4. Choose who can reach it
 

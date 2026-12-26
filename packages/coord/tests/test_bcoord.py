@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import signal
@@ -14,6 +13,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+assert sys.platform != "win32"
+
+import fcntl  # noqa: E402
 
 BCOORD = [sys.executable, "-m", "ballastd_coord"]
 LINUX = sys.platform.startswith("linux")
@@ -37,7 +40,7 @@ class Home:
         path.chmod(0o755)
 
     def run(self, *arguments: str, **more: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(  # noqa: S603
+        return subprocess.run(
             [*BCOORD, *arguments],
             env=self.env | more,
             capture_output=True,
@@ -47,7 +50,7 @@ class Home:
         )
 
     def start(self, *arguments: str) -> subprocess.Popen[str]:
-        process = subprocess.Popen(  # noqa: S603
+        process = subprocess.Popen(
             [*BCOORD, *arguments],
             env=self.env,
             stdin=subprocess.DEVNULL,
@@ -148,7 +151,7 @@ came before does not count, as ``bcoord`` itself runs in the same process first.
 
 def outside() -> str:
     """The level without ``bcoord``. On the Macs of GitHub that is ``utility`` already."""
-    done = subprocess.run(  # noqa: S603
+    done = subprocess.run(
         [sys.executable, "-c", LEVEL], capture_output=True, text=True, timeout=60, check=True
     )
     return done.stdout.split()[0]
@@ -469,6 +472,23 @@ def test_every_setting_can_be_changed_from_the_command_line(home: Home) -> None:
         "memory.headroom": "4G",
         "wait.longest_s": "1.5",
         "limits.allowed": "true",
+        "jobs.keep_s": "120",
+        "jobs.keep_finished": "7",
+        "jobs.active": "3",
+        "jobs.output": "2M",
+        "jobs.shown": "1K",
+        "jobs.wait_s": "5",
+        "jobs.grace_s": "2.5",
+        "jobs.end_leftovers": "false",
+        "jobs.thread_env": "ONE,TWO",
+        "jobs.wake": "true",
+        "jobs.wake_command": "tell {thread} {message}",
+        "jobs.notify": "say {id}",
+        "jobs.webhook": "http://127.0.0.1:9/done",
+        "jobs.webhook_remote": "true",
+        "jobs.notify_attempts": "2",
+        "jobs.notify_timeout_s": "3",
+        "jobs.notify_pause_s": "0.5",
         "macos.batch": "background",
     }
     shown = home.run("config", "get").stdout

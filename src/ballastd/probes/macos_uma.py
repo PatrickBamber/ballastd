@@ -72,6 +72,8 @@ _PAGE_SIZE_RE = re.compile(r"\(page size of ([0-9]+) bytes\)")
 _SWAP_RE = re.compile(r"total = ([0-9]+)\.([0-9]{2})M +used = ([0-9]+)\.([0-9]{2})M +free = .*")
 _LEVELS: Final[Mapping[str, PressureLevel]] = {"1": "normal", "2": "warning", "4": "critical"}
 """``kern.memorystatus_vm_pressure_level``, as in ``DISPATCH_MEMORYPRESSURE_*``."""
+_PRESSURE = ("kern.memorystatus_vm_pressure_level", "kern.memorystatus_level")
+"""Read together: ``sysctl -n`` prints one line for each, in this order."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,9 +208,9 @@ class MacosUnifiedMemoryProbe:
 
     def read_system_pressure(self) -> SystemPressure:
         """The kernel's own level, and the share of memory it counts as available."""
-        level = read_sysctl("kern.memorystatus_vm_pressure_level", self._runner)
-        percent = read_sysctl("kern.memorystatus_level", self._runner)
+        text = _output([_SYSCTL, "-n", *_PRESSURE], self._runner)
         with reading("macOS memory pressure"):
+            level, percent = (line.strip() for line in text.splitlines())
             return SystemPressure(level=_LEVELS[level], available_percent=count(percent))
 
     def _swap(self) -> tuple[int, int] | None:

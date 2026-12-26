@@ -82,7 +82,10 @@ took 7.0 ms with it, 5.8 ms with `background` and 36.4 ms with neither. A batch 
 The price: a `latency` job that a batch job starts can leave the background, but not `utility`. macOS offers no way out of that clamp without root.
 
 A weight counts only among the scopes of the same user. It does not reach containers and services of the
-system. Windows is left out until its job weights were measured.
+system.
+
+On Windows a batch job runs below normal priority, which what it starts inherits. Weights and `--cpus` are left out there until
+Job Object limits were measured.
 
 ## Safety
 
@@ -90,6 +93,20 @@ system. Windows is left out until its job weights were measured.
 - A job is alive as long as it holds the lock on its file. Process IDs decide nothing: in the trial another
   tool took living jobs in containers for dead ones because of them.
 - A file holds the name of the program and an optional label, never its arguments or its directory: they can hold secrets.
+
+## Jobs that outlive the shell (December 2026)
+
+Over two days on one Mac, agents spent 6,365 s in 64 blocking shell waits, up to 557 s in one. So `bcoord submit` was added. The choices:
+
+- **No daemon.** Each job has a supervisor of its own and a watchdog, which both end with it. Locks say who is alive, as for `bcoord run`.
+- **The supervisor runs `bcoord run`**, so waiting, priority and memory work as before, and `bcoord run` itself did not change. If the supervisor is
+  killed, `ballast reserve` still gives the memory back.
+- **The record holds nothing that could be a secret**, so a job cannot be started again after a crash. It is `lost` instead of repeated: starting a
+  command twice can do harm.
+- **Waking an agent.** A finished process cannot wake an idle agent by itself. `t3 thread send` can: it starts a new turn. It is a
+  command in the settings, not code for one app, and off by default, as a thread that waits for an answer would take the message as that answer.
+- **Webhooks** go to this computer only, unless a setting allows others, with TLS. No redirect is followed.
+- **The settings are in the file and the command line, not in ballastd's dashboard or MCP server.** ballastd does not know this add-on, and there is no MCP server (below).
 
 ## Left out for now
 

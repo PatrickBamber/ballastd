@@ -1,4 +1,4 @@
-"""SQLite schema for ``ballastd.db`` (schema version 6).
+"""SQLite schema for ``ballastd.db`` (schema version 8).
 
 Bump :data:`SCHEMA_VERSION` for any change and add an explicit migration; an
 unknown version is never opened. On open, the stored schema must match these
@@ -27,7 +27,7 @@ DB_FILENAME = "ballastd.db"
 #: ``PRAGMA application_id``: ASCII "BLST". Distinguishes our files from other SQLite DBs.
 APPLICATION_ID = 0x424C5354
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 
 _STATES = ", ".join(f"'{s.value}'" for s in WorkloadState)
 
@@ -92,6 +92,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         target_pid      INTEGER CHECK (
                             target_pid IS NULL OR (target_pid > 0 AND target_pid <= 4194304)),
         target_start    INTEGER CHECK (target_start IS NULL OR target_start >= 0),
+        identity        TEXT,
         CHECK ((target_cgroup IS NULL) = (target_inode IS NULL)
                AND (target_pid IS NULL) = (target_start IS NULL)
                AND (target_cgroup IS NULL OR target_pid IS NULL))
@@ -107,13 +108,22 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     """
     CREATE TABLE cache_use (
-        spec_name           TEXT    PRIMARY KEY NOT NULL,
+        spec_name           TEXT    NOT NULL,
+        launch              TEXT    NOT NULL CHECK (length(launch) = 64),
         reserved_bytes      INTEGER NOT NULL CHECK (reserved_bytes > 0),
         conversation_bytes  INTEGER NOT NULL CHECK (conversation_bytes > 0),
         peak_bytes          INTEGER NOT NULL CHECK (
                                 peak_bytes >= 0 AND peak_bytes <= reserved_bytes),
         watched_ns          INTEGER NOT NULL CHECK (watched_ns >= 0),
-        busy_readings       INTEGER NOT NULL CHECK (busy_readings >= 0)
+        busy_readings       INTEGER NOT NULL CHECK (busy_readings >= 0),
+        PRIMARY KEY (spec_name, launch)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE workload_launches (
+        workload_id  TEXT    PRIMARY KEY NOT NULL
+                             REFERENCES workloads (workload_id) ON DELETE CASCADE,
+        launch       TEXT    NOT NULL CHECK (length(launch) = 64)
     ) STRICT
     """,
 )

@@ -83,12 +83,31 @@ do not start work.
    {"tool": "release_reservation", "arguments": {"reservation_id": "rsv-0123abcd", "owner": "codex-task-1"}}
    ```
 
+**Say who it is for.** `owner` only decides who can renew and release. So that a person can see which agent
+holds memory, ballastd also shows an identity: the thread, run or job. The `ballast` commands and this
+server find the thread by themselves if the agent's app names it in the environment, as T3 Code does
+with `T3CODE_THREAD_ID`. If `list_reservations` shows `identified: false` for yours, pass it yourself:
+run `echo "$T3CODE_THREAD_ID"` in the shell and add it as `identity`. Never put a secret there.
+
+```json
+{"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "codex-task-1", "ttl_s": 900, "evict": false, "identity": {"thread_id": "0123abcd-thread"}}}
+```
+
+`get_ownership_settings` shows which variables name the owner. Call `set_ownership_settings` only when
+the user asks for a change.
+
 ## Auto Optimise
 
 `get_shadow_report` shows what it would have stopped, if shadow mode is on. `get_auto_optimise_settings` shows when ballastd stops idle workloads by itself, with the
 allowed range of each value. Call `set_auto_optimise_settings` only when the user asks for a
 change: it applies to everybody on that machine and stays after a restart. `null` takes a change
 back. Neither tool turns Auto Optimise on or off.
+
+## Advanced settings
+
+`get_advanced_settings` shows whether admissions respect the commit limit of Windows (RAM plus
+page files) and how much of it they leave free. Call `set_advanced_settings` only when the user
+asks for a change: it applies to everybody on that machine and stays after a restart.
 
 ## Drain safely
 

@@ -4,7 +4,7 @@
 decides which model, speech service or other heavy program gets your computer's memory,
 and when. It works on one computer, and one dashboard can show all of yours.
 
-Version **0.6.2, alpha**. Apache-2.0. Interfaces may still change between minor versions.
+Version **0.6.3, alpha**. Apache-2.0. Interfaces may still change between minor versions.
 
 ![The ballastd dashboard: memory pools and running workloads](https://raw.githubusercontent.com/PatrickBamber/ballastd/main/docs/images/dashboard.png)
 
@@ -56,7 +56,7 @@ ballast demo
 To install from the repository instead of PyPI:
 
 ```sh
-uv tool install "ballastd[links] @ git+https://github.com/PatrickBamber/ballastd@v0.6.2"
+uv tool install "ballastd[links] @ git+https://github.com/PatrickBamber/ballastd@v0.6.3"
 ```
 
 After `ballast demo`, open `http://127.0.0.1:17433/ui`. These are three made-up machines: the demo starts no programs,
@@ -109,12 +109,28 @@ By default only this computer can reach the daemon.
 | Linux, AMD graphics card | Tested with synthetic fixtures only | **No real AMD hardware yet** |
 | macOS, Apple Silicon | Verified on an M2 Pro; tested on macOS in CI | No Docker workloads or `calibrate`. Metal memory outside resident memory stays charged |
 | Windows 11, AMD card | Daemon and GPU verified on a Radeon RX 9070 XT | Workloads end when the daemon stops. No Docker workloads. Not the Microsoft Store's Python |
-| Windows, NVIDIA or Intel card | Tested in CI only | Not verified on hardware |
+| Windows 11, NVIDIA card | Tested with simulated Windows calls in CI. Testing on an RTX 3080 Laptop GPU exposed issues | Free VRAM can read high and Windows can run out of commit space despite free RAM. The fixes in #37 are outside 0.6.3 |
+| Windows, Intel card | Simulated calls in CI | Hardware verification pending |
 
 Linux needs cgroup v2. `ballast service` for Windows is a Task Scheduler task. Its start, stop and
 return after a crash were verified on Windows 11; a restart of the PC was not. Details are in the
 [reference](https://github.com/PatrickBamber/ballastd/blob/main/docs/REFERENCE.md) and the
 [roadmap](https://github.com/PatrickBamber/ballastd/blob/main/docs/ROADMAP.md).
+
+## Measurements on two machines
+
+These runs measured specific workloads. The latency figures use different percentiles,
+so compare each machine with its own baseline.
+
+- **MacBook Pro (M2 Pro, 16 GiB unified memory).** With `bcoord`, throughput rose
+  45.1% and p95 latency fell 32.9%. With `wait_s` enabled, all 288 MCP calls
+  completed without errors.
+- **NVIDIA DGX Spark (Linux ARM64, GB10 unified memory).** Four synthetic 1 GiB jobs
+  shared four CPU cores with a foreground probe. With `bcoord` placing jobs in systemd
+  scopes and setting foreground and batch `CPUWeight` to 300 and 35, median probe
+  latency fell from 13.57 to 4.48 ms, about a third of the baseline. Memory admission
+  raised minimum `MemAvailable` by 1.75 GiB at a cost of about 10% in throughput.
+  All 105 MCP calls completed without errors.
 
 ## Dashboard
 
@@ -168,15 +184,39 @@ confirmation. `ballast tray autostart enable` starts it at login.
 
 ## Agents and MCP
 
-Agents can plan, take a lease, reserve memory and release it through the MCP server
-(`ballast mcp`, or `/mcp` on the daemon). This prints the entry to paste into your client:
+Start the daemon as above and check `ballast status`. Generate a local stdio entry:
 
 ```sh
 ballast mcp config --client claude-code   # or codex, cursor, generic
 ```
 
+Paste the output into your MCP client and restart it. The client launches `ballast mcp`,
+which reads the local daemon address and token file. Regenerate older local entries
+with a hard-coded `--url`. Ask the agent to call `get_status` to check the connection.
+
+For a managed workload, call `plan_workload` before `acquire_lease` and finish with
+`release_lease`. For an external job, use `reserve_memory` with `wait_s` up to 60 seconds
+to wait for room, then `release_reservation` when the job ends.
+
 Plugins with a matching skill are in
 [docs/PLUGINS.md](https://github.com/PatrickBamber/ballastd/blob/main/docs/PLUGINS.md).
+
+## Coordinate batch jobs with bcoord
+
+On Linux, macOS and Windows, install the optional [ballastd-coord add-on](https://github.com/PatrickBamber/ballastd/tree/main/packages/coord)
+from the root of a repository checkout. It has its own version.
+
+```sh
+uv tool install ./packages/coord
+bcoord enable
+bcoord status
+bcoord run --mem 2G -- make -j4
+```
+
+Run the last command in a project with a Makefile. With `ballast` on your path and
+the daemon running, `bcoord` reserves 2 GiB without evicting models. The reservation
+doesn't cap memory use. Use `--class latency` for foreground work or `--class benchmark`
+to wait for participating batch jobs to finish. Only jobs run through `bcoord` take part.
 
 ## Security in short
 

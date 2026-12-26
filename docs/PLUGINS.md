@@ -121,6 +121,10 @@ Codex starts a portable plugin's server with a reduced environment, without
 environment variables either. The plugin therefore suits a **daemon on the same
 machine**, whose address and token `ballast` reads from `~/.config/ballastd/`.
 
+For the same reason such a server cannot see `T3CODE_THREAD_ID`, so the skill tells
+the agent to pass its thread as `identity`. An entry from `ballast mcp config --client codex` names
+the variable, and then it is found.
+
 For a daemon elsewhere, let Codex read the variables through its own
 configuration. This prints an entry for `~/.codex/config.toml` that names the
 token variable and never contains its value. A variable of its own keeps the token of
