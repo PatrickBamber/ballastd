@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -27,6 +28,10 @@ from ballastd_coord.registry import Job
 from ballastd_coord.runner import ram_pool
 
 GIB = 2**30
+STOP: int = getattr(signal, "SIGSTOP", 0)
+CONTINUE: int = getattr(signal, "SIGCONT", 0)
+GROUP_OF: Callable[[int], int] = getattr(os, "getpgid", lambda pid: pid)
+POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="needs what only POSIX has")
 
 
 def job(name: str, kind: str, state: str = "running", **more: Any) -> Job:
@@ -222,25 +227,28 @@ def limited(monkeypatch: pytest.MonkeyPatch, per_look: float, lasts: float) -> l
     return did
 
 
+@POSIX_ONLY
 def test_the_limiter_pauses_a_busy_job_and_looks_while_it_is_paused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     did = limited(monkeypatch, 2.0, 2.2)
     sent = [each for each in did if each != "look"]
     assert len(sent) >= 10
-    assert sent == [signal.SIGSTOP, signal.SIGCONT] * (len(sent) // 2)
+    assert sent == [STOP, CONTINUE] * (len(sent) // 2)
     later = [at for at, each in enumerate(did) if each == "look"][2:]
     assert later
-    assert all(did[at - 1] == signal.SIGSTOP for at in later)
+    assert all(did[at - 1] == STOP for at in later)
 
 
+@POSIX_ONLY
 def test_the_limiter_leaves_an_idle_job_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     did = limited(monkeypatch, 0.0, 1.8)
-    assert did.count(signal.SIGSTOP) == did.count(signal.SIGCONT) > 0
+    assert did.count(STOP) == did.count(CONTINUE) > 0
     assert did[-2:] == ["look", "look"]
-    assert signal.SIGSTOP not in did[did.index("look", 1) + 1 :]
+    assert STOP not in did[did.index("look", 1) + 1 :]
 
 
+@POSIX_ONLY
 def test_a_limit_never_pauses_ballast_reserve(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -248,7 +256,7 @@ def test_a_limit_never_pauses_ballast_reserve(
 
     class Watches:
         def watch(self, process: subprocess.Popen[bytes]) -> int:
-            groups.append(os.getpgid(process.pid))
+            groups.append(GROUP_OF(process.pid))
             return process.wait()
 
     monkeypatch.setattr(MacosQos, "limiter", lambda *_: Watches())
@@ -256,7 +264,7 @@ def test_a_limit_never_pauses_ballast_reserve(
     given = [marker, "macos-qos", "-", "100", "0.5", sys.executable, "-c", "raise SystemExit(5)"]
     assert runner.child(given) == 5
     assert len(groups) == 1
-    assert groups[0] != os.getpgid(0)
+    assert groups[0] != GROUP_OF(0)
     assert Path(marker).exists()
 
 
@@ -281,6 +289,7 @@ def test_every_platform_says_what_a_class_gets(monkeypatch: pytest.MonkeyPatch) 
     assert names == ["macos-qos", "fallback-nice", "fallback-nice"]
 
 
+@POSIX_ONLY
 def test_what_a_process_does_to_itself_on_macos(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[int, int, int]] = []
     monkeypatch.setattr("os.setpriority", lambda *given: calls.append(given))
@@ -380,6 +389,7 @@ def test_a_wrong_value_is_refused_as_in_the_file(key: str, typed: str) -> None:
         settings.replaced(DEFAULT_TEXT, key, settings.literal(key, typed))
 
 
+@POSIX_ONLY
 def test_a_file_is_written_whole_or_not_at_all(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
