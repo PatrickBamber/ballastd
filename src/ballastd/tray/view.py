@@ -231,6 +231,8 @@ def _here(local: Local, *, busy: bool) -> list[Entry]:
         offer = () if busy else (Entry("Set up this computer\u2026", SetUpLocal()),)
         return [welcome, *offer, SEPARATOR]
     entries = [Entry("\u25cb ballastd is not running on this computer")]
+    if local.problem is not None:
+        return [*entries, Entry(local.problem), SEPARATOR]
     if local.startable and not busy:
         entries.append(Entry("Start ballastd on this computer", StartLocal()))
     elif not local.startable:

@@ -234,7 +234,8 @@ All must pass with zero warnings before committing. Verification runbook:
   reach `Session.perform` only after `Desktop.confirm`, on the session whose figures were shown; a drain is
   refused if the leases or reservations differ from those shown (looked up right before, and `approved`
   in `POST /drain`, which a daemon before 0.4.0 does not know: it is not asked to drain). Every menu is bound to its session: a click never reaches a daemon of a later refresh. Its texts never quote an exception that
-  could hold a token, and the autostart entry holds no address or token. Dialog texts are arguments of
+  could hold a token, and the autostart entry holds no address or token. It starts the tray with `--from-menu`, so that a failed start shows a dialog. What is
+  in the way of a set-up (`Blocked`: a foreign service, an unusable `ballastd.toml`) is shown and never changed. Dialog texts are arguments of
   `osascript`, never part of the script. macOS changes run on the main thread in the default
   run-loop mode and Windows changes on the thread that owns the menu, so a menu never changes while it is open.
 - A profile that was evicted starts, until its cooldown ends, only if that evicts nobody (`Orchestrator.cooling`, formal

@@ -2357,8 +2357,11 @@ def init(
         return
     mode = "w" if force else "x"
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with output.open(mode, encoding="utf-8") as fh:
-        fh.write(text)
+    try:
+        with output.open(mode, encoding="utf-8") as fh:
+            fh.write(text)
+    except FileExistsError:
+        _fail(EXIT_INVALID, "output_exists", f"refusing to overwrite {output} (use --force)")
     click.echo(f"wrote {output}", err=True)
 
 
@@ -2677,9 +2680,8 @@ def tray(
     from ballastd.tray.alert import alert  # noqa: PLC0415
     from ballastd.tray.app import TrayApp  # noqa: PLC0415
     from ballastd.tray.desktop import DesktopUnavailable, open_desktop  # noqa: PLC0415
-    from ballastd.tray.local import find_local  # noqa: PLC0415
     from ballastd.tray.session import connect  # noqa: PLC0415
-    from ballastd.tray.setup import find_new  # noqa: PLC0415
+    from ballastd.tray.setup import find_here  # noqa: PLC0415
     from ballastd.tray.single import AlreadyRunning, only_one  # noqa: PLC0415
 
     unseen = from_menu or sys.stderr is None
@@ -2706,7 +2708,7 @@ def tray(
         refuse("tray_unavailable", str(exc))
     named = url is not None or uds is not None
     directory = user_config_dir()
-    here = (lambda: None) if named else (lambda: find_local() or find_new(directory, os.environ))
+    here = (lambda: None) if named else (lambda: find_here(directory, os.environ))
     watched = uds or url or os.environ.get("BALLAST_UDS") or os.environ.get("BALLAST_URL") or ""
     try:
         with only_one(directory, watched):
@@ -2729,6 +2731,7 @@ def tray_autostart() -> None:
 
 def _require_tray_extra(as_json: bool) -> None:
     from ballastd.tray.autostart import missing_modules  # noqa: PLC0415
+    from ballastd.tray.desktop import DesktopUnavailable, require_backend  # noqa: PLC0415
 
     if missing := missing_modules():
         _fail(
@@ -2737,6 +2740,10 @@ def _require_tray_extra(as_json: bool) -> None:
             f"the tray would not start, {' and '.join(missing)} missing: install `ballastd[tray]`",
             as_json=as_json,
         )
+    try:
+        require_backend()
+    except DesktopUnavailable as exc:
+        _fail(EXIT_INVALID, "tray_unavailable", str(exc), as_json=as_json)
 
 
 def _autostart_result(as_json: bool, change: Callable[[Any], None]) -> None:
@@ -2786,10 +2793,10 @@ def _entry_result(
 @json_option
 def tray_autostart_enable(as_json: bool) -> None:
     """Start the tray at every login. Enabling it again updates the path."""
-    from ballastd.tray.autostart import tray_command  # noqa: PLC0415
+    from ballastd.tray.autostart import login_command  # noqa: PLC0415
 
     _require_tray_extra(as_json)
-    _autostart_result(as_json, lambda entry: entry.enable(tray_command()))
+    _autostart_result(as_json, lambda entry: entry.enable(login_command()))
 
 
 @tray_autostart.command("disable")

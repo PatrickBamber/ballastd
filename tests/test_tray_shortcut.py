@@ -16,7 +16,7 @@ from click.testing import CliRunner
 from ballastd import hostos
 from ballastd.cli import EXIT_INVALID, main
 from ballastd.service import ServiceError
-from ballastd.tray import autostart
+from ballastd.tray import autostart, desktop
 from ballastd.tray import shortcut as module
 from ballastd.tray.shortcut import AppBundle, MenuEntry, Shortcut, StartMenu, shortcut
 
@@ -166,6 +166,7 @@ def test_the_command_line_installs_reports_and_removes(
     entry = made("menu", tmp_path)
     monkeypatch.setattr(module, "shortcut", lambda: entry)
     monkeypatch.setattr(module, "tray_command", lambda: ("/gone/ballast", "tray"))
+    monkeypatch.setattr(desktop, "require_backend", lambda: None, raising=False)
 
     def run(*args: str) -> tuple[str, str]:
         done = CliRunner().invoke(main, ["tray", "shortcut", *args])

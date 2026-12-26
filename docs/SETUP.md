@@ -356,6 +356,10 @@ ballast tray shortcut install    # or remove, status
 ballast tray autostart enable    # or disable, status
 ```
 
+On Linux both commands refuse if the system packages of the tray are missing, and say which.
+If something is in the way, such as a service that ballast did not make or a `ballastd.toml` that
+is a broken link, the menu says so. The tray never replaces or removes it.
+
 Neither entry holds an address or a token. The tray finds both as `ballast status` does.
 
 ## 6. Change or remove it

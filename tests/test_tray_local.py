@@ -226,7 +226,7 @@ def test_this_computers_daemon_is_found_whatever_the_terminal_points_at(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    monkeypatch.setattr(local_module, "_installed", lambda: None)
+    monkeypatch.setattr(local_module, "installed_service", lambda: None)
     assert find_local() is None
     directory = tmp_path / "ballastd"
     directory.mkdir()
@@ -247,7 +247,7 @@ def test_only_a_service_that_ballast_wrote_can_be_started(
     monkeypatch.setattr(service, "resolve_platform", lambda _: "systemd")
     monkeypatch.setattr(service, "service_paths", lambda *args: INSTALLED[1])
     monkeypatch.setattr(service, "is_generated", lambda *args: generated)
-    assert local_module._installed() == (INSTALLED if generated else None)
+    assert local_module.installed_service() == (INSTALLED if generated else None)
 
 
 REQUEST = LinkRequest(ASKING, "Laptop")
