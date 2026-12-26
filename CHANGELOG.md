@@ -27,7 +27,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- The state database has schema version 7. It is updated at the first start; an older ballastd then no longer opens it.
+- The state database has schema version 8. It is updated at the first start; an older ballastd then no longer opens it.
 - `ballast mcp config --client codex` also names the variables with the thread, as Codex passes on only those that are named. Print the entry again to get them.
 - `GET /status` and MCP `get_status` answer faster on macOS: memory pressure is read with one call of `sysctl` instead of two.
 - MCP `tools/list` answers faster: the description of each tool is generated once per server.
@@ -41,6 +41,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **One process can hold a reservation in each pool it uses,** such as RAM and VRAM. The second was refused with
   `invalid_reservation`. Two in the same pool are still refused.
 - Ctrl+Break ends `ballast serve` on Windows with exit code 0 after a clean stop, not 3.
+- **The highest use of a KV cache was kept after the launch options had changed,** such as the context length, so Optimise could
+  suggest a size from another configuration. The figures now belong to the configuration they were read under. Those kept
+  before are dropped.
 
 ## [0.6.3] - 2026-12-26
 

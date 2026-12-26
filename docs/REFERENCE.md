@@ -603,6 +603,27 @@ saved: twice the highest use, at least one and a quarter conversations of full l
 models need for `--max-num-seqs` requests (256 unless the command sets it). This needs
 `--kv-cache-memory-bytes` in the command. Readings are samples, so a short peak can be missed. Nothing is changed for you.
 
+The figures belong to one launch configuration, so another one starts from nothing:
+
+- Of a `vllm` command everything counts but what is known to change neither memory nor context: addresses and ports, the
+  served name, API keys and tokens, TLS and logging. An option that ballastd does not know makes another configuration.
+  The environment, the working directory, the container image and the options of `docker run` count by the same rule.
+- An option that would not count does if more than one argument follows it, as with several served names, since the next
+  one may be the model. `--served-model-name=NAME` avoids that for a single name.
+- Equal spellings of the common options are equal: `--max-model-len 4096` and `--max_model_len=4K`, or the same options in
+  another order. All others count as written, in their order. An option left out is not the same as its default written out.
+- This needs `vllm serve`, `python -m vllm.entrypoints...` or options right after a vLLM image, at most after
+  `env NAME=VALUE`. Of any other command, such as a script around vLLM, everything counts, also the port.
+- The path of `vllm` or of the Python interpreter counts, as each may have a vLLM of its own.
+- Not seen: a new vLLM version under the same command or image name, and a change inside a file, such as that of `--config`
+  or a script.
+- Up to 8 configurations per profile are kept, so going back to one finds its figures.
+- Figures from before this was introduced are dropped, as their options are not known. A workload that was running during
+  the upgrade is watched again from its next start.
+
+The largest sampled memory in the dashboard is another figure: it is kept in memory only, for one run of a workload. No
+measurement ever changes a declared charge.
+
 **A failed start.** The last output of a container is kept in `failed-starts/<profile>.log` of the state directory. Only you
 can read it, as it may hold secrets.
 

@@ -375,12 +375,15 @@ def vllm_memory_share(argv: Sequence[str]) -> float | None:
 
 def kv_cache_reservation(argv: Sequence[str]) -> int | None:
     """What vLLM's ``--kv-cache-memory-bytes`` in a command reserves, or ``None``.
-
-    As vLLM reads it: ``K M G T`` (and ``KiB`` ...) are powers of 1024 and take whole numbers,
-    ``k m g t`` are powers of 1000; ``_`` may stand for ``-`` and the last one counts.
-    """
+    ``_`` may stand for ``-`` and the last one counts."""
     value = _option(argv, _KV_FLAG)
-    match = None if value is None else _SIZE_RE.fullmatch(value.strip())
+    return None if value is None else human_size(value)
+
+
+def human_size(text: str) -> int | None:
+    """A size as vLLM reads it: ``K M G T`` (and ``KiB`` ...) are powers of 1024 and take
+    whole numbers, ``k m g t`` are powers of 1000. ``None`` if it is no size."""
+    match = _SIZE_RE.fullmatch(text.strip())
     if match is None or len(match[1]) > 20:
         return None
     number, suffix = match.groups()

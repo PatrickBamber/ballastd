@@ -542,7 +542,7 @@ def test_v6_to_v7_keeps_reservations_without_an_identity(tmp_path: Path) -> None
     conn.execute("INSERT INTO reservations VALUES (?,?,?,?,?,?,?,?,?,?,?,'/a',7,NULL,NULL)", fields)
     conn.execute("PRAGMA user_version = 6")
     conn.close()
-    assert migrate(path).applied == ("identity of reservation owners",)
+    assert migrate(path).applied[0] == "identity of reservation owners"
     with StateStore.open(path) as store:
         (kept,) = store.list_reservations()
         assert (kept.reservation_id, kept.identity, kept.attribution) == ("rsv-1", None, "cgroup")
