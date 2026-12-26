@@ -15,7 +15,7 @@ owner was `reserve-<pid>` of a process that had already ended. How can a person 
 | --- | --- | --- | --- |
 | `owner` | A key to renew and release | The caller | Access |
 | `target` | A cgroup, or a process and its start time | ballastd, on every sweep | Its use is credited |
-| `identity` | Thread, run, job, program | The caller | It is shown; [0018](0018-queue-policies.md) also orders the queue by it |
+| `identity` | Thread, run, job, program | The caller | It is shown; [0019](0019-queue-policies.md) also orders the queue by it |
 
 `owner` could not take the thread: it is short, lower case and a key, while the thread IDs of T3 Code are long and hold `%` and `:`. If the
 thread were the key, one job of a thread could release the memory of another.
