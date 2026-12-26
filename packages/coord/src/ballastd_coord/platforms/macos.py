@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -22,6 +23,8 @@ __all__ = ["DutyCycle", "MacosQos", "group_seconds", "parse_memory", "share"]
 
 _PRIO_DARWIN_PROCESS: Final = 4
 _PRIO_DARWIN_BG: Final = 0x1000
+_STOP: Final[int] = getattr(signal, "SIGSTOP", 0)
+_CONTINUE: Final[int] = getattr(signal, "SIGCONT", 0)
 _SYSCTL: Final = (
     "hw.memsize",
     "kern.memorystatus_level",
@@ -110,7 +113,7 @@ class DutyCycle:
                     return process.wait(self.SLICE_S * part)
                 if part < 1:
                     paused = True
-                    self._send(group, signal.SIGSTOP)
+                    self._send(group, _STOP)
                     turn = time.monotonic() - began
                     ran += turn
                     pause = min(self.LONGEST_PAUSE_S, turn * (1 - part) / part)
@@ -119,7 +122,7 @@ class DutyCycle:
                 now = self._used(group) if looks else None
                 if paused:
                     time.sleep(max(0.0, goes_on - time.monotonic()))
-                    self._send(group, signal.SIGCONT)
+                    self._send(group, _CONTINUE)
                     paused = False
                 else:
                     ran += time.monotonic() - began
@@ -130,12 +133,13 @@ class DutyCycle:
                     next_look = time.monotonic() + self.MEASURE_S
         finally:
             if paused:
-                self._send(group, signal.SIGCONT)
+                self._send(group, _CONTINUE)
 
     @staticmethod
-    def _send(group: int, number: signal.Signals) -> None:
-        with suppress(ProcessLookupError, PermissionError):
-            os.killpg(group, number)
+    def _send(group: int, number: int) -> None:
+        if sys.platform != "win32":
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(group, number)
 
 
 def _used(group: int) -> float | None:
@@ -165,8 +169,9 @@ class MacosQos:
         if treatment == AS_IT_IS:
             return list(command)
         background = treatment == "background"
-        with suppress(OSError):
-            os.setpriority(_PRIO_DARWIN_PROCESS, 0, _PRIO_DARWIN_BG if background else 0)
+        if sys.platform != "win32":
+            with suppress(OSError):
+                os.setpriority(_PRIO_DARWIN_PROCESS, 0, _PRIO_DARWIN_BG if background else 0)
         if treatment != "default":
             very_nice()
         clamp = ["/usr/sbin/taskpolicy", "-c", "utility"] if treatment == "utility" else []

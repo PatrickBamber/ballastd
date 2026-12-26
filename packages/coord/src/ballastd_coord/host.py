@@ -6,6 +6,7 @@ import json
 import shutil
 from collections.abc import Sequence
 
+from ballastd_coord import filelock
 from ballastd_coord.platforms.base import output
 
 __all__ = ["Ballast", "parse_family", "used_below"]
@@ -34,7 +35,10 @@ def parse_family(text: str, root: int) -> int:
 
 
 def used_below(pid: int) -> int:
-    """What the children of a process use, or 0 if that is not known."""
+    """What the children of a process use, or 0 if that is not known. On Windows it is never
+    known, and 0 keeps the whole promise of the job."""
+    if filelock.on_windows():
+        return 0
     text = output(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "rss="]) if pid > 0 else None
     return 0 if text is None else parse_family(text, pid)
 

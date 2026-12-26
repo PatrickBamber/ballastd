@@ -1,14 +1,14 @@
 """Which jobs there are. Each has a small file, and is alive as long as it holds the lock on it.
 
-The kernel lets go of the lock when the process ends, however that happens. So no process ID has
+The system lets go of the lock when the process ends, however that happens. So no process ID has
 to be judged, which would go wrong between containers.
 """
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
+import sys
 import time
 import uuid
 from collections.abc import Iterator
@@ -16,6 +16,8 @@ from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Final
+
+from ballastd_coord import filelock
 
 __all__ = ["Entry", "Job", "Registry"]
 
@@ -74,8 +76,24 @@ class Entry:
 
     def close(self) -> None:
         with self._registry.locked():
-            self._path.unlink(missing_ok=True)
             os.close(self._descriptor)
+            _remove(self._path)
+
+
+def _remove(path: Path) -> None:
+    """Only a closed file can be removed on Windows, and another program may still hold it open.
+    A file that stays has no lock, so it is not on the list and goes another time."""
+    with suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
+def _open(path: Path, flags: int = 0) -> int:
+    return os.open(path, filelock.open_flags(os.O_RDWR | flags), 0o600)
+
+
+def _read(descriptor: int) -> str:
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    return os.read(descriptor, _LARGEST).decode(errors="replace")
 
 
 class Registry:
@@ -86,38 +104,41 @@ class Registry:
     def _prepare(self) -> None:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._jobs.mkdir(mode=0o700, exist_ok=True)
-        for path in (self.directory, self._jobs):
-            found = path.stat()
-            if found.st_uid != os.geteuid():
-                raise PermissionError("the state directory belongs to another user")
-            if found.st_mode & 0o077:
-                path.chmod(0o700)
+        if sys.platform != "win32":
+            for path in (self.directory, self._jobs):
+                found = path.stat()
+                if found.st_uid != os.geteuid():
+                    raise PermissionError("the state directory belongs to another user")
+                if found.st_mode & 0o077:
+                    path.chmod(0o700)
 
     @contextmanager
     def locked(self) -> Iterator[None]:
         """One decision at a time, across all processes of this user."""
         self._prepare()
-        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-        descriptor = os.open(self.directory / "lock", flags, 0o600)
+        descriptor = _open(self.directory / "lock", os.O_CREAT)
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            filelock.exclusive(descriptor)
             yield
         finally:
             os.close(descriptor)
 
     @staticmethod
     def write(descriptor: int, job: Job) -> None:
-        data = json.dumps(asdict(job)).encode()
-        os.pwrite(descriptor, data, 0)
-        os.ftruncate(descriptor, len(data))
+        """Spaces fill up to the old size, as a file is not shrunk under somebody's lock."""
+        data = json.dumps(asdict(job)).encode().ljust(os.fstat(descriptor).st_size)
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        while data:
+            data = data[os.write(descriptor, data) :]
 
     def add(self, job: Job) -> Entry:
         """Only while :meth:`locked` is held."""
         job = replace(job, id=uuid.uuid4().hex[:12], since=time.time())
         path = self._jobs / f"{job.id}.json"
-        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-        descriptor = os.open(path, flags, 0o600)
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        descriptor = _open(path, os.O_CREAT | os.O_EXCL)
+        if not filelock.try_exclusive(descriptor):
+            os.close(descriptor)
+            raise OSError("the file of the job is locked by another program")
         self.write(descriptor, job)
         return Entry(self, path, descriptor, job)
 
@@ -126,21 +147,19 @@ class Registry:
         found = []
         for path in self._jobs.glob("*.json"):
             try:
-                descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+                descriptor = _open(path)
             except OSError:
                 continue
             try:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    job = _parse(os.pread(descriptor, _LARGEST, 0).decode(errors="replace"))
+                stale = filelock.try_exclusive(descriptor)
+                if not stale:
+                    job = _parse(_read(descriptor))
                     if job is not None and job.id == path.stem:
                         found.append(job)
-                else:
-                    with suppress(FileNotFoundError):
-                        path.unlink()
             finally:
                 os.close(descriptor)
+            if stale:
+                _remove(path)
         return sorted(found, key=lambda job: (job.since, job.id))
 
     def pause(self, job_id: str, reason: str | None) -> None:
@@ -151,7 +170,7 @@ class Registry:
             return
         changed = replace(job, state="paused" if reason else "running", why=reason or "")
         if changed != job:
-            descriptor = os.open(self._jobs / f"{job.id}.json", os.O_RDWR | os.O_NOFOLLOW)
+            descriptor = _open(self._jobs / f"{job.id}.json")
             try:
                 self.write(descriptor, changed)
             finally:
