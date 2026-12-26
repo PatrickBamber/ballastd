@@ -163,9 +163,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=("native", "docker", "all"),
+        choices=("native", "docker", "cgroup", "all"),
         default="native",
-        help="Execution mode: native host, Linux Docker container, or both.",
+        help="Native host, Linux Docker containers, only the cgroup test in one, or all.",
     )
     parser.add_argument(
         "--image",
@@ -188,6 +188,9 @@ def main(argv: list[str] | None = None) -> int:
         results.extend(run_native(full=args.full))
     if args.mode in ("docker", "all"):
         results.extend(run_docker(image=args.image, full=args.full))
+
+    if args.mode == "cgroup":
+        results.append(run_docker_cgroup(args.image))
 
     print("\n=== E2E Summary ===", flush=True)
     failed = False
