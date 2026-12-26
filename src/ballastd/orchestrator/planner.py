@@ -33,6 +33,10 @@ so a plan never stops a workload it does not need.
 :func:`plan_reservation` plans a pool-level memory reservation the same way:
 its "charge" is the reserved byte count on one pool. A reservation has no priority
 of its own and counts as priority 0, the default.
+
+An enforced commit limit (see :mod:`ballastd.ledger`) is one more deficit that victims
+have to cover: a victim's gain for it is its release gain over all pools. Victims still
+have to share a pool with the incoming work.
 """
 
 from __future__ import annotations
@@ -40,11 +44,12 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-from ballastd.ledger import ChargeLedger, LedgerEntry
+from ballastd.ledger import ChargeLedger, CommitHeadroom, LedgerEntry
 from ballastd.lifecycle import WorkloadState
 from ballastd.topology import DomainId, PoolId, Topology
 
 __all__ = [
+    "CommitPlan",
     "EvictionPlan",
     "PoolPlan",
     "VictimInfo",
@@ -103,6 +108,22 @@ class PoolPlan:
 
 
 @dataclass(frozen=True, slots=True)
+class CommitPlan:
+    required: int
+    """Commit floor + the whole charge of the target."""
+    headroom: int
+    recovered: int
+
+    @property
+    def projected(self) -> int:
+        return self.headroom + self.recovered
+
+    @property
+    def satisfied(self) -> bool:
+        return self.projected >= self.required
+
+
+@dataclass(frozen=True, slots=True)
 class EvictionPlan:
     """What admitting the incoming work would stop.
 
@@ -119,10 +140,13 @@ class EvictionPlan:
     """Non-capacity blockers (unobserved or switch-locked pools)."""
     priority: int = 0
     outranked: tuple[str, ...] = ()
+    commit: CommitPlan | None = None
+    """``None``: the commit limit is not observed or not enforced."""
 
     @property
     def feasible(self) -> bool:
-        return not self.reasons and all(p.satisfied for p in self.pools)
+        commit_ok = self.commit is None or self.commit.satisfied
+        return not self.reasons and commit_ok and all(p.satisfied for p in self.pools)
 
     @property
     def needs_eviction(self) -> bool:
@@ -148,6 +172,11 @@ class EvictionPlan:
                         f"{p.pool_id}: need {p.required} bytes, headroom {p.headroom}, "
                         f"evictable {p.recovered}"
                     )
+        if self.commit is not None and not self.commit.satisfied:
+            parts.append(
+                f"commit limit (RAM + page file): need {self.commit.required} bytes, "
+                f"headroom {self.commit.headroom}, evictable {self.commit.recovered}"
+            )
         if (note := self.priority_note()) is not None:
             parts.append(note)
         if not parts:
@@ -162,6 +191,25 @@ def release_gain(topology: Topology, entry: LedgerEntry, pool_id: PoolId) -> int
         for domain_id, charge in entry.charges.items()
         if topology.pool_of(domain_id) == pool_id
     )
+
+
+def _commit_gain(entry: LedgerEntry) -> int:
+    """Commit regained once ``entry``'s release is verified."""
+    return sum(max(charge, entry.usage.get(d, 0)) for d, charge in entry.charges.items())
+
+
+def _commit_recovered(commit: CommitHeadroom, victims: Iterable[LedgerEntry]) -> int:
+    """Commit that the release of ``victims`` returns. Their measured usage may include shared
+    pages, so it is no more than what brings the whole limit back but for what others owe."""
+    entries = tuple(victims)
+    owed = sum(entry.debt(domain_id) for entry in entries for domain_id in entry.charges)
+    most = commit.limit - commit.observed_available + owed
+    return min(sum(map(_commit_gain, entries)), most)
+
+
+def _gain(topology: Topology, entry: LedgerEntry, resource: PoolId | None) -> int:
+    """``None`` stands for the commit limit."""
+    return _commit_gain(entry) if resource is None else release_gain(topology, entry, resource)
 
 
 def _required(topology: Topology, charges: Mapping[DomainId, int]) -> dict[PoolId, int]:
@@ -184,7 +232,8 @@ def plan_eviction(
     ``priority`` is that of the target: no candidate above it is a victim.
     """
     required = _required(ledger.topology, charges)
-    return _plan(ledger, required, candidates, workload_id, priority)
+    total = sum(charges.values())
+    return _plan(ledger, required, candidates, workload_id, priority, charge=total)
 
 
 def plan_reservation(
@@ -203,7 +252,7 @@ def plan_reservation(
     candidate above ``priority`` is a victim.
     """
     required = {pool_id: ledger.topology.pool(pool_id).floor_bytes + nbytes}
-    return _plan(ledger, required, candidates, reservation_id, priority)
+    return _plan(ledger, required, candidates, reservation_id, priority, charge=nbytes)
 
 
 def _plan(
@@ -212,6 +261,8 @@ def _plan(
     candidates: Iterable[VictimInfo],
     workload_id: str | None,
     priority: int,
+    *,
+    charge: int,
 ) -> EvictionPlan:
     topology = ledger.topology
     headroom = {p: ledger.pool_headroom(p).headroom for p in required}
@@ -223,11 +274,18 @@ def _plan(
     )
     reasons.extend(f"{p}: unobserved" for p in sorted(required) if headroom[p] is None)
 
-    deficit = {p: required[p] - h for p, h in headroom.items() if h is not None and h < required[p]}
+    deficit: dict[PoolId | None, int] = {
+        p: required[p] - h for p, h in headroom.items() if h is not None and h < required[p]
+    }
+    commit = ledger.commit_headroom()
+    if commit is not None and not commit.enforced:
+        commit = None
+    if commit is not None and commit.headroom < commit.floor + charge:
+        deficit[None] = commit.floor + charge - commit.headroom
     chosen: list[str] = []
     above: list[VictimInfo] = []
     if deficit and not reasons:
-        eligible = _eligible(ledger, deficit, candidates, workload_id)
+        eligible = _eligible(ledger, deficit, set(required), candidates, workload_id)
         above = [i for i in eligible if i.priority > priority]
         chosen = _choose(ledger, deficit, [i for i in eligible if i.priority <= priority])
 
@@ -240,22 +298,38 @@ def _plan(
         )
         for p in sorted(required)
     )
-    short = [p.pool_id for p in pools if not p.satisfied]
+    short: list[PoolId | None] = [p.pool_id for p in pools if not p.satisfied]
+    commit_plan = None
+    if commit is not None:
+        commit_plan = CommitPlan(
+            required=commit.floor + charge,
+            headroom=commit.headroom,
+            recovered=_commit_recovered(commit, [ledger.entry(v) for v in chosen]),
+        )
+        if not commit_plan.satisfied:
+            short.append(None)
     outranked = tuple(
         sorted(
             i.workload_id
             for i in above
-            if any(release_gain(topology, ledger.entry(i.workload_id), p) > 0 for p in short)
+            if any(_gain(topology, ledger.entry(i.workload_id), p) > 0 for p in short)
         )
     )
     return EvictionPlan(
-        workload_id, tuple(chosen), pools, tuple(reasons), priority=priority, outranked=outranked
+        workload_id,
+        tuple(chosen),
+        pools,
+        tuple(reasons),
+        priority=priority,
+        outranked=outranked,
+        commit=commit_plan,
     )
 
 
 def _eligible(
     ledger: ChargeLedger,
-    deficit: Mapping[PoolId, int],
+    deficit: Mapping[PoolId | None, int],
+    pools: set[PoolId],
     candidates: Iterable[VictimInfo],
     target: str | None,
 ) -> list[VictimInfo]:
@@ -277,7 +351,9 @@ def _eligible(
         entry = entries.get(info.workload_id)
         if entry is None or entry.state is not WorkloadState.RUNNING:
             continue
-        if any(release_gain(ledger.topology, entry, p) > 0 for p in deficit):
+        if not ledger.pools_of(entry.workload_id) & pools:
+            continue
+        if any(_gain(ledger.topology, entry, p) > 0 for p in deficit):
             eligible.append(info)
     eligible.sort(key=lambda i: i.sort_key)
     return eligible
@@ -285,12 +361,12 @@ def _eligible(
 
 def _choose(
     ledger: ChargeLedger,
-    deficit: Mapping[PoolId, int],
+    deficit: Mapping[PoolId | None, int],
     ordered: list[VictimInfo],
 ) -> list[str]:
     topology = ledger.topology
     gains = {
-        i.workload_id: {p: release_gain(topology, ledger.entry(i.workload_id), p) for p in deficit}
+        i.workload_id: {p: _gain(topology, ledger.entry(i.workload_id), p) for p in deficit}
         for i in ordered
     }
 

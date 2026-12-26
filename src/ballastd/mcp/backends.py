@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
 
+from ballastd.advancedsettings import AdvancedSettingsChange
 from ballastd.api.schemas import (
     AcquireRequest,
     DrainRequest,
@@ -91,6 +92,12 @@ class LocalBackend:
 
     async def change_ownership(self, change: OwnershipChange) -> JsonObject:
         return self._service().change_ownership(change).model_dump(mode="json")
+
+    async def advanced_settings(self) -> JsonObject:
+        return self._service().advanced_settings().model_dump(mode="json")
+
+    async def change_advanced_settings(self, change: AdvancedSettingsChange) -> JsonObject:
+        return self._service().change_advanced_settings(change).model_dump(mode="json")
 
 
 class RemoteBackend:
@@ -200,3 +207,10 @@ class RemoteBackend:
     async def change_ownership(self, change: OwnershipChange) -> JsonObject:
         body = change.model_dump(mode="json", exclude_unset=True)
         return await self._call("POST", "/ownership", body)
+
+    async def advanced_settings(self) -> JsonObject:
+        return await self._call("GET", "/settings/advanced")
+
+    async def change_advanced_settings(self, change: AdvancedSettingsChange) -> JsonObject:
+        body = change.model_dump(exclude_unset=True)
+        return await self._call("POST", "/settings/advanced", body)

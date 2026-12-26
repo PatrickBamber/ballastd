@@ -713,17 +713,20 @@ class TestHeld:
 # -- keeping targets disjoint ------------------------------------------------------------------
 
 
-def claim(target: AttributionTarget, group: str | None = None) -> Claim:
-    return Claim(target, target.cgroup_path if isinstance(target, CgroupTarget) else group)
+def claim(target: AttributionTarget, group: str | None = None, pool: str = "unified") -> Claim:
+    group = target.cgroup_path if isinstance(target, CgroupTarget) else group
+    return Claim(target, group, pool)
 
 
 _PATHS = st.sampled_from(["/a", "/a/b", "/a/b/c", "/ab", "/c"])
+_POOLS = st.sampled_from(["ram", "vram"])
 CLAIMS = st.one_of(
-    _PATHS.map(lambda path: claim(cgroup(path))),
+    st.builds(lambda path, pool: claim(cgroup(path), pool=pool), _PATHS, _POOLS),
     st.builds(
-        lambda pid, group: claim(PidTarget(pid=pid, start_time_ticks=1), group),
+        lambda pid, group, pool: claim(PidTarget(pid=pid, start_time_ticks=1), group, pool),
         st.integers(1, 3),
         st.none() | _PATHS,
+        _POOLS,
     ),
 )
 
@@ -767,6 +770,26 @@ class TestConflict:
     def test_symmetric(self, pair: list[Claim]) -> None:
         a, b = pair
         assert (conflict(a, [], [b]) is None) == (conflict(b, [], [a]) is None)
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [("cgroup", "cgroup"), ("pid", "pid"), ("pid", "cgroup"), ("cgroup", "pid")],
+    )
+    def test_another_pool_holds_other_memory(self, first: str, second: str) -> None:
+        def of(kind: str, pool: str) -> Claim:
+            if kind == "cgroup":
+                return claim(cgroup("/job"), pool=pool)
+            return claim(PidTarget(pid=5, start_time_ticks=1), "/job", pool)
+
+        assert conflict(of(first, "ram"), [], [of(second, "vram")]) is None
+        assert conflict(of(first, "ram"), [], [of(second, "ram")]) is not None
+
+    def test_a_workload_scope_clashes_in_every_pool(self) -> None:
+        assert conflict(claim(cgroup("/a/b"), pool="vram"), ["/a"], []) is not None
+
+    def test_holds_of_different_pools_are_all_measured(self) -> None:
+        holds = {"a": hold(cgroup("/x"), "ram"), "b": hold(cgroup("/x/y"), "vram")}
+        assert set(measurable([], holds, lambda t: "/x")) == {"a", "b"}
 
     def test_neither_of_two_overlapping_holds_is_measured(self) -> None:
         pid = PidTarget(pid=5, start_time_ticks=1)
@@ -1173,6 +1196,151 @@ class TestEngine:
 
 
 # -- calibrate ---------------------------------------------------------------------------------
+
+
+class SplitProbe(FakeProbe):
+    """A :class:`FakeProbe` whose cgroups can be named as targets."""
+
+    def read_scope_memory(self, cgroup_path: str) -> ScopeMemory:
+        return ScopeMemory(current_bytes=0)
+
+
+def split_probe() -> SplitProbe:
+    cards = tuple(
+        GpuMemory(vendor=GpuVendor.NVIDIA, index=i, vram_total=24 * GIB, vram_used=n * GIB)
+        for i, n in ((0, 4), (1, 5))
+    )
+    rows = tuple(
+        GpuProcessMemory(vendor=GpuVendor.NVIDIA, index=i, pid=9, used_bytes=n * GIB)
+        for i, n in ((0, 4), (1, 5))
+    )
+    return SplitProbe(
+        gpus=cards, pid_groups={9: JOB}, process_usage={9: 3 * GIB}, gpu_processes=rows
+    )
+
+
+def split_parts(probe: SplitProbe) -> tuple[ProbeSweepSource, HostAttributor]:
+    sweeper = ProbeSweepSource(
+        SPLIT,
+        probe,
+        probe,
+        probe,
+        gpu_processes=probe,
+        cgroup_of=probe.group_of_pid,
+        targets=probe,
+    )
+    return sweeper, HostAttributor(probe)
+
+
+def split_orch(
+    probe: SplitProbe, store: StateStore, clock: ManualClock | None = None
+) -> Orchestrator:
+    sweeper, attributor = split_parts(probe)
+    return Orchestrator(
+        store=store,
+        ledger=ChargeLedger(SPLIT),
+        driver=FakeDriver(boot_id=BOOT),
+        sweeper=sweeper,
+        cgroups=probe,
+        specs=[],
+        boot_id=BOOT,
+        attributor=attributor,
+        config=FAST,
+        clock=clock or ManualClock(),
+    )
+
+
+SIZES = {"ram": 8, "gpu0-vram": 10, "gpu1-vram": 11}
+USED = {"ram": 3, "gpu0-vram": 4, "gpu1-vram": 5}
+
+
+def assert_each_pool_credited(orch: Orchestrator, ids: Mapping[str, str]) -> None:
+    for pool, rid in ids.items():
+        entry = orch.ledger.reservation(rid)
+        assert entry.usage == USED[pool] * GIB
+        assert entry.debt == (SIZES[pool] - USED[pool]) * GIB
+        head = orch.ledger.pool_headroom(pool)
+        assert head.reservation_debt == entry.debt
+        assert head.reserved_in_use == USED[pool] * GIB
+
+
+class TestOneProcessInSeveralPools:
+    @pytest.mark.parametrize("later", [False, True])
+    def test_each_pool_is_credited_with_its_own_memory(
+        self, store: StateStore, later: bool
+    ) -> None:
+        orch = split_orch(split_probe(), store)
+
+        async def scenario() -> None:
+            ids: dict[str, str] = {}
+            for pool, gib in SIZES.items():
+                pid = None if later else 9
+                res = await orch.reserve(gib * GIB, "me", ttl_s=60.0, pool_id=pool, pid=pid)
+                ids[pool] = res.reservation.reservation_id
+                if later:
+                    await orch.attribute_reservation(ids[pool], "me", pid=9)
+            await orch.sweep()
+            assert_each_pool_credited(orch, ids)
+            for pool in SIZES:
+                with pytest.raises(ReservationInvalid, match="counted twice"):
+                    await orch.reserve(GIB, "you", ttl_s=60.0, pool_id=pool, pid=9)
+                with pytest.raises(ReservationInvalid, match="counted twice"):
+                    await orch.reserve(GIB, "you", ttl_s=60.0, pool_id=pool, cgroup=JOB)
+                other = await orch.reserve(GIB, "you", ttl_s=60.0, pool_id=pool)
+                with pytest.raises(ReservationInvalid, match="counted twice"):
+                    await orch.attribute_reservation(other.reservation.reservation_id, "you", pid=9)
+
+        run(scenario())
+
+    def test_cgroup_and_process_targets_in_different_pools(self, store: StateStore) -> None:
+        orch = split_orch(split_probe(), store)
+
+        async def scenario() -> None:
+            await orch.reserve(GIB, "me", ttl_s=60.0, pool_id="ram", cgroup=JOB)
+            await orch.reserve(GIB, "me", ttl_s=60.0, pool_id="gpu0-vram", cgroup=JOB)
+            await orch.reserve(GIB, "me", ttl_s=60.0, pool_id="gpu1-vram", pid=9)
+
+        run(scenario())
+
+    def test_the_holds_survive_a_restart(self, store: StateStore) -> None:
+        probe, clock = split_probe(), ManualClock()
+        orch = split_orch(probe, store, clock)
+
+        async def scenario() -> None:
+            ids = {}
+            for pool, gib in SIZES.items():
+                res = await orch.reserve(gib * GIB, "me", ttl_s=60.0, pool_id=pool, pid=9)
+                ids[pool] = res.reservation.reservation_id
+            sweeper, attributor = split_parts(probe)
+            again, report = await recover(
+                store=store,
+                topology=SPLIT,
+                driver=FakeDriver(boot_id=BOOT),
+                sweeper=sweeper,
+                cgroups=probe,
+                specs=[],
+                boot_id=BOOT,
+                attributor=attributor,
+                clock=clock,
+            )
+            assert set(report.restored_reservations) == set(ids.values())
+            await again.sweep()
+            assert_each_pool_credited(again, ids)
+            with pytest.raises(ReservationInvalid, match="counted twice"):
+                await again.reserve(GIB, "you", ttl_s=60.0, pool_id="ram", pid=9)
+
+        run(scenario())
+
+    def test_a_unified_pool_takes_one_claim_only(self, spark: SparkHost, store: StateStore) -> None:
+        r = rig(spark, store)
+        pid = spark.set(JOB, anon=GIB, gpu=GIB).pid
+
+        async def scenario() -> None:
+            await r.orch.reserve(GIB, "me", ttl_s=60.0, pid=pid)
+            with pytest.raises(ReservationInvalid, match="counted twice"):
+                await r.orch.reserve(GIB, "you", ttl_s=60.0, pid=pid)
+
+        run(scenario())
 
 
 def test_calibrate_takes_the_combined_peak(spark: SparkHost) -> None:

@@ -90,6 +90,9 @@ class MemInfo(StrictModel):
     file_cache: ByteCount | None = None
     """``Inactive(file)`` on Linux: file cache the kernel gives back first, already part
     of ``mem_available``. ``None`` elsewhere. For people only."""
+    commit_limit: ByteCount | None = None
+    """Windows: what may be committed at most (RAM plus page files). ``None`` elsewhere."""
+    commit_available: ByteCount | None = None
 
     @model_validator(mode="after")
     def _bounded(self) -> Self:
@@ -97,6 +100,10 @@ class MemInfo(StrictModel):
             raise ValueError("mem_available exceeds mem_total")
         if self.swap_free > self.swap_total:
             raise ValueError("swap_free exceeds swap_total")
+        if (self.commit_limit is None) != (self.commit_available is None):
+            raise ValueError("commit_limit and commit_available go together")
+        if (self.commit_available or 0) > (self.commit_limit or 0):
+            raise ValueError("commit_available exceeds commit_limit")
         return self
 
 
@@ -157,6 +164,9 @@ class GpuMemory(StrictModel):
     shared_memory: bool = False
     """Unified-memory GPU (e.g. NVIDIA GB10): no dedicated VRAM, it allocates from
     system memory. Its ``vram_*`` counters are then all zero by definition."""
+    integrated: bool = False
+    """A GPU built into the processor, whose "dedicated" memory is system RAM (Intel on
+    Windows). Detection makes no pool of it unless asked to; a configured one is served."""
     vram_total: ByteCount
     vram_used: ByteCount
     vram_reserved: ByteCount = 0

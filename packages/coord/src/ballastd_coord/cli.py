@@ -15,7 +15,16 @@ from dataclasses import asdict
 from importlib.resources import files
 from pathlib import Path
 
-from ballastd_coord import __version__, host, jobs, platforms, runner, settings, supervisor
+from ballastd_coord import (
+    __version__,
+    filelock,
+    host,
+    jobs,
+    platforms,
+    runner,
+    settings,
+    supervisor,
+)
 from ballastd_coord.config import (
     CLASSES,
     DEFAULT_TEXT,
@@ -33,8 +42,9 @@ from ballastd_coord.registry import Job, Registry
 from ballastd_coord.rules import human
 from ballastd_coord.supervisor import Refused, Submission
 
-__all__ = ["main"]
+__all__ = ["exit_status", "main"]
 
+_SUBMITTED = frozenset({"submit", "jobs", "wait", "output", "cancel"})
 _SKILLS = {
     "claude-code": ".claude/skills/bcoord/SKILL.md",
     "codex": ".codex/skills/bcoord/SKILL.md",
@@ -507,10 +517,20 @@ def _cancel(arguments: argparse.Namespace, config: Config, registry: Registry) -
     return 0
 
 
+def exit_status(code: int) -> int:
+    """Exit codes of Windows are unsigned and have 32 bits, but ``sys.exit`` takes a signed
+    number: the same bits as one."""
+    return code - 2**32 if 2**31 <= code < 2**32 else code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    return exit_status(_main(argv))
+
+
+def _main(argv: Sequence[str] | None) -> int:
     given = list(sys.argv[1:] if argv is None else argv)
-    if os.name != "posix":
-        runner.say("only Linux and macOS are supported yet")
+    if os.name not in ("posix", "nt"):
+        runner.say("only Linux, macOS and Windows are supported")
         return 2
     if given[:1] == ["_child"]:
         return runner.child(given[1:])
@@ -521,6 +541,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = parser.parse_args(given[:at])
     if arguments.action not in ("run", "submit") and at < len(given):
         parser.error(f"{arguments.action} takes no command")
+    if filelock.on_windows() and (
+        arguments.action in _SUBMITTED or getattr(arguments, "job", None) is not None
+    ):
+        runner.say("submitted jobs are not possible on Windows yet: use `bcoord run`")
+        return 2
     registry = Registry(state_directory())
     actions: dict[str, Callable[[], int]] = {
         "enable": lambda: _enable(arguments.skill),

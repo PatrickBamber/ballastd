@@ -25,6 +25,7 @@ from typing import Any, Protocol
 from pydantic import ValidationError
 
 from ballastd import __version__
+from ballastd.advancedsettings import AdvancedSettingsChange
 from ballastd.api.auth import Scope
 from ballastd.api.schemas import (
     AcquireRequest,
@@ -102,6 +103,8 @@ class Backend(Protocol):
     async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject: ...
     async def ownership(self) -> JsonObject: ...
     async def change_ownership(self, change: OwnershipChange) -> JsonObject: ...
+    async def advanced_settings(self) -> JsonObject: ...
+    async def change_advanced_settings(self, change: AdvancedSettingsChange) -> JsonObject: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +192,14 @@ async def _change_ownership(backend: Backend, args: OwnershipChange) -> JsonObje
 
 async def _change_auto_settings(backend: Backend, args: AutoSettingsChange) -> JsonObject:
     return await backend.change_auto_settings(args)
+
+
+async def _advanced_settings(backend: Backend, _: NoArguments) -> JsonObject:
+    return await backend.advanced_settings()
+
+
+async def _change_advanced_settings(backend: Backend, args: AdvancedSettingsChange) -> JsonObject:
+    return await backend.change_advanced_settings(args)
 
 
 TOOLS: tuple[Tool, ...] = (
@@ -339,6 +350,27 @@ TOOLS: tuple[Tool, ...] = (
         OwnershipChange,
         Scope.MUTATE,
         _change_ownership,
+        read_only=False,
+    ),
+    Tool(
+        "get_advanced_settings",
+        "Advanced settings",
+        "Whether admissions respect the commit limit (RAM plus page files, Windows) and how "
+        "much of it they leave free: value, allowed range, default, and where each value comes "
+        "from. Read-only.",
+        NoArguments,
+        Scope.READ,
+        _advanced_settings,
+    ),
+    Tool(
+        "set_advanced_settings",
+        "Change advanced settings",
+        "Change the advanced settings for everybody on this host; they stay after a restart. "
+        "Only when the user asked for it. Omit what should stay as it is; null returns a setting "
+        "to the configuration file or default.",
+        AdvancedSettingsChange,
+        Scope.MUTATE,
+        _change_advanced_settings,
         read_only=False,
     ),
 )

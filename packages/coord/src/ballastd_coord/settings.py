@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import tomllib
 from collections.abc import Iterator, Mapping
@@ -14,7 +14,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
 
-from ballastd_coord.config import DEFAULT_TEXT, ConfigError, parse
+from ballastd_coord import filelock
+from ballastd_coord.config import DEFAULT_TEXT, ConfigError, parse, state_directory
 
 __all__ = ["DEFAULTS", "KEYS", "literal", "locked", "replaced", "show", "values", "write"]
 
@@ -61,13 +62,33 @@ def locked(path: Path, *, create: bool = False) -> Iterator[None]:
     """One change of the file at a time. The lock is on its directory, so it leaves nothing.
 
     ``bcoord disable`` may remove the directory while others wait for the lock. They then
-    have the lock of a directory that is gone, and begin again."""
-    descriptor = _lock(path.parent, create=create)
+    have the lock of a directory that is gone, and begin again. Windows cannot lock a directory:
+    there the lock is on ``config.lock`` in the state directory, which stays."""
+    lock = _lock_file if filelock.on_windows() else _lock
+    descriptor = lock(path.parent, create=create)
     try:
         yield
     finally:
         if descriptor is not None:
             os.close(descriptor)
+
+
+def _lock_file(directory: Path, *, create: bool) -> int | None:
+    """Without a configuration directory and a state directory nothing is made, unless asked."""
+    state = state_directory()
+    if create:
+        directory.mkdir(parents=True, exist_ok=True)
+    elif not directory.is_dir() and not state.is_dir():
+        return None
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = filelock.open_flags(os.O_RDWR | os.O_CREAT)
+    descriptor = os.open(state / "config.lock", flags, 0o600)
+    try:
+        filelock.exclusive(descriptor)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
 
 
 def _lock(directory: Path, *, create: bool) -> int | None:
@@ -76,13 +97,15 @@ def _lock(directory: Path, *, create: bool) -> int | None:
         if create:
             directory.mkdir(parents=True, exist_ok=True)
         try:
-            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            descriptor = os.open(
+                directory, filelock.open_flags(os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            )
         except FileNotFoundError:
             if create:
                 continue
             return None
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            filelock.exclusive(descriptor)
             if os.path.samestat(os.fstat(descriptor), directory.stat()):
                 return descriptor
         except FileNotFoundError:
@@ -147,7 +170,9 @@ def write(path: Path, text: str) -> None:
     try:
         with os.fdopen(descriptor, "wb") as file:
             file.write(text.encode())
-            os.fchmod(file.fileno(), stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600)
+            if sys.platform != "win32":
+                mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
+                os.fchmod(file.fileno(), mode)
             file.flush()
             os.fsync(file.fileno())
         Path(name).replace(path)

@@ -229,6 +229,7 @@ MUTATING = [
     ("POST", "/optimise/plan", {}),
     ("POST", "/optimise/auto", {"mode": "balanced"}),
     ("POST", "/optimise/settings", {"cooldown_s": 60}),
+    ("POST", "/settings/advanced", {"commit_guard": True}),
     ("POST", "/optimise/apply", {"plan_id": "opt-x"}),
     ("POST", "/ownership", {"detect": True}),
     ("POST", "/placement", {"environment": "local", "workload": "small"}),

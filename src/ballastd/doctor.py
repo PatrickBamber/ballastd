@@ -95,6 +95,7 @@ def hardware_summary(report: HardwareReport) -> dict[str, Any]:
                 "index": g.index,
                 "name": g.name,
                 "shared_memory": g.shared_memory,
+                "integrated": g.integrated,
                 "pci_bus_id": g.pci_bus_id,
                 "vram_total_bytes": g.vram_total,
                 "vram_used_bytes": g.vram_used,
@@ -106,10 +107,13 @@ def hardware_summary(report: HardwareReport) -> dict[str, Any]:
     }
 
 
-def describe_gpu(gpu: GpuMemory) -> str:
+def describe_gpu(gpu: GpuMemory, *, pooled: bool = False) -> str:
+    """``pooled``: the topology has a pool for it, which an integrated GPU only has on request."""
     label = f"{gpu.selector} {gpu.name}" if gpu.name else gpu.selector
     if gpu.shared_memory:
         return f"{label} (shared system memory)"
+    if gpu.integrated and not pooled:
+        return f"{label} (integrated, uses system RAM, no pool)"
     return f"{label} ({gpu.vram_total / _GIB:.1f}GiB VRAM)"
 
 

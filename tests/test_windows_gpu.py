@@ -77,6 +77,7 @@ def probe(
         counters=PdhCounters(lambda _: pdh.library()),
         nvidia=fallback,
         nvidia_processes=fallback,
+        nvidia_driver=lambda: None,
     )
 
 

@@ -22,3 +22,5 @@ First version, 0.1.0, not released yet.
 - When a submitted job ends, `--wake` sends a message to the agent's thread, `--notify` runs a command and `--webhook` calls an address on this computer.
 - Jobs know the agent thread they run for, and pass it on to ballastd with the memory they reserve.
 - `bcoord disable` also removes its configuration directory if that is empty.
+- Windows: a `batch` job runs below normal priority, and `--mem` also respects the commit limit. `--cpus` is not possible there.
+- With a ballastd that enforces the commit limit, `--mem` waits until the job fits under it too.
