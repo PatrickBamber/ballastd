@@ -78,6 +78,7 @@ bcoord cancel ID                             # asks it to end, and forces it aft
 **What happens if**
 
 - *the shell, the turn or the app of the agent ends:* the job goes on. With systemd it is also outside the service that started it. It does not survive a restart of the computer.
+- *the command ends but leaves processes in the background:* those in its process group are asked to end, and forced after `jobs.grace_s`. `jobs.end_leftovers = false` leaves them alone. A process that made a session of its own is not found.
 - *the supervisor of the job is killed:* a second process ends the job, gives its memory back, records `lost` and still tells you.
 - *both are killed at the same moment:* the command goes on and gives its memory back when it ends. The next
   `bcoord` command that looks at the jobs records `lost` and asks what is left to end. Nobody is told in this case.
@@ -170,6 +171,7 @@ output = "8M"
 shown = "64K"
 wait_s = 60
 grace_s = 10
+end_leftovers = true
 thread_env = "T3CODE_THREAD_ID"
 wake = false
 wake_command = "t3 thread send {thread} {message}"

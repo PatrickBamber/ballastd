@@ -13,7 +13,9 @@ import json
 import os
 import shlex
 import signal
+import socket
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -138,13 +140,27 @@ def _post(url: str, record: Record, timeout_s: float, *, remote: bool) -> str | 
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     headers = {"Content-Type": "application/json", "Host": parts.netloc}
     connection = kind(host, parts.port, timeout=timeout_s)
+    late = threading.Event()
+
+    def give_up() -> None:
+        late.set()
+        if connection.sock is not None:
+            with suppress(OSError):
+                connection.sock.shutdown(socket.SHUT_RDWR)
+
+    timer = threading.Timer(timeout_s, give_up)
+    timer.daemon = True
+    timer.start()
     try:
         connection.request("POST", path, json.dumps(record.shown()).encode(), headers)
         status = connection.getresponse().status
     except (OSError, http.client.HTTPException) as exc:
         return f"no answer ({type(exc).__name__})"
     finally:
+        timer.cancel()
         connection.close()
+    if late.is_set():
+        return f"took longer than {timeout_s:g} s"
     if 300 <= status < 400:
         return f"HTTP {status}: a redirect is not followed"
     return None if 200 <= status < 300 else f"HTTP {status}"
