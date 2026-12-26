@@ -94,6 +94,7 @@ class Session:
     reader: BallastClient = field(compare=False)
     actor: BallastClient = field(compare=False)
     dashboard: str | None
+    read_timeout: float = field(default=READ_TIMEOUT_S, compare=False)
 
     def snapshot(self) -> Snapshot:
         try:
@@ -110,16 +111,16 @@ class Session:
             return Snapshot.offline(Offline("The answer did not come from a known ballastd"))
 
     def _snapshot(self) -> Snapshot:
-        self.reader.without_token().call("GET", "/health", timeout=READ_TIMEOUT_S)
+        self.reader.without_token().call("GET", "/health", timeout=self.read_timeout)
         status = Status.model_validate(self._read("/status"))
-        ready = self.reader.request("GET", "/ready", timeout=READ_TIMEOUT_S)
+        ready = self.reader.request("GET", "/ready", timeout=self.read_timeout)
         if ready.status not in (200, 503):
             raise ApiError(ready)
         profiles = _PROFILES.validate_python(self._read("/profiles"))
         return Snapshot.judge(status, Readiness.model_validate(ready.data), profiles)
 
     def _read(self, path: str) -> Any:
-        return self.reader.call("GET", path, timeout=READ_TIMEOUT_S)
+        return self.reader.call("GET", path, timeout=self.read_timeout)
 
     def begin_sign_in(self) -> SignIn | None:
         """``None`` if there is no token to sign in with, or the daemon knows no such thing."""
@@ -191,19 +192,27 @@ def connect(
     token: str | None,
     timeout: float,
     warn: Callable[[str], None],
+    read_timeout: float = READ_TIMEOUT_S,
 ) -> Session:
     """Resolve endpoint and tokens as the CLI does; ``ValueError`` if they cannot be used."""
     read = resolve_connection("read", url=url, uds=uds, token=token, warn=warn)
     mutate = resolve_connection("mutate", url=url, uds=uds, token=token, warn=warn)
     if (read.url, read.uds) != (mutate.url, mutate.uds):
         raise ValueError("the configuration changed while it was read")
-    return session_for(read, mutate, timeout=timeout)
+    return session_for(read, mutate, timeout=timeout, read_timeout=read_timeout)
 
 
-def session_for(read: Connection, mutate: Connection, *, timeout: float) -> Session:
+def session_for(
+    read: Connection,
+    mutate: Connection,
+    *,
+    timeout: float,
+    read_timeout: float = READ_TIMEOUT_S,
+) -> Session:
     return Session(
         connections=(read, mutate),
         reader=BallastClient(read.url, uds=read.uds, token=read.token, timeout=timeout),
         actor=BallastClient(mutate.url, uds=mutate.uds, token=mutate.token, timeout=timeout),
         dashboard=dashboard_url(read),
+        read_timeout=read_timeout,
     )

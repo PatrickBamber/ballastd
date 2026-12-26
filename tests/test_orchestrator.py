@@ -506,8 +506,10 @@ def test_readiness_exception_and_early_exit(store: StateStore) -> None:
             return False
         raise RuntimeError("probe crashed")
 
-    patient = {"startup_timeout_s": 10.0}
-    specs = [spec("raises", {"host": GIB}, **patient), spec("dies", {"host": GIB}, **patient)]
+    specs = [
+        spec("raises", {"host": GIB}, startup_timeout_s=3.0),
+        spec("dies", {"host": GIB}, startup_timeout_s=10.0),
+    ]
     orch = make_orchestrator(host, store, specs, readiness=boom)
 
     async def scenario() -> None:
