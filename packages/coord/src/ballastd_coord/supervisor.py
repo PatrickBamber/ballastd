@@ -145,7 +145,8 @@ def _launch(store: Jobs, record: Record, asked: Submission, config: Config) -> s
 
 
 class _Ending:
-    """Ends a job step by step: asks the command, then forces it, then all that is left."""
+    """Ends a job step by step: asks the command, then forces it, then all that is left. If the
+    command has ended already, what is around it has the whole time to give the memory back."""
 
     def __init__(self, directory: Path, runner: int, grace_s: float) -> None:
         self._directory = directory
@@ -170,10 +171,11 @@ class _Ending:
         self._next = now + min(1.0, max(_TICK_S, self._grace_s / 4))
         command = jobs.command_pid(self._directory)
         passed = now - self._began
-        if passed <= self._grace_s and command and not jobs.began(command):
+        longest = 2 * self._grace_s + 5
+        if passed <= longest and command and not jobs.began(command):
             return
         self.reached = True
-        if passed > 2 * self._grace_s + 5:
+        if passed > longest:
             jobs.end(self._runner, command, signal.SIGKILL, spare=False)
         elif passed > self._grace_s:
             jobs.end(self._runner, command, signal.SIGKILL)

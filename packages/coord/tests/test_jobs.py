@@ -26,6 +26,9 @@ from ballastd_coord.jobs import Jobs, Output, Record
 
 BCOORD = [sys.executable, "-m", "ballastd_coord"]
 THREAD = "mcp:launch:0a1b%3A2c"
+POOLS = json.dumps(
+    {"pools": [{"pool": "u", "kind": "unified", "headroom_bytes": 99999999999, "floor_bytes": 0}]}
+)
 
 
 class Home:
@@ -253,6 +256,22 @@ def test_a_cancel_after_the_command_ended_does_not_undo_it(
     early = supervisor._Ending(tmp_path, 5, 30)
     early.step()
     assert (early.reached, sent) == (True, [1])
+
+
+def test_a_cancel_leaves_time_to_give_the_memory_back(home: Home, tmp_path: Path) -> None:
+    home.script(
+        "ballast",
+        f"""if [ "$1" = status ]; then echo '{POOLS}'; exit 0; fi\n"""
+        'while [ "$1" != -- ]; do shift; done; shift; "$@"; code=$?\n'
+        f': > "{tmp_path}/ended"; sleep 1.5; : > "{tmp_path}/released"; exit $code',
+    )
+    home.run("config", "set", "jobs.grace_s", "0.2")
+    job = home.submit("--mem", "1G", "--", "true")
+    until((tmp_path / "ended").exists)
+    home.run("cancel", job)
+    found = home.finished(job)
+    assert (found["state"], found["exit_code"]) == ("succeeded", 0)
+    assert (tmp_path / "released").exists()
 
 
 def test_a_cancelled_job_never_looks_like_a_success(home: Home, tmp_path: Path) -> None:
@@ -556,10 +575,9 @@ def test_a_webhook_on_localhost_may_listen_on_ipv6_only(
 
 def test_the_memory_is_given_back_when_a_job_is_cancelled(home: Home, tmp_path: Path) -> None:
     log, pid = tmp_path / "log", tmp_path / "pid"
-    pools = '{"pools": [{"pool": "u", "kind": "unified", "headroom_bytes": 99999999999, '
     home.script(
         "ballast",
-        f"""if [ "$1" = status ]; then echo '{pools}"floor_bytes": 0}}]}}'; exit 0; fi
+        f"""if [ "$1" = status ]; then echo '{POOLS}'; exit 0; fi
 held="thread=$BALLAST_OWNER_THREAD job=$BCOORD_ASYNC_JOB"
 echo "held $held program=$BALLAST_OWNER_COMMAND" >> "{log}"
 while [ "$1" != -- ]; do shift; done; shift

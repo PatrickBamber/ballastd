@@ -321,7 +321,7 @@ def test_every_module_imports_without_fcntl() -> None:
     ]
     code = (
         "import sys, types, importlib, argparse, ctypes, dataclasses, json, pathlib, shutil\n"
-        "import signal, subprocess, tempfile, tomllib, uuid, importlib.resources\n"
+        "import signal, ssl, subprocess, tempfile, tomllib, uuid, importlib.resources\n"
         "sys.modules['fcntl'] = None\n"
         "sys.modules.setdefault('msvcrt', types.ModuleType('msvcrt'))\n"
         "sys.platform = 'win32'\n"
