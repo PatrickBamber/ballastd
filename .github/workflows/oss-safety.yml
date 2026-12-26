@@ -20,4 +20,46 @@ jobs:
       - name: Check tracked files, licences and commit identities
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: python3 scripts/check_hygiene.py --base "$BASE"
+        shell: bash
+        run: |
+          set -euo pipefail
+          scanner=scripts/check_hygiene.py
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            entry=$(git ls-tree "$BASE" -- "$scanner")
+            if [[ -n "$entry" ]]; then
+              git show "$BASE:$scanner" > "$RUNNER_TEMP/base-hygiene.py"
+              scanner="$RUNNER_TEMP/base-hygiene.py"
+            else
+              echo "Base has no hygiene scanner. Using the PR scanner."
+            fi
+          fi
+          if [[ "$scanner" == scripts/check_hygiene.py ]]; then
+            python -I "$scanner" --base "$BASE"
+          elif python -I "$scanner" --help | grep -q -- --root; then
+            python -I "$scanner" --root "$PWD" --base "$BASE"
+          else
+            echo "Base scanner predates --root. Running its repository scan and checking identities."
+            git ls-files --error-unmatch LICENSE NOTICE
+            test ! -L LICENSE && test ! -L NOTICE || exit 1
+            echo "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30  LICENSE" | sha256sum -c
+            grep -q '[^[:space:]]' NOTICE
+            git log --format='%H%x00%ae%x00%ce' "$BASE..HEAD" > "$RUNNER_TEMP/identities"
+            python -I - "$scanner" "$RUNNER_TEMP/identities" <<'PY'
+          import re
+          import runpy
+          import sys
+          from pathlib import Path
+
+          findings = runpy.run_path(sys.argv[1])["scan_repo"](Path.cwd())
+          for finding in findings:
+              print(finding.format())
+          failed = bool(findings)
+          for row in Path(sys.argv[2]).read_bytes().splitlines():
+              commit, author, committer = row.split(b"\0")
+              for role, email in (("author", author), ("committer", committer)):
+                  if not re.fullmatch(rb"noreply@github[.]com|(?:[0-9]+[+])?[a-z0-9-]+(?:\[bot\])?@users[.]noreply[.]github[.]com", email, re.I):
+                      print(f"{commit.decode()}: [{role}_email] expected GitHub noreply")
+                      failed = True
+          sys.exit(int(failed))
+          PY
+          fi
