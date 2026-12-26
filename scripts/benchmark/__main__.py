@@ -37,6 +37,13 @@ SUITES = [
 ]
 
 
+def positive(text: str) -> float:
+    found = float(text)
+    if not found > 0:
+        raise argparse.ArgumentTypeError("must be more than 0")
+    return found
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="benchmark", description=__doc__)
     parser.add_argument("suite", choices=SUITES)
@@ -48,6 +55,11 @@ def main() -> None:
         "--profile",
         action="append",
         help="journal: a profile to include, repeatable",
+    )
+    parser.add_argument(
+        "--hours",
+        type=positive,
+        help="shadow: only the records of this many hours after the first one",
     )
     args = parser.parse_args()
     args.out = outside(args.out)
@@ -68,7 +80,7 @@ def main() -> None:
     elif args.suite == "protect":
         protect.main(args.out, quick=args.quick)
     elif args.suite == "shadow":
-        shadow_replay.main(args.out)
+        shadow_replay.main(args.out, args.hours)
     elif args.suite == "trial":
         trial.main(args.out, quick=args.quick)
     elif args.suite == "standin":
