@@ -25,6 +25,7 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 from ballastd_coord.config import ConfigError
+from ballastd_coord.harness import filled
 from ballastd_coord.jobs import Record
 
 __all__ = ["Notifier", "Plan", "check_webhook", "message", "words"]
@@ -37,7 +38,7 @@ class Plan:
     """Whom to tell. Kept in the memory of the supervisor only."""
 
     wake: tuple[str, ...] = ()
-    """The command that wakes a thread, with ``{thread}``, ``{message}`` and ``{id}`` in it."""
+    """The command that wakes a thread, from :meth:`ballastd_coord.harness.Waker.wake`."""
     command: tuple[str, ...] = ()
     webhook: str = ""
     webhook_remote: bool = False
@@ -210,9 +211,9 @@ class Notifier:
 
     def _ways(self, record: Record) -> Mapping[str, Callable[[], str | None]]:
         plan, found = self._plan, {}
-        if plan.wake and record.thread:
+        if plan.wake:
             places = {"thread": record.thread, "message": message(record), "id": record.id}
-            argv = [places.get(part[1:-1], part) if part[:1] == "{" else part for part in plan.wake]
+            argv = filled(plan.wake, places)
             found["wake"] = lambda: _run(argv, record, plan.timeout_s)
         if plan.command:
             found["command"] = lambda: _run(plan.command, record, plan.timeout_s)

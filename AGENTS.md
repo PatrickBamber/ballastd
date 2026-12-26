@@ -98,7 +98,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `transientscope.py` | `systemd-run --user --scope` for `ballast reserve -- CMD` |
 | `readiness.py` | `[workloads.readiness]` probes (loopback HTTP GET / TCP connect, validated at load); STARTING -> RUNNING only once it passes |
 | `__init__.py` | `__version__`, the only place the version is set (`pyproject.toml` reads it; `X.Y.Z.devN` between releases; the plugin manifests must equal it, as `X.Y.Z-dev.N`) |
-| `../../packages/coord` | `ballastd-coord` (`bcoord`): a separate, optional package with its own version, tests and `scripts/smoke.sh`; neither imports the other. `jobs.py` (records of submitted jobs), `supervisor.py` (one process and a watchdog for each), `notify.py`. Why: `docs/decisions/0011-coord-add-on.md` |
+| `../../packages/coord` | `ballastd-coord` (`bcoord`): a separate, optional package with its own version, tests and `scripts/smoke.sh`; neither imports the other. `jobs.py` (records of submitted jobs), `supervisor.py` (one process and a watchdog for each), `notify.py`, `harness.py` (which thread, and which command wakes it), `mcp.py` (`bcoord mcp`, stdio). Why: `docs/decisions/0011-coord-add-on.md`, `0014-harness-adapters.md` |
 | `audit.py` | `ballastd.audit` INFO decision log: one `event=... key=value` line per admission/eviction/lease/reservation/workload transition/drain |
 | `clientconf.py` | Client endpoint/token resolution: flags → `BALLAST_*` env → role token env → `~/.config/ballastd/ballastd.{toml,env}` → default |
 
@@ -143,6 +143,8 @@ All must pass with zero warnings before committing. Verification runbook:
 - A refused target leaves the reservation held in full, with the reason (`Orchestrator.attribution_problem`).
 - `bcoord` never stores the arguments, environment, hooks or webhook address of a submitted job, and never starts a job again. Whoever ends one
   spares `bcoord run` and `ballast reserve` around the command (`jobs.targets`), so the memory is given back.
+- `bcoord` assumes no harness: an unknown or unusable `jobs.harness` or wake command means polling, never a failed job; `bcoord mcp`
+  has `submit_job` only with `--allow-submit`.
 - Commit limit (Windows; `None` elsewhere): VRAM is charged against RAM + page file too. While it is enforced, every gate and
   plan also needs `available - all workload debt - all reservation debt >= floor + the whole charge` over all pools. It is no
   pool, has no release credit, and can only refuse more. It comes from `K32GetPerformanceInfo`: the figures of

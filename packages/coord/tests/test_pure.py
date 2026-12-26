@@ -12,8 +12,16 @@ from typing import Any, cast
 
 import pytest
 
-from ballastd_coord import rules, runner, settings
-from ballastd_coord.config import DEFAULT_TEXT, Config, ConfigError, load, parse, size
+from ballastd_coord import harness, mcp, rules, runner, settings
+from ballastd_coord.config import (
+    DEFAULT_TEXT,
+    Config,
+    ConfigError,
+    JobSettings,
+    load,
+    parse,
+    size,
+)
 from ballastd_coord.host import parse_family
 from ballastd_coord.platforms import (
     FallbackNice,
@@ -26,6 +34,7 @@ from ballastd_coord.platforms import (
 )
 from ballastd_coord.registry import Job
 from ballastd_coord.runner import ram_pool
+from conftest import OLD_JOBS
 
 GIB = 2**30
 STOP: int = getattr(signal, "SIGSTOP", 0)
@@ -409,3 +418,175 @@ def test_a_file_is_written_whole_or_not_at_all(
         settings.write(link, "newer")
     assert real.read_text() == "new"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["config.toml", "real.toml"]
+
+
+def found_programs(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    monkeypatch.setattr(harness.shutil, "which", lambda name: name if name in names else None)
+
+
+def test_the_default_harness_uses_the_command_of_the_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found_programs(monkeypatch, "agent")
+    settings_ = JobSettings(wake_command="agent send {thread} {message}", thread_env=("MINE",))
+    made = harness.resolve(settings_)
+    assert (made.name, made.problem) == ("command", "")
+    assert made.identity.thread({"MINE": "t1", "T3CODE_THREAD_ID": "t2"}) == "t1"
+    assert made.waker.wake("t1") == harness.Wake(("agent", "send", "{thread}", "{message}"))
+
+
+def test_the_harness_none_wakes_nobody_whatever_the_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found_programs(monkeypatch, "agent")
+    made = harness.resolve(JobSettings(harness="none", wake_command="agent {thread}"))
+    assert (made.name, made.problem) == ("none", "")
+    assert made.identity.thread({"BALLAST_OWNER_THREAD": "t1"}) == "t1"
+    assert made.waker.wake("t1") == harness.Wake(problem="jobs.harness is none")
+
+
+def test_the_t3_code_preset_reads_its_variable_first_and_ignores_the_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found_programs(monkeypatch, "t3", "agent")
+    made = harness.resolve(JobSettings(harness="t3-code", wake_command="agent {thread}"))
+    both = {"BALLAST_OWNER_THREAD": "neutral", "T3CODE_THREAD_ID": "t3"}
+    assert made.identity.thread(both) == "t3"
+    assert made.identity.thread({"BALLAST_OWNER_THREAD": "neutral"}) == "neutral"
+    assert made.waker.wake("t3").argv == ("t3", "thread", "send", "{thread}", "{message}")
+
+
+def test_a_harness_that_is_not_known_wakes_nobody_and_says_so() -> None:
+    made = harness.resolve(JobSettings(harness="other", wake_command="agent {thread}"))
+    assert "not known: other" in made.problem
+    assert made.identity.thread({"BALLAST_OWNER_THREAD": "t1"}) == "t1"
+    assert made.waker.wake("t1") == harness.Wake(problem=made.problem)
+
+
+def test_the_first_variable_that_holds_an_identifier_names_the_thread() -> None:
+    identity = harness.EnvironmentIdentity(("A", "B", "C"))
+    assert identity.thread({"B": "two", "C": "three"}) == "two"
+    for wrong in ("", "has space", "x" * 513, "line\nbreak"):
+        assert identity.thread({"A": wrong, "C": "three"}) == "three"
+    assert identity.thread({"D": "four"}) == ""
+
+
+@pytest.mark.parametrize(
+    ("template", "thread", "problem"),
+    [
+        ("", "t1", "no harness is set up"),
+        ('agent "open', "t1", "cannot be read"),
+        ("{thread} send", "t1", "begin with the name of a program"),
+        ("agent-{id} send", "t1", "begin with the name of a program"),
+        ("agent --to={thread}", "", "thread is not known"),
+        ("missing {thread}", "t1", "was not found: missing"),
+    ],
+)
+def test_a_command_that_cannot_wake_says_why(
+    monkeypatch: pytest.MonkeyPatch, template: str, thread: str, problem: str
+) -> None:
+    found_programs(monkeypatch, "agent")
+    wake = harness.CommandWaker(template).wake(thread)
+    assert wake.argv == ()
+    assert problem in wake.problem
+
+
+def test_places_are_filled_once_and_not_inside_what_was_filled_in() -> None:
+    places = {"thread": "{message}", "message": "{id} {thread}", "id": "7"}
+    argv = ("p", "--to={thread}", "{message}", "{id}{id}", "{other}", "{}")
+    filled = harness.filled(argv, places)
+    assert filled == ["p", "--to={message}", "{id} {thread}", "77", "{other}", "{}"]
+
+
+@pytest.mark.parametrize("name", ["", "T3-Code", "-x", "a b", "a_b", "x" * 65])
+def test_a_harness_name_of_the_wrong_form_is_refused(name: str) -> None:
+    with pytest.raises(ConfigError, match="harness"):
+        parse(f'[jobs]\nharness = "{name}"\n')
+
+
+def test_the_settings_of_an_earlier_build_keep_their_meaning() -> None:
+    found = parse(OLD_JOBS).jobs
+    assert found.harness == "command"
+    assert found.thread_env == ("T3CODE_THREAD_ID",)
+    assert found.wake_command == "t3 thread send {thread} {message}"
+    assert not found.wake
+    new = parse(DEFAULT_TEXT).jobs
+    assert (new.harness, new.thread_env, new.wake_command) == (
+        "command",
+        ("BALLAST_OWNER_THREAD",),
+        "",
+    )
+
+
+def asked(server: mcp.Server, method: str, params: object = None) -> dict[str, Any]:
+    reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    assert reply is not None
+    assert reply["id"] == 1
+    return reply
+
+
+@pytest.fixture
+def no_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*arguments: object, **more: object) -> None:
+        raise AssertionError("a process was started")
+
+    monkeypatch.setattr(mcp.subprocess, "run", refuse)
+
+
+@pytest.mark.usefixtures("no_process")
+def test_the_mcp_server_answers_what_needs_no_tool() -> None:
+    server = mcp.Server()
+    for version in mcp.PROTOCOL_VERSIONS:
+        result = asked(server, "initialize", {"protocolVersion": version})["result"]
+        assert result["protocolVersion"] == version
+    unknown = asked(server, "initialize", {"protocolVersion": "1999-01-01"})["result"]
+    assert unknown["protocolVersion"] == mcp.PROTOCOL_VERSIONS[0]
+    assert asked(server, "ping")["result"] == {}
+    assert server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    assert server.handle({"jsonrpc": "2.0", "id": 1, "result": {}}) is None
+    assert asked(server, "no/such")["error"]["code"] == -32601
+    assert asked(server, "ping", [1])["error"]["code"] == -32602
+    for wrong in ([], {"id": 1, "method": "ping"}, {"jsonrpc": "2.0", "id": True, "method": "x"}):
+        reply = server.handle(wrong)
+        assert reply is not None
+        assert reply["error"]["code"] == -32600
+
+
+@pytest.mark.usefixtures("no_process")
+def test_the_mcp_server_offers_submit_only_if_allowed() -> None:
+    for allowed in (False, True):
+        server = mcp.Server(allow_submit=allowed)
+        tools = asked(server, "tools/list")["result"]["tools"]
+        assert ("submit_job" in {tool["name"] for tool in tools}) is allowed
+        assert all(tool["inputSchema"]["additionalProperties"] is False for tool in tools)
+    reply = asked(mcp.Server(), "tools/call", {"name": "submit_job", "arguments": {}})
+    assert reply["error"]["code"] == -32602
+
+
+@pytest.mark.usefixtures("no_process")
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("get_status", {"extra": 1}),
+        ("get_job", {}),
+        ("get_job", {"job_id": "--force"}),
+        ("list_jobs", {"thread": "--mine x"}),
+        ("list_jobs", {"thread": "-x"}),
+        ("wait_job", {"job_id": "0" * 32, "timeout_s": 301}),
+        ("wait_job", {"job_id": "0" * 32, "timeout_s": True}),
+        ("get_output", {"job_id": "0" * 32, "max_bytes": 1.5}),
+        ("submit_job", {"command": "true"}),
+        ("submit_job", {"command": []}),
+        ("submit_job", {"command": ["a\0b"]}),
+        ("submit_job", {"command": ["true"], "class": "urgent"}),
+        ("submit_job", {"command": ["true"], "wake": "yes"}),
+        ("submit_job", {"command": ["true"], "cwd": "relative"}),
+    ],
+)
+def test_the_mcp_server_refuses_wrong_arguments_before_anything_starts(
+    tool: str, arguments: dict[str, Any]
+) -> None:
+    params = {"name": tool, "arguments": arguments}
+    result = asked(mcp.Server(allow_submit=True), "tools/call", params)["result"]
+    assert result["isError"] is True
+    assert result["structuredContent"]["error"]
