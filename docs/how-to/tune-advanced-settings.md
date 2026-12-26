@@ -19,7 +19,7 @@ For the complete list of setting names, types, defaults, and ranges, see the
 ## 1. Tune Auto Optimise (`[auto_optimise]`)
 
 Controls when Auto Optimise triggers, how long it pauses between stops, how long manual
-Optimise plans stay valid, and how long to wait for a model server's metrics response.
+Optimise plans stay valid, what counts as idle, and how model servers are asked.
 
 > **Note:** Whether Auto Optimise is *enabled* (`off`, `balanced`, `aggressive`) is an
 > operational mode, not a saved setting. It always starts `off` after a daemon restart and is
@@ -38,6 +38,13 @@ ballast auto show
 ballast auto set balanced_room_percent=15 cooldown_s=90 stops_per_pass=2
 ballast auto reset cooldown_s
 ballast auto reset --all
+```
+
+To see what Auto Optimise would stop before you turn it on, use shadow mode. It stops nothing:
+
+```sh
+ballast auto set shadow=on
+ballast auto shadow
 ```
 
 To change the active mode until the next daemon restart:

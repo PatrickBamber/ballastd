@@ -30,7 +30,14 @@ import {
   workloadCards,
 } from "./visual.js";
 import { coverageText, identityLines, ownershipPanel } from "./ownership.js";
-import { pending as pendingTuning, position, problemOf, tuningView, valueAt } from "./tuning.js";
+import {
+  pending as pendingTuning,
+  position,
+  problemOf,
+  same,
+  tuningView,
+  valueAt,
+} from "./tuning.js";
 
 const TOKEN_KEY = "ballastd.token";
 const SIGNED_IN_KEY = "ballastd.signed-in";
@@ -738,7 +745,7 @@ const fit = (area) => {
   }
 };
 
-const tuning = { session: null, found: null, draft: {} };
+const tuning = { session: null, found: null, draft: {}, shadow: null };
 const owners = { session: null, panel: null };
 
 function lockedText(saving) {
@@ -764,7 +771,7 @@ function renderOwnership(status) {
 function renderTuning(offered) {
   $("auto-advanced").hidden = !offered;
   if (tuning.session !== state.session) {
-    Object.assign(tuning, { session: state.session, found: null, draft: {} });
+    Object.assign(tuning, { session: state.session, found: null, draft: {}, shadow: null });
     $("auto-advanced").open = false;
   }
   if (!offered) return;
@@ -774,7 +781,7 @@ function renderTuning(offered) {
     .map((pool) => (100 * pool.admissible_bytes) / pool.capacity_bytes);
   const saving = state.pending.has("tuning");
   const locked = readOnly() || unavailable() || saving;
-  const view = { locked, lockedText: lockedText(saving), rooms };
+  const view = { locked, lockedText: lockedText(saving), rooms, shadow: tuning.shadow };
   patch($("auto-tuning"), tuningView(found, draft, view));
   fit($("auto-tuning"));
   const changed = found?.settings.filter(({ source }) => source === "saved").length ?? 0;
@@ -786,7 +793,9 @@ function fillTuning() {
   const settings = tuning.found?.settings ?? [];
   for (const input of $("auto-tuning").querySelectorAll("[data-tune]")) {
     const setting = settings.find(({ name }) => name === input.dataset.tune);
-    input.value = tuning.draft[setting.name] ?? String(setting.value);
+    const text = tuning.draft[setting.name] ?? String(setting.value);
+    if (setting.unit === "switch") input.checked = text === "true";
+    else input.value = text;
   }
   for (const input of $("auto-tuning").querySelectorAll("[data-slide]")) {
     const setting = settings.find(({ name }) => name === input.dataset.slide);
@@ -799,6 +808,21 @@ function takeTuning(found) {
   tuning.draft = {};
   renderTuning(true);
   fillTuning();
+  refreshShadow();
+}
+
+async function refreshShadow() {
+  const asked = tuning.found;
+  const on = asked?.settings.some(({ name, value }) => name === "shadow" && value);
+  if (!on) tuning.shadow = null;
+  if (!on || !$("auto-advanced").open) return;
+  const { session } = state;
+  const found = await openSession()("GET", "optimise/shadow", undefined, {
+    environment: "local",
+  }).catch(() => null);
+  if (session !== state.session || asked !== tuning.found || !found || !state.data) return;
+  tuning.shadow = found;
+  render();
 }
 
 function renderMachines() {
@@ -1090,6 +1114,7 @@ async function refresh() {
     }
     const api = openSession();
     refreshActivity(api);
+    refreshShadow();
     for (const { id } of environments) {
       if (id !== state.selected && ($("about").open || offerWaits(id))) {
         sample(openSession(), id, issued);
@@ -1966,10 +1991,13 @@ $("auto-tuning").addEventListener("input", ({ target }) => {
   const setting = tuning.found?.settings.find((each) => each.name === name);
   if (!setting) return;
   const slid = target.dataset.slide != null;
-  const next = slid ? String(valueAt(setting, target.value)) : target.value;
-  if (!problemOf(setting, next) && Number(next) === setting.value) delete tuning.draft[name];
+  const turned = setting.unit === "switch";
+  const typed = turned ? String(target.checked) : target.value;
+  const next = slid ? String(valueAt(setting, target.value)) : typed;
+  if (same(setting, next)) delete tuning.draft[name];
   else tuning.draft[name] = next;
   renderTuning(true);
+  if (turned) return;
   const other = slid ? "data-tune" : "data-slide";
   const twin = $("auto-tuning").querySelector(`[${other}=${name}]`);
   if (slid) twin.value = next;

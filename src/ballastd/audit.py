@@ -67,6 +67,7 @@ AuditEvent = Literal[
     "drain.end",
     "optimise.reclaim",
     "optimise.settings",
+    "optimise.shadow",
     "ownership.settings",
     "settings.advanced",
 ]

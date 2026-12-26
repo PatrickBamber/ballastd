@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
-from benchmark import adaptive_report
+from benchmark import adaptive_report, protect_report, trial_report
 from benchmark.common import GIB, MIB, REPO, percentile, read_csv, write_json
 
 Json = dict[str, Any]
@@ -19,6 +19,7 @@ Rows = list[dict[str, str]]
 START = "<!-- results: written by `python -m benchmark report`, do not edit -->"
 END = "<!-- end of results -->"
 REPORTS = REPO / "docs" / "benchmarks"
+STOPS_SHOWN = 40
 OPERATORS = {"<=": operator.le, ">=": operator.ge}
 
 
@@ -398,6 +399,14 @@ def summarise(run: Path) -> Json:
         found["speed"] = speed(read_csv(raw / "speed.csv"), read_csv(raw / "speed_memory.csv"))
     if (raw / "adaptive.csv").exists():
         found["adaptive"] = adaptive_report.summarise(raw)
+    if (raw / "protect.csv").exists():
+        found["protect"] = protect_report.summarise(raw)
+    if (raw / "trial_requests.csv").exists():
+        found["trial"] = trial_report.summarise(raw)
+    if (raw / "standin_requests.csv").exists():
+        found["standin"] = trial_report.summarise(raw, "standin")
+    if (raw / "shadow.json").exists():
+        found["shadow"] = json.loads((raw / "shadow.json").read_text())
     return found
 
 
@@ -438,6 +447,59 @@ def _flat(name: str, data: Json) -> list[str]:
     return ([] if lines == [f"### {name}", ""] else lines) + deeper
 
 
+STOP_COLUMNS = {
+    "time": "Time (UTC)",
+    "workload": "Workload",
+    "pool": "Pool",
+    "room_gib": "Room GiB",
+    "recorded_room_gib": "Recorded room GiB",
+    "available_gib": "Available GiB",
+    "wanted_gib": "Wanted GiB",
+    "frees_gib": "Frees GiB",
+    "low_s": "Low for s",
+    "idle_min": "Idle min",
+    "used_again_min": "Used again after min",
+    "used_again_within_5_min": "In 5 min",
+    "used_again_within_15_min": "In 15 min",
+    "used_again_within_60_min": "In 60 min",
+    "watched_after_min": "Watched after min",
+}
+
+
+def _cell(key: str, value: object) -> object:
+    if key.startswith("used_again_within"):
+        return "not judged" if value is None else "yes" if value else "no"
+    return "-" if value is None else value
+
+
+def _shadow(data: Json) -> list[str]:
+    """The arms without their stops, then one table per distinct list of stops."""
+    arms = {
+        name: {key: value for key, value in arm.items() if key != "stops_made"}
+        for name, arm in data["arms"].items()
+    }
+    lines = _flat("shadow", {**data, "arms": arms})
+    alike: dict[str, list[str]] = defaultdict(list)
+    for name, arm in data["arms"].items():
+        alike[json.dumps(arm.get("stops_made", []))].append(name)
+    for key, names in alike.items():
+        stops = json.loads(key)
+        if not stops:
+            lines += [f"No stops: {'; '.join(names)}.", ""]
+            continue
+        lines += [f"### shadow: stops of {'; '.join(names)}", ""]
+        lines += table(
+            list(STOP_COLUMNS.values()),
+            [
+                [_cell(column, stop[column]) for column in STOP_COLUMNS]
+                for stop in stops[:STOPS_SHOWN]
+            ],
+        )
+        if len(stops) > STOPS_SHOWN:
+            lines += [f"{len(stops) - STOPS_SHOWN} more stops are not shown.", ""]
+    return lines
+
+
 def digest(run: Path) -> str:
     """Changes with any raw file, and says nothing about their content."""
     total = hashlib.sha256()
@@ -471,7 +533,7 @@ def render(run: Path, summary: Json, rules: Sequence[Json]) -> str:
             lines += [f"Not measured in this run: {', '.join(missing)}.", ""]
     lines += ["## Figures", ""]
     for name, data in summary.items():
-        lines += _flat(name, data)
+        lines += _shadow(data) if name == "shadow" else _flat(name, data)
     return "\n".join([*lines, END])
 
 

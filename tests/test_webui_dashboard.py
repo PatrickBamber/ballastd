@@ -950,11 +950,41 @@ def test_every_setting_is_under_advanced_with_its_range(tmp_path: Path) -> None:
         if "data-tune" in e["attrs"]
     }
     assert set(inputs) == set(SETTINGS)
+    switches = {name for name, each in SETTINGS.items() if each.unit == "switch"}
+    assert {name for name in inputs if inputs[name]["type"] == "checkbox"} == switches
     for name, each in SETTINGS.items():
-        assert (float(inputs[name]["min"]), float(inputs[name]["max"])) == (each.low, each.high)
         assert each.help in text(opened["areas"]["auto-tuning"])
+        if name in switches:
+            continue
+        assert (float(inputs[name]["min"]), float(inputs[name]["max"])) == (each.low, each.high)
     (save,) = keyed(opened, "save", "auto-tuning")
     assert "disabled" in save["attrs"]
+
+
+def test_a_setting_that_no_group_names_is_still_shown(tmp_path: Path) -> None:
+    found = tuning()
+    found["settings"].append({**found["settings"][0], "name": "later_s", "label": "Later"})
+    old = next(each for each in found["settings"] if each["name"] == "idle_after_s")
+    old.update(value=0.2, source="config")
+    result = show(
+        tmp_path,
+        about={"access": "control"},
+        status={"auto_optimise": "off", "auto_settings": AutoSettings().model_dump()},
+        tuning=found,
+        steps=[
+            ["advanced"],
+            ["tune", ["tune", "idle_after_s", "0.3"]],
+            ["tune", ["tune", "idle_after_s", "0.2"]],
+        ],
+    )
+    _, opened, wrong, back = result["seen"]
+    assert "Not saved" in text(wrong["areas"]["auto-tuning"])
+    assert "Not saved" not in text(back["areas"]["auto-tuning"])
+    shown = text(opened["areas"]["auto-tuning"])
+    assert "More" in shown
+    assert "Later" in shown
+    assert "Not saved" not in shown
+    assert "Use a number" not in shown
 
 
 def test_a_changed_setting_is_saved_and_only_that_one(tmp_path: Path) -> None:
@@ -1068,6 +1098,70 @@ def test_an_older_daemon_has_no_advanced_settings_but_still_a_warning(tmp_path: 
     )
     assert not result["seen"][0]["areas"]["auto-tuning"]["children"]
     assert "below 10% for 45 s" in result["seen"][1]["dialog"]["text"]
+
+
+def shadow_report(**arm: Any) -> dict[str, Any]:
+    stop = {
+        "arm": "balanced",
+        "workload_id": "llm-1",
+        "spec_name": "llm",
+        "ago_s": 100.0,
+        "pool": "unified",
+        "reason": "unified had 3.0 GiB of room, below 12.0 GiB for 45 s; idle for 1000 s",
+        "room_bytes": 3 * GIB,
+        "wanted_bytes": 12 * GIB,
+        "frees_bytes": 40 * GIB,
+        "idle_s": 1000.0,
+        "needed_after_s": 240.0,
+    }
+    figures = {
+        "name": "balanced",
+        "room_percent": 10.0,
+        "pressure_s": 45.0,
+        "stops": 4,
+        "missed_5_min": 1,
+        "missed_15_min": 2,
+        "missed_60_min": 3,
+        **arm,
+    }
+    return {"on": True, "watched_s": 5400.0, "arms": [figures], "recent": [stop]}
+
+
+def test_shadow_mode_is_turned_on_and_shows_what_was_needed_again(tmp_path: Path) -> None:
+    result = advanced(
+        tmp_path,
+        ["turn", ["shadow", True]],
+        ["tuned", "save"],
+        replies=[[200, tuning(shadow=True)]],
+        shadow=shadow_report(),
+    )
+    assert [c["body"] for c in result["calls"]] == [{"shadow": True}]
+    before, after = (text(result["seen"][i]["areas"]["auto-tuning"]) for i in (2, 3))
+    assert "Would have stopped" not in before
+    assert "Watched for 1.5 h. Nothing was stopped for this." in after
+    assert "Would have stopped: 4" in after
+    assert "Needed again within an hour: 3 (5 min: 1, 15 min: 2)" in after
+    assert "Used again after 4 min." in after
+
+
+def test_what_was_really_stopped_stands_first_in_the_report(tmp_path: Path) -> None:
+    report = shadow_report()
+    report["real"] = {**report["arms"][0], "name": "real", "stops": 2}
+    result = advanced(
+        tmp_path,
+        ["turn", ["shadow", True]],
+        ["tuned", "save"],
+        replies=[[200, tuning(shadow=True)]],
+        shadow=report,
+    )
+    after = text(result["seen"][3]["areas"]["auto-tuning"])
+    assert after.index("Really stopped") < after.index("Balanced, as set")
+    assert "Stopped: 2" in after
+
+
+def test_without_shadow_mode_its_report_is_not_asked_for(tmp_path: Path) -> None:
+    result = advanced(tmp_path, ["click", "refresh"])
+    assert "optimise/shadow" not in result["gets"]
 
 
 def ownership(**changed: Any) -> dict[str, Any]:

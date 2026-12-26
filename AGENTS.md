@@ -25,7 +25,7 @@ ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # own
 ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
 ballast optimise [--dry-run] [--yes]   # plan, ask, evict idle workloads
-ballast auto show|set NAME=VALUE…|reset NAME…|--all|mode off|balanced|aggressive   # Auto Optimise and its settings
+ballast auto show|shadow|set NAME=VALUE…|reset NAME…|--all|mode off|balanced|aggressive   # Auto Optimise and its settings
 ballast advanced show|set NAME=VALUE…|reset NAME…|--all   # guard for the commit limit of Windows
 ballast demo [--port N]   # three linked made-up machines for recordings (docs/DEMO.md)
 ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
@@ -65,6 +65,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `orchestrator/evictions.py` | Which lease ended by an eviction and why, and the cooldown of its profile (pure, in memory only) |
 | `ownership.py`, `identify.py` | Who a reservation is for (`OwnerIdentity`: claims, never used in a decision), `[ownership]`, `<state_dir>/ownership.json`, `detect` (pure); how a client asks `GET /ownership` and finds it. GUI: `web/ownership.js`. Why: `docs/decisions/0013-owner-identity.md` |
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
+| `shadow.py` | Shadow mode: what Auto Optimise would stop with several settings, and when it was needed again (pure; it has no way to stop anything, and `Optimiser._sample_shadow` only feeds it) |
 | `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json` |
 | `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile and launch configuration, over days (table `cache_use`, schema v8), for the `kv_cache` advice only |
 | `launchfingerprint.py` | `LaunchFingerprint`: which launches count as the same for what was measured of a server (pure). Of a proven vLLM command all but an allowlist of irrelevant options counts, of any other the whole launch |
@@ -175,7 +176,7 @@ All must pass with zero warnings before committing. Verification runbook:
   stop that is not verified breaks the run of pressure.
 - Every setting of Auto Optimise is a row of `SETTINGS`, with its range; no surface has a range or default of its own. A change is saved before it
   applies, clears the run of pressure and ends the pass under way. A damaged file is left out as a whole, never a reason not to start. `null` in a
-  change means back to the configuration. With `stops_per_pass` above 1, the next stop begins only after the last release was verified and a
+  change means back to the configuration. For `idle_after_s`, `recent_uses` and `recent_within_s` a `[policies.X]` value that is set counts more; `[daemon].idle_after_s` stands in for the one of `[auto_optimise]` (never both), also outside the range. With `stops_per_pass` above 1, the next stop begins only after the last release was verified and a
   fresh sweep still shows too little room. The mode is no setting: it is never saved, and no MCP tool changes it.
 - What vLLM demands at its start (`Orchestrator.startup_warning`) is a warning in the plan and in a failed start, never a refusal: not every version checks it.
 - Persisted figures of a model server are stored and read only with the `LaunchFingerprint` of the launch they were read
@@ -383,7 +384,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /environments` · `GET /fleet/suggestions` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
 `POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` · `POST /links/targets/{fingerprint}/share-back` · `DELETE /links/machines/{fingerprint}` ·
 `POST /links/preferences` · `POST /links/introductions` · `POST /links/proposals/{id}/approve`, `/refuse` ·
-`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET|POST /ownership` · `GET|POST /optimise/settings` · `GET|POST /settings/advanced` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
+`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET /optimise/shadow` · `GET|POST /ownership` · `GET|POST /optimise/settings` · `GET|POST /settings/advanced` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools
@@ -401,6 +402,7 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | `release_reservation` | mutate | `reservation_id`, `owner` |
 | `drain` | mutate | `close?` |
 | `get_auto_optimise_settings` | read | none |
+| `get_shadow_report` | read | none |
 | `get_ownership_settings` | read | none |
 | `set_ownership_settings` | mutate | any setting of `[ownership]` (`null` = back to the configuration) |
 | `set_auto_optimise_settings` | mutate | any setting of `[auto_optimise]` (`null` = back to the configuration) |

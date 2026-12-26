@@ -42,7 +42,7 @@ from ballastd.drivers.process import ProcessDriver
 from ballastd.drivers.protocol import Driver
 from ballastd.drivers.windows_process import WindowsProcessDriver
 from ballastd.errors import BallastError, ConfigError
-from ballastd.idlepolicy import POLICIES, IdleRules
+from ballastd.idlepolicy import POLICIES, IdleOverrides
 from ballastd.lifecycle import WorkloadState
 from ballastd.metrics import read_metrics
 from ballastd.orchestrator import (
@@ -463,19 +463,18 @@ class DaemonRuntime:
                 action.outcome.value,
                 action.detail,
             )
-        book = SettingsBook(cfg.auto_optimise, Path(cfg.state_dir))
+        book = SettingsBook(cfg.configured_auto_settings(), Path(cfg.state_dir))
         self._auto_settings = book
         if book.problem is not None:
             log.warning("auto optimise: %s; the configuration is used instead", book.problem)
         self._ownership = OwnershipBook(cfg.ownership, Path(cfg.state_dir))
         if self._ownership.problem is not None:
             log.warning("ownership: %s; the configuration is used instead", self._ownership.problem)
-        idle_after = cfg.daemon.idle_after_s
         self._optimiser = Optimiser(
             orchestrator,
             {
-                name: IdleRules(
-                    idle_after_s=p.idle_after_s or idle_after,
+                name: IdleOverrides(
+                    idle_after_s=p.idle_after_s,
                     reclaim=p.reclaim_idle,
                     evictable=p.evictable,
                     recent_uses=p.recent_uses,
@@ -483,7 +482,6 @@ class DaemonRuntime:
                 )
                 for name, p in cfg.policies.items()
             },
-            idle_after_s=idle_after,
             policy=POLICIES[cfg.daemon.optimise_policy],
             read=self.settings.read_metrics,
             max_age_s=self.sweep_max_age_s,
@@ -537,7 +535,14 @@ class DaemonRuntime:
                 log.warning("reading the use of workloads failed: %s", exc)
             except Exception:
                 log.exception("reading the use of workloads crashed")
-            await self._sleep(optimiser.interval_s)
+            await self._until_next_reading(optimiser)
+
+    async def _until_next_reading(self, optimiser: Optimiser) -> None:
+        """In short steps, so that a shorter interval counts at once."""
+        clock = asyncio.get_running_loop().time
+        began = clock()
+        while not self._stop.is_set() and (left := began + optimiser.interval_s - clock()) > 0:
+            await self._sleep(min(1.0, left))
 
     async def _quick_loop(self, quick: QuickWatch) -> None:
         while not self._stop.is_set():

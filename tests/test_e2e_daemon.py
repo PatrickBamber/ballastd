@@ -490,6 +490,7 @@ def test_mcp_stdio(auth_daemon: Daemon) -> None:
         "get_ownership_settings",
         "set_ownership_settings",
         "get_auto_optimise_settings",
+        "get_shadow_report",
         "set_auto_optimise_settings",
         "get_advanced_settings",
         "set_advanced_settings",
