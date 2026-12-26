@@ -14,6 +14,7 @@ from ballastd.api.server import create_app
 from ballastd.config import DaemonConfig
 from ballastd.drivers.fake import FakeDriver
 from ballastd.errors import DriverError
+from ballastd.store import StateStore, WorkloadRecord
 from ballastd.tray.model import Status
 from ballastd.tray.view import Evict, Stop, build_menu, confirmation
 from ballastd.workload import LaunchSpec
@@ -221,6 +222,27 @@ def test_status_names_the_active_dependants(tmp_path: Path) -> None:
         workload("app", 1, depends_on=["db"]),
         workload("other", 1, depends_on=["db"]),
     )
+
+
+def test_status_reads_each_workload_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        started = [await start(c, name) for name in ("one", "two")]
+        read: list[str] = []
+        asking = asyncio.current_task()
+        original = StateStore.get_workload
+
+        def note(store: StateStore, workload_id: str) -> WorkloadRecord | None:
+            if asyncio.current_task() is asking:
+                read.append(workload_id)
+            return original(store, workload_id)
+
+        monkeypatch.setattr(StateStore, "get_workload", note)
+        shown = (await c.request("GET", "/status")).data
+        assert sorted(read) == sorted(wid for wid, _ in started)
+        assert {lease["state"] for lease in shown["leases"]} == {"running"}
+        assert all(w["use"] is not None for w in shown["workloads"])
+
+    run(tmp_path, scenario, workload("one", 4), workload("two", 4))
 
 
 def test_the_tray_warns_with_the_dependants_of_a_real_status(tmp_path: Path) -> None:
