@@ -11,6 +11,8 @@ from typing import Any
 
 import pytest
 
+from ballastd.advancedsettings import SETTINGS, AdvancedSettings
+
 NODE = shutil.which("node")
 GIB = 2**30
 
@@ -102,7 +104,7 @@ def test_no_row_is_lost_when_its_name_is_not_known(tmp_path: Path) -> None:
     assert found == [
         ["Commit limit (Windows)", ["commit_guard", "commit_floor_bytes"]],
         ["macOS memory", ["macos_segments_percent"]],
-        ["Flight recorder", ["telemetry_files"]],
+        ["Crash log", ["telemetry_files"]],
         ["Other", ["something_new_s"]],
     ]
 
@@ -115,3 +117,24 @@ def test_values_are_said_with_their_unit(tmp_path: Path) -> None:
         "1 MiB",
         "3 TiB",
     ]
+
+
+def test_every_real_setting_has_its_group_and_its_default_is_accepted(tmp_path: Path) -> None:
+    rows = [
+        setting(
+            row.name,
+            row.unit,
+            getattr(AdvancedSettings(), row.name),
+            row.low,
+            row.high,
+        )
+        for row in SETTINGS.values()
+    ]
+    groups, wrong = evaluate(
+        tmp_path,
+        "[form.grouped(given).map((g) => g.title),"
+        " given.map((row) => form.wrongWith(row, form.typed(row, row.value)))]",
+        [row for row in rows if row["unit"] != "switch"],
+    )
+    assert "Other" not in groups
+    assert not any(wrong)
