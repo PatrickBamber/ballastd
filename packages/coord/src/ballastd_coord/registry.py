@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
-from typing import Final
+from typing import Final, TypeGuard
 
 from ballastd_coord import filelock
 from ballastd_coord.queuepolicy import POLICIES
@@ -26,6 +26,11 @@ _LARGEST: Final = 8192
 _THREADS_KEPT: Final = 256
 _LATEST: Final = 1e12
 _POLICY_KEPT_S: Final = 600.0
+
+
+def _is_time(value: object) -> TypeGuard[float]:
+    """Of a file that anything may have damaged. JSON has integers that no float can hold."""
+    return isinstance(value, int | float) and not isinstance(value, bool) and 0 <= value <= _LATEST
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,11 +187,7 @@ class Registry:
             return {}
         if not isinstance(data, dict):
             return {}
-        return {
-            thread: float(at)
-            for thread, at in data.items()
-            if isinstance(at, int | float) and not isinstance(at, bool) and 0 <= at <= _LATEST
-        }
+        return {thread: float(at) for thread, at in data.items() if _is_time(at)}
 
     def policy(self) -> str | None:
         """What ballastd last said to any job, if that is not long ago. All jobs read it here:
@@ -197,8 +198,9 @@ class Registry:
             name, at = data["policy"], data["at"]
         except (OSError, ValueError, KeyError, TypeError):
             return None
-        fresh = isinstance(at, int | float) and 0 <= time.time() - at <= _POLICY_KEPT_S
-        return name if fresh and isinstance(name, str) and name in POLICIES else None
+        if not _is_time(at) or not 0 <= time.time() - at <= _POLICY_KEPT_S:
+            return None
+        return name if isinstance(name, str) and name in POLICIES else None
 
     def note_policy(self, name: str) -> None:
         """Only while :meth:`locked` is held."""
