@@ -51,7 +51,7 @@ print("served", started, flush=True)
 @pytest.mark.skipif(sys.platform == "win32", reason="needs SIGUSR1")
 @pytest.mark.parametrize("previous", ["default", "ignored"])
 def test_the_raised_signal_does_not_end_the_process(previous: str) -> None:
-    done = subprocess.run(  # noqa: S603 - our own interpreter and script
+    done = subprocess.run(  # noqa: S603
         [sys.executable, "-c", _STAND_IN, previous],
         check=False,
         capture_output=True,
@@ -87,7 +87,7 @@ def test_ctrl_break_ends_serve_with_code_0(tmp_path: Path) -> None:
     log = tmp_path / "daemon.log"
     argv = [sys.executable, "-m", "ballastd", "serve", "--config", str(config)]
     with log.open("wb") as out:
-        daemon = subprocess.Popen(  # noqa: S603 - our own CLI
+        daemon = subprocess.Popen(  # noqa: S603
             [*argv, "--fake", "--port", str(port), "--log-level", "info"],
             stdout=out,
             stderr=subprocess.STDOUT,

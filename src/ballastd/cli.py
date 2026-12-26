@@ -904,10 +904,10 @@ def _setting_value(name: str, text: str) -> object:
     each = ADVANCED_SETTINGS.get(name)
     if each is not None and each.unit == "switch":
         return {"on": True, "true": True, "off": False, "false": False}.get(text.lower(), text)
-    if text == "0":
-        return 0
+    from ballastd.strict import parse_byte_quantity  # noqa: PLC0415
+
     try:
-        return parse_size(text)
+        return int(text) if text.isdigit() else parse_byte_quantity(text)
     except ValueError:
         return text
 
