@@ -344,7 +344,9 @@ the checkout. It installs nothing for the system.
 The daemon runs natively with the `process` driver. It was verified on Windows 11 with an
 AMD Radeon RX 9070 XT on standard Python, and so were the start, stop and return after a crash
 of the Task Scheduler service, but not a restart of the PC. NVIDIA and Intel cards are tested in CI
-against simulated Windows calls.
+against simulated Windows calls. An RTX 3080 Laptop GPU exposed
+[limitations in GPU reporting and admission](SETUP.md#windows-with-an-nvidia-card)
+that remain in 0.6.3 and are fixed after it.
 
 - Every workload runs in its own Job Object, assigned before its first instruction. A stop
   sends Ctrl+Break, then ends the job with all descendants after the grace period.
