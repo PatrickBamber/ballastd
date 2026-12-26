@@ -156,8 +156,14 @@ def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
 
 
 def _shown(value: Value) -> Value:
-    """A folder in the user's home starts with ``~``, which the setting takes as well."""
-    return homeless([value])[0] if isinstance(value, str) else value
+    """A folder in the home of this user starts with ``~``, which the setting takes as well. Any
+    other path stays, as the shown value has to lead to the same folder."""
+    if not isinstance(value, str) or not value or value.startswith("~"):
+        return value
+    try:
+        return str("~" / Path(value).relative_to(Path.home()))
+    except (ValueError, RuntimeError):
+        return value
 
 
 def _limits(each: Setting) -> tuple[Value | None, Value | None]:

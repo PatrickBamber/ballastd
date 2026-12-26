@@ -91,6 +91,7 @@ from ballastd.autosettings import AutoSettingsChange
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.errors import (
     BallastError,
+    BenchFailed,
     BenchOutputRefused,
     BenchResultMissing,
     BenchResultUnusable,
@@ -199,6 +200,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (SettingsNotSaved, 503),
     (BenchResultMissing, 404),
     (BenchRunning, 409),
+    (BenchFailed, 503),
     (BenchOutputRefused, 409),
     (BenchResultUnusable, 409),
     (TuningChanged, 409),
