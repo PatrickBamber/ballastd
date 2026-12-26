@@ -327,6 +327,19 @@ def test_resolve_config_cgroups(roots: tuple[Path, Path], tmp_path: Path) -> Non
         resolve_config_cgroups(cfg, "process", cg, proc, pid=99)
 
 
+def test_a_resolved_config_has_no_setting_that_the_file_did_not_have(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ballastd.hostos.is_macos", lambda: False)
+    monkeypatch.setattr("ballastd.hostos.is_windows", lambda: True)
+    given = auto_config(tmp_path).model_dump(exclude_unset=True)
+    given["daemon"]["idle_after_s"] = 600.0
+    resolved = resolve_config_cgroups(DaemonConfig.model_validate(given), "process")
+    assert resolved.daemon.cgroup_parent == "/workloads"
+    assert resolved.configured_auto_settings().idle_after_s == 600.0
+    assert resolved.auto_optimise.model_fields_set == set()
+
+
 # -- doctor --------------------------------------------------------------------------
 
 

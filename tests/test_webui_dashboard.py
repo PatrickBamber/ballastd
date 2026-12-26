@@ -971,9 +971,15 @@ def test_a_setting_that_no_group_names_is_still_shown(tmp_path: Path) -> None:
         about={"access": "control"},
         status={"auto_optimise": "off", "auto_settings": AutoSettings().model_dump()},
         tuning=found,
-        steps=[["advanced"]],
+        steps=[
+            ["advanced"],
+            ["tune", ["tune", "idle_after_s", "0.3"]],
+            ["tune", ["tune", "idle_after_s", "0.2"]],
+        ],
     )
-    opened = result["seen"][1]
+    _, opened, wrong, back = result["seen"]
+    assert "Not saved" in text(wrong["areas"]["auto-tuning"])
+    assert "Not saved" not in text(back["areas"]["auto-tuning"])
     shown = text(opened["areas"]["auto-tuning"])
     assert "More" in shown
     assert "Later" in shown

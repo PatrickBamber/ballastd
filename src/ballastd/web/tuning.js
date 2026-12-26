@@ -66,7 +66,8 @@ export function valueAt(setting, place) {
 
 const parsed = ({ unit }, text) => (unit === "switch" ? text === "true" : Number(text));
 
-export const same = (setting, text) => parsed(setting, text) === setting.value;
+export const same = (setting, text) =>
+  String(text).trim() !== "" && parsed(setting, text) === setting.value;
 
 export function problemOf(setting, text) {
   if (setting.unit === "switch") return null;

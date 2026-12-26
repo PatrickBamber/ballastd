@@ -10,19 +10,20 @@ was stopped.
 | --- | --- | --- | --- | --- | --- | --- |
 | Balanced, which is also the defaults | 1 | 26 December, 15:45:01 | `vllm-qwen4`, idle for 437.0 min | 8.26 GiB, 12.16 GiB | 20.06 GiB | no, no, no |
 | Aggressive | 1 | 26 December, 15:44:16 | `vllm-qwen4`, idle for 436.3 min | 11.92 GiB, 24.33 GiB | 20.3 GiB | no, no, no |
-| Tuned (below 3%) and careful (below 0.5%) | 0 | | | | | |
+| Tuned (below 3%, the *Careful* of the dashboard) and *careful* of the benchmark (below 0.5%) | 0 | | | | | |
 | Each of these with 1, 2 or 4 h of protection after use | as without it | | | | | |
 
-- The model was used last at about 08:28 and was idle from 08:42:59. Memory was plentiful until 15:43, then other
-  programs took about 36 GiB within a minute. Both stops answer that, and would have given back 41.55 GiB.
+- The model was used last at about 08:28 and was idle from 08:42:59. By the record, memory was plentiful until 15:43, then other
+  programs took about 36 GiB within a minute. It stayed short, but for about two minutes around 16:44. Both stops answer that,
+  and would have given back 41.55 GiB.
 - The model was not used again in the two hours that the record still covers, so neither stop was wrongful by the
   rule of 60 minutes.
 - The tuned and careful settings never acted: room never fell below 5.1 GiB, or 4.2% of the memory. The safety floor was not touched.
-- The first 24 hours alone give the same stops and the same answers.
+- Replayed with `--hours 24`, the record gives the same stops and the same answers.
 
 ## What this can't show
 
-- **How often a stop is wrongful.** Memory was short once in the whole record, with one model that could be stopped. One
+- **How often a stop is wrongful.** Memory was short in one stretch of two hours only, with one model that could be stopped. One
   stop per arm is no rate, and "0 a day" in the table below is not a proof.
 - **Whether protection after use helps.** The model had been idle for over seven hours, longer than any protection tried. Only the
   made-up arm *always-low*, which acts as if memory were always short, shows an effect: 2 of 5 stops were needed again within an
@@ -31,7 +32,7 @@ was stopped.
   sample, so Auto Optimise never stops them, whatever its settings.
 - **Which settings were in force on that machine.** The record does not hold them. "Balanced" and "Aggressive" are the defaults.
 - **What took the memory.** It was none of the three workloads, whose usage stayed the same. The record has no reservations. It only shows
-  that ballastd held back up to 5.96 GiB for charges and reservations at that time.
+  that ballastd held back up to 5.96 GiB for charges and reservations at some time.
 - **Other rules for idle.** Whether a model was idle comes from the daemon, with its own limit of 15 minutes. Another limit can't be replayed.
 - What people would have done with the memory, and the seconds between two samples.
 

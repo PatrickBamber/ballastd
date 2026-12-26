@@ -41,20 +41,35 @@ Auth scopes across HTTP API and MCP:
 
 ## 1. `[auto_optimise]` (`src/ballastd/autosettings.py`)
 
-Controls Auto Optimise thresholds, pacing, manual Optimise plan validity, and metrics probe
-timeout. Changing any setting clears the current pressure streak and ends any pass in
+Controls Auto Optimise thresholds, pacing, what counts as idle, shadow mode, manual Optimise plan
+validity, and how model servers are asked. Changing any setting clears the current pressure streak and ends any pass in
 progress.
 
 | Name | Type (unit) | Default | Range | Description |
 | --- | --- | --- | --- | --- |
-| `balanced_room_percent` | `float` (percent) | `10.0` | `1.0` to `50.0` | Pool headroom share below which `balanced` mode may stop idle work. |
+| `balanced_room_percent` | `float` (percent) | `10.0` | `0.5` to `50.0` | Pool headroom share below which `balanced` mode may stop idle work. |
 | `balanced_pressure_s` | `float` (seconds) | `45.0` | `5.0` to `3600.0` | Unbroken duration room must stay below `balanced_room_percent`. |
-| `aggressive_room_percent` | `float` (percent) | `20.0` | `1.0` to `50.0` | Pool headroom share below which `aggressive` mode may stop idle work. |
+| `aggressive_room_percent` | `float` (percent) | `20.0` | `0.5` to `50.0` | Pool headroom share below which `aggressive` mode may stop idle work. |
 | `aggressive_pressure_s` | `float` (seconds) | `15.0` | `5.0` to `3600.0` | Unbroken duration room must stay below `aggressive_room_percent`. |
 | `cooldown_s` | `float` (seconds) | `120.0` | `10.0` to `86400.0` | Pause after stopping a workload (or completing a pass) before stopping another. |
 | `stops_per_pass` | `int` (count) | `1` | `1` to `10` | Maximum idle workloads stopped before `cooldown_s`; each subsequent stop requires verified release and a fresh sweep still showing pressure. |
 | `plan_lifetime_s` | `float` (seconds) | `300.0` | `30.0` to `3600.0` | How long a manual Optimise plan (`POST /optimise/plan`) remains confirmable. |
 | `answer_timeout_s` | `float` (seconds) | `1.5` | `0.2` to `10.0` | Timeout waiting for a model server to report activity; timeouts yield `Unknown` (never `Idle`). |
+| `protect_recent_s` | `float` (seconds) | `0.0` | `0.0` to `86400.0` | It never stops a workload that was used within this time. 0 leaves it to idle_after_s and to what was used several times lately. |
+| `shadow` | `bool` (switch) | `false` | `false` or `true` (CLI: `on`/`off`/`true`/`false`) | Writes down what Auto Optimise would stop, and whether that was needed again soon. It never stops anything itself, and also runs while Auto Optimise is off. |
+| `shadow_room_percent` | `float` (percent) | `3.0` | `0.5` to `50.0` | Shadow mode compares your settings with a careful one. It acts below this room. |
+| `shadow_pressure_s` | `float` (seconds) | `15.0` | `5.0` to `3600.0` | How long the room has to stay that low for the careful one. |
+| `shadow_cooldown_s` | `float` (seconds) | `30.0` | `10.0` to `86400.0` | The pause of the careful one after a stop. |
+| `shadow_protect_recent_s` | `float` (seconds) | `0.0` | `0.0` to `86400.0` | The careful one never stops what was used within this time. |
+| `idle_after_s` | `float` (seconds) | `900.0` | `1.0` to `604800.0` | A workload whose server reports no use for this long is idle. The policy of one workload can say otherwise. |
+| `recent_uses` | `int` (count) | `3` | `0` to `100` | Used this often lately, a workload is not stopped although it is idle. 0 stops it as soon as it is idle. |
+| `recent_within_s` | `float` (seconds) | `3600.0` | `60.0` to `604800.0` | The time in which those uses are counted. |
+| `read_every_s` | `float` (seconds) | `15.0` | `1.0` to `30.0` | The longest time between two readings of each model server. It reads more often if workloads count as idle sooner than four times this. |
+
+For `idle_after_s`, `recent_uses` and `recent_within_s`, a value set under `[policies.<workload>]` counts before all of the
+above for that workload. `[daemon].idle_after_s` still works in place of `[auto_optimise].idle_after_s`; setting both is a
+configuration error. The `shadow_*` values are the careful settings that shadow mode compares with yours. The shadow report
+is in `ballast auto shadow`, `GET /optimise/shadow` and the MCP tool `get_shadow_report`.
 
 > **Not a setting:** The active Auto Optimise mode (`off`, `balanced`, `aggressive`) is
 > controlled via `ballast auto mode`, `POST /optimise/auto`, or the dashboard bar. It is
