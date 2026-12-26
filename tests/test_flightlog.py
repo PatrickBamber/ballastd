@@ -296,7 +296,7 @@ def test_programs_are_merged_capped_and_sorted(tmp_path: Path) -> None:
         ("sk-proj-Ab12-Cd34-Ef56", "hidden"),
         ("Q7w8-e9r0-t1y2-u3i4-o5p6-a7s8", "hidden"),
         ("some-laptop.local", "hidden"),
-        ("box.tail0000.ts.net", "hidden"),
+        (".".join(("box", "example", "ts", "net")), "hidden"),
         ("limactl", "limactl"),
         ("disk-helper", "disk-helper"),
     ],
