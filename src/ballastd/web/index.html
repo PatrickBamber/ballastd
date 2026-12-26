@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark light" />
     <title>ballastd</title>
     <link rel="icon" id="favicon" type="image/png" href="ui/assets/status-amber.png" />
@@ -38,7 +38,9 @@
       <div class="controls">
         <p id="connection" class="connection" data-state="connecting" role="status">Connecting</p>
         <span id="age" class="soft age"></span>
-        <button type="button" id="refresh">Refresh</button>
+        <button type="button" id="refresh" title="Refresh">
+          <span class="refresh-glyph" aria-hidden="true">↻</span><span class="refresh-word">Refresh</span>
+        </button>
         <button type="button" id="clear-token" hidden>Clear Token</button>
         <button
           type="button"
@@ -156,8 +158,7 @@
       <section aria-labelledby="pools-title">
         <header class="section-head"><h2 id="pools-title">Memory pools</h2></header>
         <p class="section-note">
-          What takes the memory now, and what is left for new work. Point at a part to see what it
-          is.
+          What takes the memory now, and what is left for new work. Choose a part to see what it is.
         </p>
         <div id="pools" class="pools"></div>
       </section>
@@ -234,18 +235,18 @@
               <span id="workloads-count" class="count"></span>
             </summary>
             <div class="table-wrap" tabindex="0" role="region" aria-labelledby="workloads-title">
-              <table>
-                <thead>
-                  <tr>
-                    <th scope="col">Workload</th>
-                    <th scope="col">State</th>
-                    <th scope="col">Driver</th>
-                    <th scope="col" class="num">Declared memory</th>
-                    <th scope="col" class="num">Observed memory</th>
-                    <th scope="col" class="actions-head">Actions</th>
+              <table role="table">
+                <thead role="rowgroup">
+                  <tr role="row">
+                    <th scope="col" role="columnheader">Workload</th>
+                    <th scope="col" role="columnheader">State</th>
+                    <th scope="col" role="columnheader">Driver</th>
+                    <th scope="col" role="columnheader" class="num">Declared memory</th>
+                    <th scope="col" role="columnheader" class="num">Observed memory</th>
+                    <th scope="col" role="columnheader" class="actions-head">Actions</th>
                   </tr>
                 </thead>
-                <tbody id="workloads"></tbody>
+                <tbody id="workloads" role="rowgroup"></tbody>
               </table>
             </div>
           </details>
@@ -256,17 +257,17 @@
               <span id="leases-count" class="count"></span>
             </summary>
             <div class="table-wrap" tabindex="0" role="region" aria-labelledby="leases-title">
-              <table>
-                <thead>
-                  <tr>
-                    <th scope="col">Lease</th>
-                    <th scope="col">Workload</th>
-                    <th scope="col">Held by</th>
-                    <th scope="col">Expires</th>
-                    <th scope="col" class="actions-head">Actions</th>
+              <table role="table">
+                <thead role="rowgroup">
+                  <tr role="row">
+                    <th scope="col" role="columnheader">Lease</th>
+                    <th scope="col" role="columnheader">Workload</th>
+                    <th scope="col" role="columnheader">Held by</th>
+                    <th scope="col" role="columnheader">Expires</th>
+                    <th scope="col" role="columnheader" class="actions-head">Actions</th>
                   </tr>
                 </thead>
-                <tbody id="leases"></tbody>
+                <tbody id="leases" role="rowgroup"></tbody>
               </table>
             </div>
           </details>
@@ -277,19 +278,19 @@
               <span id="reservations-count" class="count"></span>
             </summary>
             <div class="table-wrap" tabindex="0" role="region" aria-labelledby="reservations-title">
-              <table>
-                <thead>
-                  <tr>
-                    <th scope="col">Reservation</th>
-                    <th scope="col">Pool</th>
-                    <th scope="col">Held by</th>
-                    <th scope="col" class="num">Requested</th>
-                    <th scope="col" class="num">Still held</th>
-                    <th scope="col">Expires</th>
-                    <th scope="col" class="actions-head">Actions</th>
+              <table role="table">
+                <thead role="rowgroup">
+                  <tr role="row">
+                    <th scope="col" role="columnheader">Reservation</th>
+                    <th scope="col" role="columnheader">Pool</th>
+                    <th scope="col" role="columnheader">Held by</th>
+                    <th scope="col" role="columnheader" class="num">Requested</th>
+                    <th scope="col" role="columnheader" class="num">Still held</th>
+                    <th scope="col" role="columnheader">Expires</th>
+                    <th scope="col" role="columnheader" class="actions-head">Actions</th>
                   </tr>
                 </thead>
-                <tbody id="reservations"></tbody>
+                <tbody id="reservations" role="rowgroup"></tbody>
               </table>
             </div>
             <p id="reservations-coverage" class="soft coverage" role="status"></p>
