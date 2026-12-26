@@ -402,6 +402,8 @@ def summarise(run: Path) -> Json:
         found["protect"] = protect_report.summarise(raw)
     if (raw / "trial_requests.csv").exists():
         found["trial"] = trial_report.summarise(raw)
+    if (raw / "standin_requests.csv").exists():
+        found["standin"] = trial_report.summarise(raw, "standin")
     if (raw / "shadow.json").exists():
         found["shadow"] = json.loads((raw / "shadow.json").read_text())
     return found

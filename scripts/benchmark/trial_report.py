@@ -1,4 +1,4 @@
-"""The figures of the ``trial`` suite, from its raw files."""
+"""The figures of the ``trial`` and ``standin`` suites, from their raw files."""
 
 from __future__ import annotations
 
@@ -60,10 +60,10 @@ def sign_test(better: int, worse: int) -> float:
     return sum(comb(pairs, k) for k in range(better, pairs + 1)) / float(2**pairs)
 
 
-def summarise(raw: Path) -> dict[str, Any]:
+def summarise(raw: Path, suite: str = "trial") -> dict[str, Any]:
     found: dict[str, Rows] = {}
     for kind in ("requests", "stops", "samples", "speech"):
-        path = raw / f"trial_{kind}.csv"
+        path = raw / f"{suite}_{kind}.csv"
         found[kind] = read_csv(path) if path.exists() else []
     names = [n for n in dict.fromkeys(row["arm"] for row in found["requests"]) if n != "none"]
     runs = {

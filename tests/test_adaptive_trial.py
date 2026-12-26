@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from benchmark import adaptive, adaptive_report
+from benchmark import adaptive, adaptive_report, standin
 from benchmark.adaptive import GIB, Machine, make_days, make_policy
 
 from ballastd.autosettings import AutoSettings
@@ -206,3 +206,47 @@ def test_the_advisor_reads_totals_and_the_ratio_is_paired_by_seed() -> None:
     ]
     found = adaptive_report.compare(rows, "one", "other")
     assert found == pytest.approx({"ratio": 0.5, "low": 0.5, "high": 0.5})
+
+
+def test_a_stand_in_is_stopped_and_loads_again_and_touches_nothing_else(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The whole way with the real daemon, sped up: short of memory, idle, stopped, wanted."""
+    monkeypatch.setenv("BALLAST_URL", "http://127.0.0.1:9")
+    monkeypatch.setattr(standin, "SPEED", 450)
+    monkeypatch.setattr(standin, "LOAD_S", 1.0)
+    monkeypatch.setattr(standin, "CHUNK", 8 * GIB)
+    settings = {"balanced_room_percent": 3.0, "balanced_pressure_s": 5.0, "cooldown_s": 30.0}
+    monkeypatch.setattr(
+        standin, "ARMS", {"tuned": settings, "guarded": {**settings, "protect_recent_s": 600.0}}
+    )
+    block: dict[str, object] = {
+        "block": 1,
+        "kind": "runaway",
+        "arms": ["tuned", "guarded"],
+        "room_pct": -8.0,
+        "at_s": 1.0,
+        "until_s": 17.0,
+        "again_s": 18.0,
+    }
+    rows, _ = asyncio.run(standin.play([block]))
+    assert [row["arm"] for row in rows["stops"]] == ["tuned"]
+    asked = {str(row["arm"]): row for row in rows["requests"]}
+    assert (asked["tuned"]["loaded"], asked["guarded"]["loaded"]) == (0, 1)
+    assert [row["error"] for row in rows["requests"]] == ["", ""]
+    states = {str(row["model"]) for row in rows["samples"] if row["arm"] == "tuned"}
+    assert {"running", "gone"} <= states
+    assert float(str(asked["tuned"]["waited_s"])) > float(str(asked["guarded"]["waited_s"]))
+
+
+def test_the_other_program_never_takes_the_last_bytes_and_says_so_once() -> None:
+    memory = standin.Memory()
+    memory.loaded = True
+    memory.hold(standin.CAPACITY)
+    for _ in range(1000):
+        memory.step()
+    assert standin.KEEP <= memory.available < standin.KEEP + standin.CHUNK
+    assert memory.short == 1
+    memory.hold(0)
+    memory.step()
+    assert (memory.other, memory.short) == (0, 1)
