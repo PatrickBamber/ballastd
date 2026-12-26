@@ -445,14 +445,18 @@ async def mcp_endpoint(request: Request, server: McpServer, auth: AuthConfig) ->
         )
     try:
         message = json.loads(await request.body())
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return JSONResponse(parse_error_response(str(exc)), status_code=400)
     reply = await server.handle(message, scopes=scopes)
     if reply is None:
         return Response(status_code=202)
     replies = reply if isinstance(reply, list) else [reply]
     forbidden = any(r.get("error", {}).get("code") == FORBIDDEN for r in replies)
-    return JSONResponse(reply, status_code=403 if forbidden else 200)
+    return Response(
+        content=json.dumps(reply, ensure_ascii=True, separators=(",", ":")),
+        status_code=403 if forbidden else 200,
+        media_type="application/json",
+    )
 
 
 # -- application -----------------------------------------------------------------------

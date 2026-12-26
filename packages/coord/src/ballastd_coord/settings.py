@@ -44,7 +44,7 @@ def literal(key: str, text: str) -> str:
     text = text.strip()
     try:
         found = tomllib.loads(f"x = {text}")
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, RecursionError, ValueError) as exc:
         raise ConfigError(f"{key}: {text!r} is no number, true or false") from exc
     if set(found) != {"x"} or not re.fullmatch(_OLD_VALUE, text):
         raise ConfigError(f"{key}: {text!r} is no number, true or false")
