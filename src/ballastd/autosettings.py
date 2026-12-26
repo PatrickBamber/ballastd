@@ -38,7 +38,7 @@ FILE_NAME: Final = "auto-optimise.json"
 
 ActiveMode = Literal["balanced", "aggressive"]
 Source = Literal["saved", "config", "default"]
-Unit = Literal["percent", "seconds", "count"]
+Unit = Literal["percent", "seconds", "count", "switch"]
 Value = int | float
 
 
@@ -56,6 +56,10 @@ class Setting:
 
     def check(self, value: object) -> Value:
         """The value, or a :class:`ValueError` that says what is allowed."""
+        if self.unit == "switch":
+            if isinstance(value, bool):
+                return value
+            raise ValueError("has to be true or false")
         whole = self.unit == "count"
         unit = {"percent": " percent", "seconds": " seconds", "count": ""}[self.unit]
         kind = "whole number" if whole else "number"
@@ -76,7 +80,7 @@ SETTINGS: Final = {
             "Room for new work, as a share of the memory. Below it, Balanced may stop idle work.",
             "percent",
             10.0,
-            1.0,
+            0.5,
             50.0,
         ),
         Setting(
@@ -94,7 +98,7 @@ SETTINGS: Final = {
             "The same share for Aggressive.",
             "percent",
             20.0,
-            1.0,
+            0.5,
             50.0,
         ),
         Setting(
@@ -126,6 +130,16 @@ SETTINGS: Final = {
             10,
         ),
         Setting(
+            "protect_recent_s",
+            "Protect after use",
+            "It never stops a workload that was used within this time. 0 leaves it to idle_after_s "
+            "and to what was used several times lately.",
+            "seconds",
+            0.0,
+            0.0,
+            86400.0,
+        ),
+        Setting(
             "plan_lifetime_s",
             "A plan stays valid",
             "How long you can confirm what the Optimise button proposes.",
@@ -144,6 +158,16 @@ SETTINGS: Final = {
             0.2,
             10.0,
         ),
+        Setting(
+            "shadow",
+            "Shadow mode",
+            "Writes down what Auto Optimise would stop, and whether that was needed again soon. It "
+            "never stops anything itself, and also runs while Auto Optimise is off.",
+            "switch",
+            False,
+            False,
+            True,
+        ),
     )
 }
 
@@ -161,8 +185,10 @@ class AutoSettings(StrictModel):
     aggressive_pressure_s: Annotated[float, Strict()] = 15.0
     cooldown_s: Annotated[float, Strict()] = 120.0
     stops_per_pass: Annotated[int, Strict()] = 1
+    protect_recent_s: Annotated[float, Strict()] = 0.0
     plan_lifetime_s: Annotated[float, Strict()] = 300.0
     answer_timeout_s: Annotated[float, Strict()] = 1.5
+    shadow: Annotated[bool, Strict()] = False
 
     @field_validator("*", mode="before")
     @classmethod
@@ -171,8 +197,10 @@ class AutoSettings(StrictModel):
 
     def room(self, mode: ActiveMode, capacity: int) -> int:
         """Below this many bytes of room, ``mode`` acts."""
-        percent = self.balanced_room_percent if mode == "balanced" else self.aggressive_room_percent
-        return capacity * round(percent * 1000) // 100_000
+        return capacity * round(self.percent(mode) * 1000) // 100_000
+
+    def percent(self, mode: ActiveMode) -> float:
+        return self.balanced_room_percent if mode == "balanced" else self.aggressive_room_percent
 
     def pressure_s(self, mode: ActiveMode) -> float:
         return self.balanced_pressure_s if mode == "balanced" else self.aggressive_pressure_s
@@ -188,8 +216,10 @@ class AutoSettingsChange(StrictModel):
     aggressive_pressure_s: Annotated[float, _range("aggressive_pressure_s")] | None = None
     cooldown_s: Annotated[float, _range("cooldown_s")] | None = None
     stops_per_pass: Annotated[int, _range("stops_per_pass")] | None = None
+    protect_recent_s: Annotated[float, _range("protect_recent_s")] | None = None
     plan_lifetime_s: Annotated[float, _range("plan_lifetime_s")] | None = None
     answer_timeout_s: Annotated[float, _range("answer_timeout_s")] | None = None
+    shadow: Annotated[bool, Field(description=SETTINGS["shadow"].help)] | None = None
 
     @field_validator("*", mode="before")
     @classmethod

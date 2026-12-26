@@ -13,6 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Advanced settings of Auto Optimise:** below which share of free memory it acts, how long the memory has to stay low, the pause between
   stops, how many stops in a row, how long a plan stays valid, and how long to wait for a server. The defaults are the figures that were fixed before.
   Change them in the dashboard under **Advanced**, with `ballast auto`, in `[auto_optimise]` in `ballastd.toml`, or over MCP.
+- **Protect after use** (`protect_recent_s`): Auto Optimise never stops what was used within this time.
+- **Shadow mode** (`shadow`, off by default): writes down what Auto Optimise would stop and whether that was needed again within 5, 15 or
+  60 minutes, for several settings side by side. It stops nothing. What Auto Optimise really stopped is judged in the same way. See it under **Advanced**, with `ballast auto shadow`, or over MCP.
 - `ballast auto mode` turns Auto Optimise on and off from the command line.
 - **A reservation can wait for room:** `ballast reserve --wait S`, or `wait_s` over HTTP and MCP, up to 60 seconds. Before, a caller that saw enough
   room in `GET /status` could still be refused because another one was faster. A refusal now has details: what

@@ -331,6 +331,7 @@ globalThis.fetch = async (path, { method, headers, body }) => {
   if (method === "GET") {
     if (path === "activity" && world.activityFails) return reply(500, {});
     if (path === "optimise/settings") return reply(200, given.tuning);
+    if (path === "optimise/shadow") return reply(200, given.shadow);
     if (path === "links") return given.links ? reply(200, given.links) : reply(404, {});
     if (path === "fleet/suggestions") {
       const suggestions = given.suggestions;
@@ -620,6 +621,12 @@ const steps = {
   async tune([kind, name, value]) {
     const input = $("auto-tuning").querySelector(`[data-${kind}=${name}]`);
     input.value = value;
+    $("auto-tuning").emit("input", input);
+    await settle();
+  },
+  async turn([name, on]) {
+    const input = $("auto-tuning").querySelector(`[data-tune=${name}]`);
+    input.checked = on;
     $("auto-tuning").emit("input", input);
     await settle();
   },

@@ -470,6 +470,10 @@ def _optimise_routes(app: FastAPI) -> None:
     ) -> JSONResponse:
         return _json(_service(request).change_auto_settings(body))
 
+    @app.get("/optimise/shadow")
+    async def shadow(_: Read, request: Request) -> JSONResponse:
+        return _json(_service(request).shadow())
+
     @app.post("/optimise/plan")
     async def optimise_plan(_: Read, request: Request) -> JSONResponse:
         return _json(_service(request).optimise_plan())

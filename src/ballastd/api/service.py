@@ -53,6 +53,9 @@ from ballastd.api.schemas import (
     ReserveRequest,
     ReserveResponse,
     ReusableInstance,
+    ShadowArmView,
+    ShadowResponse,
+    ShadowStopView,
     StatusResponse,
     SwapView,
     UseView,
@@ -82,6 +85,7 @@ from ballastd.orchestrator.optimise import Kept, metrics_sources
 from ballastd.probes.activity import read_host_counters
 from ballastd.probes.protocol import SystemPressureProbe
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
+from ballastd.shadow import Rule, ShadowArm
 from ballastd.store import DB_FILENAME, WorkloadRecord
 from ballastd.topology import DomainKind, PoolKind
 from ballastd.usage import Idle, InUse, Unknown
@@ -571,6 +575,57 @@ class BallastService:
     def change_auto_settings(self, change: AutoSettingsChange) -> AutoSettingsResponse:
         self.runtime.change_auto_settings(change)
         return self.auto_settings()
+
+    def shadow(self) -> ShadowResponse:
+        optimiser = self.runtime.optimiser
+        found = optimiser.shadow
+        now = self.runtime.orchestrator.now_ns()
+        watched_s = 0.0 if found is None else found.watched_s
+        mode = optimiser.auto_mode
+
+        def view(arm: ShadowArm, rule: Rule) -> ShadowArmView:
+            per_day = arm.missed[3600] / (watched_s / 86400) if watched_s >= 3600 else None
+            return ShadowArmView(
+                name=rule.name,
+                room_percent=rule.settings.percent(rule.mode),
+                pressure_s=rule.settings.pressure_s(rule.mode),
+                cooldown_s=rule.settings.cooldown_s,
+                protect_recent_s=rule.settings.protect_recent_s,
+                stops=arm.stops,
+                missed_5_min=arm.missed[300],
+                missed_15_min=arm.missed[900],
+                missed_60_min=arm.missed[3600],
+                pending=arm.pending(now),
+                missed_per_day=None if arm is optimiser.real else per_day,
+                waited_s=arm.waited_s,
+                without_room_s=arm.without_room_s,
+            )
+
+        as_set = Rule("real", optimiser.settings, "balanced" if mode == "off" else mode)
+        stops = [*optimiser.real_stops, *(found.recent if found else ())]
+        return ShadowResponse(
+            on=found is not None,
+            watched_s=watched_s,
+            without_room_s=0.0 if found is None else found.idle_without_room_s,
+            arms=tuple(view(arm, arm.rule) for arm in found.arms) if found else (),
+            real=view(optimiser.real, as_set),
+            recent=tuple(
+                ShadowStopView(
+                    arm=stop.arm,
+                    workload_id=stop.workload_id,
+                    spec_name=stop.spec_name,
+                    ago_s=max(0, now - stop.at_ns) / _NS,
+                    pool=stop.pool,
+                    reason=stop.reason,
+                    room_bytes=stop.room_bytes,
+                    wanted_bytes=stop.wanted_bytes,
+                    frees_bytes=stop.frees_bytes,
+                    idle_s=max(0.0, stop.idle_s),
+                    needed_after_s=stop.needed_after_s,
+                )
+                for stop in sorted(stops, key=lambda each: -each.at_ns)
+            ),
+        )
 
     def optimise_plan(self) -> OptimisePlanResponse:
         """Which idle workloads could be stopped, and what that frees."""

@@ -128,6 +128,53 @@ Would Auto Optimise do better if it adapted itself? The arms and the reasons:
 - **Not covered.** Real people, real programs, wrong readings, and stops that fail. A small difference here says nothing
   about a real machine.
 
+## Wrongful stops
+
+A stop that takes a model from somebody who still wants it is worse than a few seconds of waiting. The adaptive trial
+counted waiting. Two parts look at the wrongful stops themselves:
+
+**Simulated** (suite `protect`, rules U1 to U3). The same machine and days as the adaptive trial. A stop is wrongful if
+its workload is needed again within an hour; 5 and 15 minutes are counted too. 180 settings are tried on 8 tuning seeds,
+from 0.5 to 10% free memory, and with up to four hours of protection after use. *Careful* is the one with the fewest
+wrongful stops among those that make nobody wait longer and run out of memory no more often than Balanced. It is
+then scored on 20 new seeds (5000 to 5019). A trial on seeds 1 to 5 was seen before the rules were written.
+
+**Observed** (suite `shadow`). `observe.py` asks a daemon in real use for `GET /status` every 5 s, with the read token, and
+writes down the free memory and when each workload was last used. It cannot stop anything: the daemon refuses every
+change with that token. The code of the shadow mode (`ballastd/shadow.py`) then decides on these records what each
+arm would have stopped, and looks when that workload was used next.
+
+- All arms see the same records, so they differ only in their settings.
+- After a stop in the shadow the workload counts as gone and its memory as free, until it is used again. Then it
+  counts as loaded again, and the wait is the usual time of its start.
+- **Limits.** People do not notice the shadow, so nobody waits less because of the memory it would have freed. The use of
+  a server is read every 15 s, so a request that begins just before a stop is counted as missed, though the real daemon asks
+  again right before a stop. One machine and a few days are few.
+
+**Tried with real models** (suite `trial`, rules V1 to V7). A second daemon runs copies of two language models, one at a time, on
+loopback ports. The daemon in daily use goes on with its speech services; only its language model is stopped for the trial, and
+then given back with the same owner and timers. Three arms: the defaults, the tuned settings (below 3% for 15 s, a pause of 30 s),
+and the tuned settings with protection after use.
+
+- The trial consists of short blocks. In each one a model is used, another program takes memory while the model is idle, and somebody wants the model again 190 to 225 s after its last use. Each arm gets the same block, one after the other, in an order that changes.
+- *Pairs* (defaults and tuned): 4 to 9% of the memory stays free, where only the defaults act. The pairs end once 5 of them differ, or after 8. If all 5 point the same way, chance does that in 1 of 32 trials (V7, sign test). That is the smallest number that can reach 5%, so more pairs would only cost time.
+- *All three arms*, two blocks: the other program takes more than there is, or leaves 0.5 to 2.5%. Protection after use can make a difference only here. Two blocks show whether it does what it should. They prove no difference.
+- Between the two parts one change to the other model and back. Speech and transcription in every block.
+- The first design had nine runs of 15 minutes. It was replaced before any scored run, as most of its time could not tell the arms apart. Rules V1 to V6 stayed as they were and compare only blocks that both arms had. V7 is new.
+- Time runs ten times faster: a model is idle after 90 s instead of 15 minutes, and 30, 90 and 360 s stand for 5, 15 and 60 minutes. How long the memory has to be low, the pause and the start of a model are not faster, so waiting for a start weighs more than in real use.
+- The other program never takes the last 5 GiB. Where a real one would go on and something would be killed, it counts `out_of_memory` and stops there.
+- **Limits.** The plans are drawn with far more shortage than this machine sees. They show that the real daemon behaves like the simulated one, not how often anything happens. Every model in it is wanted again, so every stop is a wrongful one: the trial shows who stops, not how often a stop is wrongful in daily use. The speech services report no figures of their use, so Auto Optimise never stops them.
+
+**Tried with stand-ins** (suite `standin`, rules N1 to N7). The trial with real models has to stop a model in daily use, so it waits for
+the owner's agreement. This suite needs none: the blocks, arms, seed and times are the same, but the memory of the machine is made up,
+and the model is a small server without weights that reports vLLM's figures.
+
+- **Real:** the daemon, its HTTP interface, how it reads the use of a server, the decision, the guard before a stop, and the settings.
+- **Made up:** the memory, the other program (the same speed and the same last 5 GiB as in the trial), the driver, and the start of a model, which always takes 98 s, the usual time in the journal of the machine in use.
+- Every run has a daemon and a machine of its own, so all go on at once, and all 8 pairs are played. If the process is ever more than 1 s late, the run does not count.
+- **Not shown:** that vLLM gives its memory back, how long a start takes under load, and what speech services notice. No change to another model, no speech. A pass here is no pass of V1 to V7.
+- **Known before the rules were written.** Sped-up trials of the harness with other blocks. The rules are those of the trial, word for word but for the stand-ins.
+
 ## Contamination
 
 - A `speed` round is repeated if vLLM counted other requests than ours, and the suite stops if

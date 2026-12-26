@@ -50,7 +50,7 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 - **MCP**: `ballast mcp --transport stdio` (a proxy to the daemon), or streamable HTTP served
   by the daemon at `/mcp`. Tools: `get_status`, `plan_workload`, `acquire_lease`,
   `release_lease`, `doctor`, `list_reservations`, `reserve_memory`, `renew_reservation`,
-  `release_reservation`, `drain`, `get_auto_optimise_settings`, `set_auto_optimise_settings`.
+  `release_reservation`, `drain`, `get_auto_optimise_settings`, `get_shadow_report`, `set_auto_optimise_settings`.
   `ballast mcp config --client claude-code|codex|cursor|generic
   [--transport stdio|streamable-http]` prints a client entry. It refers to `BALLASTD_TOKEN`
   (change with `--token-env`) and never contains the secret. It names an address only if you give `--url` or
@@ -361,6 +361,33 @@ against simulated Windows calls.
 - RAM comes from `GlobalMemoryStatusEx`. VRAM of AMD, NVIDIA and Intel cards comes from the
   registry and performance counters, in total and per process. Integrated GPUs get no VRAM
   pool. If the use of two cards cannot be told apart, nothing is admitted.
+
+### Tested with an AMD card
+
+Measured with 0.6.2 on a Radeon RX 9070 XT, with llama.cpp (Vulkan) and a 4B model, on
+25 December 2026.
+
+| What | Result |
+| --- | --- |
+| Memory of the card | Within 42 MiB of what Windows shows; that figure itself moved by up to 65 MiB between two readings |
+| Memory of the model's process | Equal to the `Local Usage` counter of Windows, 4845 MiB |
+| Start and release, 5 times | Ready in 5.3 to 6.1 s, released in 1.7 to 2.1 s, process gone each time |
+| Two models that don't fit together, 9 switches | 5.6 to 6.3 s until the new one is ready, no errors |
+| Daemon killed with a model loaded | Model gone after 1.1 s, nothing left after a restart |
+
+Shadow mode was tested there afterwards, before its release. With little room it wrote down three stops of an idle test server and stopped
+nothing. A model on llama.cpp, whose use is not known, was never on that list, and Auto Optimise left it alone in
+`aggressive` too, while it did stop the idle test server. In 1,252 samples during six switches, the card never held both models.
+
+What doesn't work yet:
+
+- **Auto Optimise can't judge llama-server or Ollama.** Their use is "not known", so it never
+  stops them. There is no `kind` for the metrics of llama-server; `kind = "vllm"` doesn't read them.
+- **Two workloads on one port.** On any system, a readiness probe accepts whichever server answers
+  its address. If another program or a second copy already serves that port, a start counts as ready
+  too early. Give each profile a port of its own, and share one copy through `placement_group`.
+- A second lease on a running profile without a `placement_group` starts a new copy. If only one
+  fits, that evicts the running one and loads the model again.
 - Commands are argument lists, so `.bat` and `.cmd` files are refused. Name the real program.
 - Workloads get a small set of Windows variables plus the profile's `env`, never the tokens.
 - Not available: Docker workloads, the `demo` driver, `calibrate`, Unix sockets and the PSI
@@ -501,17 +528,29 @@ cooldown_s = 120
 
 | Setting | Default | Range | Meaning |
 | --- | --- | --- | --- |
-| `balanced_room_percent`, `aggressive_room_percent` | 10, 20 | 1 to 50 | Acts below this room for new work |
+| `balanced_room_percent`, `aggressive_room_percent` | 10, 20 | 0.5 to 50 | Acts below this room for new work |
 | `balanced_pressure_s`, `aggressive_pressure_s` | 45, 15 | 5 to 3600 | The room has to stay that low for this long |
 | `cooldown_s` | 120 | 10 to 86400 | Pause after stopping something |
 | `stops_per_pass` | 1 | 1 to 10 | Stops before that pause. Each needs a verified release and a new measurement |
+| `protect_recent_s` | 0 | 0 to 86400 | Never stops what was used within this time. Counts on top of `idle_after_s` and of recent use |
 | `plan_lifetime_s` | 300 | 30 to 3600 | How long a plan of the Optimise button can be confirmed |
 | `answer_timeout_s` | 1.5 | 0.2 to 10 | How long a model server may take to report its use |
+| `shadow` | off | on or off | Writes down what it would stop. See below |
 
 A change from the dashboard, the command line or MCP applies at once, is kept in `auto-optimise.json` in the state
 directory, and counts more than the file. `ballast auto show` says where each value comes from, and `ballast auto reset`
 goes back to the file or the default. A value outside its range is refused with the range. `ballast auto mode
 off|balanced|aggressive` is the control itself, which no restart keeps.
+
+**Shadow mode** shows what Auto Optimise would do on your machine before you turn it on: `ballast auto set shadow=on`, or
+the switch under **Advanced**. It stops nothing, also while Auto Optimise is on. Several sets of settings are
+judged side by side on the same measurements: Balanced and Aggressive as you set them, the defaults, and one that acts late (below 3%).
+For each stop it notes the workload, the reason and the free memory, and then looks when that workload was used again: within
+5, 15 or 60 minutes means that the stop would have been a mistake. `ballast auto shadow`, `GET /optimise/shadow` and the MCP tool
+`get_shadow_report` show the result, and each stop is an `event=optimise.shadow` line in the log. The figures are kept in memory: they
+start again with the daemon and after each change of these settings. Workloads whose server reports no figures of its use are
+never stopped, so they do not appear. What Auto Optimise did stop is judged in the same way, under the name `real`, also without shadow mode. A request that began since the last reading of a server (up to 15 s) counts as a mistake, though the
+real Auto Optimise asks again right before a stop and would have seen it.
 
 The dashboard shows measured usage, the largest sampled usage in each pool since
 monitoring began and what the ledger still holds. A sampled peak can miss short

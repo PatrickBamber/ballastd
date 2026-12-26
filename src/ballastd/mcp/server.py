@@ -98,6 +98,7 @@ class Backend(Protocol):
     async def release_reservation(self, request: ReservationReleaseArgs) -> JsonObject: ...
     async def drain(self, request: DrainRequest) -> JsonObject: ...
     async def auto_settings(self) -> JsonObject: ...
+    async def shadow(self) -> JsonObject: ...
     async def change_auto_settings(self, change: AutoSettingsChange) -> JsonObject: ...
 
 
@@ -174,6 +175,10 @@ async def _drain(backend: Backend, args: DrainRequest) -> JsonObject:
 
 async def _auto_settings(backend: Backend, _: NoArguments) -> JsonObject:
     return await backend.auto_settings()
+
+
+async def _shadow(backend: Backend, _: NoArguments) -> JsonObject:
+    return await backend.shadow()
 
 
 async def _change_auto_settings(backend: Backend, args: AutoSettingsChange) -> JsonObject:
@@ -295,6 +300,16 @@ TOOLS: tuple[Tool, ...] = (
         NoArguments,
         Scope.READ,
         _auto_settings,
+    ),
+    Tool(
+        "get_shadow_report",
+        "Shadow of Auto Optimise",
+        "What Auto Optimise would have stopped with several settings, why, and how soon it was "
+        "needed again. Nothing was stopped for this. Empty unless the setting shadow is on. "
+        "Read-only.",
+        NoArguments,
+        Scope.READ,
+        _shadow,
     ),
     Tool(
         "set_auto_optimise_settings",

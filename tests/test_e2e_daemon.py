@@ -487,6 +487,7 @@ def test_mcp_stdio(auth_daemon: Daemon) -> None:
         "release_reservation",
         "drain",
         "get_auto_optimise_settings",
+        "get_shadow_report",
         "set_auto_optimise_settings",
     }
     assert replies[3]["result"]["structuredContent"]["pools"][0]["pool"] == "unified"
