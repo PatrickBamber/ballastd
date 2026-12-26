@@ -430,7 +430,7 @@ def _line(record: Record, why: str) -> str:
 
 
 def _jobs(arguments: argparse.Namespace, config: Config, registry: Registry) -> int:
-    store, limits = Jobs(registry.directory), config.jobs
+    store, limits = Jobs(registry.directory, config.jobs.grace_s), config.jobs
     with registry.locked():
         found = store.expire(store.all(), limits.keep_s, limits.keep_finished)
         running = registry.jobs()
@@ -463,16 +463,16 @@ def _show(record: Record, why: str, *, as_json: bool) -> None:
         print(_told(each))
 
 
-def _one(job_id: str, registry: Registry, *, as_json: bool) -> int:
+def _one(job_id: str, config: Config, registry: Registry, *, as_json: bool) -> int:
     with registry.locked():
-        record = Jobs(registry.directory).settled(job_id)
+        record = Jobs(registry.directory, config.jobs.grace_s).settled(job_id)
         running = registry.jobs()
     _show(record, _why(record, running), as_json=as_json)
     return 0
 
 
 def _wait(arguments: argparse.Namespace, config: Config, registry: Registry) -> int:
-    store = Jobs(registry.directory)
+    store = Jobs(registry.directory, config.jobs.grace_s)
     longest = config.jobs.wait_s if arguments.timeout is None else arguments.timeout
     until = time.monotonic() + longest
     while True:
@@ -492,7 +492,7 @@ def _wait(arguments: argparse.Namespace, config: Config, registry: Registry) -> 
 
 
 def _output(arguments: argparse.Namespace, config: Config, registry: Registry) -> int:
-    store = Jobs(registry.directory)
+    store = Jobs(registry.directory, config.jobs.grace_s)
     store.read(arguments.job)
     data = store.tail(arguments.job, arguments.bytes or config.jobs.shown_bytes)
     sys.stdout.flush()
@@ -502,7 +502,7 @@ def _output(arguments: argparse.Namespace, config: Config, registry: Registry) -
 
 
 def _cancel(arguments: argparse.Namespace, config: Config, registry: Registry) -> int:
-    store = Jobs(registry.directory)
+    store = Jobs(registry.directory, config.jobs.grace_s)
     with registry.locked():
         record = store.settled(arguments.job)
         if record.finished:
@@ -553,7 +553,7 @@ def _main(argv: Sequence[str] | None) -> int:
         "config": lambda: _config(arguments),
         "checkpoint": lambda: runner.checkpoint(registry),
         "status": lambda: (
-            _one(arguments.job, registry, as_json=arguments.as_json)
+            _one(arguments.job, load(), registry, as_json=arguments.as_json)
             if arguments.job
             else _status(load(), registry, as_json=arguments.as_json)
         ),

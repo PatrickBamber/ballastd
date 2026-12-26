@@ -51,6 +51,7 @@ FINISHED: Final = frozenset({"succeeded", "failed", "cancelled", "gave_up", "los
 _ID_RE: Final = re.compile(r"[0-9a-f]{32}")
 _CLAIM_RE: Final = re.compile(r"[A-Za-z0-9][\x21-\x7e]{0,511}")
 _FILES: Final = (
+    "orphan",
     "record.json",
     "submit.lock",
     "run.lock",
@@ -144,8 +145,9 @@ def _is_locked(path: Path) -> bool:
 
 
 class Jobs:
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, grace_s: float = 10.0) -> None:
         self.root = directory / "async"
+        self._grace_s = grace_s
 
     def directory(self, job_id: str) -> Path:
         if _ID_RE.fullmatch(job_id) is None:
@@ -213,8 +215,9 @@ class Jobs:
         return (self.directory(job_id) / "cancel").exists()
 
     def settled(self, job_id: str) -> Record:
-        """The record as it stands. If nobody looks after the job any more, that is written down
-        and what is left of it is ended. Only while :meth:`Registry.locked` is held."""
+        """The record as it stands. If nobody looks after the job any more, what is left of it is
+        ended, and the job counts as lost once that is gone. Each call takes this one step further
+        and none waits for it. Only while :meth:`Registry.locked` is held."""
         record = self.read(job_id)
         if record.finished or self.alive(job_id):
             return record
@@ -223,11 +226,29 @@ class Jobs:
             return record
         reason = "its supervisor ended before it did"
         if record.runner and record.runner_began and began(record.runner) == record.runner_began:
-            end(record.runner, command_pid(self.directory(job_id)), signal.SIGTERM)
-            reason += "; what still ran was asked to end"
-        record = self.lost(record, reason)
+            self._end_orphan(record)
+            reason += "; what still runs is being ended"
+            if record.reason == reason:
+                return record
+            record = replace(record, reason=reason)
+        else:
+            record = self.lost(record, reason)
         self.write(record)
         return record
+
+    def _end_orphan(self, record: Record) -> None:
+        asked = self.directory(record.id) / "orphan"
+        command = command_pid(self.directory(record.id))
+        try:
+            passed = time.time() - asked.stat().st_mtime
+        except FileNotFoundError:
+            asked.touch(mode=0o600)
+            end(record.runner, command, signal.SIGTERM)
+            return
+        if not 0 <= passed <= 2 * self._grace_s + 5:
+            end(record.runner, command, signal.SIGKILL, spare=False)
+        elif passed > self._grace_s:
+            end(record.runner, command, signal.SIGKILL)
 
     def lost(self, record: Record, reason: str) -> Record:
         """What is written down if nobody saw the end of the job. If its command had begun, that

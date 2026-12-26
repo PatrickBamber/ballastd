@@ -1162,7 +1162,9 @@ def ownership_set(
     """Change settings: ballast ownership set required=true thread_env=T3CODE_THREAD_ID,MY_ID"""
     values: dict[str, Any] = {}
     for change in changes:
-        name, _, text = change.partition("=")
+        name, given, text = change.partition("=")
+        if not given:
+            _fail(EXIT_INVALID, "invalid_arguments", "use NAME=VALUE", as_json=as_json)
         if name.endswith("_env"):
             values[name] = [each for each in text.split(",") if each]
         else:

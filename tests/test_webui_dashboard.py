@@ -1105,6 +1105,10 @@ def test_a_reservation_shows_who_it_is_for(tmp_path: Path) -> None:
         e["attrs"].get("title") == "Thread: " + "t" * 60 for e in elements(page, "reservations")
     )
     assert "1 of 1 say who they are for" in text(page["areas"]["reservations-coverage"])
+    given = busy_daemon("control")
+    given["status"]["reservations"][0]["identity"] = {"pid": 7}
+    unsaid = show(tmp_path, **given)["seen"][0]
+    assert "Did not say" in text(unsaid["areas"]["reservations"])
     older = show(tmp_path, **busy_daemon("control"))["seen"][0]
     assert "Did not say" not in text(older["areas"]["reservations"])
     assert text(older["areas"]["reservations-coverage"]) == ""

@@ -479,7 +479,7 @@ def test_the_settings_from_the_command_line(stub: Stub) -> None:
     assert run.invoke(main, ["ownership", "reset", "--all", "--url", stub.url]).exit_code == 0
     assert stub.seen[-1][3] == dict.fromkeys(SETTINGS)
     before = len(stub.seen)
-    for wrong in ("required=maybe", "nothing=1", "thread_env=A-B"):
+    for wrong in ("required=maybe", "nothing=1", "thread_env=A-B", "thread_env"):
         refused = run.invoke(main, ["ownership", "set", wrong, "--url", stub.url])
         assert refused.exit_code == EXIT_INVALID, refused.output
     assert len(stub.seen) == before
