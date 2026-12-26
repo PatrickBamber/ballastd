@@ -445,6 +445,18 @@ def test_a_part_that_fails_does_not_lose_the_other(
     assert read_result(folder) == found
 
 
+def test_a_start_that_the_time_limit_ends_is_named_as_cut_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def ended(run: Any, *_: object) -> None:
+        run.until = 0.0
+        raise BenchFailed("the private daemon did not start")
+
+    monkeypatch.setattr(measure, "_daemon", ended)
+    found, _ = run_bench(real_job(tmp_path / "out", bench_probes=False))
+    assert found.problems == ("daemon: cut short by bench_time_limit_s",)
+
+
 def test_the_private_daemon_reserves_where_its_workload_is(tmp_path: Path) -> None:
     job = real_job(tmp_path / "out", bench_probes=False)
     full = {
