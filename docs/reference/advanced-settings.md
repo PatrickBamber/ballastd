@@ -29,7 +29,7 @@ or invalid at startup, the daemon starts with `config`/`default` values and repo
 | --- | --- | --- | --- | --- | --- | --- |
 | Auto Optimise | `[auto_optimise]` | `auto-optimise.json` | `ballast auto show\|set\|reset` | `GET`/`POST /optimise/settings` | `get_auto_optimise_settings`, `set_auto_optimise_settings` | **Workloads > Advanced** |
 | Ownership | `[ownership]` | `ownership.json` | `ballast ownership show\|set\|reset` | `GET`/`POST /ownership` | `get_ownership_settings`, `set_ownership_settings` | **Detailed tables > Reservations > Advanced: who a reservation is for** |
-| Advanced (Windows commit guard) | `[advanced]` | `advanced.json` | `ballast advanced show\|set\|reset` | `GET`/`POST /settings/advanced` | `get_advanced_settings`, `set_advanced_settings` | *Not yet in Web UI* |
+| Advanced (Windows commit guard) | `[advanced]` | `advanced.json` | `ballast advanced show\|set\|reset` | `GET`/`POST /settings/advanced` | `get_advanced_settings`, `set_advanced_settings` | **Settings > Advanced** |
 
 Auth scopes across HTTP API and MCP:
 
