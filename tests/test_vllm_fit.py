@@ -15,6 +15,7 @@ import pytest
 from ballastd.api.schemas import PlanResponse
 from ballastd.errors import StateStoreCorrupt
 from ballastd.failedoutput import keep
+from ballastd.launchfingerprint import LaunchFingerprint
 from ballastd.lease import ProcessIdentity
 from ballastd.metrics import (
     VllmReading,
@@ -27,9 +28,11 @@ from ballastd.orchestrator import StartFailed
 from ballastd.orchestrator.advice import AdvisedWorkload, SeenCache, advise
 from ballastd.orchestrator.cachewatch import CacheWatch
 from ballastd.store import DB_FILENAME, StateStore
-from ballastd.store.sqlite import CacheUse
+from ballastd.store.sqlite import LAUNCHES_KEPT, CacheUse
+from ballastd.workload import WorkloadSpec
 from tests.helpers import UMA
 from tests.test_orchestrator_harness import GIB, SimHost, make_orchestrator, spec
+from tests.test_orchestrator_recovery import _recover
 from tests.test_webui import NODE
 from tests.test_webui_dashboard import profile, show
 
@@ -102,9 +105,18 @@ def store(tmp_path: Path) -> Any:
         yield made
 
 
-def running(store: StateStore) -> None:
+def served(length: int) -> WorkloadSpec:
+    argv = ["vllm", "serve", "m", "--kv-cache-memory-bytes", "8G", "--max-model-len", str(length)]
+    return spec("llm", {"host": 8 * GIB}, launch={"argv": argv})
+
+
+A, B = served(4096), served(8192)
+LAUNCH_A = LaunchFingerprint.of(spec("llm", {"host": 8 * GIB}).launch)
+
+
+def running(store: StateStore, profile_: WorkloadSpec | None = None) -> None:
     host = SimHost(UMA)
-    orch = make_orchestrator(host, store, [spec("llm", {"host": 8 * GIB})])
+    orch = make_orchestrator(host, store, [profile_ or spec("llm", {"host": 8 * GIB})])
     asyncio.run(orch.acquire("llm", "agent", workload_id="llm-1"))
 
 
@@ -113,14 +125,14 @@ def test_the_peak_and_the_time_survive_a_restart(store: StateStore) -> None:
     watch = CacheWatch(store, longest_gap_s=60)
     for second, fill in ((0, 0.1), (30, 0.25), (330, 0.0), (360, 0.0)):
         watch.note("llm-1", reading(fill, running=bool(fill)), second * NS)
-    kept = store.cache_use("llm")
+    kept = store.cache_use("llm", LAUNCH_A)
     assert kept is not None
     assert (kept.peak_bytes, kept.busy_readings) == (2 * GIB, 2)
     assert kept.watched_ns == 30 * NS
     again = CacheWatch(store, longest_gap_s=60)
     for second in range(400, 740, 30):
         again.note("llm-1", reading(0.0, running=0), second * NS)
-    after = store.cache_use("llm")
+    after = store.cache_use("llm", LAUNCH_A)
     assert after is not None
     assert after.peak_bytes == 2 * GIB
     assert after.watched_ns == kept.watched_ns + 300 * NS
@@ -132,7 +144,7 @@ def test_an_extra_reading_only_raises_the_peak(store: StateStore) -> None:
     watch.note("llm-1", reading(0.1), 0)
     for step in range(1, 9):
         watch.note("llm-1", reading(0.5), step * NS // 4, extra=True)
-    kept = store.cache_use("llm")
+    kept = store.cache_use("llm", LAUNCH_A)
     assert kept is not None
     assert (kept.peak_bytes, kept.busy_readings) == (4 * GIB, 1)
 
@@ -142,7 +154,7 @@ def test_another_size_starts_from_nothing(store: StateStore) -> None:
     watch = CacheWatch(store, longest_gap_s=60)
     watch.note("llm-1", reading(0.5), 0)
     watch.note("llm-1", reading(0.0, size=4 * GIB), 10 * NS)
-    kept = store.cache_use("llm")
+    kept = store.cache_use("llm", LAUNCH_A)
     assert kept is not None
     assert (kept.reserved_bytes, kept.peak_bytes, kept.watched_ns) == (4 * GIB, 0, 0)
 
@@ -153,17 +165,122 @@ def test_what_was_not_read_is_not_kept(store: StateStore) -> None:
     watch.note("llm-1", None, 0)
     watch.note("llm-1", VllmReading(kv_cache=0.5), 0)
     watch.note("gone", reading(0.5), 0)
-    assert store.cache_use("llm") is None
+    assert store.cache_use("llm", LAUNCH_A) is None
 
 
-def test_a_row_changed_by_hand_fails_the_store_closed(tmp_path: Path) -> None:
+def used(launch: LaunchFingerprint, name: str = "llm", **figures: int) -> CacheUse:
+    values = {"reserved_bytes": GIB, "conversation_bytes": GIB, "peak_bytes": 1, **figures}
+    return CacheUse(
+        spec_name=name,
+        launch=launch,
+        watched_ns=values.pop("watched_ns", 0),
+        busy_readings=values.pop("busy_readings", 0),
+        **values,
+    )
+
+
+def numbered(number: int) -> LaunchFingerprint:
+    return LaunchFingerprint(digest=f"{number:064x}")
+
+
+def start(orch: Any, workload_id: str) -> None:
+    asyncio.run(orch.acquire("llm", "agent", workload_id=workload_id))
+
+
+def test_a_peak_belongs_to_the_launch_it_was_read_under(store: StateStore) -> None:
+    launch_a, launch_b = LaunchFingerprint.of(A.launch), LaunchFingerprint.of(B.launch)
+    host = SimHost(UMA)
+    start(make_orchestrator(host, store, [A]), "a-1")
+    watch = CacheWatch(store, longest_gap_s=60)
+    watch.note("a-1", reading(0.5), 0)
+    watch.note("a-1", reading(0.5), 30 * NS)
+    watch.note("a-1", reading(0.75), 40 * NS)
+    first = store.cache_use("llm", launch_a)
+    assert first is not None
+    assert (first.peak_bytes, first.watched_ns) == (6 * GIB, 40 * NS)
+    assert store.cache_use("llm", launch_b) is None
+    start(make_orchestrator(SimHost(UMA), store, [B]), "b-1")
+    watch.note("b-1", reading(0.25), 50 * NS)
+    second = store.cache_use("llm", launch_b)
+    assert second is not None
+    assert (second.peak_bytes, second.watched_ns) == (2 * GIB, 0)
+    assert store.cache_use("llm", launch_a) == first
+    start(make_orchestrator(SimHost(UMA), store, [A]), "a-2")
+    again = CacheWatch(store, longest_gap_s=60)
+    again.note("a-2", reading(0.0, running=0), 100 * NS)
+    again.note("a-2", reading(0.875), 130 * NS)
+    back = store.cache_use("llm", launch_a)
+    assert back is not None
+    assert (back.peak_bytes, back.watched_ns) == (7 * GIB, 70 * NS)
+
+
+def test_only_the_launches_kept_last_stay(store: StateStore) -> None:
+    for number in range(3):
+        store.keep_cache_use(used(numbered(number), "other"))
+    for number in range(LAUNCHES_KEPT + 3):
+        store.keep_cache_use(used(numbered(number)))
+    kept = [n for n in range(LAUNCHES_KEPT + 3) if store.cache_use("llm", numbered(n))]
+    assert kept == list(range(3, LAUNCHES_KEPT + 3))
+    store.keep_cache_use(used(numbered(3), peak_bytes=2))
+    store.keep_cache_use(used(numbered(100)))
+    assert store.cache_use("llm", numbered(3)) is not None
+    assert store.cache_use("llm", numbered(4)) is None
+    assert all(store.cache_use("other", numbered(n)) for n in range(3))
+
+
+def test_a_workload_without_a_known_launch_is_not_recorded(tmp_path: Path) -> None:
     path = tmp_path / DB_FILENAME
     with StateStore.create(path) as made:
-        made.keep_cache_use(
-            CacheUse(spec_name="llm", reserved_bytes=GIB, conversation_bytes=GIB, peak_bytes=1)
-        )
+        running(made)
     with contextlib.closing(sqlite3.connect(path)) as conn, conn:
-        conn.execute("UPDATE cache_use SET spec_name = 'not a name!'")
+        conn.execute("DELETE FROM workload_launches")
+    with StateStore.open(path) as store:
+        record = store.get_workload("llm-1")
+        assert record is not None
+        assert record.launch is None
+        CacheWatch(store, longest_gap_s=60).note("llm-1", reading(0.5), 0)
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM cache_use").fetchone() == (0,)
+
+
+def test_a_running_workload_keeps_the_launch_it_was_started_with(tmp_path: Path) -> None:
+    path = tmp_path / DB_FILENAME
+    host = SimHost(UMA)
+    with StateStore.create(path) as made:
+        start(make_orchestrator(host, made, [A]), "llm-1")
+
+    async def scenario() -> None:
+        orch, _ = await _recover(host, path, specs=[B])
+        try:
+            CacheWatch(orch.store, longest_gap_s=60).note("llm-1", reading(0.5), 0)
+            record = orch.store.get_workload("llm-1")
+            assert record is not None
+            assert record.launch == LaunchFingerprint.of(A.launch)
+            assert orch.store.cache_use("llm", LaunchFingerprint.of(A.launch)) is not None
+            assert orch.store.cache_use("llm", LaunchFingerprint.of(B.launch)) is None
+        finally:
+            orch.store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("change", "value"),
+    [
+        ("UPDATE cache_use SET spec_name = ?", "not a name!"),
+        ("UPDATE cache_use SET launch = ?", "z" * 64),
+        ("UPDATE workload_launches SET launch = ?", "A" * 64),
+    ],
+)
+def test_a_row_changed_by_hand_fails_the_store_closed(
+    tmp_path: Path, change: str, value: str
+) -> None:
+    path = tmp_path / DB_FILENAME
+    with StateStore.create(path) as made:
+        running(made)
+        made.keep_cache_use(used(LAUNCH_A))
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(change, (value,))
     with pytest.raises(StateStoreCorrupt):
         StateStore.open(path)
 

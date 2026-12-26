@@ -464,6 +464,7 @@ def test_v2_to_v3_migration_adds_reservations(tmp_path: Path) -> None:
         "times of successful starts",
         "use of the KV cache",
         "identity of reservation owners",
+        "launch configuration of the KV cache figures",
     )
     with StateStore.open(path) as s:
         assert s.schema_version == SCHEMA_VERSION
@@ -1067,6 +1068,7 @@ def test_v3_to_v4_keeps_reservations_unattributed(tmp_path: Path) -> None:
         "times of successful starts",
         "use of the KV cache",
         "identity of reservation owners",
+        "launch configuration of the KV cache figures",
     )
     with StateStore.open(path) as s:
         assert s.list_reservations() == (old,)
@@ -1088,6 +1090,7 @@ def test_v4_to_v5_adds_an_empty_table_of_start_times(tmp_path: Path) -> None:
         "times of successful starts",
         "use of the KV cache",
         "identity of reservation owners",
+        "launch configuration of the KV cache figures",
     )
     with StateStore.open(path) as s:
         assert s.get_workload("done") is not None
@@ -1097,13 +1100,14 @@ def test_v4_to_v5_adds_an_empty_table_of_start_times(tmp_path: Path) -> None:
 
 
 class TestFrozenMigrations:
-    def test_snapshot_7_pins_the_live_schema(self) -> None:
+    def test_snapshot_8_pins_the_live_schema(self) -> None:
         from ballastd.store import migrations  # noqa: PLC0415
 
-        assert SCHEMA_VERSION == 7, "freeze v8 per the migrations module docstring"
+        assert SCHEMA_VERSION == 8, "freeze v9 per the migrations module docstring"
         from ballastd.store.schema import SCHEMA_STATEMENTS  # noqa: PLC0415
 
-        assert migrations._V7_STATEMENTS == SCHEMA_STATEMENTS
+        assert migrations._V8_STATEMENTS == SCHEMA_STATEMENTS
+        assert SCHEMA_SNAPSHOTS[8] == migrations._V8_STATEMENTS
         assert SCHEMA_SNAPSHOTS[7] == migrations._V7_STATEMENTS
         assert SCHEMA_SNAPSHOTS[6] == migrations._V6_STATEMENTS
         assert SCHEMA_SNAPSHOTS[5] == migrations._V5_STATEMENTS

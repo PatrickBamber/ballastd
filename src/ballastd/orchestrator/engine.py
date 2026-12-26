@@ -117,6 +117,7 @@ from ballastd.errors import (
     UnknownWorkload,
 )
 from ballastd.history import WorkloadHistory
+from ballastd.launchfingerprint import LaunchFingerprint
 from ballastd.lease import (
     Lease,
     ProcessIdentity,
@@ -949,6 +950,7 @@ class Orchestrator:
             charges=spec.charges,
             created_at_ns=now,
             updated_at_ns=now,
+            launch=LaunchFingerprint.of(spec.launch),
         )
         self._commit(
             "admit",

@@ -70,6 +70,7 @@ from ballastd.errors import (
     UnknownReservation,
     UnknownWorkload,
 )
+from ballastd.launchfingerprint import LaunchFingerprint
 from ballastd.lease import Lease, ProcessIdentity, bind, check_release, renew
 from ballastd.lifecycle import (
     CHARGED_STATES,
@@ -102,6 +103,7 @@ START_TIMES_KEPT = 5
 """How many times of successful starts are kept per profile."""
 
 __all__ = [
+    "LAUNCHES_KEPT",
     "START_TIMES_KEPT",
     "CacheUse",
     "StateStore",
@@ -193,9 +195,10 @@ _Size = Annotated[int, Field(strict=True, gt=0, lt=2**63)]
 
 
 class CacheUse(StrictModel):
-    """What was seen of the KV cache of a profile while it had this size."""
+    """What was seen of the KV cache of a profile under one launch configuration."""
 
     spec_name: Identifier
+    launch: LaunchFingerprint
     reserved_bytes: _Size
     conversation_bytes: _Size
     """What one conversation of the greatest length takes."""
@@ -212,6 +215,9 @@ class WorkloadRecord(StrictModel):
     charges: NonEmptyFrozenMap[Identifier, ByteCount]
     created_at_ns: TimestampNs
     updated_at_ns: TimestampNs
+    launch: LaunchFingerprint | None = None
+    """Of the command it was admitted with, whatever the configuration says later. ``None``:
+    not known, as it was admitted before schema v8."""
 
     @model_validator(mode="after")
     def _ordered(self) -> Self:
@@ -572,6 +578,11 @@ class StateStore:
                 " VALUES (?, ?, ?)",
                 [(record.workload_id, d, b) for d, b in sorted(record.charges.items())],
             )
+            if record.launch is not None:
+                conn.execute(
+                    "INSERT INTO workload_launches (workload_id, launch) VALUES (?, ?)",
+                    (record.workload_id, record.launch.digest),
+                )
 
     def get_workload(self, workload_id: str) -> WorkloadRecord | None:
         with _wrapped(f"reading workload {workload_id}"):
@@ -667,13 +678,17 @@ class StateStore:
             return tuple(row[0] for row in rows.fetchall())
 
     def keep_cache_use(self, use: CacheUse) -> None:
-        """Replace what is known of the KV cache of a profile."""
+        """Replace what is known of the KV cache of a profile under one launch configuration.
+        Only the :data:`LAUNCHES_KEPT` configurations that were kept last stay."""
         with self.transaction(), _wrapped(f"keeping the cache use of {use.spec_name}"):
-            self._live().execute(
-                "INSERT OR REPLACE INTO cache_use (spec_name, reserved_bytes, conversation_bytes,"
-                " peak_bytes, watched_ns, busy_readings) VALUES (?, ?, ?, ?, ?, ?)",
+            conn = self._live()
+            conn.execute(
+                "INSERT OR REPLACE INTO cache_use (spec_name, launch, reserved_bytes,"
+                " conversation_bytes, peak_bytes, watched_ns, busy_readings)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     use.spec_name,
+                    use.launch.digest,
                     use.reserved_bytes,
                     use.conversation_bytes,
                     use.peak_bytes,
@@ -681,10 +696,17 @@ class StateStore:
                     use.busy_readings,
                 ),
             )
+            conn.execute(
+                "DELETE FROM cache_use WHERE spec_name = ? AND rowid NOT IN ("
+                "SELECT rowid FROM cache_use WHERE spec_name = ? ORDER BY rowid DESC LIMIT ?)",
+                (use.spec_name, use.spec_name, LAUNCHES_KEPT),
+            )
 
-    def cache_use(self, spec_name: str) -> CacheUse | None:
+    def cache_use(self, spec_name: str, launch: LaunchFingerprint) -> CacheUse | None:
+        """What was seen under exactly this launch configuration."""
         with _wrapped(f"reading the cache use of {spec_name}"):
-            return next(iter(_read_cache_use(self._live(), spec_name)), None)
+            found = _read_cache_use(self._live(), spec_name)
+        return next((use for use in found if use.launch == launch), None)
 
     # -- leases --------------------------------------------------------------------------
 
@@ -981,14 +1003,21 @@ def validate_contents(conn: sqlite3.Connection, path: Path) -> None:
 
 def _read_cache_use(conn: sqlite3.Connection, spec_name: str | None = None) -> list[CacheUse]:
     """Every row must be valid."""
-    fields = tuple(CacheUse.model_fields)
+    fields = tuple(CacheUse.model_fields)[2:]
     rows = conn.execute(
-        "SELECT spec_name, reserved_bytes, conversation_bytes, peak_bytes, watched_ns,"
+        "SELECT spec_name, launch, reserved_bytes, conversation_bytes, peak_bytes, watched_ns,"
         " busy_readings FROM cache_use WHERE ? IS NULL OR spec_name = ?",
         (spec_name, spec_name),
     ).fetchall()
     try:
-        return [CacheUse(**dict(zip(fields, row, strict=True))) for row in rows]
+        return [
+            CacheUse(
+                spec_name=name,
+                launch=LaunchFingerprint(digest=launch),
+                **dict(zip(fields, figures, strict=True)),
+            )
+            for name, launch, *figures in rows
+        ]
     except ValidationError as exc:
         raise StateStoreCorrupt(f"invalid cache use: {exc}") from exc
 
@@ -1056,6 +1085,9 @@ def _workload_from_row(conn: sqlite3.Connection, row: tuple[object, ...]) -> Wor
             (row[0],),
         ).fetchall()
     )
+    launch = conn.execute(
+        "SELECT launch FROM workload_launches WHERE workload_id = ?", (row[0],)
+    ).fetchone()
     try:
         return WorkloadRecord.model_validate(
             {
@@ -1066,6 +1098,7 @@ def _workload_from_row(conn: sqlite3.Connection, row: tuple[object, ...]) -> Wor
                 "created_at_ns": row[4],
                 "updated_at_ns": row[5],
                 "charges": charges,
+                "launch": None if launch is None else LaunchFingerprint(digest=launch[0]),
             }
         )
     except ValidationError as exc:
@@ -1103,3 +1136,7 @@ def _lease_from_row(row: tuple[object, ...]) -> Lease:
         )
     except ValidationError as exc:
         raise StateStoreCorrupt(f"invalid lease row {row[0]!r}: {exc}") from exc
+
+
+LAUNCHES_KEPT = 8
+"""Launch configurations per profile whose use of the KV cache is kept."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import sqlite3
 from collections.abc import Iterable
@@ -266,3 +267,39 @@ def test_migration_framework_rules(tmp_path: Path) -> None:
         migrate(path, migrations=(Migration(1, 2, "broken", broken), *MIGRATIONS[1:]))
     assert _digest(path) == before
     assert migrate(path).migrated
+
+
+@pytest.mark.parametrize("version", [6, 7])
+def test_to_v8_keeps_workloads_and_forgets_the_cache_figures(tmp_path: Path, version: int) -> None:
+    path = tmp_path / DB_FILENAME
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("BEGIN")
+    for stmt in SCHEMA_SNAPSHOTS[version]:
+        conn.execute(stmt)
+    conn.execute("INSERT INTO workloads VALUES ('run', 'llama', 'agent', 'running', 1, 5)")
+    conn.execute(_C, ("run", "gpu0", 8 * GIB))
+    conn.execute(_C, ("run", "host", GIB))
+    lease = ("l", "run", "agent", 3, None, None, BOOT_ID, 42, 7, "/a.scope", 3, 3, 0)
+    conn.execute("INSERT INTO leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", lease)
+    conn.execute("INSERT INTO start_times VALUES ('llama', 0, 11)")
+    conn.execute("INSERT INTO start_times VALUES ('llama', 1, 22)")
+    conn.execute("INSERT INTO cache_use VALUES ('llama', 1024, 512, 100, 7, 3)")
+    conn.execute(f"PRAGMA user_version = {version}")
+    conn.execute("COMMIT")
+    conn.close()
+    report = migrate(path)
+    assert (report.from_version, report.to_version) == (version, SCHEMA_VERSION)
+    assert report.applied[-1] == "launch configuration of the KV cache figures"
+    with StateStore.open(path) as store:
+        run = store.get_workload("run")
+        assert run is not None
+        assert run.state is S.RUNNING
+        assert run.charges == {"gpu0": 8 * GIB, "host": GIB}
+        assert run.launch is None
+        assert store.get_lease_by_workload("run") is not None
+        assert store.start_times("llama") == (11, 22)
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM cache_use").fetchone() == (0,)
+        assert conn.execute("SELECT COUNT(*) FROM workload_launches").fetchone() == (0,)

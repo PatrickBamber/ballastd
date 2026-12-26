@@ -1,7 +1,8 @@
 """How much of its KV cache each vLLM profile really uses, over days. For advice only.
 
 vLLM takes its whole cache at the start, so the measured memory says nothing about the need.
-The highest fill that was read is kept in the store. Readings are samples: a short peak in
+The highest fill that was read is kept in the store, for the launch configuration that the
+server was started with: another one starts from nothing. Readings are samples: a short peak in
 between is missed, so the advice leaves room and asks for a day of watching first.
 """
 
@@ -58,10 +59,11 @@ class CacheWatch:
             return
         try:
             record = self._store.get_workload(workload_id)
-            if record is None:
+            if record is None or record.launch is None:
                 return
             found = CacheUse(
                 spec_name=record.spec_name,
+                launch=record.launch,
                 reserved_bytes=size,
                 conversation_bytes=one,
                 peak_bytes=min(size, round(reading.kv_cache * size)),
@@ -73,7 +75,7 @@ class CacheWatch:
 
     def _note(self, workload_id: str, found: CacheUse, now_ns: int) -> None:
         size = found.reserved_bytes
-        kept = self._store.cache_use(found.spec_name)
+        kept = self._store.cache_use(found.spec_name, found.launch)
         if kept is not None and kept.reserved_bytes != size:
             kept = None
         watched = self._watched.get(workload_id)

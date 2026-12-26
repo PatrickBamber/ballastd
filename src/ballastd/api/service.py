@@ -77,6 +77,7 @@ from ballastd.errors import (
     UnknownReservation,
     UnknownWorkload,
 )
+from ballastd.launchfingerprint import LaunchFingerprint
 from ballastd.lease import Lease, TimerChoice, expires_at_ns, is_expired
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
@@ -319,19 +320,24 @@ class BallastService:
                     and orch.measurement_problem is None
                     and (gpu_seen or not devices & set(entry.charges)),
                     typical_start_s=self._typical_start_s(record.spec_name),
-                    cache=self._seen_cache(entry.workload_id, record.spec_name),
+                    cache=self._seen_cache(record),
                 )
             )
         return tuple(found)
 
-    def _seen_cache(self, workload_id: str, spec_name: str) -> SeenCache | None:
+    def _seen_cache(self, record: WorkloadRecord) -> SeenCache | None:
+        """``None`` also if the workload was started with another launch configuration than its
+        profile has now: advice from the one would be wrong for the other."""
         orch = self.runtime.orchestrator
-        use = orch.store.cache_use(spec_name)
         try:
-            argv = orch.spec(spec_name).launch.argv
+            launch = orch.spec(record.spec_name).launch
         except UnknownSpec:
             return None
-        block = self.runtime.optimiser.cache.block_bytes.get(workload_id)
+        if record.launch is None or record.launch != LaunchFingerprint.of(launch):
+            return None
+        argv = launch.argv
+        use = orch.store.cache_use(record.spec_name, record.launch)
+        block = self.runtime.optimiser.cache.block_bytes.get(record.workload_id)
         if use is None or block is None or kv_cache_reservation(argv) != use.reserved_bytes:
             return None
         return SeenCache(
