@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from ballastd.ledger import CommitGuard, CommitReading
 from ballastd.orchestrator import (
     Draining,
     InsufficientMemory,
@@ -289,5 +291,26 @@ def test_a_waiting_workload_leaves_nothing_behind(store: StateStore) -> None:
             await drained
         assert orch.store.list_leases() == ()
         assert_consistent(orch)
+
+    run(scenario())
+
+
+def test_a_request_above_the_commit_limit_holds_nobody_up(
+    store: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        orch = orchestrator(store, Rules("fifo"))
+        orch.set_commit_guard(CommitGuard(True, 0))
+        read = orch._sweeper.read
+        commit = CommitReading(16 * GIB, 16 * GIB)
+        monkeypatch.setattr(orch._sweeper, "read", lambda *a: replace(read(*a), commit=commit))
+        big = asyncio.ensure_future(
+            orch.reserve(20 * GIB, "big", ttl_s=60.0, wait_s=30.0, evict=False)
+        )
+        await asleep(orch, 1)
+        await orch.reserve(GIB, "small", ttl_s=60.0, evict=False)
+        assert not big.done()
+        big.cancel()
+        await asyncio.gather(big, return_exceptions=True)
 
     run(scenario())

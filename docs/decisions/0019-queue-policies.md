@@ -23,6 +23,9 @@ but for an eviction it stays priority 0: otherwise any caller could stop other w
 **Whoever begins to evict has left the queue.** Otherwise a better request that arrives meanwhile would take the turn, and something
 would have been stopped for nothing.
 
+**What cannot fit waits behind all others.** A request above the commit limit of Windows may wait for a larger page file, but it
+never holds others up.
+
 **Ageing is a threshold, for every policy.** After `queue_ageing_s` an item goes first. That is easier to explain and to test than a
 priority that grows, and it works with policies that have no priority.
 
@@ -37,6 +40,7 @@ merges all queues with the same function. Ages are exchanged, never times, as th
 
 **bcoord has a copy of the file.** Neither package may import the other. A test fails if the copies differ. With `queue.policy = "auto"`
 bcoord asks ballastd for the name of the policy, so one change counts for both.
+All its jobs share the last answer (for 10 minutes, `policy.json`): two jobs that remember different policies would wait for each other.
 
 ## What it cannot do
 

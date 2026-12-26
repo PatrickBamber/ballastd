@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -515,3 +517,61 @@ def test_a_file_is_written_whole_or_not_at_all(
         settings.write(link, "newer")
     assert real.read_text() == "new"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["config.toml", "real.toml"]
+
+
+@pytest.fixture
+def two(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """Two runners with one registry, and the entries of an older and a more important job."""
+    config = Config(enabled=True)
+    registry = Registry(tmp_path / "state")
+    monkeypatch.setattr(runner, "load", lambda: config)
+    request = runner.Request(kind="batch", command=("fake",), memory_bytes=8 * GIB)
+    runs = [runner._Run(request, config, registry) for _ in range(2)]
+    fields: dict[str, Any] = {"id": "", "kind": "batch", "memory_bytes": 8 * GIB}
+    with registry.locked():
+        old = registry.add(Job(name="old", **fields))
+        new = registry.add(Job(name="new", priority=9, **fields))
+        old.update(since=old.job.since - 1)
+    yield runs, old, new
+    old.close()
+    new.close()
+
+
+def said(policy: str, room: int) -> dict[str, Any]:
+    pool = {"kind": "ram", "pool": "ram", "headroom_bytes": room * GIB, "floor_bytes": 0}
+    return {"pools": [pool], "queue": {"policy": policy}}
+
+
+def test_jobs_agree_on_the_order_while_ballastd_does_not_answer(two: Any) -> None:
+    (first, second), old, new = two
+    memory = Memory(available=99 * GIB)
+    for each in (first, second):
+        each.platform = SimpleNamespace(memory=lambda: memory)
+    first.ballast = SimpleNamespace(status=lambda: said("priority", 0))
+    second.ballast = SimpleNamespace(status=lambda: said("fifo", 0))
+    first._reason(old)
+    second._reason(new)
+    first.ballast = second.ballast = SimpleNamespace(status=lambda: None)
+    assert "fifo" in second._reason(new)[0]
+    assert first._reason(old)[0] is None
+
+
+def test_the_room_of_a_job_that_starts_during_the_look_is_not_given_twice(two: Any) -> None:
+    (first, second), old, new = two
+    old.update(state="running", held_by_ballastd=True)
+
+    def status() -> dict[str, Any]:
+        first._marker(old.job).touch()
+        return said("fifo", 10)
+
+    second.ballast = SimpleNamespace(status=status)
+    assert "room for 2.0 GiB" in second._reason(new)[0]
+    second.ballast = SimpleNamespace(status=lambda: said("fifo", 10))
+    assert second._reason(new)[0] is None
+
+
+def test_a_damaged_list_of_turns_is_left_out(tmp_path: Path) -> None:
+    registry = Registry(tmp_path)
+    text = json.dumps({"a": 10**400, "b": -1, "c": 5.0, "d": True})
+    (tmp_path / "turns.json").write_text(text, encoding="utf-8")
+    assert registry.turns() == {"c": 5.0}

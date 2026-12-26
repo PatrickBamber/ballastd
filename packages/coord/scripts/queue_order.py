@@ -44,9 +44,14 @@ def call(method: str, path: str, body: dict[str, object] | None = None) -> Any:
         return json.load(answer)
 
 
-def waiting() -> int:
+def status() -> str:
     done = subprocess.run(["bcoord", "status"], capture_output=True, text=True, check=True)  # noqa: S607
-    return sum(f"waiting: {name}" in done.stdout for name, _ in JOBS)
+    return done.stdout
+
+
+def waiting() -> int:
+    shown = status()
+    return sum(f"waiting: {name}" in shown for name, _ in JOBS)
 
 
 def observed(policy: str, room: int, log: Path) -> list[str]:
@@ -63,7 +68,7 @@ def observed(policy: str, room: int, log: Path) -> list[str]:
             until = time.monotonic() + 120
             while waiting() < number:
                 if time.monotonic() > until:
-                    raise SystemExit(f"{name} does not wait")
+                    raise SystemExit(f"{name} does not wait:\n{status()}")
                 time.sleep(0.3)
     finally:
         call("DELETE", f"/reservations/{made['reservation_id']}", {"owner": "blocker"})

@@ -11,8 +11,9 @@ import pytest
 from click.testing import CliRunner
 
 from ballastd.advancedsettings import SETTINGS, AdvancedSettings, AdvancedSettingsChange
+from ballastd.api import placement, queueview
 from ballastd.api.queueview import _Status, ahead_of, merged
-from ballastd.api.schemas import ProfileView
+from ballastd.api.schemas import PlanResponse, ProfileView
 from ballastd.cli import main
 from ballastd.client import BallastClient
 from ballastd.mcp.server import TOOLS
@@ -188,6 +189,12 @@ def test_the_status_shows_the_queue_only_if_there_is_something_to_say(tmp_path: 
     daemon(tmp_path, scenario)
 
 
+def _profile(**fields: Any) -> ProfileView:
+    made: Any = ProfileView
+    found: ProfileView = made.model_construct(**fields)
+    return found
+
+
 def queued(key: str, waited: float, **more: Any) -> dict[str, Any]:
     fields = {"kind": "reservation", "stage": "room", "pools": ["ram"], "bytes": GIB}
     return {"id": key, "owner": key, "waited_s": waited, **fields, **more}
@@ -264,3 +271,45 @@ def test_placement_counts_who_would_go_first() -> None:
     )
     for policy, ahead in (("first_fit", 0), ("fifo", 2), ("priority", 1)):
         assert ahead_of(status(policy, *waiting), profile) == ahead
+
+
+def test_a_fair_share_counts_what_is_held_where_another_policy_rules() -> None:
+    here = status("fair_share", queued("ann", 9.0), queued("bob", 1.0))
+    held = {"owner": "cli", "bytes": 40 * GIB, "identity": {"thread_id": "ann", "later": 1}}
+    leased = {"owner": "bob", "charges": {"host": GIB}, "lease_id": "l1"}
+    data = {"reservations": [held], "workloads": [leased]}
+    there = _Status.model_validate_json(json.dumps(data))
+    order = merged([("a", "A", here), ("b", "B", there)]).waiting
+    assert [each.owner for each in order] == ["bob", "ann"]
+
+
+def test_placement_does_not_count_who_is_passed_by_backfill() -> None:
+    stuck = queued("big", 5.0, is_turn=True)
+    behind = queued("next", 4.0)
+    profile = _profile(charges={"host": GIB}, priority=0)
+    assert ahead_of(status("fifo", stuck, behind), profile) == 2
+    assert ahead_of(status("fifo", stuck, behind, backfill=True), profile) == 1
+    aged = {**stuck, "waited_s": 31.0}
+    assert ahead_of(status("fifo", aged, behind, backfill=True), profile) == 2
+
+
+def test_an_amount_over_several_pools_can_be_larger_than_one_pool() -> None:
+    seen = merged([("a", "A", status("fifo", queued("big", 1.0, bytes=2**63)))])
+    assert seen.waiting[0].bytes == 2**63
+
+
+def test_a_slow_look_at_the_queue_does_not_lose_a_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def request(_: str, __: str, path: str, ___: bytes) -> tuple[int, bytes]:
+        if path == "/status":
+            await asyncio.sleep(5)
+        return 200, b'{"ready": true, "checks": {}}'
+
+    candidate: Any = placement.Candidate
+    plan = candidate.model_construct(reuse=False, environment="there")
+    monkeypatch.setattr(queueview, "_AHEAD_S", 0.05)
+    monkeypatch.setattr(placement, "_DEADLINE_S", 1.0)
+    monkeypatch.setattr(placement, "_choices", lambda *_: [plan])
+    monkeypatch.setattr(PlanResponse, "model_validate_json", lambda _: None)
+    profile = _profile(name="one", charges={"host": GIB}, priority=0)
+    found = asyncio.run(placement.compare_target(request, "there", profile, original=True))
+    assert [each.environment for each in found] == ["there"]

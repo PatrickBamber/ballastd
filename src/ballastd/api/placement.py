@@ -138,13 +138,14 @@ async def compare_target(
             status, data = await request(environment, "POST", "/plan", body)
             if status == 200:
                 found = _choices(environment, profile, PlanResponse.model_validate_json(data))
-                if all(choice.reuse for choice in found):
-                    return found
-                queued = await queued_ahead(request, environment, profile)
-                return [c if c.reuse else c.model_copy(update={"queued": queued}) for c in found]
+            else:
+                return []
     except (ValueError, OSError):
         return []
-    return []
+    if all(choice.reuse for choice in found):
+        return found
+    queued = await queued_ahead(request, environment, profile)
+    return [c if c.reuse else c.model_copy(update={"queued": queued}) for c in found]
 
 
 def register_placement(

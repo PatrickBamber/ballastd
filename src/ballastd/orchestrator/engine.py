@@ -501,7 +501,7 @@ class Orchestrator:
         #: owner release, operator stop, drain or lease expiry stops them at once.
         self._readying: set[str] = set()
         self._reserving: set[str] = set()
-        self._queue = AdmissionQueue(self.now_ns, self._held_by_owner, self._commit_shared)
+        self._queue = AdmissionQueue(self.now_ns, self._held_by_owner, self._commit_room)
         #: The cgroup each reserved process was in when last looked at, by reservation
         #: id. Every stored process target has an entry once a request resolved its
         #: own target, so :meth:`_check_claim` can run without any I/O.
@@ -1123,9 +1123,11 @@ class Orchestrator:
     def _queued_behind(self, request_id: str) -> QueuedBehind:
         return QueuedBehind(request_id, self._queue.rules.policy, self._queue.ahead(request_id))
 
-    def _commit_shared(self) -> bool:
+    def _commit_room(self) -> int | None:
         commit = self._ledger.commit_headroom()
-        return commit is not None and commit.enforced
+        if commit is None or not commit.enforced:
+            return None
+        return commit.limit - commit.floor
 
     def _held_by_owner(self) -> Mapping[str, int]:
         """Bytes that the work of each owner holds. Only the queue policy looks at it."""
