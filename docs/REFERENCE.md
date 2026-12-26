@@ -489,7 +489,7 @@ policy other than the default is chosen.
 `POST /placement` prefers a machine where fewer requests are ahead (`queued`).
 
 `bcoord` follows the policy of ballastd unless its own `queue.policy` names another. How to choose one:
-[Order waiting work](QUEUE.md). Why it is built this way: [decision 0018](decisions/0018-queue-policies.md).
+[Order waiting work](QUEUE.md). Why it is built this way: [decision 0019](decisions/0019-queue-policies.md).
 
 ## Web GUI
 

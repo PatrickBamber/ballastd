@@ -67,7 +67,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `orchestrator/evictions.py` | Which lease ended by an eviction and why, and the cooldown of its profile (pure, in memory only) |
 | `ownership.py`, `identify.py` | Who a reservation is for (`OwnerIdentity`: claims, never used in a decision), `[ownership]`, `<state_dir>/ownership.json`, `detect` (pure); how a client asks `GET /ownership` and finds it. GUI: `web/ownership.js`. Why: `docs/decisions/0013-owner-identity.md` |
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
-| `queuepolicy.py`, `orchestrator/queue.py` | The queue policies (`POLICIES`, pure; the same file is in `ballastd_coord`) and the tickets of requests being admitted. Why: `docs/decisions/0018-queue-policies.md` |
+| `queuepolicy.py`, `orchestrator/queue.py` | The queue policies (`POLICIES`, pure; the same file is in `ballastd_coord`) and the tickets of requests being admitted. Why: `docs/decisions/0019-queue-policies.md` |
 | `api/queueview.py` | `GET /fleet/queue`: the queues of all machines in one order; how many are ahead of a start, for placement |
 | `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`) and the order of the queue (`queue_policy`, `queue_ageing_s`, `queue_backfill`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json` |
 | `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile and launch configuration, over days (table `cache_use`, schema v8), for the `kv_cache` advice only |
