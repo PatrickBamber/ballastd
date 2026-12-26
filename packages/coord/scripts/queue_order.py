@@ -74,6 +74,8 @@ def observed(policy: str, room: int, log: Path) -> list[str]:
 
 
 def main() -> int:
+    command = ["bcoord", "config", "set", "queue.ageing_s", "0"]
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
     pools = call("GET", "/status")["pools"]
     ram = next(pool for pool in pools if pool["kind"] in ("ram", "unified"))
     room = ram["admissible_bytes"] // MIB
