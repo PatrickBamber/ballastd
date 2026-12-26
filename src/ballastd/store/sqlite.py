@@ -41,6 +41,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import stat
@@ -164,19 +165,19 @@ _RESERVATION_FIELDS = (
 _INSERT_RESERVATION = (
     "INSERT INTO reservations (reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s,"
     " created_at_ns, renewed_at_ns, expires_at_ns, revision,"
-    " target_cgroup, target_inode, target_pid, target_start)"
-    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    " target_cgroup, target_inode, target_pid, target_start, identity)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _SELECT_RESERVATION = (
     "SELECT reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s, created_at_ns,"
     " renewed_at_ns, expires_at_ns, revision,"
-    " target_cgroup, target_inode, target_pid, target_start"
+    " target_cgroup, target_inode, target_pid, target_start, identity"
     " FROM reservations WHERE reservation_id = ?"
 )
 _SELECT_RESERVATIONS = (
     "SELECT reservation_id, pool_id, bytes, owner, label, boot_id, ttl_s, created_at_ns,"
     " renewed_at_ns, expires_at_ns, revision,"
-    " target_cgroup, target_inode, target_pid, target_start"
+    " target_cgroup, target_inode, target_pid, target_start, identity"
     " FROM reservations ORDER BY created_at_ns, reservation_id"
 )
 
@@ -759,6 +760,9 @@ class StateStore:
                 (
                     *(getattr(reservation, f) for f in _RESERVATION_FIELDS),
                     *_target_columns(reservation),
+                    None
+                    if reservation.identity is None
+                    else reservation.identity.model_dump_json(exclude_none=True),
                 ),
             )
         return reservation
@@ -1017,7 +1021,7 @@ def _target_columns(
 
 
 def _reservation_from_row(row: tuple[object, ...]) -> Reservation:
-    *fields, cgroup, inode, pid, start = row
+    *fields, cgroup, inode, pid, start, identity = row
     target: dict[str, object] | None = None
     if cgroup is not None:
         target = {"kind": "cgroup", "cgroup_path": cgroup, "cgroup_inode": inode}
@@ -1025,9 +1029,13 @@ def _reservation_from_row(row: tuple[object, ...]) -> Reservation:
         target = {"kind": "pid", "pid": pid, "start_time_ticks": start}
     try:
         return Reservation.model_validate(
-            {**dict(zip(_RESERVATION_FIELDS, fields, strict=True)), "target": target}
+            {
+                **dict(zip(_RESERVATION_FIELDS, fields, strict=True)),
+                "target": target,
+                "identity": None if identity is None else json.loads(str(identity)),
+            }
         )
-    except ValidationError as exc:
+    except (ValidationError, ValueError) as exc:
         raise StateStoreCorrupt(f"invalid reservation row {row[0]!r}: {exc}") from exc
 
 

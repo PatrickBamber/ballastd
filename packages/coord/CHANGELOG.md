@@ -17,6 +17,10 @@ First version, 0.1.0, not released yet.
   `nice`. A `latency` job that such a batch job starts keeps the `utility` level. A configuration file that was made by an earlier build keeps its `background`; `bcoord config reset macos.batch` changes that.
 - `bcoord config get`, `set` and `reset` show and change every setting from the command line.
 - `bcoord enable` and `bcoord disable` turn it on and off. It is off after the installation.
+- `bcoord submit` starts a job that outlives the shell or the turn of an agent, and prints its ID at once. `bcoord jobs`,
+  `status ID`, `wait`, `output` and `cancel` follow it. `--key` makes a repeated submission return the same job.
+- When a submitted job ends, `--wake` sends a message to the agent's thread, `--notify` runs a command and `--webhook` calls an address on this computer.
+- Jobs know the agent thread they run for, and pass it on to ballastd with the memory they reserve.
 - `bcoord disable` also removes its configuration directory if that is empty.
 - Windows: a `batch` job runs below normal priority, and `--mem` also respects the commit limit. `--cpus` is not possible there.
 - With a ballastd that enforces the commit limit, `--mem` waits until the job fits under it too.

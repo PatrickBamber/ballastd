@@ -36,6 +36,7 @@ from ballastd.errors import (
     ReservationOwnerMismatch,
 )
 from ballastd.lease import BootId, CgroupPath, Pid, StartTimeTicks
+from ballastd.ownership import OwnerIdentity
 from ballastd.strict import MAX_BYTES, MIN_SECONDS, Identifier, StrictModel, TimestampNs
 
 __all__ = [
@@ -128,6 +129,8 @@ class Reservation(StrictModel):
     revision: Annotated[int, Strict(), Field(ge=0, le=MAX_BYTES)] = 0
     target: AttributionTarget | None = None
     """What uses the memory (``None``: unattributed, held in full)."""
+    identity: OwnerIdentity | None = None
+    """Who it is for, as the caller says (``None``: it did not say). Never used in a decision."""
 
     @property
     def attribution(self) -> Attribution:
@@ -154,6 +157,7 @@ class Reservation(StrictModel):
         now_ns: int,
         label: str | None = None,
         target: CgroupTarget | PidTarget | None = None,
+        identity: OwnerIdentity | None = None,
     ) -> Reservation:
         return cls(
             reservation_id=reservation_id,
@@ -167,6 +171,7 @@ class Reservation(StrictModel):
             renewed_at_ns=now_ns,
             expires_at_ns=now_ns + ttl_ns(ttl_s),
             target=target,
+            identity=identity,
         )
 
 

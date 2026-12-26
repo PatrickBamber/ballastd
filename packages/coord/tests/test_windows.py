@@ -293,6 +293,25 @@ def test_the_commit_limit_of_ballastd_bounds_the_room(commit: object, room: int)
     assert ram_pool({"pools": [pool], "commit": commit}) == ("ram", room)
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["submit", "--", "python"],
+        ["jobs"],
+        ["status", "0" * 32],
+        ["wait", "0" * 32],
+        ["output", "0" * 32],
+        ["cancel", "0" * 32],
+    ],
+)
+def test_on_windows_submitted_jobs_are_refused_and_say_why(
+    arguments: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(filelock, "on_windows", lambda: True)
+    assert cli.main(arguments) == 2
+    assert "not possible on Windows yet" in capsys.readouterr().err
+
+
 def test_every_module_imports_without_fcntl() -> None:
     source = Path(filelock.__file__).parent
     names = [
@@ -302,14 +321,14 @@ def test_every_module_imports_without_fcntl() -> None:
     ]
     code = (
         "import sys, types, importlib, argparse, ctypes, dataclasses, json, pathlib, shutil\n"
-        "import signal, subprocess, tempfile, tomllib, uuid, importlib.resources\n"
+        "import signal, ssl, subprocess, tempfile, tomllib, uuid, importlib.resources\n"
         "sys.modules['fcntl'] = None\n"
         "sys.modules.setdefault('msvcrt', types.ModuleType('msvcrt'))\n"
         "sys.platform = 'win32'\n"
         f"for name in {names!r}:\n"
         "    importlib.import_module(name)\n"
     )
-    done = subprocess.run(  # noqa: S603
+    done = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False
     )
     assert (done.returncode, done.stderr) == (0, "")
@@ -329,7 +348,7 @@ class Home:
         self.env.pop("BCOORD_JOB", None)
 
     def run(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(  # noqa: S603
+        return subprocess.run(
             [sys.executable, "-m", "ballastd_coord", *arguments],
             env=self.env,
             capture_output=True,
@@ -375,9 +394,7 @@ def test_on_windows_a_killed_job_leaves_the_list(tmp_path: Path) -> None:
     stop = tmp_path / "stop"
     code = f"import os, time\nwhile not os.path.exists({str(stop)!r}): time.sleep(0.1)"
     command = [sys.executable, "-m", "ballastd_coord", "run", "--label", "long", "--"]
-    process = subprocess.Popen(  # noqa: S603
-        [*command, sys.executable, "-c", code], env=home.env
-    )
+    process = subprocess.Popen([*command, sys.executable, "-c", code], env=home.env)
     try:
         until(lambda: home.jobs() == ["long"])
         process.kill()

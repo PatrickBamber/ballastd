@@ -19,11 +19,12 @@ Rules:
   uninitialised (``user_version = 0``), future or unknown versions raise a
   :class:`~ballastd.errors.StateStoreError`.
 
-To add schema v7: v6 is already frozen here (``_V6_STATEMENTS``; a test pins
-it to the live schema while ``SCHEMA_VERSION == 6``). Put the new statements in
+To add schema v8: v7 is already frozen here (``_V7_STATEMENTS``; a test pins
+it to the live schema while ``SCHEMA_VERSION == 7``). Put the new statements in
 :mod:`ballastd.store.schema`, bump ``SCHEMA_VERSION`` and append
-``Migration(5, 6, ...)`` to :data:`MIGRATIONS`, with its DDL written literally
-in the step (never derived from the live schema).
+``Migration(7, 8, ...)`` to :data:`MIGRATIONS`, with its DDL written literally
+in the step (never derived from the live schema). In :data:`SCHEMA_SNAPSHOTS`,
+keep ``7: _V7_STATEMENTS``; the live schema then counts as v8.
 """
 
 from __future__ import annotations
@@ -238,14 +239,48 @@ _V6_CACHE_USE = """
 _V6_STATEMENTS: tuple[str, ...] = (*_V5_STATEMENTS, _V6_CACHE_USE)
 """Schema v6 exactly as released (v5 + use of the KV cache). Never edit."""
 
+_V7_RESERVATIONS = """
+    CREATE TABLE reservations (
+        reservation_id  TEXT    PRIMARY KEY NOT NULL,
+        pool_id         TEXT    NOT NULL,
+        bytes           INTEGER NOT NULL CHECK (bytes > 0),
+        owner           TEXT    NOT NULL,
+        label           TEXT,
+        boot_id         TEXT    NOT NULL,
+        ttl_s           REAL    NOT NULL CHECK (ttl_s >= 0.001),
+        created_at_ns   INTEGER NOT NULL CHECK (created_at_ns >= 0),
+        renewed_at_ns   INTEGER NOT NULL CHECK (renewed_at_ns >= created_at_ns),
+        expires_at_ns   INTEGER NOT NULL CHECK (expires_at_ns > renewed_at_ns),
+        revision        INTEGER NOT NULL CHECK (revision >= 0),
+        target_cgroup   TEXT,
+        target_inode    INTEGER CHECK (target_inode IS NULL OR target_inode > 0),
+        target_pid      INTEGER CHECK (
+                            target_pid IS NULL OR (target_pid > 0 AND target_pid <= 4194304)),
+        target_start    INTEGER CHECK (target_start IS NULL OR target_start >= 0),
+        identity        TEXT,
+        CHECK ((target_cgroup IS NULL) = (target_inode IS NULL)
+               AND (target_pid IS NULL) = (target_start IS NULL)
+               AND (target_cgroup IS NULL OR target_pid IS NULL))
+    ) STRICT
+    """
+"""The ``reservations`` table exactly as schema v7 released it (adds ``identity``). Never edit."""
+
+_V7_STATEMENTS: tuple[str, ...] = (
+    *_V2_STATEMENTS,
+    _V7_RESERVATIONS,
+    _V5_START_TIMES,
+    _V6_CACHE_USE,
+)
+"""Schema v7 exactly as released (v6 + identity of a reservation's owner). Never edit."""
+
 #: The exact schema statements of every version this build can read or produce.
-#: (When v7 lands, keep 6 -> ``_V6_STATEMENTS`` and add ``7: SCHEMA_STATEMENTS``.)
 SCHEMA_SNAPSHOTS: Mapping[int, tuple[str, ...]] = {
     1: _V1_STATEMENTS,
     2: _V2_STATEMENTS,
     3: _V3_STATEMENTS,
     4: _V4_STATEMENTS,
     5: _V5_STATEMENTS,
+    6: _V6_STATEMENTS,
     SCHEMA_VERSION: SCHEMA_STATEMENTS,
 }
 
@@ -355,6 +390,14 @@ def _v5_to_v6(conn: sqlite3.Connection) -> None:
     conn.execute(_V6_CACHE_USE)
 
 
+def _v6_to_v7(conn: sqlite3.Connection) -> None:
+    """v6 -> v7: a reservation may say who it is for; existing ones do not."""
+    conn.execute("ALTER TABLE reservations RENAME TO v6_reservations")
+    conn.execute(_V7_RESERVATIONS)
+    conn.execute("INSERT INTO reservations SELECT *, NULL FROM v6_reservations")
+    conn.execute("DROP TABLE v6_reservations")
+
+
 #: Every known step, in order. Append only.
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, 2, "owners on workloads, armed leases with revisions", _v1_to_v2),
@@ -362,6 +405,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(3, 4, "reservation attribution targets", _v3_to_v4),
     Migration(4, 5, "times of successful starts", _v4_to_v5),
     Migration(5, 6, "use of the KV cache", _v5_to_v6),
+    Migration(6, 7, "identity of reservation owners", _v6_to_v7),
 )
 
 

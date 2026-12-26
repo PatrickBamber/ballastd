@@ -3,7 +3,14 @@
     "ballastd": {
       "command": "ballast",
       "args": ["mcp", "--transport", "stdio", "--token-env", "BALLASTD_TOKEN"],
-      "env_vars": ["BALLAST_URL", "BALLASTD_TOKEN"]
+      "env_vars": [
+        "BALLAST_URL",
+        "BALLASTD_TOKEN",
+        "T3CODE_THREAD_ID",
+        "BALLAST_OWNER_THREAD",
+        "BALLAST_OWNER_RUN",
+        "BALLAST_OWNER_JOB"
+      ]
     }
   }
 }

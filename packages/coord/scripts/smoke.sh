@@ -122,6 +122,18 @@ wait "$BATCH" 2>/dev/null
 BATCH=""
 check "nothing is left" 0 "jobs: none" bcoord status
 
+check "submit prints an ID at once" 0 "" bcoord submit --key one -- sh -c 'echo from the job; exit 3'
+JOB="$(cat "$WORK/out")"
+check "the same key is the same job" 0 "$JOB" bcoord submit --key one -- sh -c 'echo from the job; exit 3'
+check "wait ends with the code of the job" 3 "" bcoord wait "$JOB" --timeout 60
+check "the output is kept" 0 "from the job" bcoord output "$JOB"
+check "submit something long" 0 "" bcoord submit -- sleep 300
+JOB="$(cat "$WORK/out")"
+check "wait has a limit" 124 "" bcoord wait "$JOB" --timeout 1
+check "cancel" 0 "" bcoord cancel "$JOB"
+check "it was cancelled" 143 "" bcoord wait "$JOB" --timeout 60
+check "the list says so" 0 "cancelled" bcoord jobs
+
 PORT="$("$PYTHON" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 mkdir -p "$HOME/.config/ballastd"
 CONFIG="$HOME/.config/ballastd/ballastd.toml"
@@ -140,6 +152,8 @@ check "bcoord finds ballastd" 0 "checked by ballastd" bcoord status
 check "ballastd holds the memory of a job" 0 "held" \
     bcoord run --mem 1G --label held -- ballast reservations
 check "the job inside is nice too" 0 "19" bcoord run --mem 1G -- sh -c 'ps -o ni= -p $$'
+check "ballastd shows whose memory it is" 0 "thread=smoke-thread" \
+    bcoord run --mem 1G --thread smoke-thread -- ballast reservations
 check "the exit code comes through ballastd" 4 "" bcoord run --mem 1G -- sh -c 'exit 4'
 check "ballastd has no room" 75 "ballastd has room for" \
     bcoord run --mem 900T --max-wait 1 -- echo ran
