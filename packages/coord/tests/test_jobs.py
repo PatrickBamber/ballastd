@@ -496,8 +496,8 @@ def test_a_process_that_nobody_reaped_has_ended() -> None:
     child = subprocess.Popen(["sleep", "60"])
     assert jobs.began(child.pid)
     child.kill()
-    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
-    assert jobs.began(child.pid) == ""
+    until(lambda: jobs.began(child.pid) == "")
+    assert child.returncode is None
     child.wait()
 
 
