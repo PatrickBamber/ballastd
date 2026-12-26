@@ -28,6 +28,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WINDOWS = sys.platform == "win32"
 MAC = sys.platform == "darwin"
+FRESH = (
+    "import os, sys; from ballastd.clientconf import user_config_dir; "
+    "from ballastd.tray.setup import find_new; "
+    "sys.exit(find_new(user_config_dir(), os.environ) is None)"
+)
 SETUP = (
     "import os, sys; from pathlib import Path; from ballastd.clientconf import user_config_dir; "
     "from ballastd.tray.setup import find_new; "
@@ -159,6 +164,8 @@ def first_run(python: Path, ballast: Path) -> None:
     before = json.loads(must([ballast, "tray", "autostart", "status", "--json"], environ))
     if before["enabled"]:
         raise Failed("the tray starts at login here already")
+    if run([python, "-P", "-c", FRESH], environ).returncode != 0:
+        raise Failed("ballastd is set up here already")
     must([ballast, "tray", "autostart", "enable"], environ)
     on = json.loads(must([ballast, "tray", "autostart", "status", "--json"], environ))
     check(on["enabled"] and on["program_found"], "the tray would start at the next login")

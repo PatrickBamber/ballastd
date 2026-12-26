@@ -6,13 +6,14 @@ The tray then offers to do what ``ballast init --detect`` and ``ballast service 
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ballastd import hostos
+from ballastd import hostos, service
 from ballastd.client import ApiError, DaemonUnreachable
 from ballastd.clientconf import CONFIG_FILENAME
 from ballastd.tray.model import Local
@@ -29,6 +30,8 @@ _NO_SERVICE = (
     "The configuration is there, but ballastd did not start. "
     "`ballast service install --create-tokens` says why"
 )
+
+_NOT_NEW = "ballastd is set up here already, so nothing was changed"
 
 Run = Callable[[Sequence[str]], bool]
 
@@ -48,6 +51,22 @@ def _run(arguments: Sequence[str]) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return done.returncode == 0
+
+
+def _is_there(path: Path) -> bool:
+    """Also a broken link, and whatever cannot be looked at."""
+    try:
+        return os.path.lexists(path)
+    except OSError:
+        return True
+
+
+def _service_is_there() -> bool:
+    """A service of this user may have a configuration somewhere else."""
+    try:
+        return _is_there(service.service_paths(service.resolve_platform("auto"), "user").unit)
+    except service.ServiceError:
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +89,8 @@ class NewComputer:
         return Local(running=False, startable=False, new=True)
 
     def start(self) -> str:
+        if _is_there(self.config) or _service_is_there():
+            raise ActionFailed(_NOT_NEW)
         config = str(self.config)
         if not self.run(("init", "--detect", "--output", config)):
             raise ActionFailed(_NO_CONFIG)
@@ -82,8 +103,8 @@ class NewComputer:
 
 
 def find_new(directory: Path, environ: Mapping[str, str]) -> NewComputer | None:
-    """``None`` if there is a configuration, or if the tray was pointed at another daemon."""
+    """``None`` if there is a configuration or a service, or the tray shows another daemon."""
     if environ.get("BALLAST_URL") or environ.get("BALLAST_UDS"):
         return None
     config = directory / CONFIG_FILENAME
-    return None if config.exists() or config.is_symlink() else NewComputer(config)
+    return None if _is_there(config) or _service_is_there() else NewComputer(config)

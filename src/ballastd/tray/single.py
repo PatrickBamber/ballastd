@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
 
 from ballastd import hostos
@@ -27,6 +27,7 @@ def _name(watched: str) -> str:
 def only_one(directory: Path, watched: str) -> Iterator[None]:
     """Hold the lock for ``watched``, which is empty for the daemon found by default.
 
+    The file stays: who removes it lets one tray lock the old file and another the new one.
     A folder that cannot be written is no reason to show no icon.
     """
     path = directory / _name(watched)
@@ -44,11 +45,6 @@ def only_one(directory: Path, watched: str) -> Iterator[None]:
         try:
             yield
         finally:
-            if not hostos.is_windows():
-                path.unlink(missing_ok=True)
             hostos.flock_release(fd)
     finally:
         os.close(fd)
-        if hostos.is_windows():
-            with suppress(OSError):
-                path.unlink(missing_ok=True)

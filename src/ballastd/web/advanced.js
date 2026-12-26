@@ -5,17 +5,16 @@ const SOURCES = { saved: "Changed", config: "From ballastd.toml", default: "Defa
 const UNITS = { bytes: "GiB", percent: "%", seconds: "s", count: "" };
 
 const size = (bytes) => String(Number((bytes / GIB).toFixed(3)));
-const textOf = ({ unit }, value) => (unit === "bytes" ? size(value) : String(value));
+const textOf = ({ unit }, value) => String(unit === "bytes" ? value / GIB : value);
 
 const said = ({ unit }, value) => {
   if (unit === "switch") return value ? "on" : "off";
-  return `${textOf({ unit }, value)} ${UNITS[unit]}`.trim();
+  return `${unit === "bytes" ? size(value) : value} ${UNITS[unit]}`.trim();
 };
 
 export function valueOf(setting, text) {
   if (setting.unit === "switch") return text;
   if (String(text).trim() === "") return NaN;
-  if (text === textOf(setting, setting.value)) return setting.value;
   return setting.unit === "bytes" ? Math.round(Number(text) * GIB) : Number(text);
 }
 
