@@ -1,7 +1,7 @@
 """Process groups as workload scopes, for hosts without cgroups (macOS).
 
 A workload is launched as the leader of its own session and process group, so
-its members can be listed (``ps -g``), signalled (``killpg``) and proven gone
+its members can be listed (``ps``), signalled (``killpg``) and proven gone
 (``killpg(pgid, 0)`` fails with ``ESRCH``). Its scope has a synthetic path that
 names one group instance::
 
@@ -18,24 +18,40 @@ A leader with another start time, or a member of another session, proves the
 opposite: the id was reused and the workload is gone. Anything else raises
 :class:`GroupUnproven`. Such a group is never signalled and never counts as gone.
 
-Usage is the resident memory (RSS) of the *largest* member, not the sum. Forked
+A process can leave its group (``setsid``, ``setpgid``) and still belong to the
+workload: it is an *escapee*. Every look at a scope reads one list of all processes with
+their parents and walks down from the group's members and from the escapees recorded
+before. Each descendant outside the group is recorded as ``(pid, start time)``, in memory
+and, once :meth:`ProcessGroupProbe.keep_escapees` named a directory, in
+``<pgid>-<leader start time>.escapees`` there, so the record survives a restart of the
+daemon. A scope is gone only when its group is gone and no recorded escapee runs.
+
+What this does not cover:
+
+* a process that leaves the group, and whose parents up to the workload all end between
+  two looks, is on no list and is missed: it is neither measured nor stopped. That
+  includes a child forked just before the group is killed;
+* a process that launchd or another service starts for the workload is not its
+  descendant and is never tracked.
+
+Usage is the resident memory (RSS) of the *largest* member or escapee, not the sum. Forked
 processes share pages, and ``ps`` counts those once in each of them. The largest
 RSS never exceeds what the group really holds; the rest stays charged. Limits,
 compared to a cgroup:
 
 * a workload spread over several processes gets credit for one of them only;
 * memory that a Metal client allocates through the GPU driver may be missing
-  from RSS. It then stays charged, which is the safe side;
-* a process that starts a session or process group of its own leaves the scope,
-  and is neither measured nor stopped.
+  from RSS. It then stays charged, which is the safe side.
 
 A reservation's process is measured with everything it started
-(:meth:`ProcessGroupProbe.read_trees`), whatever group that is in.
+(:meth:`ProcessGroupProbe.read_trees`), whatever group that is in. A workload's members,
+escapees and all they started are the workload's, never a reservation's.
 """
 
 from __future__ import annotations
 
 import calendar
+import json
 import logging
 import os
 import re
@@ -43,6 +59,7 @@ import subprocess
 import threading
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
 from ballastd.errors import ProbeError, ScopeGone
 from ballastd.lease import ProcessIdentity
@@ -57,6 +74,7 @@ __all__ = [
     "GroupMember",
     "GroupUnproven",
     "ProcessGroupProbe",
+    "ScopeProcesses",
     "group_scope",
     "parse_group_scope",
     "parse_lstart",
@@ -73,6 +91,11 @@ _PS = "/bin/ps"
 _COLUMNS = ("-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "rss=", "-o", "lstart=")
 """One ``-o`` per column: in ``-o pid=,rss=`` BSD ps takes ``,rss=`` as the title of ``pid``."""
 _TREE_COLUMNS = ("-o", "pid=", "-o", "ppid=", *_COLUMNS[2:])
+_ESCAPEES = ".escapees"
+
+Escapees = frozenset[tuple[int, int]]
+"""``(pid, start time)`` of each process of a workload that left its group."""
+
 _SCOPE_RE = re.compile(re.escape(SCOPE_ROOT) + r"/([1-9][0-9]*)-([0-9]+)")
 _LSTART_RE = re.compile(
     r"[A-Z][a-z]{2} ([A-Z][a-z]{2}) +([0-9]{1,2}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) ([0-9]{4})"
@@ -93,6 +116,16 @@ class GroupMember:
     rss_bytes: int
     started: int | None
     """Start time in epoch seconds (``None``: not reported for a zombie)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeProcesses:
+    """The live processes of a scope, from one look."""
+
+    group: tuple[GroupMember, ...]
+    """Members of the group, only if it is proven to be the workload's."""
+    escaped: tuple[GroupMember, ...]
+    """Recorded descendants outside the group."""
 
 
 def group_scope(pgid: int, started: int) -> str:
@@ -160,30 +193,95 @@ def parse_ps_tree(text: str) -> dict[int, tuple[int, GroupMember]]:
     return found
 
 
+def _unread(text: str, processes: Mapping[int, tuple[int, GroupMember]]) -> list[list[str]]:
+    """The fields of each row that :func:`parse_ps_tree` left out."""
+    rows = (line.split() for line in text.splitlines())
+    return [r for r in rows if r and not (r[0].isdecimal() and int(r[0]) in processes)]
+
+
+def _concerns(row: list[str], pgid: int, known: Collection[int], tracked: Collection[int]) -> bool:
+    """Could this unreadable row be a process of the scope? One that says too little could."""
+    if len(row) < 3 or not all(field.isdecimal() for field in row[:3]):
+        return True
+    pid, parent, group = (int(field) for field in row[:3])
+    return group == pgid or pid in known or parent in tracked
+
+
+def _descendants(
+    processes: Mapping[int, tuple[int, GroupMember]], roots: Collection[int]
+) -> set[int]:
+    """``roots`` and everything that descends from them."""
+    children: dict[int, list[int]] = {}
+    for pid, (parent, _) in processes.items():
+        children.setdefault(parent, []).append(pid)
+    found = set(roots)
+    queue = list(found)
+    while queue:
+        for child in children.get(queue.pop(), ()):
+            if child not in found:
+                found.add(child)
+                queue.append(child)
+    return found
+
+
+def _trackable(member: GroupMember) -> bool:
+    """A live process that may be recorded and signalled: never init, the daemon or its group."""
+    own_group = getattr(os, "getpgrp", None)
+    return (
+        not member.zombie
+        and member.started is not None
+        and member.pid > 1
+        and member.pid != os.getpid()
+        and (own_group is None or member.pgid != own_group())
+    )
+
+
+def _parse_escapees(text: str) -> tuple[str, Escapees]:
+    data = json.loads(text)
+    if not isinstance(data, dict) or set(data) != {"boot_id", "escapees"}:
+        raise ValueError("unexpected fields")
+    boot_id, rows = data["boot_id"], data["escapees"]
+    if not isinstance(boot_id, str) or not isinstance(rows, list):
+        raise ValueError("unexpected types")
+    found = set()
+    for row in rows:
+        if not isinstance(row, list) or [type(value) for value in row] != [int, int]:
+            raise ValueError("unexpected types")
+        if row[0] <= 1 or row[1] < 0:
+            raise ValueError("impossible process")
+        found.add((row[0], row[1]))
+    return boot_id, frozenset(found)
+
+
 def trees(
     processes: Mapping[int, tuple[int, GroupMember]],
     targets: Mapping[str, PidTarget],
     groups: Collection[int],
+    escaped: Collection[int] = (),
 ) -> dict[str, tuple[GroupMember, ...]]:
     """Each target's process, first, and the live processes that descend from it.
 
     A process belongs to its nearest target only, so nested targets share nothing. One in
-    a process group of ``groups`` (the workloads') belongs to none, nor does what it
-    started. A target that has ended is absent.
+    a process group of ``groups`` (the workloads') or in ``escaped`` (theirs too) belongs
+    to none, nor does what it started. A target that has ended is absent.
     """
+    workloads = _descendants(
+        processes,
+        [pid for pid, (_, m) in processes.items() if m.pgid in groups or pid in escaped],
+    )
     owners: dict[int, str] = {}
     for key, target in targets.items():
         found = processes.get(target.pid)
         if found is None or found[1].zombie or found[1].started != target.start_time_ticks:
             continue
-        if found[1].pgid not in groups:
+        if target.pid not in workloads:
             owners[target.pid] = key
 
     def owner(pid: int) -> str | None:
         seen: set[int] = set()
         while pid in processes and pid not in seen:
-            parent, member = processes[pid]
-            if member.pgid in groups:
+            parent, _ = processes[pid]
+            if pid in workloads:
                 return None
             if pid in owners:
                 return owners[pid]
@@ -219,6 +317,10 @@ class ProcessGroupProbe:
         self._anchored: set[str] = set()
         self._seen: dict[str, frozenset[tuple[int, int | None]]] = {}
         self._reported: set[str] = set()
+        self._looking = threading.RLock()
+        self._directory: Path | None = None
+        self._escaped: dict[str, Escapees] = {}
+        self._saved: dict[str, Escapees] = {}
 
     def anchor(self, scope: str) -> None:
         """The caller holds the group's leader unreaped, so its id cannot be reused."""
@@ -253,41 +355,160 @@ class ProcessGroupProbe:
             return True
         return True
 
-    def members(self, pgid: int) -> tuple[GroupMember, ...]:
-        """Every member, zombies included.
+    def keep_escapees(self, directory: Path) -> None:
+        """Store the record of escapees in ``directory``, and load it from there."""
+        with self._looking:
+            self._directory = directory
 
-        Linux ``ps -g`` selects a session, so rows of other groups are dropped.
-        """
-        return tuple(row for row in self._ps("-g", str(pgid)) if row.pgid == pgid)
+    def escapees(self, scope: str) -> Escapees:
+        """The recorded processes of this scope that left its group."""
+        with self._looking:
+            known = self._escaped.get(scope)
+            if known is None:
+                known = self._escaped[scope] = self._saved[scope] = self._load(scope)
+            return known
 
-    def survivors(self, scope: str) -> tuple[GroupMember, ...]:
-        """Live members of this group instance; empty only when verified gone.
+    def forget(self, scope: str) -> None:
+        """Drop the stored record of a released scope, and those of earlier boots."""
+        with self._looking:
+            if self._directory is None:
+                self._escaped.pop(scope, None)
+                return
+            path = self._path(self._directory, scope)
+            try:
+                path.unlink(missing_ok=True)
+                path.with_suffix(".partial").unlink(missing_ok=True)
+                boot_id = self.host.read_boot_id()
+                for other in self._directory.glob(f"*{_ESCAPEES}"):
+                    try:
+                        found = _parse_escapees(other.read_text(encoding="utf-8"))[0]
+                    except ValueError:
+                        continue
+                    if found != boot_id:
+                        other.unlink(missing_ok=True)
+            except OSError as exc:
+                raise ProbeError(f"cannot drop the record {path.name}: {exc}") from exc
+            self._escaped.pop(scope, None)
+            self._saved.pop(scope, None)
+
+    @staticmethod
+    def _path(directory: Path, scope: str) -> Path:
+        pgid, started = parse_group_scope(scope)
+        return directory / f"{pgid}-{started}{_ESCAPEES}"
+
+    def _load(self, scope: str) -> Escapees:
+        if self._directory is None:
+            return frozenset()
+        path = self._path(self._directory, scope)
+        try:
+            boot_id, found = _parse_escapees(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return frozenset()
+        except (OSError, ValueError) as exc:
+            raise ProbeError(
+                f"cannot read {path.name} in the launch records, so what left the process "
+                "group is unknown"
+            ) from exc
+        return found if boot_id == self.host.read_boot_id() else frozenset()
+
+    def _record(self, scope: str, found: Escapees) -> None:
+        """Keep ``found``; a failed store is an error and is tried again at the next look."""
+        self._escaped[scope] = found
+        if self._directory is None or self._saved.get(scope, frozenset()) == found:
+            return
+        path = self._path(self._directory, scope)
+        try:
+            if not found:
+                path.unlink(missing_ok=True)
+            else:
+                self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                partial = path.with_suffix(".partial")
+                with partial.open("w", encoding="utf-8") as out:
+                    json.dump({"boot_id": self.host.read_boot_id(), "escapees": sorted(found)}, out)
+                    out.flush()
+                    os.fsync(out.fileno())
+                partial.replace(path)
+        except OSError as exc:
+            raise ProbeError(f"cannot store the record {path.name}: {exc}") from exc
+        self._saved[scope] = found
+
+    def _every(self) -> tuple[dict[int, tuple[int, GroupMember]], list[list[str]]]:
+        """Every process with its parent, and the rows that cannot be read."""
+        text = self._list("-A", *_TREE_COLUMNS)
+        processes = parse_ps_tree(text)
+        return processes, _unread(text, processes)
+
+    def look(self, scope: str) -> ScopeProcesses:
+        """What runs of this scope; empty only when verified gone.
 
         ``ps`` and ``killpg`` must agree: a group that exists but lists no member
         raises :class:`ProbeError` instead of counting as empty. So does a group
         that cannot be told from a later one with the same id
-        (:class:`GroupUnproven`).
+        (:class:`GroupUnproven`), and a row that cannot be read and may be a
+        process of the scope. Escapees are recorded before any of these is raised.
         """
         pgid, started = parse_group_scope(scope)
-        if not self.group_exists(pgid):
-            return self._gone(scope)
-        rows = self.members(pgid)
-        if not rows:
-            if self.group_exists(pgid):
-                raise ProbeError(f"ps lists no member of existing process group {pgid}")
-            return self._gone(scope)
-        live = tuple(row for row in rows if not row.zombie)
-        if not live or not self._is_same_group(scope, pgid, started, rows, live):
-            return self._gone(scope)
-        with self._lock:
-            self._seen[scope] = frozenset((row.pid, row.started) for row in live)
-        return live
+        with self._looking:
+            known = self.escapees(scope)
+            exists = self.group_exists(pgid)
+            if not exists and not known:
+                self._record(scope, known)
+                self._gone(scope)
+                return ScopeProcesses((), ())
+            processes, unread = self._every()
+            if not processes:
+                raise ProbeError("ps lists no process")
+            alive = {
+                pid
+                for pid, began in known
+                if (found := processes.get(pid)) is not None
+                and not found[1].zombie
+                and found[1].started == began
+            }
+            group: tuple[GroupMember, ...] = ()
+            problem: ProbeError | None = None
+            if exists:
+                rows = tuple(m for _, m in processes.values() if m.pgid == pgid)
+                if not rows and self.group_exists(pgid):
+                    problem = ProbeError(f"ps lists no member of existing process group {pgid}")
+                live = tuple(row for row in rows if not row.zombie)
+                try:
+                    if live and self._is_same_group(scope, pgid, started, rows, live):
+                        group = live
+                except GroupUnproven as exc:
+                    problem = exc
+            members = {row.pid for row in group}
+            tracked = _descendants(processes, members | alive)
+            escaped = tuple(
+                processes[pid][1]
+                for pid in sorted(tracked - members)
+                if pid in processes and _trackable(processes[pid][1])
+            )
+            record = frozenset((row.pid, row.started or 0) for row in escaped)
+            pids = {pid for pid, _ in known}
+            unclear = any(_concerns(row, pgid, pids, tracked) for row in unread)
+            self._record(scope, record | known if unclear else record)
+            if unclear:
+                raise ProbeError(f"ps lists a process of {scope} that cannot be read")
+            if problem is not None:
+                raise problem
+            if group:
+                with self._lock:
+                    self._seen[scope] = frozenset((row.pid, row.started) for row in group)
+            else:
+                self._gone(scope)
+            return ScopeProcesses(group, escaped)
 
-    def _gone(self, scope: str) -> tuple[GroupMember, ...]:
+    def survivors(self, scope: str) -> tuple[GroupMember, ...]:
+        """Live members of this group instance and its escapees; see :meth:`look`."""
+        found = self.look(scope)
+        return found.group + found.escaped
+
+    def _gone(self, scope: str) -> None:
+        """Forget what proved the group. The record of escapees is not touched."""
         with self._lock:
             self._seen.pop(scope, None)
             self._reported.discard(scope)
-        return ()
 
     def _is_same_group(
         self,
@@ -330,11 +551,11 @@ class ProcessGroupProbe:
         return not self.survivors(cgroup_path)
 
     def scope_state(self, cgroup_path: str) -> ScopeState:
-        """An empty process group no longer exists, so there is nothing between the two."""
+        """Members and escapees are all there is, so there is nothing between the two."""
         return ScopeState.POPULATED if self.survivors(cgroup_path) else ScopeState.REMOVED
 
     def read_scope_memory(self, cgroup_path: str) -> ScopeMemory:
-        """RSS of the largest member: a lower bound, whatever pages members share."""
+        """RSS of the largest member or escapee: a lower bound, whatever pages they share."""
         rows = self.survivors(cgroup_path)
         if not rows:
             raise ScopeGone(f"process group {cgroup_path} no longer exists")
@@ -418,14 +639,58 @@ class ProcessGroupProbe:
         return row.started
 
     def group_of_pid(self, pid: int) -> str | None:
-        """The scope ``pid`` is in. Unknown (an error) once the group's leader has exited."""
+        """The scope ``pid`` is in. Unknown (an error) once the group's leader has exited.
+
+        An escapee, and what descends from a workload's group, is in that workload's scope.
+        """
         row = self.process(pid)
         if row is None:
             return None
+        if (workload := self._workload_of(row)) is not None:
+            return workload
         leader = row if row.pgid == pid else self.process(row.pgid)
         if leader is None or leader.started is None:
             raise ProbeError(f"the leader of process group {row.pgid} has exited")
         return group_scope(row.pgid, leader.started)
+
+    def _scopes(self) -> set[str]:
+        """Every scope this probe watched or has a stored record of."""
+        with self._lock:
+            found = self._anchored | set(self._seen)
+        found |= {scope for scope, escaped in self._escaped.items() if escaped}
+        if self._directory is None:
+            return found
+        try:
+            names = [path.stem for path in self._directory.glob(f"*{_ESCAPEES}")]
+        except OSError as exc:
+            raise ProbeError(f"cannot list the launch records: {exc}") from exc
+        return found | {
+            f"{SCOPE_ROOT}/{name}" for name in names if _SCOPE_RE.fullmatch(f"{SCOPE_ROOT}/{name}")
+        }
+
+    def _workload_of(self, row: GroupMember) -> str | None:
+        """The scope of the workload that ``row`` left or descends from, if it did."""
+        with self._looking:
+            scopes = sorted(self._scopes())
+            if not scopes:
+                return None
+            groups = {parse_group_scope(scope)[0]: scope for scope in scopes}
+            escaped = {entry: scope for scope in scopes for entry in self.escapees(scope)}
+        if (row.pid, row.started) in escaped:
+            return escaped[(row.pid, row.started or 0)]
+        if row.pgid in groups:
+            return None
+        processes, _ = self._every()
+        pid, seen = row.pid, set[int]()
+        while pid in processes and pid not in seen:
+            parent, member = processes[pid]
+            if (pid, member.started) in escaped:
+                return escaped[(pid, member.started or 0)]
+            if member.pgid in groups:
+                return groups[member.pgid]
+            seen.add(pid)
+            pid = parent
+        return None
 
     def read_process_usage(self, pid: int, start_time_ticks: int) -> int:
         """Resident memory of one process instance."""
@@ -447,10 +712,16 @@ class ProcessGroupProbe:
         if not targets:
             return {}
         groups = {parse_group_scope(scope)[0] for scope in scopes}
+        recorded = {entry for scope in scopes for entry in self.escapees(scope)}
         processes = parse_ps_tree(self._list("-A", *_TREE_COLUMNS))
+        escaped = {
+            pid
+            for pid, began in recorded
+            if pid in processes and processes[pid][1].started == began
+        }
         exact: dict[str, int] = {}
         shared: dict[str, int] = {}
-        for key, members in trees(processes, targets, groups).items():
+        for key, members in trees(processes, targets, groups, escaped).items():
             alone = [self._held_alone(member) for member in members]
             if alone[0] is None:
                 shared[key] = max(member.rss_bytes for member in members)

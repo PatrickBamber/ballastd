@@ -256,8 +256,8 @@ def test_unrelated_group_that_reuses_the_id_is_never_signalled(
 ) -> None:
     """The recorded group is gone, its id was reused, and the new leader has exited.
 
-    A group in another session is known not to be ours. Linux ``ps -g`` lists sessions,
-    so there it is an error instead; either way nothing is signalled.
+    A group in its own session cannot be told from the workload's, so it is an error. A
+    group in another session is known not to be ours; either way nothing is signalled.
     """
     pgid, bystander = leaderless_group(tmp_path, new_session=new_session)
     try:
@@ -650,6 +650,127 @@ def test_reservations_for_forks_are_not_credited_twice(mac: Mac) -> None:
 
         asyncio.run(mac.serve(scenario))
         job.communicate(timeout=10)
+
+
+SLEEP_READY = f"import time; {READY}time.sleep(120)"
+STUBBORN_READY = (
+    f"import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); {READY}time.sleep(120)"
+)
+
+
+def escaping(directory: Path, *, child: str) -> tuple[str, ...]:
+    """A leader whose child starts a session of its own; it ends once ``go`` exists."""
+    code = (
+        "import pathlib, subprocess, sys, time\n"
+        f"kid = subprocess.Popen([sys.executable, '-c', {child!r}],"
+        " stdout=subprocess.PIPE, start_new_session=True)\n"
+        "kid.stdout.readline()\n"
+        "pathlib.Path(sys.argv[1] + '.part').write_text(str(kid.pid))\n"
+        "pathlib.Path(sys.argv[1] + '.part').rename(sys.argv[1])\n"
+        "while not pathlib.Path(sys.argv[2]).exists(): time.sleep(0.02)\n"
+    )
+    return python(code, str(directory / "up"), str(directory / "go"))
+
+
+@pytest.fixture
+def escapee(tmp_path: Path) -> Iterator[Callable[[], int]]:
+    """The PID of the child that left its group; it is ended after the test."""
+    up = tmp_path / "up"
+
+    def pid() -> int:
+        wait_for(up.exists)
+        return int(up.read_text())
+
+    yield pid
+    if up.exists():
+        with suppress(ProcessLookupError):
+            os.kill(int(up.read_text()), signal.SIGKILL)
+
+
+def gone(pid: int) -> bool:
+    return FakeMac().groups().process(pid) is None
+
+
+@pytest.mark.parametrize("child", [SLEEP_READY, STUBBORN_READY], ids=["sleeps", "ignores-term"])
+def test_a_child_with_a_session_of_its_own_is_held_and_stopped(
+    driver: MacosProcessDriver,
+    probe: ProcessGroupProbe,
+    tmp_path: Path,
+    escapee: Callable[[], int],
+    child: str,
+) -> None:
+    process = driver.launch("job", LaunchSpec(argv=escaping(tmp_path, child=child)))
+    kid = escapee()
+    assert os.getpgid(kid) != process.pid
+    assert not driver.is_drained(process)
+    assert probe.group_of_pid(kid) == process.cgroup_path
+    (tmp_path / "go").touch()
+    wait_for(lambda: not driver.is_alive(process))
+    assert not driver.is_drained(process), "the child still holds memory"
+    assert probe.scope_state(process.cgroup_path) is ScopeState.POPULATED
+    assert [m.pid for m in probe.survivors(process.cgroup_path)] == [kid]
+    with pytest.raises(DriverError):
+        driver.finalize(process)
+    assert not gone(kid)
+    driver.stop(process, grace=0.2)
+    assert gone(kid)
+    assert records(tmp_path) == []
+
+
+def test_a_restarted_daemon_still_knows_the_child_that_left(
+    driver: MacosProcessDriver, tmp_path: Path, escapee: Callable[[], int]
+) -> None:
+    process = driver.launch("job", LaunchSpec(argv=escaping(tmp_path, child=STUBBORN_READY)))
+    kid = escapee()
+    assert not driver.is_drained(process)
+    (tmp_path / "go").touch()
+    wait_for(lambda: not driver.is_alive(process))
+    driver._children[process].wait(timeout=10)
+    restarted = MacosProcessDriver(tmp_path / "launches", probe=FakeMac().groups())
+    assert not restarted.is_drained(process)
+    assert not restarted.reclaim_scope("job"), "killed, but not yet verified"
+    wait_for(lambda: restarted.reclaim_scope("job"))
+    assert gone(kid)
+    assert records(tmp_path) == []
+
+
+def test_daemon_does_not_credit_memory_while_a_child_that_left_lives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, escapee: Callable[[], int]
+) -> None:
+    monkeypatch.setattr(
+        "ballastd.api.runtime.OrchestratorConfig",
+        partial(OrchestratorConfig, kill_timeout_s=0.3, poll_interval_s=0.05),
+    )
+    monkeypatch.setattr(MacosProcessDriver, "kill", lambda *_: None)
+    config = make_config(tmp_path, reap_interval_s=0.2)
+    spec = config.workloads[0].model_copy(
+        update={
+            "launch": LaunchSpec(argv=escaping(tmp_path, child=STUBBORN_READY)),
+            "stop_grace_s": 0.1,
+        }
+    )
+    mac = Mac(config.model_copy(update={"workloads": (spec,)}))
+
+    async def scenario(c: AsgiClient) -> None:
+        got = await c.request("POST", "/leases", {"workload": "hog", "owner": "me"})
+        assert got.status in (200, 201), got.data
+        kid = escapee()
+        await c.request("DELETE", f"/leases/{got.data['lease']['lease_id']}", {"owner": "me"})
+        assert not gone(kid)
+        assert (await pool(c))["debt_bytes"] > GIB - 128 * MIB
+        (row,) = (await c.request("GET", "/workloads")).data
+        assert row["state"] == "stopping"
+        os.kill(kid, signal.SIGKILL)
+
+        async def released() -> bool:
+            return bool((await pool(c))["debt_bytes"] == 0)
+
+        await until(released)
+
+    try:
+        asyncio.run(mac.serve(scenario))
+    finally:
+        mac.close()
 
 
 def test_docker_workload_is_refused_on_macos(mac: Mac) -> None:
