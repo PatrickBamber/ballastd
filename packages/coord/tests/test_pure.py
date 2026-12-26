@@ -575,3 +575,13 @@ def test_a_damaged_list_of_turns_is_left_out(tmp_path: Path) -> None:
     text = json.dumps({"a": 10**400, "b": -1, "c": 5.0, "d": True})
     (tmp_path / "turns.json").write_text(text, encoding="utf-8")
     assert registry.turns() == {"c": 5.0}
+
+
+@pytest.mark.parametrize("at", [10**400, -1, True, "now", None, float("nan"), 1.0])
+def test_a_damaged_or_old_policy_is_left_out(tmp_path: Path, at: object) -> None:
+    registry = Registry(tmp_path)
+    registry.note_policy("fifo")
+    assert registry.policy() == "fifo"
+    text = json.dumps({"policy": "fifo", "at": at})
+    (tmp_path / "policy.json").write_text(text, encoding="utf-8")
+    assert registry.policy() is None
