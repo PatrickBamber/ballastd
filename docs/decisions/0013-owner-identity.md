@@ -26,7 +26,7 @@ unknown fields.
 
 **Only names that were seen.** `T3CODE_THREAD_ID` was read inside real threads of T3 Code with Claude, Codex and Antigravity. T3 Code sets no variable for the
 run, so there is no default for it. Other apps can be added in the settings.
-`BALLAST_OWNER_THREAD`, which is read first, works with any harness; [0014](0014-harness-adapters.md) says what `bcoord` assumes.
+`BALLAST_OWNER_THREAD`, which is read first, works with any harness; [0018](0018-harness-adapters.md) says what `bcoord` assumes.
 
 **Never the command line.** Only the name of the program is kept, and only if it is a plain word.
 
