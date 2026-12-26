@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Final
 
-from ballastd_coord.platforms.base import output
+from ballastd_coord.platforms.base import completed
 
 if sys.platform != "win32":
     import fcntl
@@ -37,6 +37,7 @@ __all__ = [
     "FINISHED",
     "Jobs",
     "Output",
+    "PsUnavailable",
     "Record",
     "UnknownJob",
     "began",
@@ -66,6 +67,10 @@ _LARGEST: Final = 65536
 
 class UnknownJob(Exception):
     """There is no such job, or its record has expired."""
+
+
+class PsUnavailable(Exception):
+    """``ps`` did not say which processes there are, so none of them counts as gone."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,7 +223,9 @@ class Jobs:
     def settled(self, job_id: str) -> Record:
         """The record as it stands. If nobody looks after the job any more, what is left of it is
         ended, and the job counts as lost once that is gone. Each call takes this one step further
-        and none waits for it. Only while :meth:`Registry.locked` is held."""
+        and none waits for it. While it cannot be told what is left, the job does not count as
+        ended and the reason says so: ``ps_unavailable`` or ``environment_unreadable``. Only
+        while :meth:`Registry.locked` is held."""
         record = self.read(job_id)
         if record.finished or self.alive(job_id):
             return record
@@ -226,17 +233,26 @@ class Jobs:
         if record.finished:
             return record
         reason = "its supervisor ended before it did"
-        alive = bool(record.runner_began) and began(record.runner) == record.runner_began
-        left = set() if alive else _left_of(record)
+        try:
+            alive = bool(record.runner_began) and began(record.runner) == record.runner_began
+            left, unknown = (set(), False) if alive else _left_of(record)
+            if alive or left:
+                self._end_orphan(record, left)
+        except PsUnavailable:
+            return self._noted(record, "ps_unavailable")
+        if unknown:
+            return self._noted(record, "environment_unreadable")
         if alive or left:
-            self._end_orphan(record, left)
-            reason += "; what still runs is being ended"
-            if record.reason == reason:
-                return record
-            record = replace(record, reason=reason)
-        else:
-            record = self.lost(record, reason)
+            return self._noted(record, reason + "; what still runs is being ended")
+        record = self.lost(record, reason)
         self.write(record)
+        return record
+
+    def _noted(self, record: Record, reason: str) -> Record:
+        """The record of a job that has not ended, with this reason."""
+        if record.reason != reason:
+            record = replace(record, reason=reason)
+            self.write(record)
         return record
 
     def _end_orphan(self, record: Record, left: set[int]) -> None:
@@ -246,11 +262,11 @@ class Jobs:
         try:
             passed = time.time() - asked.stat().st_mtime
         except FileNotFoundError:
-            asked.touch(mode=0o600)
             if left:
                 _signal(left, signal.SIGTERM)
-                return
-            end(record.runner, command, signal.SIGTERM)
+            else:
+                end(record.runner, command, signal.SIGTERM)
+            asked.touch(mode=0o600)
             return
         if left:
             if not 0 <= passed <= self._grace_s:
@@ -357,9 +373,16 @@ class Output:
 
 
 def _ps(*arguments: str) -> str:
-    """What ``ps`` prints, also if ``PATH`` does not lead to it."""
+    """What ``ps`` prints, also if ``PATH`` does not lead to it. Nothing if no process is as
+    asked for, which ``ps`` tells by ending with 1 without a word."""
     places = f"{os.environ.get('PATH', os.defpath)}{os.pathsep}/bin{os.pathsep}/usr/bin"
-    return output([shutil.which("ps", path=places) or "ps", *arguments]) or ""
+    done = completed([shutil.which("ps", path=places) or "ps", *arguments])
+    if done is not None:
+        if done.returncode == 0:
+            return done.stdout
+        if done.returncode == 1 and not (done.stdout.strip() or done.stderr.strip()):
+            return ""
+    raise PsUnavailable("`ps` does not work")
 
 
 def began(pid: int) -> str:
@@ -380,20 +403,26 @@ def command_pid(directory: Path) -> int:
 
 
 def _session(pid: int) -> int:
+    """The session of a process, or 0 if it has gone meanwhile."""
     try:
         return os.getsid(pid)
-    except OSError:
+    except ProcessLookupError:
         return 0
+    except OSError:
+        raise PsUnavailable("the session of a process cannot be read") from None
 
 
 def _processes() -> dict[int, tuple[int, int]]:
     """Parent and session of every process that has not ended."""
     text = _ps("-A", "-o", "pid=", "-o", "ppid=", "-o", "stat=")
     rows = [line.split() for line in text.splitlines()]
+    rows = [row for row in rows if len(row) == 3 and row[0].isdigit() and row[1].isdigit()]
+    if not rows:
+        raise PsUnavailable("`ps` lists no process at all")
     return {
         int(row[0]): (int(row[1]), _session(int(row[0])))
         for row in rows
-        if len(row) == 3 and row[0].isdigit() and row[1].isdigit() and not row[2].startswith("Z")
+        if not row[2].startswith("Z")
     }
 
 
@@ -432,22 +461,37 @@ def _signal(chosen: set[int], number: signal.Signals) -> set[int]:
     return reached
 
 
-def _left_of(record: Record) -> set[int]:
-    """Who is still in the session of a job whose runner is gone. The ID of that session may be
-    in use again, so only a process with the ID of the job in its environment counts."""
+def _left_of(record: Record) -> tuple[set[int], bool]:
+    """Who is still in the session of a job whose runner is gone, and whether there is somebody of
+    whom that cannot be told. The ID of that session may be in use again, so only a process with
+    the ID of the job in its environment counts, and no other one is signalled."""
     if not record.runner:
-        return set()
-    return {pid for pid in members(record.runner) if _has_job(pid, record.id)}
+        return set(), False
+    found = {pid: _has_job(pid, record.id) for pid in members(record.runner)}
+    return {pid for pid, has in found.items() if has}, None in found.values()
 
 
-def _has_job(pid: int, job_id: str) -> bool:
+def _has_job(pid: int, job_id: str) -> bool | None:
+    """Whether a process has the ID of the job in its environment. ``False`` also if it has
+    gone, ``None`` if its environment cannot be read."""
     mark = f"BCOORD_ASYNC_JOB={job_id}"
     if Path("/proc/self/environ").exists():
         try:
-            return mark.encode() in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-        except OSError:
+            environment = Path(f"/proc/{pid}/environ").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
             return False
-    return mark in _ps("-E", "-ww", "-o", "command=", "-p", str(pid)).split()
+        except OSError:
+            return None
+        return mark.encode() in environment.split(b"\0")
+    try:
+        shown = _ps("-E", "-ww", "-o", "command=", "-p", str(pid))
+        if mark in shown.split():
+            return True
+        bare = _ps("-ww", "-o", "command=", "-p", str(pid))
+    except PsUnavailable:
+        return None
+    shown, bare = shown.strip(), bare.strip()
+    return False if not (shown and bare) or shown.startswith(f"{bare} ") else None
 
 
 def members(runner: int) -> set[int]:

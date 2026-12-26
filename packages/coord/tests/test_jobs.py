@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -898,3 +898,158 @@ def test_a_configuration_without_the_new_settings_still_works() -> None:
     assert parse("[wait]\nlongest_s = 5\n").jobs.active == 32
     found = parse('[jobs]\nthread_env = "MY_ID, T3CODE_THREAD_ID"\noutput = "1M"\n').jobs
     assert (found.thread_env, found.output_bytes) == (("MY_ID", "T3CODE_THREAD_ID"), 2**20)
+
+
+def flaky_ps(directory: Path, only: str = "") -> Path:
+    """A ``ps`` in ``directory`` that fails while the file that is returned is there, with
+    ``only`` for calls with that argument."""
+    flag = directory / "ps-fails"
+    matches = f'case " $* " in *" {only} "*) ;; *) false ;; esac && ' if only else ""
+    path = directory / "ps"
+    path.write_text(
+        f'#!/bin/sh\nif {matches}[ -e "{flag}" ]; then echo broken >&2; exit 2; fi\n'
+        'exec /bin/ps "$@"\n'
+    )
+    path.chmod(0o755)
+    return flag
+
+
+def test_a_cancel_while_ps_fails_ends_the_command_or_says_why_not(
+    home: Home, tmp_path: Path
+) -> None:
+    flag, pid = flaky_ps(home.bin), tmp_path / "pid"
+    job = home.submit(*writes_pid(pid))
+    until(pid.exists)
+    until(lambda: home.record(job)["state"] == "running")
+    flag.touch()
+    try:
+        assert home.run("cancel", job).returncode == 0
+        until(lambda: home.record(job)["reason"] == "ps_unavailable")
+        assert home.record(job)["state"] == "running"
+        assert not gone(int(pid.read_text()))
+        refused = home.run("submit", "--", "true")
+        assert (refused.returncode, "Traceback" in refused.stderr) == (2, False)
+    finally:
+        flag.unlink()
+    found = home.finished(job)
+    assert (found["state"], found["reason"]) == ("cancelled", "")
+    assert gone(int(pid.read_text()))
+
+
+def test_leftovers_and_the_exit_code_wait_until_ps_answers(home: Home, tmp_path: Path) -> None:
+    flag, pid, go = flaky_ps(home.bin), tmp_path / "left", tmp_path / "go"
+    home.run("config", "set", "jobs.grace_s", "0.5")
+    script = (
+        f'(trap "" TERM; exec sleep 60) & echo $! > "{pid}.new"; mv "{pid}.new" "{pid}"; '
+        f'while [ ! -e "{go}" ]; do sleep 0.02; done; exit 7'
+    )
+    job = home.submit("--", "sh", "-c", script)
+    until(pid.exists)
+    flag.touch()
+    try:
+        go.touch()
+        until(lambda: (found := home.record(job))["reason"] != "" or found["finished_at"])
+        time.sleep(1)
+        found = home.record(job)
+        assert (found["finished_at"], found["reason"]) == (None, "ps_unavailable")
+        assert home.store.alive(job)
+        assert not gone(int(pid.read_text()))
+    finally:
+        flag.unlink()
+    found = home.finished(job)
+    assert (found["state"], found["exit_code"], found["reason"]) == ("failed", 7, "")
+    assert gone(int(pid.read_text()))
+
+
+def test_a_watchdog_with_a_failing_ps_does_not_call_the_job_lost(
+    home: Home, tmp_path: Path
+) -> None:
+    flag, pid = flaky_ps(home.bin), tmp_path / "pid"
+    job = home.submit(*writes_pid(pid))
+    until(pid.exists)
+    first = supervisors(home, job)[0]
+    flag.touch()
+    try:
+        os.kill(first, signal.SIGKILL)
+        until(lambda: (found := home.record(job))["reason"] != "" or found["finished_at"])
+        time.sleep(0.5)
+        found = home.record(job)
+        assert (found["finished_at"], found["reason"]) == (None, "ps_unavailable")
+        assert not gone(int(pid.read_text()))
+    finally:
+        flag.unlink()
+    until(lambda: not home.store.alive(job))
+    assert home.record(job)["state"] == "lost"
+    until(lambda: gone(int(pid.read_text())))
+
+
+@contextmanager
+def orphan(store: Jobs) -> Iterator[tuple[str, int]]:
+    """A job whose supervisor and runner are gone, and one process that they left behind."""
+    record, lock = store.create(Record(id=""))
+    os.close(lock)
+    runner = subprocess.Popen(
+        ["sh", "-c", '(trap "" TERM; exec sleep 60) >/dev/null & echo $!; read x'],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "BCOORD_ASYNC_JOB": record.id},
+        start_new_session=True,
+    )
+    assert runner.stdin
+    assert runner.stdout
+    left = int(runner.stdout.readline())
+    store.write(replace(record, runner=runner.pid, runner_began=jobs.began(runner.pid)))
+    runner.stdin.close()
+    runner.wait()
+    runner.stdout.close()
+    try:
+        yield record.id, left
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(left, signal.SIGKILL)
+
+
+def test_an_orphan_is_not_lost_while_ps_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Jobs(tmp_path, 0.2)
+    flag = flaky_ps(tmp_path)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    with orphan(store) as (job, left):
+        flag.touch()
+        found = store.settled(job)
+        assert (found.finished, found.reason) == (False, "ps_unavailable")
+        flag.unlink()
+        assert not gone(left)
+        settle(store, job)
+        assert store.read(job).state == "lost"
+        until(lambda: gone(left))
+
+
+def test_an_orphan_is_not_lost_while_an_environment_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Jobs(tmp_path, 0.2)
+    flag = flaky_ps(tmp_path, only="-E")
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    with orphan(store) as (job, left):
+        real, denied = Path.read_bytes, [True]
+
+        def content(self: Path) -> bytes:
+            if denied and str(self) == f"/proc/{left}/environ":
+                raise PermissionError(self)
+            return real(self)
+
+        monkeypatch.setattr(Path, "read_bytes", content)
+        flag.touch()
+        for _ in range(3):
+            found = store.settled(job)
+            assert (found.finished, found.reason) == (False, "environment_unreadable")
+            time.sleep(0.3)
+        assert not gone(left)
+        denied.clear()
+        flag.unlink()
+        settle(store, job)
+        assert store.read(job).state == "lost"
+        until(lambda: gone(left))

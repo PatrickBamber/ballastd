@@ -92,7 +92,11 @@ def _run_options(run: argparse.ArgumentParser) -> None:
         "--class", dest="kind", choices=CLASSES, default="batch", help="default: batch"
     )
     run.add_argument(
-        "--mem", type=_size, default=0, metavar="SIZE", help="wait until this fits, e.g. 2G"
+        "--mem",
+        type=_size,
+        default=0,
+        metavar="SIZE",
+        help="wait until this is known to fit, e.g. 2G",
     )
     run.add_argument(
         "--cpus", type=_positive, metavar="N", help="hard limit, if the configuration allows it"
@@ -307,6 +311,8 @@ def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
     print(f"memory: {free} available; checked by {keeper}")
     if memory.problem:
         print(f"memory: {memory.problem}, so jobs with --mem wait")
+    elif memory.available is None and not ballastd:
+        print("memory: the free memory cannot be read, so jobs with --mem wait")
     if not jobs:
         print("jobs: none")
     for job in jobs:

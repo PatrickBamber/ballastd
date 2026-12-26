@@ -52,7 +52,8 @@ limit):
   Windows, `runner.ram_pool` respects `ballastd`'s commit-limit bound when enforced.
 - **Without `ballastd`:** `rules.memory_reason` compares `--mem` against host available
   memory minus `memory.headroom` (default `2 GiB`) minus outstanding promises from other
-  running `bcoord` jobs (`max(0, promised - measured_used)`). On Windows, per-job usage is
+  running `bcoord` jobs (`max(0, promised - measured_used)`). Memory that cannot be read
+  does not count as free: the job waits, and gives up with code `75`. On Windows, per-job usage is
   not measured so each job's full `--mem` counts until exit, and available memory is the
   minimum of free physical RAM and available commit space. On macOS, kernel memory pressure
   blocks any `--mem` job from starting.
@@ -80,6 +81,9 @@ central daemon (`supervisor.py`, `jobs.py`, `notify.py`):
   `BCOORD_*` env vars), `--webhook URL` (loopback-only unless `jobs.webhook_remote = true`
   with HTTPS, no redirects), or `--wake` (runs configurable `jobs.wake_command`, off by
   default).
+- A failed `ps`, or an environment that cannot be read, never counts as "no process left":
+  the job stays unfinished with the reason `ps_unavailable` or `environment_unreadable`, and
+  a process that cannot be told apart from a stranger's is not signalled.
 - Job records omit command arguments, environment, hooks, and webhook URLs, so crashed jobs
   are marked `lost` rather than silently re-executed.
 - Idempotency is supported via `--key` (same command, options, and working directory return

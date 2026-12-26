@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from ballastd_coord import rules, runner, settings
+from ballastd_coord import cli, host, notify, platforms, rules, runner, settings, supervisor
 from ballastd_coord.config import DEFAULT_TEXT, Config, ConfigError, load, parse, size
 from ballastd_coord.host import parse_family
+from ballastd_coord.jobs import Jobs, Record
 from ballastd_coord.platforms import (
     FallbackNice,
     LinuxCgroup,
@@ -409,3 +412,277 @@ def test_a_file_is_written_whole_or_not_at_all(
         settings.write(link, "newer")
     assert real.read_text() == "new"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["config.toml", "real.toml"]
+
+
+SINCE = "Mon Jan  1 00:00:00 2001"
+JOB = "0" * 32
+
+
+def done(code: int, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(["ps"], code, out, err)
+
+
+class System:
+    """The processes of a made-up computer, as ``ps``, ``/proc`` and signals show them."""
+
+    def __init__(self) -> None:
+        self.sessions: dict[int, int] = {}
+        self.environments: dict[int, str] = {}
+        self.broken = ""
+        self.hidden: set[int] = set()
+        self.unreadable: set[int] = set()
+        self.refused: dict[int, type[OSError]] = {}
+        self.renamed: set[int] = set()
+        self.signals: list[tuple[int, int]] = []
+
+    def getsid(self, pid: int) -> int:
+        if pid in self.refused:
+            raise self.refused[pid]
+        return self.sessions.get(pid, 1)
+
+    def start(self, pid: int, session: int, job: str = JOB) -> None:
+        self.sessions[pid] = session
+        self.environments[pid] = f"BCOORD_ASYNC_JOB={job}"
+
+    def ps(self, argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        listing = "-A" in argv
+        raised: dict[str, Exception] = {
+            "missing": FileNotFoundError("ps"),
+            "timeout": subprocess.TimeoutExpired(argv, 10),
+            "undecodable": UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"),
+        }
+        if self.broken in raised:
+            raise raised[self.broken]
+        if self.broken == "error" or (self.broken == "listing" and listing):
+            return done(2, err="ps: cannot")
+        if self.broken == "empty listing" and listing:
+            return done(1)
+        if listing:
+            rows = {1: 0, **dict.fromkeys(self.sessions, 1)}
+            return done(0, "".join(f"{pid} {parent} S\n" for pid, parent in rows.items()))
+        return self._one(argv, int(argv[-1]))
+
+    def _one(self, argv: list[str], pid: int) -> subprocess.CompletedProcess[str]:
+        if pid not in self.sessions:
+            return done(1)
+        if "lstart=" in argv:
+            return done(0, f"S {SINCE}\n")
+        if "-E" in argv and pid in self.unreadable:
+            return done(2, err="ps: cannot")
+        if "-E" not in argv:
+            return done(0, "worker: busy\n" if pid in self.renamed else "sleep 60\n")
+        return done(0, f"sleep 60 {'' if pid in self.hidden else self.environments[pid]}\n")
+
+    def kill(self, pid: int, number: int) -> None:
+        if pid not in self.sessions:
+            raise ProcessLookupError
+        self.signals.append((pid, number))
+
+
+@pytest.fixture
+def system(monkeypatch: pytest.MonkeyPatch) -> System:
+    made = System()
+    monkeypatch.setattr(subprocess, "run", made.ps)
+    monkeypatch.setattr(os, "kill", made.kill)
+    monkeypatch.setattr(os, "getsid", made.getsid, raising=False)
+    if sys.platform == "win32":
+        monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+        monkeypatch.setattr(signal, "SIGHUP", 1, raising=False)
+    return made
+
+
+def environments_from(monkeypatch: pytest.MonkeyPatch, system: System, source: str) -> None:
+    """Has ``bcoord`` read environments from ``/proc`` as on Linux, or from ``ps`` as on macOS."""
+    exists, read_bytes = Path.exists, Path.read_bytes
+
+    def there(self: Path) -> bool:
+        return source == "proc" if self.as_posix() == "/proc/self/environ" else exists(self)
+
+    def content(self: Path) -> bytes:
+        parts = self.as_posix().split("/")
+        if parts[1:2] != ["proc"] or parts[-1] != "environ":
+            return read_bytes(self)
+        pid = int(parts[2])
+        if pid not in system.sessions:
+            raise FileNotFoundError(self)
+        if pid in system.unreadable | system.hidden:
+            raise PermissionError(self)
+        return f"PATH=/bin\0{system.environments[pid]}\0".encode()
+
+    monkeypatch.setattr(Path, "exists", there)
+    monkeypatch.setattr(Path, "read_bytes", content)
+
+
+class Kept(Jobs):
+    """One job whose supervisor is gone, kept in memory so that no lock of POSIX is needed."""
+
+    def __init__(self, directory: Path, grace_s: float = 0.1) -> None:
+        super().__init__(directory, grace_s)
+        self.directory(JOB).mkdir(parents=True)
+        self.record = Record(id=JOB, runner=100, runner_began=SINCE)
+
+    def read(self, job_id: str) -> Record:
+        return self.record
+
+    def alive(self, job_id: str) -> bool:
+        return False
+
+    def write(self, record: Record) -> None:
+        self.record = record
+
+
+@pytest.mark.parametrize(
+    "broken", ["missing", "timeout", "undecodable", "error", "listing", "empty listing"]
+)
+def test_a_ps_that_fails_never_counts_a_job_as_gone(
+    system: System, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, broken: str
+) -> None:
+    environments_from(monkeypatch, system, "proc")
+    store = Kept(tmp_path)
+    system.start(101, 100)
+    system.broken = broken
+    for _ in range(2):
+        found = store.settled(JOB)
+        assert (found.finished, found.reason) == (False, "ps_unavailable")
+    assert system.signals == []
+    system.broken = ""
+    assert not store.settled(JOB).finished
+    assert system.signals == [(101, signal.SIGTERM)]
+    del system.sessions[101]
+    assert store.settled(JOB).state == "lost"
+
+
+def test_after_ps_failed_an_orphan_is_asked_before_it_is_forced(
+    system: System, tmp_path: Path
+) -> None:
+    store = Kept(tmp_path)
+    system.start(100, 100)
+    system.broken = "listing"
+    assert store.settled(JOB).reason == "ps_unavailable"
+    time.sleep(0.4)
+    system.broken = ""
+    store.settled(JOB)
+    assert system.signals == [(100, signal.SIGTERM)]
+
+
+def test_the_time_to_end_a_job_does_not_run_while_ps_fails(system: System, tmp_path: Path) -> None:
+    ending = supervisor._Ending(tmp_path, 100, 0.1)
+    system.start(100, 100)
+    system.broken = "listing"
+    with contextlib.suppress(Exception):
+        ending.step()
+    time.sleep(0.4)
+    system.broken = ""
+    ending.step()
+    assert system.signals == [(100, signal.SIGTERM)]
+
+
+@pytest.mark.parametrize("source", ["proc", "ps"])
+@pytest.mark.parametrize("why", ["unreadable", "hidden"])
+def test_a_process_that_cannot_be_told_keeps_the_job_and_gets_no_signal(
+    system: System, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, why: str
+) -> None:
+    environments_from(monkeypatch, system, source)
+    store = Kept(tmp_path)
+    system.start(101, 100)
+    system.start(102, 100)
+    system.start(103, 100, "another")
+    getattr(system, why).add(102)
+    for _ in range(2):
+        found = store.settled(JOB)
+        assert (found.finished, found.reason) == (False, "environment_unreadable")
+    assert {pid for pid, _ in system.signals} == {101}
+    del system.sessions[101]
+    assert not store.settled(JOB).finished
+    del system.sessions[102]
+    assert store.settled(JOB).state == "lost"
+    assert {pid for pid, _ in system.signals} == {101}
+
+
+def test_a_process_whose_session_cannot_be_read_is_not_counted_as_gone(
+    system: System, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    environments_from(monkeypatch, system, "proc")
+    store = Kept(tmp_path)
+    system.start(101, 100)
+    system.refused[101] = PermissionError
+    found = store.settled(JOB)
+    assert (found.finished, found.reason) == (False, "ps_unavailable")
+    assert system.signals == []
+
+
+def test_a_process_that_ends_while_it_is_listed_changes_nothing(
+    system: System, tmp_path: Path
+) -> None:
+    store = Kept(tmp_path)
+    system.start(200, 200)
+    system.refused[200] = ProcessLookupError
+    assert store.settled(JOB).state == "lost"
+
+
+def test_a_command_that_changes_while_it_is_looked_at_keeps_the_job(
+    system: System, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    environments_from(monkeypatch, system, "ps")
+    store = Kept(tmp_path)
+    system.start(101, 100)
+    system.hidden.add(101)
+    system.renamed.add(101)
+    found = store.settled(JOB)
+    assert (found.finished, found.reason) == (False, "environment_unreadable")
+    assert system.signals == []
+
+
+@pytest.mark.parametrize("broken", ["error", "listing"])
+def test_a_watchdog_waits_until_ps_answers(
+    system: System, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, broken: str
+) -> None:
+    store = Kept(tmp_path)
+    system.start(101, 100)
+    system.broken = broken
+    seen: list[tuple[str, str]] = []
+
+    def sleep(_: float) -> None:
+        seen.append((store.record.state, store.record.reason))
+        if len(seen) == 3:
+            system.broken = ""
+        if system.signals:
+            system.sessions.clear()
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(signal, "signal", lambda *_: None)
+    monkeypatch.setattr(os, "dup2", lambda *_: None)
+    watchdog = object.__new__(supervisor._Watchdog)
+    watchdog._store, watchdog._id = store, JOB
+    watchdog._notifier = notify.Notifier(notify.Plan())
+    watchdog._grace_s, watchdog._end_leftovers = 0.1, True
+    reader, writer = os.pipe()
+    os.write(writer, f"100 {SINCE}\n".encode())
+    os.close(writer)
+    watchdog._watch(reader)
+    assert seen[:3] == [("queued", "ps_unavailable")] * 3
+    assert system.signals[0][0] == 101
+    assert store.record.state == "lost"
+
+
+def test_memory_that_cannot_be_read_holds_back_a_job_that_names_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    backend = platforms.named("windows-priority" if sys.platform == "win32" else "fallback-nice")
+    monkeypatch.setattr(type(backend), "memory", lambda _: Memory())
+    monkeypatch.setattr(platforms, "detect", lambda: backend)
+    monkeypatch.setattr(host.Ballast, "status", lambda _: None)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("PYTHONPATH", str(Path(host.__file__).parents[1]))
+    monkeypatch.delenv("BCOORD_JOB", raising=False)
+    (tmp_path / "config" / "bcoord").mkdir(parents=True)
+    (tmp_path / "config" / "bcoord" / "config.toml").write_text(DEFAULT_TEXT)
+    marker = tmp_path / "ran"
+    code = f"open({str(marker)!r}, 'w').close()"
+    command = ["--", sys.executable, "-c", code]
+    found = cli.main(["run", "--mem", "1G", "--max-wait", "0.3", *command])
+    assert (found, marker.exists()) == (75, False)
+    assert "cannot be read" in capsys.readouterr().err
+    assert cli.main(["run", "--max-wait", "0.3", *command]) == 0
+    assert marker.exists()

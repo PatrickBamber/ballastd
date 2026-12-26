@@ -189,7 +189,7 @@ bcoord run --class batch --mem 2G -- ./build.sh
 
 Replace `./build.sh` with your command. With `ballast` on the path and the daemon
 running, `--mem` takes a reservation without eviction. Skip a separate MCP reservation
-for that same job. Without the daemon, `bcoord` checks available memory itself.
+for that same job. Without the daemon, `bcoord` checks available memory itself, and waits if it cannot read it.
 Use `bcoord disable` to turn coordination off.
 
 ## 4. Choose who can reach it

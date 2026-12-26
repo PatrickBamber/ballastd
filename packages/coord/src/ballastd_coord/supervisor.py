@@ -29,7 +29,7 @@ from typing import Any, Final
 
 from ballastd_coord import jobs, platforms
 from ballastd_coord.config import Config
-from ballastd_coord.jobs import Jobs, Output, Record
+from ballastd_coord.jobs import Jobs, Output, Record, UnknownJob
 from ballastd_coord.notify import Notifier, Plan
 from ballastd_coord.registry import Registry
 
@@ -80,7 +80,11 @@ def _known(records: Sequence[Record], asked: Submission, key: str) -> Record | N
 
 def submit(asked: Submission, config: Config, registry: Registry) -> tuple[Record, bool]:
     """Returns as soon as the job has a supervisor: its record, and whether it was there before."""
-    if not jobs.began(os.getpid()):
+    try:
+        works = bool(jobs.began(os.getpid()))
+    except jobs.PsUnavailable:
+        works = False
+    if not works:
         raise Refused("`ps` does not work here, and without it a job cannot be ended")
     store = Jobs(registry.directory, config.jobs.grace_s)
     limits = config.jobs
@@ -145,11 +149,20 @@ def _launch(store: Jobs, record: Record, asked: Submission, config: Config) -> s
     return "the supervisor of the job did not start"
 
 
-def _clear(runner: int, grace_s: float) -> None:
-    """Ends what a job started and left behind in its session: it would use memory that nobody holds
-    any more. Asked first if there is time for that, then forced, also those that were started in
-    the meantime. No later process can have the ID of the runner as long as somebody is left in
-    its session."""
+def _clear(runner: int, grace_s: float) -> bool:
+    """Ends what a job started and left behind in its session. ``False`` if ``ps`` did not say
+    what is there, so that this has to be tried again."""
+    try:
+        _end_left(runner, grace_s)
+    except jobs.PsUnavailable:
+        return False
+    return True
+
+
+def _end_left(runner: int, grace_s: float) -> None:
+    """What is left would use memory that nobody holds any more. Asked first if there is time for
+    that, then forced, also those that were started in the meantime. No later process can have the
+    ID of the runner as long as somebody is left in its session."""
     if jobs.began(runner):
         return
     until = time.monotonic() + grace_s
@@ -165,7 +178,8 @@ def _clear(runner: int, grace_s: float) -> None:
 
 class _Ending:
     """Ends a job step by step: asks the command, then forces it, then all that is left. If the
-    command has ended already, what is around it has the whole time to give the memory back."""
+    command has ended already, what is around it has the whole time to give the memory back. The
+    time counts from the first step in which ``ps`` said who is there."""
 
     def __init__(self, directory: Path, runner: int, grace_s: float) -> None:
         self._directory = directory
@@ -176,34 +190,39 @@ class _Ending:
         self._asked: set[int] = set()
         self.reached = False
         """Whether a signal got to anybody. If not, the job ended by itself."""
-
-    @property
-    def begun(self) -> bool:
-        return self._began is not None
+        self.begun = False
+        self.blind = False
+        """Whether ``ps`` did not say who is there, the last time that it was asked."""
 
     def step(self) -> None:
         now = time.monotonic()
-        if self._began is None:
-            self._began = now
+        self.begun = True
         if now < self._next:
             return
         self._next = now + min(1.0, max(_TICK_S, self._grace_s / 4))
         command = jobs.command_pid(self._directory)
-        passed = now - self._began
+        passed = 0.0 if self._began is None else now - self._began
         longest = 2 * self._grace_s + 5
-        if passed > longest:
-            sent = jobs.end(self._runner, command, signal.SIGKILL, spare=False)
-        elif passed > self._grace_s:
-            sent = jobs.end(self._runner, command, signal.SIGKILL)
-        elif not self._asked or (command and command not in self._asked):
-            sent = self._asked = jobs.end(self._runner, command, signal.SIGTERM)
-        else:
+        try:
+            if passed > longest:
+                sent = jobs.end(self._runner, command, signal.SIGKILL, spare=False)
+            elif passed > self._grace_s:
+                sent = jobs.end(self._runner, command, signal.SIGKILL)
+            elif not self._asked or (command and command not in self._asked):
+                sent = self._asked = jobs.end(self._runner, command, signal.SIGTERM)
+            else:
+                return
+        except jobs.PsUnavailable:
+            self.blind = True
             return
+        self.blind = False
+        if self._began is None:
+            self._began = now
         self.reached = self.reached or bool(sent)
 
-    def rest(self) -> None:
-        """What the command left behind in its session."""
-        _clear(self._runner, 0)
+    def rest(self) -> bool:
+        """What the command left behind in its session. ``False`` if it has to be tried again."""
+        return _clear(self._runner, 0)
 
 
 class _Watchdog:
@@ -251,17 +270,36 @@ class _Watchdog:
                 number, _, since = word.partition(" ")
                 runner = int(number)
         ending = _Ending(self._store.directory(self._id), runner, self._grace_s)
-        while since and jobs.began(runner) == since:
-            ending.step()
+        while since:
+            try:
+                if jobs.began(runner) != since:
+                    break
+            except jobs.PsUnavailable:
+                self._blind()
+            else:
+                ending.step()
+                if ending.blind:
+                    self._blind()
             time.sleep(_TICK_S)
         record = self._store.read(self._id)
         if runner and (self._end_leftovers or not record.finished):
-            ending.rest()
+            while not ending.rest():
+                self._blind()
+                time.sleep(_TICK_S)
+            record = self._store.read(self._id)
         if not record.finished:
             reason = "its supervisor was killed, so the job was ended"
             record = self._store.lost(record, reason)
             self._store.write(record)
         self._store.write(replace(record, notifications=self._notifier.tell(record)))
+
+    def _blind(self) -> None:
+        """Says in the record that ``ps`` keeps the job from going on. What cannot be written
+        now is tried again with the next tick."""
+        with suppress(OSError, UnknownJob):
+            record = self._store.read(self._id)
+            if not record.finished and record.reason != "ps_unavailable":
+                self._store.write(replace(record, reason="ps_unavailable"))
 
 
 class _Supervisor:
@@ -278,6 +316,16 @@ class _Supervisor:
     def _save(self, **changes: Any) -> None:
         self.record = replace(self.record, **changes)
         self._store.write(self.record)
+
+    def _blind(self, blind: bool) -> None:
+        """Says in the record whether ``ps`` keeps the job from going on. What cannot be written
+        now is tried again with the next tick."""
+        reason = "ps_unavailable" if blind else ""
+        if self.record.reason != reason:
+            record = replace(self.record, reason=reason)
+            with suppress(OSError):
+                self._store.write(record)
+                self.record = record
 
     def _asked_to_stop(self, *_: object) -> None:
         self._stop = True
@@ -331,6 +379,7 @@ class _Supervisor:
         pipe = runner.stdout.fileno()
         os.set_blocking(pipe, False)
         ended_at: float | None = None
+        owed = False
         with selectors.DefaultSelector() as selector:
             selector.register(pipe, selectors.EVENT_READ)
             while True:
@@ -349,10 +398,11 @@ class _Supervisor:
                 if ended_at is None:
                     if self._cancelled() and runner.poll() is None:
                         ending.step()
+                        self._blind(ending.blind)
                     if runner.poll() is not None:
                         ended_at = time.monotonic()
                         if ending.begun:
-                            ending.rest()
+                            owed = not ending.rest()
                 elif (
                     not selector.get_map()
                     or not data
@@ -362,8 +412,12 @@ class _Supervisor:
         runner.stdout.close()
         kept.close()
         finished_at = time.time()
-        if self._spec["end_leftovers"]:
-            _clear(runner.pid, self._spec["grace_s"])
+        if self._spec["end_leftovers"] or owed:
+            grace_s = self._spec["grace_s"] if self._spec["end_leftovers"] else 0
+            while not _clear(runner.pid, grace_s):
+                self._blind(True)
+                time.sleep(_TICK_S)
+                self._cancelled()
         self._finish(runner.returncode, kept, finished_at, cancelled=ending.reached)
 
     def _cancelled(self) -> bool:

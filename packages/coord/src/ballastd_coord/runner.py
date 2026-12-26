@@ -286,8 +286,7 @@ class _Run:
         if memory.problem is not None:
             return memory.problem
         if memory.available is None:
-            say("the free memory cannot be read here, so --mem is not checked")
-            return None
+            return "the free memory cannot be read here, so it is not known whether --mem fits"
         headroom = self.config.headroom_bytes
         return rules.memory_reason(jobs, mine, memory.available, headroom, host.used_below)
 

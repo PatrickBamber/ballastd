@@ -75,6 +75,13 @@ bcoord cancel ID                             # asks it to end, and forces it aft
 | `gave_up` | it waited longer than `--max-wait`; nothing was started |
 | `lost` | nobody looked after it any more, so its end is not known |
 
+A job does not count as done while `bcoord` cannot tell what of it still runs. Its `reason` then says why:
+
+- `ps_unavailable`: `ps` could not be run, took too long or failed. `bcoord` keeps trying, and the job ends as usual once `ps` answers, with the exit code of its command. `submit` refuses while `ps` does not work.
+- `environment_unreadable`: nobody looks after the job any more, and the environment of a process in its session cannot be read. That process gets no signal, as it may be a stranger's. What is known to be of the job is still ended. The job becomes `lost` once the process has ended.
+
+Such a job counts towards `jobs.active`.
+
 A submitted job keeps two small processes besides `bcoord run` until it ends: about 18 MiB more for each job, measured on Linux (arm64). `submit` frees the
 shell, but does not make a job faster; the agent hears of the end a few seconds later than with `run`, and needs an extra turn for it.
 
@@ -85,7 +92,7 @@ shell, but does not make a job faster; the agent hears of the end a few seconds 
 - *the supervisor of the job is killed:* a second process ends the job, gives its memory back, records `lost` and still tells you.
 - *both are killed at the same moment:* the command goes on and gives its memory back when it ends. The next
   `bcoord` command that looks at the jobs asks what is left to end, one after `jobs.grace_s` forces it, and once it is gone the job is `lost`. `bcoord wait ID` does
-  all of that. Nobody is told in this case. If only processes without the environment of the job are left, they stay: nothing proves whose they are.
+  all of that. Nobody is told in this case. A process without the ID of the job in its environment stays, as nothing proves that it is of the job; one whose environment cannot be read keeps the job open (`environment_unreadable`, above).
 - *the supervisor is killed while it starts the command:* the command never begins, as it waits for a word of the supervisor.
 - *a cancel arrives as the job ends:* the record says what really happened first. If the request reaches a command in the very moment in which it ends, the job counts as `cancelled`; its `exit_code` still says how the command ended.
 - *a notification fails:* it is tried `notify_attempts` times. A receiver that got the message but answered too late gets it again. `bcoord status ID` shows why it failed. The state of the job does not change.
@@ -143,6 +150,8 @@ ignore a request to end also go on without a limit.
 `--mem` is a promise of the job, not a limit. `bcoord` compares it with the memory that is available,
 less what other jobs were promised and do not use yet, less a reserve (`headroom`). On macOS, available means free, purgeable
 and file-backed pages, and never more than the kernel itself counts as free. While macOS reports memory pressure, no job with `--mem` starts.
+If the available memory cannot be read and no ballastd answers, a job with `--mem` does not start either: it waits, and gives up with exit
+code 75 after the longest wait (`wait.longest_s`, or `--max-wait`).
 
 If a ballastd daemon runs and the `ballast` command is on the `PATH`, ballastd decides instead: the job
 runs inside `ballast reserve --no-evict`. It counts together with the models that ballastd

@@ -31,7 +31,8 @@ For design rationale, see [ADR 0011](../decisions/0011-coord-add-on.md) and
 - `--mem SIZE`: wait until `SIZE` (e.g. `512M`, `2G`, `4GiB`; powers of 1024) is available.
   Delegates to `ballast reserve --no-evict` when `ballastd` is running and `ballast` is on
   `PATH`; otherwise checks host free memory minus `memory.headroom` and other `bcoord` jobs'
-  unallocated promises.
+  unallocated promises. If the free memory cannot be read then, the job waits and gives up with
+  exit code `75`.
 - `--cpus N`: hard CPU limit (only allowed when `limits.allowed = true`; refused on Windows
   and `fallback-nice`).
 - `--label TEXT`: display label stored instead of the program name (never put secrets here).
@@ -71,6 +72,14 @@ For design rationale, see [ADR 0011](../decisions/0011-coord-add-on.md) and
 | `cancelled` | Ended by `bcoord cancel`. |
 | `gave_up` | Exceeded `--max-wait` before starting. |
 | `lost` | Supervisor exited unexpectedly; final command outcome is unknown. |
+
+A job stays in `queued` or `running` while `bcoord` cannot tell what of it still runs. Its
+`reason` is then:
+
+| Reason | Meaning |
+| --- | --- |
+| `ps_unavailable` | `ps` could not be run, timed out or failed. `bcoord` keeps trying and records the command's exit code once `ps` answers. |
+| `environment_unreadable` | The supervisor is gone and the environment of a process in the job's session cannot be read. That process is not signalled. The job becomes `lost` once it has ended. |
 
 ## Configuration (`~/.config/bcoord/config.toml`)
 

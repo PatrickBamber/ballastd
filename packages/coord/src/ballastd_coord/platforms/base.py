@@ -14,7 +14,16 @@ from typing import Final, Protocol
 
 from ballastd_coord.config import Config
 
-__all__ = ["AS_IT_IS", "Backend", "Limiter", "Memory", "linux_memory", "output", "very_nice"]
+__all__ = [
+    "AS_IT_IS",
+    "Backend",
+    "Limiter",
+    "Memory",
+    "completed",
+    "linux_memory",
+    "output",
+    "very_nice",
+]
 
 AS_IT_IS: Final = "-"
 _TIMEOUT_S: Final = 10.0
@@ -63,10 +72,11 @@ class Backend(Protocol):
     def memory(self) -> Memory: ...
 
 
-def output(argv: Sequence[str]) -> str | None:
-    """What a program of the system prints in the plain ``C`` locale, or ``None`` if it fails."""
+def completed(argv: Sequence[str]) -> subprocess.CompletedProcess[str] | None:
+    """How a program of the system ended in the plain ``C`` locale, or ``None`` if it could not
+    be run, took too long or printed what cannot be read."""
     try:
-        done = subprocess.run(  # noqa: S603
+        return subprocess.run(  # noqa: S603
             argv,
             env={**os.environ, "LC_ALL": "C"},
             stdin=subprocess.DEVNULL,
@@ -77,7 +87,12 @@ def output(argv: Sequence[str]) -> str | None:
         )
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return None
-    return None if done.returncode else done.stdout
+
+
+def output(argv: Sequence[str]) -> str | None:
+    """What a program of the system prints in the plain ``C`` locale, or ``None`` if it fails."""
+    done = completed(argv)
+    return None if done is None or done.returncode else done.stdout
 
 
 def very_nice() -> None:
