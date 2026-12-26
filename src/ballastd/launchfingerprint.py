@@ -4,14 +4,16 @@ What was seen of a model server says nothing about the same profile with another
 length or share of the memory. :class:`LaunchFingerprint` names the part of a launch that
 decides this, so that a figure is only ever used for the configuration it was read under.
 
-Of a command that surely is vLLM's and names its model, the model and the options in
-``_OPTIONS`` count, as vLLM reads them: ``--flag=value`` or ``--flag value``, ``_`` or ``-``,
-sizes as numbers, the last one of several. Its directory and the mounts of its container count
-too, as they decide what a path means. All else (port, name, log level) does not.
+Of a command that surely is vLLM's, everything counts but what is known to change neither
+memory nor context: ``_IGNORED_VALUED``, ``_IGNORED_SWITCHES``, ``_IGNORED_ENV`` and the
+``_IGNORED_DOCKER`` options. An option nobody here has heard of makes another launch. The
+options in ``_OPTIONS`` are read as vLLM reads them (``_`` or ``-``, sizes as numbers, in any
+order, the last one of several); all others count as written and in their order.
 
-Of any other command, such as a script around vLLM, nobody can say what an argument means, so
-the whole launch counts. In doubt two launches differ: that costs a new observation, while the
-opposite would use a figure for a configuration it was never read under.
+vLLM is recognised only where the program of the launch stands, after ``env NAME=VALUE`` at
+most. Of any other command, such as a script around vLLM, nobody can say what an argument
+means, so the whole launch counts. In doubt two launches differ: that costs a new observation,
+while the opposite would use a figure for a configuration it was never read under.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Annotated, Final, Self
 
 from pydantic import StringConstraints
@@ -33,16 +35,16 @@ from ballastd.workload import LaunchSpec
 
 __all__ = ["LaunchFingerprint"]
 
-_RULES: Final = 1
+_RULES: Final = 2
 """Part of every digest. Raise it if the same launch is to be read differently: what was
 kept under the old rules then matches nothing."""
 
 
 class LaunchFingerprint(StrictModel):
-    """Equal for two launches only if their model and memory options are the same.
+    """Equal for two launches only if nothing differs that may change the use of memory.
 
-    Of a script the digest covers the environment and all arguments, which may hold a secret:
-    it stays in the private state store, and is never logged or part of an answer."""
+    The digest covers variables and arguments that may hold a secret: it stays in the private
+    state store, and is never logged or part of an answer."""
 
     digest: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{64}$")]
 
@@ -76,8 +78,6 @@ def _json(value: str) -> str:
         return value
 
 
-_SWITCHES: Final = frozenset({"enable-lora", "enable-prefix-caching", "enforce-eager"})
-
 _OPTIONS: Final[Mapping[str, Callable[[str], str]]] = {
     "block-size": _number,
     "config": _text,
@@ -87,6 +87,7 @@ _OPTIONS: Final[Mapping[str, Callable[[str], str]]] = {
     "gpu-memory-utilization": _number,
     "hf-config-path": _text,
     "hf-overrides": _json,
+    "kv-cache-dtype": _text,
     "kv-cache-memory-bytes": _size,
     "kv-offloading-size": _number,
     "kv-transfer-config": _json,
@@ -98,6 +99,7 @@ _OPTIONS: Final[Mapping[str, Callable[[str], str]]] = {
     "max-num-batched-tokens": _size,
     "max-num-seqs": _size,
     "model": _text,
+    "num-gpu-blocks-override": _number,
     "pipeline-parallel-size": _number,
     "quantization": _text,
     "revision": _text,
@@ -106,120 +108,219 @@ _OPTIONS: Final[Mapping[str, Callable[[str], str]]] = {
     "speculative-config": _json,
     "swap-space": _number,
     "tensor-parallel-size": _number,
-    **dict.fromkeys(_SWITCHES, _text),
 }
+"""Options with one value, of which the last one counts, and how to read it."""
 
-_NAMES: Final = (*_OPTIONS, *(f"no-{switch}" for switch in sorted(_SWITCHES)))
+_SWITCHES: Final = frozenset({"enable-lora", "enable-prefix-caching", "enforce-eager"})
+"""``--name`` or ``--no-name``, of which the last one counts."""
+
 _SHORT: Final = {
-    "-dp": "data-parallel-size",
-    "-pp": "pipeline-parallel-size",
-    "-q": "quantization",
-    "-tp": "tensor-parallel-size",
+    "-dp": "--data-parallel-size",
+    "-pp": "--pipeline-parallel-size",
+    "-q": "--quantization",
+    "-tp": "--tensor-parallel-size",
 }
-_VOLUME_RE = re.compile(r"-[iPqt]*v=?(.*)", re.DOTALL)
+
+_IGNORED_VALUED: Final = frozenset(
+    {
+        "allowed-headers",
+        "allowed-methods",
+        "allowed-origins",
+        "api-key",
+        "host",
+        "log-config-file",
+        "max-log-len",
+        "otlp-traces-endpoint",
+        "port",
+        "root-path",
+        "served-model-name",
+        "ssl-ca-certs",
+        "ssl-cert-reqs",
+        "ssl-certfile",
+        "ssl-keyfile",
+        "uds",
+        "uvicorn-log-level",
+    }
+)
+_IGNORED_SWITCHES: Final = frozenset(
+    {
+        "allow-credentials",
+        "disable-fastapi-docs",
+        "disable-log-requests",
+        "disable-log-stats",
+        "disable-uvicorn-access-log",
+        "enable-log-outputs",
+        "enable-log-requests",
+        "enable-request-id-headers",
+        "enable-ssl-refresh",
+    }
+)
+_IGNORED_ENV: Final = frozenset(
+    {
+        "DO_NOT_TRACK",
+        "HF_HUB_DISABLE_PROGRESS_BARS",
+        "HF_HUB_DISABLE_TELEMETRY",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "NO_COLOR",
+        "PYTHONUNBUFFERED",
+        "VLLM_API_KEY",
+        "VLLM_CONFIGURE_LOGGING",
+        "VLLM_LOGGING_CONFIG_PATH",
+        "VLLM_LOGGING_LEVEL",
+        "VLLM_LOGGING_PREFIX",
+        "VLLM_LOG_STATS_INTERVAL",
+        "VLLM_NO_USAGE_STATS",
+    }
+)
+_IGNORED_DOCKER: Final = frozenset(
+    {"--add-host", "--expose", "--hostname", "--label", "--log-driver", "--log-opt", "--publish"}
+)
+_DOCKER_SHORT: Final = {
+    "-e": "--env",
+    "-h": "--hostname",
+    "-l": "--label",
+    "-p": "--publish",
+    "-v": "--volume",
+    "-w": "--workdir",
+}
+_VALUED_DOCKER: Final = _IGNORED_DOCKER | frozenset(_DOCKER_SHORT.values())
+_IGNORED_DOCKER_SWITCHES: Final = frozenset(
+    {"-P", "-i", "-it", "-t", "-ti", "--init", "--interactive", "--publish-all", "--tty"}
+)
+
 _NEGATIVE_RE = re.compile(r"-[0-9.]+")
-_SERVER_RE = re.compile(r"(?:.*[\\/])?vllm(?:\.exe)?|vllm\.entrypoints\.cli\.main")
+_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+_ENV_RE = re.compile(r"(?:.*/)?env")
+_SERVER_RE = re.compile(r"(?:.*[\\/])?vllm(?:\.exe)?")
+_PYTHON_RE = re.compile(r"(?:.*[\\/])?python(?:3(?:\.[0-9]+)?)?(?:\.exe)?")
 
 
-@dataclass(slots=True)
-class _Command:
-    options: dict[str, str] = field(default_factory=dict)
-    nested: list[tuple[str, str]] = field(default_factory=list)
-    """``--hf-overrides.a.b value``, which may add to one another, in their order."""
+@dataclass(frozen=True, slots=True)
+class _Server:
+    """The arguments of vLLM's server, and the variables that ``env`` sets for it."""
+
+    arguments: Sequence[str]
+    env: Mapping[str, str]
 
 
 def _described(launch: LaunchSpec) -> dict[str, object]:
-    command = _read(launch.argv)
-    model = _served_model(launch.argv) or command.options.get("model")
-    if not (model and _is_server(launch)):
+    server = _server(launch)
+    if server is None:
         return {"launch": launch.model_dump(mode="json")}
+    options, others = _read(server.arguments)
+    env = {**launch.env, **server.env}
     return {
         "driver": launch.driver,
-        "options": {**command.options, "model": model},
-        "nested": command.nested,
+        "image": launch.argv[0] if launch.driver == "docker" else None,
+        "options": options,
+        "others": others,
+        "env": {name: value for name, value in env.items() if name not in _IGNORED_ENV},
         "cwd": launch.cwd,
-        "mounts": sorted(set(_mounts(launch.docker_args))),
+        "docker_args": list(_docker(launch.docker_args)),
     }
 
 
-def _is_server(launch: LaunchSpec) -> bool:
-    """Whether the arguments surely are vLLM's own: ``vllm serve``, one of its modules, or
-    options right after a container image of vLLM that keeps its entry point."""
-    argv = launch.argv
-    if any(
-        (verb == "serve" and _SERVER_RE.fullmatch(program))
-        or (program == "-m" and verb.startswith("vllm.entrypoints."))
-        for program, verb in itertools.pairwise(argv)
-    ):
-        return True
-    return (
-        launch.driver == "docker"
-        and is_vllm_command(argv[:1])
-        and argv[1:2] != ()
-        and argv[1].startswith("-")
-        and not any(argument.startswith("--entrypoint") for argument in launch.docker_args)
-    )
-
-
-def _served_model(argv: Sequence[str]) -> str | None:
-    """``MODEL`` of ``vllm serve MODEL``, which counts more than ``--model``."""
-    for program, verb, model in zip(argv, argv[1:], argv[2:], strict=False):
-        if verb == "serve" and _SERVER_RE.fullmatch(program):
-            return None if model.startswith("-") else model
+def _server(launch: LaunchSpec) -> _Server | None:
+    """``None`` unless the program that is launched surely is vLLM's server."""
+    command = launch.argv
+    if launch.driver == "docker":
+        if any(argument.startswith("--entrypoint") for argument in launch.docker_args):
+            return None
+        image, command = command[0], command[1:]
+        if is_vllm_command([image]) and command and command[0].startswith("-"):
+            return _Server(command, {})
+    env: dict[str, str] = {}
+    if command and _ENV_RE.fullmatch(command[0]):
+        assigned = list(itertools.takewhile(_ASSIGNMENT_RE.fullmatch, command[1:]))
+        env = dict(assignment.split("=", 1) for assignment in assigned)
+        command = command[1 + len(assigned) :]
+    if len(command) > 1 and _SERVER_RE.fullmatch(command[0]):
+        return _served(command[1:], env)
+    if len(command) > 2 and _PYTHON_RE.fullmatch(command[0]) and command[1] == "-m":
+        if command[2] == "vllm.entrypoints.cli.main":
+            return _served(command[3:], env)
+        if command[2] == "vllm.entrypoints.openai.api_server":
+            return _Server(command[3:], env)
     return None
 
 
-def _named(argument: str) -> tuple[str, str] | None:
-    """The option an argument sets, and the part after its first dot. An option may be cut
-    short; one that could be several of ours stands for itself."""
-    if not argument.startswith("--"):
-        short = _SHORT.get(argument)
-        return None if short is None else (short, "")
-    head, _, nested = argument[2:].partition(".")
-    name = head.replace("_", "-")
-    if not name:
+def _served(arguments: Sequence[str], env: Mapping[str, str]) -> _Server | None:
+    """Of ``vllm serve``. ``MODEL`` right after it counts more than ``--model``."""
+    if arguments[:1] != ("serve",):
         return None
-    if name in _NAMES:
-        return name, nested
-    longer = [option for option in _NAMES if option.startswith(name)]
-    if not longer:
-        return None
-    return (longer[0] if len(longer) == 1 else name), nested
+    if len(arguments) > 1 and not arguments[1].startswith("-"):
+        return _Server((*arguments[2:], "--model", arguments[1]), env)
+    return _Server(arguments[1:], env)
 
 
-def _read(argv: Sequence[str]) -> _Command:
-    command = _Command()
+def _read(arguments: Sequence[str]) -> tuple[dict[str, str], list[list[str]]]:
+    """The options that are understood, by name, and all others that count, in their order."""
+    known: dict[str, str] = {}
+    others: list[list[str]] = []
+    flags = [_split(argument) for argument in arguments]
+    nested = {flag.partition(".")[0] for flag, _ in flags if "." in flag}
     index = 0
-    while index < len(argv):
-        argument = argv[index]
+    while index < len(arguments):
+        flag, joined = flags[index]
         index += 1
-        flag, joined, value = argument.partition("=")
-        named = _named(flag)
-        if named is None:
+        if not flag:
+            others.append(["", arguments[index - 1]])
             continue
-        name, nested = named
+        name = flag.removeprefix("--")
         positive = name.removeprefix("no-")
-        if positive in _SWITCHES and not joined:
-            command.options[positive] = "false" if name != positive else "true"
+        single = name in _IGNORED_VALUED or (name in _OPTIONS and flag not in nested)
+        if joined is None and positive in _IGNORED_SWITCHES:
             continue
-        if not joined and index < len(argv) and _is_value(argv[index]):
-            value = argv[index]
+        if joined is None and positive in _SWITCHES:
+            known[positive] = str(name == positive)
+            continue
+        values = [] if joined is None else [joined]
+        while joined is None and index < len(arguments) and not flags[index][0]:
+            values.append(arguments[index])
             index += 1
-        if nested:
-            command.nested.append((f"{name}.{nested}", value))
+            if single:
+                break
+        if name in _IGNORED_VALUED:
+            continue
+        if single and values:
+            known[name] = _OPTIONS[name](values[0].strip())
         else:
-            command.options[name] = _OPTIONS.get(name, _text)(value.strip())
-    return command
+            others.append([flag, *values])
+    return known, others
 
 
-def _is_value(argument: str) -> bool:
-    return not argument.startswith("-") or _NEGATIVE_RE.fullmatch(argument) is not None
+def _split(argument: str) -> tuple[str, str | None]:
+    """An option in its usual spelling and the value joined to it. No option: ``""``."""
+    if not argument.startswith("-") or _NEGATIVE_RE.fullmatch(argument):
+        return "", None
+    flag, joined, value = argument.partition("=")
+    flag = _SHORT.get(flag, flag)
+    if flag.startswith("--"):
+        head, dot, rest = flag.partition(".")
+        flag = head.replace("_", "-") + dot + rest
+    return flag, value if joined else None
 
 
-def _mounts(docker_args: Sequence[str]) -> Iterator[str]:
-    for argument, following in itertools.zip_longest(docker_args, docker_args[1:], fillvalue=""):
+def _docker(arguments: Sequence[str]) -> Iterator[str]:
+    """The options of ``docker run`` that count, in their order."""
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        index += 1
+        if argument in _IGNORED_DOCKER_SWITCHES:
+            continue
         flag, joined, value = argument.partition("=")
-        if flag in {"--volume", "--mount", "--volumes-from"}:
-            yield value if joined else following
-        elif (short := _VOLUME_RE.fullmatch(argument)) is not None:
-            yield short[1] or following
+        if (short := _DOCKER_SHORT.get(argument[:2])) is not None:
+            flag, value = short, argument[2:].removeprefix("=")
+            joined = value
+        if not argument.startswith("-") or (not joined and flag not in _VALUED_DOCKER):
+            yield argument
+            continue
+        if not joined and index < len(arguments):
+            value = arguments[index]
+            index += 1
+        if flag in _IGNORED_DOCKER or (flag == "--env" and value.partition("=")[0] in _IGNORED_ENV):
+            continue
+        yield flag
+        yield value

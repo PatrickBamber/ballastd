@@ -67,7 +67,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
 | `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json` |
 | `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile and launch configuration, over days (table `cache_use`, schema v8), for the `kv_cache` advice only |
-| `launchfingerprint.py` | `LaunchFingerprint`: which part of a launch decides what was measured of its server (pure); of a script, the whole launch |
+| `launchfingerprint.py` | `LaunchFingerprint`: which launches count as the same for what was measured of a server (pure). Of a proven vLLM command all but an allowlist of irrelevant options counts, of any other the whole launch |
 | `orchestrator/quickwatch.py`, `orchestrator/swapwatch.py` | Reads a busy vLLM server every 250 ms, for its peaks only; swap of the host and how fast it moves |
 | `probes/libnvml.py` | ctypes binding of `libnvidia-ml.so.1` and, on Windows, `nvml.dll`, loaded once and kept; without it `probes/nvml.py` asks `nvidia-smi` |
 | `failedoutput.py` | What a container printed before a failed start: `<state_dir>/failed-starts/<profile>.log`, private, never in a log or an answer |

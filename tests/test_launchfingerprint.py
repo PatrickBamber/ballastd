@@ -46,7 +46,9 @@ def docker(*options: str, docker_args: tuple[str, ...] = ()) -> str:
             ["--max-num-seqs", "8", "--dtype", "half"],
         ),
         (["-tp", "2"], ["--tensor-parallel-size", "2"]),
-        (["--gpu-memory-util", "0.5"], ["--gpu-memory-utilization", "0.5"]),
+        (["--log-config-file", "a.json"], ["--root-path=/v1"]),
+        (["--enable-log-requests"], ["--no-enable-log-requests"]),
+        (["--new-option=1"], ["--new_option", "1"]),
         (['--hf-overrides={"a": 1, "b": 2}'], ['--hf-overrides={"b":2,"a":1}']),
         (["--port", "8000"], ["--port", "8001"]),
         (["--host", "127.0.0.1"], []),
@@ -67,8 +69,100 @@ def test_the_model_may_be_named_in_any_of_the_ways_of_vllm() -> None:
     assert serve("--model", "org/ignored") == named
 
 
-def test_environment_does_not_count_for_a_server() -> None:
-    assert serve(env={"HF_TOKEN": "a"}) == serve()
+def test_of_the_environment_of_a_server_only_what_is_irrelevant_does_not_count() -> None:
+    assert serve(env={"HF_TOKEN": "a", "VLLM_LOGGING_LEVEL": "DEBUG"}) == serve()
+    cache = {"VLLM_CPU_KVCACHE_SPACE": "4"}
+    assert serve(env=cache) != serve(env={"VLLM_CPU_KVCACHE_SPACE": "8"})
+    assert serve(env=cache) != serve()
+    assert digest(["env", "VLLM_CPU_KVCACHE_SPACE=4", *SERVE]) == serve(env=cache)
+    assert digest(["/usr/bin/env", "HF_TOKEN=a", *SERVE]) == serve()
+
+
+@pytest.mark.parametrize("length", [["--port", "1"], ["--disable-log-requests"]])
+def test_what_follows_an_irrelevant_option_still_counts(length: list[str]) -> None:
+    assert serve(*length, "one") != serve(*length, "two")
+    assert serve(*length, "--max-model-len", "1") != serve(*length, "--max-model-len", "2")
+
+
+def test_the_order_of_options_that_are_not_understood_counts() -> None:
+    assert serve("--new", "--no-new") != serve("--no-new", "--new")
+    assert serve("--new", "1", "--new", "2") != serve("--new", "2")
+    whole, part = ["--hf-overrides", "{}"], ["--hf-overrides.a", "1"]
+    assert serve(*whole, *part) != serve(*part, *whole)
+
+
+@pytest.mark.parametrize(
+    "launcher",
+    [
+        ["sh", "-c", 'n=$1; shift; exec "$@" --max-model-len "$n"', "x"],
+        ["./start.sh", "--length"],
+        ["conda", "run", "-n"],
+        ["env", "-S", "./start.sh"],
+        ["python", "start.py"],
+        ["python", "-m", "start"],
+    ],
+)
+def test_a_launcher_that_names_vllm_later_counts_in_full(launcher: list[str]) -> None:
+    tail = [*SERVE, "--kv-cache-memory-bytes", "10G"]
+    assert digest([*launcher, "4096", *tail]) != digest([*launcher, "8192", *tail])
+    assert digest([*launcher, "1", *tail]) != digest([*launcher, "1", *tail, "--port", "1"])
+
+
+def test_a_launcher_in_a_container_counts_in_full() -> None:
+    wrapped = ["sh", "-c", "exec vllm", "4096", *SERVE]
+    assert docker(*wrapped) != docker(*wrapped, "--port", "1")
+    assert docker(*wrapped) != docker(*wrapped[:3], "8192", *SERVE)
+    assert docker(*SERVE) == docker(*SERVE, "--port", "1")
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (("-w", "/a"), ("-w", "/b")),
+        (("-w=/a",), ("-w=/b",)),
+        (("-w/a",), ("-w/b",)),
+        (("--workdir", "/a"), ("--workdir=/b",)),
+        (("-e", "VLLM_CPU_KVCACHE_SPACE=4"), ("-e", "VLLM_CPU_KVCACHE_SPACE=8")),
+        (("--env-file", "/a"), ("--env-file", "/b")),
+        (("--gpus", "1"), ("--gpus", "2")),
+        (("--new-option", "1"), ("--new-option", "2")),
+        (("-p", "1:1", "-w", "/a"), ("-p", "1:1", "-w", "/b")),
+        (("-w", "/a"), ()),
+    ],
+)
+def test_an_option_of_docker_counts_unless_it_is_irrelevant(
+    one: tuple[str, ...], other: tuple[str, ...]
+) -> None:
+    assert docker("--model", "./m", docker_args=one) != docker("--model", "./m", docker_args=other)
+
+
+@pytest.mark.parametrize(
+    "irrelevant",
+    [
+        ("-p", "8000:8000"),
+        ("-p8000:8000",),
+        ("--publish=8000:8000",),
+        ("-it",),
+        ("--label", "a=b"),
+        ("-e", "HF_TOKEN=a"),
+        ("--env=HF_TOKEN=a",),
+    ],
+)
+def test_an_irrelevant_option_of_docker_does_not_count(irrelevant: tuple[str, ...]) -> None:
+    args = ("-w", "/a", "--gpus", "1")
+    assert docker("--model", "./m", docker_args=(*irrelevant, *args)) == docker(
+        "--model", "./m", docker_args=args
+    )
+    assert docker("--model", "./m", docker_args=("--workdir=/a", "--gpus", "1")) == docker(
+        "--model", "./m", docker_args=args
+    )
+
+
+def test_another_image_is_another_digest() -> None:
+    argv = ["--model", "m"]
+    assert digest(["vllm/vllm-openai:v1", *argv], driver="docker") != digest(
+        ["vllm/vllm-openai:v2", *argv], driver="docker"
+    )
 
 
 @pytest.mark.parametrize(
@@ -87,6 +181,12 @@ def test_environment_does_not_count_for_a_server() -> None:
         (["--enforce-eager"], []),
         (["--no-enforce-eager"], ["--enforce-eager"]),
         (["--max-", "4"], ["--max-", "5"]),
+        (["--kv-cache-dtype", "auto"], ["--kv-cache-dtype", "fp8"]),
+        (["--num-gpu-blocks-override", "100"], ["--num-gpu-blocks-override", "200"]),
+        (["--compilation-config", '{"a":1}'], ["--compilation-config", '{"a":2}']),
+        (["-O1"], ["-O2"]),
+        (["--not-yet-invented", "1"], ["--not-yet-invented", "2"]),
+        (["--not-yet-invented"], []),
         (["--hf-overrides.a", "1"], ["--hf-overrides.a", "2"]),
         (["--hf-overrides.a", "1"], []),
     ],
@@ -119,7 +219,7 @@ def test_a_changed_mount_of_the_same_model_path_is_another_digest(
     )
 
 
-def test_of_a_container_of_vllm_only_the_mounts_of_docker_count() -> None:
+def test_of_a_container_of_vllm_no_port_counts() -> None:
     plain = docker("--model", "m")
     assert docker("--model", "m", docker_args=("-p", "8000:8000")) == plain
     assert docker("--model", "m", "--port", "1") == plain
@@ -149,7 +249,7 @@ def test_of_a_script_every_argument_and_variable_counts(change: dict[str, Any]) 
 
 def test_the_rules_are_pinned() -> None:
     found = serve("--max-model-len", "8K", "--gpu-memory-utilization", "0.5", "--enforce-eager")
-    assert found == "491020254493e3356ed5bdbdecc468facf1bcb5ab20ebd07a27ff5a48348edf8"
+    assert found == "f1ab33b3f40eaf167ab4b6b1eb88ce7a74ac97741d3f67e3d0dbc894085e3bd7"
 
 
 @pytest.mark.parametrize("value", ["", "a" * 63, "a" * 65, "A" * 64, "g" * 64, 1, None])

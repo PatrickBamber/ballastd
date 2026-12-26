@@ -605,13 +605,15 @@ models need for `--max-num-seqs` requests (256 unless the command sets it). This
 
 The figures belong to one launch configuration, so another one starts from nothing:
 
-- Of a `vllm` command the model, the options that change its memory use (such as context length, memory share, KV cache
-  size, data type, quantization and parallel sizes), the working directory and the container's mounts count. The port, the
-  served name and an API key do not.
-- Equal spellings are equal: `--max-model-len 4096` and `--max_model_len=4K`, or the same options in another order. An
-  option left out is not the same as its default written out.
-- Of a script around vLLM everything counts, with all its arguments and environment.
-- Not seen: another container image or vLLM version, and a change inside a `--config` file.
+- Of a `vllm` command everything counts but what is known to change neither memory nor context: addresses and ports, the
+  served name, API keys and tokens, TLS and logging. An option that ballastd does not know makes another configuration.
+  The environment, the working directory, the container image and the options of `docker run` count by the same rule.
+- Equal spellings of the common options are equal: `--max-model-len 4096` and `--max_model_len=4K`, or the same options in
+  another order. All others count as written, in their order. An option left out is not the same as its default written out.
+- This needs `vllm serve`, `python -m vllm.entrypoints...` or options right after a vLLM image, at most after
+  `env NAME=VALUE`. Of any other command, such as a script around vLLM, everything counts, also the port.
+- Not seen: a new vLLM version under the same command or image name, and a change inside a file, such as that of `--config`
+  or a script.
 - Up to 8 configurations per profile are kept, so going back to one finds its figures.
 - Figures from before this was introduced are dropped, as their options are not known. A workload that was running during
   the upgrade is watched again from its next start.

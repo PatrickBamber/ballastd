@@ -805,6 +805,7 @@ def test_cache_advice_needs_the_launch_the_workload_was_started_with(
                 ("--port", "9000", True),
                 ("--max-model-len", "8192", False),
                 ("--gpu-memory-utilization", "0.6", False),
+                ("--kv-cache-dtype", "fp8", False),
             ):
                 launch = LaunchSpec(argv=tuple(argv({flag: value})))
                 changed = started.model_copy(update={"launch": launch})
