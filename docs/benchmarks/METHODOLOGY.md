@@ -165,6 +165,16 @@ and the tuned settings with protection after use.
 - The other program never takes the last 5 GiB. Where a real one would go on and something would be killed, it counts `out_of_memory` and stops there.
 - **Limits.** The plans are drawn with far more shortage than this machine sees. They show that the real daemon behaves like the simulated one, not how often anything happens. Every model in it is wanted again, so every stop is a wrongful one: the trial shows who stops, not how often a stop is wrongful in daily use. The speech services report no figures of their use, so Auto Optimise never stops them.
 
+**Tried with stand-ins** (suite `standin`, rules N1 to N7). The trial with real models has to stop a model in daily use, so it waits for
+the owner's agreement. This suite needs none: the blocks, arms, seed and times are the same, but the memory of the machine is made up,
+and the model is a small server without weights that reports vLLM's figures.
+
+- **Real:** the daemon, its HTTP interface, how it reads the use of a server, the decision, the guard before a stop, and the settings.
+- **Made up:** the memory, the other program (the same speed and the same last 5 GiB as in the trial), the driver, and the start of a model, which always takes 98 s, the usual time in the journal of the machine in use.
+- Every run has a daemon and a machine of its own, so all go on at once, and all 8 pairs are played. If the process is ever more than 1 s late, the run does not count.
+- **Not shown:** that vLLM gives its memory back, how long a start takes under load, and what speech services notice. No change to another model, no speech. A pass here is no pass of V1 to V7.
+- **Known before the rules were written.** Sped-up trials of the harness with other blocks. The rules are those of the trial, word for word but for the stand-ins.
+
 ## Contamination
 
 - A `speed` round is repeated if vLLM counted other requests than ours, and the suite stops if

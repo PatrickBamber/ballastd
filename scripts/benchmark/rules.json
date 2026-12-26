@@ -56,6 +56,13 @@
     {"id": "V4", "metric": "trial.guarded.missed_ratio", "op": "<=", "limit": 1.0, "claim": "With real models, protection after use makes no more wrongful stops than the tuned settings alone"},
     {"id": "V5", "metric": "trial.guarded.out_of_memory_more", "op": "<=", "limit": 0, "claim": "With real models, memory runs out no more often with protection than with the tuned settings alone"},
     {"id": "V6", "metric": "trial.errors", "op": "<=", "limit": 0, "claim": "No request fails because Auto Optimise stopped its model while it was asked"},
-    {"id": "V7", "metric": "trial.tuned.chance", "op": "<=", "limit": 0.05, "claim": "In the pairs of the live trial that differ, the tuned settings make fewer wrongful stops, more clearly than chance would (sign test)"}
+    {"id": "V7", "metric": "trial.tuned.chance", "op": "<=", "limit": 0.05, "claim": "In the pairs of the live trial that differ, the tuned settings make fewer wrongful stops, more clearly than chance would (sign test)"},
+    {"id": "N1", "metric": "standin.tuned.missed_ratio", "op": "<=", "limit": 0.75, "claim": "Stand-in models: the tuned settings make at most three quarters of the wrongful stops of the defaults"},
+    {"id": "N2", "metric": "standin.tuned.waited_ratio", "op": "<=", "limit": 1.0, "claim": "Stand-in models that start as slowly as a recorded real one: people wait no longer with the tuned settings than with the defaults"},
+    {"id": "N3", "metric": "standin.tuned.out_of_memory_more", "op": "<=", "limit": 0, "claim": "Stand-in models: the made-up memory runs out no more often with the tuned settings than with the defaults"},
+    {"id": "N4", "metric": "standin.guarded.missed_ratio", "op": "<=", "limit": 1.0, "claim": "Stand-in models: protection after use makes no more wrongful stops than the tuned settings alone"},
+    {"id": "N5", "metric": "standin.guarded.out_of_memory_more", "op": "<=", "limit": 0, "claim": "Stand-in models: the made-up memory runs out no more often with protection than with the tuned settings alone"},
+    {"id": "N6", "metric": "standin.errors", "op": "<=", "limit": 0, "claim": "Stand-in models: no request fails"},
+    {"id": "N7", "metric": "standin.tuned.chance", "op": "<=", "limit": 0.05, "claim": "Stand-in models: in the pairs that differ, the tuned settings make fewer wrongful stops, more clearly than chance would (sign test)"}
   ]
 }
