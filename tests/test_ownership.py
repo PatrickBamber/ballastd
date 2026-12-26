@@ -43,7 +43,7 @@ from tests.test_unified_usage import GIB, JOB, SparkHost, spark
 __all__ = ["spark", "stub", "xdg"]
 
 THREAD = "thread:delegated-task:command%3Amcp%3Ac46f693a:delegate-task%3A45947057"
-SECRET = "do-not-keep-0123456789"  # noqa: S105
+PRIVATE = "do-not-keep-0123456789"
 SETTINGS = {
     "detect": True,
     "thread_env": ["T3CODE_THREAD_ID"],
@@ -66,9 +66,6 @@ def no_ambient_identity(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
     for name in ("THREAD", "RUN", "JOB", "COMMAND"):
         monkeypatch.delenv(f"BALLAST_OWNER_{name}", raising=False)
-
-
-# -- detection -----------------------------------------------------------------------------
 
 
 def test_what_was_given_beats_the_own_variable_and_that_beats_the_named_ones() -> None:
@@ -113,9 +110,9 @@ def test_a_variable_that_is_no_identifier_is_skipped_and_only_named(bad: str) ->
 @pytest.mark.parametrize(
     ("command", "name"),
     [
-        (["/opt/x/python3", f"--token={SECRET}"], "python3"),
-        ([r"C:\tools\run.exe", SECRET], "run.exe"),
-        ([f"TOKEN={SECRET}"], None),
+        (["/opt/x/python3", f"--token={PRIVATE}"], "python3"),
+        ([r"C:\tools\run.exe", PRIVATE], "run.exe"),
+        ([f"TOKEN={PRIVATE}"], None),
         (["a b"], None),
         (["x" * 121], None),
         ([], None),
@@ -126,7 +123,7 @@ def test_a_command_is_its_program_name_and_never_an_argument(
 ) -> None:
     assert program_name(command) == name
     result = detect(OwnershipSettings(), {}, {}, command=command)
-    assert SECRET not in result.model_dump_json()
+    assert PRIVATE not in result.model_dump_json()
     assert (result.identity.command if result.identity else None) == name
     hidden = OwnershipSettings(record_command=False)
     assert detect(hidden, {}, {}, command=command, pid=7).identity is None
@@ -144,10 +141,7 @@ def test_an_empty_identity_and_unknown_fields_are_refused() -> None:
         with pytest.raises(ValidationError):
             OwnerIdentity.model_validate(wrong)
     with pytest.raises(ValidationError):
-        OwnerIdentity.model_validate({"command": f"run {SECRET}"})
-
-
-# -- HTTP ----------------------------------------------------------------------------------
+        OwnerIdentity.model_validate({"command": f"run {PRIVATE}"})
 
 
 def test_the_identity_is_in_every_view_and_does_not_open_the_reservation(tmp_path: Path) -> None:
@@ -190,7 +184,7 @@ def test_the_identity_is_in_every_view_and_does_not_open_the_reservation(tmp_pat
         {"thread_id": "x" * 513},
         {"command": "/bin/sh"},
         {"command": "x y"},
-        {"argv": [SECRET]},
+        {"argv": [PRIVATE]},
         {},
         "thread",
     ],
@@ -216,9 +210,6 @@ def test_identity_never_changes_headroom(tmp_path: Path, spark: SparkHost) -> No
         assert seen[0] == seen[1]
 
     run_spark(tmp_path, spark, scenario)
-
-
-# -- verified or not -----------------------------------------------------------------------
 
 
 def test_a_refused_target_stays_held_in_full_with_the_reason(
@@ -270,9 +261,6 @@ def test_a_pid_with_the_wrong_start_reserves_nothing(tmp_path: Path, spark: Spar
     run_spark(tmp_path, spark, scenario)
 
 
-# -- settings ------------------------------------------------------------------------------
-
-
 def test_settings_change_at_once_and_say_where_they_come_from(tmp_path: Path) -> None:
     async def scenario(c: AsgiClient) -> None:
         before = (await c.request("GET", "/ownership")).data
@@ -322,9 +310,6 @@ def test_saved_settings_beat_the_file_and_a_damaged_one_counts_for_nothing(tmp_p
         broken = OwnershipBook(configured, tmp_path)
         assert broken.current == configured
         assert broken.problem is not None
-
-
-# -- MCP -----------------------------------------------------------------------------------
 
 
 async def call_tool(server: McpServer, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -405,9 +390,6 @@ def test_the_mcp_tools_of_the_daemon(tmp_path: Path) -> None:
     run_app(tmp_path, scenario)
 
 
-# -- command line --------------------------------------------------------------------------
-
-
 def reserve(stub: Stub, *args: str, env: dict[str, str] | None = None) -> Any:
     argv = ["reserve", "1GiB", "--url", stub.url, "--no-scope", *args]
     return CliRunner().invoke(main, argv, env=env)
@@ -415,14 +397,14 @@ def reserve(stub: Stub, *args: str, env: dict[str, str] | None = None) -> Any:
 
 def test_the_command_line_finds_the_thread_and_hides_the_arguments(stub: Stub) -> None:
     reserving(stub)
-    env = {"T3CODE_THREAD_ID": THREAD, "MY_TOKEN": SECRET}
-    result = reserve(stub, "--run-id", "r7", "--", "true", f"--token={SECRET}", env=env)
+    env = {"T3CODE_THREAD_ID": THREAD, "MY_TOKEN": PRIVATE}
+    result = reserve(stub, "--run-id", "r7", "--", "true", f"--token={PRIVATE}", env=env)
     assert result.exit_code == 0, result.output
     who = sent(stub)["identity"]
     assert (who["thread_id"], who["run_id"], who["source"]) == (THREAD, "r7", "mixed")
     assert who["command"] == "true"
-    assert SECRET not in json.dumps([body for *_, body in stub.seen])
-    assert SECRET not in result.output
+    assert PRIVATE not in json.dumps([body for *_, body in stub.seen])
+    assert PRIVATE not in result.output
 
 
 def test_flags_beat_the_environment(stub: Stub) -> None:
@@ -512,9 +494,6 @@ def test_people_see_who_it_is_for() -> None:
     assert cli_module._coverage_text({}) == ""
 
 
-# -- state ---------------------------------------------------------------------------------
-
-
 def test_the_identity_survives_a_restart(tmp_path: Path) -> None:
     config = make_config(tmp_path)
 
@@ -548,9 +527,18 @@ def test_v6_to_v7_keeps_reservations_without_an_identity(tmp_path: Path) -> None
         conn.execute(stmt)
     old = make_reservation()
     fields = (
-        old.reservation_id, old.pool_id, old.bytes, old.owner, old.label, old.boot_id, old.ttl_s,
-        old.created_at_ns, old.renewed_at_ns, old.expires_at_ns, old.revision,
-    )  # fmt: skip
+        old.reservation_id,
+        old.pool_id,
+        old.bytes,
+        old.owner,
+        old.label,
+        old.boot_id,
+        old.ttl_s,
+        old.created_at_ns,
+        old.renewed_at_ns,
+        old.expires_at_ns,
+        old.revision,
+    )
     conn.execute("INSERT INTO reservations VALUES (?,?,?,?,?,?,?,?,?,?,?,'/a',7,NULL,NULL)", fields)
     conn.execute("PRAGMA user_version = 6")
     conn.close()

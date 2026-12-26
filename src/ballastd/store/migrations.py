@@ -23,7 +23,8 @@ To add schema v8: v7 is already frozen here (``_V7_STATEMENTS``; a test pins
 it to the live schema while ``SCHEMA_VERSION == 7``). Put the new statements in
 :mod:`ballastd.store.schema`, bump ``SCHEMA_VERSION`` and append
 ``Migration(7, 8, ...)`` to :data:`MIGRATIONS`, with its DDL written literally
-in the step (never derived from the live schema).
+in the step (never derived from the live schema). In :data:`SCHEMA_SNAPSHOTS`,
+keep ``7: _V7_STATEMENTS``; the live schema then counts as v8.
 """
 
 from __future__ import annotations
@@ -273,7 +274,6 @@ _V7_STATEMENTS: tuple[str, ...] = (
 """Schema v7 exactly as released (v6 + identity of a reservation's owner). Never edit."""
 
 #: The exact schema statements of every version this build can read or produce.
-#: (When v8 lands, keep 7 -> ``_V7_STATEMENTS`` and add ``8: SCHEMA_STATEMENTS``.)
 SCHEMA_SNAPSHOTS: Mapping[int, tuple[str, ...]] = {
     1: _V1_STATEMENTS,
     2: _V2_STATEMENTS,

@@ -1540,6 +1540,9 @@ class Orchestrator:
 
         For a job that can only start after its reservation exists. From the
         next sweep on the reservation owes ``max(0, bytes - usage)``.
+
+        Nothing may be awaited between the check of the claim and the commit:
+        another one could take the same memory in between.
         """
         self._require_consistent()
         before = self._store.get_reservation(rid)
@@ -1548,7 +1551,7 @@ class Orchestrator:
             claim = await self._resolve_target(
                 pool, cgroup=cgroup, pid=pid, boot_id=boot_id, pid_start=pid_start
             )
-            self._check_claim(rid, claim)  # no await from here to the commit
+            self._check_claim(rid, claim)
         except ReservationInvalid as exc:
             self._refuse_target(rid, owner, str(exc))
             raise

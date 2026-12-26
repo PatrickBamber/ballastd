@@ -70,8 +70,11 @@ class Home:
 
     def finished(self, job: str) -> dict[str, Any]:
         self.run("wait", job, "--timeout", "30")
-        until(lambda: not self.store.alive(job))
+        self.unwatched(job)
         return self.record(job)
+
+    def unwatched(self, job: str) -> None:
+        until(lambda: not self.store.alive(job))
 
 
 @pytest.fixture
@@ -81,7 +84,7 @@ def home(tmp_path: Path) -> Iterator[Home]:
     yield made
     for each in json.loads(made.run("jobs", "--json").stdout):
         made.run("cancel", each["id"], "--force")
-        until(lambda job=each["id"]: not made.store.alive(job))  # type: ignore[misc]
+        made.unwatched(each["id"])
 
 
 def until(condition: Callable[[], bool]) -> None:
@@ -89,6 +92,10 @@ def until(condition: Callable[[], bool]) -> None:
     while not condition():
         assert time.monotonic() < deadline
         time.sleep(0.05)
+
+
+def settle(store: Jobs, job: str) -> None:
+    until(lambda: store.settled(job).finished)
 
 
 def gone(pid: int) -> bool:
@@ -146,16 +153,22 @@ def test_submit_returns_at_once_and_the_result_is_kept(home: Home) -> None:
 
 
 def test_the_id_cannot_be_guessed_and_no_argument_or_hook_is_written_down(home: Home) -> None:
-    secret = "hunter2hunter2"  # noqa: S105
+    private = "hunter2hunter2"
     job = home.submit(
-        "--key", f"key-{secret}", "--notify", f"true {secret}", "--", "true", f"--password={secret}"
+        "--key",
+        f"key-{private}",
+        "--notify",
+        f"true {private}",
+        "--",
+        "true",
+        f"--password={private}",
     )
     home.finished(job)
     assert len(job) == 32
     for path in home.store.root.rglob("*"):
         assert path.stat().st_mode & 0o077 == 0 or path.name == "command.pid"
         if path.is_file():
-            assert secret not in path.read_text()
+            assert private not in path.read_text()
     assert home.store.root.stat().st_mode & 0o777 == 0o700
 
 
@@ -501,7 +514,7 @@ def test_what_is_left_without_its_runner_is_ended_only_if_it_is_of_the_job(tmp_p
         runner.stdin.close()
         runner.wait()
         assert store.settled(record.id).finished is not ours
-        until(lambda job=record.id: store.settled(job).finished)  # type: ignore[misc]
+        settle(store, record.id)
         assert gone(left) is ours
         if not ours:
             os.kill(left, signal.SIGKILL)
