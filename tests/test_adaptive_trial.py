@@ -55,7 +55,7 @@ class RealMachine(Machine):
                 machine.out.log.append((machine.tick, candidate.workload_id))
                 return _Stop(candidate, asyncio.create_task(asyncio.sleep(0, True)))
 
-        self.real = Real(cast(Any, host), {}, idle_after_s=900.0, settings=settings)
+        self.real = Real(cast(Any, host), {}, settings=settings)
         self.real.set_auto(mode)
 
     def _status(self) -> SimpleNamespace:

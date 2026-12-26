@@ -12,8 +12,31 @@ const GROUPS = [
   },
   { key: "pace", title: "Pace", names: ["cooldown_s", "stops_per_pass", "protect_recent_s"] },
   { key: "checks", title: "Plans and checks", names: ["plan_lifetime_s", "answer_timeout_s"] },
-  { key: "shadow", title: "Try without stopping", names: ["shadow"] },
+  {
+    key: "idle",
+    title: "What counts as idle",
+    names: ["idle_after_s", "recent_uses", "recent_within_s", "read_every_s"],
+  },
+  {
+    key: "shadow",
+    title: "Try without stopping",
+    names: [
+      "shadow",
+      "shadow_room_percent",
+      "shadow_pressure_s",
+      "shadow_cooldown_s",
+      "shadow_protect_recent_s",
+    ],
+  },
 ];
+
+function grouped(settings) {
+  const named = new Set(GROUPS.flatMap(({ names }) => names));
+  const rest = settings.map(({ name }) => name).filter((name) => !named.has(name));
+  return [...GROUPS, { key: "more", title: "More", names: rest }].filter(({ names }) =>
+    settings.some(({ name }) => names.includes(name)),
+  );
+}
 
 const SOURCES = { saved: "Changed", config: "From ballastd.toml", default: "Default" };
 
@@ -198,7 +221,7 @@ function row(setting, text, locked) {
   if (setting.unit === "switch") return toggle(setting, text, locked);
   const { name, label, help, unit, minimum, maximum, source, fallback } = setting;
   const value = text ?? String(setting.value);
-  const problem = problemOf(setting, value);
+  const problem = text === undefined ? null : problemOf(setting, text);
   const dirty = !problem && Number(value) !== setting.value;
   const long = problem || unit !== "seconds" ? null : readable(Number(value));
   return h(
@@ -279,12 +302,12 @@ export function tuningView(found, draft, { locked, lockedText, rooms, shadow }) 
     h(
       "div",
       { class: "tune-groups", "data-key": "groups" },
-      GROUPS.filter(({ names }) => settings.some(({ name }) => names.includes(name))).map((group) =>
+      grouped(settings).map((group) =>
         h(
           "fieldset",
           { "data-key": group.key, "data-group": group.key },
           h("legend", null, group.title),
-          gauge(group, settings, draft, rooms),
+          group.key === "more" ? null : gauge(group, settings, draft, rooms),
           group.names.map((name) => {
             const setting = settings.find((each) => each.name === name);
             return setting ? row(setting, draft[name], locked) : null;

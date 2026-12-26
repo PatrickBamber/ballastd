@@ -27,6 +27,7 @@ from ballastd.audit import audit
 from ballastd.autosettings import ActiveMode, AutoSettings
 from ballastd.errors import UnknownPlan
 from ballastd.idlepolicy import (
+    IdleOverrides,
     IdleRules,
     IdleWorkload,
     NeverOffer,
@@ -39,7 +40,7 @@ from ballastd.metrics import MetricsSource, Reading, VllmReading, read_metrics
 from ballastd.orchestrator.cachewatch import CacheWatch
 from ballastd.orchestrator.engine import Orchestrator, OrchestratorStatus
 from ballastd.orchestrator.planner import release_gain
-from ballastd.shadow import CAREFUL, STOPS_KEPT, Rule, Shadow, ShadowArm, ShadowStop, Sight
+from ballastd.shadow import STOPS_KEPT, Rule, Shadow, ShadowArm, ShadowStop, Sight
 from ballastd.topology import PoolId
 from ballastd.usage import Idle, InUse, Unknown, Use, UseTracker
 
@@ -57,6 +58,13 @@ __all__ = [
 ]
 
 _PLANS: Final = 32
+_DECIDES_BALANCED: Final = (
+    "balanced_room_percent",
+    "balanced_pressure_s",
+    "cooldown_s",
+    "stops_per_pass",
+    "protect_recent_s",
+)
 
 _NS: Final = 1_000_000_000
 
@@ -149,9 +157,8 @@ class Optimiser:
     def __init__(
         self,
         orchestrator: Orchestrator,
-        rules: Mapping[str, IdleRules],
+        rules: Mapping[str, IdleOverrides],
         *,
-        idle_after_s: float,
         policy: OptimisePolicy | None = None,
         read: Reader = read_metrics,
         max_age_s: float = 11,
@@ -172,14 +179,20 @@ class Optimiser:
         self._orch = orchestrator
         self.cache = CacheWatch(orchestrator.store, longest_gap_s=60)
         self._rules = dict(rules)
-        self._default = IdleRules(idle_after_s)
+        self._default = IdleOverrides()
         self._policy = RecentUse() if policy is None else policy
         self._read = read
         self._tracker = UseTracker()
         self._plans: OrderedDict[str, _Stored] = OrderedDict()
-        shortest = min(p.idle_after_s for p in (*rules.values(), self._default))
-        self.interval_s = max(0.1, min(15.0, shortest / 4))
+
+    @property
+    def interval_s(self) -> float:
         """Between two readings of each server."""
+        shortest = min(
+            each.rules(self.settings).idle_after_s
+            for each in (*self._rules.values(), self._default)
+        )
+        return max(0.1, min(self.settings.read_every_s, shortest / 4))
 
     async def observe(self) -> None:
         """Read every server once."""
@@ -246,13 +259,20 @@ class Optimiser:
         self.shadow = None
         if not self.settings.shadow:
             return
+        careful = AutoSettings(
+            balanced_room_percent=self.settings.shadow_room_percent,
+            balanced_pressure_s=self.settings.shadow_pressure_s,
+            cooldown_s=self.settings.shadow_cooldown_s,
+            protect_recent_s=self.settings.shadow_protect_recent_s,
+        )
         rules = [
             Rule("balanced", self.settings),
             Rule("aggressive", self.settings, "aggressive"),
-            Rule("careful", CAREFUL),
+            Rule("careful", careful),
         ]
-        if self.settings.model_copy(update={"shadow": False}) != AutoSettings():
-            rules.append(Rule("default", AutoSettings()))
+        default = AutoSettings()
+        if any(getattr(self.settings, n) != getattr(default, n) for n in _DECIDES_BALANCED):
+            rules.append(Rule("default", default))
         self.shadow = Shadow(rules, longest_gap_s=self._max_age)
 
     def _sample_shadow(self) -> None:
@@ -577,7 +597,7 @@ class Optimiser:
     def _configured(self, workload_id: str) -> tuple[str, IdleRules]:
         record = self._orch.store.get_workload(workload_id)
         name = "" if record is None else record.spec_name
-        return name, self._rules.get(name, self._default)
+        return name, self._rules.get(name, self._default).rules(self.settings)
 
     def _use(self, lease: Lease, *, read_since_ns: int) -> Use:
         used = lease.last_renewed_at_ns or lease.armed_at_ns or lease.created_at_ns

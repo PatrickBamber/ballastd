@@ -176,7 +176,7 @@ All must pass with zero warnings before committing. Verification runbook:
   stop that is not verified breaks the run of pressure.
 - Every setting of Auto Optimise is a row of `SETTINGS`, with its range; no surface has a range or default of its own. A change is saved before it
   applies, clears the run of pressure and ends the pass under way. A damaged file is left out as a whole, never a reason not to start. `null` in a
-  change means back to the configuration. With `stops_per_pass` above 1, the next stop begins only after the last release was verified and a
+  change means back to the configuration. For `idle_after_s`, `recent_uses` and `recent_within_s` a `[policies.X]` value that is set counts more; `[daemon].idle_after_s` stands in for the one of `[auto_optimise]` (never both), also outside the range. With `stops_per_pass` above 1, the next stop begins only after the last release was verified and a
   fresh sweep still shows too little room. The mode is no setting: it is never saved, and no MCP tool changes it.
 - What vLLM demands at its start (`Orchestrator.startup_warning`) is a warning in the plan and in a failed start, never a refusal: not every version checks it.
 - Persisted figures of a model server are stored and read only with the `LaunchFingerprint` of the launch they were read

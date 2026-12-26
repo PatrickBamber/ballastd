@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **More settings of Auto Optimise**, under **Advanced**, in `ballast auto`, `[auto_optimise]` and MCP: what counts as idle
+  (`idle_after_s`, `recent_uses`, `recent_within_s`, `read_every_s`) and the careful settings that shadow mode compares (`shadow_*`).
+  The defaults are what was fixed before, and a change applies without a restart. `[daemon] idle_after_s` still works, but not
+  together with `[auto_optimise] idle_after_s`.
 - **Who a reservation is for.** A reservation can name the agent's thread, its run and its job (`identity`), and the program behind it, never its
   arguments. `ballast reserve` and the stdio MCP server find the thread by themselves where the app of the agent
   names it in the environment, as T3 Code does with `T3CODE_THREAD_ID`. `--thread`, `--run-id` and `--job-id`, or `identity` over HTTP and MCP, come first.

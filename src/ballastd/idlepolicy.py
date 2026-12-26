@@ -11,8 +11,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol
 
+from ballastd.autosettings import AutoSettings
+
 __all__ = [
     "POLICIES",
+    "IdleOverrides",
     "IdleRules",
     "IdleWorkload",
     "NeverOffer",
@@ -26,13 +29,34 @@ _NS: Final = 1_000_000_000
 
 @dataclass(frozen=True, slots=True)
 class IdleRules:
-    """What the configuration says about one workload."""
+    """What counts for one workload now."""
 
     idle_after_s: float
     reclaim: bool = True
     evictable: bool = True
     recent_uses: int = 3
     recent_within_s: float = 3600.0
+
+
+@dataclass(frozen=True, slots=True)
+class IdleOverrides:
+    """What the policy of one workload says. ``None`` follows the setting of Auto Optimise."""
+
+    idle_after_s: float | None = None
+    reclaim: bool = True
+    evictable: bool = True
+    recent_uses: int | None = None
+    recent_within_s: float | None = None
+
+    def rules(self, settings: AutoSettings) -> IdleRules:
+        after, uses, within = self.idle_after_s, self.recent_uses, self.recent_within_s
+        return IdleRules(
+            idle_after_s=settings.idle_after_s if after is None else after,
+            reclaim=self.reclaim,
+            evictable=self.evictable,
+            recent_uses=settings.recent_uses if uses is None else uses,
+            recent_within_s=settings.recent_within_s if within is None else within,
+        )
 
 
 @dataclass(frozen=True, slots=True)

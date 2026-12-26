@@ -961,6 +961,26 @@ def test_every_setting_is_under_advanced_with_its_range(tmp_path: Path) -> None:
     assert "disabled" in save["attrs"]
 
 
+def test_a_setting_that_no_group_names_is_still_shown(tmp_path: Path) -> None:
+    found = tuning()
+    found["settings"].append({**found["settings"][0], "name": "later_s", "label": "Later"})
+    old = next(each for each in found["settings"] if each["name"] == "idle_after_s")
+    old.update(value=0.2, source="config")
+    result = show(
+        tmp_path,
+        about={"access": "control"},
+        status={"auto_optimise": "off", "auto_settings": AutoSettings().model_dump()},
+        tuning=found,
+        steps=[["advanced"]],
+    )
+    opened = result["seen"][1]
+    shown = text(opened["areas"]["auto-tuning"])
+    assert "More" in shown
+    assert "Later" in shown
+    assert "Not saved" not in shown
+    assert "Use a number" not in shown
+
+
 def test_a_changed_setting_is_saved_and_only_that_one(tmp_path: Path) -> None:
     result = advanced(
         tmp_path,
