@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import signal
 import subprocess
 import sys
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, cast
+from typing import IO, Any, cast
 
 import pytest
 
@@ -421,7 +424,8 @@ def test_a_file_is_written_whole_or_not_at_all(
 
 
 def found_programs(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
-    monkeypatch.setattr(harness.shutil, "which", lambda name: name if name in names else None)
+    found = "ballastd_coord.harness.shutil.which"
+    monkeypatch.setattr(found, lambda name: name if name in names else None)
 
 
 def test_the_default_harness_uses_the_command_of_the_settings(
@@ -530,7 +534,7 @@ def no_process(monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(*arguments: object, **more: object) -> None:
         raise AssertionError("a process was started")
 
-    monkeypatch.setattr(mcp.subprocess, "run", refuse)
+    monkeypatch.setattr("ballastd_coord.mcp.subprocess.run", refuse)
 
 
 @pytest.mark.usefixtures("no_process")
@@ -546,7 +550,12 @@ def test_the_mcp_server_answers_what_needs_no_tool() -> None:
     assert server.handle({"jsonrpc": "2.0", "id": 1, "result": {}}) is None
     assert asked(server, "no/such")["error"]["code"] == -32601
     assert asked(server, "ping", [1])["error"]["code"] == -32602
-    for wrong in ([], {"id": 1, "method": "ping"}, {"jsonrpc": "2.0", "id": True, "method": "x"}):
+    broken: list[object] = [
+        [],
+        {"id": 1, "method": "ping"},
+        {"jsonrpc": "2.0", "id": True, "method": "x"},
+    ]
+    for wrong in broken:
         reply = server.handle(wrong)
         assert reply is not None
         assert reply["error"]["code"] == -32600
@@ -590,3 +599,39 @@ def test_the_mcp_server_refuses_wrong_arguments_before_anything_starts(
     result = asked(mcp.Server(allow_submit=True), "tools/call", params)["result"]
     assert result["isError"] is True
     assert result["structuredContent"]["error"]
+
+
+def test_a_call_that_is_cancelled_before_it_began_never_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    ran: list[str] = []
+
+    def bcoord(argv: list[str], **_: object) -> subprocess.CompletedProcess[bytes]:
+        job = next(each for each in argv if each in ("1" * 32, "2" * 32, "3" * 32))
+        ran.append(job[0])
+        if job[0] == "1":
+            assert release.wait(30)
+        return subprocess.CompletedProcess(argv, 0, b"text", b"")
+
+    def call(number: int) -> dict[str, Any]:
+        params = {"name": "get_output", "arguments": {"job_id": str(number) * 32}}
+        return {"jsonrpc": "2.0", "id": number, "method": "tools/call", "params": params}
+
+    def messages() -> Iterator[bytes]:
+        cancel = {
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 2},
+        }
+        for message in (call(1), call(2), cancel, call(3)):
+            yield json.dumps(message).encode() + b"\n"
+        release.set()
+
+    monkeypatch.setattr("ballastd_coord.mcp._WAITS", 0)
+    monkeypatch.setattr("ballastd_coord.mcp._OTHERS", 1)
+    monkeypatch.setattr("ballastd_coord.mcp.subprocess.run", bcoord)
+    said = io.BytesIO()
+    assert mcp.serve(allow_submit=False, reader=cast(IO[bytes], messages()), writer=said) == 0
+    assert ran == ["1", "3"]
+    assert [json.loads(line)["id"] for line in said.getvalue().splitlines()] == [1, 3]

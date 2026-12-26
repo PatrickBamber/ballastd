@@ -105,9 +105,9 @@ Over two days on one Mac, agents spent 6,365 s in 64 blocking shell waits, up to
   command twice can do harm.
 - **Waking an agent.** A finished process cannot wake an idle agent by itself. `t3 thread send` can: it starts a new turn. It is a
   command in the settings, not code for one app, and off by default, as a thread that waits for an answer would take the message as that answer.
-  *Note:* [0014](0014-harness-adapters.md) replaces the T3 Code command as the default with a choice of harness.
+  *Note:* [0018](0018-harness-adapters.md) replaces the T3 Code command as the default with a choice of harness.
 - **Webhooks** go to this computer only, unless a setting allows others, with TLS. No redirect is followed.
-- **The settings are in the file and the command line, not in ballastd's dashboard or MCP server.** ballastd does not know this add-on, and there is no MCP server (below). *Note:* [0014](0014-harness-adapters.md) adds one.
+- **The settings are in the file and the command line, not in ballastd's dashboard or MCP server.** ballastd does not know this add-on, and there is no MCP server (below). *Note:* [0018](0018-harness-adapters.md) adds one.
 
 ## Left out for now
 
@@ -115,7 +115,7 @@ Over two days on one Mac, agents spent 6,365 s in 64 blocking shell waits, up to
   that they are needed. The skill asks the agent to use `bcoord run` itself.
 - **An MCP server.** To run commands through one would be remote execution, and the state is one command away for
   every agent that has a shell.
-  *Note:* [0014](0014-harness-adapters.md) adds `bcoord mcp`; it starts commands only with `--allow-submit`.
+  *Note:* [0018](0018-harness-adapters.md) adds `bcoord mcp`; it starts commands only with `--allow-submit`.
 - Several computers, queues, and pausing from outside.
 
 ## Open

@@ -352,6 +352,52 @@ def test_the_same_key_starts_one_job(home: Home, tmp_path: Path) -> None:
     assert (elsewhere.returncode, elsewhere.stdout) == (2, b"")
 
 
+def repeated(home: Home, first: str, then: str) -> tuple[str, dict[str, Any], str]:
+    home.run("config", "set", "jobs.wake_command", first)
+    wake = ("--wake",) if first else ()
+    job = home.submit(*wake, "--key", "once", "--", "true")
+    home.finished(job)
+    home.run("config", "set", "jobs.wake_command", then)
+    done = home.run("submit", "--wake", "--json", "--key", "once", "--", "true")
+    assert done.returncode == 0, done.stderr
+    found = json.loads(done.stdout)
+    assert (found["id"], found["existing"]) == (job, True)
+    return job, found, done.stderr
+
+
+@pytest.mark.parametrize("then", ["true {id}", ""])
+def test_nothing_is_claimed_about_waking_for_a_job_of_an_earlier_build(
+    home: Home, then: str
+) -> None:
+    command = ("--key", "once", "--", "true")
+    job = home.submit(*command)
+    home.finished(job)
+    path = home.store.root / job / "record.json"
+    written = json.loads(path.read_text())
+    del written["wake"]
+    path.write_text(json.dumps(written))
+    home.run("config", "set", "jobs.wake_command", then)
+    done = home.run("submit", "--wake", "--json", *command)
+    assert done.returncode == 0, done.stderr
+    found = json.loads(done.stdout)
+    assert (found["id"], found["wake"], found["wake_problem"]) == (job, None, "")
+    assert "nobody is woken" not in done.stderr
+
+
+def test_a_repetition_that_could_wake_says_that_the_job_was_submitted_without(home: Home) -> None:
+    job, found, said = repeated(home, "", "true {id}")
+    assert found["wake"] is False
+    assert found["wake_problem"] == "the job was submitted without it"
+    assert "submitted without it" in said
+    assert f"bcoord wait {job}" in said
+
+
+def test_a_repetition_that_could_not_wake_says_nothing_of_a_job_that_wakes(home: Home) -> None:
+    _, found, said = repeated(home, "true {id}", "")
+    assert (found["wake"], found["wake_problem"]) == (True, "")
+    assert "nobody is woken" not in said
+
+
 def test_a_killed_supervisor_ends_its_job_and_still_tells(home: Home, tmp_path: Path) -> None:
     pid, told = tmp_path / "pid", tmp_path / "told"
     hook = home.script("hook", f'echo "$BCOORD_JOB_STATE" > "{told}"')

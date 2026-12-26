@@ -1,4 +1,4 @@
-# 0014: No harness is assumed
+# 0018: No harness is assumed
 
 Status: accepted, December 2026.
 

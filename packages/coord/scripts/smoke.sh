@@ -158,7 +158,7 @@ check "the harness was told" 0 "--to=some-thread" woken
 check "with the result" 0 "ended: failed, exit code 6" woken
 mcp() {
     printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":$1}" | bcoord mcp $2
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":$1}" | bcoord mcp ${2:-}
 }
 check "MCP shows a job" 0 '"exit_code":6' mcp "{\"name\":\"get_job\",\"arguments\":{\"job_id\":\"$JOB\"}}"
 check "MCP starts nothing by default" 0 "Unknown tool" \

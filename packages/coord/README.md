@@ -313,4 +313,4 @@ scripts/smoke.sh   # installs into a temporary directory, runs it, also with a r
 
 [Decision record 0011](https://github.com/PatrickBamber/ballastd/blob/main/docs/decisions/0011-coord-add-on.md)
 has the reasons and the limits,
-[0014](https://github.com/PatrickBamber/ballastd/blob/main/docs/decisions/0014-harness-adapters.md) those for harnesses and MCP.
+[0018](https://github.com/PatrickBamber/ballastd/blob/main/docs/decisions/0018-harness-adapters.md) those for harnesses and MCP.

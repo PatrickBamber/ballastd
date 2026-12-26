@@ -110,8 +110,9 @@ class Outside:
 
     def end_all(self) -> None:
         for each in json.loads(self.run("jobs", "--json").stdout or "[]"):
-            self.run("cancel", each["id"], "--force")
-            self.run("wait", each["id"], "--timeout", "30")
+            if each["state"] in ("queued", "running"):
+                self.run("cancel", each["id"], "--force")
+                self.run("wait", each["id"], "--timeout", "30")
 
 
 @pytest.fixture
@@ -140,7 +141,7 @@ def test_a_job_is_submitted_listed_waited_for_and_read(enabled: Outside) -> None
     assert late.returncode == 124
     assert "goes on" in late.stderr
     assert job in enabled.ok("jobs")
-    assert job in enabled.ok("status")
+    assert f"for thread {THREAD}" in enabled.ok("status")
     assert job in enabled.ok("status", job)
     other = enabled.submit("--", "sh", "-c", "echo first; echo last; exit 7")
     assert enabled.run("wait", other).returncode == 7
@@ -297,29 +298,25 @@ def test_with_default_settings_t3_is_never_called(enabled: Outside) -> None:
 
 
 def test_a_module_in_the_working_directory_is_not_imported(enabled: Outside) -> None:
-    (enabled.work / "selectors.py").write_text("raise RuntimeError('planted')\n")
-    done = subprocess.run(
-        [sys.executable, "-P", "-m", "ballastd_coord", "submit", "--", "true"],
-        env=enabled.env,
-        cwd=enabled.work,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    planted = enabled.root / "planted"
+    planted.mkdir()
+    (planted / "selectors.py").write_text("raise RuntimeError('planted')\n")
+
+    def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-P", "-m", "ballastd_coord", *arguments],
+            env=enabled.env,
+            cwd=planted,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    done = run("submit", "--", "true")
     assert done.returncode == 0, done.stderr
-    job = done.stdout.strip()
-    waited = subprocess.run(
-        [sys.executable, "-P", "-m", "ballastd_coord", "wait", job, "--timeout", "30"],
-        env=enabled.env,
-        cwd=enabled.work,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    waited = run("wait", done.stdout.strip(), "--timeout", "30")
     assert waited.returncode == 0, waited.stdout + waited.stderr
-    (enabled.work / "selectors.py").unlink()
 
 
 class Client:
@@ -512,3 +509,60 @@ def test_mcp_protocol_errors_are_answered_and_the_server_goes_on(looking: Client
     assert (broken["id"], broken["error"]["code"]) == (None, -32700)
     assert looking.request("no/such")["error"]["code"] == -32601
     assert looking.request("ping")["result"] == {}
+
+
+def test_mcp_waits_beyond_the_limit_answer_at_once_and_never_block_a_cancel(
+    client: Client, enabled: Outside
+) -> None:
+    command = waiting_for(enabled.root / "never")
+    job = client.good("submit_job", command=command)["id"]
+    params = {"name": "wait_job", "arguments": {"job_id": job, "timeout_s": 120}}
+    waits = {client.ask("tools/call", params) for _ in range(17)}
+    early = client.receive()
+    assert early["id"] in waits
+    assert early["result"]["structuredContent"]["done"] is False
+    waits.remove(early["id"])
+    cancel = client.ask("tools/call", {"name": "cancel_job", "arguments": {"job_id": job}})
+    replies = {reply["id"]: reply["result"] for reply in (client.receive() for _ in range(17))}
+    assert set(replies) == waits | {cancel}
+    assert not replies[cancel]["isError"]
+    assert all(replies[each]["structuredContent"]["state"] == "cancelled" for each in waits)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param({"command": ["true"], "cwd": "/" + "x" * 300}, id="cwd too long"),
+        pytest.param({"command": ["true", "x" * 200_000]}, id="argument too long"),
+    ],
+)
+def test_mcp_what_the_system_refuses_is_an_error_of_the_tool(
+    client: Client, enabled: Outside, arguments: dict[str, Any]
+) -> None:
+    failed, data = client.call("submit_job", **arguments)
+    assert failed, data
+    assert set(data) == {"error"}
+    assert data["error"]
+    assert json.loads(enabled.ok("jobs", "--json")) == []
+
+
+def test_mcp_ends_quietly_when_nobody_reads_its_answers(enabled: Outside) -> None:
+    with subprocess.Popen(
+        [*BCOORD, "mcp"],
+        env=enabled.env,
+        cwd=enabled.work,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as process:
+        assert process.stdin is not None
+        assert process.stdout is not None
+        assert process.stderr is not None
+        process.stdout.close()
+        try:
+            process.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+            process.stdin.close()
+            code = process.wait(timeout=DEADLINE_S)
+        finally:
+            process.kill()
+        assert (code, process.stderr.read()) == (0, b"")
