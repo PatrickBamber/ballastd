@@ -131,7 +131,7 @@ def check(root: Path, words: Iterable[str] = (), data: Path | None = None) -> li
     findings: list[str] = []
     index = (root / "README.md").read_text(encoding="utf-8")
     for path in sorted(root.rglob("*")):
-        name = str(path.relative_to(root))
+        name = path.relative_to(root).as_posix()
         findings += privacy(name, name, words)
         if path.is_symlink() or not path.is_file() or path.suffix != ".md":
             findings.append(f"{name}: [raw_data] only summaries (.md) belong here")
