@@ -18,3 +18,5 @@ First version, 0.1.0, not released yet.
 - `bcoord config get`, `set` and `reset` show and change every setting from the command line.
 - `bcoord enable` and `bcoord disable` turn it on and off. It is off after the installation.
 - `bcoord disable` also removes its configuration directory if that is empty.
+- Windows: a `batch` job runs below normal priority, and `--mem` also respects the commit limit. `--cpus` is not possible there.
+- With a ballastd that enforces the commit limit, `--mem` waits until the job fits under it too.

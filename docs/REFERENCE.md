@@ -50,7 +50,8 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 - **MCP**: `ballast mcp --transport stdio` (a proxy to the daemon), or streamable HTTP served
   by the daemon at `/mcp`. Tools: `get_status`, `plan_workload`, `acquire_lease`,
   `release_lease`, `doctor`, `list_reservations`, `reserve_memory`, `renew_reservation`,
-  `release_reservation`, `drain`, `get_auto_optimise_settings`, `set_auto_optimise_settings`.
+  `release_reservation`, `drain`, `get_auto_optimise_settings`, `set_auto_optimise_settings`,
+  `get_advanced_settings`, `set_advanced_settings`.
   `ballast mcp config --client claude-code|codex|cursor|generic
   [--transport stdio|streamable-http]` prints a client entry. It refers to `BALLASTD_TOKEN`
   (change with `--token-env`) and never contains the secret. It names an address only if you give `--url` or
@@ -345,7 +346,7 @@ AMD Radeon RX 9070 XT on standard Python, and so were the start, stop and return
 of the Task Scheduler service, but not a restart of the PC. NVIDIA and Intel cards are tested in CI
 against simulated Windows calls. An RTX 3080 Laptop GPU exposed
 [limitations in GPU reporting and admission](SETUP.md#windows-with-an-nvidia-card)
-that remain in 0.6.3.
+that remain in 0.6.3 and are fixed after it.
 
 - Every workload runs in its own Job Object, assigned before its first instruction. A stop
   sends Ctrl+Break, then ends the job with all descendants after the grace period.
@@ -361,8 +362,17 @@ that remain in 0.6.3.
   two sweeps is not noticed.
 - **Workloads end when the daemon exits**, also when it crashes.
 - RAM comes from `GlobalMemoryStatusEx`. VRAM of AMD, NVIDIA and Intel cards comes from the
-  registry and performance counters, in total and per process. Integrated GPUs get no VRAM
-  pool. If the use of two cards cannot be told apart, nothing is admitted.
+  registry and performance counters, in total and per process. For NVIDIA cards the driver's
+  library adds what it reserves for itself, so free VRAM is never above what `nvidia-smi` shows.
+  If the use of two cards cannot be told apart, nothing is admitted.
+- `ballast init` names NVIDIA cards first, in the order of `nvidia-smi`. An integrated Intel GPU
+  gets no VRAM pool, as its memory is RAM; `--include-integrated-gpus` makes one all the same.
+- **The commit limit counts too.** Windows charges every allocation, VRAM included, against RAM
+  plus page file, and a program fails when that is used up, however much RAM is free. Work starts
+  only if the limit also has room for its whole charge in all pools. `GET /status` and
+  `ballast status` show it as `commit`. If work is refused for it, a larger page file helps.
+  See [Advanced settings](#advanced-settings).
+- Ctrl+Break and Ctrl+C stop `ballast serve` cleanly.
 - Commands are argument lists, so `.bat` and `.cmd` files are refused. Name the real program.
 - Workloads get a small set of Windows variables plus the profile's `env`, never the tokens.
 - Not available: Docker workloads, the `demo` driver, `calibrate`, Unix sockets and the PSI
@@ -377,6 +387,26 @@ that remain in 0.6.3.
   ```
 
   That protects this directory only, not the program files.
+
+### Advanced settings
+
+| Setting | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `commit_guard` | on | on or off | Admission respects the commit limit of Windows |
+| `commit_floor_bytes` | 1 GiB | 0 to 1 TiB | How much of that limit admission leaves free |
+
+Change them with `ballast advanced set commit_floor_bytes=2GiB`, over MCP (`set_advanced_settings`), with
+`POST /settings/advanced`, or in the file:
+
+```toml
+[advanced]
+commit_guard = true
+commit_floor_bytes = 2147483648
+```
+
+A change applies at once, is kept in `advanced.json` in the state directory, and counts more than the file.
+`ballast advanced show` says where each value comes from, and `ballast advanced reset` goes back to the file or the
+default. On Linux and macOS, which have no such limit, they do nothing.
 
 ## Web GUI
 
