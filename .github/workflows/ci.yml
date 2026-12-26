@@ -108,7 +108,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Sync dependencies
-        run: uv sync --extra dev --extra links
+        run: uv sync --extra dev --extra tray --extra links
 
       - name: Tests of the Windows code, with those that need the real system
         run: >-

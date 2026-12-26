@@ -44,7 +44,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-from ballastd.ledger import ChargeLedger, LedgerEntry
+from ballastd.ledger import ChargeLedger, CommitHeadroom, LedgerEntry
 from ballastd.lifecycle import WorkloadState
 from ballastd.topology import DomainId, PoolId, Topology
 
@@ -198,6 +198,15 @@ def _commit_gain(entry: LedgerEntry) -> int:
     return sum(max(charge, entry.usage.get(d, 0)) for d, charge in entry.charges.items())
 
 
+def _commit_recovered(commit: CommitHeadroom, victims: Iterable[LedgerEntry]) -> int:
+    """Commit that the release of ``victims`` returns. Their measured usage may include shared
+    pages, so it is no more than what brings the whole limit back but for what others owe."""
+    entries = tuple(victims)
+    owed = sum(entry.debt(domain_id) for entry in entries for domain_id in entry.charges)
+    most = commit.limit - commit.observed_available + owed
+    return min(sum(map(_commit_gain, entries)), most)
+
+
 def _gain(topology: Topology, entry: LedgerEntry, resource: PoolId | None) -> int:
     """``None`` stands for the commit limit."""
     return _commit_gain(entry) if resource is None else release_gain(topology, entry, resource)
@@ -295,7 +304,7 @@ def _plan(
         commit_plan = CommitPlan(
             required=commit.floor + charge,
             headroom=commit.headroom,
-            recovered=sum(_commit_gain(ledger.entry(v)) for v in chosen),
+            recovered=_commit_recovered(commit, [ledger.entry(v) for v in chosen]),
         )
         if not commit_plan.satisfied:
             short.append(None)

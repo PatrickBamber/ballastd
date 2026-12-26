@@ -523,13 +523,14 @@ class WindowsGpuProbe:
     ) -> tuple[GpuMemory, ...]:
         """NVIDIA cards with the driver's reserved memory, and no more available than it says.
 
-        Cards are matched by name. Of several with one name nothing tells which is which:
-        all get the largest reserved figure and keep their own counted usage. A name the
-        driver no longer answers for keeps the last reserved figure, so nothing is freed.
+        Cards are matched by name. Of several with one name nothing tells which is which: all
+        get the largest reserved figure, and the one with the most counted usage gets the least
+        free memory, and so on. If the driver lists another number of them, all get the least.
+        A name the driver no longer answers for keeps the last reserved figure, so nothing is
+        freed.
         """
         result = []
-        names = [_name(card) for card in cards if card.vendor is GpuVendor.NVIDIA]
-        for card in cards:
+        for position, card in enumerate(cards):
             if card.vendor is not GpuVendor.NVIDIA:
                 result.append(card)
                 continue
@@ -542,8 +543,9 @@ class WindowsGpuProbe:
                 continue
             reserved = min(self._reserved[name], card.vram_total)
             used = card.vram_used
-            if usage and len(matches) == 1 and names.count(name) == 1:
-                used = max(used, card.vram_total - reserved - matches[0].vram_available)
+            if usage and matches:
+                free = _free(cards, position, matches)
+                used = max(used, card.vram_total - reserved - free)
             used = max(0, min(used, card.vram_total - reserved))
             result.append(card.model_copy(update={"vram_reserved": reserved, "vram_used": used}))
         return tuple(result)
@@ -586,6 +588,17 @@ def _memory(adapter: Adapter, used: int) -> GpuMemory:
         integrated=adapter.vendor is GpuVendor.INTEL
         and _DISCRETE_INTEL.search(adapter.name) is None,
     )
+
+
+def _free(cards: tuple[GpuMemory, ...], position: int, rows: list[GpuMemory]) -> int:
+    """What the driver calls free on the card at ``position``, among those of its name."""
+    name = _name(cards[position])
+    twins = [n for n, card in enumerate(cards) if _name(card) == name]
+    free = sorted(row.vram_available for row in rows)
+    if len(twins) != len(free):
+        return free[0]
+    twins.sort(key=lambda n: -cards[n].vram_used)
+    return free[twins.index(position)]
 
 
 def _name(card: GpuMemory) -> str:

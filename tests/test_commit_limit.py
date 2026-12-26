@@ -10,10 +10,15 @@ from pathlib import Path
 import pytest
 
 from ballastd.ledger import ChargeLedger, CommitGuard, CommitReading, ProbeSweep
+from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator import Orchestrator
 from ballastd.orchestrator.errors import InsufficientMemory
-from ballastd.probes.protocol import MemInfo
+from ballastd.orchestrator.planner import VictimInfo, plan_eviction, plan_reservation
+from ballastd.orchestrator.sweep import ProbeSweepSource
+from ballastd.probes.fake import FakeProbe
+from ballastd.probes.protocol import GpuMemory, GpuVendor, MemInfo
 from ballastd.probes.windows_memory import WindowsMemoryProbe, parse_physical_memory
+from ballastd.topology import Topology
 from ballastd.win32 import PhysicalMemory
 from ballastd.workload import WorkloadSpec
 from tests.test_orchestrator_harness import (
@@ -248,3 +253,42 @@ def test_meminfo_has_both_commit_figures_or_neither() -> None:
         MemInfo.model_validate({**base, "commit_limit": 8})
     with pytest.raises(ValueError, match="commit"):
         MemInfo.model_validate({**base, "commit_limit": 8, "commit_available": 9})
+
+
+def test_nothing_is_evicted_for_more_than_the_whole_limit() -> None:
+    """Measured usage may include shared pages, so it can promise more than the limit has."""
+    ledger = ChargeLedger(UMA)
+    ledger.restore("old", WorkloadState.RUNNING, {"host": 8 * GIB})
+    sweep(ledger, CommitReading(16 * GIB, 15 * GIB), old={"host": 8 * GIB})
+    victims = [VictimInfo("old")]
+    for plan in (
+        plan_eviction(ledger, {"host": 18 * GIB}, victims),
+        plan_reservation(ledger, "unified", 18 * GIB, victims),
+    ):
+        assert plan.commit is not None
+        assert plan.commit.projected == 16 * GIB
+        assert not plan.feasible
+    assert plan_eviction(ledger, {"host": 15 * GIB}, victims).feasible
+
+
+def test_a_host_with_vram_pools_only_reads_the_commit_limit() -> None:
+    topology = Topology.model_validate(
+        {
+            "pools": [
+                {
+                    "id": "vram",
+                    "kind": "vram",
+                    "capacity_bytes": 16 * GIB,
+                    "floor_bytes": 0,
+                    "device": "nvidia:0",
+                }
+            ],
+            "domains": [{"id": "gpu", "kind": "device", "pool": "vram", "device": "nvidia:0"}],
+        }
+    )
+    probe = FakeProbe(
+        meminfo=parse_physical_memory(PhysicalMemory(32 * GIB, 20 * GIB, 40 * GIB, 2 * GIB)),
+        gpus=(GpuMemory(vendor=GpuVendor.NVIDIA, index=0, vram_total=16 * GIB, vram_used=0),),
+    )
+    source = ProbeSweepSource(topology, probe, probe, probe, commit_limited=True)
+    assert source.read({}).commit == CommitReading(40 * GIB, 2 * GIB)

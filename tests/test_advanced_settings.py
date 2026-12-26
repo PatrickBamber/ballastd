@@ -23,6 +23,7 @@ from ballastd.advancedsettings import (
 from ballastd.api.auth import AuthConfig
 from ballastd.api.runtime import ServerSettings
 from ballastd.api.server import create_app
+from ballastd.autosettings import AutoSettings
 from ballastd.cli import main
 from ballastd.client import BallastClient
 from ballastd.ledger import CommitReading
@@ -89,6 +90,21 @@ def test_a_damaged_file_is_left_out_as_a_whole(tmp_path: Path) -> None:
     book = AdvancedBook(AdvancedSettings(), tmp_path)
     assert book.current == AdvancedSettings()
     assert book.problem is not None
+
+
+def test_a_number_too_large_for_a_float_is_refused_and_does_not_stop_a_start(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / FILE_NAME).write_text(json.dumps({"commit_floor_bytes": 10**400}))
+    book = AdvancedBook(AdvancedSettings(), tmp_path)
+    assert book.current == AdvancedSettings()
+    assert book.problem is not None
+    for model, name in ((AdvancedSettings, "commit_floor_bytes"), (AutoSettings, "cooldown_s")):
+        with pytest.raises(ValidationError, match="has to be a"):
+            model.model_validate({name: 10**400})
+    for value in (float("nan"), float("inf")):
+        with pytest.raises(ValidationError, match="has to be a"):
+            AutoSettings.model_validate({"cooldown_s": value})
 
 
 def test_a_link_does_not_carry_the_settings() -> None:
