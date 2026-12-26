@@ -780,7 +780,12 @@ def test_a_macos_client_sends_its_boot_id_with_a_reservation(
 ) -> None:
     sent: list[dict[str, Any]] = []
 
-    def record(_self: object, _method: str, _path: str, body: dict[str, Any], **_: Any) -> Any:
+    def record(
+        _self: object, method: str, _path: str, body: dict[str, Any] | None = None, **_: Any
+    ) -> Any:
+        if method == "GET":
+            return {"settings": {}}
+        assert body is not None
         sent.append(body)
         raise DaemonUnreachable("stop here")
 

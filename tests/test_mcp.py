@@ -23,6 +23,7 @@ from ballastd.mcp import SUPPORTED_PROTOCOL_VERSIONS, McpServer, ToolFailure
 from ballastd.mcp.server import FORBIDDEN, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND
 from ballastd.mcp.transports import run_stdio
 from ballastd.orchestrator import UnknownSpec
+from ballastd.ownership import OwnershipChange
 
 
 class StubBackend:
@@ -70,6 +71,14 @@ class StubBackend:
     async def change_auto_settings(self, change: AutoSettingsChange) -> dict[str, Any]:
         self.calls.append(("change_auto_settings", change))
         return {"settings": []}
+
+    async def ownership(self) -> dict[str, Any]:
+        self.calls.append(("ownership", None))
+        return {"settings": {}}
+
+    async def change_ownership(self, change: OwnershipChange) -> dict[str, Any]:
+        self.calls.append(("change_ownership", change))
+        return {"settings": {}}
 
     async def drain(self, request: DrainRequest) -> dict[str, Any]:
         self.calls.append(("drain", request))
@@ -164,6 +173,8 @@ class TestTools:
             "renew_reservation",
             "release_reservation",
             "drain",
+            "get_ownership_settings",
+            "set_ownership_settings",
             "get_auto_optimise_settings",
             "set_auto_optimise_settings",
         }

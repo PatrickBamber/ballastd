@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import platform
 import statistics
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -39,6 +39,7 @@ from ballastd.api.schemas import (
     MemorySplitView,
     OptimiseApplyResponse,
     OptimisePlanResponse,
+    OwnershipResponse,
     PlanResponse,
     PoolHeadroomView,
     PoolPlanView,
@@ -49,6 +50,7 @@ from ballastd.api.schemas import (
     ReclaimView,
     RecoveryActionView,
     ReservationAttributeBody,
+    ReservationCoverage,
     ReservationView,
     ReserveRequest,
     ReserveResponse,
@@ -62,7 +64,13 @@ from ballastd.api.schemas import (
 )
 from ballastd.autosettings import SETTINGS, AutoSettingsChange
 from ballastd.buildinfo import build_commit
-from ballastd.errors import BallastError, ProbeError, UnknownReservation, UnknownWorkload
+from ballastd.errors import (
+    BallastError,
+    OwnerIdentityRequired,
+    ProbeError,
+    UnknownReservation,
+    UnknownWorkload,
+)
 from ballastd.lease import Lease, TimerChoice, expires_at_ns, is_expired
 from ballastd.ledger import ReservationEntry
 from ballastd.lifecycle import CHARGED_STATES, TERMINAL_STATES, WorkloadState
@@ -79,6 +87,7 @@ from ballastd.orchestrator.advice import (
 )
 from ballastd.orchestrator.evictions import Cause
 from ballastd.orchestrator.optimise import Kept, metrics_sources
+from ballastd.ownership import OwnershipChange, OwnershipSettings
 from ballastd.probes.activity import read_host_counters
 from ballastd.probes.protocol import SystemPressureProbe
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
@@ -188,6 +197,21 @@ class BallastService:
             pid=target.pid if isinstance(target, PidTarget) else None,
             usage_bytes=None if entry is None else entry.usage,
             debt_bytes=None if entry is None else entry.debt,
+            attribution_problem=orch.attribution_problem(reservation),
+            identity=reservation.identity,
+            identified=reservation.identity is not None and reservation.identity.identified,
+        )
+
+    def _coverage(self, held: Sequence[ReservationView]) -> ReservationCoverage:
+        counts = self.runtime.orchestrator.reservation_counts
+        return ReservationCoverage(
+            active=len(held),
+            identified=sum(each.identified for each in held),
+            attributed=sum(each.attribution != "unattributed" for each in held),
+            measured=sum(each.usage_bytes is not None for each in held),
+            created_since_start=counts.created,
+            identified_since_start=counts.identified,
+            attributed_since_start=counts.attributed,
         )
 
     def _users(self) -> Mapping[str, tuple[str, ...]]:
@@ -481,7 +505,8 @@ class BallastService:
             measurement_problem=orch.measurement_problem,
             workloads=tuple(sorted(workloads, key=lambda w: w.workload_id)),
             leases=tuple(self._lease_view(lease) for lease in orch.store.list_leases()),
-            reservations=self.reservations(),
+            reservations=(held := self.reservations()),
+            reservation_coverage=self._coverage(held),
             last_sweep_at=None
             if swept_at is None
             else datetime.fromtimestamp(swept_at, UTC).isoformat(timespec="milliseconds"),
@@ -571,6 +596,19 @@ class BallastService:
     def change_auto_settings(self, change: AutoSettingsChange) -> AutoSettingsResponse:
         self.runtime.change_auto_settings(change)
         return self.auto_settings()
+
+    def ownership(self) -> OwnershipResponse:
+        """How clients find out who a reservation is for, and whether they have to say it."""
+        book = self.runtime.ownership
+        return OwnershipResponse(
+            settings=book.current,
+            sources={name: book.source(name) for name in OwnershipSettings.model_fields},
+            problem=book.problem,
+        )
+
+    def change_ownership(self, change: OwnershipChange) -> OwnershipResponse:
+        self.runtime.change_ownership(change)
+        return self.ownership()
 
     def optimise_plan(self) -> OptimisePlanResponse:
         """Which idle workloads could be stopped, and what that frees."""
@@ -839,6 +877,13 @@ class BallastService:
 
     async def reserve(self, request: ReserveRequest) -> ReserveResponse:
         """Hold memory for external work (evicting if allowed and needed)."""
+        if self.runtime.ownership.current.required and not (
+            request.identity is not None and request.identity.identified
+        ):
+            raise OwnerIdentityRequired(
+                "this daemon holds memory only for a caller that names its thread, run or job "
+                "(`identity`, or --thread, --run-id or --job-id of `ballast reserve`)"
+            )
         result = await self.runtime.orchestrator.reserve(
             request.byte_count,
             request.owner,
@@ -849,7 +894,9 @@ class BallastService:
             cgroup=request.cgroup,
             pid=request.pid,
             boot_id=request.boot_id,
+            pid_start=request.pid_start,
             wait_s=request.wait_s,
+            identity=request.identity,
         )
         rid = result.reservation.reservation_id
         return ReserveResponse(
@@ -870,6 +917,7 @@ class BallastService:
                 cgroup=request.cgroup,
                 pid=request.pid,
                 boot_id=request.boot_id,
+                pid_start=request.pid_start,
             )
         )
 

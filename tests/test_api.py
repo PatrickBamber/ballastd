@@ -428,6 +428,8 @@ def test_mcp_http(tmp_path: Path) -> None:
             "drain",
             "get_auto_optimise_settings",
             "set_auto_optimise_settings",
+            "get_ownership_settings",
+            "set_ownership_settings",
         ]
 
         status = await c.request(
