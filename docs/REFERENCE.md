@@ -513,7 +513,7 @@ machine, is refused. `advanced reset` goes back to the file or the default; to r
 **Over HTTP and MCP.** `POST /bench` (MCP `run_benchmark`, mutate) measures the daemon's machine, one run at a time, with the
 daemon's pools. `POST /tune/plan` (`plan_tuning`, read, `run_id` optional) returns `plan_id` and the changes; `POST /tune/apply`
 (`apply_tuning`, mutate, `run_id` and `plan_id`) applies exactly that plan, or answers `tuning_changed`. None of them crosses a
-link. Why: [decision record](decisions/0014-bench-and-tune.md).
+link. Why: [decision record](decisions/0018-bench-and-tune.md).
 
 ## Web GUI
 

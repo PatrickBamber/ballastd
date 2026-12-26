@@ -171,7 +171,26 @@ curl -s -X POST http://127.0.0.1:7433/settings/advanced \
 
 ---
 
-## 4. Tune bcoord settings (`~/.config/bcoord/config.toml`)
+## 4. Measure this machine, then tune from it
+
+`ballast bench` times the memory probes and a private daemon with the `fake` driver. It starts
+no workload and stops none. `ballast tune` proposes settings that follow from the result, and
+changes nothing unless `--apply` is there:
+
+```sh
+ballast bench                  # add --json for scripts
+ballast tune                   # only shows what it would change, and why
+ballast tune --apply           # asks the daemon to change those settings
+ballast advanced reset --all   # back to ballastd.toml or the defaults
+```
+
+Raw data goes to the data folder of the user. To choose another one, outside every checkout of
+`ballastd`: `ballast advanced set bench_output_dir=/path/to/results`. Over MCP: `run_benchmark`,
+`plan_tuning`, `apply_tuning`.
+
+---
+
+## 5. Tune bcoord settings (`~/.config/bcoord/config.toml`)
 
 `bcoord` does not run a daemon or an MCP server; its settings live in one small TOML file
 and can be edited safely from the CLI while preserving comments:

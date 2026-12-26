@@ -690,3 +690,9 @@ def test_arguments_that_cannot_be_used_are_refused(
     assert code == 2, output
     assert message in output
     assert all(method == "GET" for method, _, _ in sent)
+
+
+def test_the_settings_reference_names_every_setting_and_its_help() -> None:
+    text = (REPO / "docs" / "reference" / "advanced-settings.md").read_text(encoding="utf-8")
+    for each in list(SETTINGS.values())[2:]:
+        assert re.search(rf"^\| `{each.name}` .*{re.escape(each.help)} \|$", text, re.MULTILINE)
