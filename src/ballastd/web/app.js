@@ -1994,7 +1994,7 @@ $("auto-tuning").addEventListener("input", ({ target }) => {
   const turned = setting.unit === "switch";
   const typed = turned ? String(target.checked) : target.value;
   const next = slid ? String(valueAt(setting, target.value)) : typed;
-  if (!problemOf(setting, next) && same(setting, next)) delete tuning.draft[name];
+  if (same(setting, next)) delete tuning.draft[name];
   else tuning.draft[name] = next;
   renderTuning(true);
   if (turned) return;
