@@ -225,4 +225,4 @@ def test_an_interval_of_either_section_survives_the_resolved_cgroup(
     config = config.model_copy(update={"daemon": daemon})
     resolved = resolve_config_cgroups(config, "process")
     assert resolved.daemon.cgroup_parent != AUTO_CGROUP_PARENT
-    assert resolved.advanced_settings() == config.advanced_settings()
+    assert resolved.advanced == config.advanced

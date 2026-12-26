@@ -2575,7 +2575,7 @@ def _bench_context(
     settings, source = AdvancedSettings(), "the defaults"
     pools = {} if config is None else configured_pools(config)
     if config is not None:
-        book = AdvancedBook(config.advanced_settings(), Path(config.state_dir))
+        book = AdvancedBook(config.advanced, Path(config.state_dir))
         settings, source = book.current, f"{file} and what was saved for it"
     if config_path is None and _is_here(client):
         try:

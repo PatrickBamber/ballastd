@@ -140,7 +140,7 @@ def here_and_now(**fields: Any) -> BenchResult:
 def test_a_setting_of_each_unit_is_saved_and_null_goes_back(
     tmp_path: Path, name: str, configured: Any, changed: Any, refused: Any
 ) -> None:
-    config = parse(tmp_path, advanced={name: configured}).advanced_settings()
+    config = parse(tmp_path, advanced={name: configured}).advanced
     book = AdvancedBook(config, tmp_path)
     assert book.source(name) == "config"
     book.change(AdvancedSettingsChange.model_validate({name: changed}))
@@ -166,9 +166,21 @@ def test_a_full_path_a_home_path_and_the_default_are_folders(tmp_path: Path) -> 
         assert AdvancedSettings(bench_output_dir=folder).bench_output_dir == folder
 
 
-def test_the_daemon_interval_and_advanced_cannot_both_name_it(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match=r"both \[daemon\] and \[advanced\]"):
+def test_the_two_sections_cannot_name_different_intervals(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r"differs in \[daemon\] and \[advanced\]"):
         parse(tmp_path, advanced={"sweep_interval_s": 3.0})
+
+
+@pytest.mark.parametrize("section", ["daemon", "advanced"])
+def test_a_copy_of_a_configuration_keeps_its_interval(tmp_path: Path, section: str) -> None:
+    data = parse(tmp_path).model_dump(mode="json", exclude={"daemon", "advanced"})
+    config = DaemonConfig.model_validate_json(
+        json.dumps({**data, section: {"sweep_interval_s": 3.0}})
+    )
+    for copy in (config.model_dump(), config.model_dump(exclude_unset=True)):
+        again = DaemonConfig.model_validate(copy)
+        assert again == config
+        assert again.daemon.sweep_interval_s == again.advanced.sweep_interval_s == 3.0
 
 
 def serve_app(

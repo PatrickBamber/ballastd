@@ -112,7 +112,7 @@ stored and validated but have no effect.
 
 ### Sweep interval, benchmark and tuning
 
-`sweep_interval_s` may be under `[daemon]` or under `[advanced]`, not under both. The `bench_*`
+`sweep_interval_s` may be under `[daemon]` or under `[advanced]`, not with two values. The `bench_*`
 and `tune_*` settings change nothing in an admission: they only steer the two commands. For one
 run, `ballast bench --set NAME=VALUE` and `ballast tune --set NAME=VALUE` replace them.
 
