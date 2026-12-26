@@ -31,9 +31,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `ballast mcp config --client codex` also names the variables with the thread, as Codex passes on only those that are named. Print the entry again to get them.
 - `GET /status` and MCP `get_status` answer faster on macOS: memory pressure is read with one call of `sysctl` instead of two.
 - MCP `tools/list` answers faster: the description of each tool is generated once per server.
+- A model server that has just started is read at once, so its use and KV-cache advice appear without waiting for the idle-reading interval.
 
 ### Fixed
 
+- A file that replaced a stale Unix socket is left in place even when it reused that socket's inode and timestamp.
 - **An integrated Intel GPU took `gpu0` on Windows laptops,** and the NVIDIA card became `gpu1`. `ballast init` now names NVIDIA cards
   first, in the order of `nvidia-smi`, and makes no pool for an integrated GPU, whose memory is RAM. An existing configuration works as before.
 - **Free VRAM on Windows was about 200 MiB too high** for NVIDIA cards: what the driver reserves was missing. It is now never above what

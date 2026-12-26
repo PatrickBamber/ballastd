@@ -813,3 +813,31 @@ def test_cache_advice_needs_the_launch_the_workload_was_started_with(
                 assert await advised() is expected, flag
 
     asyncio.run(run())
+
+
+def test_a_server_that_just_started_is_read_before_the_idle_interval(
+    tmp_path: Path, servers: Callable[[], Server]
+) -> None:
+    model = servers()
+    model.active = 1
+    config = parse(
+        tmp_path,
+        workload("llm", 4, metrics={"kind": "vllm", "url": model.url}),
+    )
+    config = config.model_copy(
+        update={"daemon": config.daemon.model_copy(update={"idle_after_s": 900.0})}
+    )
+
+    async def scenario() -> None:
+        async with running(create_app(ServerSettings(config=config, driver="fake"))) as client:
+            await start(client, "llm")
+            assert client.app.state.runtime.optimiser.interval_s == 15.0
+            began = asyncio.get_running_loop().time()
+            while True:
+                (shown,) = (await state(client))["workloads"]
+                if shown["use"]["state"] == "in_use":
+                    break
+                assert asyncio.get_running_loop().time() - began < 2.0, shown["use"]
+                await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())

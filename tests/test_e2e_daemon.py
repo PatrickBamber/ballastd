@@ -804,14 +804,14 @@ def test_reserve_cli_eviction_and_drain(daemon: Daemon, marker: str) -> None:
 
 def test_reserve_hold_releases_on_sigterm(daemon: Daemon) -> None:
     proc = subprocess.Popen(  # noqa: S603 - our own CLI
-        [*BALLAST, "reserve", "8GiB", "--owner", "holder", "--ttl", "2", "--url", daemon.url],
+        [*BALLAST, "reserve", "8GiB", "--owner", "holder", "--ttl", "0.6", "--url", daemon.url],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
     api = daemon.client()
     wait_for(lambda: len(api.call("GET", "/reservations")) == 1, 20, "reservation made")
-    time.sleep(2.5)  # outlives its TTL only because it is renewed
+    time.sleep(0.8)
     assert len(api.call("GET", "/reservations")) == 1
     proc.send_signal(signal.SIGTERM)
     _, err = proc.communicate(timeout=30)
@@ -823,10 +823,10 @@ def test_reserve_hold_releases_on_sigterm(daemon: Daemon) -> None:
 def test_reservation_survives_sigkill_restart(daemon: Daemon) -> None:
     api = daemon.client()
     kept = api.call("POST", "/reservations", {"owner": "k", "size": "12GiB", "ttl_s": 600})
-    api.call("POST", "/reservations", {"owner": "x", "size": "1GiB", "ttl_s": 0.5})
+    api.call("POST", "/reservations", {"owner": "x", "size": "1GiB", "ttl_s": 0.2})
     rid = kept["reservation"]["reservation_id"]
     daemon.kill9()
-    time.sleep(0.6)  # the short one expires while the daemon is down
+    time.sleep(0.3)
     daemon.start()
     api = daemon.client()
     status = api.call("GET", "/status")
