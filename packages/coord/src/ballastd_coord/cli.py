@@ -536,6 +536,11 @@ def _main(argv: Sequence[str] | None) -> int:
         return runner.child(given[1:])
     if given[:1] == ["_supervise"]:
         return supervisor.supervise(given[1:])
+    os.environ.pop("BCOORD_COMMAND_PID", None)
+    if given[:1] == ["_told"]:
+        supervisor.wait_for_word()
+        os.environ["BCOORD_COMMAND_PID"] = given[1]
+        given = given[2:]
     at = given.index("--") if "--" in given else len(given)
     parser = _parser()
     arguments = parser.parse_args(given[:at])

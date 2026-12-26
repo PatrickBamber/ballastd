@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -292,6 +292,55 @@ def test_a_lost_job_whose_command_had_begun_counts_as_started(tmp_path: Path) ->
         assert (found.state, found.started_at is not None) == ("lost", began)
 
 
+def test_a_command_never_begins_if_its_supervisor_dies_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Jobs(tmp_path)
+    ran = tmp_path / "ran"
+    record, lock = store.create(Record(id=""))
+    os.close(lock)
+    spec = {
+        "command": ["sh", "-c", f': > "{ran}"'],
+        "options": [],
+        "plan": asdict(notify.Plan()),
+        "grace_s": 0.5,
+        "end_leftovers": True,
+        "output_bytes": 1000,
+    }
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(supervisor._Watchdog, "say", lambda *_: os._exit(88))
+    if (child := os.fork()) == 0:
+        try:
+            supervisor._Supervisor(store, record.id, spec).run()
+        finally:
+            os._exit(1)
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 88
+    until(lambda: store.read(record.id).finished and not store.alive(record.id))
+    time.sleep(1)
+    assert not ran.exists()
+    assert store.read(record.id).started_at is None
+
+
+def test_what_ends_a_job_works_without_a_path_and_in_other_groups(
+    home: Home, tmp_path: Path
+) -> None:
+    pid = tmp_path / "left"
+    code = (
+        "import subprocess, sys; p = subprocess.Popen(['/bin/sleep', '60'], process_group=0);"
+        f"open({str(pid)!r}, 'w').write(str(p.pid))"
+    )
+    job = home.submit("--", sys.executable, "-c", code, PATH="/nonexistent")
+    assert home.finished(job)["state"] == "succeeded"
+    assert gone(int(pid.read_text()))
+
+
+def test_an_inherited_variable_names_no_file_to_write(home: Home, tmp_path: Path) -> None:
+    kept = tmp_path / "kept"
+    kept.write_text("original")
+    assert home.run("run", "--", "true", BCOORD_COMMAND_PID=str(kept)).returncode == 0
+    assert kept.read_text() == "original"
+
+
 def test_a_process_that_nobody_reaped_has_ended() -> None:
     child = subprocess.Popen(["sleep", "60"])
     assert jobs.began(child.pid)
@@ -363,6 +412,19 @@ def test_the_watchdog_never_ends_a_later_process(
     assert store.read(record.id).state == ("lost" if state == "running" else state)
     other.kill()
     other.wait()
+
+
+def test_a_slow_name_lookup_counts_towards_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow(*_: object, **__: object) -> list[object]:
+        time.sleep(1.5)
+        return []
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    plan = notify.Plan(webhook="http://localhost:9/", attempts=1, timeout_s=0.1)
+    began = time.monotonic()
+    (told,) = notify.Notifier(plan).tell(Record(id="x"))
+    assert time.monotonic() - began < 1
+    assert "took longer" in str(told["problem"])
 
 
 def test_a_webhook_on_localhost_may_listen_on_ipv6_only(
@@ -616,6 +678,7 @@ def test_who_is_ended_and_who_is_left_to_clean_up() -> None:
         "active = 0",
         "active = 1.5",
         "active = true",
+        'thread_env = "BALLAST_TOKEN"',
         'output = "many"',
         'shown = "0"',
         "wake = 1",

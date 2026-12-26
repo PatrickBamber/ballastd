@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final
@@ -32,8 +33,9 @@ from ballastd_coord.jobs import Jobs, Output, Record
 from ballastd_coord.notify import Notifier, Plan
 from ballastd_coord.registry import Registry
 
-__all__ = ["Refused", "Submission", "submit", "supervise"]
+__all__ = ["Refused", "Submission", "submit", "supervise", "wait_for_word"]
 
+_GO: Final = b"go\n"
 _TICK_S: Final = 0.2
 _STARTS_WITHIN_S: Final = 30.0
 _DRAINS_WITHIN_S: Final = 1.0
@@ -70,6 +72,8 @@ def _known(records: Sequence[Record], asked: Submission, key: str) -> Record | N
 
 def submit(asked: Submission, config: Config, registry: Registry) -> tuple[Record, bool]:
     """Returns as soon as the job has a supervisor: its record, and whether it was there before."""
+    if not jobs.began(os.getpid()):
+        raise Refused("`ps` does not work here, and without it a job cannot be ended")
     store = Jobs(registry.directory, config.jobs.grace_s)
     limits = config.jobs
     key = jobs.fingerprint("key", asked.key) if asked.key else ""
@@ -165,7 +169,7 @@ class _Ending:
             self._asked = jobs.end(self._runner, command, signal.SIGTERM)
 
     def rest(self) -> None:
-        """What the command left behind in its group."""
+        """What the command left behind in its session."""
         if not jobs.began(self._runner):
             jobs.end(self._runner, 0, signal.SIGKILL, spare=False)
 
@@ -254,23 +258,21 @@ class _Supervisor:
         watchdog = _Watchdog(self._store, self.record.id, self._notifier, self._spec)
         runner = subprocess.Popen(
             [
-                *(sys.executable, "-m", "ballastd_coord", "run"),
+                *(sys.executable, "-m", "ballastd_coord"),
+                *("_told", str(self._directory / "command.pid"), "run"),
                 *self._spec["options"],
                 "--",
                 *self._spec["command"],
             ],
-            env={
-                **os.environ,
-                "BCOORD_ASYNC_JOB": self.record.id,
-                "BCOORD_COMMAND_PID": str(self._directory / "command.pid"),
-            },
-            stdin=subprocess.DEVNULL,
+            env={**os.environ, "BCOORD_ASYNC_JOB": self.record.id},
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
         watchdog.say(str(runner.pid))
         self._save(runner=runner.pid, runner_began=jobs.began(runner.pid))
+        self._let_go(runner)
         os.write(1, b"ready\n")
         nowhere = os.open(os.devnull, os.O_WRONLY)
         os.dup2(nowhere, 1)
@@ -280,6 +282,13 @@ class _Supervisor:
             self._end_leftovers(runner.pid)
         self._save(notifications=self._notifier.tell(self.record))
         watchdog.done()
+
+    def _let_go(self, runner: subprocess.Popen[bytes]) -> None:
+        """The runner waits for this word, and ends without it. So no command ever begins that
+        neither the watchdog nor the record knows of."""
+        assert runner.stdin is not None
+        with suppress(BrokenPipeError), runner.stdin:
+            runner.stdin.write(_GO)
 
     def _watch(self, runner: subprocess.Popen[bytes]) -> None:
         assert runner.stdout is not None
@@ -321,9 +330,9 @@ class _Supervisor:
         self._finish(runner.returncode, kept, cancelled=ending.begun)
 
     def _end_leftovers(self, runner: int) -> None:
-        """What the command started and left behind in its group: it would use memory that nobody
+        """What the command started and left behind in its session: it would use memory that nobody
         holds any more. Asked first, then forced. No later process can have the ID of the runner
-        as long as somebody is left in its group."""
+        as long as somebody is left in its session."""
         if jobs.began(runner):
             return
         until = time.monotonic() + self._spec["grace_s"]
@@ -360,6 +369,15 @@ class _Supervisor:
             output_bytes=kept.total,
             output_dropped=kept.dropped,
         )
+
+
+def wait_for_word() -> None:
+    """Goes on when the supervisor says so, then without any input. Ends if it is gone."""
+    if os.read(0, len(_GO)) != _GO:
+        raise SystemExit(1)
+    nowhere = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(nowhere, 0)
+    os.close(nowhere)
 
 
 def supervise(arguments: Sequence[str]) -> int:

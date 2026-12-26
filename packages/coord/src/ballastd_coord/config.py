@@ -202,6 +202,13 @@ def _checked(name: str, value: object) -> object:
     return float(value) if kind == "number" else value
 
 
+_SECRET: Final = re.compile(
+    r"TOKEN|SECRET|PASSW|CREDENTIAL|AUTHORIZ|COOKIE|API_?KEY|(?:^|_)(?:KEY|PASS|AUTH|PAT)(?:_|$)",
+    re.IGNORECASE,
+)
+"""Names of variables that nobody means as an identifier. ballastd refuses the same."""
+
+
 def _jobs(data: Mapping[str, object]) -> JobSettings:
     places = {"output": "output_bytes", "shown": "shown_bytes"}
     found: dict[str, object] = {
@@ -212,6 +219,8 @@ def _jobs(data: Mapping[str, object]) -> JobSettings:
         names = tuple(each.strip() for each in str(found["thread_env"]).split(",") if each.strip())
         if any(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", each) is None for each in names):
             raise ConfigError("[jobs] thread_env has to be names of variables, with commas")
+        if any(_SECRET.search(each) for each in names):
+            raise ConfigError("[jobs] thread_env may not name a variable that can hold a secret")
         found["thread_env"] = names
     return JobSettings(**found)  # type: ignore[arg-type]
 
