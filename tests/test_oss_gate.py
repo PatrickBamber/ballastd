@@ -1,0 +1,90 @@
+"""Exercise the public gate in isolated repositories with synthetic fixtures."""
+
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize(
+    ("rule", "value"),
+    [
+        ("author_email", "fixture@" + "gmail.com"),
+        ("committer_email", "fixture@example.invalid"),
+        ("gitlab_token", "gl" + "pat-" + "A" * 20),
+        ("personal_home_path", "/" + "home" + "/fixture"),
+        ("windows_user_path", "D:" + r"\\users\\fixture"),
+        ("private_or_cgnat_ip", ".".join(("192", "168", "1", "2")) + "."),
+        ("private_or_cgnat_ip", ".".join(("100", "64", "1", "2"))),
+        ("private_or_cgnat_ip", ".".join(("169", "254", "1", "2"))),
+        ("private_ipv6", "fe80" + "::1"),
+        ("private_ipv6", "fd00" + "::1"),
+        ("blocked_org_name", "fixtureorg"),
+        ("apache_license", "unrelated licence"),
+        ("apache_license", None),
+        ("notice", "  \n"),
+        ("notice", None),
+        ("", "clean"),
+    ],
+)
+def test_gate(tmp_path: Path, rule: str, value: str | None) -> None:
+    executable = shutil.which("git")
+    assert executable
+    env = dict(os.environ)
+    for role in ("AUTHOR", "COMMITTER"):
+        env[f"GIT_{role}_NAME"] = "Fixture"
+        env[f"GIT_{role}_EMAIL"] = "fixture@users.noreply.github.com"
+    env["GIT_COMMITTER_EMAIL"] = "noreply@github.com"
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            [executable, *args], cwd=tmp_path, env=env, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    script = tmp_path / "scripts" / "check_hygiene.py"
+    script.parent.mkdir()
+    source = (ROOT / "scripts" / script.name).read_text(encoding="utf-8")
+    digest = hashlib.sha256(b"ballastd-hygiene-v1:fixtureorg").hexdigest()
+    script.write_text(
+        source.replace("frozenset(\n    {", f'frozenset(\n    {{"{digest}",', 1), encoding="utf-8"
+    )
+    git("init", "-q")
+    for name in ("LICENSE", "NOTICE"):
+        shutil.copyfile(ROOT / name, tmp_path / name)
+    git("add", "LICENSE", "NOTICE")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    if rule.endswith("_email"):
+        assert value
+        env["GIT_" + rule.upper()] = value
+    else:
+        filename = {"apache_license": "LICENSE", "notice": "NOTICE"}.get(rule, "sample")
+        path = tmp_path / filename
+        if value is None:
+            path.unlink()
+        else:
+            path.write_text(value, encoding="utf-8")
+        git("add", "-A", "--", filename)
+    git("commit", "--allow-empty", "-qm", "change")
+    change = git("rev-parse", "HEAD")
+    env["GIT_AUTHOR_EMAIL"] = env["GIT_COMMITTER_EMAIL"] = "noreply@github.com"
+    git("commit", "--allow-empty", "-qm", "clean tip")
+    result = subprocess.run(
+        [sys.executable, str(script), "--base", base],
+        check=False,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    print(result.returncode, result.stderr.strip() or result.stdout.strip())
+    assert result.returncode == int(bool(rule))
+    if rule:
+        assert f"[{rule}]" in result.stderr
+        assert "1 finding(s)" in result.stderr
+        assert (change if rule.endswith("_email") else filename) in result.stderr
