@@ -571,6 +571,14 @@ def test_a_result_that_does_not_fit_is_refused(found: BenchResult, message: str)
         propose(found, AdvancedSettings(), {}, here=HERE, at=NOW)
 
 
+def test_no_advice_for_a_pool_that_is_not_configured() -> None:
+    found = result(sweep_ms=None, pools=(pool_span(4 * GIB),))
+    pools = {"other": PoolNow(floor=GIB, largest=0)}
+    plan = propose(found, AdvancedSettings(), pools, here=HERE, at=NOW)
+    assert plan.advice == ()
+    assert plan.kept[-1].why == "no such pool is configured"
+
+
 @pytest.mark.parametrize(("charge", "advised"), [(60, 4 * GIB), (63, None), (4, 8 * GIB)])
 def test_a_daemon_starts_with_the_advised_floor(
     tmp_path: Path, charge: int, advised: int | None

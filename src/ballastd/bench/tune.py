@@ -236,7 +236,12 @@ def propose(
     found: list[Change | Advice | Kept | None] = [
         _sweep(result, settings),
         _commit(result, settings),
-        *(_floor(span, pools.get(span.pool), settings) for span in result.pools),
+        *(
+            _floor(span, pools.get(span.pool), settings)
+            if span.pool in pools or not pools
+            else Kept(name=f"floor_bytes of {span.pool}", why="no such pool is configured")
+            for span in result.pools
+        ),
     ]
     changes = tuple(each for each in found if isinstance(each, Change))
     said = json.dumps([result.run_id, [[c.name, c.current, c.proposed] for c in changes]])
