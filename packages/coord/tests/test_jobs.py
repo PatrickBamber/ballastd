@@ -382,6 +382,41 @@ def test_what_a_command_leaves_running_ends_with_the_job(home: Home, tmp_path: P
     os.kill(left, signal.SIGKILL)
 
 
+def test_a_leftover_that_starts_another_one_as_it_ends_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child = tmp_path / "child"
+    script = f'trap "" TERM; read go; sleep 60 & echo $! > "{child}"'
+    runner = subprocess.Popen(
+        [
+            *(sys.executable, "-c"),
+            "import subprocess, sys; subprocess.run(['sh', '-c', sys.argv[1]])",
+            script,
+        ],
+        stdin=subprocess.PIPE,
+        start_new_session=True,
+    )
+    until(lambda: len(jobs.members(runner.pid)) > 1)
+    os.kill(runner.pid, signal.SIGKILL)
+    runner.wait()
+    (leftover,) = jobs.members(runner.pid)
+    supervising = supervisor._Supervisor.__new__(supervisor._Supervisor)
+    supervising._spec = {"grace_s": 0.3}
+    real = jobs._signal
+
+    def just_before(chosen: set[int], number: signal.Signals) -> set[int]:
+        if not child.exists():
+            assert runner.stdin
+            runner.stdin.write(b"go\n")
+            runner.stdin.close()
+            until(lambda: gone(leftover))
+        return real(chosen, number)
+
+    monkeypatch.setattr(jobs, "_signal", just_before)
+    supervising._end_leftovers(runner.pid)
+    assert gone(int(child.read_text()))
+
+
 def test_a_lost_job_whose_command_had_begun_counts_as_started(tmp_path: Path) -> None:
     store = Jobs(tmp_path)
     for began in (False, True):
