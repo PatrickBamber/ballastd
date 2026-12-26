@@ -75,6 +75,9 @@ bcoord cancel ID                             # asks it to end, and forces it aft
 | `gave_up` | it waited longer than `--max-wait`; nothing was started |
 | `lost` | nobody looked after it any more, so its end is not known |
 
+A submitted job keeps two small processes besides `bcoord run` until it ends: about 18 MiB more for each job, measured on Linux (arm64). `submit` frees the
+shell, but does not make a job faster; the agent hears of the end a few seconds later than with `run`, and needs an extra turn for it.
+
 **What happens if**
 
 - *the shell, the turn or the app of the agent ends:* the job goes on. With systemd it is also outside the service that started it. It does not survive a restart of the computer.
