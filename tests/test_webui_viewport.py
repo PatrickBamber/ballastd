@@ -174,6 +174,12 @@ def test_the_styles_respect_reduced_motion() -> None:
     assert "prefers-reduced-motion" in all_css()
 
 
+def test_touch_selects_have_a_height_of_their_own() -> None:
+    """WebKit on macOS ignores ``min-height`` on a native select, so it needs ``height``."""
+    _, _, touch = web_text("fleet.css").partition("@media (pointer: coarse) {")
+    assert re.search(r"\n  select \{\s*height: var\(--hit\);", touch)
+
+
 def test_web_sources_have_no_comments() -> None:
     found = [f"{name}: comment" for name in web_names(".css") if "/*" in web_text(name)]
     for name in web_names(".js"):
