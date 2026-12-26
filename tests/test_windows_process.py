@@ -5184,6 +5184,60 @@ def test_daemon_admits_measures_and_releases_a_workload(
     asyncio.run(scenario())
 
 
+def test_one_process_is_reserved_for_in_ram_and_vram(
+    host: FakeWindows,
+    jobs: WindowsJobProbe,
+    driver: WindowsProcessDriver,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Each reservation owes less by what the process holds in its own pool."""
+    luid = "luid_0x00000001_0x390747F7_phys_0"
+    counters: dict[str, list[tuple[str, int, int]]] = {
+        ADAPTER_DEDICATED: [(luid, 0, 2 * GIB)],
+        PROCESS_LOCAL: [(f"pid_4_{luid}", 0, GIB)],
+    }
+    pdh = FakePdh(counters)
+    gpus = WindowsGpuProbe(
+        registry=lambda: registry(
+            {"0000": driver_entry("AMD Radeon RX 9070 XT", "VEN_1002", 17095983104)}
+        ),
+        counters=PdhCounters(lambda _: pdh.library()),
+    )
+    monkeypatch.setitem(sys.modules, "msvcrt", FakeMsvcrt())
+    monkeypatch.setattr(runtime_module, "WindowsJobProbe", lambda: jobs)
+    monkeypatch.setattr(runtime_module, "WindowsGpuProbe", lambda: gpus)
+    monkeypatch.setattr(runtime_module, "WindowsMemoryProbe", lambda: WindowsMemoryProbe(host.api))
+    monkeypatch.setattr(runtime_module, "WindowsProcessDriver", lambda _jobs, parent: driver)
+    settings = ServerSettings(config=config(tmp_path, ["server.exe"]), driver="process")
+
+    async def scenario() -> None:
+        monkeypatch.setattr(sys, "platform", "win32")
+        runtime = DaemonRuntime(settings, build_components)
+        await runtime.start()
+        try:
+            orchestrator = runtime.orchestrator
+            job = host.spawn(working_set=5 * GIB, private=3 * GIB)
+            counters[PROCESS_LOCAL].append((f"pid_{job.pid}_{luid}", 0, 6 * GIB))
+            counters[ADAPTER_DEDICATED][0] = (luid, 0, 8 * GIB)
+            ids = {}
+            for pool, gib in (("ram", 4), ("vram", 6)):
+                made = await orchestrator.reserve(
+                    gib * GIB, "me", ttl_s=60.0, pool_id=pool, pid=job.pid
+                )
+                ids[pool] = made.reservation.reservation_id
+            await orchestrator.sweep()
+            assert orchestrator.ledger.reservation(ids["ram"]).usage == 3 * GIB
+            assert orchestrator.ledger.reservation(ids["vram"]).usage == 6 * GIB
+            with pytest.raises(ReservationInvalid, match="counted twice"):
+                await orchestrator.reserve(GIB, "you", ttl_s=60.0, pool_id="vram", pid=job.pid)
+        finally:
+            await runtime.stop()
+            monkeypatch.undo()
+
+    asyncio.run(scenario())
+
+
 windows_only = pytest.mark.skipif(not ON_WINDOWS, reason="needs Windows")
 contained = pytest.mark.skipif(
     hostos.is_packaged_windows_python(),

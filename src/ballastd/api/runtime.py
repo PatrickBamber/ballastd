@@ -30,6 +30,7 @@ from functools import partial
 from pathlib import Path
 
 from ballastd import failedoutput, hostos
+from ballastd.advancedsettings import AdvancedBook, AdvancedSettingsChange
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed, ensure_origins_allowed
 from ballastd.audit import audit
 from ballastd.autosettings import AutoSettingsChange, SettingsBook
@@ -261,6 +262,7 @@ class DaemonRuntime:
         self.on_shutdown: list[Callable[[], None]] = []
         self._optimiser: Optimiser | None = None
         self._auto_settings: SettingsBook | None = None
+        self._advanced_settings: AdvancedBook | None = None
         self._store: StateStore | None = None
         self._lock: StateDirLock | None = None
         self.components: Components | None = None
@@ -292,6 +294,17 @@ class DaemonRuntime:
         if self._auto_settings is None:
             raise RuntimeError("daemon runtime not started")
         return self._auto_settings
+
+    @property
+    def advanced_settings(self) -> AdvancedBook:
+        if self._advanced_settings is None:
+            raise RuntimeError("daemon runtime not started")
+        return self._advanced_settings
+
+    def change_advanced_settings(self, change: AdvancedSettingsChange) -> None:
+        """Saved, and in force at once."""
+        self.orchestrator.set_commit_guard(self.advanced_settings.change(change).commit())
+        audit("settings.advanced", **change.model_dump(exclude_unset=True))
 
     def change_auto_settings(self, change: AutoSettingsChange) -> None:
         """Saved, and in force from the next sample on."""
@@ -415,6 +428,11 @@ class DaemonRuntime:
         self._store = store
         orchestrator.keep_output = partial(failedoutput.keep, Path(self.config.state_dir))
         self._orchestrator = orchestrator
+        advanced = AdvancedBook(cfg.advanced, Path(cfg.state_dir))
+        self._advanced_settings = advanced
+        if advanced.problem is not None:
+            log.warning("advanced: %s; the configuration is used instead", advanced.problem)
+        orchestrator.set_commit_guard(advanced.current.commit())
         self.recovery = report
         for rid, why in report.dropped_reservations:
             log.warning("recovery: dropped reservation %s (%s)", rid, why)

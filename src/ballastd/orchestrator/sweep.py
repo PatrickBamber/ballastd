@@ -14,6 +14,7 @@ from typing import Protocol, runtime_checkable
 
 from ballastd.errors import ProbeError, ScopeGone
 from ballastd.lease import ProcessIdentity
+from ballastd.ledger import CommitReading
 from ballastd.orchestrator.attribution import (
     AttributedHold,
     group_of,
@@ -117,6 +118,8 @@ class SweepReading:
     file_pages_in_usage: bool = False
     """``usage`` may include file pages that are available as well (macOS: ``ps`` cannot tell
     them apart), so it may not pay for what a workload that is loading still owes."""
+    commit: CommitReading | None = None
+    """The system's commit limit (Windows only), the lower of the two readings."""
 
 
 @runtime_checkable
@@ -136,6 +139,20 @@ class SweepSource(Protocol):
         a sweep: if it cannot be measured it is left out of ``held``.
         """
         ...
+
+
+def _commit_reading(before: MemInfo | None, after: MemInfo | None) -> CommitReading | None:
+    if (
+        before is None
+        or after is None
+        or before.commit_limit is None
+        or before.commit_available is None
+        or after.commit_limit is None
+        or after.commit_available is None
+    ):
+        return None
+    limit = min(before.commit_limit, after.commit_limit)
+    return CommitReading(limit, min(before.commit_available, after.commit_available, limit))
 
 
 def _owner(group: str, scopes: Mapping[str, str]) -> str | None:
@@ -307,6 +324,7 @@ class ProbeSweepSource:
             cache,
             self._swap_reading(meminfo_after),
             file_pages_in_usage=self._targets_share_pages,
+            commit=_commit_reading(meminfo, meminfo_after),
         )
 
     def _swap_reading(self, meminfo: MemInfo | None) -> SwapReading | None:

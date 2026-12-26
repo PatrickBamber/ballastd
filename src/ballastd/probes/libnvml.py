@@ -1,8 +1,8 @@
 """The NVIDIA management library, called directly.
 
 ``nvidia-smi`` starts a process for every reading, and loading the library anew takes about
-20 ms. Loaded once and kept, a reading takes about 0.1 ms. Linux only; every failure means
-"not available", and :class:`~ballastd.probes.nvml.NvmlProbe` then asks ``nvidia-smi``.
+20 ms. Loaded once and kept, a reading takes about 0.1 ms. Linux and Windows; every failure
+means "not available", and :class:`~ballastd.probes.nvml.NvmlProbe` then asks ``nvidia-smi``.
 """
 
 from __future__ import annotations
@@ -20,6 +20,9 @@ _T = TypeVar("_T")
 
 _OK: Final = 0
 _NOT_SUPPORTED: Final = 3
+_FUNCTION_NOT_FOUND: Final = 13
+_ARGUMENT_VERSION_MISMATCH: Final = 25
+_SYSTEM32_ONLY: Final = 0x800
 _INSUFFICIENT_SIZE: Final = 7
 _NOT_AVAILABLE: Final = 2**64 - 1
 _TEXT: Final = 96
@@ -35,6 +38,14 @@ class _Memory(ctypes.Structure):
         ("version", ctypes.c_uint),
         ("total", ctypes.c_ulonglong),
         ("reserved", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    )
+
+
+class _MemoryV1(ctypes.Structure):
+    _fields_ = (
+        ("total", ctypes.c_ulonglong),
         ("free", ctypes.c_ulonglong),
         ("used", ctypes.c_ulonglong),
     )
@@ -59,7 +70,8 @@ class Card:
     uuid: str | None
     name: str | None
     memory: tuple[int, int, int] | None
-    """Total, reserved and free bytes; ``None`` without memory of its own (GB10)."""
+    """Total, reserved and free bytes; ``None`` without memory of its own (GB10). A driver
+    without ``nvmlDeviceGetMemoryInfo_v2`` names no reserved bytes: they are 0 and in use."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,8 +82,10 @@ class CardProcess:
 
 
 def _load() -> Any:
+    if sys.platform == "win32":
+        return ctypes.CDLL("nvml.dll", winmode=_SYSTEM32_ONLY)
     if not sys.platform.startswith("linux"):
-        raise OSError("only used on Linux")
+        raise OSError("only used on Linux and Windows")
     return ctypes.CDLL("libnvidia-ml.so.1")
 
 
@@ -139,16 +153,29 @@ class LibNvml:
         return text.value.decode().strip() or None
 
     def _card(self, index: int, handle: ctypes.c_void_p) -> Card:
-        memory = _Memory(version=ctypes.sizeof(_Memory) | (2 << 24))
-        code = self._api.nvmlDeviceGetMemoryInfo_v2(handle, ctypes.byref(memory))
-        if code != _NOT_SUPPORTED:
-            self._check(code)
         return Card(
             index,
             self._text(self._api.nvmlDeviceGetUUID, handle),
             self._text(self._api.nvmlDeviceGetName, handle),
-            None if code else (memory.total, memory.reserved, memory.free),
+            self._memory(handle),
         )
+
+    def _memory(self, handle: ctypes.c_void_p) -> tuple[int, int, int] | None:
+        newer = getattr(self._api, "nvmlDeviceGetMemoryInfo_v2", None)
+        if newer is not None:
+            memory = _Memory(version=ctypes.sizeof(_Memory) | (2 << 24))
+            code = newer(handle, ctypes.byref(memory))
+            if code not in (_FUNCTION_NOT_FOUND, _ARGUMENT_VERSION_MISMATCH):
+                if code == _NOT_SUPPORTED:
+                    return None
+                self._check(code)
+                return memory.total, memory.reserved, memory.free
+        older = _MemoryV1()
+        code = self._api.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(older))
+        if code == _NOT_SUPPORTED:
+            return None
+        self._check(code)
+        return older.total, 0, older.free
 
     def _processes(self, index: int, handle: ctypes.c_void_p) -> list[CardProcess]:
         size = 64

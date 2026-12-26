@@ -90,6 +90,12 @@ allowed range of each value. Call `set_auto_optimise_settings` only when the use
 change: it applies to everybody on that machine and stays after a restart. `null` takes a change
 back. Neither tool turns Auto Optimise on or off.
 
+## Advanced settings
+
+`get_advanced_settings` shows whether admissions respect the commit limit of Windows (RAM plus
+page files) and how much of it they leave free. Call `set_advanced_settings` only when the user
+asks for a change: it applies to everybody on that machine and stays after a restart.
+
 ## Drain safely
 
 `drain` ends the leases and reservations of every owner. Call it only when the

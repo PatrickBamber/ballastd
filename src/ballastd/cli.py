@@ -52,6 +52,8 @@ import click
 from pydantic import ValidationError
 
 from ballastd import __version__, hostos
+from ballastd.advancedsettings import SETTINGS as ADVANCED_SETTINGS
+from ballastd.advancedsettings import AdvancedSettingsChange
 from ballastd.autosettings import SETTINGS, AutoSettingsChange
 from ballastd.client import (
     DEFAULT_URL,
@@ -557,6 +559,15 @@ def _human_status(data: dict[str, Any]) -> str:
     lines = [f"ballastd {data['version']} driver={data['driver']} generation={data['generation']}"]
     lines.append("pools:")
     lines += [_pool_line(p) for p in data["pools"]]
+    if commit := data.get("commit"):
+        lines.append(
+            f"commit (RAM + page file): limit={_gib(commit['limit_bytes'])} "
+            f"available={_gib(commit['available_bytes'])} debt={_gib(commit['debt_bytes'])} "
+            f"reserved={_gib(commit['reservation_debt_bytes'])} "
+            f"headroom={_gib(commit['headroom_bytes'])} floor={_gib(commit['floor_bytes'])} "
+            f"admissible={_gib(commit['admissible_bytes'])}"
+            + ("" if commit["enforced"] else " (not enforced)")
+        )
     if any(_unattributed(p) for p in data["pools"]):
         lines.append(f"  {_RESERVED_NOTE}")
     if problem := data.get("measurement_problem"):
@@ -843,6 +854,118 @@ def optimise(
     _emit(as_json, {"plan": plan, "result": done}, lambda: _human_optimised(done))
     if done["failed"]:
         raise SystemExit(EXIT_FAILED)
+
+
+@main.group()
+def advanced() -> None:
+    """Advanced settings: the guard for the commit limit of Windows.
+
+    Changes apply at once and stay after a restart. They count more than [advanced]
+    in ballastd.toml.
+    """
+
+
+def _human_advanced(found: dict[str, Any]) -> str:
+    came = {"saved": "changed here", "config": "from ballastd.toml", "default": "default"}
+    lines = [f"warning: {found['problem']}"] if found["problem"] else []
+    for each in found["settings"]:
+        if each["unit"] == "switch":
+            value, allowed = "on" if each["value"] else "off", "on or off"
+        else:
+            value = _gib(each["value"])
+            allowed = f"{_gib(each['minimum'])} to {_gib(each['maximum'])}"
+        lines.append(f"  {each['name']:<24} {value:>10}  {allowed}, {came[each['source']]}")
+    return "\n".join(lines)
+
+
+def _change_advanced(client: BallastClient, values: dict[str, Any], as_json: bool) -> None:
+    try:
+        change = AdvancedSettingsChange.model_validate(values)
+    except ValidationError as exc:
+        problems = [
+            f"{'.'.join(map(str, e['loc']))} "
+            + (
+                "is no setting; `ballast advanced show` lists them"
+                if e["type"] == "extra_forbidden"
+                else e["msg"].removeprefix("Value error, ")
+            )
+            for e in exc.errors()
+        ]
+        _fail(EXIT_INVALID, "invalid_setting", "; ".join(problems), as_json=as_json)
+    body = change.model_dump(exclude_unset=True)
+    found = _client_errors(
+        as_json, lambda: _auto_call(client, "POST", "/settings/advanced", body, as_json)
+    )
+    _emit(as_json, found, lambda: _human_advanced(found))
+
+
+def _setting_value(name: str, text: str) -> object:
+    """What ``text`` means for ``name``; text that means nothing is refused by the model."""
+    each = ADVANCED_SETTINGS.get(name)
+    if each is not None and each.unit == "switch":
+        return {"on": True, "true": True, "off": False, "false": False}.get(text.lower(), text)
+    if text == "0":
+        return 0
+    try:
+        return parse_size(text)
+    except ValueError:
+        return text
+
+
+@advanced.command("show")
+@_connection_options
+@json_option
+def advanced_show(
+    url: str | None, uds: str | None, token: str | None, timeout: float, as_json: bool
+) -> None:
+    """Show each setting: value, allowed values, and where it comes from."""
+    client = _resolve_client("read", url, uds, token, timeout, as_json=as_json)
+    found = _client_errors(
+        as_json, lambda: _auto_call(client, "GET", "/settings/advanced", None, as_json)
+    )
+    _emit(as_json, found, lambda: _human_advanced(found))
+
+
+@advanced.command("set")
+@click.argument("changes", nargs=-1, required=True, metavar="NAME=VALUE...")
+@_connection_options
+@json_option
+def advanced_set(
+    changes: tuple[str, ...],
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Change settings, for example: ballast advanced set commit_floor_bytes=2GiB"""
+    values = {}
+    for change in changes:
+        name, _, text = change.partition("=")
+        values[name] = _setting_value(name, text)
+    client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+    _change_advanced(client, values, as_json)
+
+
+@advanced.command("reset")
+@click.argument("names", nargs=-1, metavar="[NAME...]")
+@click.option("--all", "everything", is_flag=True, help="Every setting.")
+@_connection_options
+@json_option
+def advanced_reset(
+    names: tuple[str, ...],
+    everything: bool,
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Forget changes: back to ballastd.toml or the defaults."""
+    if bool(names) == everything:
+        _fail(EXIT_INVALID, "invalid_arguments", "name settings, or use --all", as_json=as_json)
+    client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
+    _change_advanced(client, dict.fromkeys(ADVANCED_SETTINGS if everything else names), as_json)
 
 
 @main.group()
@@ -2016,6 +2139,12 @@ def drain(client: BallastClient, close: bool, as_json: bool) -> None:
     help="Workload driver ('demo' needs Linux).",
 )
 @click.option("--state-dir", default="state", show_default=True)
+@click.option(
+    "--include-integrated-gpus",
+    is_flag=True,
+    help="Advanced override: with --detect, also make a VRAM pool for an integrated GPU, "
+    "whose memory is system RAM (Windows).",
+)
 @click.option("--proc-root", type=click.Path(path_type=Path), default=Path("/proc"), hidden=True)
 @click.option("--sys-root", type=click.Path(path_type=Path), default=Path("/sys"), hidden=True)
 def init(
@@ -2024,6 +2153,7 @@ def init(
     force: bool,
     driver: str,
     state_dir: str,
+    include_integrated_gpus: bool,
     proc_root: Path,
     sys_root: Path,
 ) -> None:
@@ -2036,7 +2166,9 @@ def init(
         _fail(EXIT_INVALID, "output_exists", f"refusing to overwrite {output} (use --force)")
     try:
         if detect:
-            report = HardwareDetector(proc_root, sys_root).detect()
+            report = HardwareDetector(
+                proc_root, sys_root, include_integrated=include_integrated_gpus
+            ).detect()
             delegated = report.cgroup_v2 and user_delegation_available(
                 sys_root / "fs/cgroup", hostos.getuid("init --detect")
             )

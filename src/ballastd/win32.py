@@ -96,6 +96,27 @@ class Win32Error(OSError):
         self.code = code
 
 
+class PerformanceInformation(ctypes.Structure):
+    """``PERFORMANCE_INFORMATION``; all amounts but ``PageSize`` are in pages."""
+
+    _fields_ = (
+        ("cb", _DWORD),
+        ("CommitTotal", ctypes.c_size_t),
+        ("CommitLimit", ctypes.c_size_t),
+        ("CommitPeak", ctypes.c_size_t),
+        ("PhysicalTotal", ctypes.c_size_t),
+        ("PhysicalAvailable", ctypes.c_size_t),
+        ("SystemCache", ctypes.c_size_t),
+        ("KernelTotal", ctypes.c_size_t),
+        ("KernelPaged", ctypes.c_size_t),
+        ("KernelNonpaged", ctypes.c_size_t),
+        ("PageSize", ctypes.c_size_t),
+        ("HandleCount", _DWORD),
+        ("ProcessCount", _DWORD),
+        ("ThreadCount", _DWORD),
+    )
+
+
 class MemoryStatusEx(ctypes.Structure):
     _fields_ = [
         ("dwLength", _DWORD),
@@ -400,12 +421,36 @@ class Kernel32:
         status = MemoryStatusEx()
         status.dwLength = ctypes.sizeof(status)
         self._check(self._dll.GlobalMemoryStatusEx(ctypes.byref(status)), "GlobalMemoryStatusEx")
+        commit = self._system_commit() or (
+            int(status.ullTotalPageFile),
+            int(status.ullAvailPageFile),
+        )
         return PhysicalMemory(
             total=int(status.ullTotalPhys),
             available=int(status.ullAvailPhys),
-            commit_limit=int(status.ullTotalPageFile),
-            commit_available=int(status.ullAvailPageFile),
+            commit_limit=commit[0],
+            commit_available=commit[1],
         )
+
+    def _system_commit(self) -> tuple[int, int] | None:
+        """The system's commit limit and what is left of it, or ``None`` if it cannot tell.
+
+        The page file figures of ``GlobalMemoryStatusEx`` are the lower of the system's and the
+        calling process's limit, so a job limit on the daemon would distort them.
+        ``K32GetPerformanceInfo`` reports the system's own.
+        """
+        call = getattr(self._dll, "K32GetPerformanceInfo", None)
+        if call is None:
+            return None
+        call.restype = _BOOL
+        call.argtypes = (_PVOID, _DWORD)
+        info = PerformanceInformation()
+        info.cb = ctypes.sizeof(info)
+        if not call(ctypes.byref(info), info.cb):
+            return None
+        page = int(info.PageSize)
+        limit = int(info.CommitLimit) * page
+        return limit, max(0, limit - int(info.CommitTotal) * page)
 
     def uptime_ms(self) -> int:
         return int(self._dll.GetTickCount64())

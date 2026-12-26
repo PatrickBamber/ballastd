@@ -11,6 +11,7 @@ from pydantic import BeforeValidator, Field, StrictBool, field_validator, model_
 from pydantic.types import Strict
 
 from ballastd import hostos
+from ballastd.advancedsettings import AdvancedSettings
 from ballastd.api.auth import Origin
 from ballastd.autosettings import AutoSettings
 from ballastd.errors import ConfigError
@@ -143,6 +144,7 @@ class DaemonConfig(StrictModel):
     api: ApiConfig = Field(default_factory=ApiConfig)
     daemon: DaemonOptions = Field(default_factory=DaemonOptions)
     auto_optimise: AutoSettings = Field(default_factory=AutoSettings)
+    advanced: AdvancedSettings = Field(default_factory=AdvancedSettings)
     topology: Topology
     workloads: Annotated[tuple[WorkloadSpec, ...], BeforeValidator(require_sequence)] = ()
     policies: FrozenMap[Identifier, WorkloadPolicyConfig] = Field(default_factory=dict)

@@ -31,10 +31,12 @@ import math
 import os
 import platform
 import re
+import signal
 import socket
 import stat
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from contextlib import asynccontextmanager, suppress
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, TypeVar
@@ -50,6 +52,7 @@ from starlette.types import ASGIApp, Receive, Send
 from starlette.types import Scope as AsgiScope
 
 from ballastd import __version__, hostos
+from ballastd.advancedsettings import AdvancedSettingsChange
 from ballastd.api.auth import (
     AuthConfig,
     Origin,
@@ -481,6 +484,18 @@ def _optimise_routes(app: FastAPI) -> None:
         return _json(await _service(request).optimise_apply(body.plan_id))
 
 
+def _advanced_routes(app: FastAPI) -> None:
+    @app.get("/settings/advanced")
+    async def advanced_settings(_: Read, request: Request) -> JSONResponse:
+        return _json(_service(request).advanced_settings())
+
+    @app.post("/settings/advanced")
+    async def change_advanced_settings(
+        body: AdvancedSettingsChange, _: Mutate, request: Request
+    ) -> JSONResponse:
+        return _json(_service(request).change_advanced_settings(body))
+
+
 def _open_links(directory: Path, name: str) -> Links | None:
     """Linked machines are an extra: without them, this one is managed all the same."""
     try:
@@ -704,6 +719,7 @@ def _install_extras(app: FastAPI) -> None:
     """The web GUI, the reads that only it needs, and ``ballast optimise``."""
     install_ui(app)
     _optimise_routes(app)
+    _advanced_routes(app)
 
     @app.get("/about")
     async def about(_: Read, request: Request) -> JSONResponse:
@@ -938,6 +954,7 @@ class _Server(uvicorn.Server):
 
     Once it has shut down uvicorn raises the signal again, and SIGTERM then ends the
     process: what has to be tidied up belongs in :meth:`shutdown`, not after ``serve``.
+    The SIGBREAK of Windows does not (:func:`_stopping_on_ctrl_break`).
     """
 
     def __init__(
@@ -961,6 +978,34 @@ class _Server(uvicorn.Server):
             self.bound.close()
 
 
+@contextmanager
+def _stopping_on_ctrl_break(server: uvicorn.Server) -> Iterator[None]:
+    """Make the SIGBREAK that uvicorn raises again after a shutdown harmless.
+
+    uvicorn restores the handler it found and raises the signal once more. The default
+    action of SIGBREAK ends the process with code 3, so the handler it finds is one that
+    only asks ``server`` to stop. An ignored SIGBREAK stays ignored, and SIGINT and SIGTERM
+    are left alone. Does nothing outside Windows or the main thread.
+    """
+    sigbreak: int | None = getattr(signal, "SIGBREAK", None)
+    if sigbreak is None or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.getsignal(sigbreak)
+    if previous == signal.SIG_IGN:
+        yield
+        return
+
+    def stop(_sig: int, _frame: object) -> None:
+        server.should_exit = True
+
+    signal.signal(sigbreak, stop)
+    try:
+        yield
+    finally:
+        signal.signal(sigbreak, signal.SIG_DFL if previous is None else previous)
+
+
 def serve(
     app: Any,
     settings: ServerSettings,
@@ -968,7 +1013,7 @@ def serve(
     log_level: str = "warning",
     on_started: Callable[[list[socket.socket]], None] | None = None,
 ) -> bool:
-    """Serve ``app`` on the configured sockets until SIGINT/SIGTERM.
+    """Serve ``app`` on the configured sockets until SIGINT/SIGTERM (Windows: or Ctrl+Break).
 
     Returns ``False`` if startup failed (e.g. recovery was blocked).
     """
@@ -990,7 +1035,8 @@ def serve(
         await task
 
     try:
-        asyncio.run(main())
+        with _stopping_on_ctrl_break(server):
+            asyncio.run(main())
     finally:
         bound.close()
     return bool(server.started)

@@ -89,6 +89,33 @@ jobs:
         if: success() || failure()
         run: /bin/bash scripts/mac_smoke.sh --python "$(uv python find)"
 
+  windows:
+    name: Windows (Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Sync dependencies
+        run: uv sync --extra dev --extra links
+
+      - name: Tests of the Windows code, with those that need the real system
+        run: >-
+          uv run pytest -q tests/test_ctrl_break.py tests/test_commit_limit.py
+          tests/test_advanced_settings.py tests/test_windows_gpu.py
+          tests/test_windows_gpu_driver.py tests/test_windows_process.py
+
   formal:
     name: TLA+ Model Check (TLC)
     runs-on: ubuntu-latest

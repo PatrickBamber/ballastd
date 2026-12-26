@@ -12,6 +12,11 @@ therefore kept disjoint from every workload scope and from each other:
   inside a reserved cgroup, or a process can move, long after that. A target
   that overlaps is left *unmeasured* and its reservation is held in full.
 
+Two reservations overlap only within one pool. Pools are physically separate
+memory (what a unified-memory GPU or GTT uses belongs to the host pool), and a
+sweep credits each reservation with its own pool's usage only, so one job may
+have a reservation in each pool it uses. A workload scope overlaps in every pool.
+
 Paths and PIDs are reused, so a target also carries the identity of the one
 instance that was named (inode, start time): :func:`is_current` tells whether
 the path or PID still leads to it.
@@ -58,6 +63,8 @@ class Claim:
     target: AttributionTarget
     group: str | None
     """The target's own cgroup, or the one its process is in now (``None``: it ended)."""
+    pool_id: PoolId
+    """The pool of the reservation that names the target."""
 
 
 def is_current(target: AttributionTarget, probe: TargetProbe) -> bool:
@@ -141,6 +148,8 @@ def _overlap(target: AttributionTarget, group: str | None, scope: str) -> bool:
 
 def _same_memory(a: Claim, b: Claim) -> bool:
     """Could some memory be counted for both? Symmetric."""
+    if a.pool_id != b.pool_id:
+        return False
     if isinstance(b.target, CgroupTarget):
         return _overlap(a.target, a.group, b.target.cgroup_path)
     if isinstance(a.target, CgroupTarget):
@@ -176,7 +185,7 @@ def measurable(
     claims: dict[str, Claim] = {}
     for rid, hold in holds.items():
         try:
-            claims[rid] = Claim(hold.target, group_of_target(hold.target))
+            claims[rid] = Claim(hold.target, group_of_target(hold.target), hold.pool_id)
         except ProbeError:  # not measured itself, so it cannot count anything twice
             continue
     return {
