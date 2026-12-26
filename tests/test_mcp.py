@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -13,6 +13,7 @@ from ballastd.api.auth import Scope
 from ballastd.api.schemas import (
     AcquireRequest,
     DrainRequest,
+    NoArguments,
     ReleaseRequest,
     ReservationReleaseArgs,
     ReservationRenewArgs,
@@ -20,9 +21,18 @@ from ballastd.api.schemas import (
 )
 from ballastd.autosettings import AutoSettingsChange
 from ballastd.mcp import SUPPORTED_PROTOCOL_VERSIONS, McpServer, ToolFailure
-from ballastd.mcp.server import FORBIDDEN, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND
+from ballastd.mcp.server import (
+    FORBIDDEN,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    TOOLS,
+    Backend,
+    Tool,
+)
 from ballastd.mcp.transports import run_stdio
 from ballastd.orchestrator import UnknownSpec
+from ballastd.strict import StrictModel
 
 
 class StubBackend:
@@ -147,6 +157,79 @@ class TestProtocol:
         )
         assert [r["id"] for r in reply] == [1, 2]
         assert handle([{"jsonrpc": "2.0", "method": "notifications/initialized"}]) is None
+
+
+LIST_TOOLS = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+
+class CountedArguments(StrictModel):
+    """Counts how often its schema is generated."""
+
+    generated: ClassVar[int] = 0
+    size: int = 1
+
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        cls.generated += 1
+        return super().model_json_schema(*args, **kwargs)
+
+
+async def _no_result(_backend: Backend, _arguments: Any) -> dict[str, Any]:
+    return {}
+
+
+def custom_tool(name: str, arguments: type[StrictModel] = NoArguments) -> Tool:
+    return Tool(name, name.title(), f"About {name}.", arguments, Scope.READ, _no_result)
+
+
+def listed(server: McpServer) -> Any:
+    return asyncio.run(server.handle(LIST_TOOLS))
+
+
+class TestToolList:
+    def test_every_listing_is_byte_for_byte_what_the_tools_describe(self) -> None:
+        server = McpServer(StubBackend())
+        expected = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {"tools": [t.describe() for t in TOOLS]}}
+        )
+        assert [json.dumps(listed(server)) for _ in range(3)] == [expected] * 3
+
+    def test_schemas_are_generated_once_per_server(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(CountedArguments, "generated", 0)
+        server = McpServer(StubBackend(), tools=(custom_tool("counted", CountedArguments),))
+        for _ in range(3):
+            listed(server)
+        assert CountedArguments.generated == 1
+
+    def test_a_changed_reply_does_not_reach_later_ones(self) -> None:
+        server = McpServer(StubBackend())
+        before = json.dumps(listed(server))
+        for _ in range(2):
+            tools = listed(server)["result"]["tools"]
+            for tool in tools:
+                tool["name"] = "changed"
+                tool["annotations"].clear()
+                tool["inputSchema"]["properties"]["injected"] = {"type": "string"}
+            tools[1]["inputSchema"]["properties"]["workload"].clear()
+            tools.pop()
+        assert json.dumps(listed(server)) == before
+
+    def test_each_server_lists_its_own_tools(self) -> None:
+        one, two, none = (
+            McpServer(StubBackend(), tools=tools)
+            for tools in (
+                (custom_tool("alpha"), custom_tool("beta", CountedArguments)),
+                (custom_tool("alpha", CountedArguments),),
+                (),
+            )
+        )
+        default = McpServer(StubBackend())
+        for _ in range(2):
+            assert [t["name"] for t in listed(one)["result"]["tools"]] == ["alpha", "beta"]
+            (alpha,) = listed(two)["result"]["tools"]
+            assert set(alpha["inputSchema"]["properties"]) == {"size"}
+            assert listed(none)["result"] == {"tools": []}
+            assert len(listed(default)["result"]["tools"]) == len(TOOLS)
 
 
 class TestTools:
