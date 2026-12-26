@@ -7,7 +7,7 @@ Also holds a few sanity tests of the simulation itself.
 from __future__ import annotations
 
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -233,7 +233,7 @@ def make_orchestrator(
     store: StateStore,
     specs: list[WorkloadSpec],
     *,
-    clock: ManualClock | None = None,
+    clock: Callable[[], int] | None = None,
     policies: Mapping[str, WorkloadPolicy] | None = None,
     guard: ThrashGuard | None = None,
     readiness: ReadinessCheck | None = None,

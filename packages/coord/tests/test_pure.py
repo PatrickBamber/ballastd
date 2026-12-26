@@ -13,7 +13,15 @@ from typing import Any, cast
 import pytest
 
 from ballastd_coord import rules, runner, settings
-from ballastd_coord.config import DEFAULT_TEXT, Config, ConfigError, load, parse, size
+from ballastd_coord.config import (
+    DEFAULT_TEXT,
+    Config,
+    ConfigError,
+    QueueSettings,
+    load,
+    parse,
+    size,
+)
 from ballastd_coord.host import parse_family
 from ballastd_coord.platforms import (
     FallbackNice,
@@ -24,7 +32,8 @@ from ballastd_coord.platforms import (
     macos,
     named,
 )
-from ballastd_coord.registry import Job
+from ballastd_coord.queuepolicy import Rules
+from ballastd_coord.registry import Job, Registry
 from ballastd_coord.runner import ram_pool
 
 GIB = 2**30
@@ -36,6 +45,97 @@ POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="needs what only
 
 def job(name: str, kind: str, state: str = "running", **more: Any) -> Job:
     return Job(id=name, kind=kind, name=name, state=state, **more)
+
+
+def queue(jobs: list[Job], policy: str, **more: Any) -> list[str]:
+    """Whose turn it is among those that wait."""
+    fits = more.pop("fits", lambda _: False)
+    turns = more.pop("turns", {})
+    queued = Rules(policy, **more)
+    return [
+        each.name
+        for each in jobs
+        if each.state == "waiting"
+        and rules.queue_reason(jobs, each, queued, turns=turns, now=100.0, fits=fits) is None
+    ]
+
+
+def waits(name: str, since: float, kind: str = "batch", **more: Any) -> Job:
+    return job(name, kind, "waiting", since=since, memory_bytes=GIB, **more)
+
+
+def test_the_queue_policy_orders_the_jobs_that_wait_for_memory() -> None:
+    jobs = [
+        waits("a", 10.0, thread="ann", priority=1, estimate_s=9.0, longest_s=900.0),
+        waits("b", 20.0, thread="ann", priority=5, estimate_s=5.0),
+        waits("c", 30.0, thread="bob", longest_s=100.0),
+        job("d", "batch", "running", thread="ann", memory_bytes=GIB),
+    ]
+    assert queue(jobs, "first_fit") == ["a", "b", "c"]
+    assert queue(jobs, "fifo") == ["a"]
+    assert queue(jobs, "priority") == ["b"]
+    assert queue(jobs, "shortest") == ["b"]
+    assert queue(jobs, "fair_share") == ["c"]
+    assert queue(jobs, "deadline") == ["c"]
+    assert queue(jobs, "priority", ageing_s=85.0) == ["a"]
+    assert queue(jobs, "fifo", backfill=True, fits=lambda one: one.name != "a") == ["a", "b"]
+    assert queue(jobs[:3], "fair_share", turns={"ann": 99.0, "bob": 50.0}) == ["c"]
+    reason = rules.queue_reason(
+        jobs, jobs[2], Rules("fifo"), turns={}, now=100.0, fits=lambda _: False
+    )
+    assert reason == "others are ahead (fifo): a (a), b (b)"
+
+
+def test_the_queue_leaves_classes_benchmarks_and_nested_jobs_alone() -> None:
+    """A job that a running one started must not wait for one that waits for that memory."""
+    jobs = [
+        job("outer", "batch", "running", memory_bytes=GIB),
+        waits("first", 10.0),
+        waits("nested", 20.0, parent="outer"),
+        waits("server", 30.0, "latency"),
+        waits("quiet", 40.0, "benchmark"),
+        job("light", "batch", "waiting", since=50.0),
+        waits("second", 60.0),
+    ]
+    assert queue(jobs, "fifo") == ["first", "nested", "server", "quiet", "light"]
+
+
+def test_a_job_whose_reservation_is_on_its_way_keeps_its_room() -> None:
+    held: dict[str, Any] = {"memory_bytes": GIB, "held_by_ballastd": True}
+    jobs = [
+        job("reserving", "batch", "running", **held),
+        job("began", "batch", "running", **held),
+        job("alone", "batch", "running", memory_bytes=GIB),
+        waits("next", 1.0),
+        waits("mine", 2.0),
+    ]
+    assert rules.promised(jobs, jobs[4], lambda each: each.name == "began") == GIB
+    assert rules.promised(jobs, jobs[0], lambda each: each.name == "began") == 0
+
+
+def test_auto_follows_the_policy_of_ballastd() -> None:
+    auto = QueueSettings()
+    assert runner.policy_of(auto, None) == "first_fit"
+    assert runner.policy_of(auto, {"pools": []}) == "first_fit"
+    assert runner.policy_of(auto, {"queue": {"policy": "priority"}}) == "priority"
+    for odd in ({"policy": "newer"}, {"policy": 3}, "text", None):
+        assert runner.policy_of(auto, {"queue": odd}) == "first_fit"
+    own = QueueSettings(policy="shortest")
+    assert runner.policy_of(own, {"queue": {"policy": "priority"}}) == "shortest"
+
+
+def test_the_last_turn_of_each_thread_is_remembered(tmp_path: Path) -> None:
+    registry = Registry(tmp_path / "state")
+    with registry.locked():
+        assert registry.turns() == {}
+        for number in range(300):
+            registry.note_turn(f"t{number}")
+        assert len(registry.turns()) == 256
+        assert "t299" in registry.turns()
+        (tmp_path / "state" / "turns.json").write_text('{"a": 1, "b": "x", "c": NaN}')
+        assert registry.turns() == {"a": 1.0}
+        (tmp_path / "state" / "turns.json").write_text("[")
+        assert registry.turns() == {}
 
 
 def test_the_file_that_enable_writes_holds_the_defaults(tmp_path: Path) -> None:
@@ -58,6 +158,12 @@ def test_the_file_that_enable_writes_holds_the_defaults(tmp_path: Path) -> None:
         "[memory]\nheadroom = 2",
         '[memory]\nheadroom = "much"',
         "[wait]\nlongest_s = nan",
+        '[queue]\npolicy = "random"',
+        "[queue]\npolicy = 3",
+        "[queue]\nageing_s = -1",
+        "[queue]\nageing_s = nan",
+        "[queue]\nbackfill = 1",
+        "[queue]\nother = 1",
         "[wait]\nlongest_s = -1",
         "[limits]\nallowed = 1",
         "[macos]\nbatch = 1",
