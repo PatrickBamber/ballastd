@@ -472,7 +472,7 @@ sweep_interval_s = 3.0
 ```
 
 A change is kept in `advanced.json` in the state directory and counts more than the file. It applies at once; a new
-`sweep_interval_s` counts from the next look on. `sweep_interval_s` can also be set as `[daemon] sweep_interval_s`, not as both.
+`sweep_interval_s` counts from the next look on. `sweep_interval_s` can also be set as `[daemon] sweep_interval_s`; two different values are refused.
 `ballast advanced show` says where each value comes from, and `ballast advanced reset` goes back to the file or the default.
 
 ## Benchmark and tuning

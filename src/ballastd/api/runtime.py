@@ -356,7 +356,7 @@ class DaemonRuntime:
     def sweep_max_age_s(self) -> float:
         """Observations older than this are stale (``/ready`` fails, ``/status`` says so)."""
         book = self._advanced_settings
-        settings = self.config.advanced_settings() if book is None else book.current
+        settings = self.config.advanced if book is None else book.current
         return 3 * settings.sweep_interval_s + 5.0
 
     @property
@@ -461,7 +461,7 @@ class DaemonRuntime:
         self._store = store
         orchestrator.keep_output = partial(failedoutput.keep, Path(self.config.state_dir))
         self._orchestrator = orchestrator
-        advanced = AdvancedBook(cfg.advanced_settings(), Path(cfg.state_dir))
+        advanced = AdvancedBook(cfg.advanced, Path(cfg.state_dir))
         self._advanced_settings = advanced
         if advanced.problem is not None:
             log.warning("advanced: %s; the configuration is used instead", advanced.problem)

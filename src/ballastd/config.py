@@ -153,18 +153,19 @@ class DaemonConfig(StrictModel):
     policies: FrozenMap[Identifier, WorkloadPolicyConfig] = Field(default_factory=dict)
     """Eviction policy per workload name."""
 
-    def advanced_settings(self) -> AdvancedSettings:
-        """``[advanced]``, with the sweep interval of ``[daemon]`` if that names it."""
-        if "sweep_interval_s" not in self.daemon.model_fields_set:
-            return self.advanced
-        interval = self.daemon.sweep_interval_s
-        return self.advanced.model_copy(update={"sweep_interval_s": interval})
-
     @model_validator(mode="after")
     def _one_sweep_interval(self) -> Self:
+        """The one that is given stands in both sections, so a copy of this model is valid too."""
         name = "sweep_interval_s"
-        if name in self.daemon.model_fields_set and name in self.advanced.model_fields_set:
-            raise ValueError(f"{name} is in both [daemon] and [advanced]: keep one of them")
+        daemon, advanced = (name in part.model_fields_set for part in (self.daemon, self.advanced))
+        old, new = self.daemon.sweep_interval_s, self.advanced.sweep_interval_s
+        if daemon and advanced and old != new:
+            raise ValueError(f"{name} differs in [daemon] and [advanced]: keep one of them")
+        if daemon and not advanced:
+            update = self.advanced.model_copy(update={name: old})
+            object.__setattr__(self, "advanced", update)
+        elif advanced and not daemon:
+            object.__setattr__(self, "daemon", self.daemon.model_copy(update={name: new}))
         return self
 
     @model_validator(mode="after")

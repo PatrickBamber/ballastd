@@ -33,7 +33,7 @@ The floor advice uses the same function as `ballast calibrate` (`hostsetup.floor
 differs: `tune_floor_max_percent` (25% by default) here, 50% in `calibrate`.
 
 **`sweep_interval_s` can change while the daemon runs**, so that `tune` has something to apply on Linux and macOS. `[daemon]
-sweep_interval_s` still works; both keys at once are refused, and so are values over one hour.
+sweep_interval_s` still works; two different values are refused, and so are values over one hour.
 
 **No new settings mechanism.** The settings are rows in `[advanced]`, so CLI, file, HTTP and MCP come with them; `--set` changes one for one
 run.
