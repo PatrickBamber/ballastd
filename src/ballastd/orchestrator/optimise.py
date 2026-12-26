@@ -200,13 +200,17 @@ class Optimiser:
         lately = self._orch.now_ns() - round(longest_s * _NS)
         return self._use(record, lease, read_since_ns=lately)
 
-    def protection(self, workload_id: str, idle: Idle) -> str | None:
+    def protection(
+        self, workload_id: str, idle: Idle, record: WorkloadRecord | None = None
+    ) -> str | None:
         """Why it stays although it is idle; ``None`` if ``apply`` may stop it."""
-        held = self._held_back(workload_id, idle)
+        held = self._held_back(workload_id, idle, record)
         return None if held is None else held[1]
 
-    def _held_back(self, workload_id: str, idle: Idle) -> _Refusal | None:
-        record = self._orch.store.get_workload(workload_id)
+    def _held_back(
+        self, workload_id: str, idle: Idle, record: WorkloadRecord | None = None
+    ) -> _Refusal | None:
+        record = self._orch.store.get_workload(workload_id) if record is None else record
         name = "" if record is None else record.spec_name
         rules = self._rules_of(name)
         if not rules.evictable:
