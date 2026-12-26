@@ -133,16 +133,12 @@ def _check_bytes(name: str, value: object) -> int:
     return value
 
 
-def _empty() -> Mapping[str, int]:
-    return FrozenDict()
-
-
 @dataclass(frozen=True, slots=True)
 class LedgerEntry:
     workload_id: str
     state: WorkloadState
     charges: Mapping[DomainId, int]
-    usage: Mapping[DomainId, int] = field(default_factory=_empty)
+    usage: Mapping[DomainId, int] = field(default_factory=FrozenDict)
     victims: frozenset[str] = frozenset()
     """For an EVICTING candidate: the distinct workloads whose release it waits for."""
 
@@ -264,7 +260,7 @@ class ProbeSweep:
     observed_at_ns: int
     available: Mapping[PoolId, int]
     usage: Mapping[str, Mapping[DomainId, int]] = field(default_factory=FrozenDict)
-    held: Mapping[str, int] = field(default_factory=_empty)
+    held: Mapping[str, int] = field(default_factory=FrozenDict)
     commit: CommitReading | None = None
 
     def __post_init__(self) -> None:
@@ -746,7 +742,7 @@ class ChargeLedger:
             raise GateClosed(decision)
         entry = self._entries[workload_id]
         check_transition(entry.state, _S.RESERVED)
-        self._replace(entry, state=_S.RESERVED, usage=_empty(), victims=frozenset())
+        self._replace(entry, state=_S.RESERVED, usage=FrozenDict(), victims=frozenset())
         return decision
 
     def begin_start(self, workload_id: str) -> GateDecision:
@@ -754,7 +750,7 @@ class ChargeLedger:
         decision = self.startup_gate(workload_id)
         if not decision.allowed:
             raise GateClosed(decision)
-        self._replace(self._entries[workload_id], state=_S.STARTING, usage=_empty())
+        self._replace(self._entries[workload_id], state=_S.STARTING, usage=FrozenDict())
         return decision
 
     def transition(self, workload_id: str, dst: WorkloadState) -> LedgerEntry:
