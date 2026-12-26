@@ -226,8 +226,10 @@ class Jobs:
         if record.finished:
             return record
         reason = "its supervisor ended before it did"
-        if record.runner and record.runner_began and began(record.runner) == record.runner_began:
-            self._end_orphan(record)
+        alive = bool(record.runner_began) and began(record.runner) == record.runner_began
+        left = set() if alive else _left_of(record)
+        if alive or left:
+            self._end_orphan(record, left)
             reason += "; what still runs is being ended"
             if record.reason == reason:
                 return record
@@ -237,16 +239,23 @@ class Jobs:
         self.write(record)
         return record
 
-    def _end_orphan(self, record: Record) -> None:
+    def _end_orphan(self, record: Record, left: set[int]) -> None:
+        """All of the job if its runner is there, else those that it left behind."""
         asked = self.directory(record.id) / "orphan"
         command = command_pid(self.directory(record.id))
         try:
             passed = time.time() - asked.stat().st_mtime
         except FileNotFoundError:
             asked.touch(mode=0o600)
+            if left:
+                _signal(left, signal.SIGTERM)
+                return
             end(record.runner, command, signal.SIGTERM)
             return
-        if not 0 <= passed <= 2 * self._grace_s + 5:
+        if left:
+            if not 0 <= passed <= self._grace_s:
+                _signal(left, signal.SIGKILL)
+        elif not 0 <= passed <= 2 * self._grace_s + 5:
             end(record.runner, command, signal.SIGKILL, spare=False)
         elif passed > self._grace_s:
             end(record.runner, command, signal.SIGKILL)
@@ -410,6 +419,30 @@ def targets(processes: Mapping[int, tuple[int, int]], runner: int, command: int)
     return members - set(_above(processes, command))
 
 
+def _signal(chosen: set[int], number: signal.Signals) -> None:
+    for pid in chosen:
+        with suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, number)
+
+
+def _left_of(record: Record) -> set[int]:
+    """Who is still in the session of a job whose runner is gone. The ID of that session may be
+    in use again, so only a process with the ID of the job in its environment counts."""
+    if not record.runner:
+        return set()
+    return {pid for pid in members(record.runner) if _has_job(pid, record.id)}
+
+
+def _has_job(pid: int, job_id: str) -> bool:
+    mark = f"BCOORD_ASYNC_JOB={job_id}"
+    if Path("/proc/self/environ").exists():
+        try:
+            return mark.encode() in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            return False
+    return mark in _ps("-E", "-ww", "-o", "command=", "-p", str(pid)).split()
+
+
 def members(runner: int) -> set[int]:
     """Who is still in the session of a job."""
     return {pid for pid, (_, session) in _processes().items() if session == runner}
@@ -421,7 +454,5 @@ def end(runner: int, command: int, number: signal.Signals, *, spare: bool = True
     chosen = targets(processes, runner, command if spare else 0)
     if not spare:
         chosen |= {pid for pid, (_, session) in processes.items() if session == runner}
-    for pid in chosen:
-        with suppress(ProcessLookupError, PermissionError):
-            os.kill(pid, number)
+    _signal(chosen, number)
     return chosen

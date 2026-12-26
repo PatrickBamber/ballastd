@@ -234,6 +234,49 @@ def test_a_cancel_that_races_the_end_never_changes_what_happened(home: Home) -> 
     assert home.record(job)["state"] == found["state"]
 
 
+def test_a_cancel_after_the_command_ended_does_not_undo_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[int] = []
+
+    def end(*_: object, **__: object) -> set[int]:
+        sent.append(1)
+        return {1}
+
+    monkeypatch.setattr(jobs, "end", end)
+    monkeypatch.setattr(jobs, "command_pid", lambda _: 7)
+    monkeypatch.setattr(jobs, "began", lambda _: "")
+    late = supervisor._Ending(tmp_path, 5, 30)
+    late.step()
+    assert (late.begun, late.reached, sent) == (True, False, [])
+    monkeypatch.setattr(jobs, "began", lambda _: "now")
+    early = supervisor._Ending(tmp_path, 5, 30)
+    early.step()
+    assert (early.reached, sent) == (True, [1])
+
+
+def test_a_cancelled_job_never_looks_like_a_success(home: Home, tmp_path: Path) -> None:
+    ready = tmp_path / "ready"
+    script = f'trap "exit 0" TERM; : > "{ready}"; while :; do sleep 0.1; done'
+    job = home.submit("--", "sh", "-c", script)
+    until(ready.exists)
+    home.run("cancel", job)
+    assert home.finished(job)["state"] == "cancelled"
+    assert home.run("wait", job).returncode == 1
+
+
+def test_a_job_goes_on_if_its_submitter_is_killed(home: Home) -> None:
+    for delay in (0.1, 0.15, 0.2, 0.25):
+        caller = subprocess.Popen([*BCOORD, "submit", "--", "true"], env=home.env)
+        time.sleep(delay)
+        caller.kill()
+        caller.wait()
+    found = json.loads(home.run("jobs", "--json").stdout)
+    for each in found:
+        if each["state"] != "lost" or home.store.read(each["id"]).runner:
+            assert home.finished(each["id"])["state"] == "succeeded"
+
+
 def test_the_same_key_starts_one_job(home: Home, tmp_path: Path) -> None:
     count = tmp_path / "count"
     command = ("--key", "build-1", "--", "sh", "-c", f'echo x >> "{count}"; sleep 0.5')
@@ -248,6 +291,10 @@ def test_the_same_key_starts_one_job(home: Home, tmp_path: Path) -> None:
     other = home.run("submit", "--key", "build-1", "--", "true")
     assert (other.returncode, other.stdout) == (2, "")
     assert "another command" in other.stderr
+    elsewhere = subprocess.run(
+        [*BCOORD, "submit", *command], env=home.env, cwd=tmp_path, capture_output=True, check=False
+    )
+    assert (elsewhere.returncode, elsewhere.stdout) == (2, b"")
 
 
 def test_a_killed_supervisor_ends_its_job_and_still_tells(home: Home, tmp_path: Path) -> None:
@@ -401,17 +448,69 @@ def test_the_watchdog_never_ends_a_later_process(
     os.close(lock)
     store.write(replace(record, state=state))
     other = subprocess.Popen(["sleep", "60"], start_new_session=True)
-    seen = iter(["the job", *["a later process"] * 50])
+    seen = iter(["a later process"] * 50)
     monkeypatch.setattr(jobs, "began", lambda _: next(seen))
     spec = {"grace_s": 0.1, "end_leftovers": True}
     watchdog = supervisor._Watchdog(store, record.id, notify.Notifier(notify.Plan()), spec)
-    watchdog.say(str(other.pid))
+    watchdog.say(f"{other.pid} the job")
     os.close(watchdog._writer)
     os.waitpid(watchdog.pid, 0)
     assert other.poll() is None
     assert store.read(record.id).state == ("lost" if state == "running" else state)
     other.kill()
     other.wait()
+
+
+def test_what_is_left_without_its_runner_is_ended_only_if_it_is_of_the_job(tmp_path: Path) -> None:
+    store = Jobs(tmp_path, 0.2)
+    for ours in (True, False):
+        record, lock = store.create(Record(id=""))
+        os.close(lock)
+        env = {**os.environ, "BCOORD_ASYNC_JOB": record.id if ours else "another"}
+        runner = subprocess.Popen(
+            ["sh", "-c", '(trap "" TERM; exec sleep 60) & echo $!; read x'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        assert runner.stdin
+        assert runner.stdout
+        left = int(runner.stdout.readline())
+        store.write(replace(record, runner=runner.pid, runner_began=jobs.began(runner.pid)))
+        runner.stdin.close()
+        runner.wait()
+        assert store.settled(record.id).finished is not ours
+        until(lambda job=record.id: store.settled(job).finished)  # type: ignore[misc]
+        assert gone(left) is ours
+        if not ours:
+            os.kill(left, signal.SIGKILL)
+        runner.stdout.close()
+
+
+def test_a_name_is_looked_up_once_and_a_late_request_is_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real, asked = socket.getaddrinfo, []
+
+    def slow(*given: Any, **more: Any) -> Any:
+        asked.append(given)
+        time.sleep(0.3)
+        return real("127.0.0.1", *given[1:], **more)
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(5)
+        plan = notify.Plan(
+            webhook=f"http://localhost:{server.getsockname()[1]}/", attempts=1, timeout_s=0.1
+        )
+        (told,) = notify.Notifier(plan).tell(Record(id="x"))
+        assert not told["delivered"]
+        connection, _ = server.accept()
+        with connection:
+            assert connection.recv(100) == b""
+    assert len(asked) == 1
 
 
 def test_a_slow_name_lookup_counts_towards_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

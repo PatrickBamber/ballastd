@@ -56,6 +56,11 @@ class Submission:
     plan: Plan = field(default_factory=Plan)
 
 
+def _request(salt: str, asked: Submission) -> str:
+    """The same command in another directory is another job."""
+    return jobs.fingerprint(salt, [asked.command, asked.options, str(Path.cwd())])
+
+
 def _known(records: Sequence[Record], asked: Submission, key: str) -> Record | None:
     """The job that was submitted with this key before."""
     for record in records:
@@ -63,9 +68,11 @@ def _known(records: Sequence[Record], asked: Submission, key: str) -> Record | N
             continue
         if record.state == "lost" and record.started_at is None:
             continue
-        same = jobs.fingerprint(record.salt, [asked.command, asked.options])
+        same = _request(record.salt, asked)
         if same != record.request:
-            raise Refused("this key was used for another command or other options")
+            raise Refused(
+                "this key was used for another command, other options or in another directory"
+            )
         return record
     return None
 
@@ -89,7 +96,7 @@ def submit(asked: Submission, config: Config, registry: Registry) -> tuple[Recor
             asked.record,
             key=key,
             salt=salt,
-            request=jobs.fingerprint(salt, [asked.command, asked.options]),
+            request=_request(salt, asked),
         )
         record, lock = store.create(record)
     try:
@@ -147,6 +154,8 @@ class _Ending:
         self._began: float | None = None
         self._next = 0.0
         self._asked: set[int] = set()
+        self.reached = False
+        """Whether anything was signalled. If not, the job ended by itself."""
 
     @property
     def begun(self) -> bool:
@@ -161,6 +170,9 @@ class _Ending:
         self._next = now + min(1.0, max(_TICK_S, self._grace_s / 4))
         command = jobs.command_pid(self._directory)
         passed = now - self._began
+        if passed <= self._grace_s and command and not jobs.began(command):
+            return
+        self.reached = True
         if passed > 2 * self._grace_s + 5:
             jobs.end(self._runner, command, signal.SIGKILL, spare=False)
         elif passed > self._grace_s:
@@ -205,8 +217,8 @@ class _Watchdog:
         os.waitpid(self.pid, 0)
 
     def _watch(self, reader: int) -> None:
-        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-            signal.signal(number, signal.SIG_IGN)
+        for each in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(each, signal.SIG_IGN)
         nowhere = os.open(os.devnull, os.O_RDWR)
         for standard in range(3):
             os.dup2(nowhere, standard)
@@ -216,8 +228,8 @@ class _Watchdog:
                 word = line.strip()
                 if word == "done":
                     return
-                runner = int(word)
-                since = jobs.began(runner)
+                number, _, since = word.partition(" ")
+                runner = int(number)
         ending = _Ending(self._store.directory(self._id), runner, self._grace_s)
         while since and jobs.began(runner) == since:
             ending.step()
@@ -270,16 +282,18 @@ class _Supervisor:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        watchdog.say(str(runner.pid))
-        self._save(runner=runner.pid, runner_began=jobs.began(runner.pid))
+        since = jobs.began(runner.pid)
+        if not since:
+            raise RuntimeError("the job did not start")
+        watchdog.say(f"{runner.pid} {since}")
+        self._save(runner=runner.pid, runner_began=since)
         self._let_go(runner)
-        os.write(1, b"ready\n")
+        with suppress(BrokenPipeError):
+            os.write(1, b"ready\n")
         nowhere = os.open(os.devnull, os.O_WRONLY)
         os.dup2(nowhere, 1)
         os.close(nowhere)
         self._watch(runner)
-        if self._spec["end_leftovers"]:
-            self._end_leftovers(runner.pid)
         self._save(notifications=self._notifier.tell(self.record))
         watchdog.done()
 
@@ -327,7 +341,10 @@ class _Supervisor:
                     break
         runner.stdout.close()
         kept.close()
-        self._finish(runner.returncode, kept, cancelled=ending.begun)
+        finished_at = time.time()
+        if self._spec["end_leftovers"]:
+            self._end_leftovers(runner.pid)
+        self._finish(runner.returncode, kept, finished_at, cancelled=ending.reached)
 
     def _end_leftovers(self, runner: int) -> None:
         """What the command started and left behind in its session: it would use memory that nobody
@@ -353,7 +370,7 @@ class _Supervisor:
         if self.record.started_at is None and jobs.command_pid(self._directory):
             self._save(state="running", started_at=time.time())
 
-    def _finish(self, code: int, kept: Output, *, cancelled: bool) -> None:
+    def _finish(self, code: int, kept: Output, finished_at: float, *, cancelled: bool) -> None:
         self._notice()
         code = 128 - code if code < 0 else code
         state, reason = ("succeeded" if code == 0 else "failed"), ""
@@ -365,7 +382,7 @@ class _Supervisor:
             state=state,
             reason=reason,
             exit_code=code,
-            finished_at=time.time(),
+            finished_at=finished_at,
             output_bytes=kept.total,
             output_dropped=kept.dropped,
         )
