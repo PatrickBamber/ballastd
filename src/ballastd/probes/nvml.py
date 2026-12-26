@@ -62,6 +62,16 @@ class NvmlProbe:
         except NvmlUnavailable:
             return None
 
+    def read_direct(self) -> tuple[GpuMemory, ...] | None:
+        """The cards as the library sees them, in its order. Never asks ``nvidia-smi``;
+        ``None``: the library is not there or did not answer."""
+        if self.library is None:
+            return None
+        try:
+            return tuple(_card(card) for card in self.library.cards())
+        except (NvmlUnavailable, ValueError):
+            return None
+
     def _query(self, query: str) -> list[list[str]]:
         try:
             result = self.runner(

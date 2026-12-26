@@ -1,4 +1,4 @@
-"""Physical memory of a Windows host, from ``GlobalMemoryStatusEx``."""
+"""Physical memory of a Windows host, from ``GlobalMemoryStatusEx``, and its commit limit."""
 
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ def parse_physical_memory(memory: PhysicalMemory) -> MemInfo:
         mem_available=available,
         swap_total=swap_total,
         swap_free=min(swap_total, max(0, memory.commit_available - available)),
+        commit_limit=max(0, memory.commit_limit),
+        commit_available=max(0, min(memory.commit_available, memory.commit_limit)),
     )
 
 

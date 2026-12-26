@@ -14,9 +14,11 @@ import statistics
 from collections.abc import Collection, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from ballastd import __version__, hostos
+from ballastd.advancedsettings import SETTINGS as ADVANCED_SETTINGS
+from ballastd.advancedsettings import AdvancedSettingsChange
 from ballastd.api.activity import ActivityMonitor
 from ballastd.api.auth import Scope
 from ballastd.api.runtime import DaemonRuntime
@@ -24,10 +26,14 @@ from ballastd.api.schemas import (
     AboutResponse,
     AcquireResponse,
     ActivityResponse,
+    AdvancedSettingsResponse,
+    AdvancedSettingView,
     AdviceView,
     AutoSettingsResponse,
     AutoSettingView,
     CheckView,
+    CommitPlanView,
+    CommitView,
     DrainedLeaseView,
     DrainErrorView,
     DrainResponse,
@@ -60,7 +66,7 @@ from ballastd.api.schemas import (
     WorkloadEventView,
     WorkloadSummary,
 )
-from ballastd.autosettings import SETTINGS, AutoSettingsChange
+from ballastd.autosettings import SETTINGS, AutoSettingsChange, Value
 from ballastd.buildinfo import build_commit
 from ballastd.errors import BallastError, ProbeError, UnknownReservation, UnknownWorkload
 from ballastd.lease import Lease, TimerChoice, expires_at_ns, is_expired
@@ -120,7 +126,20 @@ def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
             for p in plan.pools
         ),
         summary=plan.describe(),
+        commit=None
+        if plan.commit is None
+        else CommitPlanView(
+            required_bytes=plan.commit.required,
+            headroom_bytes=plan.commit.headroom,
+            recovered_bytes=plan.commit.recovered,
+            projected_bytes=plan.commit.projected,
+            satisfied=plan.commit.satisfied,
+        ),
     )
+
+
+def _flag_or_count(value: Value) -> bool | int:
+    return value if isinstance(value, int) else int(value)
 
 
 def _evicted_for(cause: Cause | None) -> EvictedForView | None:
@@ -443,7 +462,21 @@ class BallastService:
         report = rt.recovery
         age = orch.sweep_age_s()
         swept_at = orch.last_sweep_at
+        commit = orch.ledger.commit_headroom()
+        commit_admissible = commit.admissible if commit and commit.enforced else None
         return StatusResponse(
+            commit=None
+            if commit is None
+            else CommitView(
+                limit_bytes=commit.limit,
+                available_bytes=commit.observed_available,
+                debt_bytes=commit.debt,
+                reservation_debt_bytes=commit.reservation_debt,
+                headroom_bytes=commit.headroom,
+                floor_bytes=commit.floor,
+                admissible_bytes=commit.admissible,
+                enforced=commit.enforced,
+            ),
             auto_optimise=rt.optimiser.auto_mode,
             auto_history=tuple(rt.optimiser.auto_history),
             auto_settings=rt.optimiser.settings,
@@ -475,6 +508,7 @@ class BallastService:
                     level=p.level,
                     cache=p.cache,
                     swap=self._swap(p.headroom.pool_id),
+                    commit_admissible=commit_admissible,
                 )
                 for p in self._pools()
             ),
@@ -555,7 +589,7 @@ class BallastService:
                     name=name,
                     label=each.label,
                     help=each.help,
-                    unit=each.unit,
+                    unit=cast(Literal["percent", "seconds", "count"], each.unit),
                     value=now[name],
                     source=book.source(name),
                     fallback=then[name],
@@ -571,6 +605,33 @@ class BallastService:
     def change_auto_settings(self, change: AutoSettingsChange) -> AutoSettingsResponse:
         self.runtime.change_auto_settings(change)
         return self.auto_settings()
+
+    def advanced_settings(self) -> AdvancedSettingsResponse:
+        """The settings of ``[advanced]``, where each comes from and what it may be."""
+        book = self.runtime.advanced_settings
+        now, then = book.current.model_dump(), book.configured.model_dump()
+        return AdvancedSettingsResponse(
+            settings=tuple(
+                AdvancedSettingView(
+                    name=name,
+                    label=each.label,
+                    help=each.help,
+                    unit=cast(Literal["switch", "bytes"], each.unit),
+                    value=now[name],
+                    source=book.source(name),
+                    fallback=then[name],
+                    default=_flag_or_count(each.default),
+                    minimum=_flag_or_count(each.low),
+                    maximum=_flag_or_count(each.high),
+                )
+                for name, each in ADVANCED_SETTINGS.items()
+            ),
+            problem=book.problem,
+        )
+
+    def change_advanced_settings(self, change: AdvancedSettingsChange) -> AdvancedSettingsResponse:
+        self.runtime.change_advanced_settings(change)
+        return self.advanced_settings()
 
     def optimise_plan(self) -> OptimisePlanResponse:
         """Which idle workloads could be stopped, and what that frees."""

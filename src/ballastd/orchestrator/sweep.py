@@ -14,6 +14,7 @@ from typing import Protocol, runtime_checkable
 
 from ballastd.errors import ProbeError, ScopeGone
 from ballastd.lease import ProcessIdentity
+from ballastd.ledger import CommitReading
 from ballastd.orchestrator.attribution import (
     AttributedHold,
     group_of,
@@ -117,6 +118,8 @@ class SweepReading:
     file_pages_in_usage: bool = False
     """``usage`` may include file pages that are available as well (macOS: ``ps`` cannot tell
     them apart), so it may not pay for what a workload that is loading still owes."""
+    commit: CommitReading | None = None
+    """The system's commit limit (Windows only), the lower of the two readings."""
 
 
 @runtime_checkable
@@ -136,6 +139,20 @@ class SweepSource(Protocol):
         a sweep: if it cannot be measured it is left out of ``held``.
         """
         ...
+
+
+def _commit_reading(before: MemInfo | None, after: MemInfo | None) -> CommitReading | None:
+    if (
+        before is None
+        or after is None
+        or before.commit_limit is None
+        or before.commit_available is None
+        or after.commit_limit is None
+        or after.commit_available is None
+    ):
+        return None
+    limit = min(before.commit_limit, after.commit_limit)
+    return CommitReading(limit, min(before.commit_available, after.commit_available, limit))
 
 
 def _owner(group: str, scopes: Mapping[str, str]) -> str | None:
@@ -204,6 +221,8 @@ class ProbeSweepSource:
       could credit one page twice, so only the largest target is measured.
     * With ``trees`` (macOS), a process target is measured together with its descendants,
       by a probe that keeps targets and workloads apart itself. This replaces the rule above.
+    * With ``commit_limited`` (Windows), the host's memory is read also without a host pool,
+      as VRAM costs commit too.
     """
 
     def __init__(
@@ -222,6 +241,7 @@ class ProbeSweepSource:
         targets_share_pages: bool = False,
         trees: TreeProbe | None = None,
         swap: SwapProbe | None = None,
+        commit_limited: bool = False,
     ) -> None:
         self._topology = topology
         self._meminfo = meminfo
@@ -236,6 +256,7 @@ class ProbeSweepSource:
         self._targets_share_pages = targets_share_pages
         self._trees = trees
         self._swap = swap
+        self._commit_limited = commit_limited
         # Device usage is reported in one domain of its pool; the engine maps it
         # onto whichever domain of that physical pool the workload is charged in.
         self._device_domain: dict[PoolId, DomainId] = {}
@@ -307,6 +328,7 @@ class ProbeSweepSource:
             cache,
             self._swap_reading(meminfo_after),
             file_pages_in_usage=self._targets_share_pages,
+            commit=_commit_reading(meminfo, meminfo_after),
         )
 
     def _swap_reading(self, meminfo: MemInfo | None) -> SwapReading | None:
@@ -326,7 +348,8 @@ class ProbeSweepSource:
         """What every pool has available now, the GPU behind each VRAM pool, and the
         figures of the host."""
         gpus = self._gpus.read_gpu_memory() if self._gpus is not None else ()
-        meminfo = None if self._host_pool is None else self._meminfo.read_meminfo()
+        needed = self._host_pool is not None or self._commit_limited
+        meminfo = self._meminfo.read_meminfo() if needed else None
         host = 0 if meminfo is None else meminfo.mem_available
         available: dict[PoolId, int] = {}
         devices: dict[PoolId, GpuMemory] = {}

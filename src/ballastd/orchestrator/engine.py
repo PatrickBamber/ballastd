@@ -125,7 +125,7 @@ from ballastd.lease import (
     is_expired,
     resolve_timer,
 )
-from ballastd.ledger import ChargeLedger, LedgerEntry, PoolHeadroom, ProbeSweep
+from ballastd.ledger import ChargeLedger, CommitGuard, LedgerEntry, PoolHeadroom, ProbeSweep
 from ballastd.lifecycle import LAUNCHED_STATES, WorkloadState
 from ballastd.metrics import VLLM_DEFAULT_SHARE, is_vllm_command, vllm_memory_share
 from ballastd.orchestrator.attribution import (
@@ -850,6 +850,7 @@ class Orchestrator:
                     dict(reading.available),
                     usage,
                     dict(reading.held),
+                    reading.commit,
                 )
                 self._ledger.apply_sweep(sweep)
             except (InvalidSweep, StaleObservation, TypeError, ValueError) as exc:
@@ -1034,6 +1035,11 @@ class Orchestrator:
     def _relief_pending(self, wid: str, plan: EvictionPlan) -> bool:
         """Will capacity in a short pool change without us? (start/stop in flight)."""
         short = {p.pool_id for p in plan.pools if not p.satisfied}
+        commit_short = plan.commit is not None and not plan.commit.satisfied
+        if plan.commit is not None and commit_short:
+            found = self._ledger.commit_headroom()
+            if found is not None and plan.commit.required > found.limit:
+                return False
         for entry in self._ledger.entries():
             if entry.workload_id == wid or entry.state not in (
                 _S.RESERVED,
@@ -1041,7 +1047,7 @@ class Orchestrator:
                 _S.STOPPING,
             ):
                 continue
-            if self._ledger.pools_of(entry.workload_id) & short:
+            if commit_short or self._ledger.pools_of(entry.workload_id) & short:
                 return True
         return False
 
@@ -1209,7 +1215,7 @@ class Orchestrator:
         self._ledger.check_reservation(rid, pool, nbytes)  # never-satisfiable sizes fail fast
         claim: Claim | None = None
         if cgroup is not None or pid is not None:
-            claim = await self._resolve_target(cgroup=cgroup, pid=pid, boot_id=boot_id)
+            claim = await self._resolve_target(pool, cgroup=cgroup, pid=pid, boot_id=boot_id)
         await self._check_admission()
         if rid in self._reserving:
             raise ReservationInvalid(f"reservation {rid} is already being admitted")
@@ -1293,7 +1299,7 @@ class Orchestrator:
                 shortage = Shortage(
                     pool=pool,
                     requested_bytes=nbytes,
-                    admissible_bytes=self._ledger.pool_headroom(pool).admissible,
+                    admissible_bytes=self._admissible(pool),
                     waited_s=round(loop.time() - began, 3) if wait_s else 0.0,
                     retry_after_s=RESERVE_RETRY_AFTER_S,
                 )
@@ -1301,6 +1307,19 @@ class Orchestrator:
             if loop.time() >= deadline:
                 raise AdmissionTimeout(f"{rid}: reservation still blocked: {plan.describe()}")
             await self._wait_change(self.config.poll_interval_s)
+
+    def _admissible(self, pool: str) -> int | None:
+        """The largest reservation of ``pool`` that fits without an eviction."""
+        found = self._ledger.pool_headroom(pool).admissible
+        commit = self._ledger.commit_headroom()
+        if found is None or commit is None or not commit.enforced:
+            return found
+        return min(found, commit.admissible)
+
+    def set_commit_guard(self, guard: CommitGuard) -> None:
+        """In force at once: whoever waits for room looks again."""
+        self._ledger.set_commit_guard(guard)
+        self._notify()
 
     async def _wait_for_room(self, rid: str, pool: str, nbytes: int, timeout_s: float) -> None:
         """Until the ledger has room, admission closes, or the time is up.
@@ -1394,7 +1413,7 @@ class Orchestrator:
         self._notify()
 
     async def _resolve_target(
-        self, *, cgroup: str | None, pid: int | None, boot_id: str | None
+        self, pool_id: PoolId, *, cgroup: str | None, pid: int | None, boot_id: str | None
     ) -> Claim:
         """Verify a client's cgroup or PID and see which cgroup it belongs to.
 
@@ -1413,7 +1432,7 @@ class Orchestrator:
             target = await asyncio.to_thread(attributor.resolve_pid, pid)
         else:
             raise ReservationInvalid("name either a cgroup or a pid")
-        claim = Claim(target, await asyncio.to_thread(attributor.group_of, target))
+        claim = Claim(target, await asyncio.to_thread(attributor.group_of, target), pool_id)
         processes = {
             r.reservation_id: r.target
             for r in self._store.list_reservations()
@@ -1438,6 +1457,7 @@ class Orchestrator:
                 r.target.cgroup_path
                 if isinstance(r.target, CgroupTarget)
                 else self._pid_groups.get(r.reservation_id),
+                r.pool_id,
             )
             for r in self._store.list_reservations()
             if r.target is not None and r.reservation_id != rid
@@ -1464,7 +1484,9 @@ class Orchestrator:
         next sweep on the reservation owes ``max(0, bytes - usage)``.
         """
         self._require_consistent()
-        claim = await self._resolve_target(cgroup=cgroup, pid=pid, boot_id=boot_id)
+        reservation = self._store.get_reservation(rid)
+        pool = "" if reservation is None else reservation.pool_id
+        claim = await self._resolve_target(pool, cgroup=cgroup, pid=pid, boot_id=boot_id)
         self._check_claim(rid, claim)  # no await from here to the commit
         updated = self._commit(
             "attribute reservation",
@@ -1661,7 +1683,8 @@ class Orchestrator:
                 raise AdmissionTimeout(f"startup gate still closed: {GateClosed(decision)}")
             await self._wait_change(self.config.poll_interval_s)
             recheck_guard = self._guard is not None
-            if decision.blocking:
+            commit_short = decision.commit is not None and not decision.commit.ok
+            if decision.blocking or commit_short:
                 await self.sweep()
 
     def _begin_start(self, wid: str) -> None:
