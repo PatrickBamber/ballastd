@@ -408,21 +408,28 @@ def _above(processes: Mapping[int, tuple[int, int]], pid: int) -> Iterator[int]:
 def targets(processes: Mapping[int, tuple[int, int]], runner: int, command: int) -> set[int]:
     """Which processes to end: the command and what it started, but not ``bcoord run`` and ``ballast
     reserve`` around it. They end by themselves then, and give the memory back. Before the
-    command has begun it is ``bcoord run`` itself."""
+    command has begun it is ``bcoord run`` itself, and after the command has ended nobody: what is
+    around it gives the memory back. One list of processes decides all of that."""
     members = {
         pid
         for pid, (_, session) in processes.items()
         if runner in {pid, session} or runner in _above(processes, pid)
     }
-    if command not in members:
+    if not command:
         return {runner} & members
+    if command not in members:
+        return set()
     return members - set(_above(processes, command))
 
 
-def _signal(chosen: set[int], number: signal.Signals) -> None:
+def _signal(chosen: set[int], number: signal.Signals) -> set[int]:
+    """Those that were still there to get it."""
+    reached = set()
     for pid in chosen:
         with suppress(ProcessLookupError, PermissionError):
             os.kill(pid, number)
+            reached.add(pid)
+    return reached
 
 
 def _left_of(record: Record) -> set[int]:
@@ -454,5 +461,4 @@ def end(runner: int, command: int, number: signal.Signals, *, spare: bool = True
     chosen = targets(processes, runner, command if spare else 0)
     if not spare:
         chosen |= {pid for pid, (_, session) in processes.items() if session == runner}
-    _signal(chosen, number)
-    return chosen
+    return _signal(chosen, number)
