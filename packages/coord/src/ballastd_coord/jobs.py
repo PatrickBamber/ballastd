@@ -451,8 +451,12 @@ def _has_job(pid: int, job_id: str) -> bool:
 
 
 def members(runner: int) -> set[int]:
-    """Who is still in the session of a job."""
-    return {pid for pid, (_, session) in _processes().items() if session == runner}
+    """Who is still in the session of a job. A process that starts another one and ends while they
+    are listed can hide it, so nobody is left only if a second list says so too."""
+    for _ in range(2):
+        if found := {pid for pid, (_, session) in _processes().items() if session == runner}:
+            return found
+    return set()
 
 
 def end(runner: int, command: int, number: signal.Signals, *, spare: bool = True) -> set[int]:

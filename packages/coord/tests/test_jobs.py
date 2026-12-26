@@ -382,8 +382,9 @@ def test_what_a_command_leaves_running_ends_with_the_job(home: Home, tmp_path: P
     os.kill(left, signal.SIGKILL)
 
 
+@pytest.mark.parametrize("moment", ["signal", "list"])
 def test_a_leftover_that_starts_another_one_as_it_ends_leaves_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
 ) -> None:
     child = tmp_path / "child"
     script = f'trap "" TERM; read go; sleep 60 & echo $! > "{child}"'
@@ -402,17 +403,29 @@ def test_a_leftover_that_starts_another_one_as_it_ends_leaves_nothing(
     (leftover,) = jobs.members(runner.pid)
     supervising = supervisor._Supervisor.__new__(supervisor._Supervisor)
     supervising._spec = {"grace_s": 0.3}
-    real = jobs._signal
+    real, listed, asked = jobs._signal, jobs._ps, []
 
-    def just_before(chosen: set[int], number: signal.Signals) -> set[int]:
+    def go() -> None:
         if not child.exists():
             assert runner.stdin
             runner.stdin.write(b"go\n")
             runner.stdin.close()
             until(lambda: gone(leftover))
+
+    def send(chosen: set[int], number: signal.Signals) -> set[int]:
+        if moment == "signal":
+            go()
+        asked.append(number)
         return real(chosen, number)
 
-    monkeypatch.setattr(jobs, "_signal", just_before)
+    def look(*arguments: str) -> str:
+        text = listed(*arguments)
+        if moment == "list" and asked:
+            go()
+        return text
+
+    monkeypatch.setattr(jobs, "_signal", send)
+    monkeypatch.setattr(jobs, "_ps", look)
     supervising._end_leftovers(runner.pid)
     assert gone(int(child.read_text()))
 
