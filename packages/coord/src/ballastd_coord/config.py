@@ -9,7 +9,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 __all__ = [
     "CLASSES",
@@ -211,7 +211,7 @@ _SECRET: Final = re.compile(
 
 def _jobs(data: Mapping[str, object]) -> JobSettings:
     places = {"output": "output_bytes", "shown": "shown_bytes"}
-    found: dict[str, object] = {
+    found: dict[str, Any] = {
         places.get(name, name): _checked(name, value)
         for name, value in _table(data, "jobs", frozenset(_JOBS)).items()
     }
@@ -222,7 +222,7 @@ def _jobs(data: Mapping[str, object]) -> JobSettings:
         if any(_SECRET.search(each) for each in names):
             raise ConfigError("[jobs] thread_env may not name a variable that can hold a secret")
         found["thread_env"] = names
-    return JobSettings(**found)  # type: ignore[arg-type]
+    return JobSettings(**found)
 
 
 def read(path: Path | None = None) -> str | None:
