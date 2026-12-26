@@ -344,13 +344,19 @@ other systems install
 [AppIndicator Support](https://extensions.gnome.org/extension/615/appindicator-support/).
 Without it the dashboard at `/ui` shows the same and more.
 
-To start it at every login, with the same `ballast`:
+**Without a terminal:** on a computer without `ballastd.toml` the icon is amber and its menu has
+**Set up this computer**. After you confirm, it does steps 2 and 3 for you: it writes the
+configuration for the memory it finds, makes the token file, and installs and starts the service.
+
+To find it in the menu of programs (Start menu, `~/Applications`, or the application menu), and
+to start it at every login, with the same `ballast`:
 
 ```sh
+ballast tray shortcut install    # or remove, status
 ballast tray autostart enable    # or disable, status
 ```
 
-The entry holds no address and no token. The tray finds both as `ballast status` does.
+Neither entry holds an address or a token. The tray finds both as `ballast status` does.
 
 ## 6. Change or remove it
 
@@ -360,10 +366,10 @@ The entry holds no address and no token. The tray finds both as `ballast status`
 - Upgrade: `uv tool upgrade ballastd` or `pipx upgrade ballastd` (one pinned to a tag: install again with `--force`), then `ballast service install` with the same options as
   the first time (only the token file is remembered). On Windows run `ballast service stop`
   first. That ends running workloads.
-- Remove, Linux and macOS: `ballast tray autostart disable`,
+- Remove, Linux and macOS: quit the tray, `ballast tray autostart disable`, `ballast tray shortcut remove`,
   `ballast service uninstall --drain`, `uv tool uninstall ballastd`, then delete
   `~/.config/ballastd`.
-- Remove, Windows: `ballast tray autostart disable`, `ballast drain --close`,
+- Remove, Windows: quit the tray, `ballast tray autostart disable`, `ballast tray shortcut remove`, `ballast drain --close`,
   `ballast service uninstall`, `uv tool uninstall ballastd`, then delete
   `%USERPROFILE%\.config\ballastd`.
 

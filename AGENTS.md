@@ -15,6 +15,7 @@ python3 scripts/fuzz_harness.py [--target config|cli|mcp|scheduler] [--seed N] [
 python3 scripts/check_hygiene.py     # tracked-file OSS hygiene scan
 python3 scripts/check_benchmarks.py  # docs/benchmarks: summaries only, no raw data or names; --data DIR --this-machine before a push
 python3 scripts/check_release_package.py   # build wheel + sdist, inspect, install in a clean venv; never uploads. --dist DIR checks built files, --tag TAG a release (RELEASING.md)
+python3 scripts/desktop_smoke.py [--wheel FILE]   # clean install with the extras, tray from its shortcut; --first-run only in CI
 scripts/mac_smoke.sh [--wheel FILE|--pypi [VERSION]] [--python PATH]   # installs into a temporary directory and checks it on a real Mac
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--env-file F]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
@@ -29,7 +30,7 @@ ballast optimise [--dry-run] [--yes]   # plan, ask, evict idle workloads
 ballast auto show|set NAME=VALUE…|reset NAME…|--all|mode off|balanced|aggressive   # Auto Optimise and its settings
 ballast advanced show|set NAME=VALUE…|reset NAME…|--all   # guard for the commit limit of Windows
 ballast demo [--port N]   # three linked made-up machines for recordings (docs/DEMO.md)
-ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
+ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status  ·  ballast tray shortcut install|remove|status   # needs ballastd[tray]
 ballast service install|start|stop|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd|taskscheduler] [--dry-run]
 ballast service install --create-tokens   # first makes ballastd.env with random tokens, unless it is there
 ballast link [--directory D] listen HOST PORT|invite [--address A]|pending|approve FP [--control]|revoke FP|list   # on the target
@@ -53,7 +54,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `api/` | FastAPI server, auth, runtime wiring, service layer, strict schemas |
-| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `environments.js` (tabs and overview), `map.js` (map and list of all machines, the panel of one), `suggestions.js` (suggested actions, only after a confirmation), `memory.js` (the bar of a pool and what is free now; a click on a part opens `partView` of `detail.js`), `owners.js` (names of holders), `starting.js` (time of a start), `advise.js` (the Optimise dialog, the Auto Optimise bar), `machines.js` (Settings: links, why one is offline), `pairing.js` (the dialogs of both sides), `signin.js`, `tour.js` (the introduction), `dom.js`, `style.css`, `memory.css`, `fleet.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
+| `api/webui.py`, `web/` | Built-in GUI at `/ui`: static `index.html`, `app.js` (state, actions), `visual.js` (cards, graph), `detail.js` (drawer of one workload), `charts.js` (icons, sparklines, rings), `environments.js` (tabs and overview), `map.js` (map and list of all machines, the panel of one), `suggestions.js` (suggested actions, only after a confirmation), `memory.js` (the bar of a pool and what is free now; a click on a part opens `partView` of `detail.js`), `owners.js` (names of holders), `starting.js` (time of a start), `advise.js` (the Optimise dialog, the Auto Optimise bar), `machines.js` (Settings: links, why one is offline), `pairing.js` (the dialogs of both sides), `signin.js`, `tour.js` (the introduction), `start.js` (the first steps, only without a workload), `advanced.js` (the commit limit), `dom.js`, `style.css`, `memory.css`, `fleet.css`, `setup.css` (no build step), read once at startup. `status-{green,amber,red}.png` are the tray's icons and the favicon: the mark, bolder for 16 px. The header and the About panel use the shapes `#mark` and `#wordmark` in `index.html`; the brand colour is `--brand` |
 | `links.py`, `link_store.py`, `link_scope.py` | `ballast link`: mTLS listener and client, invitations, grants and keys on disk, the list of operations a link may carry. Why: `docs/decisions/0008-linked-environments.md`; the way back, introductions, several routes: `docs/decisions/0010-two-way-links.md` |
 | `api/fleet.py` | `GET /fleet/suggestions`: reads this and the linked machines, suggests, never acts |
 | `orchestrator/advice.py` | Level of a pool (`roomy`, `low`, `settling`, `over`) and advice of `POST /optimise/plan` (pure, for people only) |
@@ -66,14 +67,14 @@ All must pass with zero warnings before committing. Verification runbook:
 | `orchestrator/evictions.py` | Which lease ended by an eviction and why, and the cooldown of its profile (pure, in memory only) |
 | `ownership.py`, `identify.py` | Who a reservation is for (`OwnerIdentity`: claims, never used in a decision), `[ownership]`, `<state_dir>/ownership.json`, `detect` (pure); how a client asks `GET /ownership` and finds it. GUI: `web/ownership.js`. Why: `docs/decisions/0013-owner-identity.md` |
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
-| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json` |
+| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json`. GUI: `web/advanced.js`. `tests/test_settings_parity.py` fails if a setting is not in the configuration, API, CLI, MCP and GUI alike |
 | `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile and launch configuration, over days (table `cache_use`, schema v8), for the `kv_cache` advice only |
 | `launchfingerprint.py` | `LaunchFingerprint`: which launches count as the same for what was measured of a server (pure). Of a proven vLLM command all but an allowlist of irrelevant options counts, of any other the whole launch |
 | `orchestrator/quickwatch.py`, `orchestrator/swapwatch.py` | Reads a busy vLLM server every 250 ms, for its peaks only; swap of the host and how fast it moves |
 | `probes/libnvml.py` | ctypes binding of `libnvidia-ml.so.1` and, on Windows, `nvml.dll`, loaded once and kept; without it `probes/nvml.py` asks `nvidia-smi` |
 | `failedoutput.py` | What a container printed before a failed start: `<state_dir>/failed-starts/<profile>.log`, private, never in a log or an answer |
 | `buildinfo.py` | Commit of an installation from git (PEP 610), for `GET /about` |
-| `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `local` this computer's own daemon, `app` control, `desktop` pystray + dialogs, `autostart` login entry. Stack: `docs/decisions/0001-tray-stack.md` |
+| `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `local` this computer's own daemon, `app` control, `desktop` pystray + dialogs, `autostart` login entry, `shortcut` entry in the menu of programs, `setup` first run without a configuration, `single` one tray per daemon, `alert` a reason without a terminal. Stack: `docs/decisions/0001-tray-stack.md` |
 | `demo.py`, `demo.toml`, `demo_machines.toml` | `ballast demo`: `fake` driver with made-up measurements (`DemoHost`), linked to two more daemons in the same process if the extra `links` is there; loopback, temporary state directory, no tokens or configuration; shows no path, user or host name |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |

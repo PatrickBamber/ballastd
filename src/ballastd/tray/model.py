@@ -167,6 +167,8 @@ class Local:
     requests: tuple[LinkRequest, ...] = ()
     dashboard: str | None = None
     """Only if the tray shows another daemon."""
+    new: bool = False
+    """Nothing is set up here yet, and the tray can do it."""
 
 
 @dataclass(frozen=True, slots=True)
