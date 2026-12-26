@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
 
-from ballastd.advancedsettings import AdvancedSettingsChange
+from ballastd.advancedsettings import SETTINGS, AdvancedSettingsChange
 from ballastd.api.schemas import (
     AcquireRequest,
     DrainRequest,
@@ -15,9 +15,12 @@ from ballastd.api.schemas import (
     ReservationReleaseArgs,
     ReservationRenewArgs,
     ReserveRequest,
+    TuneApplyRequest,
+    TunePlanRequest,
 )
 from ballastd.api.service import BallastService
 from ballastd.autosettings import AutoSettingsChange
+from ballastd.bench import GRACE_S as BENCH_GRACE_S
 from ballastd.client import (
     ApiError,
     BallastClient,
@@ -98,6 +101,15 @@ class LocalBackend:
 
     async def change_advanced_settings(self, change: AdvancedSettingsChange) -> JsonObject:
         return self._service().change_advanced_settings(change).model_dump(mode="json")
+
+    async def bench(self) -> JsonObject:
+        return (await self._service().bench()).model_dump(mode="json")
+
+    async def tune_plan(self, request: TunePlanRequest) -> JsonObject:
+        return (await self._service().tune_plan(request)).model_dump(mode="json")
+
+    async def tune_apply(self, request: TuneApplyRequest) -> JsonObject:
+        return (await self._service().tune_apply(request)).model_dump(mode="json")
 
 
 class RemoteBackend:
@@ -214,3 +226,15 @@ class RemoteBackend:
     async def change_advanced_settings(self, change: AdvancedSettingsChange) -> JsonObject:
         body = change.model_dump(exclude_unset=True)
         return await self._call("POST", "/settings/advanced", body)
+
+    async def bench(self) -> JsonObject:
+        """``POST /bench``, waiting for the longest time limit that can be set."""
+        longest = float(SETTINGS["bench_time_limit_s"].high) + BENCH_GRACE_S
+        timeout = max(self._client.timeout, longest)
+        return await self._call("POST", "/bench", {}, timeout=timeout)
+
+    async def tune_plan(self, request: TunePlanRequest) -> JsonObject:
+        return await self._call("POST", "/tune/plan", request.model_dump(exclude_none=True))
+
+    async def tune_apply(self, request: TuneApplyRequest) -> JsonObject:
+        return await self._call("POST", "/tune/apply", request.model_dump())

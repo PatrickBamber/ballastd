@@ -103,8 +103,9 @@ class DaemonOptions(StrictModel):
     ``"auto"``: ``<own delegated cgroup>/workloads``, resolved when the daemon
     starts (see :mod:`ballastd.delegation`); requires a ``Delegate=yes`` unit.
     Ignored on macOS, which has no cgroups."""
-    sweep_interval_s: PositiveSeconds = 2.0
-    """Background probe sweep period (feeds ``/ready`` and headroom)."""
+    sweep_interval_s: Annotated[PositiveSeconds, Field(le=3600)] = 2.0
+    """Background probe sweep period (feeds ``/ready`` and headroom). Can be changed while the
+    daemon runs: it is also the setting ``sweep_interval_s`` of ``[advanced]``."""
     reap_interval_s: PositiveSeconds = 5.0
     """Idle/TTL/orphan reaper period."""
     admission_timeout_s: PositiveSeconds = 120.0
@@ -151,6 +152,20 @@ class DaemonConfig(StrictModel):
     workloads: Annotated[tuple[WorkloadSpec, ...], BeforeValidator(require_sequence)] = ()
     policies: FrozenMap[Identifier, WorkloadPolicyConfig] = Field(default_factory=dict)
     """Eviction policy per workload name."""
+
+    def advanced_settings(self) -> AdvancedSettings:
+        """``[advanced]``, with the sweep interval of ``[daemon]`` if that names it."""
+        if "sweep_interval_s" not in self.daemon.model_fields_set:
+            return self.advanced
+        interval = self.daemon.sweep_interval_s
+        return self.advanced.model_copy(update={"sweep_interval_s": interval})
+
+    @model_validator(mode="after")
+    def _one_sweep_interval(self) -> Self:
+        name = "sweep_interval_s"
+        if name in self.daemon.model_fields_set and name in self.advanced.model_fields_set:
+            raise ValueError(f"{name} is in both [daemon] and [advanced]: keep one of them")
+        return self
 
     @model_validator(mode="after")
     def _workloads_fit_topology(self) -> Self:

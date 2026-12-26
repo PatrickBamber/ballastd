@@ -22,8 +22,11 @@ while you use them, and release it afterwards.
 | Change that | `set_auto_optimise_settings`, only when the user asks for it |
 | See how an owner is found | `get_ownership_settings` |
 | Change that | `set_ownership_settings`, only when the user asks for it |
-| See the guard for the commit limit (Windows) | `get_advanced_settings` |
+| See the advanced settings (sweep interval, commit limit of Windows, benchmarks) | `get_advanced_settings` |
 | Change that | `set_advanced_settings`, only when the user asks for it |
+| Measure how fast ballastd is here | `run_benchmark`, only when the user asks for it |
+| Propose settings from that | `plan_tuning`, then show the plan |
+| Apply the plan | `apply_tuning`, only when the user agreed to it |
 | Tear everything down | `drain`, only when the user asks for it |
 
 Choose one `owner` per task, such as `claude-render-42`, and use it in every
@@ -141,6 +144,25 @@ run `echo "$T3CODE_THREAD_ID"` in the shell and add it as `identity`. Never put 
 
 ```json
 {"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "claude-task-1", "ttl_s": 900, "evict": false, "identity": {"thread_id": "0123abcd-thread"}}}
+```
+
+## Benchmark and tuning
+
+Only when the user asks. `run_benchmark` measures ballastd on its machine, not models: it touches no workload, takes up to
+`bench_time_limit_s` and keeps the result there. `plan_tuning` changes nothing; leave out `run_id` for the newest result. Show
+the plan to the user, and call `apply_tuning` with its `run_id` and `plan_id` only when they agree. It applies to everybody on
+that machine and stays after a restart; `advice` is for a person, in `ballastd.toml`.
+
+```json
+{"tool": "run_benchmark", "arguments": {}}
+```
+
+```json
+{"tool": "plan_tuning", "arguments": {"run_id": "bench-20261226T120000Z-0123abcd"}}
+```
+
+```json
+{"tool": "apply_tuning", "arguments": {"run_id": "bench-20261226T120000Z-0123abcd", "plan_id": "tune-0123456789abcdef"}}
 ```
 
 ## Drain safely

@@ -38,13 +38,25 @@ FILE_NAME: Final = "auto-optimise.json"
 
 ActiveMode = Literal["balanced", "aggressive"]
 Source = Literal["saved", "config", "default"]
-Unit = Literal["percent", "seconds", "count", "switch", "bytes"]
-Value = int | float
+Unit = Literal["percent", "seconds", "count", "switch", "bytes", "folder"]
+Value = int | float | str
 
 
 def _shown(value: Value) -> str:
     """An integer in full, as one from a file can be too large for a float."""
     return f"{value:g}" if isinstance(value, float) else str(value)
+
+
+def _folder(value: object) -> str:
+    """An absolute path on this machine, one in the user's home (``~/x``), or ``""`` for the
+    default. A network path is refused: opening one sends the user's credentials to its host."""
+    allowed = 'has to be the full path of a folder on this machine, or "" for the default'
+    if not isinstance(value, str) or len(value) > 1024 or not value.isprintable():
+        raise ValueError(allowed)
+    start = value[:2].replace("\\", "/")
+    if value and start != "~/" and (start == "//" or not Path(value).is_absolute()):
+        raise ValueError(allowed)
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,11 +68,14 @@ class Setting:
     help: str
     unit: Unit
     default: Value
-    low: Value
-    high: Value
+    low: int | float = 0
+    high: int | float = 0
+    """Not used for a switch or a folder."""
 
     def check(self, value: object) -> Value:
         """The value, or a :class:`ValueError` that says what is allowed."""
+        if self.unit == "folder":
+            return _folder(value)
         if self.unit == "switch":
             if not isinstance(value, bool):
                 raise ValueError("has to be true or false")

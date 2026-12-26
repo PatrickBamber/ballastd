@@ -169,6 +169,9 @@ also computes the results again from the private data and fails if they differ, 
 quotes a decimal figure that the data does not contain. It can't tell whether a whole number is
 right, or whether a figure stands next to the right words: that takes a reader.
 
+`ballast bench` is not part of these suites. It is what a user runs on their own machine to see what ballastd costs there, and it
+shares the percentile and the timed requests with the harness. Its raw data is private too, and refused inside this repository.
+
 ## Running it
 
 ```sh

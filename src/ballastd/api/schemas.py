@@ -24,6 +24,8 @@ from pydantic import (
 from pydantic.types import Strict
 
 from ballastd.autosettings import AutoSettings, Source
+from ballastd.bench.result import RunId
+from ballastd.bench.tune import Advice, Change
 from ballastd.lease import BootId, CgroupPath, Pid, StartTimeTicks, TimerRequest
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
@@ -99,6 +101,9 @@ __all__ = [
     "ReserveResponse",
     "StatusResponse",
     "StopRequest",
+    "TuneApplyRequest",
+    "TuneApplyResponse",
+    "TunePlanRequest",
     "WorkloadActivityView",
     "WorkloadSummary",
 ]
@@ -314,20 +319,24 @@ class AutoSettingsResponse(StrictModel):
     """Why saved changes were left out at the start."""
 
 
+AdvancedValue = StrictBool | StrictInt | StrictFloat | StrictStr
+
+
 class AdvancedSettingView(StrictModel):
     """One setting of ``[advanced]``, with all that a form needs."""
 
     name: StrictStr
     label: StrictStr
     help: StrictStr
-    unit: Literal["switch", "bytes"]
-    value: StrictBool | StrictInt
+    unit: Literal["percent", "seconds", "count", "switch", "bytes", "folder"]
+    value: AdvancedValue
     source: Literal["saved", "config", "default"]
-    fallback: StrictBool | StrictInt
+    fallback: AdvancedValue
     """The value after a reset: that of the configuration file, or the default."""
-    default: StrictBool | StrictInt
-    minimum: StrictBool | StrictInt
-    maximum: StrictBool | StrictInt
+    default: AdvancedValue
+    minimum: AdvancedValue | None
+    """``None`` for a folder, which has no range."""
+    maximum: AdvancedValue | None
 
 
 class AdvancedSettingsResponse(StrictModel):
@@ -365,6 +374,29 @@ class OptimiseApplyRequest(StrictModel):
     """Body of ``POST /optimise/apply``: a plan that the caller has seen and approves."""
 
     plan_id: Identifier
+
+
+class TunePlanRequest(StrictModel):
+    """Body of ``POST /tune/plan``."""
+
+    run_id: RunId | None = Field(
+        default=None, description="Which benchmark to use. Omit for the newest one."
+    )
+
+
+class TuneApplyRequest(StrictModel):
+    """Body of ``POST /tune/apply``: a plan that the caller has seen and approves."""
+
+    run_id: RunId = Field(description="`run_id` of the plan that the user saw.")
+    plan_id: Annotated[str, StringConstraints(pattern=r"^tune-[0-9a-f]{16}$")] = Field(
+        description="`plan_id` of that plan. Refused if the plan is another one by now."
+    )
+
+
+class TuneApplyResponse(StrictModel):
+    applied: tuple[Change, ...]
+    advice: tuple[Advice, ...]
+    """What only a person can change, in ``ballastd.toml``."""
 
 
 class DrainRequest(StrictModel):
