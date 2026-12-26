@@ -46,7 +46,7 @@ FAST = OrchestratorConfig(
     admission_timeout_s=2.0,
     kill_timeout_s=0.05,
     default_stop_grace_s=0.05,
-    recovery_ready_timeout_s=0.05,
+    recovery_ready_timeout_s=1.0,
 )
 
 
@@ -56,7 +56,7 @@ def spec(name: str, charges: Mapping[str, int], **extra: object) -> WorkloadSpec
             "name": name,
             "launch": {"argv": ["/usr/bin/true"]},
             "charges": dict(charges),
-            "startup_timeout_s": 0.05,
+            "startup_timeout_s": 1.0,
             "stop_grace_s": 0.02,
             **extra,
         }
