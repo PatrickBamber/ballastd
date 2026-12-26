@@ -73,6 +73,19 @@ def test_one_that_somebody_else_made_is_left_alone(kind: str, tmp_path: Path) ->
 
 
 @windows_only
+def test_an_icon_that_somebody_else_made_is_left_alone(tmp_path: Path) -> None:
+    entry = made("start", tmp_path)
+    icon = tmp_path / "local/ballastd.ico"
+    icon.parent.mkdir()
+    icon.write_bytes(b"mine")
+    assert not entry.disable()
+    with pytest.raises(ServiceError, match="was not made by ballast"):
+        entry.enable(COMMAND)
+    assert files_in(tmp_path) == [icon]
+    assert icon.read_bytes() == b"mine"
+
+
+@windows_only
 def test_a_windows_shortcut_works_from_a_folder_in_any_script(tmp_path: Path) -> None:
     entry = StartMenu(tmp_path / "Программы ü/ballastd.lnk", tmp_path / "图标/ballastd.ico")
     entry.enable((sys.executable, "-m", "ballastd", "tray"))

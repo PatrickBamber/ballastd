@@ -5,11 +5,13 @@ from __future__ import annotations
 import subprocess
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
+from ballastd import service
 from ballastd.cli import EXIT_INVALID, main
 from ballastd.tray import alert as alert_module
 from ballastd.tray import desktop as desktop_module
@@ -21,6 +23,16 @@ from ballastd.tray.single import AlreadyRunning, only_one
 from ballastd.tray.view import SetUpLocal, StartLocal
 from tests.test_tray import FakeDesktop, FakeSession, finish
 from tests.test_tray_local import FakeLocal, actions, menu
+
+
+@pytest.fixture(autouse=True)
+def unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The service of this user would be here, whatever this computer has."""
+    paths = service.service_paths(service.resolve_platform("auto"), "user")
+    place = replace(paths, unit=tmp_path / "service/unit")
+    monkeypatch.setattr(service, "service_paths", lambda *_: place)
+    return place.unit
+
 
 NEW = Local(running=False, startable=False, new=True)
 
@@ -59,6 +71,22 @@ def test_it_is_new_only_without_a_configuration_and_another_address(tmp_path: Pa
     assert find_new(tmp_path, {}) is None
 
 
+def test_a_service_with_another_configuration_is_never_replaced(tmp_path: Path, unit: Path) -> None:
+    ran: list[Sequence[str]] = []
+
+    def run(arguments: Sequence[str]) -> bool:
+        ran.append(arguments)
+        return True
+
+    computer = NewComputer(tmp_path / "ballastd.toml", run)
+    unit.parent.mkdir()
+    unit.write_text("mine", "utf-8")
+    assert find_new(tmp_path, {}) is None
+    with pytest.raises(ActionFailed, match="already"):
+        computer.start()
+    assert ran == []
+
+
 def test_the_set_up_runs_two_commands_and_stops_at_the_first_failure(tmp_path: Path) -> None:
     config = tmp_path / "ballastd.toml"
     for good, wanted in ((2, None), (1, "did not start"), (0, "could not be read")):
@@ -88,12 +116,14 @@ def test_the_commands_of_the_set_up_are_known_to_the_command_line(tmp_path: Path
     assert "No such option" not in CliRunner().invoke(main, install).output
 
 
-def test_the_lock_is_one_for_each_daemon_and_leaves_nothing(tmp_path: Path) -> None:
+def test_the_lock_is_one_for_each_daemon_and_the_file_stays(tmp_path: Path) -> None:
     with only_one(tmp_path, ""), only_one(tmp_path, "http://other"):
         with pytest.raises(AlreadyRunning), only_one(tmp_path, ""):
             pass
         assert len(list(tmp_path.iterdir())) == 2
-    assert list(tmp_path.iterdir()) == []
+    with only_one(tmp_path, ""):
+        pass
+    assert len(list(tmp_path.iterdir())) == 2
 
 
 def test_a_lock_of_another_process_counts_and_ends_with_it(tmp_path: Path) -> None:

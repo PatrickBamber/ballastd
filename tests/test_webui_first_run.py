@@ -100,10 +100,12 @@ def test_a_value_that_is_not_allowed_cannot_be_saved(tmp_path: Path, value: str)
 
 
 @with_node
-def test_an_odd_number_of_bytes_is_no_change_by_itself(tmp_path: Path) -> None:
-    given = settings(commit_floor_bytes=GIB + 1)
-    result = opened(tmp_path, ["adjust", ["commit_floor_bytes", "1"]], advanced=given)
-    assert "Not saved" not in text(result["seen"][-1]["areas"][AREA])
+def test_every_number_of_bytes_can_be_changed_to_a_near_one(tmp_path: Path) -> None:
+    steps = (["adjust", ["commit_floor_bytes", "0"]], ["adjusted", "save"])
+    given, reply = settings(commit_floor_bytes=1), [[200, settings(commit_floor_bytes=0)]]
+    result = opened(tmp_path, *steps, advanced=given, replies=reply)
+    assert "Not saved" not in text(result["seen"][1]["areas"][AREA])
+    assert [call["body"] for call in result["calls"]] == [{"commit_floor_bytes": 0}]
 
 
 @with_node

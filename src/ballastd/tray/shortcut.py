@@ -245,13 +245,23 @@ class StartMenu:
             not self.path.exists() or MARKER.encode("utf-16-le") in self.path.read_bytes()
         )
 
+    def _icon_is_ours(self) -> bool:
+        """The mark is behind the pictures, where readers of icons do not look."""
+        return not self._picture.is_symlink() and (
+            not self._picture.exists() or self._picture.read_bytes().endswith(MARKER.encode())
+        )
+
     def _check_ours(self) -> None:
         if not self.is_ours():
             raise ServiceError(f"{self.path} was not made by ballast; left alone", invalid=True)
 
     def enable(self, command: Sequence[str]) -> None:
         self._check_ours()
+        if not self._icon_is_ours():
+            raise ServiceError(f"{self._picture} was not made by ballast; left alone", invalid=True)
         _write_icon(self._picture, "ICO")
+        with self._picture.open("ab") as file:
+            file.write(MARKER.encode())
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with _ShellLink() as link:
             link.save(self.path, command, self._picture)
@@ -260,7 +270,8 @@ class StartMenu:
         self._check_ours()
         existed = self.path.exists()
         self.path.unlink(missing_ok=True)
-        self._picture.unlink(missing_ok=True)
+        if self._icon_is_ours():
+            self._picture.unlink(missing_ok=True)
         return existed
 
     def program(self) -> str | None:
