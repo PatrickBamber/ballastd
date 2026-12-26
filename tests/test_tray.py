@@ -378,8 +378,15 @@ def daemon(tmp_path: Path, requests_seen: Seen) -> Iterator[str]:
             thread.join(10)
 
 
-def session_for(url: str, token: str | None = MUTATE) -> Session:
-    return connect(url=url, uds=None, token=token, timeout=10, warn=lambda _: None)
+def session_for(url: str, token: str | None = MUTATE, *, timeout: float = 10) -> Session:
+    return connect(
+        url=url,
+        uds=None,
+        token=token,
+        timeout=timeout,
+        warn=lambda _: None,
+        read_timeout=timeout,
+    )
 
 
 def lease(url: str, name: str = "small", owner: str = "agent") -> None:
@@ -722,7 +729,7 @@ def test_a_foreign_server_is_offline_and_no_action_succeeds_there(code: int, bod
 def test_a_daemon_that_is_down(action: Stop | Evict | Drain) -> None:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        session = session_for(f"http://127.0.0.1:{sock.getsockname()[1]}")
+        session = session_for(f"http://127.0.0.1:{sock.getsockname()[1]}", timeout=0.5)
         assert session.snapshot() == Snapshot.offline(Offline("ballastd is not reachable"))
         with pytest.raises(ActionFailed, match="did not answer"):
             session.perform(action)

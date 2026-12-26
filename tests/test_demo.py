@@ -130,10 +130,38 @@ def private_words(tmp_path: Path) -> list[str]:
     return [word for word in words if len(word) > 2]
 
 
+def end(
+    tmp_path: Path,
+    running: tuple[str, subprocess.Popen[str]],
+    ending: signal.Signals,
+    seen: str = "",
+) -> None:
+    """Stop the demo; neither its output nor what was ``seen`` of it may show anything private."""
+    url, process = running
+    process.send_signal(ending)
+    out, err = process.communicate(timeout=30)
+    assert f"{url}/ui" in out
+    assert f"ballast tray --url {url}" in out
+    seen += out + err
+    assert [word for word in private_words(tmp_path) if word in seen] == []
+    assert BOGUS not in seen
+    assert "Traceback" not in err
+    assert list(tmp_path.glob("ballastd-demo-*")) == []
+
+
 @posix_only
 @pytest.mark.parametrize("ending", [signal.SIGINT, signal.SIGTERM], ids=["int", "term"])
-def test_a_demo_runs_and_leaves_nothing_behind(
+def test_a_signal_ends_a_demo_and_leaves_nothing_behind(
     tmp_path: Path, running: tuple[str, subprocess.Popen[str]], ending: signal.Signals
+) -> None:
+    assert list(tmp_path.glob("ballastd-demo-*/state"))
+    end(tmp_path, running, ending)
+    assert running[1].returncode == 0
+
+
+@posix_only
+def test_a_demo_runs_and_leaves_nothing_behind(
+    tmp_path: Path, running: tuple[str, subprocess.Popen[str]]
 ) -> None:
     url, process = running
     assert list(tmp_path.glob("ballastd-demo-*/state"))
@@ -188,15 +216,7 @@ def test_a_demo_runs_and_leaves_nothing_behind(
     for path in ("/status", "/profiles", "/ready", "/ui", "/environments", "/fleet/suggestions"):
         with urlopen(url + path, timeout=10) as reply:  # noqa: S310
             seen += reply.read().decode()
-    process.send_signal(ending)
-    out, err = process.communicate(timeout=30)
-    assert f"{url}/ui" in out
-    assert f"ballast tray --url {url}" in out
-    seen += out + err
-    assert [word for word in private_words(tmp_path) if word in seen] == []
-    assert BOGUS not in seen
-    assert "Traceback" not in err
-    assert list(tmp_path.glob("ballastd-demo-*")) == []
+    end(tmp_path, running, signal.SIGINT, seen)
 
 
 def test_a_taken_port_is_refused_without_a_traceback(tmp_path: Path) -> None:

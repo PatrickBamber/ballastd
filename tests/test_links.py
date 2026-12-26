@@ -464,7 +464,10 @@ def test_refuses_unprotected_files(tmp_path: Path) -> None:
         target.store.key(target.fingerprint)
 
 
-def test_connect_says_that_nothing_answered(tmp_path: Path) -> None:
+def test_connect_says_that_nothing_answered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ballastd.links._CONNECT_S", 0.5)
     with socket.socket() as free:
         free.bind(("127.0.0.1", 0))
         port = str(free.getsockname()[1])
