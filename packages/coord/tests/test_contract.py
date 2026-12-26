@@ -533,7 +533,7 @@ def test_mcp_waits_beyond_the_limit_answer_at_once_and_never_block_a_cancel(
     "arguments",
     [
         pytest.param({"command": ["true"], "cwd": "/" + "x" * 300}, id="cwd too long"),
-        pytest.param({"command": ["true", "x" * 200_000]}, id="argument too long"),
+        pytest.param({"command": ["true", "x" * 4_000_000]}, id="argument too long"),
     ],
 )
 def test_mcp_what_the_system_refuses_is_an_error_of_the_tool(
