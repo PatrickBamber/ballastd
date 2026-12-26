@@ -854,6 +854,10 @@ class ReadyResponse(StrictModel):
     checks: FrozenMap[StrictStr, CheckView]
 
 
+TotalBytes = Annotated[int, Strict(), Field(ge=0, le=2**80)]
+"""Over several pools together, so more than one of them may have."""
+
+
 class QueuedView(StrictModel):
     """One request that waits. Times are ages, as the clocks of two machines differ."""
 
@@ -865,7 +869,7 @@ class QueuedView(StrictModel):
     """The profile, or the label of the reservation."""
     owner: StrictStr
     pools: tuple[Identifier, ...]
-    bytes: ByteCount
+    bytes: TotalBytes
     priority: StrictInt
     estimate_s: StrictFloat | None = None
     waited_s: StrictFloat
@@ -877,7 +881,7 @@ class ShareView(StrictModel):
     """What an owner has had already. Only under the policy ``fair_share``."""
 
     owner: StrictStr
-    held_bytes: ByteCount
+    held_bytes: TotalBytes
     served_ago_s: StrictFloat | None = None
 
 

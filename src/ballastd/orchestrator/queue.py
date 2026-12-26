@@ -62,14 +62,15 @@ class AdmissionQueue:
         self,
         clock: Callable[[], int],
         held: Callable[[], Mapping[str, int]],
-        shares_commit: Callable[[], bool],
+        commit_room: Callable[[], int | None],
     ) -> None:
         self.rules = Rules()
         self.asleep: set[str] = set()
         """Requests that only wait, so they hold up nothing else in the daemon."""
         self._clock = clock
         self._held = held
-        self._shares_commit = shares_commit
+        self._commit_room = commit_room
+        """The most that the commit limit ever lets one request have. ``None``: not enforced."""
         self._tickets: dict[str, Ticket] = {}
         self._served: dict[str, int] = {}
         self._arrived = 0
@@ -143,12 +144,21 @@ class AdmissionQueue:
         now = self._clock()
         if self._known is not None and 0 <= now - self._known[0] < _FRESH_NS:
             return self._known
-        commit = self._shares_commit()
+        most = self._commit_room()
+        commit = most is not None
         items = [self._waiting(ticket, now, commit) for ticket in self._tickets.values()]
         order = ordered(items, self.rules, self._shares(now))
+        if most is not None:
+            order = tuple(sorted(order, key=lambda item: self._hopeless(item.id, most)))
         turn = cleared(order, self.rules, lambda item: self._tickets[item.id].fits())
         self._known = (now, order, turn)
         return self._known
+
+    def _hopeless(self, ticket_id: str, most: int) -> bool:
+        """It needs more than the commit limit as it is now. It may wait for a larger page file,
+        but behind all others, or it would hold them up for nothing."""
+        ticket = self._tickets[ticket_id]
+        return ticket.stage == "room" and ticket.amount > most
 
     def _waiting(self, ticket: Ticket, now: int, commit: bool) -> Waiting:
         waited = (now - ticket.since_ns) / _NS

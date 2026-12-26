@@ -233,8 +233,6 @@ class _Run:
         self.ballast = host.Ballast()
         self.platform = platforms.detect()
         self.signals = _Signals()
-        self._queue = config.queue
-        self._policy = DEFAULT_POLICY
 
     def execute(self) -> int:
         request = self.request
@@ -284,21 +282,31 @@ class _Run:
         return self.config.longest_wait_s if longest is None else longest
 
     def _rules(self, status: Mapping[str, object] | None) -> Rules:
-        """Read again each time: jobs with different ideas of the order would wait for each
-        other. While ballastd does not answer, what it said last counts."""
-        with suppress(ConfigError):
-            if (fresh := load()).enabled:
-                self._queue = fresh.queue
-        if status is not None or self._queue.policy != AUTO:
-            self._policy = policy_of(self._queue, status)
-        return Rules(self._policy, self._queue.ageing_s, self._queue.backfill)
+        """Never from the memory of this process: jobs with different ideas of the order would
+        wait for each other. While ballastd does not answer, what it last said to any job counts;
+        with a file that cannot be read there is no order. Only while the registry is locked."""
+        try:
+            queue = load().queue
+        except ConfigError:
+            return Rules()
+        policy = policy_of(queue, status)
+        if queue.policy == AUTO and self.request.memory_bytes:
+            if status is None:
+                policy = self.registry.policy() or policy
+            else:
+                self.registry.note_policy(policy)
+        return Rules(policy, queue.ageing_s, queue.backfill)
+
+    def _begun(self) -> frozenset[str]:
+        """The jobs whose command has begun, so whose memory is held."""
+        return frozenset(path.name for path in self.registry.directory.glob("started-*"))
 
     def _reason(self, entry: Entry) -> tuple[str | None, str | None]:
         """Decides, and takes the turn in the same step."""
         pool = None
         room = 0
+        begun = self._begun()
         status = self.ballast.status() if self.request.memory_bytes else None
-        queue = self._rules(status)
         if status is not None:
             found = ram_pool(status)
             if found is None:
@@ -306,22 +314,26 @@ class _Run:
             pool, room = found
         with self.registry.locked():
             jobs = self.registry.jobs()
+            queue = self._rules(status)
             reason = rules.turn_reason(jobs, entry.job)
             if reason is None and self.request.memory_bytes:
                 memory = self.platform.memory() if pool is None else None
                 if POLICIES[queue.policy].holds_back:
-                    room -= rules.promised(jobs, entry.job, self._began)
+                    room -= rules.promised(
+                        jobs, entry.job, lambda job: self._marker(job).name in begun
+                    )
 
                 def why(job: Job) -> str | None:
                     if memory is None:
                         return self._beyond(job.memory_bytes, room)
                     return self._memory(jobs, job, memory)
 
+                turns = self.registry.turns() if POLICIES[queue.policy].uses_shares else {}
                 reason = rules.queue_reason(
                     jobs,
                     entry.job,
                     queue,
-                    turns=self.registry.turns(),
+                    turns=turns,
                     now=time.time(),
                     fits=lambda job: why(job) is None,
                 ) or why(entry.job)
@@ -337,9 +349,6 @@ class _Run:
     def _marker(self, job: Job) -> Path:
         """Exists while the command of the job runs, so after its memory is held."""
         return self.registry.directory / f"started-{job.id}"
-
-    def _began(self, job: Job) -> bool:
-        return self._marker(job).exists()
 
     def _memory(self, jobs: Sequence[Job], mine: Job, memory: platforms.Memory) -> str | None:
         """What the system says about the memory, without ballastd."""

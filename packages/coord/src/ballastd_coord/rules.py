@@ -94,8 +94,9 @@ def _queued(jobs: Sequence[Job], job: Job) -> bool:
 def promised(jobs: Sequence[Job], mine: Job, began: Callable[[Job], bool]) -> int:
     """The memory of jobs that had their turn and whose ``ballast reserve`` is still on its way.
 
-    ballastd does not count it yet. Without this the next job would take the same room for free,
-    and the two would race for it outside the order."""
+    ``began`` must have been asked before the figures of ballastd: a reservation that was made in
+    between is then counted twice for one look, never left out. Without this the next job would
+    take the same room for free, and the two would race for it outside the order."""
     return sum(
         job.memory_bytes
         for job in jobs

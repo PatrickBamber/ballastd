@@ -7,7 +7,6 @@ to be judged, which would go wrong between containers.
 from __future__ import annotations
 
 import json
-import math
 import os
 import sys
 import time
@@ -19,11 +18,14 @@ from pathlib import Path
 from typing import Final
 
 from ballastd_coord import filelock
+from ballastd_coord.queuepolicy import POLICIES
 
 __all__ = ["Entry", "Job", "Registry"]
 
 _LARGEST: Final = 8192
 _THREADS_KEPT: Final = 256
+_LATEST: Final = 1e12
+_POLICY_KEPT_S: Final = 600.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,17 +185,35 @@ class Registry:
         return {
             thread: float(at)
             for thread, at in data.items()
-            if isinstance(at, int | float) and not isinstance(at, bool) and math.isfinite(at)
+            if isinstance(at, int | float) and not isinstance(at, bool) and 0 <= at <= _LATEST
         }
+
+    def policy(self) -> str | None:
+        """What ballastd last said to any job, if that is not long ago. All jobs read it here:
+        two that remember different orders would wait for each other. Only while
+        :meth:`locked` is held."""
+        try:
+            data = json.loads((self.directory / "policy.json").read_text(encoding="utf-8"))
+            name, at = data["policy"], data["at"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        fresh = isinstance(at, int | float) and 0 <= time.time() - at <= _POLICY_KEPT_S
+        return name if fresh and isinstance(name, str) and name in POLICIES else None
+
+    def note_policy(self, name: str) -> None:
+        """Only while :meth:`locked` is held."""
+        self._replace("policy.json", {"policy": name, "at": time.time()})
+
+    def _replace(self, name: str, data: object) -> None:
+        fresh = self.directory / f"{name}.new"
+        with suppress(OSError):
+            fresh.write_text(json.dumps(data), encoding="utf-8")
+            fresh.replace(self.directory / name)
 
     def note_turn(self, thread: str) -> None:
         """Only while :meth:`locked` is held. Without the file, only a tie is judged worse."""
         latest = sorted({**self.turns(), thread: time.time()}.items(), key=lambda one: one[1])
-        path = self.directory / "turns.json"
-        fresh = self.directory / "turns.json.new"
-        with suppress(OSError):
-            fresh.write_text(json.dumps(dict(latest[-_THREADS_KEPT:])), encoding="utf-8")
-            fresh.replace(path)
+        self._replace("turns.json", dict(latest[-_THREADS_KEPT:]))
 
     def pause(self, job_id: str, reason: str | None) -> None:
         """Marks a job that asks at its checkpoint. Its own process does not write meanwhile, as
