@@ -14,6 +14,7 @@ import os
 import shlex
 import signal
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -62,12 +63,26 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
-def _all_loopback(name: str) -> bool:
-    try:
-        found = socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)
-    except OSError:
-        return False
-    return all(_is_loopback(str(each[4][0])) for each in found)
+def _connect(host: str, port: int, timeout_s: float) -> socket.socket:
+    """``localhost`` counts only if every address of that name is on this computer, and just those
+    addresses are used: the name is not looked up a second time."""
+    if host != "localhost":
+        return socket.create_connection((host, port), timeout_s)
+    problem = OSError("localhost has no address")
+    found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not all(_is_loopback(str(each[4][0])) for each in found):
+        raise ConfigError("localhost is not this computer here")
+    for family, kind, protocol, _, address in found:
+        opened = socket.socket(family, kind, protocol)
+        opened.settimeout(timeout_s)
+        try:
+            opened.connect(address)
+        except OSError as exc:
+            opened.close()
+            problem = exc
+        else:
+            return opened
+    raise problem
 
 
 def check_webhook(url: str, *, remote: bool) -> None:
@@ -142,19 +157,29 @@ def _post(url: str, record: Record, timeout_s: float, *, remote: bool) -> str | 
     check_webhook(url, remote=remote)
     parts = urlsplit(url)
     host = parts.hostname or ""
-    kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    secure = parts.scheme == "https"
+    port = parts.port or (443 if secure else 80)
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     headers = {"Content-Type": "application/json", "Host": parts.netloc}
-    connection = kind(host, parts.port, timeout=timeout_s)
+    connection = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    connection.auto_open = 0
+    turn = threading.Lock()
+    late = threading.Event()
     result: list[int | str] = []
 
     def ask() -> None:
         try:
-            if host == "localhost" and not _all_loopback(host):
-                result.append("localhost is not this computer here")
-                return
+            opened = _connect(host, port, timeout_s)
+            if secure:
+                opened = ssl.create_default_context().wrap_socket(opened, server_hostname=host)
+            with turn:
+                connection.sock = opened
+                if late.is_set():
+                    return
             connection.request("POST", path, json.dumps(record.shown()).encode(), headers)
             result.append(connection.getresponse().status)
+        except ConfigError as exc:
+            result.append(str(exc))
         except (OSError, http.client.HTTPException) as exc:
             result.append(f"no answer ({type(exc).__name__})")
         finally:
@@ -164,9 +189,11 @@ def _post(url: str, record: Record, timeout_s: float, *, remote: bool) -> str | 
     asking.start()
     asking.join(timeout_s)
     if not result:
-        if (open_socket := connection.sock) is not None:
-            with suppress(OSError):
-                open_socket.shutdown(socket.SHUT_RDWR)
+        with turn:
+            late.set()
+            if connection.sock is not None:
+                with suppress(OSError):
+                    connection.sock.shutdown(socket.SHUT_RDWR)
         return f"took longer than {timeout_s:g} s"
     status = result[0]
     if isinstance(status, str):

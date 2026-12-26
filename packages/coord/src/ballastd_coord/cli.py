@@ -488,7 +488,7 @@ def _wait(arguments: argparse.Namespace, config: Config, registry: Registry) -> 
     if not record.finished:
         runner.say(f"not done after {longest:g} s; it goes on")
         return 124
-    return 1 if record.exit_code is None else record.exit_code
+    return 0 if record.state == "succeeded" else record.exit_code or 1
 
 
 def _output(arguments: argparse.Namespace, config: Config, registry: Registry) -> int:

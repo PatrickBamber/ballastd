@@ -61,7 +61,7 @@ returns at once:
 bcoord submit --mem 8G --wake -- pytest -q   # prints the ID of the job
 bcoord jobs                                  # yours and all others; --mine for those of this thread
 bcoord status ID                             # its state, and why it waits
-bcoord wait ID --timeout 60                  # the exit code of the job, or 124 if it is not done yet
+bcoord wait ID --timeout 60                  # 0 only if it succeeded, else its exit code or 1; 124 if it is not done yet
 bcoord output ID --bytes 16K                 # the last part of what it printed
 bcoord cancel ID                             # asks it to end, and forces it after jobs.grace_s
 ```
@@ -78,16 +78,16 @@ bcoord cancel ID                             # asks it to end, and forces it aft
 **What happens if**
 
 - *the shell, the turn or the app of the agent ends:* the job goes on. With systemd it is also outside the service that started it. It does not survive a restart of the computer.
-- *the command ends but leaves processes in the background:* those in its session are asked to end, and forced after `jobs.grace_s`. `jobs.end_leftovers = false` leaves them alone. A process that made a session of its own is not found.
+- *the command ends but leaves processes in the background:* those in its session are asked to end, and forced after `jobs.grace_s`. `jobs.end_leftovers = false` leaves them alone. The job counts as done after that, but its reservation goes with the command itself. A process that made a session of its own is not found.
 - *the supervisor of the job is killed:* a second process ends the job, gives its memory back, records `lost` and still tells you.
 - *both are killed at the same moment:* the command goes on and gives its memory back when it ends. The next
   `bcoord` command that looks at the jobs asks what is left to end, one after `jobs.grace_s` forces it, and once it is gone the job is `lost`. `bcoord wait ID` does
   all of that. Nobody is told in this case.
 - *the supervisor is killed while it starts the command:* the command never begins, as it waits for a word of the supervisor.
 - *a cancel arrives as the job ends:* the record says what really happened first.
-- *a notification fails:* it is tried `notify_attempts` times. `bcoord status ID` shows why it failed. The state of the job does not change.
+- *a notification fails:* it is tried `notify_attempts` times. A receiver that got the message but answered too late gets it again. `bcoord status ID` shows why it failed. The state of the job does not change.
 - *the same command is submitted twice:* two jobs, unless both have the same `--key`. Then there is one, also if both
-  arrive at once. The same key with another command is refused. A key counts for as long as the record is kept.
+  arrive at once. The same key with another command, other options or in another directory is refused. A repeated submission does not change who is told. A key counts for as long as the record is kept.
 
 **Being told.** `--wake` runs `jobs.wake_command` for the thread that submitted the job. The default is `t3 thread send`, which starts a new turn
 in an idle thread of T3 Code. If the thread is busy, the message is its next turn; if it waits for an answer from
