@@ -156,7 +156,7 @@ class _Ending:
         self._next = 0.0
         self._asked: set[int] = set()
         self.reached = False
-        """Whether anything was signalled. If not, the job ended by itself."""
+        """Whether a signal got to anybody. If not, the job ended by itself."""
 
     @property
     def begun(self) -> bool:
@@ -172,15 +172,15 @@ class _Ending:
         command = jobs.command_pid(self._directory)
         passed = now - self._began
         longest = 2 * self._grace_s + 5
-        if passed <= longest and command and not jobs.began(command):
-            return
-        self.reached = True
         if passed > longest:
-            jobs.end(self._runner, command, signal.SIGKILL, spare=False)
+            sent = jobs.end(self._runner, command, signal.SIGKILL, spare=False)
         elif passed > self._grace_s:
-            jobs.end(self._runner, command, signal.SIGKILL)
+            sent = jobs.end(self._runner, command, signal.SIGKILL)
         elif not self._asked or (command and command not in self._asked):
-            self._asked = jobs.end(self._runner, command, signal.SIGTERM)
+            sent = self._asked = jobs.end(self._runner, command, signal.SIGTERM)
+        else:
+            return
+        self.reached = self.reached or bool(sent)
 
     def rest(self) -> None:
         """What the command left behind in its session."""

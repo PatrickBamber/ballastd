@@ -254,21 +254,43 @@ def test_a_cancel_after_the_command_ended_does_not_undo_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sent: list[int] = []
-
-    def end(*_: object, **__: object) -> set[int]:
-        sent.append(1)
-        return {1}
-
-    monkeypatch.setattr(jobs, "end", end)
+    monkeypatch.setattr(os, "kill", lambda pid, _: sent.append(pid))
     monkeypatch.setattr(jobs, "command_pid", lambda _: 7)
-    monkeypatch.setattr(jobs, "began", lambda _: "")
-    late = supervisor._Ending(tmp_path, 5, 30)
-    late.step()
-    assert (late.begun, late.reached, sent) == (True, False, [])
     monkeypatch.setattr(jobs, "began", lambda _: "now")
+    around = {5: (1, 5), 6: (5, 5)}
+    for processes in ({}, around, around | {7: (1, 7)}):
+        monkeypatch.setattr(jobs, "_processes", lambda found=processes: found)
+        late = supervisor._Ending(tmp_path, 5, 30)
+        late.step()
+        assert (late.begun, late.reached, sent) == (True, False, [])
+    monkeypatch.setattr(jobs, "_processes", lambda: around | {7: (6, 5)})
     early = supervisor._Ending(tmp_path, 5, 30)
     early.step()
-    assert (early.reached, sent) == (True, [1])
+    assert (early.reached, sent) == (True, [7])
+
+
+def test_a_command_that_ends_while_it_is_looked_for_is_not_cancelled(
+    home: Home, tmp_path: Path
+) -> None:
+    ready, go, released = tmp_path / "ready", tmp_path / "go", tmp_path / "released"
+    home.script(
+        "ballast",
+        f"""if [ "$1" = status ]; then echo '{POOLS}'; exit 0; fi\n"""
+        'while [ "$1" != -- ]; do shift; done; shift; "$@"; code=$?\n'
+        f': > "{tmp_path}/ended"; sleep 1.5; : > "{released}"; exit $code',
+    )
+    home.script(
+        "ps",
+        f'if [ "$1" = -A ] && [ -f "{ready}" ] && [ ! -f "{go}" ]; then : > "{go}"\n'
+        f'while [ ! -f "{tmp_path}/ended" ]; do sleep 0.02; done; fi\nexec /bin/ps "$@"',
+    )
+    home.run("config", "set", "jobs.grace_s", "0.2")
+    script = f': > "{ready}"; while [ ! -f "{go}" ]; do sleep 0.02; done'
+    job = home.submit("--mem", "1G", "--", "sh", "-c", script)
+    until(ready.exists)
+    home.run("cancel", job)
+    found = home.finished(job)
+    assert (found["state"], found["exit_code"], released.exists()) == ("succeeded", 0, True)
 
 
 def test_a_cancel_leaves_time_to_give_the_memory_back(home: Home, tmp_path: Path) -> None:
@@ -796,7 +818,7 @@ def test_who_is_ended_and_who_is_left_to_clean_up() -> None:
     }
     assert jobs.targets(processes, 10, 12) == {12, 13, 14, 15}
     assert jobs.targets(processes, 10, 0) == {10}
-    assert jobs.targets(processes, 10, 99) == {10}
+    assert jobs.targets(processes, 10, 99) == set()
     assert jobs.targets(processes, 10, 10) == {10, 11, 12, 13, 14, 15}
     assert jobs.targets({}, 10, 12) == set()
 
