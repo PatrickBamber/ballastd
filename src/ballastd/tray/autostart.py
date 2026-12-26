@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
 from xml.parsers.expat import ExpatError
 
 from ballastd import hostos
@@ -98,6 +98,7 @@ def _string_value(text: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _GeneratedFile:
+    marker: ClassVar[str] = _MARKER
     path: Path
 
     @property
@@ -112,7 +113,7 @@ class _GeneratedFile:
 
     def is_ours(self) -> bool:
         return not self.path.is_symlink() and (
-            not self.path.exists() or _MARKER.encode() in self.path.read_bytes()
+            not self.path.exists() or self.marker.encode() in self.path.read_bytes()
         )
 
     def _check_ours(self) -> None:
@@ -131,15 +132,22 @@ class _GeneratedFile:
 
 
 class DesktopEntry(_GeneratedFile):
+    title: ClassVar[str] = "ballastd tray"
+
+    def extra(self) -> tuple[str, ...]:
+        """Lines that this kind of entry has besides the common ones."""
+        return ()
+
     def enable(self, command: Sequence[str]) -> None:
         lines = (
             "[Desktop Entry]",
             "Type=Application",
-            "Name=ballastd tray",
-            f"Comment={_MARKER}",
+            f"Name={self.title}",
+            f"Comment={self.marker}",
             f"TryExec={_string_value(command[0])}",
             f"Exec={' '.join(map(_exec_argument, command))}",
             "Terminal=false",
+            *self.extra(),
             "",
         )
         self._write("\n".join(lines).encode())

@@ -50,7 +50,7 @@ from tests.test_tray import (
     wait_until,
 )
 
-__all__ = ["daemon", "requests_seen"]
+__all__ = ["FakeLocal", "actions", "daemon", "menu", "requests_seen"]
 
 ASKING = "ab" * 32
 KEY = "k" * 24

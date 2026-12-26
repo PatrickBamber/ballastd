@@ -179,7 +179,7 @@ else counts as "not known" and stays.
 white or black), amber means a pool is nearly full or could not be measured, red that the
 daemon needs attention. Its menu lists headroom and workloads, opens the dashboard, answers
 link requests, starts a stopped local daemon, and stops, evicts or drains after a
-confirmation. `ballast tray autostart enable` starts it at login.
+confirmation. `ballast tray shortcut install` puts it into the menu of programs, `ballast tray autostart enable` starts it at login.
 [Install it](https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md#5-add-a-tray-icon).
 
 ## Agents and MCP

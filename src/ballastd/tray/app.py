@@ -13,6 +13,7 @@ from ballastd.client import ApiError, DaemonUnreachable
 from ballastd.tray.local import LocalDaemon
 from ballastd.tray.model import Health, Local, Offline, Snapshot
 from ballastd.tray.session import ActionFailed, Session
+from ballastd.tray.setup import NewComputer
 from ballastd.tray.view import (
     Action,
     AnswerLink,
@@ -21,6 +22,7 @@ from ballastd.tray.view import (
     Entry,
     OpenDashboard,
     Quit,
+    SetUpLocal,
     StartLocal,
     build_menu,
     confirmation,
@@ -30,6 +32,8 @@ from ballastd.tray.view import (
 __all__ = ["Desktop", "TrayApp"]
 
 log = logging.getLogger("ballastd.tray")
+
+Here = LocalDaemon | NewComputer
 
 _NOTE_S = 60.0
 _CLAIM_S = 120.0
@@ -71,7 +75,7 @@ class TrayApp:
         desktop: Desktop,
         connect: Callable[[], Session],
         *,
-        find_local: Callable[[], LocalDaemon | None] = lambda: None,
+        find_local: Callable[[], Here | None] = lambda: None,
         interval_s: float = 5.0,
     ) -> None:
         self._desktop = desktop
@@ -83,7 +87,8 @@ class TrayApp:
         self._closing = threading.Event()
         self._session: Session | None = None
         self._snapshot = Snapshot.offline(Offline("Connecting to ballastd"))
-        self._local: tuple[LocalDaemon, Local] | None = None
+        self._local: tuple[Here, Local] | None = None
+        self._welcomed = False
         self._announced: frozenset[str] = frozenset()
         self._sign_ins = 0
         self._note: str | None = None
@@ -132,7 +137,7 @@ class TrayApp:
         self._render()
         self._announce(local)
 
-    def _look_here(self, watched: Session | None) -> tuple[LocalDaemon, Local] | None:
+    def _look_here(self, watched: Session | None) -> tuple[Here, Local] | None:
         try:
             daemon = self._find_local()
             return None if daemon is None else (daemon, daemon.look(watched))
@@ -140,8 +145,11 @@ class TrayApp:
             log.warning("cannot tell how ballastd is on this computer: %s", type(exc).__name__)
             return None
 
-    def _announce(self, local: tuple[LocalDaemon, Local] | None) -> None:
+    def _announce(self, local: tuple[Here, Local] | None) -> None:
         """Once per request: a menu that nobody opens tells nobody."""
+        if local is not None and local[1].new and not self._welcomed:
+            self._welcomed = True
+            self._desktop.notify("Welcome! Click this icon to set up ballastd on this computer")
         requests = () if local is None else local[1].requests
         new = [r for r in requests if r.fingerprint not in self._announced]
         self._announced = frozenset(r.fingerprint for r in requests)
@@ -160,7 +168,9 @@ class TrayApp:
                 snapshot, dashboard=dashboard, local=local, busy=self._busy, note=self._note
             )
             health, title = snapshot.health, snapshot.summary
-            if local is not None and not local.running:
+            if local is not None and local.new:
+                title, health = "ballastd is not set up on this computer yet", Health.LOW
+            elif local is not None and not local.running:
                 title = f"ballastd is not running on this computer. {title}"
                 health = Health.LOW if health is Health.HEALTHY else health
             view = (health, title, menu)
@@ -169,9 +179,7 @@ class TrayApp:
             self._desktop.show(*view, partial(self.act, session, daemon=daemon))
             self._shown = (session, daemon, *view)
 
-    def act(
-        self, session: Session | None, action: Action, daemon: LocalDaemon | None = None
-    ) -> None:
+    def act(self, session: Session | None, action: Action, daemon: Here | None = None) -> None:
         """Handle a click on a menu made from the figures of ``session`` and ``daemon``.
 
         Returns at once, as this is the thread that draws the menu.
@@ -188,6 +196,9 @@ class TrayApp:
             case StartLocal():
                 if daemon is not None:
                     self._begin(daemon.start)
+            case SetUpLocal():
+                if daemon is not None:
+                    self._begin(daemon.start, action)
             case AnswerLink():
                 if daemon is not None:
                     question = None if action.access is None else action
