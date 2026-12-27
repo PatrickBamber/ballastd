@@ -498,15 +498,15 @@ def test_a_resumed_start_tries_again_and_is_not_reaped(
     store: StateStore, lock: WriteLock, monkeypatch: pytest.MonkeyPatch, ends: str
 ) -> None:
     """Nobody was told that it failed: its owner still relies on the lease."""
-    monkeypatch.setattr("ballastd.orchestrator.engine.RESUME_RETRY_S", 0.05, raising=False)
+    monkeypatch.setattr("ballastd.orchestrator.engine.RESUME_RETRY_S", 0.2, raising=False)
     host = OwnedHost(UMA)
     failures = 0
 
     def ready(_wid: str, _process: ProcessIdentity) -> bool:
         nonlocal failures
         if failures < 2:
-            failures += 1
             lock.take()
+            failures += 1
         return True
 
     orch = make_orchestrator(host, store, SPECS, readiness=ready)
