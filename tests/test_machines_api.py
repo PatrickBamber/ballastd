@@ -22,6 +22,7 @@ from ballastd.api.server import create_app
 from ballastd.link_scope import operation
 from ballastd.link_store import Grant, LinkError, Store
 from tests.asgi import AsgiClient, Resp, running
+from tests.ports import free_port
 from tests.test_api import MUTATE, READ, make_config
 
 TOKENS = AuthConfig.from_tokens(read=[READ], mutate=[MUTATE])
@@ -42,9 +43,7 @@ def app(base: Path, name: str, auth: AuthConfig = TOKENS, **api: Any) -> FastAPI
 
 
 def address() -> dict[str, Any]:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return {"host": "127.0.0.1", "port": int(sock.getsockname()[1])}
+    return {"host": "127.0.0.1", "port": free_port()}
 
 
 @dataclass

@@ -23,7 +23,8 @@ from typing import Any
 import pytest
 
 from ballastd.client import BallastClient, DaemonUnreachable
-from tests.test_demo import free_port, start
+from tests.ports import free_port
+from tests.test_demo import start
 
 CREDIT = "Built by Patrick Bamber"
 HEADERS = {

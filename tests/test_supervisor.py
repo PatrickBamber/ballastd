@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -20,6 +19,7 @@ from ballastd import hostos, supervisor
 from ballastd.hostsetup import render_config
 from ballastd.supervisor import LOG_NAME, Log, is_running, serve_command, supervise
 from tests.helpers import UMA
+from tests.ports import free_port
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="simulates the supervisor on POSIX")
 
@@ -178,9 +178,7 @@ def _daemon_pid(supervisor_pid: int, port: int, before: int | None = None) -> in
 
 @pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="needs Linux /proc")
 def test_a_killed_daemon_is_replaced_by_one_that_answers(tmp_path: Path) -> None:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
+    port = free_port()
     config = tmp_path / "ballastd.toml"
     text = render_config(UMA, state_dir=str(tmp_path / "state"), driver="fake")
     assert "port = 7433" in text
