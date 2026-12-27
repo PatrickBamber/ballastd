@@ -153,7 +153,7 @@ def test_the_identity_is_in_every_view_and_does_not_open_the_reservation(tmp_pat
         assert view["identity"] == {**who, "run_id": None, "source": "explicit"}
         assert view["identified"] is True
         assert view["attribution"] == "unattributed"
-        assert view["attribution_problem"] == "no cgroup or process was named"
+        assert view["attribution_problem"] is None
         await c.request("POST", "/reservations", {**RESERVE, "identity": {"command": "x"}})
         await c.request("POST", "/reservations", RESERVE)
         status = (await c.request("GET", "/status")).data

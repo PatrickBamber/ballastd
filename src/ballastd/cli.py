@@ -93,6 +93,7 @@ from ballastd.errors import (
 )
 from ballastd.identify import find_identity
 from ballastd.links import link
+from ballastd.mcp.session import stdio_session
 from ballastd.ownership import Detected, OwnershipChange, OwnershipSettings
 from ballastd.queuepolicy import DEFAULT_POLICY
 from ballastd.transientscope import docker_path, new_unit, scope_prefix, wait_for_scope
@@ -3143,9 +3144,12 @@ def mcp(
     from ballastd.mcp.server import McpServer  # noqa: PLC0415
     from ballastd.mcp.transports import create_mcp_app, run_stdio  # noqa: PLC0415
 
-    server = McpServer(RemoteBackend(client, os.environ if transport == "stdio" else None))
+    backend = RemoteBackend(client, os.environ if transport == "stdio" else None)
+    server = McpServer(backend)
     if transport == "stdio":
-        asyncio.run(run_stdio(server))
+        with stdio_session(client) as session:
+            backend.session = session
+            asyncio.run(run_stdio(server))
         return
 
     from ballastd import winloop  # noqa: PLC0415

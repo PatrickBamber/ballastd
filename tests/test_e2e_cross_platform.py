@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import socket
 import struct
 import subprocess
@@ -919,6 +920,81 @@ def _stress_cli_worker(url: str, idx: int, log: StressLog) -> None:
         else:
             json.loads(done.stdout)
             log.done["cli"] += 1
+
+
+@pytest.mark.parametrize("stop", ["eof", "terminate"] + ([] if ON_WINDOWS else ["interrupt"]))
+def test_stdio_disconnect(auth_fake_daemon: CrossPlatformDaemon, stop: str) -> None:
+    client = auth_fake_daemon.client(MUTATE_TOKEN)
+    args = {"owner": "same", "size": "1MiB", "ttl_s": 300}
+    other = client.call("POST", "/reservations", args)["reservation"]["reservation_id"]
+    with subprocess.Popen(
+        [*BALLAST_CMD, "mcp", "--url", auth_fake_daemon.url],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env=_clean_env({"BALLAST_TOKEN": MUTATE_TOKEN}),
+    ) as proc:
+
+        def call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            assert proc.stdin
+            assert proc.stdout
+            msg = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+            proc.stdin.write(json.dumps(msg) + "\n")
+            proc.stdin.flush()
+            result: dict[str, Any] = json.loads(proc.stdout.readline())["result"]
+            return result
+
+        try:
+            if stop == "eof":
+                stale = call("reserve_memory", args)["structuredContent"]["reservation"]
+                client.call("DELETE", f"/reservations/{stale['reservation_id']}", {"owner": "same"})
+            made = call("reserve_memory", args)["structuredContent"]
+            if stop == "eof":
+                blocker = client.call("POST", "/reservations", {**args, "size": "40GiB"})
+                block_id = blocker["reservation"]["reservation_id"]
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(
+                        call, "reserve_memory", {**args, "size": "30GiB", "wait_s": 15}
+                    )
+                    _wait_for(lambda: bool(client.call("GET", "/status").get("queue")), 10)
+                    client.call("DELETE", f"/reservations/{block_id}", {"owner": "same"})
+                    extra = future.result()["structuredContent"]
+                assert extra["waited"] is True
+                assert extra["wait_ms"] > 0
+                rid = extra["reservation"]["reservation_id"]
+                release = {"owner": "same", "reservation_id": rid}
+                reply = call("release_reservation", release)["structuredContent"]
+                assert reply == {"reservation_id": rid, "released": True, "status": "released"}
+                assert call("release_reservation", release)["isError"]
+            assert len(client.call("GET", "/reservations")) == 2
+            began = time.monotonic()
+            if stop == "eof":
+                assert proc.stdin
+                proc.stdin.close()
+            elif stop == "interrupt":
+                proc.send_signal(signal.SIGINT)
+            else:
+                proc.terminate()
+            proc.wait(timeout=6)
+            _wait_for(
+                lambda: (
+                    [r["reservation_id"] for r in client.call("GET", "/reservations")] == [other]
+                ),
+                5,
+                "session release",
+            )
+            assert time.monotonic() - began < 10
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert made["reservation"].get("attribution_problem") is None
+    assert made["waited"] is False
+    assert made["wait_ms"] == 0
 
 
 def test_concurrent_client_stress_api_cli_mcp(fake_daemon: CrossPlatformDaemon) -> None:

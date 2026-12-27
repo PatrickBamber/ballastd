@@ -30,6 +30,7 @@ from ballastd.client import (
 )
 from ballastd.identify import find_identity
 from ballastd.mcp.server import JsonObject, ToolFailure
+from ballastd.mcp.session import Session
 from ballastd.ownership import OwnershipChange
 
 __all__ = ["LocalBackend", "RemoteBackend"]
@@ -122,6 +123,7 @@ class RemoteBackend:
         is for. ``None`` if several agents share the proxy: it would be right for none."""
         self._client = client
         self._environ = environ
+        self.session: Session | None = None
 
     async def _raw(
         self, method: str, path: str, body: object = None, *, timeout: float | None = None
@@ -196,7 +198,23 @@ class RemoteBackend:
                 raise ToolFailure("daemon_unreachable", str(exc)) from exc
             if found.identity is not None:
                 body["identity"] = found.identity.model_dump(mode="json", exclude_none=True)
-        return await self._call("POST", "/reservations", body, timeout=timeout)
+        if self.session is not None:
+            self.session.start()
+        result = await self._call("POST", "/reservations", body, timeout=timeout)
+        if self.session is not None:
+            view = result.get("reservation")
+            if not isinstance(view, dict) or view.get("owner") != request.owner:
+                raise ToolFailure("bad_response", "daemon returned an unexpected reservation")
+            try:
+                held = ReservationReleaseArgs(
+                    reservation_id=view.get("reservation_id", ""), owner=request.owner
+                )
+            except ValueError as exc:
+                raise ToolFailure(
+                    "bad_response", "daemon returned an invalid reservation id"
+                ) from exc
+            self.session.record(held.reservation_id, held.owner)
+        return result
 
     async def renew_reservation(self, request: ReservationRenewArgs) -> JsonObject:
         body = request.model_dump(exclude_none=True, exclude={"reservation_id"})
@@ -205,7 +223,10 @@ class RemoteBackend:
 
     async def release_reservation(self, request: ReservationReleaseArgs) -> JsonObject:
         path = f"/reservations/{quote_segment(request.reservation_id)}"
-        return await self._call("DELETE", path, {"owner": request.owner})
+        result = await self._call("DELETE", path, {"owner": request.owner})
+        if self.session is not None:
+            self.session.record(request.reservation_id, None)
+        return result
 
     async def drain(self, request: DrainRequest) -> JsonObject:
         return await self._call("POST", "/drain", request.model_dump())

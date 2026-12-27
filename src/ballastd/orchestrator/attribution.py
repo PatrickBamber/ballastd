@@ -30,6 +30,7 @@ from typing import Protocol, runtime_checkable
 
 from ballastd.errors import ProbeError, ReservationInvalid
 from ballastd.lease import validate_cgroup_path
+from ballastd.probes.process_group import MemberGroup
 from ballastd.probes.protocol import ScopeMemory, TargetProbe
 from ballastd.probes.usage import in_scope
 from ballastd.reservation import AttributionTarget, CgroupTarget, PidTarget
@@ -140,6 +141,8 @@ class HostAttributor:
 
 def _overlap(target: AttributionTarget, group: str | None, scope: str) -> bool:
     """Does ``target`` (now in cgroup ``group``) share memory with the cgroup ``scope``?"""
+    if isinstance(group, MemberGroup):
+        return group.overlaps(scope)
     if group is not None and in_scope(group, scope):
         return True
     # A cgroup covers its descendants; a process only itself.
