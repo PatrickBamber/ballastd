@@ -473,6 +473,83 @@ def test_the_thrash_guard(tmp_path: Path) -> None:
     run(tmp_path, scenario, wired=guarded(ThrashGuard(psi, psi)))
 
 
+class Refaults(Psi):
+    count = 0
+
+    def read_refaults(self) -> RefaultCounters:
+        return RefaultCounters(
+            workingset_refault_anon=0, workingset_refault_file=self.count, pgmajfault=0
+        )
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_asking_does_not_change_what_the_next_admission_is_told(
+    tmp_path: Path, asked: bool
+) -> None:
+    psi, now = Refaults(), [0]
+    guard = ThrashGuard(psi, psi, clock=lambda: now[0])
+
+    async def scenario(c: AsgiClient) -> None:
+        guard.check()
+        now[0], psi.count = 10**9, 120_000
+        if asked:
+            assert brief(await headroom(c)) == ("memory_pressure", "hold", 0, 0)
+        now[0] = 2 * 10**9
+        made = await c.request("POST", "/reservations", {"size": "1GiB", "owner": OWNER})
+        assert (made.status, made.data["error"]["code"]) == (503, "memory_thrashing")
+
+    run(tmp_path, scenario, wired=guarded(guard))
+
+
+def test_a_look_at_the_guard_of_macos_keeps_the_base_of_its_rate() -> None:
+    mac, now = Mac(), [0]
+    guard = HostGuard(mac, Programs(), clock=lambda: now[0])
+
+    def swapouts(*, peek: bool) -> tuple[str, float | None]:
+        found = next(s for s in guard.check(peek=peek).signals if s.name == "swapouts")
+        return found.state, found.value
+
+    mac.now = reading(swapped_out_bytes=0)
+    assert swapouts(peek=True) == ("unknown", None)
+    assert swapouts(peek=False) == ("unknown", None)
+    now[0], mac.now = 10**9, reading(swapped_out_bytes=240 * MIB)
+    assert swapouts(peek=True) == ("refusing", 240 * MIB)
+    now[0] = 2 * 10**9
+    assert swapouts(peek=True) == ("refusing", 120 * MIB)
+    assert swapouts(peek=False) == ("refusing", 120 * MIB)
+
+
+@pytest.mark.parametrize("full", [0.0, 90.0])
+def test_the_errors_of_a_guard_are_not_quoted(tmp_path: Path, full: float) -> None:
+    class Broken(Psi):
+        def read_refaults(self) -> RefaultCounters:
+            raise ProbeError("cannot read /private/counters")
+
+    psi = Broken()
+    psi.full = full
+
+    async def scenario(c: AsgiClient) -> None:
+        found = await headroom(c)
+        assert found["recommended_additional_workers"] == 0
+        assert "private" not in found["reason"]
+        assert ("psi.full.avg10=90" in found["reason"]) == bool(full)
+
+    run(tmp_path, scenario, wired=guarded(ThrashGuard(psi, psi)))
+
+
+def test_the_errors_of_the_guard_of_macos_are_not_quoted(tmp_path: Path) -> None:
+    mac = Mac()
+    mac.now = reading(level=None, errors={"level": "cannot read /private/level"})
+
+    async def scenario(c: AsgiClient) -> None:
+        found = await headroom(c)
+        assert brief(found) == ("telemetry_unavailable", "hold", 0, 0)
+        assert "memory pressure: cannot be read" in found["reason"]
+        assert "private" not in found["reason"]
+
+    run(tmp_path, scenario, wired=mac_guard(mac, Programs()))
+
+
 class System:
     def __init__(self) -> None:
         self.level: PressureLevel | None = "normal"
@@ -569,6 +646,20 @@ def test_a_stale_or_missing_sweep_is_unknown(
         found = await headroom(c)
         unknown(found)
         assert found["observed_age_s"] == age
+
+    run(tmp_path, scenario)
+
+
+def test_the_age_that_is_judged_is_the_age_that_is_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        runtime = c.app.state.runtime
+        limit = runtime.sweep_max_age_s
+        ages = iter([limit - 0.001, limit + 0.001, limit + 0.002])
+        monkeypatch.setattr(runtime.orchestrator, "sweep_age_s", lambda: next(ages))
+        found = await headroom(c)
+        assert (found["scale_action"], found["observed_age_s"] <= limit) == ("scale_up", True)
 
     run(tmp_path, scenario)
 

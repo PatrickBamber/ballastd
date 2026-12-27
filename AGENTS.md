@@ -155,7 +155,7 @@ All must pass with zero warnings before committing. Verification runbook:
   measured reservation owes `max(0, bytes - usage)`, any other its full size.
   `observed_headroom` ignores reservations and is telemetry only.
 - `GET /headroom` is advice only: it works from the same `admissible` as the gates, never scales up on anything unknown, is on no
-  link and changes no state.
+  link and changes no state: it asks the guard with `peek`, which keeps the base of its rates. Its `reason` never quotes an exception.
 - `identity` is a claim of the caller: validated, stored, shown and audited, never a key and never part of a decision about memory (only the order of the queue looks at the thread, `share_key`, and
   `[ownership] required` asks that it is there). It is not `target`. Clients find it, never the daemon: a shared MCP endpoint does not read its own
   environment (`RemoteBackend(environ=None)`). Of a command only `program_name` is sent, never a path or an argument. Clients ask

@@ -12,6 +12,7 @@ import asyncio
 import platform
 import statistics
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -221,21 +222,28 @@ def _of_host_guard(verdict: HostVerdict) -> GuardReading:
         return GuardReading()
     refusing = {s.name for s in verdict.signals if s.state == "refusing"}
     factor = next((factor for name, factor in _SIGNAL_FACTORS if name in refusing), None)
+    said = "; ".join(
+        s.detail or s.label if s.state == "refusing" else f"{s.label}: cannot be read"
+        for s in verdict.signals
+        if s.refuses
+    )
     if factor is None:
-        return GuardReading(GuardState.UNREADABLE, detail=verdict.reason)
+        return GuardReading(GuardState.UNREADABLE, detail=said)
     pressure = verdict.pressure
     critical = "level" in refusing and pressure is not None and pressure.level == "critical"
-    return GuardReading(GuardState.REFUSING, factor, critical, verdict.reason)
+    return GuardReading(GuardState.REFUSING, factor, critical, said)
 
 
 def _of_thrash_guard(verdict: ThrashVerdict) -> GuardReading:
     if not verdict.thrashing:
         return GuardReading()
     if not verdict.signals:
-        return GuardReading(GuardState.UNREADABLE, detail=verdict.reason)
+        said = "the pressure or refault figures of the system cannot be read"
+        return GuardReading(GuardState.UNREADABLE, detail=said)
     critical = any(s.metric.startswith("psi.full") for s in verdict.signals)
     factor = LimitingFactor.MEMORY_PRESSURE
-    return GuardReading(GuardState.REFUSING, factor, critical, verdict.reason)
+    said = replace(verdict, errors=()).reason
+    return GuardReading(GuardState.REFUSING, factor, critical, said)
 
 
 def _of_system(components: Components) -> GuardReading:
@@ -255,14 +263,15 @@ def _of_system(components: Components) -> GuardReading:
 
 
 def _read_guard(components: Components | None) -> GuardReading:
-    """What the admission guard says now, or without one the system itself. Blocks."""
+    """What the admission guard would say now, or without one the system itself. Blocks, and
+    leaves no trace in the guard."""
     if components is None:
         return GuardReading(GuardState.UNREADABLE, detail="the daemon has not started")
     guard = components.guard
     if isinstance(guard, HostGuard):
-        return _of_host_guard(guard.check(details=False))
+        return _of_host_guard(guard.check(details=False, peek=True))
     if guard is not None:
-        return _of_thrash_guard(guard.check())
+        return _of_thrash_guard(guard.check(peek=True))
     return _of_system(components)
 
 
@@ -745,7 +754,7 @@ class BallastService:
             ),
         )
 
-    def _headroom_problem(self) -> str | None:
+    def _headroom_problem(self, age: float | None) -> str | None:
         """Why the figures of the last sweep cannot be trusted. ``GET /status`` has the error."""
         rt = self.runtime
         orch = rt.orchestrator
@@ -753,12 +762,13 @@ class BallastService:
             return "the state store and the ledger do not agree"
         if orch.last_sweep_error is not None:
             return "the last look at the memory failed"
-        age = orch.sweep_age_s()
         if age is None or age > rt.sweep_max_age_s:
             return "no recent successful sweep"
         return None
 
-    def _headroom_snapshot(self, pool_id: str | None, guard: GuardReading) -> HeadroomSnapshot:
+    def _headroom_snapshot(
+        self, pool_id: str | None, guard: GuardReading, age: float | None
+    ) -> HeadroomSnapshot:
         """The ledger and the last sweep, in one step."""
         if pool_id is None:
             return HeadroomSnapshot(None, problem="this configuration has no host memory pool")
@@ -783,7 +793,7 @@ class BallastService:
             active_workers=sum(r.active and r.pool_id == pool_id for r in ledger.reservations()),
             switching=pool_id in ledger.locked_pools(),
             closed="it is closed until it restarts" if orch.closing else closed,
-            problem=self._headroom_problem(),
+            problem=self._headroom_problem(age),
         )
 
     async def headroom(self, request: HeadroomRequest) -> HeadroomResponse:
@@ -793,7 +803,8 @@ class BallastService:
         limits = self.runtime.advanced_settings.current.headroom(**request.model_dump())
         pools = orch.ledger.topology.pools
         pool_id = next((p.id for p in pools if p.kind is not PoolKind.VRAM), None)
-        snapshot = self._headroom_snapshot(pool_id, guard)
+        age = orch.sweep_age_s()
+        snapshot = self._headroom_snapshot(pool_id, guard, age)
         found = recommend(snapshot, limits)
         return HeadroomResponse(
             recommended_additional_workers=found.recommended_additional_workers,
@@ -808,7 +819,7 @@ class BallastService:
             per_worker_mib=limits.per_worker_mib,
             reserve_mib=limits.reserve_mib,
             max_recommended_slots=limits.max_recommended_slots,
-            observed_age_s=orch.sweep_age_s(),
+            observed_age_s=age,
         )
 
     def queue(self) -> QueueView | None:

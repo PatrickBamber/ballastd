@@ -260,7 +260,8 @@ the host memory pool and, on Windows while it is enforced, the commit limit.
 3. The answer is what fits, but at most `max_recommended_slots` minus the active reservations of the host pool
    (`active_workers`), and never below 0.
 
-`available_headroom_mib` is the result of step 1, at least 0. It is `null` when the telemetry cannot be trusted.
+`available_headroom_mib` is the result of step 1, at least 0. It is `null` when the memory figures are missing or
+cannot be trusted (order 1 below). If only the pressure guard cannot be read, it is still a number.
 `shortfall_mib` is a proven shortage below the safety floor, rounded up to MiB, else 0. It does not count `reserve_mib`, and
 it assumes that reservations whose use cannot be measured are fully used already. `safe_total_concurrency` is
 `active_workers` plus the recommended workers, or less than `active_workers` on `scale_down`.
@@ -290,7 +291,10 @@ The first one that applies is named:
 | `hold` | No worker fits, something above (1 to 6) refuses, or the telemetry is unknown | 0 |
 | `scale_down` | There is a proven shortage (`shortfall_mib` above 0), or the guard says the system is critically short | 0, and `safe_total_concurrency` is below `active_workers` (never below 0) |
 
-Unknown telemetry always gives `hold`, never `scale_up`.
+Nothing unknown ever gives `scale_up`. Memory figures that cannot be trusted (order 1) always give `hold`. If they are good and
+only the pressure guard cannot be read, the answer is `hold` too, or `scale_down` where the figures prove a shortage.
+
+Asking leaves no trace in the pressure guard, so it does not change what the next admission is told.
 
 ### Request and answer
 
@@ -300,8 +304,8 @@ Unknown telemetry always gives `hold`, never `scale_up`.
 | `reserve_mib` | `--reserve-mib` | 0 to 1048576 | `headroom_reserve_mib` |
 | `max_recommended_slots` | `--max-recommended-slots` | 1 to 1024 | `headroom_max_recommended_slots` |
 
-Values are plain whole numbers. An unknown or repeated parameter, or any other value, is refused with 422
-(`validation_error`); the CLI exits 2.
+Over HTTP a value is 1 to 10 plain digits. Any other value, and an unknown or repeated parameter, is refused with 422
+(`validation_error`). The CLI exits 2 for what is no whole number or out of range; it also reads `+16` and `1_6` as 16.
 
 ```sh
 ballast headroom                              # action and count, the reason, the figures

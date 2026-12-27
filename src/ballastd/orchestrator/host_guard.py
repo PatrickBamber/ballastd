@@ -286,21 +286,24 @@ class HostGuard:
         """In force from the next check on."""
         self._settings = settings
 
-    def _swapout_rate(self, written: int | None, now: int) -> float | None:
+    def _swapout_rate(self, written: int | None, now: int, *, peek: bool) -> float | None:
         """``now`` is from before ``written`` was read. Readings overlap, and one that began
         before the base was read changes nothing: a rate must not be forgotten for it."""
         with self._lock:
-            if self._base is not None and now < self._base[0]:
-                return self._rate
+            base, rate = self._base, self._rate
+            if base is not None and now < base[0]:
+                return rate
             if written is None:
-                self._base, self._rate = None, None
-            elif self._base is None:
-                self._base, self._rate = (now, written), None
-            elif now - self._base[0] >= _RATE_INTERVAL_NS:
-                grown = written - self._base[1]
-                self._rate = None if grown < 0 else grown * _NS / (now - self._base[0])
-                self._base = (now, written)
-            return self._rate
+                base, rate = None, None
+            elif base is None:
+                base, rate = (now, written), None
+            elif now - base[0] >= _RATE_INTERVAL_NS:
+                grown = written - base[1]
+                rate = None if grown < 0 else grown * _NS / (now - base[0])
+                base = (now, written)
+            if not peek:
+                self._base, self._rate = base, rate
+            return rate
 
     def read_programs(self) -> tuple[ProgramUsage, ...] | None:
         """All programs that ballastd did not start, or ``None`` if they cannot be read."""
@@ -311,9 +314,12 @@ class HostGuard:
         except (BallastError, OSError, ValueError):
             return None
 
-    def check(self, *, programs: bool = True, details: bool = True) -> HostVerdict:
+    def check(
+        self, *, programs: bool = True, details: bool = True, peek: bool = False
+    ) -> HostVerdict:
         """``programs=False`` leaves out the other programs, which take a run of ``ps``, and
-        ``details=False`` the figures that decide nothing. Every signal is read again."""
+        ``details=False`` the figures that decide nothing. Every signal is read again.
+        ``peek`` remembers nothing, so it does not change the rate that the next admission sees."""
         limits = self._settings
         if not programs:
             limits = limits.model_copy(update={"heavy_watch": False})
@@ -329,7 +335,7 @@ class HostGuard:
                 detail=f"the memory of this host cannot be read ({type(exc).__name__})",
             )
             return HostVerdict(limits.macos_guard, (broken,), None)
-        rate = self._swapout_rate(pressure.swapped_out_bytes, began)
+        rate = self._swapout_rate(pressure.swapped_out_bytes, began, peek=peek)
         found = self.read_programs() if limits.heavy_watch else None
         return evaluate(pressure, rate, found, limits)
 
