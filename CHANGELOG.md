@@ -80,6 +80,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   be reached" now names those rules too. The loopback address that a machine behind a proxy names for itself is no longer tried as a way to it.
 - The dashboard says how much of the memory promised to workloads is in swap, which is why there may be no room for new work while little is in use.
 - The dashboard's table of heavy programs fits a phone with a long program name, and `ballast bench` shows the home folder as `~`.
+- **Windows: `ballast link` could fail with "Access is denied" and lose the change** when the daemon read `links.json` at that moment, and left a temporary
+  file behind. It now waits a moment for the file, says so if that does not help, and tidies up.
 - A file that replaced a stale Unix socket is left in place even when it reused that socket's inode and timestamp.
 - Windows: a client that reset its connection before it was accepted could end the listener, so nobody reached the daemon, its linked machines or `ballast mcp` over HTTP any more.
 - Malformed input found by the new fuzz tests ends in a clear error: very deep JSON or TOML, bytes that are not UTF-8 on the stdio MCP server, lone
