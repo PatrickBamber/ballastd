@@ -4,7 +4,7 @@
 decides which model, speech service or other heavy program gets your computer's memory,
 and when. It works on one computer, and one dashboard can show all of yours.
 
-Version **0.6.3, alpha**. Apache-2.0. Interfaces may still change between minor versions.
+Version **0.6.4, alpha**. Apache-2.0. Interfaces may still change between minor versions.
 
 ![The ballastd dashboard: memory pools and running workloads](https://raw.githubusercontent.com/PatrickBamber/ballastd/main/docs/images/dashboard.png)
 
@@ -56,7 +56,7 @@ ballast demo
 To install from the repository instead of PyPI:
 
 ```sh
-uv tool install "ballastd[links] @ git+https://github.com/PatrickBamber/ballastd@v0.6.3"
+uv tool install "ballastd[links] @ git+https://github.com/PatrickBamber/ballastd@v0.6.4"
 ```
 
 After `ballast demo`, open `http://127.0.0.1:17433/ui`. These are three made-up machines: the demo starts no programs,
@@ -112,7 +112,7 @@ By default only this computer can reach the daemon.
 | Linux, AMD graphics card | Tested with synthetic fixtures only | **No real AMD hardware yet** |
 | macOS, Apple Silicon | Verified on an M2 Pro; tested on macOS in CI | No Docker workloads or `calibrate`. Metal memory outside resident memory stays charged |
 | Windows 11, AMD card | Daemon and GPU verified on a Radeon RX 9070 XT | Workloads end when the daemon stops. No Docker workloads. Not the Microsoft Store's Python |
-| Windows 11, NVIDIA card | Tested with simulated Windows calls in CI. Testing on an RTX 3080 Laptop GPU exposed issues | Free VRAM can read high and Windows can run out of commit space despite free RAM. The fixes in #37 are outside 0.6.3 |
+| Windows 11, NVIDIA card | Tested with simulated Windows calls in CI. Testing 0.6.3 on an RTX 3080 Laptop GPU exposed issues | 0.6.4 has fixes for free VRAM that read high and for the missing check of the Windows commit limit (#37). They still have to be verified on that laptop |
 | Windows, Intel card | Simulated calls in CI | Hardware verification pending |
 
 Linux needs cgroup v2. `ballast service` for Windows is a Task Scheduler task. Its start, stop and
