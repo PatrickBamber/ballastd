@@ -43,7 +43,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
@@ -78,7 +78,6 @@ from ballastd.identify import find_identity
 from ballastd.links import link
 from ballastd.ownership import Detected, OwnershipChange, OwnershipSettings
 from ballastd.transientscope import docker_path, new_unit, scope_prefix, wait_for_scope
-from ballastd.winloop import loop_factory
 
 if TYPE_CHECKING:
     from ballastd.api.schemas import DrainResponse
@@ -2539,8 +2538,7 @@ def mcp(
         asyncio.run(run_stdio(server))
         return
 
-    import uvicorn  # noqa: PLC0415
-
+    from ballastd import winloop  # noqa: PLC0415
     from ballastd.api.auth import AuthConfig, ensure_bind_allowed  # noqa: PLC0415
 
     try:
@@ -2549,7 +2547,7 @@ def mcp(
     except ConfigError as exc:
         _fail(EXIT_INVALID, exc.code, str(exc))
     click.echo(f"ballast mcp listening on http://{host}:{port}/mcp -> {client.target}", err=True)
-    config = uvicorn.Config(
+    winloop.run_app(
         create_mcp_app(server, auth),
         host=host,
         port=port,
@@ -2557,11 +2555,6 @@ def mcp(
         access_log=False,
         server_header=False,
     )
-    http = uvicorn.Server(config)
-    with suppress(KeyboardInterrupt), asyncio.Runner(loop_factory=loop_factory()) as runner:
-        runner.run(http.serve())
-    if not http.started:
-        sys.exit(3)
 
 
 @mcp.command("config")
