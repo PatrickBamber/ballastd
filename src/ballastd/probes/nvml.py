@@ -12,6 +12,7 @@ system RAM but charged to no cgroup (see :mod:`ballastd.probes.usage`).
 import csv
 import math
 import subprocess
+import time
 from collections.abc import Callable
 from contextlib import suppress
 
@@ -35,18 +36,27 @@ _UNAVAILABLE = frozenset(
 
 
 class NvmlProbe:
+    """``missing_for_s``: how long ``nvidia-smi`` counts as not installed once it was not found.
+    Looking for it goes through all of ``PATH``. A probe that has ever run it looks each time."""
+
     def __init__(
         self,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         timeout: float = 5,
         *,
         use_nvml: bool = True,
+        missing_for_s: float = 0,
+        clock: Callable[[], float] = time.monotonic,
     ):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ProbeError("invalid timeout")
         self.runner = runner
         self.timeout = timeout
         self.library = LibNvml() if use_nvml else None
+        self._missing_for_s = missing_for_s
+        self._clock = clock
+        self._ran = False
+        self._missing_until = -math.inf
 
     @property
     def direct(self) -> bool:
@@ -73,6 +83,8 @@ class NvmlProbe:
             return None
 
     def _query(self, query: str) -> list[list[str]]:
+        if self._clock() < self._missing_until:
+            return []
         try:
             result = self.runner(
                 ["nvidia-smi", "--query-" + query, "--format=csv,noheader,nounits"],
@@ -82,9 +94,12 @@ class NvmlProbe:
                 check=False,
             )
         except FileNotFoundError:
+            if not self._ran:
+                self._missing_until = self._clock() + self._missing_for_s
             return []
         except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
             raise ProbeError("NVIDIA inspection failed") from exc
+        self._ran = True
         if result.returncode:
             if result.returncode in (9, 12) or "No devices were found" in result.stdout:
                 return []

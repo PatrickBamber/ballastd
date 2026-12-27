@@ -11,6 +11,7 @@ import subprocess
 import tokenize
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import cache
 from html.parser import HTMLParser
 from importlib.resources import files
 from pathlib import Path
@@ -381,13 +382,25 @@ def test_gui_sources_have_no_inline_comments() -> None:
     assert "<!--" not in web_text("index.html")
 
 
+@cache
+def _scripts_in(session: Path) -> Path:
+    directory = session / "webui-scripts"
+    directory.mkdir()
+    (directory / "package.json").write_text('{"type": "module"}', "utf-8")
+    for name in SCRIPTS:
+        (directory / name).write_text(web_text(name), "utf-8")
+    return directory
+
+
+def shared_scripts(tmp_path: Path) -> Path:
+    """The shipped scripts, written once for all tests of this run, which only read them."""
+    return _scripts_in(tmp_path.parent)
+
+
 def run_script(tmp_path: Path, scenario: str, *args: str) -> dict[str, Any]:
     """Run the shipped ``app.js`` in Node against a stub page and a scripted daemon."""
     assert NODE is not None
-    (tmp_path / "package.json").write_text('{"type": "module"}', "utf-8")
-    for name in SCRIPTS:
-        (tmp_path / name).write_text(web_text(name), "utf-8")
-    script = tmp_path / "app.js"
+    script = shared_scripts(tmp_path) / "app.js"
     done = subprocess.run(
         [NODE, str(HARNESS), str(script), scenario, *args],
         capture_output=True,
