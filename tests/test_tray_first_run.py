@@ -182,6 +182,20 @@ def test_without_a_terminal_the_reason_is_shown(
     assert len(said) == int(unseen)
 
 
+def test_a_dialog_never_quotes_an_address_that_cannot_be_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    said: list[str] = []
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("BALLAST_URL", "http://localhost:not-a-port")
+    monkeypatch.setattr(alert_module, "alert", said.append)
+    done = CliRunner().invoke(main, ["tray", "--from-menu"])
+    assert done.exit_code == EXIT_INVALID
+    assert len(said) == 1
+    assert "cannot be used" in said[0]
+    assert "not-a-port" not in said[0]
+
+
 def test_a_configuration_made_meanwhile_is_not_called_unreadable_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
