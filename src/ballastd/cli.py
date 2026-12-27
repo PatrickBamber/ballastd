@@ -112,7 +112,7 @@ EXIT_NOT_EXECUTABLE = 127
 
 _GIB = 2**30
 _F = TypeVar("_F", bound=Callable[..., Any])
-_UNUSABLE = "The address or the token of ballastd cannot be used. `ballast status` says why"
+_UNUSABLE = "The address or the token of ballastd cannot be used. `ballast tray` says why"
 """For a dialog of the tray, as the reason can quote either."""
 
 
