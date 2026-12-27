@@ -9,8 +9,9 @@ from pathlib import Path
 import check_benchmarks
 import pytest
 from benchmark import isolated, journal, report
-from benchmark.common import outside, percentile
+from benchmark.common import outside
 
+from ballastd.bench.result import percentile
 from ballastd.config import load_config
 
 REPO = Path(__file__).resolve().parent.parent
@@ -38,7 +39,7 @@ def test_the_published_log_is_clean() -> None:
         ("removed-3"[::-1], "blocked_org_name"),
         ("removed-4"[::-1], "blocked_org_name"),
         ("someone" + "@example.org", "email_address"),
-        ("fd7a:115c" + ":a1e0::1", "private_ipv6"),
+        ("".join(("fd7a:115c", ":a1e0::1")), "private_ipv6"),
         ("box.tail1234" + ".ts.net", "private_host_name"),
         ("spark-" + "0a1b", "machine_host_name"),
         ("00:11:22" + ":33:44:55", "mac_address"),

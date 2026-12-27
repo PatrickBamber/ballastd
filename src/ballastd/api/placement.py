@@ -9,6 +9,7 @@ from typing import Literal
 from fastapi import FastAPI
 from pydantic import TypeAdapter
 
+from ballastd.api.queueview import queued_ahead
 from ballastd.api.schemas import PlanRequest, PlanResponse, ProfileView, ReadyResponse
 from ballastd.strict import Identifier, StrictModel
 from ballastd.workload import TargetFingerprint
@@ -33,16 +34,19 @@ class Candidate(PlacementRequest):
     headroom_bytes: int
     victims: tuple[Identifier, ...] = ()
     dependants: tuple[Identifier, ...] = ()
+    queued: int = 0
+    """Requests that wait there and would go first, by the queue policy of that machine."""
     preference: str = "normal"
     """What the user of this dashboard says about the machine."""
     recommended: bool = True
     """``False`` for a machine that is for choosing by hand only."""
 
-    def rank(self) -> tuple[bool, bool, int, int, int, str]:
+    def rank(self) -> tuple[bool, bool, int, int, int, int, str]:
         return (
             not self.recommended,
             not self.reuse,
             len(self.victims),
+            self.queued,
             _PREFERENCE.get(self.preference, 1),
             -self.headroom_bytes,
             self.environment,
@@ -133,10 +137,15 @@ async def compare_target(
             body = PlanRequest(workload=profile.name).model_dump_json().encode()
             status, data = await request(environment, "POST", "/plan", body)
             if status == 200:
-                return _choices(environment, profile, PlanResponse.model_validate_json(data))
+                found = _choices(environment, profile, PlanResponse.model_validate_json(data))
+            else:
+                return []
     except (ValueError, OSError):
         return []
-    return []
+    if all(choice.reuse for choice in found):
+        return found
+    queued = await queued_ahead(request, environment, profile)
+    return [c if c.reuse else c.model_copy(update={"queued": queued}) for c in found]
 
 
 def register_placement(

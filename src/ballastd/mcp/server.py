@@ -37,6 +37,8 @@ from ballastd.api.schemas import (
     ReservationReleaseArgs,
     ReservationRenewArgs,
     ReserveRequest,
+    TuneApplyRequest,
+    TunePlanRequest,
 )
 from ballastd.autosettings import AutoSettingsChange
 from ballastd.errors import BallastError
@@ -106,6 +108,9 @@ class Backend(Protocol):
     async def change_ownership(self, change: OwnershipChange) -> JsonObject: ...
     async def advanced_settings(self) -> JsonObject: ...
     async def change_advanced_settings(self, change: AdvancedSettingsChange) -> JsonObject: ...
+    async def bench(self) -> JsonObject: ...
+    async def tune_plan(self, request: TunePlanRequest) -> JsonObject: ...
+    async def tune_apply(self, request: TuneApplyRequest) -> JsonObject: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +208,18 @@ async def _change_advanced_settings(backend: Backend, args: AdvancedSettingsChan
     return await backend.change_advanced_settings(args)
 
 
+async def _bench(backend: Backend, _: NoArguments) -> JsonObject:
+    return await backend.bench()
+
+
+async def _tune_plan(backend: Backend, args: TunePlanRequest) -> JsonObject:
+    return await backend.tune_plan(args)
+
+
+async def _tune_apply(backend: Backend, args: TuneApplyRequest) -> JsonObject:
+    return await backend.tune_apply(args)
+
+
 TOOLS: tuple[Tool, ...] = (
     Tool(
         "get_status",
@@ -230,7 +247,8 @@ TOOLS: tuple[Tool, ...] = (
         "configured workload profile and lease it to `owner`. Blocks until the workload is "
         "ready (its readiness probe passed) or refused. `ttl_s`/`idle_ttl_s`: seconds, or "
         '"never" for no timer; '
-        "omit for the profile default. Release it with release_lease when done.",
+        "omit for the profile default. With `wait_s` (up to 60) it waits in the queue for room "
+        "instead of failing at once. Release it with release_lease when done.",
         AcquireRequest,
         Scope.MUTATE,
         _acquire,
@@ -274,8 +292,10 @@ TOOLS: tuple[Tool, ...] = (
         "measured and only the rest stays held; otherwise the reservation is unattributed and "
         "held in full. If others hold the memory now, it fails with `insufficient_memory`, "
         "`admissible_bytes` and `retry_after_s`; with `wait_s` (up to 60) it first waits that "
-        "long for room. Say who it is for in `identity`: your `thread_id` (in T3 Code the value of "
-        "T3CODE_THREAD_ID in your shell), and `run_id` or `job_id` if there is one. "
+        "long for room. Others may be ahead in the queue (`queue_ahead`, see `queue` of "
+        "get_status). Say who it is for in `identity`: your `thread_id` (the value of "
+        "BALLAST_OWNER_THREAD in your shell, or of the variable your app sets, such as "
+        "T3CODE_THREAD_ID in T3 Code), and `run_id` or `job_id` if there is one. "
         "Always release_reservation when done.",
         ReserveRequest,
         Scope.MUTATE,
@@ -356,9 +376,10 @@ TOOLS: tuple[Tool, ...] = (
     Tool(
         "get_advanced_settings",
         "Advanced settings",
-        "Whether admissions respect the commit limit (RAM plus page files, Windows) and how "
-        "much of it they leave free: value, allowed range, default, and where each value comes "
-        "from. Read-only.",
+        "In which order waiting work gets its turn (`queue_policy`, `queue_ageing_s`, "
+        "`queue_backfill`), how often the daemon looks at the memory, whether admissions respect "
+        "the commit limit (RAM plus page files, Windows), and how benchmarks (bench_*) and tuning "
+        "(tune_*) work: value, allowed range, default, and where each value comes from. Read-only.",
         NoArguments,
         Scope.READ,
         _advanced_settings,
@@ -372,6 +393,39 @@ TOOLS: tuple[Tool, ...] = (
         AdvancedSettingsChange,
         Scope.MUTATE,
         _change_advanced_settings,
+        read_only=False,
+    ),
+    Tool(
+        "run_benchmark",
+        "Benchmark this machine",
+        "Measure how fast ballastd is on its host: reading the memory, and starting, asking and "
+        "admitting in a private daemon that launches nothing. Takes up to `bench_time_limit_s` "
+        "(default 120 s), touches no workload, and keeps the result on the host. Only when the "
+        "user asked for it. Next: plan_tuning.",
+        NoArguments,
+        Scope.MUTATE,
+        _bench,
+        read_only=False,
+    ),
+    Tool(
+        "plan_tuning",
+        "Propose settings",
+        "Dry run: which settings a benchmark suggests for this host, and why. Changes nothing. "
+        "Show it to the user before apply_tuning. `advice` can only be done by a person, in "
+        "ballastd.toml.",
+        TunePlanRequest,
+        Scope.READ,
+        _tune_plan,
+    ),
+    Tool(
+        "apply_tuning",
+        "Apply proposed settings",
+        "Apply the `changes` of the plan with this `plan_id`, for everybody on this host; they "
+        "stay after a restart. Only when the user saw that plan and agreed. Undo with "
+        "set_advanced_settings and null.",
+        TuneApplyRequest,
+        Scope.MUTATE,
+        _tune_apply,
         read_only=False,
     ),
 )

@@ -35,7 +35,8 @@ def _dashboard(local: AsgiClient, remote: AsgiClient, calls: list[tuple[str, str
 
     async def request(peer: str, method: str, path: str, body: bytes) -> tuple[int, bytes]:
         calls.append((peer, path))
-        assert (method, path) in (("GET", "/profiles"), ("GET", "/ready"), ("POST", "/plan"))
+        reads = (("GET", "/profiles"), ("GET", "/ready"), ("GET", "/status"), ("POST", "/plan"))
+        assert (method, path) in reads
         if peer == "b" * 64:
             return 200, b"{}"
         if peer == "c" * 64:

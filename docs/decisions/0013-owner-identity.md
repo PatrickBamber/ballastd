@@ -15,7 +15,7 @@ owner was `reserve-<pid>` of a process that had already ended. How can a person 
 | --- | --- | --- | --- |
 | `owner` | A key to renew and release | The caller | Access |
 | `target` | A cgroup, or a process and its start time | ballastd, on every sweep | Its use is credited |
-| `identity` | Thread, run, job, program | The caller | It is shown |
+| `identity` | Thread, run, job, program | The caller | It is shown; [0019](0019-queue-policies.md) also orders the queue by it |
 
 `owner` could not take the thread: it is short, lower case and a key, while the thread IDs of T3 Code are long and hold `%` and `:`. If the
 thread were the key, one job of a thread could release the memory of another.
@@ -26,6 +26,7 @@ unknown fields.
 
 **Only names that were seen.** `T3CODE_THREAD_ID` was read inside real threads of T3 Code with Claude, Codex and Antigravity. T3 Code sets no variable for the
 run, so there is no default for it. Other apps can be added in the settings.
+`BALLAST_OWNER_THREAD`, which is read first, works with any harness; [0020](0020-harness-adapters.md) says what `bcoord` assumes.
 
 **Never the command line.** Only the name of the program is kept, and only if it is a plain word.
 

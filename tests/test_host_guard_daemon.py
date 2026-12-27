@@ -170,7 +170,10 @@ def test_limits_of_the_file_and_saved_ones_hold_from_the_first_admission(tmp_pat
 def test_every_row_goes_round_at_both_ends_of_its_range_and_not_beyond(tmp_path: Path) -> None:
     async def scenario(c: AsgiClient) -> None:
         for name, each in SETTINGS.items():
-            for value in (each.low, each.high):
+            if each.unit in ("choice", "folder"):
+                continue
+            ends = (False, True) if each.unit == "switch" else (each.low, each.high)
+            for value in ends:
                 done = await c.request("POST", PATH, {name: value})
                 assert done.status == 200, name
                 row = next(r for r in done.data["settings"] if r["name"] == name)
@@ -210,6 +213,7 @@ def test_the_cli_takes_numbers_shares_and_sizes(monkeypatch: pytest.MonkeyPatch)
                     "minimum": each.low,
                     "maximum": each.high,
                     "unit": each.unit,
+                    "choices": each.choices,
                     "source": "default",
                 }
                 for name, each in SETTINGS.items()

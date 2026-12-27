@@ -707,7 +707,8 @@ def test_late_readiness_is_rejected(store: StateStore) -> None:
         threading.Event().wait(0.1)
         return True
 
-    orch = make_orchestrator(SimHost(UMA), store, [spec("a", {"host": GIB})], readiness=slow)
+    late = spec("a", {"host": GIB}, startup_timeout_s=0.05)
+    orch = make_orchestrator(SimHost(UMA), store, [late], readiness=slow)
     with pytest.raises(StartFailed, match="not ready within"):
         run(orch.acquire("a", "agent"))
     assert not store.list_leases()

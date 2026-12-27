@@ -204,7 +204,7 @@ def connection_of(
 
     monkeypatch.setattr("ballastd.cli.resolve_connection", record)
     monkeypatch.setattr("ballastd.mcp.transports.run_stdio", no_stdio)
-    monkeypatch.setattr("uvicorn.run", lambda *_, **__: None)
+    monkeypatch.setattr("ballastd.winloop.run_app", lambda *_, **__: None)
     cleared = dict.fromkeys(name for name in os.environ if name.startswith("BALLAST"))
     result = CliRunner().invoke(main, args, env={**cleared, **env})
     assert result.exit_code == 0, result.output

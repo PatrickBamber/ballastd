@@ -37,6 +37,7 @@ from ballastd.metrics import MetricsSource, Reading, VllmReading, read_metrics
 from ballastd.orchestrator.cachewatch import CacheWatch
 from ballastd.orchestrator.engine import Orchestrator
 from ballastd.orchestrator.planner import release_gain
+from ballastd.store.sqlite import WorkloadRecord
 from ballastd.topology import PoolId
 from ballastd.usage import Idle, InUse, Unknown, Use, UseTracker
 
@@ -189,22 +190,33 @@ class Optimiser:
         self.cache.note(workload_id, reading, self._orch.now_ns())
         return asked
 
-    def use(self, workload_id: str) -> Use | None:
-        """``None`` unless it is running."""
-        lease = self._running(workload_id)
-        if lease is None:
-            return None
+    def awaiting_first_reading(self) -> bool:
+        """A running server with metrics that has not been read since it started."""
+        return any(not self._tracker.seen(wid) for wid in metrics_sources(self._orch))
+
+    def use(self, workload_id: str, record: WorkloadRecord | None = None) -> Use | None:
+        """``None`` unless it is running. ``record``: its row, if the caller has just read it."""
+        found = self._running(workload_id, record)
+        return None if found is None else self._use_lately(*found)
+
+    def _use_lately(self, record: WorkloadRecord, lease: Lease) -> Use:
         longest_s = 3 * self.interval_s + self.settings.answer_timeout_s
         lately = self._orch.now_ns() - round(longest_s * _NS)
-        return self._use(lease, read_since_ns=lately)
+        return self._use(record, lease, read_since_ns=lately)
 
-    def protection(self, workload_id: str, idle: Idle) -> str | None:
+    def protection(
+        self, workload_id: str, idle: Idle, record: WorkloadRecord | None = None
+    ) -> str | None:
         """Why it stays although it is idle; ``None`` if ``apply`` may stop it."""
-        held = self._held_back(workload_id, idle)
+        held = self._held_back(workload_id, idle, record)
         return None if held is None else held[1]
 
-    def _held_back(self, workload_id: str, idle: Idle) -> _Refusal | None:
-        name, rules = self._configured(workload_id)
+    def _held_back(
+        self, workload_id: str, idle: Idle, record: WorkloadRecord | None = None
+    ) -> _Refusal | None:
+        record = self._orch.store.get_workload(workload_id) if record is None else record
+        name = "" if record is None else record.spec_name
+        rules = self._rules_of(name)
         if not rules.evictable:
             return "pinned", "idle, but pinned (evictable = false)"
         if not rules.reclaim:
@@ -229,6 +241,10 @@ class Optimiser:
             self.settings = settings
             self._pressure.clear()
             self._revision += 1
+
+    def allow_age(self, max_age_s: float) -> None:
+        """How old a sweep may be, after the time between two of them changed."""
+        self._max_age = max_age_s
 
     def _rest(self) -> None:
         """The pause counts from the end of a stop: a slow one must not use it up."""
@@ -350,9 +366,10 @@ class Optimiser:
         candidates, kept = [], []
         for entry in self._orch.ledger.entries():
             wid = entry.workload_id
-            lease, use = self._running(wid), self.use(wid)
-            if lease is None or use is None:
+            found = self._running(wid)
+            if found is None:
                 continue
+            lease, use = found[1], self._use_lately(*found)
             refusal = self._refusal(wid, use)
             if refusal is not None or not isinstance(use, Idle):
                 code, reason = refusal or ("in_use", "in use")
@@ -444,35 +461,37 @@ class Optimiser:
 
     def _still_refused(self, candidate: Candidate, asked_at_ns: int | None) -> _Refusal | None:
         """Synchronous with the stop that follows, so nothing changes in between."""
-        lease = self._running(candidate.workload_id)
-        if lease is None or lease.lease_id != candidate.lease_id or asked_at_ns is None:
+        found = self._running(candidate.workload_id)
+        if found is None or found[1].lease_id != candidate.lease_id or asked_at_ns is None:
             return "busy", "it is no longer running"
         if self._orch.closing or self._orch.status().draining:
             return "busy", "the daemon is draining or stopping"
-        use = self._use(lease, read_since_ns=asked_at_ns)
+        use = self._use(*found, read_since_ns=asked_at_ns)
         if isinstance(use, Idle) and use.since_ns != candidate.since_ns:
             return "in_use", "used since the plan"
         return self._refusal(candidate.workload_id, use)
 
-    def _running(self, workload_id: str) -> Lease | None:
-        record = self._orch.store.get_workload(workload_id)
+    def _running(
+        self, workload_id: str, record: WorkloadRecord | None = None
+    ) -> tuple[WorkloadRecord, Lease] | None:
+        store = self._orch.store
+        record = store.get_workload(workload_id) if record is None else record
         if record is None or record.state is not WorkloadState.RUNNING:
             return None
         if self._orch.is_busy(workload_id):
             return None
-        return self._orch.store.get_lease_by_workload(workload_id)
+        lease = store.get_lease_by_workload(workload_id)
+        return None if lease is None else (record, lease)
 
-    def _configured(self, workload_id: str) -> tuple[str, IdleRules]:
-        record = self._orch.store.get_workload(workload_id)
-        name = "" if record is None else record.spec_name
-        return name, self._rules.get(name, self._default)
+    def _rules_of(self, spec_name: str) -> IdleRules:
+        return self._rules.get(spec_name, self._default)
 
-    def _use(self, lease: Lease, *, read_since_ns: int) -> Use:
+    def _use(self, record: WorkloadRecord, lease: Lease, *, read_since_ns: int) -> Use:
         used = lease.last_renewed_at_ns or lease.armed_at_ns or lease.created_at_ns
         return self._tracker.use(
             lease.workload_id,
             lease_used_ns=used,
-            idle_after_ns=round(self._configured(lease.workload_id)[1].idle_after_s * _NS),
+            idle_after_ns=round(self._rules_of(record.spec_name).idle_after_s * _NS),
             read_since_ns=read_since_ns,
         )
 

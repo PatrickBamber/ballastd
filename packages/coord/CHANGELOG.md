@@ -19,8 +19,19 @@ First version, 0.1.0, not released yet.
 - `bcoord enable` and `bcoord disable` turn it on and off. It is off after the installation.
 - `bcoord submit` starts a job that outlives the shell or the turn of an agent, and prints its ID at once. `bcoord jobs`,
   `status ID`, `wait`, `output` and `cancel` follow it. `--key` makes a repeated submission return the same job.
-- When a submitted job ends, `--wake` sends a message to the agent's thread, `--notify` runs a command and `--webhook` calls an address on this computer.
+- When a submitted job ends, `--wake` runs the wake command of the harness, `--notify` runs a command and `--webhook` calls an
+  address on this computer. If nobody can be woken, the job starts all the same, `submit --wake` says so on stderr, and
+  `bcoord wait` follows the job. Records and `submit --json` have `wake`, and `submit --json` also `wake_problem`.
+- No agent harness is assumed. `jobs.harness` is `command` (default), `none` or `t3-code`. `jobs.thread_env` is now
+  `BALLAST_OWNER_THREAD` and `jobs.wake_command` is empty. A configuration file of an earlier build keeps its T3 Code values and
+  works as before; without them, set `jobs.harness` to `t3-code`.
+- `bcoord skill` prints the instructions for an agent of any harness. `bcoord jobs --thread ID` and `bcoord cancel ID --thread ID`
+  are for a harness without a variable.
+- `bcoord mcp` serves the submitted jobs over MCP (stdio). It can start commands only with `--allow-submit`.
 - Jobs know the agent thread they run for, and pass it on to ballastd with the memory they reserve.
 - `bcoord disable` also removes its configuration directory if that is empty.
+- `bcoord` starts its helper processes with `python -P`, so a file such as `selectors.py` in the working directory is not imported by them.
 - Windows: a `batch` job runs below normal priority, and `--mem` also respects the commit limit. `--cpus` is not possible there.
+- `queue.policy` says who goes first when several jobs of a class wait for memory, with `queue.ageing_s` and `queue.backfill`. `auto`, the default, is what
+  ballastd says; without one it is `first_fit`, no order. `--priority` and `--estimate` are for the policies `priority` and `shortest`.
 - With a ballastd that enforces the commit limit, `--mem` waits until the job fits under it too.

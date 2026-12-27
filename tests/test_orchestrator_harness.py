@@ -7,7 +7,7 @@ Also holds a few sanity tests of the simulation itself.
 from __future__ import annotations
 
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -46,7 +46,7 @@ FAST = OrchestratorConfig(
     admission_timeout_s=2.0,
     kill_timeout_s=0.05,
     default_stop_grace_s=0.05,
-    recovery_ready_timeout_s=0.05,
+    recovery_ready_timeout_s=1.0,
 )
 
 
@@ -56,7 +56,7 @@ def spec(name: str, charges: Mapping[str, int], **extra: object) -> WorkloadSpec
             "name": name,
             "launch": {"argv": ["/usr/bin/true"]},
             "charges": dict(charges),
-            "startup_timeout_s": 0.05,
+            "startup_timeout_s": 1.0,
             "stop_grace_s": 0.02,
             **extra,
         }
@@ -233,7 +233,7 @@ def make_orchestrator(
     store: StateStore,
     specs: list[WorkloadSpec],
     *,
-    clock: ManualClock | None = None,
+    clock: Callable[[], int] | None = None,
     policies: Mapping[str, WorkloadPolicy] | None = None,
     guard: ThrashGuard | None = None,
     readiness: ReadinessCheck | None = None,

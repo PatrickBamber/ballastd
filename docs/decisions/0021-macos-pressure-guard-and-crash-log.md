@@ -1,4 +1,4 @@
-# 0018: macOS has a guard of its own, and a log that survives a crash
+# 0021: macOS has a guard of its own, and a log that survives a crash
 
 Status: accepted, December 2026.
 

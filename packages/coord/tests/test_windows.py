@@ -344,6 +344,7 @@ class Home:
             "USERPROFILE": str(root),
             "XDG_CONFIG_HOME": str(root / "config"),
             "XDG_STATE_HOME": str(root / "state"),
+            "BALLAST_URL": "http://127.0.0.1:1",
         }
         self.env.pop("BCOORD_JOB", None)
 
