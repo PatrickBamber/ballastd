@@ -65,6 +65,7 @@ from ballastd.api.environments import Environments
 from ballastd.api.fleet import register_fleet
 from ballastd.api.machines import register_machines
 from ballastd.api.placement import register_placement
+from ballastd.api.queueview import register_fleet_queue
 from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings, build_components
 from ballastd.api.schemas import (
     AcquireRequest,
@@ -127,6 +128,7 @@ from ballastd.orchestrator import (
     InsufficientMemory,
     LeaseEvicted,
     OrchestratorInconsistent,
+    QueuedBehind,
     RecentlyEvicted,
     RecoveryBlocked,
     ShuttingDown,
@@ -173,6 +175,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (OwnerIdentityRequired, 422),
     (ReservationConflict, 409),
     (InsufficientMemory, 409),
+    (QueuedBehind, 409),
     (EvictionFailed, 409),
     (DrainNotApproved, 409),
     (EvictionNotApproved, 409),
@@ -444,14 +447,18 @@ async def mcp_endpoint(request: Request, server: McpServer, auth: AuthConfig) ->
         )
     try:
         message = json.loads(await request.body())
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return JSONResponse(parse_error_response(str(exc)), status_code=400)
     reply = await server.handle(message, scopes=scopes)
     if reply is None:
         return Response(status_code=202)
     replies = reply if isinstance(reply, list) else [reply]
     forbidden = any(r.get("error", {}).get("code") == FORBIDDEN for r in replies)
-    return JSONResponse(reply, status_code=403 if forbidden else 200)
+    return Response(
+        content=json.dumps(reply, ensure_ascii=True, separators=(",", ":")),
+        status_code=403 if forbidden else 200,
+        media_type="application/json",
+    )
 
 
 # -- application -----------------------------------------------------------------------
@@ -562,6 +569,7 @@ def create_app(
     environments.install(_access)
     register_placement(app, environments.members, environments.request)
     register_fleet(app, environments.members, environments.request, _require(Scope.READ))
+    register_fleet_queue(app, environments.members, environments.request, _require(Scope.READ))
     register_machines(
         app,
         links,
@@ -644,14 +652,18 @@ def _install_routes(app: FastAPI, service: BallastService, auth: AuthConfig) -> 
             spec = _service(request).runtime.orchestrator.spec(body.workload)
             if spec.placement_group != body.placement_group:
                 raise ApiError(409, "placement_changed", "Profile changed. Request a new plan.")
-        result = await _service(request).acquire(
+        acquiring = _service(request).acquire(
             body.workload,
             body.owner,
             ttl_s=body.ttl_s,
             idle_ttl_s=body.idle_ttl_s,
             approved_victims=body.approved_victims,
+            wait_s=body.wait_s,
+            estimate_s=body.estimate_s,
         )
-        return _json(result, 201)
+        if body.wait_s:
+            return _json(await _while_connected(request, acquiring), 201)
+        return _json(await acquiring, 201)
 
     @app.post("/leases/{lease_id}/renew")
     async def renew(lease_id: str, body: OwnerRequest, _: Mutate, request: Request) -> JSONResponse:

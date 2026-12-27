@@ -51,6 +51,8 @@ class LocalBackend:
             ttl_s=request.ttl_s,
             idle_ttl_s=request.idle_ttl_s,
             approved_victims=request.approved_victims,
+            wait_s=request.wait_s,
+            estimate_s=request.estimate_s,
         )
         return result.model_dump(mode="json")
 
@@ -146,6 +148,8 @@ class RemoteBackend:
         client = self._client
         budget = await asyncio.to_thread(profile_acquire_timeout, client, request.workload)
         timeout = None if budget is None else max(client.timeout, budget)
+        if request.wait_s is not None:
+            timeout = (timeout or client.timeout) + request.wait_s
         body = request.model_dump(exclude_none=True)
         return await self._call("POST", "/leases", body, timeout=timeout)
 
