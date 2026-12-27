@@ -21,6 +21,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A reservation of `ballast mcp` over stdio ends with it,** also if the proxy is killed or its `reserve_memory` still waits. The
+  daemon releases what this proxy reserved as soon as its connection closes. After stdin ends, calls under way get 10 seconds.
+- The reply to `reserve_memory` and `POST /reservations` has `waited` and `wait_ms`, which include the time of an eviction, and
+  `release_reservation` over MCP now answers only with `reservation_id`, `released: true` and `status: "released"`. `attribution_problem` is null if no process or cgroup was named.
+- macOS: a reservation can name a background process whose group leader has already ended.
 - **macOS: `POST /reservations` is fast again.** 0.6.4 started 11 system tools for each reservation. The guard now reads its figures
   from the kernel in the daemon itself, fresh for every check, and starts none; a sweep starts `vm_stat` twice. No limit changed.
 - macOS: two readings of the guard at the same time could make it forget how fast the Mac writes to swap, and admit for up to a second.

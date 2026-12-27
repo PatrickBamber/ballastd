@@ -78,7 +78,8 @@ do not start work.
    {"tool": "renew_reservation", "arguments": {"reservation_id": "rsv-0123abcd", "owner": "codex-task-1"}}
    ```
 
-3. Call `release_reservation` as soon as the job ends.
+3. Call `release_reservation` as soon as the job ends. Over stdio the reservation also ends when this MCP server ends, whatever its `ttl_s`. For a job that
+   outlives your session use `ballast reserve SIZE -- CMD` instead.
 
    ```json
    {"tool": "release_reservation", "arguments": {"reservation_id": "rsv-0123abcd", "owner": "codex-task-1"}}

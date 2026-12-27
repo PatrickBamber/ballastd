@@ -1782,16 +1782,7 @@ CONTAINER_WAIT_S = 60.0
 """After this a reservation says that its container is not there yet, and goes on looking."""
 
 
-def _local_boot_id() -> str | None:
-    """This host's boot id, so a daemon elsewhere refuses our cgroups and PIDs."""
-    try:
-        if hostos.is_windows():
-            return str(importlib.import_module("ballastd.probes.windows_jobs").read_boot_id())
-        probes = importlib.import_module("ballastd.probes")
-        probe = probes.MacosUnifiedMemoryProbe if hostos.is_macos() else probes.LinuxUMAProbe
-        return str(probe().read_boot_id())
-    except BallastError:
-        return None
+_local_boot_id = hostos.local_boot_id
 
 
 class _ReservationSession(_HeldSession):
@@ -3141,11 +3132,16 @@ def mcp(
     )
     from ballastd.mcp.backends import RemoteBackend  # noqa: PLC0415
     from ballastd.mcp.server import McpServer  # noqa: PLC0415
+    from ballastd.mcp.session import stdio_session  # noqa: PLC0415
     from ballastd.mcp.transports import create_mcp_app, run_stdio  # noqa: PLC0415
 
-    server = McpServer(RemoteBackend(client, os.environ if transport == "stdio" else None))
+    backend = RemoteBackend(client, os.environ if transport == "stdio" else None)
+    server = McpServer(backend)
     if transport == "stdio":
-        asyncio.run(run_stdio(server))
+        with stdio_session(client) as session:
+            backend.session = session
+            server.on_eof = session.end
+            asyncio.run(run_stdio(server))
         return
 
     from ballastd import winloop  # noqa: PLC0415

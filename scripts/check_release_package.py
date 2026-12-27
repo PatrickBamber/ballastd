@@ -243,7 +243,7 @@ def check_install(wheel: Path, version: str, work: Path) -> list[str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(dropped)}
     run(["uv", "venv", "--quiet", "--python", sys.executable, str(venv)], cwd=work, env=env)
     bin_dir = venv / ("Scripts" if os.name == "nt" else "bin")
-    python = str(bin_dir / "python")
+    python = str(bin_dir / ("python.exe" if os.name == "nt" else "python"))
     run(["uv", "pip", "install", "--quiet", "--python", python, str(wheel)], cwd=work, env=env)
     env["HOME"] = str(home)
     problems: list[str] = []

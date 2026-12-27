@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ballastd.errors import PlatformUnsupportedError
+from ballastd.errors import BallastError, PlatformUnsupportedError
 
 try:
     import fcntl
@@ -48,6 +48,7 @@ __all__ = [
     "is_packaged_windows_python",
     "is_redirect",
     "is_windows",
+    "local_boot_id",
     "open_private",
     "owned_by_user",
     "require_daemon_host",
@@ -305,3 +306,15 @@ def getuid(feature: str) -> int:
         require_posix(feature)
         raise PlatformUnsupportedError(f"{feature} needs os.getuid()")  # pragma: no cover
     return int(func())
+
+
+def local_boot_id() -> str | None:
+    """This host's boot id, so a daemon elsewhere refuses our cgroups, PIDs and stdio sessions."""
+    try:
+        if is_windows():
+            return str(importlib.import_module("ballastd.probes.windows_jobs").read_boot_id())
+        probes = importlib.import_module("ballastd.probes")
+        probe = probes.MacosUnifiedMemoryProbe if is_macos() else probes.LinuxUMAProbe
+        return str(probe().read_boot_id())
+    except BallastError:
+        return None

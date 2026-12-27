@@ -31,6 +31,7 @@ import math
 import os
 import platform
 import re
+import secrets
 import signal
 import socket
 import stat
@@ -60,6 +61,7 @@ from ballastd.api.auth import (
     bearer_token,
     browser_refusal,
     ensure_bind_allowed,
+    is_loopback_host,
 )
 from ballastd.api.environments import Environments
 from ballastd.api.fleet import register_fleet
@@ -82,6 +84,9 @@ from ballastd.api.schemas import (
     ReservationOwnerBody,
     ReservationRenewBody,
     ReserveRequest,
+    ReserveResponse,
+    StdioReserveRequest,
+    StdioSessionRequest,
     StopRequest,
     TuneApplyRequest,
     TunePlanRequest,
@@ -122,6 +127,7 @@ from ballastd.errors import (
     UnknownReservation,
     UnknownWorkload,
 )
+from ballastd.hostos import local_boot_id
 from ballastd.links import Links
 from ballastd.mcp.server import (
     FORBIDDEN,
@@ -170,6 +176,7 @@ _CONNECTED_S = 0.5
 
 _DRAIN_ALL = DrainBody()
 _NO_ARGUMENTS = NoArguments()
+_RELEASE_AGAIN_S = (0.5, 1.0, 2.0, 4.0, 0.0)
 _NEWEST_RUN = TunePlanRequest()
 
 _STATUS: tuple[tuple[type[BallastError], int], ...] = (
@@ -245,12 +252,14 @@ def error_body(
     return {"error": {"code": code, "message": message, "details": details or []}}
 
 
-async def _while_connected(request: Request, work: Coroutine[Any, Any, _T]) -> _T:
+async def _while_connected(
+    request: Request, work: Coroutine[Any, Any, _T], *, active: Callable[[], bool] | None = None
+) -> _T:
     """The result of ``work``, which is cancelled once nobody is there to receive it."""
     task = asyncio.ensure_future(work)
     try:
         while not (await asyncio.wait({task}, timeout=_CONNECTED_S))[0]:
-            if await request.is_disconnected():
+            if (active is not None and not active()) or await request.is_disconnected():
                 task.cancel()
                 await asyncio.wait({task})
                 if task.cancelled():
@@ -258,6 +267,91 @@ async def _while_connected(request: Request, work: Coroutine[Any, Any, _T]) -> _
         return await task
     finally:
         task.cancel()
+
+
+def _require_running(request: Request) -> None:
+    """Said before a session is looked up, as a closing daemon has none."""
+    if _service(request).runtime.orchestrator.closing:
+        raise ShuttingDown("the daemon is shutting down; no new reservations are admitted")
+
+
+class _StdioSession(Response):
+    """An open response that stands for one ``ballast mcp`` stdio proxy.
+
+    The operating system closes its connection however the proxy ends, and then the
+    reservations admitted through this session are released, no others. While the daemon
+    itself shuts down nothing is released: the job behind the proxy still runs, and a
+    reservation outlives a restart of the daemon.
+    """
+
+    def __init__(self, service: BallastService, sessions: dict[str, _StdioSession]) -> None:
+        self.key = secrets.token_hex(16)
+        super().__init__(headers={"Ballast-Session": self.key, "Cache-Control": "no-store"})
+        del self.headers["content-length"]
+        self.service = service
+        self.sessions = sessions
+        self.held: dict[str, tuple[str, int]] = {}
+
+    @property
+    def closing(self) -> bool:
+        return self.service.runtime.orchestrator.closing
+
+    def _release(self, rid: str, owner: str, created: int) -> bool:
+        """Whether nothing is left to do for ``rid``."""
+        orch = self.service.runtime.orchestrator
+        try:
+            current = orch.store.get_reservation(rid)
+            if current is not None and current.created_at_ns == created:
+                orch.release_reservation(rid, owner)
+        except BallastError as exc:
+            log.warning("cannot release %s of an ended stdio session: %s", rid, exc.code)
+            return False
+        return True
+
+    async def _release_all(self) -> None:
+        """A store that fails for a moment gets a few more attempts; then the TTL applies."""
+        for wait_s in _RELEASE_AGAIN_S:
+            self.held = {rid: of for rid, of in self.held.items() if not self._release(rid, *of)}
+            if not self.held:
+                return
+            await asyncio.sleep(wait_s)
+            if self.closing:
+                return
+
+    async def reserve(self, body: ReserveRequest) -> ReserveResponse:
+        """Admission and its record are one synchronous step, so none falls in between."""
+        made = await self.service.reserve(body)
+        view = made.reservation
+        if self.key not in self.sessions:
+            self._release(view.reservation_id, view.owner, view.created_at_ns)
+            raise AdmissionTimeout("stdio session ended during admission")
+        if len(self.held) >= 128:
+            live = self.service.runtime.orchestrator.ledger.reservations()
+            self.held = {
+                r.reservation_id: self.held[r.reservation_id]
+                for r in live
+                if r.reservation_id in self.held
+            }
+        self.held[view.reservation_id] = (view.owner, view.created_at_ns)
+        return made
+
+    async def __call__(self, scope: AsgiScope, receive: Receive, send: Send) -> None:
+        self.sessions[self.key] = self
+        try:
+            await send({"type": "http.response.start", "status": 200, "headers": self.raw_headers})
+            await send({"type": "http.response.body", "body": b" ", "more_body": True})
+            while not self.closing:
+                try:
+                    message = await asyncio.wait_for(receive(), 1)
+                except TimeoutError:
+                    continue
+                if message["type"] == "http.disconnect":
+                    return
+            await send({"type": "http.response.body", "body": b""})
+        finally:
+            self.sessions.pop(self.key, None)
+            if not self.closing:
+                await self._release_all()
 
 
 def _json(model: BaseModel | tuple[BaseModel, ...], status: int = 200) -> JSONResponse:
@@ -320,6 +414,21 @@ def _require(scope: Scope) -> Callable[[Request], Awaitable[None]]:
 
 Read = Annotated[None, Depends(_require(Scope.READ))]
 Mutate = Annotated[None, Depends(_require(Scope.MUTATE))]
+
+
+async def _require_local(request: Request) -> None:
+    """Only a peer on this computer: over a network a lost connection proves no exit."""
+    server = request.scope.get("server")
+    if server is not None and server[1] is None:
+        return
+    host = "" if request.client is None else request.client.host
+    if not is_loopback_host(host.removeprefix("::ffff:")):
+        raise ApiError(
+            403, "loopback_only", "stdio sessions are only for programs on this computer"
+        )
+
+
+Local = Annotated[None, Depends(_require_local)]
 
 #: Paths reachable without a bearer token.
 OPEN_PATHS = frozenset({"/health"})
@@ -727,6 +836,32 @@ def _install_routes(app: FastAPI, service: BallastService, auth: AuthConfig) -> 
     @app.get("/reservations")
     async def reservations(_: Read, request: Request) -> JSONResponse:
         return _json(_service(request).reservations())
+
+    sessions: dict[str, _StdioSession] = {}
+
+    @app.post("/mcp/session")
+    async def stdio_session(
+        body: StdioSessionRequest, _: Mutate, __: Local, request: Request
+    ) -> Response:
+        _require_running(request)
+        if body.boot_id != await asyncio.to_thread(local_boot_id):
+            raise ApiError(403, "loopback_only", "this stdio proxy runs on another computer")
+        return _StdioSession(_service(request), sessions)
+
+    @app.post("/mcp/reservations")
+    async def stdio_reserve(
+        body: StdioReserveRequest, _: Mutate, __: Local, request: Request
+    ) -> JSONResponse:
+        _require_running(request)
+        session = sessions.get(body.session)
+        if session is None:
+            raise ApiError(409, "session_closed", "stdio reservation session is closed")
+        return _json(
+            await _while_connected(
+                request, session.reserve(body.request), active=lambda: body.session in sessions
+            ),
+            201,
+        )
 
     @app.post("/reservations")
     async def reserve(body: ReserveRequest, _: Mutate, request: Request) -> JSONResponse:

@@ -104,6 +104,8 @@ __all__ = [
     "ReserveResponse",
     "ShareView",
     "StatusResponse",
+    "StdioReserveRequest",
+    "StdioSessionRequest",
     "StopRequest",
     "TuneApplyRequest",
     "TuneApplyResponse",
@@ -291,6 +293,20 @@ class ReservationAttributeBody(StrictModel):
         if self.pid_start is not None and self.pid is None:
             raise ValueError("`pid_start` needs `pid`")
         return self
+
+
+class StdioSessionRequest(StrictModel):
+    """Body of ``POST /mcp/session``."""
+
+    boot_id: Annotated[str, Strict(), StringConstraints(min_length=1, max_length=128)]
+    """The proxy's own. Through a tunnel both ends look like loopback, but this differs."""
+
+
+class StdioReserveRequest(StrictModel):
+    """Body of ``POST /mcp/reservations``: a reservation that ends with its stdio session."""
+
+    session: Annotated[str, Strict(), StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+    request: ReserveRequest
 
 
 class ReservationOwnerBody(StrictModel):
@@ -858,7 +874,7 @@ class ReservationView(StrictModel):
     debt_bytes: ByteCount | None = None
     """What it still withholds from headroom: ``max(0, bytes - usage_bytes)``."""
     attribution_problem: StrictStr | None = None
-    """Why it is held in full (``None``: its usage is measured)."""
+    """Why a requested attribution failed, if any."""
     identity: OwnerIdentity | None = None
     """Who it is for, as its caller says. Not verified."""
     identified: StrictBool = False
@@ -888,6 +904,8 @@ class OwnershipResponse(StrictModel):
 
 
 class ReserveResponse(StrictModel):
+    waited: StrictBool
+    wait_ms: StrictFloat
     reservation: ReservationView
     evicted: tuple[Identifier, ...]
     plan: PlanResponse | None

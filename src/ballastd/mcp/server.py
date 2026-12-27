@@ -177,7 +177,8 @@ async def _renew_reservation(backend: Backend, args: ReservationRenewArgs) -> Js
 
 
 async def _release_reservation(backend: Backend, args: ReservationReleaseArgs) -> JsonObject:
-    return await backend.release_reservation(args)
+    await backend.release_reservation(args)
+    return {"reservation_id": args.reservation_id, "released": True, "status": "released"}
 
 
 async def _drain(backend: Backend, args: DrainRequest) -> JsonObject:
@@ -299,7 +300,8 @@ TOOLS: tuple[Tool, ...] = (
         "get_status). Say who it is for in `identity`: your `thread_id` (the value of "
         "BALLAST_OWNER_THREAD in your shell, or of the variable your app sets, such as "
         "T3CODE_THREAD_ID in T3 Code), and `run_id` or `job_id` if there is one. "
-        "Always release_reservation when done.",
+        "Always release_reservation when done. Over stdio it also ends when this server ends, "
+        "whatever its TTL: use `ballast reserve SIZE -- CMD` for a job that outlives your session.",
         ReserveRequest,
         Scope.MUTATE,
         _reserve,
@@ -478,6 +480,7 @@ def _validation_details(exc: ValidationError) -> list[JsonObject]:
 
 class McpServer:
     def __init__(self, backend: Backend, *, tools: tuple[Tool, ...] = TOOLS) -> None:
+        self.on_eof: Callable[[], None] | None = None
         self._backend = backend
         self._tools: Mapping[str, Tool] = {t.name: t for t in tools}
         self._descriptions: list[JsonObject] | None = None
