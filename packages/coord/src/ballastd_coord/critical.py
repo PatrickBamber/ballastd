@@ -30,6 +30,7 @@ from typing import Final
 __all__ = [
     "DEFAULT_TIER",
     "MOST_IDS",
+    "MOST_SECONDS",
     "TIERS",
     "Node",
     "Plan",
@@ -54,6 +55,8 @@ LONGEST: Final = 1000
 MOST_COUNTED: Final = 900
 """One point for each job that it unblocks, up to this."""
 MOST_IDS: Final = 32
+MOST_SECONDS: Final = 31_536_000
+"""The longest estimate, a year. The file of a job of an earlier build may hold more."""
 _ID_RE: Final = re.compile(r"[0-9a-f]{12}|[0-9a-f]{32}")
 
 Place = tuple[float, float, str]
@@ -137,6 +140,10 @@ def _dependents_first(nodes: Mapping[str, Node], dependents: Mapping[str, set[st
     return [*order, *sorted(each for each in nodes if each not in done)]
 
 
+def _estimate(node: Node) -> float:
+    return min(node.estimate_s, MOST_SECONDS) if node.estimate_s > 0 else 0.0
+
+
 def analyse(jobs: Collection[Node]) -> Plan:
     """The same jobs give the same plan, whatever order they come in."""
     nodes = {node.id: node for node in jobs}
@@ -146,14 +153,14 @@ def analyse(jobs: Collection[Node]) -> Plan:
             dependents[needed].add(node.id)
     linked = {each for each, found in dependents.items() if found}
     linked |= {each for found in dependents.values() for each in found}
-    said = sorted(nodes[each].estimate_s for each in linked if nodes[each].estimate_s > 0)
+    said = sorted(filter(None, (_estimate(nodes[each]) for each in linked)))
     usual = math.fsum(said) / len(said) if said else 1.0
     lengths: dict[str, float] = {}
     behind: dict[str, set[str]] = {}
     tiers: dict[str, str] = {}
     for each in _dependents_first(nodes, dependents):
         known = [other for other in dependents[each] if other in lengths]
-        own = nodes[each].estimate_s if said and nodes[each].estimate_s > 0 else usual
+        own = (_estimate(nodes[each]) if said else 0.0) or usual
         lengths[each] = own + max((lengths[other] for other in known), default=0.0)
         behind[each] = set(known).union(*(behind[other] for other in known)) - {each}
         chosen = (nodes[each].tier, *(tiers[other] for other in known))

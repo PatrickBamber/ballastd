@@ -28,6 +28,7 @@ UNKNOWN: Final = "unknown"
 _NEW: Final = "this job"
 _SUBMITTED: Final = 32
 _NAMED: Final = 3
+_UNKNOWN_KEPT: Final = 512
 
 
 class DependencyError(Exception):
@@ -130,14 +131,20 @@ class Graph:
         job, record = self._live(job_id), self._record(job_id)
         if record is not None and (record.finished or record.started_at is not None):
             return False
+        if job is None and any(each["submitted"] == job_id for each in self._ended.values()):
+            return False
         return record is not None if job is None else job.state == "waiting"
 
     def link(self, job_id: str, blocks: Collection[str]) -> None:
-        """Writes down that these jobs wait for this one, and forgets those that ended."""
+        """Writes down that these jobs wait for this one, and forgets those that ended. One that is
+        not known may be there all the same, if its file cannot be read now: only the oldest above
+        a number are forgotten."""
+        states = {each: self.state(each) for each in self.links}
+        gone = [each for each, state in states.items() if state == UNKNOWN][:-_UNKNOWN_KEPT]
         links = {
             each: found
             for each, found in self.links.items()
-            if self.state(each) not in FINISHED | {UNKNOWN}
+            if states[each] not in FINISHED and each not in gone
         }
         for each in blocks:
             links[each] = (*links.get(each, ()), job_id)

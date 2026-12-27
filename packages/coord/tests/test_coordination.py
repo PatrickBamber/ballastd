@@ -257,6 +257,24 @@ def test_a_benchmark_that_depends_on_a_waiting_batch_job_lets_it_go_first(home: 
     assert home.logged() == ["gate", "build", "bench"]
 
 
+def test_what_a_nested_job_depends_on_runs_while_its_benchmark_waits(home: Home) -> None:
+    home.start("gate", "--class", "benchmark", gate="go")
+    until(lambda: home.logged() == ["gate"])
+    home.start("needed", "--tier", "background")
+    needed = home.known("needed")["needed"]
+    inner = [*BCOORD, "run", "--depends-on", needed, "--", *home.work("inner")]
+    outer = subprocess.Popen(
+        [*BCOORD, "run", "--class", "benchmark", "--tier", "critical", "--", *inner],
+        env=home.env,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    home.started.append(outer)
+    home.open("go")
+    assert ended(outer)[0] == 0
+    assert home.logged() == ["gate", "needed", "inner"]
+
+
 def test_a_killed_dependency_counts_as_failed(home: Home) -> None:
     dependency = home.start("killed", "--class", "latency", gate="never")
     waits = home.start("waits", "--depends-on", home.known("killed")["killed"])
@@ -275,6 +293,7 @@ def test_wrong_dependencies_are_refused_and_start_nothing(home: Home) -> None:
     many, more = (",".join(f"{part}{each:011x}" for each in range(17)) for part in "ab")
     cases = {
         ("--tier", "urgent"): "invalid choice",
+        ("--estimate", "1e308"): "at most 31536000",
         ("--depends-on", "../../etc"): "is no job ID",
         ("--depends-on", ""): "is no job ID",
         ("--depends-on", "f" * 12): "there is no job",

@@ -117,12 +117,13 @@ def submit(asked: Submission, config: Config, registry: Registry) -> tuple[Recor
             raise
     try:
         problem = _launch(store, record, asked, config)
+        if problem is not None and blocks:
+            with registry.locked(), suppress(OSError):
+                Graph(registry, limits.grace_s).unlink(record.id)
     finally:
         os.close(lock)
     if problem is not None:
-        with registry.locked(), suppress(UnknownJob, OSError):
-            if blocks:
-                Graph(registry, limits.grace_s).unlink(record.id)
+        with registry.locked(), suppress(UnknownJob):
             store.settled(record.id)
         raise Refused(problem)
     return store.read(record.id), False

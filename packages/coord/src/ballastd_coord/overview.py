@@ -57,7 +57,10 @@ def _view(
     arranged = rules.arranged(jobs, ready, order, turns=turns, now=now, largest=most, places=places)
 
     def shown(job: Job) -> Json:
-        standing = plan.standings[job.node]
+        standing, waits = plan.standings[job.node], job.id in ready
+        score = float(standing.points)
+        if waits:
+            score = plan.score(job.node, now, queue.ageing_s, queue.ageing_boost)
         return {
             "id": job.node,
             "name": job.name,
@@ -67,14 +70,14 @@ def _view(
             "tier": job.tier or queue.default_tier,
             "effective_tier": standing.tier,
             "priority": job.priority,
-            "score": round(plan.score(job.node, now, queue.ageing_s, queue.ageing_boost), 1),
+            "score": round(score, 1),
             "on_critical_path": standing.on_path,
             "unblocks": standing.unblocks,
             "estimate_s": job.estimate_s or None,
             "memory_bytes": job.memory_bytes,
             "depends_on": list(job.depends_on),
             "blocks": list(job.blocks),
-            "waited_s": round(max(0.0, now - job.joined), 1) if job.state == "waiting" else None,
+            "waited_s": round(max(0.0, now - job.joined), 1) if waits else None,
             "why": job.why,
         }
 

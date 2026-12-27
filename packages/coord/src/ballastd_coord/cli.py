@@ -39,7 +39,7 @@ from ballastd_coord.config import (
     size,
     state_directory,
 )
-from ballastd_coord.critical import MOST_IDS, TIERS, identifiers
+from ballastd_coord.critical import MOST_IDS, MOST_SECONDS, TIERS, identifiers
 from ballastd_coord.harness import Wake
 from ballastd_coord.jobs import Jobs, Record, UnknownJob
 from ballastd_coord.notify import Plan, check_webhook, words
@@ -56,6 +56,13 @@ def _positive(text: str) -> float:
     value = float(text)
     if not math.isfinite(value) or value <= 0:
         raise argparse.ArgumentTypeError("has to be more than 0")
+    return value
+
+
+def _estimate(text: str) -> float:
+    value = _positive(text)
+    if value > MOST_SECONDS:
+        raise argparse.ArgumentTypeError(f"has to be at most {MOST_SECONDS} seconds")
     return value
 
 
@@ -130,7 +137,7 @@ def _run_options(run: argparse.ArgumentParser) -> None:
     )
     run.add_argument(
         "--estimate",
-        type=_positive,
+        type=_estimate,
         metavar="SECONDS",
         help="how long it will take (queue.policy shortest)",
     )

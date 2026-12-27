@@ -10,6 +10,7 @@ from ballastd_coord.registry import Job
 
 __all__ = [
     "arranged",
+    "behind",
     "family",
     "human",
     "memory_reason",
@@ -39,24 +40,38 @@ def family(jobs: Sequence[Job], job_id: str) -> set[str]:
     return found
 
 
+def behind(jobs: Sequence[Job], job_id: str) -> set[str]:
+    """This job and all that cannot go on before it ended: those that it was started from, those
+    that depend on it, and again what waits for them in the same way. Without dependencies this is
+    :func:`family`. Whatever holds this job back must not be one of them."""
+    known = {job.id: job for job in jobs}
+    found: set[str] = set()
+    left = [job_id]
+    while left:
+        each = left.pop()
+        if not each or each in found:
+            continue
+        found.add(each)
+        if (job := known.get(each)) is not None:
+            left += [job.parent, *(other.id for other in jobs if job.node in other.blocked_on)]
+    return found
+
+
 def _names(jobs: Iterable[Job]) -> str:
     return ", ".join(f"{job.name} ({job.id})" for job in jobs)
 
 
 def _parked(jobs: Sequence[Job], job: Job) -> bool:
-    """Whether something that this job started pauses, waits for another job that it depends on,
-    or waits for its turn as a benchmark.
+    """Whether something that this job started, or that such a job depends on, pauses, or waits for
+    its turn as a benchmark.
 
     The job is then taken to wait for it. Otherwise two scripts that each start a benchmark would
     wait for each other for ever.
     """
     return any(
-        job.id in family(jobs, other.id)
-        and (
-            other.state == "paused"
-            or bool(other.blocked_on)
-            or (other.kind == "benchmark" and other.state == "waiting")
-        )
+        job.id in behind(jobs, other.id)
+        and not other.blocked_on
+        and (other.state == "paused" or (other.kind == "benchmark" and other.state == "waiting"))
         for other in jobs
         if other.id != job.id
     )
@@ -68,10 +83,11 @@ def turn_reason(jobs: Sequence[Job], mine: Job, places: Places | None = None) ->
     A benchmark that waits holds back new batch jobs too, or it would never get its turn. But not
     what a running batch job starts: the benchmark waits for that job anyway. What a job started
     itself never waits for that job, nor that job for it. One that waits for a job that it depends
-    on has no turn yet and holds back nobody: that job may be one of those.
+    on has no turn yet and holds back nobody: that job may be one of those. What such a job depends
+    on counts as if it was started by whoever waits for it.
     """
-    own = family(jobs, mine.id)
-    above = [job for job in jobs if job.id in own and job.id != mine.id]
+    own = behind(jobs, mine.id)
+    above = [job for job in jobs if job.id in own and job.id != mine.id and job.state != "waiting"]
     others = [job for job in jobs if job.id not in own and mine.id not in family(jobs, job.id)]
     benchmarks = [job for job in others if job.kind == "benchmark" and not job.blocked_on]
     running = [job for job in benchmarks if job.state == "running"]
@@ -100,6 +116,9 @@ def must_pause(jobs: Sequence[Job], job_id: str) -> str | None:
     own = family(jobs, job_id)
     if any(job.kind != "batch" for job in jobs if job.id in own):
         return None
+    after = behind(jobs, job_id)
+    if any(job.kind == "benchmark" and job.state != "waiting" for job in jobs if job.id in after):
+        return None
     waiting = [
         job
         for job in jobs
@@ -112,10 +131,12 @@ def must_pause(jobs: Sequence[Job], job_id: str) -> str | None:
 
 
 def _queued(jobs: Sequence[Job], job: Job) -> bool:
-    """Whether a job has a place in the queue for memory. Not one that a job which is still there
-    started: that one waits for it, and whoever is ahead may wait for the memory of that one. A
+    """Whether a job has a place in the queue for memory. Not one that a job which has begun waits
+    for, as it started it or something that depends on it: whoever is ahead may wait for the
+    memory of that one. A
     benchmark has its own turn, and one that waits for a dependency has none yet."""
-    nested = any(each.id in family(jobs, job.id) and each.id != job.id for each in jobs)
+    after = behind(jobs, job.id) - {job.id}
+    nested = any(each.id in after and each.state != "waiting" for each in jobs)
     ready = job.kind != "benchmark" and not job.blocked_on
     return job.memory_bytes > 0 and ready and not nested
 

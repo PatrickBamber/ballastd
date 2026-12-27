@@ -70,7 +70,8 @@ bcoord queue                                      # what runs, what is next, wha
 ```
 
 `--depends-on` and `--blocks` take up to 32 IDs each, with commas or repeated. They are those of `submit`, `queue` and `status`, also of jobs
-that `bcoord run` started. To block a job is the same as to be a dependency of it.
+that `bcoord run` started. To block a job is the same as to be a dependency of it. So if the blocking job fails, the other one is not started,
+also if it is of another thread: all jobs run as the same user.
 
 **A job never starts before its dependencies succeeded.** This holds for every class, and also with `queue.critical_path = false`.
 
@@ -90,7 +91,7 @@ Time spent on dependencies does not count for `wait.longest_s` or for ageing. An
 **The critical path.** The jobs that have not ended form a graph. For each of them:
 
 - the *effective tier* is the highest of its own and of all jobs that wait for it, directly or not;
-- the *length* is that of the longest chain that begins with it. Each job counts as 1. If any linked job has an `--estimate`, seconds
+- the *length* is that of the longest chain that begins with it. Each job counts as 1. If any linked job has an `--estimate` (at most a year), seconds
   count instead, and a linked job without one counts as the mean of the others. What a running job has done already is not taken off.
 
 The critical path begins with the job that has the highest effective tier, then the greatest length, and goes on to the dependent
@@ -114,7 +115,7 @@ smaller ID.
 
 This order counts for jobs of one class that wait for memory, and for benchmarks. A `batch` job without `--mem` starts at once if no
 benchmark waits or runs, whatever its tier. It is in force only while some job names a tier or a dependency; otherwise `queue.policy` counts
-as before. `queue.backfill` works with both.
+as before. `queue.backfill` works with both. What a job that has begun waits for does not queue: neither what it started, nor what that depends on.
 
 `bcoord queue --json`, and `schedule` in `bcoord status --json`, have `order`, `critical_path` (`current` is the job that has to end
 first, `jobs` the whole path), `running`, `queued` (with `position` and `score`), `blocked` (with `waiting_on`) and `problem`.

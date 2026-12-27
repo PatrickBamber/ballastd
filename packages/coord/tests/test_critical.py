@@ -377,12 +377,73 @@ def test_a_benchmark_that_depends_on_a_batch_job_does_not_hold_it_back() -> None
     assert rules.must_pause([running, ready], "build") is not None
 
 
-def test_a_batch_job_that_waits_for_a_blocked_one_in_it_does_not_hold_up_a_benchmark() -> None:
+def test_what_a_running_batch_job_waits_for_goes_before_a_benchmark() -> None:
     outer = job("outer", state="running")
     inner = job("inner", parent="outer", blocked_on=("other",))
+    other = job("other")
     bench = job("bench", "benchmark")
-    assert rules.turn_reason([outer, inner, bench], bench) is None
-    assert rules.turn_reason([outer, replace(inner, blocked_on=()), bench], bench) is not None
+    jobs = [outer, inner, other, bench]
+    assert "batch jobs still run: outer" in str(rules.turn_reason(jobs, bench))
+    assert rules.turn_reason(jobs, other) is None
+    paused = replace(other, state="paused")
+    assert rules.turn_reason([outer, inner, paused, bench], bench) is None
+
+
+def test_a_job_that_goes_on_after_it_submitted_a_dependent_still_holds_up_a_benchmark() -> None:
+    outer = job("outer", state="running")
+    bench = job("bench", "benchmark")
+    for kind in ("batch", "benchmark"):
+        later = job("later", kind, parent="outer", submitted="f" * 32, blocked_on=("outer",))
+        assert rules.turn_reason([outer, later, bench], bench) is not None
+
+
+@pytest.mark.parametrize("more", [[], [Job("second", "benchmark", "second")]])
+def test_what_a_benchmark_waits_for_does_not_wait_for_that_benchmark(more: list[Job]) -> None:
+    bench = job("bench", "benchmark", "running")
+    inner = job("inner", "benchmark", parent="bench", blocked_on=("needed",))
+    for state in ("waiting", "paused"):
+        needed = job("needed", state=state)
+        jobs = [bench, inner, needed, *more]
+        assert rules.turn_reason(jobs, needed) is None
+        assert rules.must_pause(jobs, "needed") is None
+        assert rules.must_pause([bench, needed, *more], "needed") is not None
+
+
+def test_what_the_holder_of_memory_waits_for_does_not_queue_for_memory() -> None:
+    holder = job("holder", state="running", memory_bytes=8)
+    inner = job("inner", parent="holder", blocked_on=("needed",))
+    needed, big = job("needed", memory_bytes=1), job("big", memory_bytes=8)
+    places = {"big": (-9.0, 0.0, "big"), "needed": (-1.0, 0.0, "needed")}
+
+    def why(*jobs: Job) -> str | None:
+        queue = Rules("priority", 300)
+        return rules.queue_reason(
+            jobs, needed, queue, turns={}, now=NOW, fits=lambda _: False, places=places
+        )
+
+    assert why(holder, needed, big) is not None
+    assert why(holder, inner, needed, big) is None
+
+
+@pytest.mark.parametrize("huge", [1e308, float("inf"), float("nan"), 10**400])
+def test_a_huge_estimate_of_a_damaged_file_breaks_no_order(huge: float) -> None:
+    jobs = [node("a", estimate_s=huge), node("b", "a", estimate_s=huge), node("c")]
+    assert order(analyse(jobs)) == ["a", "b", "c"]
+
+
+def test_a_block_is_not_forgotten_while_the_blocked_job_cannot_be_read(
+    registry: Registry,
+) -> None:
+    with registry.locked():
+        target, other = add(registry, "target"), add(registry, "other")
+        registry.write_links({"e" * 32: ("d" * 12,)})
+        graph(registry).link("c" * 12, [target.job.id])
+        assert registry.links() == {"e" * 32: ("d" * 12,), target.job.id: ("c" * 12,)}
+        registry.write_links({f"{each:012x}": ("d" * 12,) for each in range(600)})
+        graph(registry).link("c" * 12, [other.job.id])
+        assert len(registry.links()) == 513
+        target.leave()
+        other.leave()
 
 
 def test_benchmarks_take_their_turns_by_the_critical_path() -> None:
@@ -423,11 +484,13 @@ def test_a_job_is_ready_for_all_others_as_soon_as_its_dependency_ended(
     with registry.locked():
         root = add(registry, "root")
         leaf = add(registry, "leaf", depends_on=(root.job.id,), blocked_on=(root.job.id,))
-        assert graph(registry).jobs[1].blocked_on == (root.job.id,)
+        before = {each.name: each for each in graph(registry).jobs}
+        assert before["leaf"].blocked_on == (root.job.id,)
+        assert before["leaf"].joined == leaf.job.since
         root.leave("succeeded")
         seen = graph(registry).jobs[0]
         assert (seen.name, seen.blocked_on) == ("leaf", ())
-        assert seen.joined > leaf.job.since
+        assert seen.ready_at >= leaf.job.since
         leaf.leave()
 
 
@@ -475,6 +538,11 @@ def test_the_overview_shows_order_blocks_and_path(registry: Registry) -> None:
     assert shown["blocked"][0]["waiting_on"] == [
         {"id": root.job.id, "name": "root", "state": "waiting"}
     ]
+    assert shown["blocked"][0]["waited_s"] is None
+    late = overview(Config(enabled=True, queue=QueueSettings(ageing_s=0.001)), registry, None)
+    assert late["queued"][0]["score"] > shown["queued"][0]["score"]
+    for part in ("running", "blocked"):
+        assert late[part][0]["score"] == shown[part][0]["score"]
     path = shown["critical_path"]
     assert (path["current"], path["jobs"]) == (root.job.id, [root.job.id, leaf.job.id])
     text = "\n".join(lines(shown))
