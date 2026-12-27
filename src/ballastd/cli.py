@@ -42,8 +42,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial, wraps
@@ -326,7 +326,31 @@ def _load_config_or_exit(path: Path, *, as_json: bool = False) -> DaemonConfig:
 # -- root ------------------------------------------------------------------------------
 
 
-@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@contextmanager
+def _usage_errors(ctx: click.Context) -> Iterator[None]:
+    try:
+        yield
+    except click.UsageError as exc:
+        if not ctx.meta["json_errors"]:
+            raise
+        _fail(EXIT_INVALID, "invalid_argument", exc.format_message(), as_json=True)
+
+
+class _BallastGroup(click.Group):
+    """Click parses the root in parse_args and subcommands during invoke."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        options = args[: args.index("--")] if "--" in args else args
+        ctx.meta["json_errors"] = "--json" in options
+        with _usage_errors(ctx):
+            return super().parse_args(ctx, args)
+
+    def invoke(self, ctx: click.Context) -> Any:
+        with _usage_errors(ctx):
+            return super().invoke(ctx)
+
+
+@click.group(cls=_BallastGroup, context_settings={"help_option_names": ["-h", "--help"]})
 @click.version_option(__version__, prog_name="ballast")
 def main() -> None:
     """Coordinate memory-heavy local AI workloads."""
