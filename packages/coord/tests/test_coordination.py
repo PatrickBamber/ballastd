@@ -28,6 +28,26 @@ while gate and not os.path.exists(gate):
     time.sleep(0.05)
 raise SystemExit(int(code))
 """
+OUTER = """
+import os, subprocess, sys, time
+nested, gate, stop, *work = sys.argv[1:]
+bcoord = [sys.executable, "-P", "-m", "ballastd_coord"]
+pauses = [sys.executable, "-c", "import os, subprocess, sys, time\\n"
+    "while not os.path.exists(sys.argv[1]):\\n"
+    "    subprocess.run([sys.executable, '-P', '-m', 'ballastd_coord', 'checkpoint'])\\n"
+    "    time.sleep(0.05)", stop]
+if nested == "nested":
+    pauses = [*bcoord, "run", "--label", "mid", "--", *pauses]
+pausing = subprocess.Popen(pauses)
+while not os.path.exists(gate):
+    time.sleep(0.05)
+code = subprocess.call([*bcoord, "run", "--label", "child", *work])
+open(stop, "w").close()
+pausing.wait()
+raise SystemExit(code)
+"""
+"""A batch job that pauses in the background, or has a job ``mid`` in it that does. As soon as
+the file ``gate`` is there it runs a job ``child``."""
 
 
 class Home:
@@ -88,6 +108,27 @@ class Home:
         )
         self.started.append(process)
         return process
+
+    def outer(self, *, nested: bool) -> subprocess.Popen[str]:
+        """A job of :data:`OUTER`, whose ``child`` begins to wait at the gate ``child-go``."""
+        gate, stop = self.root / "child-go", self.root / "stop"
+        self.gates += [gate, stop]
+        how = "nested" if nested else "alone"
+        command = [sys.executable, "-c", OUTER, how, str(gate), str(stop)]
+        process = subprocess.Popen(
+            [*BCOORD, "run", "--label", "outer", "--", *command, "--", *self.work("child")],
+            env=self.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.started.append(process)
+        return process
+
+    def states(self) -> dict[str, str]:
+        shown = self.queue()
+        parts = ("running", "queued", "blocked")
+        return {each["name"]: each["state"] for part in parts for each in shown[part]}
 
     def queue(self) -> dict[str, Any]:
         done = self.run("queue", "--json")
@@ -291,6 +332,66 @@ def test_the_queue_shows_benchmarks_in_the_order_in_which_they_start(home: Home)
     home.open("go")
     assert [ended(each)[0] for each in home.started] == [0, 0, 0]
     assert home.logged() == ["hold", *names] == ["hold", "low", "high"]
+
+
+def test_a_child_of_a_paused_job_is_shown_after_the_benchmark_that_goes_first(home: Home) -> None:
+    home.outer(nested=False)
+    home.known("outer")
+    home.start("b1", "--class", "benchmark", gate="b1-ends")
+    until(lambda: home.logged() == ["b1"])
+    home.start("b2", "--class", "benchmark")
+    home.known("b2")
+    home.open("child-go")
+    home.known("child")
+    until(lambda: home.states()["outer"] == "paused")
+    shown = home.queue()
+    assert [each["name"] for each in shown["running"]] == ["outer", "b1"]
+    names = [each["name"] for each in shown["queued"]]
+    home.open("b1-ends")
+    assert [ended(each)[0] for each in home.started] == [0, 0, 0]
+    assert home.logged() == ["b1", *names] == ["b1", "b2", "child"]
+
+
+def test_what_waits_for_no_benchmark_is_shown_before_a_child_that_does(home: Home) -> None:
+    free = json.loads(home.run("status", "--json").stdout)["free_bytes"]
+    most, some = str(free * 7 // 10), str(free * 6 // 10)
+    home.start("holder", "--class", "latency", "--mem", most, gate="holder-ends")
+    home.outer(nested=True)
+    until(lambda: home.logged() == ["holder"])
+    until(lambda: home.states().get("mid") == "running")
+    inner = [*BCOORD, "run", "--label", "inner", "--mem", some, "--", *home.work("inner")]
+    until_the_end = [
+        *(sys.executable, "-c"),
+        "import os, subprocess, sys, time\n"
+        "code = subprocess.call(sys.argv[2:])\n"
+        "while not os.path.exists(sys.argv[1]): time.sleep(0.05)\n"
+        "raise SystemExit(code)",
+        str(home.root / "bench-ends"),
+    ]
+    home.gates.append(home.root / "bench-ends")
+    bench = subprocess.Popen(
+        [*BCOORD, "run", "--label", "bench", "--class", "benchmark", "--", *until_the_end, *inner],
+        env=home.env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    home.started.append(bench)
+    home.known("inner")
+    home.open("child-go")
+    home.known("child")
+    home.start("quick", "--class", "latency", "--mem", some)
+    home.known("quick")
+    states = home.states()
+    assert (states["outer"], states["mid"], states["bench"]) == ("running", "paused", "running")
+    names = [each["name"] for each in home.queue()["queued"]]
+    assert names == ["inner", "quick", "child"]
+    home.open("holder-ends")
+    until(lambda: {"inner", "quick"} <= set(home.logged()))
+    assert "child" not in home.logged()
+    home.open("bench-ends")
+    assert [ended(each)[0] for each in home.started] == [0] * len(home.started)
+    assert home.logged()[-1] == "child"
 
 
 def test_a_benchmark_that_depends_on_a_waiting_batch_job_lets_it_go_first(home: Home) -> None:

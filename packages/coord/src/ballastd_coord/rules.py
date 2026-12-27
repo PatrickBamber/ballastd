@@ -224,13 +224,17 @@ def arranged(
 
 
 def _lane(jobs: Sequence[Job], job: Job) -> int:
-    """Which jobs get their turn first, as :func:`turn_reason` has it: what a running job waits
-    for, then ``latency``, then the benchmarks, and then the batch jobs that they hold back."""
+    """Which jobs get their turn first, as :func:`turn_reason` has it: what a benchmark that has
+    begun waits for and ``latency``, which wait for nobody; what a running batch job waits for,
+    which waits for a running benchmark only; the benchmarks; and the batch jobs that they hold
+    back. A batch job that pauses does not take what it started with it."""
     after = behind(jobs, job.id) - {job.id}
-    begun = {each.kind for each in jobs if each.id in after and each.state != "waiting"}
-    if "benchmark" in begun or (job.kind == "batch" and "batch" in begun):
+    begun = {(each.kind, each.state) for each in jobs if each.id in after}
+    if any(kind == "benchmark" and state != "waiting" for kind, state in begun):
         return 0
-    return {"latency": 1, "benchmark": 2}.get(job.kind, 3)
+    if job.kind == "batch" and ("batch", "running") in begun:
+        return 2
+    return {"latency": 1, "benchmark": 3}.get(job.kind, 4)
 
 
 def upcoming(

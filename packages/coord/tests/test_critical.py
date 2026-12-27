@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import replace
-from itertools import permutations
+from itertools import permutations, product
 from pathlib import Path
 from typing import Any
 
@@ -676,6 +676,89 @@ def test_what_a_running_job_waits_for_is_shown_before_the_benchmarks(registry: R
     assert [each["name"] for each in shown["queued"]] == ["inner", "bench"]
     for entry in (outer, bench, inner):
         entry.close()
+
+
+def names_in_order(jobs: list[Job]) -> list[str]:
+    ready = [each for each in jobs if each.state == "waiting"]
+    return [each.name for each in rules.upcoming(jobs, ready, Rules(), turns={}, now=NOW)]
+
+
+def start_order(jobs: list[Job]) -> list[set[str]]:
+    """What starts together, by the rules that count. Benchmarks end before other jobs do."""
+    found = []
+    while any(each.state == "waiting" for each in jobs):
+        waiting = [each for each in jobs if each.state == "waiting"]
+        if start := {each.id for each in waiting if rules.turn_reason(jobs, each) is None}:
+            found.append(start)
+            jobs = [replace(each, state="running") if each.id in start else each for each in jobs]
+            continue
+        go_on = {
+            each.id
+            for each in jobs
+            if each.state == "paused" and rules.must_pause(jobs, each.id) is None
+        }
+        if go_on:
+            jobs = [replace(each, state="running") if each.id in go_on else each for each in jobs]
+            continue
+        parents = {each.parent for each in jobs}
+        done = [each for each in jobs if each.state == "running" and each.id not in parents]
+        first = min(done, key=lambda each: each.kind != "benchmark")
+        jobs = [each for each in jobs if each is not first]
+    return found
+
+
+def test_a_child_of_a_paused_batch_job_is_shown_where_it_starts() -> None:
+    jobs = [
+        job("outer", state="paused", since=1.0),
+        job("b1", "benchmark", "running", since=2.0),
+        job("b2", "benchmark", since=3.0),
+        job("child", parent="outer", since=4.0),
+    ]
+    assert start_order(jobs) == [{"b2"}, {"child"}]
+    assert names_in_order(jobs) == ["b2", "child"]
+    resumed = [replace(jobs[0], state="running"), *jobs[1:]]
+    assert start_order(resumed)[0] == {"child"}
+    assert names_in_order(resumed) == ["child", "b2"]
+
+
+def begun_jobs() -> list[list[Job]]:
+    """A job ``outer``, maybe one in it and a benchmark, as far as the rules let them begin."""
+    kinds = ("", "latency", "batch", "benchmark")
+    found = []
+    for mid, mid_state, outer_state, bench in product(
+        kinds, ("running", "paused"), ("running", "paused"), (False, True)
+    ):
+        if mid_state == "paused" and mid != "batch":
+            continue
+        jobs = [job("outer", state=outer_state, since=1.0)]
+        if mid:
+            jobs.append(job("mid", mid, mid_state, parent="outer", since=2.0))
+        other = job("bench", "benchmark", since=3.0)
+        if bench and rules.turn_reason([*jobs, other], other) is not None:
+            continue
+        found.append([*jobs, replace(other, state="running")] if bench else jobs)
+    return found
+
+
+def test_the_shown_order_is_the_start_order_for_every_mix_of_nested_jobs() -> None:
+    checked = 0
+    for begun in begun_jobs():
+        parents = ["", *(each.id for each in begun)]
+        kinds = ("latency", "batch", "benchmark")
+        for mix in product(product(kinds, parents), repeat=3):
+            waiting = [
+                job(f"w{number}", kind, parent=parent, since=4.0 + number)
+                for number, (kind, parent) in enumerate(mix)
+            ]
+            jobs = [*begun, *waiting]
+            paused = [each.id for each in begun if each.state == "paused"]
+            if any(rules.must_pause(jobs, each) is None for each in paused):
+                continue
+            at = {name: step for step, names in enumerate(start_order(jobs)) for name in names}
+            steps = [at[name] for name in names_in_order(jobs)]
+            assert steps == sorted(steps), (mix, names_in_order(jobs))
+            checked += 1
+    assert checked > 5000
 
 
 def test_the_defaults_of_the_settings() -> None:
