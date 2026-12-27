@@ -713,3 +713,27 @@ def test_the_keyboard_shows_where_the_focus_is(browsers: Callable[[str], Any], d
         assert found["outline"] or found["shadow"] != "none", found
     finally:
         context.close()
+
+
+def test_a_laptop_shows_the_tables_whole_and_the_map_takes_a_click(
+    browsers: Callable[[str], Any], demo: str
+) -> None:
+    errors: list[str] = []
+    context, page = open_page(
+        browsers("chromium"), demo, errors, viewport={"width": 1280, "height": 800}
+    )
+    script = """
+    () => [...document.querySelectorAll(".table-wrap")]
+      .filter((each) => each.clientWidth && each.querySelector("tbody")?.id)
+      .map((each) => [each.querySelector("tbody").id, each.scrollWidth - each.clientWidth])
+    """
+    try:
+        show_all(page, "map")
+        page.locator(".map-node.hub button").first.click(timeout=5000)
+        show_machine(page)
+        beyond = dict(page.evaluate(script))
+        assert {"workloads", "leases"} <= set(beyond)
+        assert not any(beyond.values()), beyond
+        assert not errors
+    finally:
+        context.close()
