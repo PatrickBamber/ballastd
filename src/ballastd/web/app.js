@@ -9,9 +9,11 @@ import {
   navigation,
   readable,
 } from "./environments.js";
+import { liveView, recordLive } from "./live.js";
 import { accessName, fleetActions, machinesSection, proposalCard, trouble } from "./machines.js";
 import { fleetView } from "./map.js";
 import { pairing } from "./pairing.js";
+import { recorderPanel } from "./recorder.js";
 import { suggestions } from "./suggestions.js";
 import { signIn, takeSignIn } from "./signin.js";
 import { introduction } from "./tour.js";
@@ -38,6 +40,7 @@ const TOKEN_KEY = "ballastd.token";
 const SIGNED_IN_KEY = "ballastd.signed-in";
 const POLL_MS = 3000;
 const STARTING_POLL_MS = 1000;
+const RECORDER_POLL_MS = 30000;
 const READ_TIMEOUT_MS = 10000;
 const GIB = 2 ** 30;
 
@@ -690,6 +693,8 @@ function render() {
     status.leases.length ? status.leases.map(leaseRow) : [emptyRow(5, "No active leases.")],
   );
   renderOwnership(status);
+  renderLive();
+  renderRecorder();
   patch(
     $("reservations"),
     status.reservations.length
@@ -754,6 +759,8 @@ const fit = (area) => {
 
 const tuning = { session: null, found: null, draft: {} };
 const owners = { session: null, panel: null };
+const live = { session: null, found: null, busy: false };
+const recorder = { session: null, panel: null, readAt: 0 };
 
 function lockedText(saving) {
   if (saving) return "Saving\u2026";
@@ -790,6 +797,43 @@ function renderOwnership(status) {
     locked: readOnly() || unavailable() || saving,
     lockedText: lockedText(saving),
   });
+}
+
+function renderLive() {
+  if (live.session !== state.session) Object.assign(live, { session: state.session, found: null });
+  const offered = state.selected === "local" && live.found != null;
+  $("live-section").hidden = !offered;
+  if (offered) patch($("live"), liveView(live.found));
+}
+
+async function refreshLive(api) {
+  if (live.busy || state.selected !== "local") return;
+  live.busy = true;
+  const { session } = state;
+  try {
+    const found = await api("GET", "host/live");
+    if (session !== state.session) return;
+    recordLive(found, record);
+    live.found = found;
+  } catch {
+    if (session === state.session) live.found = null;
+  } finally {
+    live.busy = false;
+    if (session === state.session && state.data) renderLive();
+  }
+}
+
+function renderRecorder() {
+  if (recorder.session !== state.session) {
+    Object.assign(recorder, { session: state.session, readAt: performance.now() });
+    recorder.panel.forget();
+  }
+  const offered = state.selected === "local";
+  $("recorder-section").hidden = !offered;
+  recorder.panel.render(offered);
+  if (!offered || performance.now() - recorder.readAt < RECORDER_POLL_MS) return;
+  recorder.readAt = performance.now();
+  recorder.panel.refresh();
 }
 
 function renderTuning(offered) {
@@ -1121,6 +1165,7 @@ async function refresh() {
     }
     const api = openSession();
     refreshActivity(api);
+    refreshLive(api);
     for (const { id } of environments) {
       if (id !== state.selected && ($("about").open || offerWaits(id))) {
         sample(openSession(), id, issued);
@@ -2033,6 +2078,14 @@ for (const [button, area] of [
 
 $("start").addEventListener("click", ({ target }) => {
   if (target.closest("[data-start]")) tour.open();
+});
+
+recorder.panel = recorderPanel({
+  body: $("recorder"),
+  load: (query) =>
+    openSession()("GET", `flight-recorder?${new URLSearchParams(query)}`, undefined, {
+      environment: "local",
+    }),
 });
 
 $("auto-tuning").addEventListener("input", ({ target }) => {

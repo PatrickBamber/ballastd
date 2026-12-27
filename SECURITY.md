@@ -26,7 +26,7 @@ them are treated as security bugs:
   files of the web GUI (`/ui`, `/ui/assets/*`) and two steps of a sign-in (below).
 - **Metrics:** the daemon asks a model server for figures only at the configured `http://`
   address on a loopback host, without credentials, redirects or proxies, and with limits on
-  time and size. `GET /about` and `GET /activity` need a token like every other route.
+  time and size. `GET /about`, `GET /activity`, `GET /host/live` and `GET /flight-recorder` need a token like every other route.
 - **Linked machines** (nothing listens before you share a machine in its dashboard or run
   `ballast link listen`; `[api] links = false` switches all of it off): a separate TLS 1.3 listener that speaks nothing but the link protocol. It hears a client without an
   approved certificate only while an invitation is open, for at most 8 KiB and 5 seconds, and

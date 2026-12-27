@@ -261,6 +261,8 @@ def test_shutdown_waits_for_a_change_that_has_begun(tmp_path: Path) -> None:
         ("POST", "/placement", None),
         ("POST", "/mcp", None),
         ("GET", "/doctor", None),
+        ("GET", "/host/live", None),
+        ("GET", "/flight-recorder", None),
         ("GET", "/ui", None),
         ("GET", "/status?x=1", None),
         ("GET", "/workloads/a/b", None),
