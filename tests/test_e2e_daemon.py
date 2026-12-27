@@ -804,14 +804,14 @@ def test_reserve_cli_eviction_and_drain(daemon: Daemon, marker: str) -> None:
 
 def test_reserve_hold_releases_on_sigterm(daemon: Daemon) -> None:
     proc = subprocess.Popen(  # noqa: S603 - our own CLI
-        [*BALLAST, "reserve", "8GiB", "--owner", "holder", "--ttl", "0.6", "--url", daemon.url],
+        [*BALLAST, "reserve", "8GiB", "--owner", "holder", "--ttl", "2", "--url", daemon.url],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
     api = daemon.client()
     wait_for(lambda: len(api.call("GET", "/reservations")) == 1, 20, "reservation made")
-    time.sleep(0.8)
+    time.sleep(2.5)  # outlives its TTL only because it is renewed
     assert len(api.call("GET", "/reservations")) == 1
     proc.send_signal(signal.SIGTERM)
     _, err = proc.communicate(timeout=30)
