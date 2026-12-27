@@ -53,6 +53,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - A file that replaced a stale Unix socket is left in place even when it reused that socket's inode and timestamp.
+- Windows: a client that reset its connection before it was accepted could end the listener, so nobody reached the daemon, its linked machines or `ballast mcp` over HTTP any more.
 - Malformed input found by the new fuzz tests ends in a clear error: very deep JSON or TOML, bytes that are not UTF-8 on the stdio MCP server, lone
   surrogates in an MCP request, `--wait nan`, huge numbers and timeouts, and a daemon URL with spaces or control characters. A URL such as
   `http://[::1]` without a port now reaches that host, and `bcoord` reads large sizes exactly.

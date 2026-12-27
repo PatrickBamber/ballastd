@@ -2642,8 +2642,7 @@ def mcp(
         asyncio.run(run_stdio(server))
         return
 
-    import uvicorn  # noqa: PLC0415
-
+    from ballastd import winloop  # noqa: PLC0415
     from ballastd.api.auth import AuthConfig, ensure_bind_allowed  # noqa: PLC0415
 
     try:
@@ -2652,7 +2651,7 @@ def mcp(
     except ConfigError as exc:
         _fail(EXIT_INVALID, exc.code, str(exc))
     click.echo(f"ballast mcp listening on http://{host}:{port}/mcp -> {client.target}", err=True)
-    uvicorn.run(
+    winloop.run_app(
         create_mcp_app(server, auth),
         host=host,
         port=port,

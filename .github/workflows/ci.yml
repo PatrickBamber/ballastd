@@ -126,10 +126,27 @@ jobs:
           tests/test_queue_surfaces.py tests/test_queue_e2e.py
           tests/test_tray_shortcut.py tests/test_tray_first_run.py
           tests/test_tray_autostart.py tests/test_settings_parity.py
+          tests/test_winloop.py
 
       - name: Desktop part and first run, installed as a person would
         if: success() || failure()
         run: uv run python scripts/desktop_smoke.py --first-run
+
+      - name: End-to-end tests with a real daemon
+        if: success() || failure()
+        run: uv run pytest -q --durations=10 tests/test_e2e_cross_platform.py
+
+  linux-process-tree:
+    name: Linux process tree (cgroup v2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Release a lease of a real daemon in a container with a writable cgroup
+        run: python3 scripts/run_e2e_suite.py --mode cgroup
 
   formal:
     name: TLA+ Model Check (TLC)

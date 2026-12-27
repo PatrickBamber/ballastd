@@ -81,6 +81,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `demo.py`, `demo.toml`, `demo_machines.toml` | `ballast demo`: `fake` driver with made-up measurements (`DemoHost`), linked to two more daemons in the same process if the extra `links` is there; loopback, temporary state directory, no tokens or configuration; shows no path, user or host name |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
+| `winloop.py`, `winproactor.py` | The event loop of the servers on Windows: a proactor whose `accept` skips clients that are gone already, else one reset ends the listener (Python 3.11, 3.12). Never the selector loop there: 512 sockets end the process |
 | `interfaces.py` | This machine's own addresses, from `getifaddrs` and `/proc/net/route` (on Windows its own list): opens no socket to the outside, asks no DNS server |
 | `doctor.py`, `hostsetup.py` | Read-only doctor, `init` config rendering, `calibrate` |
 | `hostos.py` | Host-OS capability checks (`require_posix`/`require_linux`/`require_workload_host`/`require_daemon_host`, file lock via `flock` or `msvcrt`, `geteuid`) → `PlatformUnsupportedError` |
