@@ -40,7 +40,7 @@ class Mac:
     def __init__(self) -> None:
         self.now: HostPressure | Exception = reading()
 
-    def read_host_pressure(self) -> HostPressure:
+    def read_host_pressure(self, *, details: bool = True) -> HostPressure:
         if isinstance(self.now, Exception):
             raise self.now
         return self.now

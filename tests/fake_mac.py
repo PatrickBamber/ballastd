@@ -1,5 +1,5 @@
-"""A macOS host for tests: canned ``sysctl``/``vm_stat`` output, a made-up swap volume and
-the real ``/bin/ps``."""
+"""A macOS host for tests: made-up ``sysctl`` figures, canned ``vm_stat`` output, a made-up
+swap volume and the real ``/bin/ps``."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
+from ballastd.errors import ProbeError
 from ballastd.probes import MacosPressureProbe, MacosUnifiedMemoryProbe, ProcessGroupProbe
 
 GIB = 2**30
@@ -66,6 +67,8 @@ class FakeMac:
     )
     ps: subprocess.CompletedProcess[str] | None = None
     """Canned ``ps`` result; ``None`` runs the real ``ps``."""
+    unreadable: set[str] = field(default_factory=set)
+    """Keys that exist and cannot be read."""
     calls: list[list[str]] = field(default_factory=list)
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run
 
@@ -75,27 +78,36 @@ class FakeMac:
         self.calls.append(argv)
         if argv[0] == "/usr/bin/vm_stat":
             return done(self.vm_stat)
-        if argv[:2] == ["/usr/sbin/sysctl", "-n"]:
-            known = "".join(f"{self.sysctl[name]}\n" for name in argv[2:] if name in self.sysctl)
-            unknown = [name for name in argv[2:] if name not in self.sysctl]
-            if unknown:
-                return done(known, rc=1, stderr=f"sysctl: unknown oid '{unknown[0]}'")
-            return done(known)
-        if argv[0] == "/usr/sbin/sysctl":
-            return self._named(argv[1:])
         assert argv[0] == "/bin/ps"
         if self.ps is not None:
             return self.ps
         return self.run(argv, **kwargs)
 
-    def _named(self, names: list[str]) -> subprocess.CompletedProcess[str]:
-        """``sysctl`` without ``-n``. It exits with the number of unknown names."""
-        rows = "".join(f"{n}: {self.sysctl[n]}\n" for n in names if n in self.sysctl)
-        missing = [n for n in names if n not in self.sysctl]
-        if missing:
-            said = "".join(f"sysctl: unknown oid '{name}'\n" for name in missing)
-            return done(rows, rc=len(missing), stderr=said)
-        return done(rows)
+    def _value(self, name: str) -> str | None:
+        if name in self.unreadable:
+            raise ProbeError(f"{name} cannot be read")
+        return self.sysctl.get(name)
+
+    def integer(self, name: str) -> int | None:
+        value = self._value(name)
+        if value is None:
+            return None
+        if not value.isdecimal():
+            raise ProbeError(f"{name} is not a number")
+        return int(value)
+
+    def text(self, name: str) -> str | None:
+        return self._value(name)
+
+    def swap_usage(self) -> tuple[int, int] | None:
+        """``vm.swapusage`` as ``total/used`` in bytes."""
+        value = self._value("vm.swapusage")
+        if value is None:
+            return None
+        total, slash, used = value.partition("/")
+        if not slash:
+            raise ProbeError("vm.swapusage has another layout")
+        return int(total), int(used)
 
     def disk(self, path: str) -> Disk:
         if path not in self.disks:
@@ -108,10 +120,10 @@ class FakeMac:
         return self.directories[path]
 
     def pressure(self) -> MacosPressureProbe:
-        return MacosPressureProbe(self, disk=self.disk, listdir=self.listdir)
+        return MacosPressureProbe(self, sysctl=self, disk=self.disk, listdir=self.listdir)
 
     def memory(self) -> MacosUnifiedMemoryProbe:
-        return MacosUnifiedMemoryProbe(self)
+        return MacosUnifiedMemoryProbe(self, self)
 
     def groups(self) -> ProcessGroupProbe:
         return ProcessGroupProbe(self.memory(), runner=self)
@@ -123,6 +135,6 @@ def calm_mac() -> FakeMac:
     found.sysctl |= {
         "kern.memorystatus_vm_pressure_level": "1",
         "vm.compressor.swapper.swapfile_cnt": "0",
-        "vm.swapusage": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)",
+        "vm.swapusage": "0/0",
     }
     return found

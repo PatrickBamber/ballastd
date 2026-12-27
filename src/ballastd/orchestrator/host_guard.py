@@ -308,13 +308,14 @@ class HostGuard:
         except (BallastError, OSError, ValueError):
             return None
 
-    def check(self, *, programs: bool = True) -> HostVerdict:
-        """``programs=False`` leaves out the other programs, which take a run of ``ps``."""
+    def check(self, *, programs: bool = True, details: bool = True) -> HostVerdict:
+        """``programs=False`` leaves out the other programs, which take a run of ``ps``, and
+        ``details=False`` the figures that decide nothing. Every signal is read again."""
         limits = self._settings
         if not programs:
             limits = limits.model_copy(update={"heavy_watch": False})
         try:
-            pressure = self._pressure.read_host_pressure()
+            pressure = self._pressure.read_host_pressure(details=details)
         except (BallastError, OSError, ValueError) as exc:
             broken = Signal(
                 "level",
@@ -332,7 +333,7 @@ class HostGuard:
         """Raise :class:`ThrashDetected` while the host has no room for more memory pressure."""
         if not self._settings.macos_guard:
             return HostVerdict(False, (), None)
-        verdict = self.check()
+        verdict = self.check(details=False)
         if self.on_admission is not None:
             self.on_admission(verdict)
         if verdict.refusing:

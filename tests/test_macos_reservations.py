@@ -21,7 +21,7 @@ from ballastd.errors import ProbeError
 from ballastd.orchestrator import ProbeSweepSource
 from ballastd.orchestrator.attribution import AttributedHold
 from ballastd.probes import MacosPrivateMemory, MacosUnifiedMemoryProbe, ProcessGroupProbe
-from ballastd.probes.macos_uma import parse_swap_counters, parse_swap_usage
+from ballastd.probes.macos_uma import parse_swap_counters
 from ballastd.probes.process_group import group_scope, parse_lstart, parse_ps_tree, trees
 from ballastd.probes.protocol import TreeProbe
 from ballastd.reservation import PidTarget
@@ -161,18 +161,6 @@ def test_a_sweep_credits_every_reservation_and_never_fails_for_one() -> None:
     assert found.available["unified"] > 0
 
 
-def test_swap_usage_is_read_in_bytes() -> None:
-    text = "total = 7168.00M  used = 6331.94M  free = 836.06M  (encrypted)"
-    assert parse_swap_usage(text) == (7168 * MIB, 633194 * MIB // 100)
-    assert parse_swap_usage("total = 0.00M  used = 0.00M  free = 0.00M") == (0, 0)
-
-
-@pytest.mark.parametrize("text", ["", "total = 1G used = 0 free = 1", "total = -1.00M"])
-def test_unclear_swap_usage_is_refused(text: str) -> None:
-    with pytest.raises(ProbeError):
-        parse_swap_usage(text)
-
-
 def test_swap_counters_are_bytes() -> None:
     found = parse_swap_counters("Swapins:    3.\nSwapouts:   5.\n", 16384)
     assert (found.in_bytes, found.out_bytes) == (3 * 16384, 5 * 16384)
@@ -184,7 +172,7 @@ def test_no_swap_files_yet_is_a_figure_and_unreadable_swap_is_not() -> None:
     mac = FakeMac(vm_stat=VM_STAT + "Swapouts: 0.\n")
     source = sweep_source(mac.groups())
     assert source.read({}).swap is None
-    mac.sysctl["vm.swapusage"] = "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"
+    mac.sysctl["vm.swapusage"] = "0/0"
     swap = source.read({}).swap
     assert swap is not None
     assert (swap.total_bytes, swap.used_bytes) == (0, 0)
@@ -211,38 +199,35 @@ def test_pressure_level(raw: str, level: str | None) -> None:
 LEVEL, PERCENT = "kern.memorystatus_vm_pressure_level", "kern.memorystatus_level"
 
 
-def test_pressure_is_read_with_one_sysctl() -> None:
+SWAPINS = "vm.compressor.swapper.swapins_total"
+SWAPOUTS = "vm.compressor.swapper.swapouts_total"
+
+
+def test_pressure_is_read_without_running_a_program() -> None:
     mac = FakeMac()
     mac.sysctl |= {LEVEL: "2", PERCENT: "41"}
     found = mac.memory().read_system_pressure()
     assert (found.level, found.available_percent) == ("warning", 41)
-    assert mac.calls == [["/usr/sbin/sysctl", "-n", LEVEL, PERCENT]]
+    assert mac.calls == []
 
 
 @pytest.mark.parametrize(
-    "output",
+    ("key", "value"),
     [
-        "",
-        "\n",
-        "1\n",
-        "52\n",
-        "\n52\n",
-        "1\n\n",
-        "1 52\n",
-        "1\n52\n7\n",
-        "1\n\n52\n",
-        "1\n52\n\n",
-        "52\n1\n",
-        "normal\n52\n",
-        "1\nplenty\n",
-        "1\n-5\n",
-        "1\n5.5\n",
+        (LEVEL, ""),
+        (LEVEL, "normal"),
+        (PERCENT, ""),
+        (PERCENT, "plenty"),
+        (PERCENT, "-5"),
+        (PERCENT, "5.5"),
+        (PERCENT, "101"),
     ],
 )
-def test_pressure_needs_exactly_two_valid_lines(output: str) -> None:
-    probe = MacosUnifiedMemoryProbe(lambda *_, **__: done(output))
-    with pytest.raises(ProbeError, match="macOS memory pressure"):
-        probe.read_system_pressure()
+def test_pressure_needs_two_valid_figures(key: str, value: str) -> None:
+    mac = FakeMac()
+    mac.sysctl |= {LEVEL: "1", PERCENT: "52", key: value}
+    with pytest.raises(ProbeError):
+        mac.memory().read_system_pressure()
 
 
 @pytest.mark.parametrize("missing", [LEVEL, PERCENT])
@@ -250,23 +235,43 @@ def test_pressure_is_unknown_if_one_value_does_not_exist(missing: str) -> None:
     mac = FakeMac()
     mac.sysctl |= {LEVEL: "1", PERCENT: "52"}
     del mac.sysctl[missing]
-    with pytest.raises(ProbeError, match="exited with 1"):
+    with pytest.raises(ProbeError, match="has no"):
         mac.memory().read_system_pressure()
 
 
-def test_pressure_of_a_failed_sysctl_is_unknown_even_with_output() -> None:
-    probe = MacosUnifiedMemoryProbe(lambda *_, **__: done("1\n52\n", rc=1))
-    with pytest.raises(ProbeError, match="exited with 1"):
-        probe.read_system_pressure()
+@pytest.mark.parametrize("key", [LEVEL, PERCENT])
+def test_pressure_is_unknown_if_one_value_cannot_be_read(key: str) -> None:
+    mac = FakeMac()
+    mac.sysctl |= {LEVEL: "1", PERCENT: "52"}
+    mac.unreadable.add(key)
+    with pytest.raises(ProbeError, match="cannot be read"):
+        mac.memory().read_system_pressure()
 
 
-@pytest.mark.parametrize("error", [OSError("gone"), subprocess.TimeoutExpired("sysctl", 5)])
-def test_pressure_is_unknown_if_sysctl_does_not_run(error: Exception) -> None:
-    def broken(*_: Any, **__: Any) -> subprocess.CompletedProcess[str]:
-        raise error
+def test_swap_counters_come_from_the_keys_without_running_vm_stat() -> None:
+    mac = FakeMac()
+    mac.sysctl |= {SWAPINS: "3", SWAPOUTS: "5"}
+    found = mac.memory().read_swap_counters()
+    assert (found.in_bytes, found.out_bytes) == (3 * 16384, 5 * 16384)
+    assert mac.calls == []
 
-    with pytest.raises(ProbeError, match="cannot run"):
-        MacosUnifiedMemoryProbe(broken).read_system_pressure()
+
+@pytest.mark.parametrize("missing", [SWAPINS, SWAPOUTS])
+def test_swap_counters_come_from_vm_stat_if_a_key_is_missing(missing: str) -> None:
+    mac = FakeMac(vm_stat="Swapins: 7.\nSwapouts: 9.\n")
+    mac.sysctl |= {SWAPINS: "3", SWAPOUTS: "5"}
+    del mac.sysctl[missing]
+    found = mac.memory().read_swap_counters()
+    assert (found.in_bytes, found.out_bytes) == (7 * 16384, 9 * 16384)
+
+
+@pytest.mark.parametrize("key", [SWAPINS, SWAPOUTS])
+def test_an_unreadable_swap_counter_is_an_error(key: str) -> None:
+    mac = FakeMac()
+    mac.sysctl |= {SWAPINS: "3", SWAPOUTS: "5"}
+    mac.unreadable.add(key)
+    with pytest.raises(ProbeError):
+        mac.memory().read_swap_counters()
 
 
 def test_private_memory_is_unknown_without_the_library(monkeypatch: pytest.MonkeyPatch) -> None:

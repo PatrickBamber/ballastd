@@ -12,6 +12,7 @@ from ballastd.errors import ProbeError
 from ballastd.orchestrator.errors import ThrashDetected
 from ballastd.orchestrator.host_guard import HostGuard, HostVerdict, SignalState, evaluate
 from ballastd.probes.protocol import HostPressure, ProgramUsage
+from tests.fake_mac import Disk, FakeMac
 
 GIB = 2**30
 S = 1_000_000_000
@@ -48,7 +49,7 @@ class Probe:
     def __init__(self, *readings: HostPressure | Exception) -> None:
         self.readings = list(readings)
 
-    def read_host_pressure(self) -> HostPressure:
+    def read_host_pressure(self, *, details: bool = True) -> HostPressure:
         found = self.readings.pop(0) if len(self.readings) > 1 else self.readings[0]
         if isinstance(found, Exception):
             raise found
@@ -245,3 +246,71 @@ def test_unreadable_programs_refuse_only_if_the_caps_are_enforced() -> None:
     assert not guard.check().refusing
     guard.configure(AdvancedSettings(heavy_watch=True, heavy_enforce=True))
     assert guard.check().refusing
+
+
+SEGMENTS = "vm.compressor.segment.total"
+SEGMENT_LIMIT = "vm.compressor.segment.limit"
+LEVEL = "kern.memorystatus_vm_pressure_level"
+SWAPFILES = "vm.compressor.swapper.swapfile_cnt"
+SWAPOUTS = "vm.compressor.swapper.swapouts_total"
+VM = "/System/Volumes/VM"
+
+
+def quiet_mac() -> FakeMac:
+    host = FakeMac()
+    host.sysctl |= {
+        "hw.memsize": str(16 * GIB),
+        LEVEL: "1",
+        SEGMENTS: "100000",
+        SEGMENT_LIMIT: "838860",
+        SWAPFILES: "0",
+        SWAPOUTS: "0",
+        "vm.swapusage": "0/0",
+    }
+    return host
+
+
+@pytest.mark.parametrize(
+    ("key", "bad", "said"),
+    [
+        (LEVEL, "2", "memory pressure"),
+        (SEGMENTS, "503317", "segments"),
+        ("vm.swapusage", f"{9 * GIB}/{8 * GIB + 1}", "swap"),
+        (SWAPFILES, "8", "swap files"),
+        (None, "", "free"),
+    ],
+)
+def test_the_very_next_admission_sees_a_bad_figure(key: str | None, bad: str, said: str) -> None:
+    host = quiet_mac()
+    guard = HostGuard(host.pressure())
+    assert not guard.require_admission_safe().refusing
+    calm, disks = dict(host.sysctl), dict(host.disks)
+    if key is None:
+        host.disks[VM] = Disk(500 * GIB, 8 * GIB - 1)
+    else:
+        host.sysctl[key] = bad
+    with pytest.raises(ThrashDetected, match=said):
+        guard.require_admission_safe()
+    host.sysctl, host.disks = calm, disks
+    assert not guard.require_admission_safe().refusing
+    assert host.calls == []
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        LEVEL,
+        SEGMENTS,
+        SEGMENT_LIMIT,
+        "vm.swapusage",
+        SWAPFILES,
+        SWAPOUTS,
+    ],
+)
+def test_the_very_next_admission_sees_a_key_that_became_unreadable(key: str) -> None:
+    host = quiet_mac()
+    guard = HostGuard(host.pressure())
+    assert not guard.require_admission_safe().refusing
+    host.unreadable.add(key)
+    with pytest.raises(ThrashDetected, match="cannot be read"):
+        guard.require_admission_safe()
