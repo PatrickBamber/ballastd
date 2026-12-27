@@ -3,6 +3,7 @@
 * ``commit_*``: whether admissions respect the commit limit of the system, and how much of it
   they leave free. That limit (RAM plus page files) exists on Windows only; elsewhere these two
   have nothing to act on.
+* ``queue_*``: in which order waiting work gets its turn (:mod:`ballastd.queuepolicy`).
 * ``sweep_interval_s``: how often the daemon looks at the memory.
 * ``bench_*``: how ``ballast bench`` measures. ``tune_*``: how ``ballast tune`` judges that.
 
@@ -20,6 +21,7 @@ from pydantic.types import Strict
 
 from ballastd.autosettings import Book, Setting, Value
 from ballastd.ledger import CommitGuard
+from ballastd.queuepolicy import DEFAULT_POLICY, POLICIES, Rules
 from ballastd.strict import MIN_SECONDS, StrictModel
 
 __all__ = [
@@ -51,6 +53,36 @@ SETTINGS: Final = {
             2**30,
             0,
             2**40,
+        ),
+        Setting(
+            "queue_policy",
+            "Order of waiting work",
+            "Who goes first when several wait: "
+            + "; ".join(f"{each.name}: {each.summary}" for each in POLICIES.values())
+            + ".",
+            "choice",
+            DEFAULT_POLICY,
+            choices=tuple(POLICIES),
+        ),
+        Setting(
+            "queue_ageing_s",
+            "Nobody waits for ever",
+            "Under an order, whoever has waited this long goes ahead of all that waited less. "
+            "0 turns it off.",
+            "seconds",
+            30.0,
+            0.0,
+            86400.0,
+        ),
+        Setting(
+            "queue_backfill",
+            "Let small work pass",
+            "Under an order, work that fits now may pass work that is ahead of it and does not "
+            "fit. Work that has waited for queue_ageing_s is never passed.",
+            "switch",
+            False,
+            False,
+            True,
         ),
         Setting(
             "sweep_interval_s",
@@ -227,6 +259,10 @@ SETTINGS: Final = {
 
 def _range(name: str) -> Any:
     each = SETTINGS[name]
+    if each.unit == "choice":
+        return Field(
+            description=each.help, strict=True, json_schema_extra={"enum": [*each.choices]}
+        )
     if each.unit in ("switch", "folder"):
         return Field(description=each.help, strict=True)
     return Field(ge=each.low, le=each.high, description=each.help, strict=True)
@@ -237,6 +273,9 @@ class AdvancedSettings(StrictModel):
 
     commit_guard: Annotated[bool, Strict()] = True
     commit_floor_bytes: Annotated[int, Strict()] = 2**30
+    queue_policy: Annotated[str, Strict()] = DEFAULT_POLICY
+    queue_ageing_s: Annotated[float, Strict()] = 30.0
+    queue_backfill: Annotated[bool, Strict()] = False
     sweep_interval_s: Annotated[float, Strict()] = 2.0
     bench_probes: Annotated[bool, Strict()] = True
     bench_daemon: Annotated[bool, Strict()] = True
@@ -265,6 +304,9 @@ class AdvancedSettings(StrictModel):
     def commit(self) -> CommitGuard:
         return CommitGuard(self.commit_guard, self.commit_floor_bytes)
 
+    def queue(self) -> Rules:
+        return Rules(self.queue_policy, self.queue_ageing_s, self.queue_backfill)
+
 
 class AdvancedSettingsChange(StrictModel):
     """Body of ``POST /settings/advanced``. What is left out stays as it is; ``null`` goes back
@@ -291,6 +333,9 @@ class AdvancedSettingsChange(StrictModel):
     tune_swing_factor: Annotated[int, _range("tune_swing_factor")] | None = None
     tune_spare_bytes: Annotated[int, _range("tune_spare_bytes")] | None = None
     tune_floor_max_percent: Annotated[float, _range("tune_floor_max_percent")] | None = None
+    queue_policy: Annotated[str, _range("queue_policy")] | None = None
+    queue_ageing_s: Annotated[float, _range("queue_ageing_s")] | None = None
+    queue_backfill: Annotated[bool, _range("queue_backfill")] | None = None
 
     @field_validator("*", mode="before")
     @classmethod

@@ -67,7 +67,7 @@ shows() {
 for name in $(env | sed -n 's/^\(BALLAST[A-Z_]*\)=.*/\1/p'); do
     unset "$name"
 done
-unset PYTHONPATH PYTHONHOME VIRTUAL_ENV BCOORD_JOB XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
+unset PYTHONPATH PYTHONHOME VIRTUAL_ENV BCOORD_JOB T3CODE_THREAD_ID XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
 mkdir "$WORK/home" "$WORK/bin" "$WORK/empty" || exit 2
 export HOME="$WORK/home" PIP_CACHE_DIR="$WORK/pip" PIP_DISABLE_PIP_VERSION_CHECK=1
 cd "$WORK/empty" || exit 2
@@ -134,6 +134,38 @@ check "cancel" 0 "" bcoord cancel "$JOB"
 check "it was cancelled" 143 "" bcoord wait "$JOB" --timeout 60
 check "the list says so" 0 "cancelled" bcoord jobs
 
+check "without a harness nobody is woken, and it says so" 0 "nobody is woken" bcoord submit --wake -- true
+cat >"$WORK/bin/my-agent" <<END
+#!/bin/sh
+printf '%s\n' "\$@" >"$WORK/woken"
+END
+chmod +x "$WORK/bin/my-agent"
+check "any command can be the harness" 0 "" \
+    bcoord config set jobs.wake_command "my-agent --to={thread} {message}"
+check "submit for a thread" 0 "" bcoord submit --wake --thread some-thread -- sh -c 'exit 6'
+JOB="$(cat "$WORK/out")"
+check "that job fails" 6 "" bcoord wait "$JOB" --timeout 60
+woken() {
+    local left=100
+    while [ "$left" -gt 0 ]; do
+        grep -qF -- "bcoord job $JOB" "$WORK/woken" 2>/dev/null && cat "$WORK/woken" && return 0
+        left=$((left - 1))
+        sleep 0.2
+    done
+    return 1
+}
+check "the harness was told" 0 "--to=some-thread" woken
+check "with the result" 0 "ended: failed, exit code 6" woken
+mcp() {
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":$1}" | bcoord mcp ${2:-}
+}
+check "MCP shows a job" 0 '"exit_code":6' mcp "{\"name\":\"get_job\",\"arguments\":{\"job_id\":\"$JOB\"}}"
+check "MCP starts nothing by default" 0 "Unknown tool" \
+    mcp '{"name":"submit_job","arguments":{"command":["true"]}}'
+check "MCP starts a job if allowed" 0 '"isError":false' \
+    mcp '{"name":"submit_job","arguments":{"command":["true"]}}' --allow-submit
+
 PORT="$("$PYTHON" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 mkdir -p "$HOME/.config/ballastd"
 CONFIG="$HOME/.config/ballastd/ballastd.toml"
@@ -157,6 +189,8 @@ check "ballastd shows whose memory it is" 0 "thread=smoke-thread" \
 check "the exit code comes through ballastd" 4 "" bcoord run --mem 1G -- sh -c 'exit 4'
 check "ballastd has no room" 75 "ballastd has room for" \
     bcoord run --mem 900T --max-wait 1 -- echo ran
+check "waiting jobs start in the order of ballastd's policy" 0 "priority: ann-2 bob-1 ann-1" \
+    "$PYTHON" "$ROOT/packages/coord/scripts/queue_order.py"
 check "disable" 0 "off" bcoord disable
 check "off again" 0 "off (" bcoord status
 

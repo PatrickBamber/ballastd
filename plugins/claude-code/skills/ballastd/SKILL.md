@@ -22,7 +22,7 @@ while you use them, and release it afterwards.
 | Change that | `set_auto_optimise_settings`, only when the user asks for it |
 | See how an owner is found | `get_ownership_settings` |
 | Change that | `set_ownership_settings`, only when the user asks for it |
-| See the advanced settings (sweep interval, commit limit of Windows, benchmarks) | `get_advanced_settings` |
+| See the advanced settings (order of the queue, sweep interval, commit limit of Windows, benchmarks) | `get_advanced_settings` |
 | Change that | `set_advanced_settings`, only when the user asks for it |
 | Measure how fast ballastd is here | `run_benchmark`, only when the user asks for it |
 | Propose settings from that | `plan_tuning`, then show the plan |
@@ -138,9 +138,10 @@ For a job that something else starts:
 
 **Say who it is for.** `owner` only decides who can renew and release. So that a person can see which agent
 holds memory, ballastd also shows an identity: the thread, run or job. The `ballast` commands and this
-server find the thread by themselves if the agent's app names it in the environment, as T3 Code does
-with `T3CODE_THREAD_ID`. If `list_reservations` shows `identified: false` for yours, pass it yourself:
-run `echo "$T3CODE_THREAD_ID"` in the shell and add it as `identity`. Never put a secret there.
+server find the thread by themselves if the environment names it in `BALLAST_OWNER_THREAD`, or in a variable
+of the settings, such as `T3CODE_THREAD_ID` of T3 Code. If `list_reservations` shows `identified: false` for
+yours, pass it yourself: run `echo "${BALLAST_OWNER_THREAD:-$T3CODE_THREAD_ID}"` in the shell and add it as
+`identity`. Never put a secret there.
 
 ```json
 {"tool": "reserve_memory", "arguments": {"size": "12GiB", "owner": "claude-task-1", "ttl_s": 900, "evict": false, "identity": {"thread_id": "0123abcd-thread"}}}

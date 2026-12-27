@@ -35,6 +35,7 @@ The CLI finds a local daemon without flags: `[api]` of `~/.config/ballastd/balla
 - [AGENTS.md](AGENTS.md): layout, invariants, commands, API, MCP tools, exit codes
 - [docs/SETUP.md](docs/SETUP.md): step-by-step setup per platform, tokens, service and linked machines
 - [docs/REFERENCE.md](docs/REFERENCE.md): memory accounting, platform notes, configuration, CLI and API details
+- [docs/QUEUE.md](docs/QUEUE.md): who goes first when several requests wait for memory
 - [docs/PLUGINS.md](docs/PLUGINS.md): Claude Code, Codex and ChatGPT plugins (local installation)
 - [docs/verify-ballastd.md](docs/verify-ballastd.md): behavior-first E2E verification runbook
 - [SCOPE.md](SCOPE.md): v0.6.0 scope and non-goals

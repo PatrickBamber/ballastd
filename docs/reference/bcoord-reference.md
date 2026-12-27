@@ -4,8 +4,9 @@
 CPU priority, opt-in memory checks, cooperative benchmarks, and background jobs on a single
 machine. It works standalone or alongside `ballastd`.
 
-For design rationale, see [ADR 0011](../decisions/0011-coord-add-on.md) and
-[ADR 0017](../decisions/0017-bcoord-scheduling-and-coordination.md).
+For design rationale, see [ADR 0011](../decisions/0011-coord-add-on.md),
+[ADR 0017](../decisions/0017-bcoord-scheduling-and-coordination.md) and
+[ADR 0020](../decisions/0020-harness-adapters.md).
 
 ## Commands
 
@@ -17,10 +18,12 @@ For design rationale, see [ADR 0011](../decisions/0011-coord-add-on.md) and
 | `bcoord run [OPTIONS] -- CMD [ARG...]` | Run `CMD` under a scheduling class (`batch`, `latency`, or `benchmark`) with optional memory/CPU constraints. | Linux, macOS, Windows |
 | `bcoord checkpoint` | Called inside a running `batch` job to pause cooperatively if a `benchmark` is waiting. | Linux, macOS, Windows |
 | `bcoord submit [OPTIONS] -- CMD [ARG...]` | Start a job in the background (outliving the shell) and print its job ID immediately. | Linux, macOS |
-| `bcoord jobs [--mine]` | List submitted jobs (`--mine` filters to the current thread). | Linux, macOS |
+| `bcoord jobs [--mine] [--thread ID]` | List submitted jobs (`--mine` filters to the current thread, `--thread` to that one). | Linux, macOS |
 | `bcoord wait JOB_ID [--timeout S]` | Wait for a submitted job to finish. | Linux, macOS |
 | `bcoord output JOB_ID [--bytes SIZE]` | Print the tail of a submitted job's captured output. | Linux, macOS |
-| `bcoord cancel JOB_ID [--force]` | Request cancellation (graceful, then forced after `jobs.grace_s`). `--force` is required to cancel another thread's job. | Linux, macOS |
+| `bcoord cancel JOB_ID [--thread ID] [--force]` | Request cancellation (graceful, then forced after `jobs.grace_s`). `--force` is required to cancel another thread's job. | Linux, macOS |
+| `bcoord skill` | Print the agent instructions, for any harness. | Linux, macOS, Windows |
+| `bcoord mcp [--allow-submit]` | Serve submitted jobs as MCP tools over stdio; `submit_job` only with `--allow-submit`. | Linux, macOS (on Windows only `get_status` works) |
 | `bcoord config get` | Print all settings, noting defaults for any that differ. | Linux, macOS, Windows |
 | `bcoord config set KEY VALUE` | Atomically update one key in `config.toml` while preserving comments. | Linux, macOS, Windows |
 | `bcoord config reset KEY` | Reset one key to its built-in default. | Linux, macOS, Windows |
@@ -36,6 +39,7 @@ For design rationale, see [ADR 0011](../decisions/0011-coord-add-on.md) and
   and `fallback-nice`).
 - `--label TEXT`: display label stored instead of the program name (never put secrets here).
 - `--max-wait SECONDS`: override `wait.longest_s` (`0` = do not wait).
+- `--priority N` / `--estimate SECONDS`: for the queue policies `priority` and `shortest`, while jobs wait for `--mem`.
 - `--thread ID` / `--run-id ID`: caller identity claims (1–512 printable ASCII characters
   without spaces).
 
@@ -44,10 +48,11 @@ For design rationale, see [ADR 0011](../decisions/0011-coord-add-on.md) and
 - `--key KEY`: idempotency key (1–256 printable characters). Repeated submissions with the
   same key, command, options, and directory return the existing job ID; mismatched options
   are refused.
-- `--wake`: run `jobs.wake_command` when the job finishes.
+- `--wake`: run the wake command of `jobs.harness` when the job finishes. If there is none, the job
+  starts all the same, and stderr says to use `bcoord wait`.
 - `--notify CMD`: run an executable (argv-only, no shell) on completion with job JSON on
-  stdin and `BCOORD_JOB_ID`, `BCOORD_NAME`, `BCOORD_STATE`, `BCOORD_EXIT_CODE`, and
-  `BCOORD_THREAD` in the environment.
+  stdin and `BCOORD_JOB_ID`, `BCOORD_JOB_NAME`, `BCOORD_JOB_STATE`, `BCOORD_JOB_EXIT_CODE`, and
+  `BCOORD_JOB_THREAD` in the environment.
 - `--webhook URL`: `POST` job JSON on completion (loopback-only unless
   `jobs.webhook_remote = true` with HTTPS; redirects are never followed).
 
@@ -83,6 +88,9 @@ Override base directories with `XDG_CONFIG_HOME` and `XDG_STATE_HOME`.
 | `weights.benchmark` | `300` | Integer `1` to `10000`. |
 | `memory.headroom` | `"2G"` | Size string (`K`/`M`/`G`/`T`, base 1024); used when `ballastd` is not running. |
 | `wait.longest_s` | `900` | Non-negative seconds before giving up (exit `75`). |
+| `queue.policy` | `"auto"` | `auto` follows ballastd (without one: `first_fit`), or a policy of [Order waiting work](../QUEUE.md). |
+| `queue.ageing_s` | `300` | After this wait a job goes ahead of younger ones; `0` switches it off. |
+| `queue.backfill` | `false` | Whether a job that fits now may pass one that does not fit yet. |
 | `limits.allowed` | `false` | `true` or `false`; enables `--cpus N`. |
 | `macos.batch` | `"utility"` | `"utility"`, `"background"`, or `"nice"`. |
 | `jobs.keep_s` | `259200` | Seconds to retain finished submitted job records (3 days). |
@@ -93,9 +101,10 @@ Override base directories with `XDG_CONFIG_HOME` and `XDG_STATE_HOME`.
 | `jobs.wait_s` | `60` | Default timeout for `bcoord wait`. |
 | `jobs.grace_s` | `10` | Grace period before forcing a cancelled job or leftover processes. |
 | `jobs.end_leftovers` | `true` | Terminate leftover processes in the job's session after the command exits. |
-| `jobs.thread_env` | `"T3CODE_THREAD_ID"` | Env var name(s) checked for thread identity; secret-like names are refused. |
+| `jobs.harness` | `"command"` | `"command"` (uses `jobs.thread_env` and `jobs.wake_command`), `"t3-code"` (preset) or `"none"`; an unknown name wakes nobody. |
+| `jobs.thread_env` | `"BALLAST_OWNER_THREAD"` | Env var name(s) checked for thread identity; secret-like names are refused. |
 | `jobs.wake` | `false` | Whether `submit` enables `--wake` by default. |
-| `jobs.wake_command` | `"t3 thread send {thread} {message}"` | Command template run by `--wake`. |
+| `jobs.wake_command` | `""` | Command template (no shell) run by `--wake`, with `{thread}`, `{message}` and `{id}`; empty = nobody is woken. |
 | `jobs.notify` | `""` | Default completion hook command (empty = none). |
 | `jobs.webhook` | `""` | Default completion webhook URL (empty = none). |
 | `jobs.webhook_remote` | `false` | Allow non-loopback `https://` webhooks. |

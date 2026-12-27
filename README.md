@@ -182,7 +182,7 @@ else counts as "not known" and stays.
 white or black), amber means a pool is nearly full or could not be measured, red that the
 daemon needs attention. Its menu lists headroom and workloads, opens the dashboard, answers
 link requests, starts a stopped local daemon, and stops, evicts or drains after a
-confirmation. `ballast tray autostart enable` starts it at login.
+confirmation. `ballast tray shortcut install` puts it into the menu of programs, `ballast tray autostart enable` starts it at login.
 [Install it](https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md#5-add-a-tray-icon).
 
 ## Agents and MCP
@@ -241,6 +241,7 @@ Details and how to report a problem: [SECURITY.md](https://github.com/PatrickBam
 | [Documentation index (Diátaxis)](https://github.com/PatrickBamber/ballastd/blob/main/docs/INDEX.md) | Tutorials, how-to guides, reference, explanation, and ADRs for ballastd and bcoord |
 | [Setup guide](https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md) | Installing, tokens, linking machines, running as a service |
 | [Reference](https://github.com/PatrickBamber/ballastd/blob/main/docs/REFERENCE.md) | How memory is measured, platform notes, configuration, CLI and API |
+| [Order waiting work](https://github.com/PatrickBamber/ballastd/blob/main/docs/QUEUE.md) | Who goes first when several requests wait |
 | [Plugins](https://github.com/PatrickBamber/ballastd/blob/main/docs/PLUGINS.md) | Claude Code, Codex and ChatGPT |
 | [Demo](https://github.com/PatrickBamber/ballastd/blob/main/docs/DEMO.md) | Trying and recording the tray and dashboard |
 | [Verification](https://github.com/PatrickBamber/ballastd/blob/main/docs/verify-ballastd.md) | Checking behaviour end to end |

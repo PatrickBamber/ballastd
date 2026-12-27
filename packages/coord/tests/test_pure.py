@@ -2,18 +2,32 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import signal
 import subprocess
 import sys
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from types import SimpleNamespace
+from typing import IO, Any, cast
 
 import pytest
 
-from ballastd_coord import rules, runner, settings
-from ballastd_coord.config import DEFAULT_TEXT, Config, ConfigError, load, parse, size
+from ballastd_coord import harness, mcp, rules, runner, settings
+from ballastd_coord.config import (
+    DEFAULT_TEXT,
+    Config,
+    ConfigError,
+    JobSettings,
+    QueueSettings,
+    load,
+    parse,
+    size,
+)
 from ballastd_coord.host import parse_family
 from ballastd_coord.platforms import (
     FallbackNice,
@@ -24,8 +38,10 @@ from ballastd_coord.platforms import (
     macos,
     named,
 )
-from ballastd_coord.registry import Job
+from ballastd_coord.queuepolicy import Rules
+from ballastd_coord.registry import Job, Registry
 from ballastd_coord.runner import ram_pool
+from conftest import OLD_JOBS
 
 GIB = 2**30
 STOP: int = getattr(signal, "SIGSTOP", 0)
@@ -36,6 +52,97 @@ POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="needs what only
 
 def job(name: str, kind: str, state: str = "running", **more: Any) -> Job:
     return Job(id=name, kind=kind, name=name, state=state, **more)
+
+
+def queue(jobs: list[Job], policy: str, **more: Any) -> list[str]:
+    """Whose turn it is among those that wait."""
+    fits = more.pop("fits", lambda _: False)
+    turns = more.pop("turns", {})
+    queued = Rules(policy, **more)
+    return [
+        each.name
+        for each in jobs
+        if each.state == "waiting"
+        and rules.queue_reason(jobs, each, queued, turns=turns, now=100.0, fits=fits) is None
+    ]
+
+
+def waits(name: str, since: float, kind: str = "batch", **more: Any) -> Job:
+    return job(name, kind, "waiting", since=since, memory_bytes=GIB, **more)
+
+
+def test_the_queue_policy_orders_the_jobs_that_wait_for_memory() -> None:
+    jobs = [
+        waits("a", 10.0, thread="ann", priority=1, estimate_s=9.0, longest_s=900.0),
+        waits("b", 20.0, thread="ann", priority=5, estimate_s=5.0),
+        waits("c", 30.0, thread="bob", longest_s=100.0),
+        job("d", "batch", "running", thread="ann", memory_bytes=GIB),
+    ]
+    assert queue(jobs, "first_fit") == ["a", "b", "c"]
+    assert queue(jobs, "fifo") == ["a"]
+    assert queue(jobs, "priority") == ["b"]
+    assert queue(jobs, "shortest") == ["b"]
+    assert queue(jobs, "fair_share") == ["c"]
+    assert queue(jobs, "deadline") == ["c"]
+    assert queue(jobs, "priority", ageing_s=85.0) == ["a"]
+    assert queue(jobs, "fifo", backfill=True, fits=lambda one: one.name != "a") == ["a", "b"]
+    assert queue(jobs[:3], "fair_share", turns={"ann": 99.0, "bob": 50.0}) == ["c"]
+    reason = rules.queue_reason(
+        jobs, jobs[2], Rules("fifo"), turns={}, now=100.0, fits=lambda _: False
+    )
+    assert reason == "others are ahead (fifo): a (a), b (b)"
+
+
+def test_the_queue_leaves_classes_benchmarks_and_nested_jobs_alone() -> None:
+    """A job that a running one started must not wait for one that waits for that memory."""
+    jobs = [
+        job("outer", "batch", "running", memory_bytes=GIB),
+        waits("first", 10.0),
+        waits("nested", 20.0, parent="outer"),
+        waits("server", 30.0, "latency"),
+        waits("quiet", 40.0, "benchmark"),
+        job("light", "batch", "waiting", since=50.0),
+        waits("second", 60.0),
+    ]
+    assert queue(jobs, "fifo") == ["first", "nested", "server", "quiet", "light"]
+
+
+def test_a_job_whose_reservation_is_on_its_way_keeps_its_room() -> None:
+    held: dict[str, Any] = {"memory_bytes": GIB, "held_by_ballastd": True}
+    jobs = [
+        job("reserving", "batch", "running", **held),
+        job("began", "batch", "running", **held),
+        job("alone", "batch", "running", memory_bytes=GIB),
+        waits("next", 1.0),
+        waits("mine", 2.0),
+    ]
+    assert rules.promised(jobs, jobs[4], lambda each: each.name == "began") == GIB
+    assert rules.promised(jobs, jobs[0], lambda each: each.name == "began") == 0
+
+
+def test_auto_follows_the_policy_of_ballastd() -> None:
+    auto = QueueSettings()
+    assert runner.policy_of(auto, None) == "first_fit"
+    assert runner.policy_of(auto, {"pools": []}) == "first_fit"
+    assert runner.policy_of(auto, {"queue": {"policy": "priority"}}) == "priority"
+    for odd in ({"policy": "newer"}, {"policy": 3}, "text", None):
+        assert runner.policy_of(auto, {"queue": odd}) == "first_fit"
+    own = QueueSettings(policy="shortest")
+    assert runner.policy_of(own, {"queue": {"policy": "priority"}}) == "shortest"
+
+
+def test_the_last_turn_of_each_thread_is_remembered(tmp_path: Path) -> None:
+    registry = Registry(tmp_path / "state")
+    with registry.locked():
+        assert registry.turns() == {}
+        for number in range(300):
+            registry.note_turn(f"t{number}")
+        assert len(registry.turns()) == 256
+        assert "t299" in registry.turns()
+        (tmp_path / "state" / "turns.json").write_text('{"a": 1, "b": "x", "c": NaN}')
+        assert registry.turns() == {"a": 1.0}
+        (tmp_path / "state" / "turns.json").write_text("[")
+        assert registry.turns() == {}
 
 
 def test_the_file_that_enable_writes_holds_the_defaults(tmp_path: Path) -> None:
@@ -58,6 +165,12 @@ def test_the_file_that_enable_writes_holds_the_defaults(tmp_path: Path) -> None:
         "[memory]\nheadroom = 2",
         '[memory]\nheadroom = "much"',
         "[wait]\nlongest_s = nan",
+        '[queue]\npolicy = "random"',
+        "[queue]\npolicy = 3",
+        "[queue]\nageing_s = -1",
+        "[queue]\nageing_s = nan",
+        "[queue]\nbackfill = 1",
+        "[queue]\nother = 1",
         "[wait]\nlongest_s = -1",
         "[limits]\nallowed = 1",
         "[macos]\nbatch = 1",
@@ -409,3 +522,329 @@ def test_a_file_is_written_whole_or_not_at_all(
         settings.write(link, "newer")
     assert real.read_text() == "new"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["config.toml", "real.toml"]
+
+
+@pytest.fixture
+def two(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """Two runners with one registry, and the entries of an older and a more important job."""
+    config = Config(enabled=True)
+    registry = Registry(tmp_path / "state")
+    monkeypatch.setattr(runner, "load", lambda: config)
+    request = runner.Request(kind="batch", command=("fake",), memory_bytes=8 * GIB)
+    runs = [runner._Run(request, config, registry) for _ in range(2)]
+    fields: dict[str, Any] = {"id": "", "kind": "batch", "memory_bytes": 8 * GIB}
+    with registry.locked():
+        old = registry.add(Job(name="old", **fields))
+        new = registry.add(Job(name="new", priority=9, **fields))
+        old.update(since=old.job.since - 1)
+    yield runs, old, new
+    old.close()
+    new.close()
+
+
+def said(policy: str, room: int) -> dict[str, Any]:
+    pool = {"kind": "ram", "pool": "ram", "headroom_bytes": room * GIB, "floor_bytes": 0}
+    return {"pools": [pool], "queue": {"policy": policy}}
+
+
+def test_jobs_agree_on_the_order_while_ballastd_does_not_answer(two: Any) -> None:
+    (first, second), old, new = two
+    memory = Memory(available=99 * GIB)
+    for each in (first, second):
+        each.platform = SimpleNamespace(memory=lambda: memory)
+    first.ballast = SimpleNamespace(status=lambda: said("priority", 0))
+    second.ballast = SimpleNamespace(status=lambda: said("fifo", 0))
+    first._reason(old)
+    second._reason(new)
+    first.ballast = second.ballast = SimpleNamespace(status=lambda: None)
+    assert "fifo" in second._reason(new)[0]
+    assert first._reason(old)[0] is None
+
+
+def test_the_room_of_a_job_that_starts_during_the_look_is_not_given_twice(two: Any) -> None:
+    (first, second), old, new = two
+    old.update(state="running", held_by_ballastd=True)
+
+    def status() -> dict[str, Any]:
+        first._marker(old.job).touch()
+        return said("fifo", 10)
+
+    second.ballast = SimpleNamespace(status=status)
+    assert "room for 2.0 GiB" in second._reason(new)[0]
+    second.ballast = SimpleNamespace(status=lambda: said("fifo", 10))
+    assert second._reason(new)[0] is None
+
+
+def test_a_damaged_list_of_turns_is_left_out(tmp_path: Path) -> None:
+    registry = Registry(tmp_path)
+    text = json.dumps({"a": 10**400, "b": -1, "c": 5.0, "d": True})
+    (tmp_path / "turns.json").write_text(text, encoding="utf-8")
+    assert registry.turns() == {"c": 5.0}
+
+
+@pytest.mark.parametrize("at", [10**400, -1, True, "now", None, float("nan"), 1.0])
+def test_a_damaged_or_old_policy_is_left_out(tmp_path: Path, at: object) -> None:
+    registry = Registry(tmp_path)
+    registry.note_policy("fifo")
+    assert registry.policy() == "fifo"
+    text = json.dumps({"policy": "fifo", "at": at})
+    (tmp_path / "policy.json").write_text(text, encoding="utf-8")
+    assert registry.policy() is None
+
+
+@pytest.mark.parametrize("policy", ["fifo", "priority", "shortest", "fair_share", "deadline"])
+@pytest.mark.parametrize("limit", ["commit", "capacity"])
+def test_a_job_that_can_never_fit_holds_nobody_up(two: Any, policy: str, limit: str) -> None:
+    (_, second), old, new = two
+    old.update(memory_bytes=20 * GIB, priority=10, estimate_s=1.0, longest_s=1.0)
+    status = said(policy, 14)
+    status["pools"][0]["capacity_bytes"] = (99 if limit == "commit" else 16) * GIB
+    if limit == "commit":
+        sizes = {"limit_bytes": 16 * GIB, "admissible_bytes": 14 * GIB, "floor_bytes": GIB}
+        status["commit"] = {"enforced": True, **sizes}
+    second.ballast = SimpleNamespace(status=lambda: status)
+    assert second._reason(new)[0] is None
+
+
+def test_a_long_queue_of_long_names_does_not_hide_a_job(tmp_path: Path) -> None:
+    label = chr(0x1F600) * 60
+    jobs = [replace(waits(label, float(at)), id=str(at)) for at in range(40)]
+    reason = rules.queue_reason(
+        jobs, jobs[-1], Rules("fifo"), turns={}, now=99.0, fits=lambda _: False
+    )
+    assert reason is not None
+    assert reason.endswith(" and 36 more")
+    registry = Registry(tmp_path / "state")
+    long: dict[str, Any] = {
+        "name": label,
+        "thread": "t" * 512,
+        "run_id": "r" * 512,
+        "memory_bytes": GIB,
+    }
+    with registry.locked():
+        entry = registry.add(Job(id="", kind="batch", **long))
+        entry.update(why=reason * 9)
+        assert [job.id for job in registry.jobs()] == [entry.job.id]
+    entry.close()
+
+
+@pytest.mark.parametrize("text", ["[" * 1500 + "]" * 1500, "[" * 99999, "\xff", "[]", "3", ""])
+def test_notes_that_are_damaged_count_as_none(tmp_path: Path, text: str) -> None:
+    registry = Registry(tmp_path)
+    for name in ("turns.json", "policy.json"):
+        (tmp_path / name).write_text(text, encoding="latin-1")
+    assert (registry.turns(), registry.policy()) == ({}, None)
+
+
+def found_programs(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    found = "ballastd_coord.harness.shutil.which"
+    monkeypatch.setattr(found, lambda name: name if name in names else None)
+
+
+def test_the_default_harness_uses_the_command_of_the_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found_programs(monkeypatch, "agent")
+    settings_ = JobSettings(wake_command="agent send {thread} {message}", thread_env=("MINE",))
+    made = harness.resolve(settings_)
+    assert (made.name, made.problem) == ("command", "")
+    assert made.identity.thread({"MINE": "t1", "T3CODE_THREAD_ID": "t2"}) == "t1"
+    assert made.waker.wake("t1") == harness.Wake(("agent", "send", "{thread}", "{message}"))
+
+
+def test_the_harness_none_wakes_nobody_whatever_the_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found_programs(monkeypatch, "agent")
+    made = harness.resolve(JobSettings(harness="none", wake_command="agent {thread}"))
+    assert (made.name, made.problem) == ("none", "")
+    assert made.identity.thread({"BALLAST_OWNER_THREAD": "t1"}) == "t1"
+    assert made.waker.wake("t1") == harness.Wake(problem="jobs.harness is none")
+
+
+def test_the_t3_code_preset_reads_its_variable_first_and_ignores_the_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found_programs(monkeypatch, "t3", "agent")
+    made = harness.resolve(JobSettings(harness="t3-code", wake_command="agent {thread}"))
+    both = {"BALLAST_OWNER_THREAD": "neutral", "T3CODE_THREAD_ID": "t3"}
+    assert made.identity.thread(both) == "t3"
+    assert made.identity.thread({"BALLAST_OWNER_THREAD": "neutral"}) == "neutral"
+    assert made.waker.wake("t3").argv == ("t3", "thread", "send", "{thread}", "{message}")
+
+
+def test_a_harness_that_is_not_known_wakes_nobody_and_says_so() -> None:
+    made = harness.resolve(JobSettings(harness="other", wake_command="agent {thread}"))
+    assert "not known: other" in made.problem
+    assert made.identity.thread({"BALLAST_OWNER_THREAD": "t1"}) == "t1"
+    assert made.waker.wake("t1") == harness.Wake(problem=made.problem)
+
+
+def test_the_first_variable_that_holds_an_identifier_names_the_thread() -> None:
+    identity = harness.EnvironmentIdentity(("A", "B", "C"))
+    assert identity.thread({"B": "two", "C": "three"}) == "two"
+    for wrong in ("", "has space", "x" * 513, "line\nbreak"):
+        assert identity.thread({"A": wrong, "C": "three"}) == "three"
+    assert identity.thread({"D": "four"}) == ""
+
+
+@pytest.mark.parametrize(
+    ("template", "thread", "problem"),
+    [
+        ("", "t1", "no harness is set up"),
+        ('agent "open', "t1", "cannot be read"),
+        ("{thread} send", "t1", "begin with the name of a program"),
+        ("agent-{id} send", "t1", "begin with the name of a program"),
+        ("agent --to={thread}", "", "thread is not known"),
+        ("missing {thread}", "t1", "was not found: missing"),
+    ],
+)
+def test_a_command_that_cannot_wake_says_why(
+    monkeypatch: pytest.MonkeyPatch, template: str, thread: str, problem: str
+) -> None:
+    found_programs(monkeypatch, "agent")
+    wake = harness.CommandWaker(template).wake(thread)
+    assert wake.argv == ()
+    assert problem in wake.problem
+
+
+def test_places_are_filled_once_and_not_inside_what_was_filled_in() -> None:
+    places = {"thread": "{message}", "message": "{id} {thread}", "id": "7"}
+    argv = ("p", "--to={thread}", "{message}", "{id}{id}", "{other}", "{}")
+    filled = harness.filled(argv, places)
+    assert filled == ["p", "--to={message}", "{id} {thread}", "77", "{other}", "{}"]
+
+
+@pytest.mark.parametrize("name", ["", "T3-Code", "-x", "a b", "a_b", "x" * 65])
+def test_a_harness_name_of_the_wrong_form_is_refused(name: str) -> None:
+    with pytest.raises(ConfigError, match="harness"):
+        parse(f'[jobs]\nharness = "{name}"\n')
+
+
+def test_the_settings_of_an_earlier_build_keep_their_meaning() -> None:
+    found = parse(OLD_JOBS).jobs
+    assert found.harness == "command"
+    assert found.thread_env == ("T3CODE_THREAD_ID",)
+    assert found.wake_command == "t3 thread send {thread} {message}"
+    assert not found.wake
+    new = parse(DEFAULT_TEXT).jobs
+    assert (new.harness, new.thread_env, new.wake_command) == (
+        "command",
+        ("BALLAST_OWNER_THREAD",),
+        "",
+    )
+
+
+def asked(server: mcp.Server, method: str, params: object = None) -> dict[str, Any]:
+    reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    assert reply is not None
+    assert reply["id"] == 1
+    return reply
+
+
+@pytest.fixture
+def no_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*arguments: object, **more: object) -> None:
+        raise AssertionError("a process was started")
+
+    monkeypatch.setattr("ballastd_coord.mcp.subprocess.run", refuse)
+
+
+@pytest.mark.usefixtures("no_process")
+def test_the_mcp_server_answers_what_needs_no_tool() -> None:
+    server = mcp.Server()
+    for version in mcp.PROTOCOL_VERSIONS:
+        result = asked(server, "initialize", {"protocolVersion": version})["result"]
+        assert result["protocolVersion"] == version
+    unknown = asked(server, "initialize", {"protocolVersion": "1999-01-01"})["result"]
+    assert unknown["protocolVersion"] == mcp.PROTOCOL_VERSIONS[0]
+    assert asked(server, "ping")["result"] == {}
+    assert server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    assert server.handle({"jsonrpc": "2.0", "id": 1, "result": {}}) is None
+    assert asked(server, "no/such")["error"]["code"] == -32601
+    assert asked(server, "ping", [1])["error"]["code"] == -32602
+    broken: list[object] = [
+        [],
+        {"id": 1, "method": "ping"},
+        {"jsonrpc": "2.0", "id": True, "method": "x"},
+    ]
+    for wrong in broken:
+        reply = server.handle(wrong)
+        assert reply is not None
+        assert reply["error"]["code"] == -32600
+
+
+@pytest.mark.usefixtures("no_process")
+def test_the_mcp_server_offers_submit_only_if_allowed() -> None:
+    for allowed in (False, True):
+        server = mcp.Server(allow_submit=allowed)
+        tools = asked(server, "tools/list")["result"]["tools"]
+        assert ("submit_job" in {tool["name"] for tool in tools}) is allowed
+        assert all(tool["inputSchema"]["additionalProperties"] is False for tool in tools)
+    reply = asked(mcp.Server(), "tools/call", {"name": "submit_job", "arguments": {}})
+    assert reply["error"]["code"] == -32602
+
+
+@pytest.mark.usefixtures("no_process")
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("get_status", {"extra": 1}),
+        ("get_job", {}),
+        ("get_job", {"job_id": "--force"}),
+        ("list_jobs", {"thread": "--mine x"}),
+        ("list_jobs", {"thread": "-x"}),
+        ("wait_job", {"job_id": "0" * 32, "timeout_s": 301}),
+        ("wait_job", {"job_id": "0" * 32, "timeout_s": True}),
+        ("get_output", {"job_id": "0" * 32, "max_bytes": 1.5}),
+        ("submit_job", {"command": "true"}),
+        ("submit_job", {"command": []}),
+        ("submit_job", {"command": ["a\0b"]}),
+        ("submit_job", {"command": ["true"], "class": "urgent"}),
+        ("submit_job", {"command": ["true"], "wake": "yes"}),
+        ("submit_job", {"command": ["true"], "cwd": "relative"}),
+    ],
+)
+def test_the_mcp_server_refuses_wrong_arguments_before_anything_starts(
+    tool: str, arguments: dict[str, Any]
+) -> None:
+    params = {"name": tool, "arguments": arguments}
+    result = asked(mcp.Server(allow_submit=True), "tools/call", params)["result"]
+    assert result["isError"] is True
+    assert result["structuredContent"]["error"]
+
+
+def test_a_call_that_is_cancelled_before_it_began_never_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    ran: list[str] = []
+
+    def bcoord(argv: list[str], **_: object) -> subprocess.CompletedProcess[bytes]:
+        job = next(each for each in argv if each in ("1" * 32, "2" * 32, "3" * 32))
+        ran.append(job[0])
+        if job[0] == "1":
+            assert release.wait(30)
+        return subprocess.CompletedProcess(argv, 0, b"text", b"")
+
+    def call(number: int) -> dict[str, Any]:
+        params = {"name": "get_output", "arguments": {"job_id": str(number) * 32}}
+        return {"jsonrpc": "2.0", "id": number, "method": "tools/call", "params": params}
+
+    def messages() -> Iterator[bytes]:
+        cancel = {
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 2},
+        }
+        for message in (call(1), call(2), cancel, call(3)):
+            yield json.dumps(message).encode() + b"\n"
+        release.set()
+
+    monkeypatch.setattr("ballastd_coord.mcp._WAITS", 0)
+    monkeypatch.setattr("ballastd_coord.mcp._OTHERS", 1)
+    monkeypatch.setattr("ballastd_coord.mcp.subprocess.run", bcoord)
+    said = io.BytesIO()
+    assert mcp.serve(allow_submit=False, reader=cast(IO[bytes], messages()), writer=said) == 0
+    assert ran == ["1", "3"]
+    assert [json.loads(line)["id"] for line in said.getvalue().splitlines()] == [1, 3]

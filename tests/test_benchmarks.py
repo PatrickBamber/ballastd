@@ -39,7 +39,7 @@ def test_the_published_log_is_clean() -> None:
         ("maet-tnemelbane-ia"[::-1], "blocked_org_name"),
         ("sppaLEIA"[::-1], "blocked_org_name"),
         ("someone" + "@example.org", "email_address"),
-        ("fd7a:115c" + ":a1e0::1", "private_ipv6"),
+        ("".join(("fd7a:115c", ":a1e0::1")), "private_ipv6"),
         ("box.tail1234" + ".ts.net", "private_host_name"),
         ("spark-" + "0a1b", "machine_host_name"),
         ("00:11:22" + ":33:44:55", "mac_address"),

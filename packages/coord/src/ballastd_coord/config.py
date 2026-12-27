@@ -12,13 +12,17 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Final
 
+from ballastd_coord.queuepolicy import POLICIES
+
 __all__ = [
+    "AUTO",
     "CLASSES",
     "DEFAULT_TEXT",
     "MACOS_BATCH",
     "Config",
     "ConfigError",
     "JobSettings",
+    "QueueSettings",
     "config_path",
     "load",
     "parse",
@@ -26,6 +30,7 @@ __all__ = [
     "size",
 ]
 
+AUTO: Final = "auto"
 CLASSES: Final = ("latency", "batch", "benchmark")
 MACOS_BATCH: Final = ("background", "utility", "nice")
 _SIZE_RE: Final = re.compile(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(?:iB|B)?", re.IGNORECASE | re.ASCII)
@@ -48,6 +53,15 @@ headroom = "2G"
 # How long a job waits for memory or a benchmark before it gives up, in seconds.
 longest_s = 900
 
+[queue]
+# Who goes first when several jobs of a class wait for memory: "first_fit" (no order), "fifo",
+# "priority", "shortest", "fair_share" or "deadline". "auto" is what ballastd says, if it runs.
+policy = "auto"
+# Whoever has waited this long goes ahead of all that waited less, in seconds. 0 turns it off.
+ageing_s = 300
+# Whether a job that fits may pass one that is ahead of it and does not fit.
+backfill = false
+
 [limits]
 # Allows `bcoord run --cpus N`, a hard limit. It costs throughput: use it for runaway jobs only.
 allowed = false
@@ -66,11 +80,15 @@ wait_s = 60
 grace_s = 10
 # Whether what the command started and left running in its process group is ended with the job.
 end_leftovers = true
+# The program that runs your agent. "command": the two settings below say all about it.
+# "t3-code": a preset for T3 Code. "none": nobody is woken; ask with `bcoord wait`.
+harness = "command"
 # The variables that say for which agent thread a job runs. The first that is set counts.
-thread_env = "T3CODE_THREAD_ID"
-# Whether the end of a job wakes that thread, and the command for it.
+thread_env = "BALLAST_OWNER_THREAD"
+# Whether the end of a job wakes that thread, and the command for it (no shell), for example
+# "my-agent send {thread} {message}". {id} is the job. Empty: nobody is woken.
 wake = false
-wake_command = "t3 thread send {thread} {message}"
+wake_command = ""
 # A command and a webhook that are told about the end of every job. Empty: none.
 notify = ""
 webhook = ""
@@ -100,15 +118,23 @@ class JobSettings:
     wait_s: float = 60.0
     grace_s: float = 10.0
     end_leftovers: bool = True
-    thread_env: tuple[str, ...] = ("T3CODE_THREAD_ID",)
+    harness: str = "command"
+    thread_env: tuple[str, ...] = ("BALLAST_OWNER_THREAD",)
     wake: bool = False
-    wake_command: str = "t3 thread send {thread} {message}"
+    wake_command: str = ""
     notify: str = ""
     webhook: str = ""
     webhook_remote: bool = False
     notify_attempts: int = 3
     notify_timeout_s: float = 20.0
     notify_pause_s: float = 2.0
+
+
+@dataclass(frozen=True, slots=True)
+class QueueSettings:
+    policy: str = AUTO
+    ageing_s: float = 300.0
+    backfill: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +148,7 @@ class Config:
     limits_allowed: bool = False
     macos_batch: str = "utility"
     jobs: JobSettings = field(default_factory=JobSettings)
+    queue: QueueSettings = field(default_factory=QueueSettings)
 
 
 _MAX_SIZE_BYTES: Final = 2**63 - 1
@@ -183,6 +210,7 @@ _JOBS: Final[Mapping[str, tuple[str, float, float]]] = {
     "wait_s": ("number", 0, 86_400),
     "grace_s": ("number", 0.1, 3600),
     "end_leftovers": ("true or false", 0, 0),
+    "harness": ("text", 1, 64),
     "thread_env": ("text", 0, 1000),
     "wake": ("true or false", 0, 0),
     "wake_command": ("text", 0, 1000),
@@ -236,6 +264,8 @@ def _jobs(data: Mapping[str, object]) -> JobSettings:
         places.get(name, name): _checked(name, value)
         for name, value in _table(data, "jobs", frozenset(_JOBS)).items()
     }
+    if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", str(found.get("harness", "none"))) is None:
+        raise ConfigError("[jobs] harness has to be a name, such as command, none or t3-code")
     if "thread_env" in found:
         names = tuple(each.strip() for each in str(found["thread_env"]).split(",") if each.strip())
         if any(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", each) is None for each in names):
@@ -244,6 +274,24 @@ def _jobs(data: Mapping[str, object]) -> JobSettings:
             raise ConfigError("[jobs] thread_env may not name a variable that can hold a secret")
         found["thread_env"] = names
     return JobSettings(**found)
+
+
+def _queue(data: Mapping[str, object]) -> QueueSettings:
+    default = QueueSettings()
+    table = _table(data, "queue", frozenset({"policy", "ageing_s", "backfill"}))
+    policy = table.get("policy", default.policy)
+    ageing = table.get("ageing_s", default.ageing_s)
+    backfill = table.get("backfill", default.backfill)
+    if not isinstance(policy, str) or policy not in (AUTO, *POLICIES):
+        raise ConfigError(f"[queue] policy has to be one of {', '.join((AUTO, *POLICIES))}")
+    wrong = ConfigError("[queue] ageing_s has to be a number of seconds, from 0 to 86400")
+    if isinstance(ageing, bool) or not isinstance(ageing, int | float):
+        raise wrong
+    if not 0 <= ageing <= 86400:
+        raise wrong
+    if not isinstance(backfill, bool):
+        raise ConfigError("[queue] backfill has to be true or false")
+    return QueueSettings(policy, float(ageing), backfill)
 
 
 def read(path: Path | None = None) -> str | None:
@@ -262,13 +310,16 @@ def load(path: Path | None = None) -> Config:
     return Config() if text is None else parse(text)
 
 
+_TABLES: Final = frozenset({"weights", "memory", "wait", "queue", "limits", "jobs", "macos"})
+
+
 def parse(text: str) -> Config:
     """What the text of the file means. Unknown keys and wrong values are refused."""
     try:
         data = tomllib.loads(text)
     except (tomllib.TOMLDecodeError, RecursionError, ValueError) as exc:
         raise ConfigError(f"the configuration is no valid TOML: {exc}") from exc
-    if unknown := sorted(set(data) - {"weights", "memory", "wait", "limits", "jobs", "macos"}):
+    if unknown := sorted(set(data) - _TABLES):
         raise ConfigError(f"the configuration has unknown keys: {', '.join(unknown)}")
     default = Config()
     weights = {**default.weights}
@@ -306,4 +357,5 @@ def parse(text: str) -> Config:
         limits_allowed=allowed,
         macos_batch=str(batch),
         jobs=_jobs(data),
+        queue=_queue(data),
     )

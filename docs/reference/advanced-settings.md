@@ -29,7 +29,7 @@ or invalid at startup, the daemon starts with `config`/`default` values and repo
 | --- | --- | --- | --- | --- | --- | --- |
 | Auto Optimise | `[auto_optimise]` | `auto-optimise.json` | `ballast auto show\|set\|reset` | `GET`/`POST /optimise/settings` | `get_auto_optimise_settings`, `set_auto_optimise_settings` | **Workloads > Advanced** |
 | Ownership | `[ownership]` | `ownership.json` | `ballast ownership show\|set\|reset` | `GET`/`POST /ownership` | `get_ownership_settings`, `set_ownership_settings` | **Detailed tables > Reservations > Advanced: who a reservation is for** |
-| Advanced (sweep interval, Windows commit guard, `ballast bench` and `tune`) | `[advanced]` | `advanced.json` | `ballast advanced show\|set\|reset` | `GET`/`POST /settings/advanced` | `get_advanced_settings`, `set_advanced_settings` | *Not yet in Web UI* |
+| Advanced (Windows commit guard, queue, sweep interval, `ballast bench` and `tune`) | `[advanced]` | `advanced.json` | `ballast advanced show\|set\|reset` | `GET`/`POST /settings/advanced` | `get_advanced_settings`, `set_advanced_settings` | **Settings > Advanced** |
 
 Auth scopes across HTTP API and MCP:
 
@@ -89,7 +89,7 @@ Variable name validation (`VariableName`):
 
 ## 3. `[advanced]` (`src/ballastd/advancedsettings.py`)
 
-Controls the Windows commit-limit guard, how often the daemon reads the memory, and what
+Controls the Windows commit-limit guard, the order of the queue, how often the daemon reads the memory, and what
 `ballast bench` and `ballast tune` do ([ADR 0018](../decisions/0018-bench-and-tune.md)).
 
 ### Windows commit-limit guard
@@ -102,13 +102,16 @@ commit space (RAM + page files), read via `K32GetPerformanceInfo`. When `commit_
 commit_available - all_workload_debt - all_reservation_debt >= commit_floor_bytes + total_charge
 ```
 
-On Linux and macOS, the probe reports no commit limit (`None`), so these two settings are
-stored and validated but have no effect.
+On Linux and macOS, the probe reports no commit limit (`None`), so the two
+`commit_*` settings are stored and validated but have no effect.
 
 | Name | Type (unit) | Default | Range | Description |
 | --- | --- | --- | --- | --- |
 | `commit_guard` | `bool` (switch) | `true` | `false` or `true` (CLI: `on`/`off`/`true`/`false`) | Whether admissions and plans enforce the Windows commit limit. |
 | `commit_floor_bytes` | `int` (bytes) | `1073741824` (`1 GiB`) | `0` to `1099511627776` (`1 TiB`) | Commit space that admissions must leave free. CLI accepts raw integer bytes or IEC strings (`2GiB`, `512MiB`). |
+| `queue_policy` | `str` (choice) | `first_fit` | `first_fit`, `fifo`, `priority`, `shortest`, `fair_share`, `deadline`. See [Order waiting work](../QUEUE.md) | Who goes first when several wait: first_fit: no order: whoever fits first goes first; fifo: whoever waits longest goes first; priority: the highest priority goes first; shortest: the shortest estimated time goes first; fair_share: the owner that holds the least goes first; deadline: whoever gives up soonest goes first. |
+| `queue_ageing_s` | `float` (seconds) | `30.0` | `0.0` to `86400.0` | Under an order, whoever has waited this long goes ahead of all that waited less. 0 turns it off. |
+| `queue_backfill` | `bool` (switch) | `false` | `false` or `true` | Under an order, work that fits now may pass work that is ahead of it and does not fit. Work that has waited for queue_ageing_s is never passed. |
 
 ### Sweep interval, benchmark and tuning
 
