@@ -43,11 +43,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   command line, the configuration and MCP could. A test now fails if a setting is missing on one of them.
 - CI installs the wheel with its extras on Linux, macOS and Windows, and starts the tray from its shortcut on the last two.
 - CI runs the Windows tests on Windows. Before, those that need the real system ran nowhere.
+- **macOS: a guard stops new work while the Mac itself is short of memory.** Before, ballastd only showed the pressure. It now looks at
+  the pressure level of the kernel, the segments of the memory compressor, swap, swap files, the rate of writing to swap and the free
+  space behind it. `ballast status`, `GET /status` (`pressure_guard`) and `ballast doctor` show each figure and its limit.
+  **A start that was admitted before can now be refused.** `ballast advanced set macos_guard=off` turns it off.
+- **A crash log**: the last memory figures, the largest programs by name and what ballastd decided, in `<state_dir>/telemetry`, at most 16 MiB.
+  It holds no arguments, paths, users, owners or addresses. On by default; `ballast advanced set telemetry_log=off`.
+- **Caps for programs that ballastd did not start** (macOS, off by default): `heavy_watch` shows them, `heavy_enforce` refuses new work above a cap.
+- All limits of the three are settings under **Advanced**: `ballast advanced`, `[advanced]`, `/settings/advanced`, MCP and the dashboard.
 
 ### Changed
 
 - `sweep_interval_s` can be changed while the daemon runs. `[daemon] sweep_interval_s` still works, but values over one hour are
   now refused, and so is the key in both `[daemon]` and `[advanced]`.
+- macOS: the available memory is now the lowest of three estimates, and `ballast init` proposes a floor of at least 2 GiB (it was 1 GiB on a 16 GiB Mac).
+- `ballast status` says which guard is active on each system instead of `psi: guard disabled`.
 - The state database has schema version 8. It is updated at the first start; an older ballastd then no longer opens it.
 - `ballast mcp config --client codex` also names the variables with the thread, as Codex passes on only those that are named. Print the entry again to get them.
 - `GET /status` and MCP `get_status` answer faster on macOS: memory pressure is read with one call of `sysctl` instead of two.
@@ -71,6 +81,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - On Linux, `ballast tray autostart enable` made an entry for a tray that cannot start without PyGObject. It now says what to install, as the tray does.
 - A second `ballast tray` for the same daemon showed the same icon twice. It now says that one is running, and ends.
 - The dashboard let you save a variable name that can hold a secret under the owners of reservations, and only the daemon refused it.
+- **"no other machine can connect here" said neither why nor when it was over.** The log line came every 15 seconds and hid the error number.
+  It now names the cause, for example an address that this machine does not have while its VPN is off, comes once per change, and says when it listens again.
+  `GET /links` and `ballast status` show the state. Two tries at the same time can no longer leave one behind that fights the listener of the daemon.
+- macOS: a swap figure that could not be read counted as 0. New work is now refused until it can be read.
 - **An integrated Intel GPU took `gpu0` on Windows laptops,** and the NVIDIA card became `gpu1`. `ballast init` now names NVIDIA cards
   first, in the order of `nvidia-smi`, and makes no pool for an integrated GPU, whose memory is RAM. An existing configuration works as before.
 - **Free VRAM on Windows was about 200 MiB too high** for NVIDIA cards: what the driver reserves was missing. It is now never above what

@@ -162,6 +162,13 @@ def values(family: Family) -> list[tuple[str, Any]]:
     return found
 
 
+def scale(rule: Setting) -> int:
+    """What the page divides a size by: small ones are shown in MiB."""
+    if rule.unit != "bytes":
+        return 1
+    return 2**20 if isinstance(rule.default, int) and 0 < rule.default < 2**30 else 2**30
+
+
 def accepts(model: type[StrictModel], name: str, value: Any) -> bool:
     try:
         model.model_validate_json(json.dumps({name: value}))
@@ -298,14 +305,15 @@ def test_the_page_shows_every_setting_with_its_value(tmp_path: Path, family: Fam
         elif not isinstance(value, str):
             assert family.rules is not None
             rule = family.rules[name]
-            unit = 2**30 if rule.unit == "bytes" else 1
+            unit = scale(rule)
             shown = [float(attrs[key]) * unit for key in ("value", "min", "max")]
             assert shown == [value, rule.low, rule.high]
 
 
 _CHECK = """
+import {{ readFileSync }} from "node:fs";
 import {{ problemOf }} from {script};
-const cases = JSON.parse(process.argv[2]);
+const cases = JSON.parse(readFileSync(process.argv[2], "utf-8"));
 console.log(JSON.stringify(cases.map(([setting, value]) =>
   problemOf(...(setting ? [setting, value] : [value])) === null)));
 """
@@ -326,18 +334,21 @@ def test_the_page_refuses_what_the_daemon_refuses(tmp_path: Path, family: Family
         rule = None if family.rules is None else family.rules[name]
         given = value
         if rule is not None and rule.unit not in ("switch", "choice", "folder"):
-            given = str(value / 2**30 if rule.unit == "bytes" else value)
+            given = str(value / scale(rule))
         setting = rule and {
             "name": name,
             "unit": rule.unit,
             "value": rule.default,
+            "default": rule.default,
             "minimum": rule.low,
             "maximum": rule.high,
             "choices": rule.choices,
         }
         cases.append([setting, given])
+    given_file = tmp_path / "cases.json"
+    given_file.write_text(json.dumps(cases), "utf-8")
     done = subprocess.run(  # noqa: S603
-        [NODE, str(script), json.dumps(cases)],
+        [NODE, str(script), str(given_file)],
         capture_output=True,
         encoding="utf-8",
         timeout=30,

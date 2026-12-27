@@ -7,10 +7,12 @@ from ballastd.probes.cgroup_v2 import CgroupV2Probe
 from ballastd.probes.drm_fdinfo import DrmFdinfoProbe
 from ballastd.probes.hardware import AllGpus, HardwareDetector, HardwareReport
 from ballastd.probes.linux_uma import LinuxUMAProbe
+from ballastd.probes.macos_pressure import MacosPressureProbe
 from ballastd.probes.macos_private import MacosPrivateMemory
 from ballastd.probes.macos_uma import AppleGpuProbe, MacosUnifiedMemoryProbe
 from ballastd.probes.nvml import NvmlProbe
 from ballastd.probes.process_group import ProcessGroupProbe
+from ballastd.probes.programs import ProgramList, safe_name
 from ballastd.probes.protocol import (
     CgroupProbe,
     GpuMemory,
@@ -18,11 +20,16 @@ from ballastd.probes.protocol import (
     GpuProcessMemory,
     GpuProcessProbe,
     GpuVendor,
+    HostPressure,
+    HostPressureProbe,
+    HostSignal,
     MemInfo,
     MemInfoProbe,
     MemoryPressure,
     PressureProbe,
     PressureStall,
+    ProgramProbe,
+    ProgramUsage,
     RefaultCounters,
     RefaultProbe,
     ScopeMemory,
@@ -51,7 +58,11 @@ __all__ = [
     "GpuVendor",
     "HardwareDetector",
     "HardwareReport",
+    "HostPressure",
+    "HostPressureProbe",
+    "HostSignal",
     "LinuxUMAProbe",
+    "MacosPressureProbe",
     "MacosPrivateMemory",
     "MacosUnifiedMemoryProbe",
     "MemInfo",
@@ -61,6 +72,9 @@ __all__ = [
     "PressureProbe",
     "PressureStall",
     "ProcessGroupProbe",
+    "ProgramList",
+    "ProgramProbe",
+    "ProgramUsage",
     "RefaultCounters",
     "RefaultProbe",
     "RocmSysfsProbe",
@@ -72,4 +86,5 @@ __all__ = [
     "WindowsMemoryProbe",
     "WorkloadUsage",
     "WorkloadUsageProbe",
+    "safe_name",
 ]

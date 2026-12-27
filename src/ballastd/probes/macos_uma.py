@@ -2,25 +2,33 @@
 
 On Apple Silicon the CPU and the GPU allocate from one physical pool, so a host
 is one ``unified`` pool of ``hw.memsize`` bytes. What a new allocation could
-still obtain is::
+still obtain is the **lowest** of three estimates, clamped to ``[0, hw.memsize]``:
 
-    (free + speculative + max(inactive, purgeable) pages) * page size
+1. ``(free + speculative + max(inactive, purgeable)) pages``. Purgeable pages sit
+   on the active or the inactive list, and ``vm_stat`` does not say on which.
+   Counting only the larger of the two never counts a page twice. ``free`` does
+   not include the speculative pages.
+2. ``(free + purgeable + file-backed) pages``, as ``bcoord`` counts it.
+3. ``kern.memorystatus_level`` percent of ``hw.memsize``.
 
-clamped to ``[0, hw.memsize]``. Purgeable pages sit on the active or the inactive
-list, and ``vm_stat`` does not say on which. Counting only the larger of the two
-never counts a page twice. ``free`` does not include the speculative pages.
-
-The kernel has no ``MemAvailable``: this is an estimate. Inactive pages may have
-to be compressed or written back first. The pool's safety floor covers that.
+The kernel has no ``MemAvailable``, so each of these can be too high in its own
+way. The inactive list also holds anonymous pages, which have to be compressed
+before their memory can be used again; the second estimate leaves them out. The
+percentage of the kernel also counts memory that programs use now, so it is only
+ever a bound. The minimum is what all three allow. The pool's safety floor covers
+the rest.
 
 The parsers are pure functions, tested on every OS. A missing, repeated or
 malformed counter raises :class:`~ballastd.errors.ProbeError`; it is never read
-as zero. The exception is swap, which no decision uses: if it cannot be read, it is
-reported as absent.
+as zero. The exception is the swap figure of :class:`~ballastd.probes.protocol.MemInfo`,
+which is for people only: if it cannot be read, it is reported as absent and a
+warning is logged once. No admission rests on it, because the guard of this host
+reads swap itself (:mod:`ballastd.probes.macos_pressure`) and refuses if it cannot.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 import subprocess
 from collections.abc import Callable, Mapping
@@ -49,6 +57,7 @@ __all__ = [
     "Runner",
     "VmStat",
     "available_bytes",
+    "counter",
     "parse_swap_counters",
     "parse_swap_usage",
     "parse_vm_stat",
@@ -58,6 +67,8 @@ __all__ = [
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
+_log = logging.getLogger(__name__)
+
 _SYSCTL = "/usr/sbin/sysctl"
 _VM_STAT = "/usr/bin/vm_stat"
 _TOOL_TIMEOUT_S = 5.0
@@ -65,7 +76,13 @@ _TOOL_TIMEOUT_S = 5.0
 TOOL_ENV = {"LC_ALL": "C", "TZ": "UTC0"}
 """Fixed locale and time zone, so tool output never depends on the daemon's environment."""
 
-AVAILABLE_COUNTERS = ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable")
+AVAILABLE_COUNTERS = (
+    "Pages free",
+    "Pages inactive",
+    "Pages speculative",
+    "Pages purgeable",
+    "File-backed pages",
+)
 """``vm_stat`` rows that describe pages a new allocation could still obtain."""
 
 _PAGE_SIZE_RE = re.compile(r"\(page size of ([0-9]+) bytes\)")
@@ -81,27 +98,37 @@ class VmStat:
     page_size: int | None
     """Page size named in the header (``None``: the header names none)."""
     available_pages: int
-    """Obtainable pages, each counted once."""
+    """The lower of the two page estimates of the module docstring."""
+    compressor_pages: int = 0
+    """Physical pages that the compressor occupies."""
+
+
+def counter(text: str, name: str) -> int:
+    """The value of one ``vm_stat`` row, which has to be there exactly once."""
+    values = [
+        value.strip().removesuffix(".")
+        for label, _, value in (line.partition(":") for line in text.splitlines())
+        if label.strip() == name
+    ]
+    if len(values) != 1:
+        raise ValueError(f"{'duplicate' if values else 'missing'} {name}")
+    return count(values[0])
 
 
 def parse_vm_stat(text: str) -> VmStat:
-    """Parse ``vm_stat`` output; every one of :data:`AVAILABLE_COUNTERS` is required once."""
+    """Parse ``vm_stat`` output; every one of :data:`AVAILABLE_COUNTERS` and
+    ``Pages occupied by compressor`` is required once."""
     with reading("vm_stat"):
         header = _PAGE_SIZE_RE.search(text)
-        pages: dict[str, int] = {}
-        for line in text.splitlines():
-            name, _, value = line.partition(":")
-            name = name.strip()
-            if name not in AVAILABLE_COUNTERS:
-                continue
-            if name in pages:
-                raise ValueError(f"duplicate {name}")
-            pages[name] = count(value.strip().removesuffix("."))
+        free, inactive, speculative, purgeable, file_backed = (
+            counter(text, name) for name in AVAILABLE_COUNTERS
+        )
         return VmStat(
             page_size=None if header is None else count(header[1]),
-            available_pages=pages["Pages free"]
-            + pages["Pages speculative"]
-            + max(pages["Pages inactive"], pages["Pages purgeable"]),
+            available_pages=min(
+                free + speculative + max(inactive, purgeable), free + purgeable + file_backed
+            ),
+            compressor_pages=counter(text, "Pages occupied by compressor"),
         )
 
 
@@ -129,8 +156,9 @@ def parse_swap_counters(text: str, page_size: int) -> SwapCounters:
         )
 
 
-def available_bytes(stat: VmStat, *, page_size: int, total: int) -> int:
-    """Obtainable bytes, clamped to ``[0, total]``.
+def available_bytes(stat: VmStat, *, page_size: int, total: int, percent: int) -> int:
+    """Obtainable bytes, clamped to ``[0, total]`` and to ``percent`` of ``total``, which is
+    ``kern.memorystatus_level``.
 
     The counters are in units of the header's page size. If that differs from
     ``page_size`` one of the two is wrong, and neither is trusted.
@@ -141,7 +169,9 @@ def available_bytes(stat: VmStat, *, page_size: int, total: int) -> int:
         raise ProbeError(
             f"vm_stat counts {stat.page_size}-byte pages but vm.pagesize is {page_size}"
         )
-    return max(0, min(total, stat.available_pages * page_size))
+    if not 0 <= percent <= 100:
+        raise ProbeError("kern.memorystatus_level is not a percentage")
+    return max(0, min(total, stat.available_pages * page_size, total * percent // 100))
 
 
 def run_tool(argv: list[str], runner: Runner) -> subprocess.CompletedProcess[str]:
@@ -185,6 +215,7 @@ class MacosUnifiedMemoryProbe:
         self._runner = runner
         self._geometry: tuple[int, int] | None = None
         self._boot_id: str | None = None
+        self._swap_unreadable = False
 
     def read_boot_id(self) -> str:
         """``kern.bootsessionuuid``: a new UUID on every boot, constant until the next."""
@@ -215,20 +246,31 @@ class MacosUnifiedMemoryProbe:
 
     def _swap(self) -> tuple[int, int] | None:
         try:
-            return parse_swap_usage(read_sysctl("vm.swapusage", self._runner))
+            found = parse_swap_usage(read_sysctl("vm.swapusage", self._runner))
         except ProbeError:
+            if not self._swap_unreadable:
+                self._swap_unreadable = True
+                _log.warning("swap cannot be read; it is left out of the memory figures")
             return None
+        if self._swap_unreadable:
+            self._swap_unreadable = False
+            _log.warning("swap can be read again")
+        return found
 
     def read_meminfo(self) -> MemInfo:
         """Total and available bytes, and swap as far as it can be read."""
         total, page_size = self._sizes()
         stat = parse_vm_stat(_output([_VM_STAT], self._runner))
+        with reading("kern.memorystatus_level"):
+            percent = count(read_sysctl("kern.memorystatus_level", self._runner))
         swap = self._swap()
         swap_total, swap_used = swap or (0, 0)
         with reading("macOS memory"):
             return MemInfo(
                 mem_total=total,
-                mem_available=available_bytes(stat, page_size=page_size, total=total),
+                mem_available=available_bytes(
+                    stat, page_size=page_size, total=total, percent=percent
+                ),
                 swap_total=swap_total,
                 swap_free=swap_total - swap_used,
                 swap_on_demand=swap is not None,

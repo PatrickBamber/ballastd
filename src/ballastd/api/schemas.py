@@ -30,9 +30,10 @@ from ballastd.lease import BootId, CgroupPath, Pid, StartTimeTicks, TimerRequest
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator.advice import AdviceKind, Level
+from ballastd.orchestrator.host_guard import SignalState, SignalUnit
 from ballastd.orchestrator.optimise import AutoMode, KeptCode
 from ballastd.ownership import OwnerIdentity, OwnershipSettings
-from ballastd.probes.protocol import PressureLevel
+from ballastd.probes.protocol import HostSignal, PressureLevel
 from ballastd.readiness import ReadinessProbe
 from ballastd.reservation import (
     DEFAULT_RESERVATION_TTL_S,
@@ -686,7 +687,7 @@ class PlanResponse(StrictModel):
     pools: tuple[PoolPlanView, ...]
     summary: StrictStr
     thrashing: StrictBool | None = None
-    """``None`` when the PSI guard is disabled."""
+    """``None`` when the guard of this host is off."""
     thrash_reason: StrictStr | None = None
     observation_error: StrictStr | None = None
     """Set if a fresh probe sweep failed; the plan then uses the last observation."""
@@ -768,7 +769,7 @@ class OptimiseApplyResponse(StrictModel):
 
 class PsiView(StrictModel):
     enabled: StrictBool
-    """Whether pressure can stop new starts (the PSI guard, Linux only)."""
+    """Whether pressure can stop new starts (PSI on Linux, the guard of macOS)."""
     thrashing: StrictBool | None = None
     reason: StrictStr | None = None
     some_avg10: StrictFloat | None = None
@@ -777,10 +778,49 @@ class PsiView(StrictModel):
     """New starts stop at this ``some_avg10``."""
     full_limit: StrictFloat | None = None
     level: PressureLevel | None = None
-    """The kernel's own memory pressure (macOS only). It stops nothing."""
+    """The kernel's own memory pressure (macOS only)."""
     available_percent: Annotated[StrictInt, Field(ge=0, le=100)] | None = None
     """The share of memory that the kernel counts as available (macOS only)."""
     errors: tuple[StrictStr, ...] = ()
+
+
+class GuardSignalView(StrictModel):
+    name: HostSignal
+    label: StrictStr
+    unit: SignalUnit
+    state: SignalState
+    value: StrictFloat | None = None
+    limit: StrictFloat | None = None
+    detail: StrictStr | None = None
+
+
+class ProgramView(StrictModel):
+    name: StrictStr
+    rss_bytes: ByteCount
+    """Added up, so an upper bound: forked processes share memory."""
+    processes: StrictInt
+
+
+class PressureGuardView(StrictModel):
+    """The guard of a macOS host: what it looks at, and which limits hold."""
+
+    enforced: StrictBool
+    refusing: StrictBool
+    reason: StrictStr | None = None
+    signals: tuple[GuardSignalView, ...]
+    heavy_programs: tuple[ProgramView, ...] = ()
+    """Programs that ballastd did not start (only with ``heavy_watch``)."""
+
+
+class LinkListenerView(StrictModel):
+    """Why no other machine can connect here now. The address is not told: this is open to
+    everybody who may read the status."""
+
+    state: Literal["retrying", "closed"]
+    reason: StrictStr | None = None
+    errno: StrictInt | None = None
+    errno_name: StrictStr | None = None
+    tries: StrictInt = 0
 
 
 class RecoveryActionView(StrictModel):
@@ -967,11 +1007,17 @@ class StatusResponse(StrictModel):
     commit: CommitView | None = None
     """Only on a host with a commit limit (Windows). Left out elsewhere: a linked dashboard of
     an earlier version refuses a status with a field it does not know."""
+    pressure_guard: PressureGuardView | None = None
+    """Only on macOS. Left out elsewhere, likewise."""
+    link_listener: LinkListenerView | None = None
+    """Only while the listener for other machines is configured and cannot listen."""
+    telemetry_problem: StrictStr | None = None
+    """Only while the crash log cannot be written."""
 
     @model_serializer(mode="wrap")
     def _without_absent(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
-        for name in ("commit", "queue"):
+        for name in ("commit", "queue", "pressure_guard", "link_listener", "telemetry_problem"):
             if getattr(self, name) is None:
                 data.pop(name, None)
         return data

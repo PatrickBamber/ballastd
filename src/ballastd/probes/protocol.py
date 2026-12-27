@@ -54,12 +54,17 @@ __all__ = [
     "GpuProcessMemory",
     "GpuProcessProbe",
     "GpuVendor",
+    "HostPressure",
+    "HostPressureProbe",
+    "HostSignal",
     "MemInfo",
     "MemInfoProbe",
     "MemoryPressure",
     "PressureLevel",
     "PressureProbe",
     "PressureStall",
+    "ProgramProbe",
+    "ProgramUsage",
     "RefaultCounters",
     "RefaultProbe",
     "ScopeMemory",
@@ -125,10 +130,49 @@ PressureLevel = Literal["normal", "warning", "critical"]
 
 
 class SystemPressure(StrictModel):
-    """What the system itself says about its memory (macOS has no PSI). For people only."""
+    """What the system itself says about its memory (macOS has no PSI)."""
 
     level: PressureLevel
     available_percent: _WholePercent
+
+
+HostSignal = Literal["level", "segments", "swap", "swapfiles", "swapouts", "disk", "processes"]
+"""What the guard of a host without PSI looks at."""
+
+
+class HostPressure(StrictModel):
+    """The state of the memory of a macOS host, in one reading.
+
+    A figure that is ``None`` was not read. ``errors`` then says why, or the signal is in
+    ``unsupported``: this version of the system does not offer it. Never zero instead."""
+
+    level: PressureLevel | None = None
+    available_percent: _WholePercent | None = None
+    mem_total: ByteCount
+    mem_available: ByteCount | None = None
+    compressor_bytes: ByteCount | None = None
+    """Physical memory that the compressor occupies."""
+    segments_used: _Count | None = None
+    segments_limit: _Count | None = None
+    swap_total: ByteCount | None = None
+    swap_used: ByteCount | None = None
+    swapfiles: _Count | None = None
+    swapped_out_bytes: ByteCount | None = None
+    """Written to swap since the start. It only grows."""
+    vm_free: ByteCount | None = None
+    """Free space for this user on the volume that holds the swap files."""
+    vm_total: ByteCount | None = None
+    errors: FrozenMap[HostSignal, SafeText] = Field(default_factory=dict)
+    unsupported: tuple[HostSignal, ...] = ()
+
+
+class ProgramUsage(StrictModel):
+    """All processes of one program name. ``rss_bytes`` is a sum and so an upper bound: forked
+    processes share pages."""
+
+    name: SafeText
+    rss_bytes: ByteCount
+    processes: _Count
 
 
 class RefaultCounters(StrictModel):
@@ -279,6 +323,19 @@ class PressureProbe(Protocol):
 @runtime_checkable
 class SystemPressureProbe(Protocol):
     def read_system_pressure(self) -> SystemPressure: ...
+
+
+@runtime_checkable
+class HostPressureProbe(Protocol):
+    def read_host_pressure(self) -> HostPressure: ...
+
+
+@runtime_checkable
+class ProgramProbe(Protocol):
+    def read_programs(self, managed: Collection[int] = ()) -> tuple[ProgramUsage, ...]:
+        """Largest first, without this daemon, the process groups and processes in ``managed``,
+        and what those started. Names are safe to show (:mod:`ballastd.probes.programs`)."""
+        ...
 
 
 @runtime_checkable

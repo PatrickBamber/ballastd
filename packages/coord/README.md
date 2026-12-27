@@ -154,9 +154,10 @@ ignore a request to end also go on without a limit.
 
 `--mem` is a promise of the job, not a limit. `bcoord` compares it with the memory that is available,
 less what other jobs were promised and do not use yet, less a reserve (`headroom`). On macOS, available means free, purgeable
-and file-backed pages, and never more than the kernel itself counts as free. While macOS reports memory pressure, no job with `--mem` starts.
+and file-backed pages, and never more than the kernel itself counts as free. While macOS reports memory pressure, no job with `--mem` starts,
+with or without ballastd. If the pressure level cannot be read, `bcoord` says so and does not check it.
 
-If a ballastd daemon runs and the `ballast` command is on the `PATH`, ballastd decides instead: the job
+If a ballastd daemon runs and the `ballast` command is on the `PATH`, ballastd decides whether there is room, and the job
 runs inside `ballast reserve --no-evict`. It counts together with the models that ballastd
 manages, and no model is ever stopped for it. If a token is needed, `ballast` finds it as usual;
 `bcoord` never reads it.

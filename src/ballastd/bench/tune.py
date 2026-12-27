@@ -177,13 +177,15 @@ def _commit(result: BenchResult, now: AdvancedSettings) -> Change | Kept | None:
     )
 
 
-def _floor(span: PoolSpan, pool: PoolNow | None, now: AdvancedSettings) -> Advice | Kept:
+def _floor(
+    span: PoolSpan, pool: PoolNow | None, now: AdvancedSettings, system: str
+) -> Advice | Kept:
     from ballastd.hostsetup import recommend_floor_of  # noqa: PLC0415
 
     name = f"floor_bytes of {span.pool}"
     if span.samples < now.tune_min_samples:
         return Kept(name=name, why="not measured often enough")
-    least = recommend_floor_of(span.kind, span.capacity_bytes)
+    least = recommend_floor_of(span.kind, span.capacity_bytes, system)
     wanted = _room(span.swing, span.capacity_bytes, least, now)
     moved = f"free memory moved by {_mib(span.swing)} during the benchmark"
     current = None if pool is None else pool.floor
@@ -237,7 +239,7 @@ def propose(
         _sweep(result, settings),
         _commit(result, settings),
         *(
-            _floor(span, pools.get(span.pool), settings)
+            _floor(span, pools.get(span.pool), settings, result.machine.system.lower())
             if span.pool in pools or not pools
             else Kept(name=f"floor_bytes of {span.pool}", why="no such pool is configured")
             for span in result.pools

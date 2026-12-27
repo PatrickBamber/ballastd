@@ -187,6 +187,19 @@ def require_workload_host(feature: str) -> None:
         )
 
 
+def sync_to_disk(fd: int) -> None:
+    """``fsync``, and on macOS also past the cache of the drive, which ``fsync`` leaves alone
+    there. A file system that cannot do that (such as a network share) keeps the first."""
+    os.fsync(fd)
+    if sys.platform == "darwin":
+        fcntl: Any = importlib.import_module("fcntl")
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY):
+                raise
+
+
 def sync_directory(path: Path) -> None:
     """Make a rename in ``path`` survive a power failure (Windows cannot open a directory)."""
     flag = getattr(os, "O_DIRECTORY", None)

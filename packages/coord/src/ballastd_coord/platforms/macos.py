@@ -30,7 +30,9 @@ _SYSCTL: Final = (
     "kern.memorystatus_level",
     "kern.memorystatus_vm_pressure_level",
 )
+_NORMAL: Final = 1
 _PRESSURE: Final = {2: "warning", 4: "critical"}
+_UNREAD: Final = "the memory pressure of macOS cannot be read, so it is not checked"
 _GIVES: Final = {
     "background": "background QoS (efficiency cores, slower disk access) and nice 19",
     "utility": "utility QoS and nice 19",
@@ -49,16 +51,17 @@ def parse_memory(pages: str, kernel: str) -> Memory:
     page = re.search(r"page size of (\d+) bytes", pages)
     figures = kernel.split()
     names = ("Pages free", "Pages purgeable", "File-backed pages")
-    problem, bound = None, None
+    problem, bound, level = None, None, None
     if len(figures) == len(_SYSCTL) and all(each.isdigit() for each in figures):
         size, percent, level = map(int, figures)
         bound = size * percent // 100
         if level in _PRESSURE:
             problem = f"macOS reports memory pressure ({_PRESSURE[level]})"
+    notice = None if level == _NORMAL or level in _PRESSURE else _UNREAD
     if page is None or any(name not in found for name in names):
-        return Memory(None, problem)
+        return Memory(None, problem, notice)
     available = int(page[1]) * sum(int(found[name]) for name in names)
-    return Memory(available if bound is None else min(available, bound), problem)
+    return Memory(available if bound is None else min(available, bound), problem, notice)
 
 
 def group_seconds(text: str, group: int) -> float:

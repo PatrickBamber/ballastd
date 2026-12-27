@@ -283,8 +283,12 @@ def test_the_memory_of_macos() -> None:
     size = 100_000 * 16384
     assert macos.parse_memory(pages, f"{size}\n50\n1\n") == Memory(3200 * 16384)
     assert macos.parse_memory(pages, f"{size}\n2\n1\n") == Memory(2000 * 16384)
-    assert macos.parse_memory(pages, "") == Memory(3200 * 16384)
-    assert macos.parse_memory("something else", "") == Memory()
+    for kernel in ("", f"{size}\n50\n", f"{size}\n50\n3\n"):
+        unread = macos.parse_memory(pages, kernel)
+        assert (unread.available, unread.problem) == (3200 * 16384, None)
+        assert "cannot be read" in str(unread.notice)
+    nothing = macos.parse_memory("something else", "")
+    assert (nothing.available, nothing.problem) == (None, None)
     for level, word in ((2, "warning"), (4, "critical")):
         found = macos.parse_memory(pages, f"{size}\n50\n{level}\n")
         assert word in str(found.problem)

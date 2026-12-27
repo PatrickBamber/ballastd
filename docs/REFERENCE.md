@@ -362,7 +362,8 @@ from Linux:
   resident memory and are held again as not used yet, so headroom reads lower than it is, never higher.
 - **While a workload starts** its full charge stays held, since files a model maps count in its
   resident memory and as available. Headroom dips during a start and comes back once it runs.
-- **Availability** is estimated from `vm_stat`, so keep a generous `floor_bytes`.
+- **Availability** is the lowest of three estimates from `vm_stat` and the kernel, so keep a generous
+  `floor_bytes`. `ballast init` proposes at least 2 GiB.
 - **Orphans after a restart:** if a main process exits while the daemon is down and leaves
   children, macOS cannot prove the group is still the workload's. The daemon warns, never
   signals it, and holds the charge until the group is gone. Stop such processes yourself.
@@ -370,9 +371,13 @@ from Linux:
   that each process holds alone, so several reservations add up. Memory that processes share
   (a fork, a shared segment) and pages of mapped files stay held. So does what a process of another user holds, but for the largest one, and what a child keeps after
   its parent has ended.
-- **Swap and pressure** in `GET /status` come from `vm.swapusage` and the kernel's own pressure
-  level. They are only shown: neither stops a start.
-- No PSI thrash guard, no `--cgroup`, no Docker workloads, no `demo` driver and no
+- **A guard stops new work while macOS itself is short of memory** (`pressure_guard` in `GET /status`): the
+  pressure level of the kernel, the segments of the memory compressor, swap (how much, how many files, how
+  fast) and the free space of the volume that holds the swap files. It never stops what runs. A figure that it
+  needs and cannot read also stops new work. Every limit is an [Advanced setting](#advanced-settings).
+- **A crash log** in `<state_dir>/telemetry` keeps the last figures through a kernel panic. It holds program
+  names, no arguments, paths, users or addresses. See [Diagnose a Mac that crashed](how-to/diagnose-a-crash.md).
+- No PSI, no `--cgroup`, no Docker workloads, no `demo` driver and no
   `calibrate`.
   (`ballast demo` itself works on macOS.)
 
@@ -482,6 +487,10 @@ queue_backfill = false
 A change is kept in `advanced.json` in the state directory and counts more than the file. It applies at once; a new
 `sweep_interval_s` counts from the next look on. `sweep_interval_s` can also be set as `[daemon] sweep_interval_s`; two different values are refused.
 `ballast advanced show` says where each value comes from, and `ballast advanced reset` goes back to the file or the default.
+
+`macos_*`, `heavy_*` and `telemetry_*` set the limits of the macOS guard, the opt-in caps for programs that ballastd
+did not start, and the crash log. All of them, with defaults and ranges:
+[Advanced settings reference](reference/advanced-settings.md#macos-guard-other-programs-and-the-crash-log).
 
 ### Queue order
 
@@ -890,7 +899,7 @@ Each pool in `GET /status` and `ballast status --json` reports:
 
 `psi` in `GET /status` has the share of time that programs waited for memory, and the limits
 (`some_limit`, `full_limit`) at which new starts stop. The dashboard shows both, and warns from a
-fifth of a limit on. On macOS, which has no PSI, `enabled` is `false`, and `level` (`normal`, `warning`
+fifth of a limit on. On macOS, which has no PSI, `enabled` says whether its own guard is on, and `level` (`normal`, `warning`
 or `critical`) and `available_percent` have what the kernel says.
 
 `GET /status` also reports `last_sweep_at`, `last_sweep_age_s`, `last_sweep_error` and
