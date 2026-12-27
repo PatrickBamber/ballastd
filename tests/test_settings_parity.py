@@ -137,6 +137,9 @@ def values(family: Family) -> list[tuple[str, Any]]:
         if rule.unit == "switch":
             found += [(name, True), (name, False)]
             continue
+        if rule.unit == "choice":
+            found += [(name, each) for each in (*rule.choices, "", "nobody", "FIFO")]
+            continue
         beyond = 2**30 if rule.unit == "bytes" else 1
         found += [
             (name, each)
@@ -214,6 +217,7 @@ def test_the_command_line_reaches_every_setting(
     for name, value in values(family):
         sent.clear()
         text = ",".join(value) if isinstance(value, list) else json.dumps(value)
+        text = value if isinstance(value, str) else text
         done = CliRunner().invoke(main, [family.cli, "set", f"{name}={text}", *local])
         if accepts(family.change, name, value):
             assert done.exit_code == 0, (name, value, done.output)
@@ -261,13 +265,19 @@ def test_the_page_shows_every_setting_with_its_value(tmp_path: Path, family: Fam
         if family.attribute in each["attrs"]
     }
     assert set(inputs) == set(family.configured.model_fields)
+    chosen = [
+        each["attrs"]["value"]
+        for each in elements(page, family.area)
+        if "selected" in each["attrs"]
+    ]
+    assert chosen == [value for value in told(reply).values() if isinstance(value, str)]
     for name, value in told(reply).items():
         attrs = inputs[name]
         if isinstance(value, bool):
             assert ("checked" in attrs) is value
         elif isinstance(value, list):
             assert attrs["value"] == ", ".join(value)
-        else:
+        elif not isinstance(value, str):
             assert family.rules is not None
             rule = family.rules[name]
             unit = 2**30 if rule.unit == "bytes" else 1
@@ -297,7 +307,7 @@ def test_the_page_refuses_what_the_daemon_refuses(tmp_path: Path, family: Family
     for name, value in found:
         rule = None if family.rules is None else family.rules[name]
         given = value
-        if rule is not None and rule.unit != "switch":
+        if rule is not None and rule.unit not in ("switch", "choice"):
             given = str(value / 2**30 if rule.unit == "bytes" else value)
         setting = rule and {
             "name": name,
@@ -305,6 +315,7 @@ def test_the_page_refuses_what_the_daemon_refuses(tmp_path: Path, family: Family
             "value": rule.default,
             "minimum": rule.low,
             "maximum": rule.high,
+            "choices": rule.choices,
         }
         cases.append([setting, given])
     done = subprocess.run(  # noqa: S603
@@ -322,7 +333,7 @@ def test_the_page_refuses_what_the_daemon_refuses(tmp_path: Path, family: Family
 
 def test_every_unit_is_one_that_the_page_can_draw() -> None:
     every = set(get_args(autosettings.Unit))
-    drawn = {"tuning.js": every - {"switch", "bytes"}, "advanced.js": every}
+    drawn = {"tuning.js": every - {"switch", "bytes", "choice"}, "advanced.js": every}
     for family in FAMILIES:
         if family.rules is not None:
             assert {rule.unit for rule in family.rules.values()} <= drawn[family.script]

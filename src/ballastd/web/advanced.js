@@ -9,18 +9,20 @@ const textOf = ({ unit }, value) => String(unit === "bytes" ? value / GIB : valu
 
 const said = ({ unit }, value) => {
   if (unit === "switch") return value ? "on" : "off";
+  if (unit === "choice") return value;
   return `${unit === "bytes" ? size(value) : value} ${UNITS[unit]}`.trim();
 };
 
 export function valueOf(setting, text) {
-  if (setting.unit === "switch") return text;
+  if (setting.unit === "switch" || setting.unit === "choice") return text;
   if (String(text).trim() === "") return NaN;
   return setting.unit === "bytes" ? Math.round(Number(text) * GIB) : Number(text);
 }
 
 export function problemOf(setting, text) {
-  const { unit, minimum, maximum } = setting;
+  const { unit, minimum, maximum, choices } = setting;
   if (unit === "switch") return null;
+  if (unit === "choice") return choices.includes(text) ? null : `Use one of ${choices.join(", ")}.`;
   const value = valueOf(setting, text);
   const whole = unit === "count";
   const right = value >= minimum && value <= maximum && (!whole || Number.isInteger(value));
@@ -47,7 +49,7 @@ function gauge(commit, known) {
     return h(
       "p",
       { class: "adv-note", "data-key": "gauge" },
-      "Only Windows has a commit limit. On this computer these settings change nothing.",
+      "Only Windows has a commit limit. On this computer the two settings for it change nothing.",
     );
   }
   const { limit_bytes: limit, available_bytes: free, floor_bytes: floor, enforced } = commit;
@@ -73,10 +75,37 @@ function gauge(commit, known) {
   );
 }
 
+function field(setting, shown, wrong, common) {
+  const { unit, minimum, maximum, choices } = setting;
+  if (unit === "switch") {
+    return h("input", { type: "checkbox", role: "switch", class: "adv-switch", checked: shown, ...common });
+  }
+  if (unit === "choice") {
+    const options = choices.map((each) =>
+      h("option", { value: each, "data-key": each, selected: each === shown }, each),
+    );
+    return h("select", common, options);
+  }
+  return h(
+    "span",
+    { class: "tune-number" },
+    h("input", {
+      type: "number",
+      inputmode: "decimal",
+      min: textOf(setting, minimum),
+      max: textOf(setting, maximum),
+      step: unit === "count" ? 1 : "any",
+      value: shown,
+      "aria-invalid": String(wrong),
+      ...common,
+    }),
+    h("span", { class: "soft" }, UNITS[unit]),
+  );
+}
+
 function row(setting, text, locked) {
-  const { name, label, help, unit, source, value, fallback, minimum, maximum } = setting;
-  const toggle = unit === "switch";
-  const shown = text ?? (toggle ? value : textOf(setting, value));
+  const { name, label, help, unit, source, value, fallback } = setting;
+  const shown = text ?? (unit === "switch" ? value : textOf(setting, value));
   const problem = problemOf(setting, shown);
   const dirty = problem != null || valueOf(setting, shown) !== value;
   const id = `adv-${name}`;
@@ -90,23 +119,7 @@ function row(setting, text, locked) {
       h("label", { for: id }, label),
       h("span", { class: "tag", "data-source": dirty ? "draft" : source }, dirty ? "Not saved" : SOURCES[source]),
     ),
-    toggle
-      ? h("input", { type: "checkbox", role: "switch", class: "adv-switch", checked: shown, ...common })
-      : h(
-          "span",
-          { class: "tune-number" },
-          h("input", {
-            type: "number",
-            inputmode: "decimal",
-            min: textOf(setting, minimum),
-            max: textOf(setting, maximum),
-            step: unit === "count" ? 1 : "any",
-            value: shown,
-            "aria-invalid": String(problem != null),
-            ...common,
-          }),
-          h("span", { class: "soft" }, UNITS[unit]),
-        ),
+    field(setting, shown, problem != null, common),
     h("p", { id: `${id}-help`, class: problem ? "tune-problem" : "soft" }, problem ?? help),
     source === "saved"
       ? h(

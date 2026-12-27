@@ -122,6 +122,8 @@ jobs:
           uv run pytest -q tests/test_ctrl_break.py tests/test_commit_limit.py
           tests/test_advanced_settings.py tests/test_windows_gpu.py
           tests/test_windows_gpu_driver.py tests/test_windows_process.py
+          tests/test_queuepolicy.py tests/test_queue_order.py
+          tests/test_queue_surfaces.py tests/test_queue_e2e.py
           tests/test_tray_shortcut.py tests/test_tray_first_run.py
           tests/test_tray_autostart.py tests/test_settings_parity.py
 
