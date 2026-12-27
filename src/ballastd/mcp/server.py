@@ -31,6 +31,7 @@ from ballastd.api.auth import Scope
 from ballastd.api.schemas import (
     AcquireRequest,
     DrainRequest,
+    HeadroomRequest,
     NoArguments,
     PlanRequest,
     ReleaseRequest,
@@ -93,6 +94,7 @@ class ToolFailure(Exception):
 
 class Backend(Protocol):
     async def get_status(self) -> JsonObject: ...
+    async def headroom(self, request: HeadroomRequest) -> JsonObject: ...
     async def plan_workload(self, workload: str) -> JsonObject: ...
     async def acquire_lease(self, request: AcquireRequest) -> JsonObject: ...
     async def release_lease(self, request: ReleaseRequest) -> JsonObject: ...
@@ -146,6 +148,10 @@ class Tool:
 
 async def _status(backend: Backend, _: NoArguments) -> JsonObject:
     return await backend.get_status()
+
+
+async def _headroom(backend: Backend, args: HeadroomRequest) -> JsonObject:
+    return await backend.headroom(args)
 
 
 async def _plan(backend: Backend, args: PlanRequest) -> JsonObject:
@@ -231,6 +237,20 @@ TOOLS: tuple[Tool, ...] = (
         NoArguments,
         Scope.READ,
         _status,
+    ),
+    Tool(
+        "get_headroom_recommendation",
+        "Room for more workers",
+        "How many more parallel workers (subagents, test runs, builds) are safe to start on this "
+        "host now, and what limits that. Call it before you start workers in parallel. Obey "
+        "`scale_action`: `scale_up` allows up to `recommended_additional_workers` more, `hold` "
+        "none, and after `scale_down` run no more than `safe_total_concurrency`. The answer "
+        "reserves nothing: hold memory for each worker with reserve_memory, then ask again. Only "
+        "workers with a reservation are in `active_workers`. Give `per_worker_mib` if you know "
+        "what one worker needs. Read-only.",
+        HeadroomRequest,
+        Scope.READ,
+        _headroom,
     ),
     Tool(
         "plan_workload",

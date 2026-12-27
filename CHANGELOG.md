@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`ballast headroom`: how many more workers fit now.** Also `GET /headroom` and the MCP tool `get_headroom_recommendation`
+  (read scope). It answers with a number of workers, the limiting factor and `scale_up`, `hold` or `scale_down`, from the same
+  figures as the admission gates. It is advice only: it reserves nothing and changes nothing. Four new `[advanced]` settings,
+  `headroom_*`. CPU load is not an input, and VRAM is not counted.
 - **Advanced settings:** `probe_timeout_s` (30 s), `shutdown_timeout_s` (120 s) and `lease_idle_ttl_s` (15 minutes), in `[advanced]`,
   `ballast advanced`, HTTP, MCP and the dashboard.
 

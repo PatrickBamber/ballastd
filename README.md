@@ -33,6 +33,7 @@ The daemon is `ballastd`, the command is `ballast`.
 | Eviction | Makes room by stopping workloads of equal or lower priority, never `evictable = false` ones |
 | Reservations | `ballast reserve 12GiB -- ./render.sh` holds memory for work ballastd did not start |
 | Dry run | `ballast plan NAME` says what would happen, and changes nothing |
+| Room for workers | `ballast headroom` says how many more parallel workers fit in memory now. Advice only; CPU load and VRAM are not counted |
 | Optimise | Offers to stop vLLM workloads that nobody uses, or does it itself if you turn that on. Names a KV cache that is too big |
 | Dashboard | Web page served by the daemon at `/ui` |
 | Linked machines | One dashboard for several computers, directly and encrypted, without an account |

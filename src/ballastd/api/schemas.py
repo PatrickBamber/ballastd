@@ -23,9 +23,11 @@ from pydantic import (
 )
 from pydantic.types import Strict
 
+from ballastd.advancedsettings import SETTINGS as ADVANCED_SETTINGS
 from ballastd.autosettings import AutoSettings, Source
 from ballastd.bench.result import RunId
 from ballastd.bench.tune import Advice, Change
+from ballastd.headroom import LimitingFactor, ScaleAction
 from ballastd.lease import BootId, CgroupPath, Pid, StartTimeTicks, TimerRequest
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
@@ -77,6 +79,8 @@ __all__ = [
     "DrainedLeaseView",
     "EndingView",
     "EvictedForView",
+    "HeadroomRequest",
+    "HeadroomResponse",
     "HostActivityView",
     "LeaseView",
     "LoadedModelView",
@@ -194,6 +198,64 @@ class StopRequest(StrictModel):
 
 class NoArguments(StrictModel):
     """Tools that take no arguments still reject unknown ones."""
+
+
+def _headroom_range(setting: str, text: str) -> Any:
+    each = ADVANCED_SETTINGS[setting]
+    said = f"{text} Omitted: the advanced setting {setting}."
+    return Field(ge=each.low, le=each.high, strict=True, description=said)
+
+
+class HeadroomRequest(StrictModel):
+    """Query of ``GET /headroom`` (and the ``get_headroom_recommendation`` MCP tool)."""
+
+    per_worker_mib: (
+        Annotated[
+            int, _headroom_range("headroom_per_worker_mib", "Memory that one worker needs, in MiB.")
+        ]
+        | None
+    ) = None
+    reserve_mib: (
+        Annotated[
+            int,
+            _headroom_range(
+                "headroom_reserve_mib", "Memory to leave free on top of the safety floor, in MiB."
+            ),
+        ]
+        | None
+    ) = None
+    max_recommended_slots: (
+        Annotated[
+            int,
+            _headroom_range(
+                "headroom_max_recommended_slots", "Never recommend more workers in total than this."
+            ),
+        ]
+        | None
+    ) = None
+
+
+class HeadroomResponse(StrictModel):
+    """How many more workers are safe to start now. It reserves nothing."""
+
+    recommended_additional_workers: Annotated[int, Strict(), Field(ge=0)]
+    safe_total_concurrency: Annotated[int, Strict(), Field(ge=0)]
+    active_workers: Annotated[int, Strict(), Field(ge=0)]
+    """Active reservations of the pool. A worker without one is not counted."""
+    available_headroom_mib: Annotated[int, Strict(), Field(ge=0)] | None
+    """What is left after the safety floor and the reserve. ``None``: not known."""
+    shortfall_mib: Annotated[int, Strict(), Field(ge=0)]
+    """How far memory is proven to be below the safety floor, rounded up."""
+    limiting_factor: LimitingFactor
+    scale_action: ScaleAction
+    reason: StrictStr
+    pool: Identifier | None
+    """The host memory pool that was judged. VRAM is not."""
+    per_worker_mib: StrictInt
+    reserve_mib: StrictInt
+    max_recommended_slots: StrictInt
+    observed_age_s: Annotated[float, Strict(), Field(ge=0)] | None
+    """How long ago the memory was last measured."""
 
 
 PositiveBytes = Annotated[int, Strict(), Field(gt=0, le=MAX_BYTES)]

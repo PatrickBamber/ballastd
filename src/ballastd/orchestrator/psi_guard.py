@@ -190,7 +190,9 @@ class ThrashGuard:
         self._rates: RefaultRates | None = None
         self._lock = threading.Lock()
 
-    def check(self) -> ThrashVerdict:
+    def check(self, *, peek: bool = False) -> ThrashVerdict:
+        """``peek``: what an admission would be told now, without a trace: the baseline stays, so
+        whoever only asks does not change the rate that the next admission sees."""
         errors: list[str] = []
         pressure: MemoryPressure | None = None
         try:
@@ -198,28 +200,28 @@ class ThrashGuard:
         except (BallastError, OSError, ValueError) as exc:
             errors.append(f"pressure: {exc}")
         with self._lock:
+            baseline, rates = self._baseline, self._rates
             try:
                 sample = RefaultSample(self._clock(), self._refaults.read_refaults())
             except (BallastError, OSError, ValueError) as exc:
                 errors.append(f"refaults: {exc}")
             else:
-                self._advance(sample)
-            rates = self._rates
+                baseline, rates = self._after(sample)
+            if not peek:
+                self._baseline, self._rates = baseline, rates
         return evaluate(
             pressure, rates, self.thresholds, errors=tuple(errors), fail_closed=self._fail_closed
         )
 
-    def _advance(self, sample: RefaultSample) -> None:
+    def _after(self, sample: RefaultSample) -> tuple[RefaultSample, RefaultRates | None]:
+        """The baseline and the rates once ``sample`` counts. A counter reset (or clock anomaly)
+        invalidates the old ones."""
         base = self._baseline
         if base is None:
-            self._baseline = sample
-            return
+            return sample, self._rates
         if sample.at_ns - base.at_ns < self._min_interval_ns:
-            return
-        rates = refault_rates(base, sample)
-        # A counter reset (or clock anomaly) invalidates the old baseline and rate.
-        self._rates = rates
-        self._baseline = sample
+            return base, self._rates
+        return sample, refault_rates(base, sample)
 
     def require_admission_safe(self) -> ThrashVerdict:
         """Raise :class:`ThrashDetected` if admitting more memory pressure is unsafe."""

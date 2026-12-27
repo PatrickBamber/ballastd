@@ -16,6 +16,19 @@ that fits without eviction. If `sweep_stale` is true or `last_sweep_error` is
 set, the figures are old: say so and call `doctor`. If `psi.thrashing` is true,
 do not start work.
 
+## Ask before starting parallel workers
+
+Call `get_headroom_recommendation`. It reserves nothing.
+
+```json
+{"tool": "get_headroom_recommendation", "arguments": {"per_worker_mib": 1024}}
+```
+
+On `scale_up`, start at most `recommended_additional_workers`, call `reserve_memory` for each (with its `pid` if
+known), then ask again. On `hold`, start none. On `scale_down`, start none and end workers down to
+`safe_total_concurrency`. A worker counts in `active_workers` only while it has a reservation. CPU load is not an
+input and VRAM is not counted.
+
 ## Run a configured workload
 
 1. `plan_workload` changes nothing. Stop if `feasible` is false. If `victims` is
