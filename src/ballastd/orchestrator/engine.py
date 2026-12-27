@@ -1067,6 +1067,11 @@ class Orchestrator:
             await asyncio.to_thread(self._guard.require_admission_safe)
             self._require_open()
 
+    def _require_figures(self) -> None:
+        """Another sweep may have failed while the guard looked: what is known is then old."""
+        if self._last_sweep_error is not None:
+            raise ProbeError(f"the last look at the memory failed: {self._last_sweep_error}")
+
     def _require_open(self) -> None:
         self._require_consistent()
         if self._closing:
@@ -1110,6 +1115,7 @@ class Orchestrator:
         while True:
             await self.sweep()
             await self._check_admission()
+            self._require_figures()
             is_turn = self._queue.is_turn(wid)
             lease = self._try_reserve(req) if is_turn else None
             if lease is not None:
@@ -1218,6 +1224,7 @@ class Orchestrator:
         # EvictionDone: every victim verified released. Only now may the lease timer start.
         await self.sweep()
         await self._check_admission()
+        self._require_figures()
         lease = self._try_reserve(req)
         if lease is None:
             raise GateClosed(self._ledger.admission_gate(wid))
@@ -1453,6 +1460,7 @@ class Orchestrator:
         while True:
             await self.sweep()
             await self._check_admission()
+            self._require_figures()
             is_turn = self._queue.is_turn(rid)
             reservation = self._try_reserve_memory(build, claim) if is_turn else None
             if reservation is not None:
@@ -1603,6 +1611,7 @@ class Orchestrator:
             raise EvictionFailed(f"{rid}: release of {', '.join(failed)} could not be verified")
         await self.sweep()
         await self._check_admission()
+        self._require_figures()
         reservation = self._try_reserve_memory(build, claim)
         if reservation is None:
             raise GateClosed(self._ledger.reservation_gate(rid, pool, nbytes))
@@ -1925,11 +1934,14 @@ class Orchestrator:
         The reservation's lease is armed, so it is re-checked on every pass: an
         expired reservation is cancelled instead of launched. If the request
         waited since the thrash guard last passed, the guard is consulted again
-        right before starting (a verdict must not go stale behind a gate).
+        right before starting (a verdict must not go stale behind a gate). The
+        same goes for the figures: after a wait, or if a sweep failed since, a
+        fresh one has to succeed right before the start, or it fails.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.config.admission_timeout_s
         recheck_guard = False
+        waited = False
         while True:
             self._require_open()
             self._require_unexpired(lease_id)
@@ -1940,6 +1952,10 @@ class Orchestrator:
                     await asyncio.to_thread(self._guard.require_admission_safe)
                     recheck_guard = False
                     continue  # the gate may have closed while the guard ran
+                if waited or self._last_sweep_error is not None:
+                    await self.sweep()
+                    waited = False
+                    continue
                 self._begin_start(wid)
                 return
             if loop.time() >= deadline:
@@ -1948,6 +1964,7 @@ class Orchestrator:
                 raise AdmissionTimeout(f"startup gate still closed: {GateClosed(decision)}")
             await self._wait_change(self.config.poll_interval_s)
             recheck_guard = self._guard is not None
+            waited = True
             commit_short = decision.commit is not None and not decision.commit.ok
             if decision.blocking or commit_short:
                 await self.sweep()

@@ -49,7 +49,7 @@ When your agent needs a configured model or service (for example `chat` or `whis
 
 1. **Dry-run first:** call `plan_workload` (`{"workload": "chat"}`). Check `admissible`,
    remaining headroom, and `victims` before disrupting other work.
-2. **Acquire a lease:** call `acquire_lease` (`{"workload": "chat", "owner": "agent-1"}`).
+2. **Acquire a lease:** call `acquire_lease` (`{"workload": "chat", "owner": "agent-1", "ttl_s": 3600}`).
    The call blocks until the workload's readiness probe passes (or returns a structured tool
    error if refused).
 3. **Use the service** at its configured loopback endpoint.

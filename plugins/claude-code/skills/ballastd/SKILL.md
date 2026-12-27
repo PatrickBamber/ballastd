@@ -74,6 +74,7 @@ set. Say so and run `doctor`. When `psi.thrashing` is true, do not start work.
 
    Keep `lease.lease_id`. `ttl_s` is a hard limit and `idle_ttl_s` a heartbeat
    timer. Omit them for the profile's defaults, or pass `"never"` for no timer.
+   If you and the profile name neither, the daemon sets an `idle_ttl_s`: see the answer.
 3. If the call times out, do not repeat it at once: the daemon finishes a launch
    it has begun, and a second call starts a second instance. Look for your
    `owner` in the `leases` and `workloads` of `get_status` first.

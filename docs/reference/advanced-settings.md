@@ -150,7 +150,7 @@ What is in the crash log and how to read it:
 [Diagnose a Mac that crashed](../how-to/diagnose-a-crash.md). Why these limits:
 [ADR 0021](../decisions/0021-macos-pressure-guard-and-crash-log.md).
 
-### Sweep interval, benchmark and tuning
+### Time limits, benchmark and tuning
 
 `sweep_interval_s` may be under `[daemon]` or under `[advanced]`, not with two values. The `bench_*`
 and `tune_*` settings change nothing in an admission: they only steer the two commands. For one
@@ -159,6 +159,9 @@ run, `ballast bench --set NAME=VALUE` and `ballast tune --set NAME=VALUE` replac
 | Name | Type (unit) | Default | Range | Description |
 | --- | --- | --- | --- | --- |
 | `sweep_interval_s` | `float` (seconds) | `2.0` | `0.001` to `3600.0` | The daemon looks at free memory this often. The same setting as sweep_interval_s of [daemon]. |
+| `probe_timeout_s` | `float` (seconds) | `30.0` | `1.0` to `600.0` | A look that takes longer has failed: nothing new is admitted until one succeeds. A GPU driver that hangs then holds nobody up. |
+| `shutdown_timeout_s` | `float` (seconds) | `120.0` | `1.0` to `3600.0` | How long a daemon that stops waits for starts and stops that are under way. What is left then is settled at the next start. |
+| `lease_idle_ttl_s` | `float` (seconds) | `900.0` | `0.0` to `604800.0` | A lease for which neither the request nor the profile names a timer ends this long after its last renewal, on top of the time that its start may take. 0 turns it off. 'never' in the request asks for a standing lease. |
 | `bench_probes` | `bool` (switch) | `true` | `false` or `true` | Whether a benchmark times how long this machine's memory takes to read. |
 | `bench_daemon` | `bool` (switch) | `true` | `false` or `true` | Whether a benchmark starts a daemon of its own, with the fake driver, and times it. |
 | `bench_samples` | `int` (count) | `30` | `5` to `1000` | How often a benchmark reads the memory of this machine. |
