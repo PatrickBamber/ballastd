@@ -14,6 +14,7 @@ while you use them, and release it afterwards.
 | Situation | Tools |
 | --- | --- |
 | "How much memory is free?" | `get_status` |
+| Before starting parallel workers: how many more fit? | `get_headroom_recommendation` |
 | Start a workload that has a ballastd profile | `plan_workload`, `acquire_lease`, `release_lease` |
 | Run something ballastd does not launch (render, benchmark, training script) | `reserve_memory`, `renew_reservation`, `release_reservation` |
 | See who holds memory outside workloads | `list_reservations` |
@@ -44,6 +45,17 @@ Call `get_status` and read each entry of `pools`:
 
 Do not rely on the figures when `sweep_stale` is true or `last_sweep_error` is
 set. Say so and run `doctor`. When `psi.thrashing` is true, do not start work.
+
+## Ask before starting parallel workers
+
+```json
+{"tool": "get_headroom_recommendation", "arguments": {"per_worker_mib": 1024}}
+```
+
+On `scale_up`, start at most `recommended_additional_workers`, call `reserve_memory` for each (with its `pid` if
+known), then ask again. On `hold`, start none. On `scale_down`, start none and end workers down to
+`safe_total_concurrency`. The answer reserves nothing, and a worker counts in `active_workers` only while it has a
+reservation. CPU load is not an input and VRAM is not counted.
 
 ## Run a configured workload
 

@@ -6,11 +6,13 @@ import asyncio
 from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
+from urllib.parse import urlencode
 
 from ballastd.advancedsettings import SETTINGS, AdvancedSettingsChange
 from ballastd.api.schemas import (
     AcquireRequest,
     DrainRequest,
+    HeadroomRequest,
     ReleaseRequest,
     ReservationReleaseArgs,
     ReservationRenewArgs,
@@ -43,6 +45,9 @@ class LocalBackend:
 
     async def get_status(self) -> JsonObject:
         return (await self._service().status()).model_dump(mode="json")
+
+    async def headroom(self, request: HeadroomRequest) -> JsonObject:
+        return (await self._service().headroom(request)).model_dump(mode="json")
 
     async def plan_workload(self, workload: str) -> JsonObject:
         return (await self._service().plan(workload)).model_dump(mode="json")
@@ -145,6 +150,10 @@ class RemoteBackend:
 
     async def get_status(self) -> JsonObject:
         return await self._call("GET", "/status")
+
+    async def headroom(self, request: HeadroomRequest) -> JsonObject:
+        query = urlencode(request.model_dump(exclude_none=True))
+        return await self._call("GET", f"/headroom?{query}" if query else "/headroom")
 
     async def plan_workload(self, workload: str) -> JsonObject:
         return await self._call("POST", "/plan", {"workload": workload})

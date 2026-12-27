@@ -49,7 +49,7 @@ from datetime import UTC, datetime
 from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import click
 from pydantic import ValidationError
@@ -927,6 +927,54 @@ def plan(client: BallastClient, workload: str, as_json: bool) -> None:
     _emit(as_json, data, human)
     if not data["feasible"] or data.get("thrashing"):
         raise SystemExit(EXIT_FAILED)
+
+
+def _headroom_option(name: str, text: str) -> Callable[[_F], _F]:
+    """A flag for one request, with the range of its advanced setting."""
+    each = ADVANCED_SETTINGS[f"headroom_{name}"]
+    return click.option(
+        f"--{name.replace('_', '-')}",
+        name,
+        type=click.IntRange(int(each.low), int(each.high)),
+        default=None,
+        metavar="N",
+        help=f"{text} Default: the advanced setting {each.name}.",
+    )
+
+
+def _human_headroom(found: dict[str, Any]) -> str:
+    usable = found["available_headroom_mib"]
+    age = found["observed_age_s"]
+    lines = [
+        f"{found['scale_action']}: {found['recommended_additional_workers']} more worker(s), "
+        f"{found['safe_total_concurrency']} in total",
+        f"  {found['reason']}",
+        f"  limited by: {found['limiting_factor']}",
+        f"  usable memory: {'not known' if usable is None else f'{usable} MiB'} "
+        f"(pool {found['pool'] or '-'}, "
+        + ("not measured yet)" if age is None else f"measured {age:.1f}s ago)"),
+        f"  counted with: {found['per_worker_mib']} MiB for each worker, {found['reserve_mib']} "
+        f"MiB kept back, at most {found['max_recommended_slots']} at once, "
+        f"{found['active_workers']} active",
+    ]
+    return "\n".join(lines)
+
+
+@main.command()
+@_headroom_option("per_worker_mib", "Memory that one worker needs, in MiB.")
+@_headroom_option("reserve_mib", "Memory to leave free on top of the safety floor, in MiB.")
+@_headroom_option("max_recommended_slots", "Never recommend more workers in total than this.")
+@client_options("read")
+@json_option
+def headroom(client: BallastClient, as_json: bool, **given: int | None) -> None:
+    """How many more parallel workers are safe to start now, and what limits that.
+
+    It reserves nothing: hold memory for each worker with `ballast reserve`, then ask again.
+    """
+    query = urlencode({name: value for name, value in given.items() if value is not None})
+    path = f"/headroom?{query}" if query else "/headroom"
+    found = _client_errors(as_json, lambda: client.call("GET", path))
+    _emit(as_json, found, lambda: _human_headroom(found))
 
 
 def _human_optimise_plan(plan: dict[str, Any]) -> str:

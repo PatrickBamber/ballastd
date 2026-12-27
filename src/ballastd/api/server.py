@@ -45,7 +45,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Receive, Send
@@ -73,6 +73,7 @@ from ballastd.api.schemas import (
     ActivateRequest,
     AutoOptimiseRequest,
     DrainBody,
+    HeadroomRequest,
     NoArguments,
     OptimiseApplyRequest,
     OwnerRequest,
@@ -535,6 +536,32 @@ def _advanced_routes(app: FastAPI) -> None:
         return _json(_service(request).change_advanced_settings(body))
 
 
+_DIGITS = re.compile(r"[0-9]{1,10}")
+
+
+def _headroom_query(request: Request) -> HeadroomRequest:
+    """The query, each name once and each value a plain whole number, or a 422."""
+    given: dict[str, object] = {}
+    for name, text in request.query_params.multi_items():
+        if name in given:
+            problem = {"loc": ("query", name), "msg": "give it once", "type": "repeated"}
+            raise RequestValidationError([problem])
+        given[name] = int(text) if _DIGITS.fullmatch(text) else text
+    try:
+        return HeadroomRequest.model_validate(given)
+    except ValidationError as exc:
+        found = exc.errors(include_url=False, include_input=False, include_context=False)
+        raise RequestValidationError(
+            [{**each, "loc": ("query", *each["loc"])} for each in found]
+        ) from None
+
+
+def _headroom_routes(app: FastAPI) -> None:
+    @app.get("/headroom")
+    async def headroom(_: Read, request: Request) -> JSONResponse:
+        return _json(await _service(request).headroom(_headroom_query(request)))
+
+
 def _bench_routes(app: FastAPI) -> None:
     @app.post("/bench")
     async def bench(_: Mutate, request: Request, body: NoArguments = _NO_ARGUMENTS) -> JSONResponse:
@@ -795,6 +822,7 @@ def _install_extras(app: FastAPI) -> None:
     _optimise_routes(app)
     _ownership_routes(app)
     _advanced_routes(app)
+    _headroom_routes(app)
     _bench_routes(app)
 
     @app.get("/about")
