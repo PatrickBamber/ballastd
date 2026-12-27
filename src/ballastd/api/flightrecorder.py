@@ -47,7 +47,9 @@ class _Recorder:
         self._read: tuple[flightlog.LogRead, tuple[flightlog.Run, ...]] | None = None
         self._events: dict[tuple[int, RunEnd], list[flightlog.Event]] = {}
 
-    def load(self, state_dir: Path) -> tuple[flightlog.LogRead, tuple[flightlog.Run, ...]]:
+    def load(self, state_dir: Path | None) -> tuple[flightlog.LogRead, tuple[flightlog.Run, ...]]:
+        if state_dir is None:
+            return flightlog.LogRead((), 0, missing=True, failed=False), ()
         directory = state_dir / flightlog.LOG_DIRECTORY
         signature = flightlog.signature(directory, guard=state_dir)
         key = None if signature is None else (state_dir, signature)
@@ -225,16 +227,20 @@ def _answer(
 
 def register_flight_recorder(
     app: FastAPI,
-    state_dir: Callable[[], Path],
+    state_dir: Callable[[], Path | None],
     boot: Callable[[], str | None],
     reader: Callable[[Request], Awaitable[None]],
     *,
     clock: Callable[[], float] = time.time,
 ) -> None:
-    """Add ``GET /flight-recorder``. ``boot`` gives the raw id of the current boot."""
+    """Add ``GET /flight-recorder``. ``boot`` gives the raw id of the current boot.
+
+    ``state_dir`` gives ``None`` if there is no log to show, as the host is made up."""
     recorder = _Recorder()
 
-    def build(where: Path, query: FlightRecorderQuery, current: str | None) -> dict[str, Any]:
+    def build(
+        where: Path | None, query: FlightRecorderQuery, current: str | None
+    ) -> dict[str, Any]:
         read, runs = recorder.load(where)
         answer = _answer(read, runs, query, recorder.events, now=clock(), boot=current)
         return answer.model_dump(mode="json")

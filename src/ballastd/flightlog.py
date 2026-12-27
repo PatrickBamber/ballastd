@@ -72,6 +72,7 @@ MAX_RUNS: Final = 200
 """The most runs that are kept, the newest ones."""
 
 _LATEST_BYTES: Final = 256 * 1024
+_OFF: Final = "recorder.off"
 RUNNING_WITHIN_S: Final = 120.0
 """The newest run of this boot still runs if it wrote this recently."""
 COMPRESSOR_HIGH: Final = 80.0
@@ -585,6 +586,7 @@ _READERS: Final[dict[str, Callable[[_Fields, float, str | None, str], Record | N
     "programs": _programs,
     "decision": _decision,
     "dropped": _dropped,
+    "off": lambda _, at, boot, platform: Decision(at, boot, platform, _OFF),
 }
 
 
@@ -1037,6 +1039,20 @@ class Run:
         return isinstance(self.records[-1], Stop)
 
     @property
+    def switched_off(self) -> bool:
+        """Whether the recorder was switched off, and no figure came after that."""
+        last = next(
+            (
+                record
+                for record in reversed(self.records)
+                if isinstance(record, Sample)
+                or (isinstance(record, Decision) and record.event == _OFF)
+            ),
+            None,
+        )
+        return isinstance(last, Decision)
+
+    @property
     def samples(self) -> tuple[Sample, ...]:
         return tuple(record for record in self.records if isinstance(record, Sample))
 
@@ -1070,15 +1086,16 @@ def run_end(run: Run, following: Run | None, *, now: float, boot: str | None) ->
     """How ``run`` ended. ``boot`` is the hash of the current boot."""
     if run.stopped:
         return "clean"
+    if run.switched_off or run.boot is None:
+        return "unknown"
     if following is not None:
-        if run.boot is None or following.boot is None:
+        if following.boot is None:
             return "unknown"
         return "computer" if following.boot != run.boot else "daemon"
-    if boot is None or run.boot is None:
-        return "unknown"
-    if run.boot != boot:
+    if boot is not None and run.boot != boot:
         return "computer"
-    return "running" if now - run.last_at <= RUNNING_WITHIN_S else "unknown"
+    recent = now - run.last_at <= RUNNING_WITHIN_S
+    return "running" if boot is not None and recent else "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1134,6 +1151,7 @@ _TITLES: Final[dict[str, tuple[str, Tone]]] = {
     "level.critical": ("The guard saw memory pressure at critical", "critical"),
     "level.normal": ("The guard saw memory pressure at normal", "good"),
     "recorder.dropped": ("Some records were lost", "info"),
+    _OFF: ("The recorder was switched off", "info"),
 }
 
 
@@ -1321,8 +1339,8 @@ def run_events(run: Run, end: RunEnd) -> list[Event]:
     ]
     events.sort(key=lambda event: event.at)
     if end in ("computer", "daemon"):
-        what = "computer" if end == "computer" else "daemon"
-        title = f"The {what} stopped without a clean end"
+        later = "The computer restarted" if end == "computer" else "The daemon started again"
+        title = f"No clean end was recorded. {later} later"
         events.append(Event(run.last_at, "run.ended", title, "critical"))
     return events
 

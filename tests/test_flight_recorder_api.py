@@ -10,8 +10,10 @@ from fastapi import FastAPI
 from ballastd import flightlog
 from ballastd.api.auth import AuthConfig, Scope
 from ballastd.api.flightrecorder import register_flight_recorder
+from ballastd.api.guardviews import register_guard_views
 from ballastd.api.hostviews import FlightRecorderResponse
 from ballastd.api.server import _require, install_error_handlers, install_gates
+from ballastd.config import DriverKind
 from tests.asgi import AsgiClient, Resp
 from tests.flight_fixture import TICKS, guard_line, line, panic_log, write_log
 
@@ -264,3 +266,27 @@ def test_nothing_private_leaves(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert names == {"hidden", "run"}
     assert any("Reason not shown" in event["reasons"] for event in data["events"])
     assert data["unreadable_lines"] >= 3
+
+
+@pytest.mark.parametrize(
+    ("driver", "state"), [("fake", "empty"), ("demo", "empty"), ("process", "ok")]
+)
+def test_a_made_up_host_does_not_show_the_log_of_the_real_one(
+    tmp_path: Path, driver: DriverKind, state: str
+) -> None:
+    panic_log(tmp_path / "telemetry", now=NOW)
+    app = FastAPI()
+    auth = AuthConfig(read_tokens=(READ.encode(),))
+    app.state.auth = auth
+    register_guard_views(
+        app,
+        driver=driver,
+        state_dir=tmp_path,
+        boot=lambda: "new-boot",
+        reader=_require(Scope.READ),
+    )
+    install_gates(app, auth)
+    install_error_handlers(app)
+    data = answer(app)
+    assert data["state"] == state
+    assert bool(data["runs"]) is (state == "ok")

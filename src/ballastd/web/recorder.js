@@ -25,14 +25,14 @@ const FOUND_IN_SAMPLES = /^(pressure|compressor|swapfiles|disk|run)\./;
 
 export const END_WORDS = {
   clean: "Clean end",
-  computer: "Computer stopped",
-  daemon: "Daemon stopped",
+  computer: "Computer restarted",
+  daemon: "Daemon restarted",
   running: "Running",
   unknown: "End not known",
 };
 const UNCLEAN = {
-  computer: "The computer stopped without a clean end.",
-  daemon: "The daemon stopped without a clean end. The computer kept running.",
+  computer: "No clean end was recorded. The computer restarted later.",
+  daemon: "No clean end was recorded. The daemon started again later. The computer kept running.",
 };
 const TONES = { critical: "Critical", warning: "Warning", good: "Good", info: "Note" };
 export const FILTERS = [

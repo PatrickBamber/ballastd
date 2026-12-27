@@ -89,7 +89,7 @@ def test_the_made_up_log_tells_its_story(tmp_path: Path) -> None:
     ):
         assert code in seen
     assert seen.count("guard.refuse") == 1
-    assert events[-1].title == "The computer stopped without a clean end"
+    assert events[-1].title == "No clean end was recorded. The computer restarted later"
     assert [event.at for event in events] == sorted(event.at for event in events)
     moment = run.programs[-1]
     pytest_runs = next(program for program in moment.programs if program.name == "pytest")
@@ -366,7 +366,10 @@ def test_run_ends(tmp_path: Path) -> None:
     assert run_end(last, None, now=161, boot=now) == "unknown"
     assert run_end(last, None, now=50, boot=None) == "unknown"
     assert run_end(last, None, now=50, boot=boot_hash("d")) == "computer"
-    assert run_events(runs[1], "daemon")[-1].title == "The daemon stopped without a clean end"
+    assert (
+        run_events(runs[1], "daemon")[-1].title
+        == "No clean end was recorded. The daemon started again later"
+    )
     assert "run.ended" not in codes(run_events(runs[0], "clean"))
     assert "run.stopped" in codes(run_events(runs[0], "clean"))
 
