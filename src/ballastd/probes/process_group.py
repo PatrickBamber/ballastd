@@ -95,6 +95,13 @@ class GroupMember:
     """Start time in epoch seconds (``None``: not reported for a zombie)."""
 
 
+class MemberGroup(str):
+    """A PGID for excluding overlaps, never proof of a workload instance."""
+
+    def overlaps(self, scope: str) -> bool:
+        return scope.startswith(f"{self}-")
+
+
 def group_scope(pgid: int, started: int) -> str:
     return f"{SCOPE_ROOT}/{pgid}-{started}"
 
@@ -418,14 +425,15 @@ class ProcessGroupProbe:
         return row.started
 
     def group_of_pid(self, pid: int) -> str | None:
-        """The scope ``pid`` is in. Unknown (an error) once the group's leader has exited."""
+        """For a nonleader exclude every workload with this PGID, even after reuse."""
         row = self.process(pid)
         if row is None:
             return None
-        leader = row if row.pgid == pid else self.process(row.pgid)
-        if leader is None or leader.started is None:
-            raise ProbeError(f"the leader of process group {row.pgid} has exited")
-        return group_scope(row.pgid, leader.started)
+        if row.pgid <= 0 or row.started is None:
+            raise ProbeError(f"cannot identify process group of {pid}")
+        if row.pgid != pid:
+            return MemberGroup(f"{SCOPE_ROOT}/{row.pgid}")
+        return group_scope(row.pgid, row.started)
 
     def read_process_usage(self, pid: int, start_time_ticks: int) -> int:
         """Resident memory of one process instance."""

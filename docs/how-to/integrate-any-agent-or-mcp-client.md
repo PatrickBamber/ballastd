@@ -75,7 +75,14 @@ not launch:
 2. If you know the job's cgroup path or PID, pass it so `ballastd` measures actual usage
    instead of holding the full reservation conservatively.
 3. Renew long-running reservations with `renew_reservation`.
-4. Always call `release_reservation` when the job finishes.
+4. Always call `release_reservation` when the job finishes. Success returns the
+   `reservation_id`, `released: true` and `status: "released"`. An unknown or expired
+   reservation returns an error.
+
+The `reserve_memory` reply includes `waited` and `wait_ms` for time spent waiting for
+room in the queue. With stdio, keep the session open while the job runs. On disconnect
+a local helper tries to release the reservations created by that session. Cleanup has
+a two-second budget. If the helper or daemon is unavailable, the TTL still applies.
 
 ### Over the shell (`ballast reserve` or `bcoord run`)
 

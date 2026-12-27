@@ -439,7 +439,10 @@ def test_a_short_wait_gets_the_room_that_a_poll_would_miss(tmp_path: Path) -> No
         await asyncio.sleep(0.2)
         assert not waiting.done()
         await c.request("DELETE", f"/reservations/{first}", {"owner": "bench"})
-        assert (await asyncio.wait_for(waiting, 10)).status == 201
+        admitted = await asyncio.wait_for(waiting, 10)
+        assert admitted.status == 201
+        assert admitted.data["waited"] is True
+        assert admitted.data["wait_ms"] > 0
         for wrong in (-1, 61, True, "5"):
             bad = await c.request("POST", "/reservations", {**body, "wait_s": wrong})
             assert bad.status == 422

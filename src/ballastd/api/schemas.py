@@ -858,7 +858,7 @@ class ReservationView(StrictModel):
     debt_bytes: ByteCount | None = None
     """What it still withholds from headroom: ``max(0, bytes - usage_bytes)``."""
     attribution_problem: StrictStr | None = None
-    """Why it is held in full (``None``: its usage is measured)."""
+    """Why a requested attribution failed, if any."""
     identity: OwnerIdentity | None = None
     """Who it is for, as its caller says. Not verified."""
     identified: StrictBool = False
@@ -888,6 +888,8 @@ class OwnershipResponse(StrictModel):
 
 
 class ReserveResponse(StrictModel):
+    waited: StrictBool
+    wait_ms: StrictFloat
     reservation: ReservationView
     evicted: tuple[Identifier, ...]
     plan: PlanResponse | None

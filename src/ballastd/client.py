@@ -8,7 +8,7 @@ import socket
 from copy import copy
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
-from typing import Any
+from typing import IO, Any
 from urllib.parse import quote, urlsplit
 
 from ballastd.config import DEFAULT_PORT
@@ -127,6 +127,12 @@ class BallastClient:
         self._uds = uds
         self._token = token
         self.timeout = timeout
+
+    def write_connection(self, pipe: IO[str]) -> None:
+        """Transfer the endpoint and credential over the cleanup child's private stdin."""
+        data = {"url": self._parts.geturl(), "uds": self._uds, "token": self._token}
+        pipe.write(json.dumps(data) + "\n")
+        pipe.flush()
 
     def without_token(self) -> BallastClient:
         """The same endpoint for requests that are not to be authenticated."""

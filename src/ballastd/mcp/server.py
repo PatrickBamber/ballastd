@@ -177,7 +177,8 @@ async def _renew_reservation(backend: Backend, args: ReservationRenewArgs) -> Js
 
 
 async def _release_reservation(backend: Backend, args: ReservationReleaseArgs) -> JsonObject:
-    return await backend.release_reservation(args)
+    await backend.release_reservation(args)
+    return {"reservation_id": args.reservation_id, "released": True, "status": "released"}
 
 
 async def _drain(backend: Backend, args: DrainRequest) -> JsonObject:
