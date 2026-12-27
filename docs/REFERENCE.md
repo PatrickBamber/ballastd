@@ -194,6 +194,10 @@ signalled.
 - HTTP: `GET|POST /reservations` (optional `identity`, `cgroup` or `pid`, plus `boot_id` and `pid_start`),
   `POST /reservations/{id}/attribution`, `POST /reservations/{id}/renew`,
   `DELETE /reservations/{id}`.
+- `ballast mcp` over stdio uses `POST /mcp/session`, a response that stays open, and
+  `POST /mcp/reservations` (`session`, `request`). When that connection closes, the daemon releases
+  what was reserved through it and nothing else. Both need the `mutate` scope and a caller on this
+  computer (else 403 `loopback_only`), and no link carries them. Other clients use `/reservations`.
 
 ### Who a reservation is for
 
@@ -214,8 +218,8 @@ IDs are 1 to 512 printable ASCII characters without spaces; a variable with anyt
 
 - **It is a claim.** ballastd checks its form, keeps it and shows it. It gives no access and changes no decision about memory. Do not put a secret there.
 - **It is not the attribution.** That is the cgroup or process whose memory is measured, and ballastd verifies it. A reservation can have
-  either, both or none. `reservation_coverage` in `GET /status` counts them separately, and `attribution_problem` says why a
-  reservation is held in full.
+  either, both or none. `reservation_coverage` in `GET /status` counts them separately, and `attribution_problem` explains a
+  failed attribution. It is null when no process or cgroup was named.
 - **Any app.** `BALLAST_OWNER_THREAD` is read first, so an app or a launcher that sets it needs no setting. An app with a variable of
   its own goes into `thread_env`.
 - **T3 Code**, for example, sets `T3CODE_THREAD_ID` for the shells of its agents (seen with Claude, Codex and Antigravity), and

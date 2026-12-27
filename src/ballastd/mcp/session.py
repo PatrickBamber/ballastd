@@ -1,85 +1,92 @@
-"""Release stdio reservations even when the proxy is forcibly terminated."""
+"""A stdio proxy owns one open daemon response, including during admission.
+
+The daemon releases the reservations of the session when that connection closes, which the
+operating system does however the proxy ends (:class:`ballastd.api.server._StdioSession`).
+"""
 
 from __future__ import annotations
 
-import json
+import asyncio
+import os
 import signal
-import subprocess
 import sys
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 
-from ballastd.client import ApiError, BallastClient, DaemonUnreachable, quote_segment
+from ballastd.client import ApiError, BallastClient, DaemonUnreachable
 
+__all__ = ["EOF_GRACE_S", "Session", "stdio_session"]
 
-def _watch() -> None:
-    """Only the proxy holds the write end. Its death closes the pipe on Windows too."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    client = BallastClient(**json.loads(sys.stdin.readline()))
-    held: dict[str, str] = {}
-    with suppress(ValueError, OSError):
-        for line in sys.stdin:
-            rid, owner = json.loads(line)
-            if owner is None:
-                held.pop(rid, None)
-            else:
-                held[rid] = owner
-
-    def release() -> None:
-        for rid, owner in held.items():
-            with suppress(ApiError, DaemonUnreachable):
-                client.call(
-                    "DELETE", f"/reservations/{quote_segment(rid)}", {"owner": owner}, timeout=0.5
-                )
-
-    if held:
-        worker = threading.Thread(target=release, daemon=True)
-        worker.start()
-        worker.join(2)
+EOF_GRACE_S = 10.0
+"""How long calls under way may go on once stdin has ended."""
 
 
 class Session:
-    """Start a single cleanup process lazily, before requesting any memory."""
-
     def __init__(self, client: BallastClient) -> None:
         self.client = client
-        self.process: subprocess.Popen[str] | None = None
-
-    def start(self) -> None:
-        if self.process is None:
-            self.process = subprocess.Popen(
-                [sys.executable, "-I", "-m", "ballastd.mcp.session"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                text=True,
-                start_new_session=True,
-            )
-            if self.process.stdin is not None:
-                self.client.write_connection(self.process.stdin)
-
-    def record(self, rid: str, owner: str | None) -> None:
-        if self.process is not None and self.process.stdin is not None:
-            with suppress(OSError):
-                self.process.stdin.write(json.dumps((rid, owner)) + "\n")
-                self.process.stdin.flush()
+        self.resources = ExitStack()
+        self.closed = False
+        self.lock = asyncio.Lock()
+        self.key: str | None = None
+        self.last: threading.Timer | None = None
+        self.warned = False
 
     def close(self) -> None:
-        if self.process is not None:
-            if self.process.stdin is not None:
-                with suppress(OSError):
-                    self.process.stdin.close()
-            try:
-                self.process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
+        self.closed = True
+        self.resources.close()
+
+    def end(self) -> None:
+        """Stdin has ended: close now, and end the process soon even if a call never returns.
+
+        A worker thread blocked in a call would otherwise hold the interpreter."""
+        self.close()
+        self.last = threading.Timer(EOF_GRACE_S, os._exit, (0,))
+        self.last.daemon = True
+        self.last.start()
+
+    async def start(self, stale: str | None = None) -> str | None:
+        """The key of the open session. ``stale`` is one that the daemon no longer knows.
+
+        ``None`` if the daemon keeps none for this proxy: it is on another computer or older."""
+        async with self.lock:
+            if self.closed:
+                raise DaemonUnreachable("stdio session closed")
+            if self.key is not None and self.key == stale:
+                self.key = None
+                self.resources.close()
+            if self.key is None:
+                if not self.client.is_local:
+                    self._warn_once()
+                    return None
+                with ExitStack() as opening:
+                    try:
+                        key = await asyncio.to_thread(self.client.open_stdio, opening)
+                    except ApiError as exc:
+                        if exc.status in (404, 405) or exc.code == "loopback_only":
+                            self._warn_once()
+                            return None
+                        raise
+                    if self.closed:
+                        raise DaemonUnreachable("stdio session closed")
+                    self.resources = opening.pop_all()
+                    self.key = key
+            return self.key
+
+    def _warn_once(self) -> None:
+        if not self.warned:
+            self.warned = True
+            print(
+                "ballast mcp: this daemon is on another computer or older, so it does not notice "
+                "when this server ends: a reservation then stays until it is released or its TTL "
+                "has passed",
+                file=sys.stderr,
+            )
 
 
 @contextmanager
 def stdio_session(client: BallastClient) -> Iterator[Session]:
-    """Let interrupts close the pipe even while stdin is blocked in a worker."""
+    """Interrupts close the socket even while a worker is blocked reading stdin."""
     session = Session(client)
     previous = signal.signal(signal.SIGINT, signal.SIG_DFL)
     try:
@@ -87,7 +94,5 @@ def stdio_session(client: BallastClient) -> Iterator[Session]:
     finally:
         signal.signal(signal.SIGINT, previous)
         session.close()
-
-
-if __name__ == "__main__":
-    _watch()
+        if session.last is not None:
+            session.last.cancel()

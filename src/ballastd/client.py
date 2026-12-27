@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import math
 import socket
+from contextlib import ExitStack
 from copy import copy
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
-from typing import IO, Any
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 from ballastd.config import DEFAULT_PORT
+from ballastd.readiness import is_loopback_host
 
 __all__ = [
     "DEFAULT_URL",
@@ -100,6 +102,13 @@ def quote_segment(value: str) -> str:
     return quote(value, safe="")
 
 
+def _decode(raw: bytes) -> Any:
+    try:
+        return json.loads(raw) if raw else None
+    except (ValueError, RecursionError):
+        return raw.decode("utf-8", "replace")
+
+
 class BallastClient:
     def __init__(
         self,
@@ -128,17 +137,38 @@ class BallastClient:
         self._token = token
         self.timeout = timeout
 
-    def write_connection(self, pipe: IO[str]) -> None:
-        """Transfer the endpoint and credential over the cleanup child's private stdin."""
-        data = {"url": self._parts.geturl(), "uds": self._uds, "token": self._token}
-        pipe.write(json.dumps(data) + "\n")
-        pipe.flush()
+    def open_stdio(self, resources: ExitStack) -> str:
+        """Keep a dedicated authenticated response open for the proxy's lifetime.
+
+        Returns the key of the session; an error status raises :class:`ApiError`."""
+        prefix = "" if self._uds is not None else self._parts.path.rstrip("/")
+        headers = {"Content-Type": "application/json"}
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        try:
+            conn = self._connection(min(10.0, self.timeout))
+            resources.callback(conn.close)
+            conn.request("POST", prefix + "/mcp/session", body=b"{}", headers=headers)
+            response = resources.enter_context(conn.getresponse())
+            key = response.getheader("Ballast-Session")
+            if response.status != 200:
+                raise ApiError(ApiResponse(response.status, _decode(response.read())))
+            if not key:
+                raise DaemonUnreachable("the daemon opened no stdio reservation session")
+            return key
+        except (OSError, HTTPException) as exc:
+            raise DaemonUnreachable("cannot open stdio reservation session") from exc
 
     def without_token(self) -> BallastClient:
         """The same endpoint for requests that are not to be authenticated."""
         other = copy(self)
         other._token = None
         return other
+
+    @property
+    def is_local(self) -> bool:
+        """Whether the endpoint is a Unix socket or a loopback address."""
+        return self._uds is not None or is_loopback_host(self._parts.hostname or "")
 
     @property
     def target(self) -> str:
@@ -177,11 +207,7 @@ class BallastClient:
         finally:
             if conn is not None:
                 conn.close()
-        try:
-            data = json.loads(raw) if raw else None
-        except (ValueError, RecursionError):
-            data = raw.decode("utf-8", "replace")
-        return ApiResponse(status, data)
+        return ApiResponse(status, _decode(raw))
 
     def call(
         self, method: str, path: str, body: object = None, *, timeout: float | None = None

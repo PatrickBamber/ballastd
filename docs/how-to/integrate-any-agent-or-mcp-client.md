@@ -80,9 +80,15 @@ not launch:
    reservation returns an error.
 
 The `reserve_memory` reply includes `waited` and `wait_ms` for time spent waiting for
-room in the queue. With stdio, keep the session open while the job runs. On disconnect
-a local helper tries to release the reservations created by that session. Cleanup has
-a two-second budget. If the helper or daemon is unavailable, the TTL still applies.
+room, including eviction. With stdio, keep the session open while the job runs.
+The proxy holds an authenticated connection to the daemon. When it closes, the daemon
+releases that session's reservations, including any admitted during disconnect.
+This also works if the proxy is killed. It does not end with the daemon: after a daemon
+restart, reservations made before it stay until they are released or their TTL passes, and
+new ones get a new session. With a daemon on another computer or an older one, the proxy
+says on stderr that only the TTL applies. A tunnel or intermediary on this computer that
+closes idle connections can end the session early. After stdin ends, calls still running
+get up to 10 seconds; then the proxy exits.
 
 ### Over the shell (`ballast reserve` or `bcoord run`)
 

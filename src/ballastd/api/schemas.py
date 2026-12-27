@@ -104,6 +104,7 @@ __all__ = [
     "ReserveResponse",
     "ShareView",
     "StatusResponse",
+    "StdioReserveRequest",
     "StopRequest",
     "TuneApplyRequest",
     "TuneApplyResponse",
@@ -291,6 +292,13 @@ class ReservationAttributeBody(StrictModel):
         if self.pid_start is not None and self.pid is None:
             raise ValueError("`pid_start` needs `pid`")
         return self
+
+
+class StdioReserveRequest(StrictModel):
+    """Body of ``POST /mcp/reservations``: a reservation that ends with its stdio session."""
+
+    session: Annotated[str, Strict(), StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+    request: ReserveRequest
 
 
 class ReservationOwnerBody(StrictModel):
