@@ -105,6 +105,7 @@ __all__ = [
     "ShareView",
     "StatusResponse",
     "StdioReserveRequest",
+    "StdioSessionRequest",
     "StopRequest",
     "TuneApplyRequest",
     "TuneApplyResponse",
@@ -292,6 +293,13 @@ class ReservationAttributeBody(StrictModel):
         if self.pid_start is not None and self.pid is None:
             raise ValueError("`pid_start` needs `pid`")
         return self
+
+
+class StdioSessionRequest(StrictModel):
+    """Body of ``POST /mcp/session``."""
+
+    boot_id: Annotated[str, Strict(), StringConstraints(min_length=1, max_length=128)]
+    """The proxy's own. Through a tunnel both ends look like loopback, but this differs."""
 
 
 class StdioReserveRequest(StrictModel):

@@ -131,7 +131,8 @@ For a job that something else starts:
    {"tool": "renew_reservation", "arguments": {"reservation_id": "rsv-0123abcd", "owner": "claude-task-1", "ttl_s": 900}}
    ```
 
-3. Release as soon as the job ends, also after a failure:
+3. Release as soon as the job ends, also after a failure. Over stdio the reservation also ends when this MCP server ends, whatever its `ttl_s`. For a job that
+   outlives your session use `ballast reserve SIZE -- CMD` instead.
 
    ```json
    {"tool": "release_reservation", "arguments": {"reservation_id": "rsv-0123abcd", "owner": "claude-task-1"}}

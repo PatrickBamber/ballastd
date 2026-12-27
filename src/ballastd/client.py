@@ -137,7 +137,7 @@ class BallastClient:
         self._token = token
         self.timeout = timeout
 
-    def open_stdio(self, resources: ExitStack) -> str:
+    def open_stdio(self, resources: ExitStack, boot_id: str) -> str:
         """Keep a dedicated authenticated response open for the proxy's lifetime.
 
         Returns the key of the session; an error status raises :class:`ApiError`."""
@@ -145,10 +145,11 @@ class BallastClient:
         headers = {"Content-Type": "application/json"}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
+        payload = json.dumps({"boot_id": boot_id}).encode()
         try:
             conn = self._connection(min(10.0, self.timeout))
             resources.callback(conn.close)
-            conn.request("POST", prefix + "/mcp/session", body=b"{}", headers=headers)
+            conn.request("POST", prefix + "/mcp/session", body=payload, headers=headers)
             response = resources.enter_context(conn.getresponse())
             key = response.getheader("Ballast-Session")
             if response.status != 200:
