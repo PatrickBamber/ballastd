@@ -34,7 +34,10 @@ _SHORT = ("low", "over")
 
 _REPAIR = {
     "not_running": "Start ballastd on {name}: something answers there, but ballastd does not.",
-    "unreachable": "Check that {name} is on and on the same network or VPN.",
+    "unreachable": "Check that {name} is on and on the same network or VPN, and that no firewall "
+    "or access rule of the VPN blocks connections from here.",
+    "one_way": "{name} reaches this machine, but not the other way round. Check its firewall and "
+    "the access rules of the VPN.",
     "slow": "{name} does not answer in time. Check its connection.",
     "refused": "{name} no longer accepts this dashboard. Pair it again.",
     "changed": "Another ballastd answers for {name}. Pair again only if you know why.",

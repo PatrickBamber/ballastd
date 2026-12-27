@@ -105,6 +105,8 @@ _NOTICE_S = 5.0
 _ROUTE_S = 3.0
 """How long one of several routes may take to connect before the next one is tried."""
 _PROBE_S = 60.0
+_HEARD_LATELY_S = 300.0
+"""A machine that cannot be reached, but asked for something this recently, is on."""
 _PROPOSAL_S = 24 * 3600.0
 _OFFER_AGAIN_S: dict[Offer, float] = {"pending": 60.0, "needs_update": 3600.0}
 """After a successful call, at most this often."""
@@ -131,7 +133,9 @@ class LinkBusy(LinkError):
     """Nothing was sent, as too many changes on that machine are still under way."""
 
 
-Trouble = Literal["not_running", "unreachable", "slow", "refused", "changed", "waiting", "failed"]
+Trouble = Literal[
+    "not_running", "unreachable", "one_way", "slow", "refused", "changed", "waiting", "failed"
+]
 
 
 class LinkDown(LinkError):
@@ -797,9 +801,19 @@ class Links:
             reason = exc.reason
         if reason == "refused" and time.time() < self.waiting.get(peer_id, 0):
             reason = "waiting"
-        if peer_id in self.store.read().peers:
+        state = self.store.read()
+        if reason == "unreachable" and self._heard_lately(state, peer_id):
+            reason = "one_way"
+        if peer_id in state.peers:
             self.trouble[peer_id] = reason
         return LinkDown(reason)
+
+    def _heard_lately(self, state: State, machine: str) -> bool:
+        since = time.time() - _HEARD_LATELY_S
+        return any(
+            grant.machine == machine and self.heard.get(key, 0) >= since
+            for key, grant in state.grants.items()
+        )
 
     async def _send(
         self, peer_id: str, peer: Peer, scope: str, request: _Request, limit: float | None = None

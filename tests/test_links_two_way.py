@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from click.testing import CliRunner
@@ -21,6 +21,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from ballastd import links as protocol
+from ballastd.api.environments import _WHY
+from ballastd.api.fleet import _REPAIR
 from ballastd.link_scope import message, operation
 from ballastd.link_store import (
     Access,
@@ -33,7 +35,7 @@ from ballastd.link_store import (
     classify,
     digest,
 )
-from ballastd.links import LinkDown, Links, link
+from ballastd.links import LinkDown, Links, Trouble, link
 
 
 @pytest.fixture(autouse=True)
@@ -771,6 +773,52 @@ def test_the_first_route_that_answers_is_used_and_the_others_stand_by(tmp_path: 
             assert await a.fails(b) == "not_running"
 
     asyncio.run(scenario())
+
+
+def test_a_machine_that_reaches_this_one_but_not_the_other_way_round_is_told_apart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def silent(*_: object) -> None:
+        raise LinkDown("unreachable")
+
+    async def scenario() -> None:
+        async with nodes(tmp_path, "a", "b") as (a, b):
+            await a.pair(b, "control")
+            assert await a.links.share_back(b.fingerprint, "read") == "done"
+            (key,) = a.state().grants
+            assert await b.ask(a) == 200
+            monkeypatch.setattr(protocol, "_reach", silent)
+            assert await a.fails(b) == "one_way"
+            assert a.links.trouble[b.fingerprint] == "one_way"
+            a.links.heard[key] -= protocol._HEARD_LATELY_S
+            assert await a.fails(b) == "unreachable"
+            a.links.heard.clear()
+            assert await a.fails(b) == "unreachable"
+
+    asyncio.run(scenario())
+
+
+def test_every_reason_has_its_words() -> None:
+    assert set(_WHY) == set(_REPAIR) == set(get_args(Trouble))
+
+
+@pytest.mark.parametrize(
+    ("host", "used"),
+    [("192.0.2.7", ["192.0.2.7", "198.51.100.7"]), ("127.0.0.1", None), ("localhost", None)],
+)
+def test_the_loopback_address_of_another_machine_is_no_way_to_it(
+    host: str, used: list[str] | None
+) -> None:
+    further = ["127.0.0.1", "::1", "198.51.100.7"]
+    peer = Peer(
+        host=host,
+        port=7435,
+        identity="a" * 64,
+        name="b",
+        certificate="",
+        routes=[Address(host=each, port=7435) for each in further],
+    )
+    assert [found.host for found in peer.addresses()] == (used or [host, *further])
 
 
 def test_another_machine_at_an_address_does_not_hide_the_other_routes(tmp_path: Path) -> None:

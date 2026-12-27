@@ -94,6 +94,16 @@ function workloadSegments(pool, workload) {
   return { used, segments: parts?.length ? parts : [all] };
 }
 
+function swappedDebt(pool, status) {
+  if (pool.kind === "vram") return 0;
+  return status.workloads
+    .filter((each) => Object.keys(each.charges).every((domain) => pool.domains.includes(domain)))
+    .reduce(
+      (sum, each) => sum + Math.min(each.outstanding_bytes ?? 0, each.memory?.swapped_bytes ?? 0),
+      0,
+    );
+}
+
 export function breakdown(pool, status, profiles) {
   const { capacity_bytes: size, observed_available_bytes: observed } = pool;
   if (observed == null || size == null || !size) return null;
@@ -205,6 +215,7 @@ export function breakdown(pool, status, profiles) {
     free -= part;
     return { key, tone: key, label, about, bytes: part, full };
   };
+  const swapped = swappedDebt(pool, status);
   const names = starting.map((each) => each.spec_name).join(", ") || "A workload";
   const promised = Math.max(0, promisedNet);
   const arriving = Math.min(promised, pool.settling_bytes ?? 0);
@@ -219,7 +230,9 @@ export function breakdown(pool, status, profiles) {
     cut(
       "promised",
       "Promised to workloads",
-      "Declared by running workloads and not used yet. It stays theirs.",
+      swapped
+        ? `Declared by running workloads and not in memory now. It stays theirs: ${gib(swapped)} of it is in swap and comes back as soon as it is used.`
+        : "Declared by running workloads and not used yet. It stays theirs.",
       promised - arriving,
     ),
     cut(
@@ -271,6 +284,7 @@ export function breakdown(pool, status, profiles) {
     calm,
     promised: promised - arriving,
     arriving,
+    swapped,
     held,
     floor: pool.floor_bytes,
     room: pool.admissible_bytes,
@@ -685,7 +699,9 @@ function why(pool, status, level, found) {
   if (level === "over" && found?.short) {
     const promised = found.promised + found.arriving;
     const facts = [
-      promised ? `${gib(promised)} is promised to workloads` : null,
+      promised
+        ? `${gib(promised)} is promised to workloads${found.swapped ? ` (${gib(found.swapped)} of it is in swap)` : ""}`
+        : null,
       found.held ? `${gib(found.held)} is held by reservations` : null,
     ]
       .filter(Boolean)
