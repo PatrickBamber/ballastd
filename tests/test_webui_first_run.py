@@ -34,6 +34,7 @@ def settings(**changed: Any) -> dict[str, Any]:
             "default": each.default,
             "minimum": each.low,
             "maximum": each.high,
+            "choices": list(each.choices),
         }
         for name, each in SETTINGS.items()
     ]
@@ -89,6 +90,22 @@ def test_a_change_is_sent_in_bytes_and_only_that_one(tmp_path: Path) -> None:
 
 
 @with_node
+def test_an_order_is_chosen_from_the_list_and_can_be_taken_back(tmp_path: Path) -> None:
+    result = opened(
+        tmp_path,
+        ["adjust", ["queue_policy", "fifo"]],
+        ["adjust", ["queue_policy", "first_fit"]],
+        ["adjust", ["queue_policy", "deadline"]],
+        ["adjusted", "save"],
+        replies=[[200, settings(queue_policy="deadline")]],
+    )
+    assert [call["body"] for call in result["calls"]] == [{"queue_policy": "deadline"}]
+    pages = [text(page["areas"][AREA]) for page in result["seen"]]
+    assert ["Not saved" in page for page in pages[-5:]] == [False, True, False, True, False]
+    assert "Back to first_fit" in pages[-1]
+
+
+@with_node
 @pytest.mark.parametrize("value", ["", "-1", "1025", "x"])
 def test_a_value_that_is_not_allowed_cannot_be_saved(tmp_path: Path, value: str) -> None:
     steps = (["adjust", ["commit_floor_bytes", value]], ["adjusted", "save"])
@@ -126,7 +143,7 @@ def test_a_read_token_sees_the_limit_but_changes_nothing(tmp_path: Path) -> None
     fills = [e["attrs"]["data-fill"] for e in elements(page, AREA) if "data-fill" in e["attrs"]]
     assert [float(each) for each in fills] == [60, 1]
     for element in elements(page, AREA):
-        if element["tag"] in ("INPUT", "BUTTON"):
+        if element["tag"] in ("INPUT", "SELECT", "BUTTON"):
             assert "disabled" in element["attrs"]
     assert result["calls"] == []
     other = opened(tmp_path)["seen"][-1]

@@ -194,6 +194,7 @@ def test_a_dialog_never_quotes_an_address_that_cannot_be_used(
     assert len(said) == 1
     assert "cannot be used" in said[0]
     assert "not-a-port" not in said[0]
+    assert "not-a-port" in done.stderr
 
 
 def test_a_configuration_made_meanwhile_is_not_called_unreadable_memory(
