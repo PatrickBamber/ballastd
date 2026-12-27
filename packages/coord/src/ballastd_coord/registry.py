@@ -100,7 +100,7 @@ def _ids(value: object) -> tuple[str, ...]:
     """A list of job IDs from a file. ``ValueError`` if it is something else."""
     if not isinstance(value, list) or not all(isinstance(each, str) for each in value):
         raise ValueError("no list of job IDs")
-    return identifiers(value, 2 * MOST_IDS)
+    return identifiers(value, 3 * MOST_IDS)
 
 
 def _parse(text: str) -> Job | None:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Collection, Iterable, Sequence
+from contextlib import suppress
 from dataclasses import replace
 from typing import Final
 
@@ -114,7 +115,8 @@ class Graph:
         for each in held:
             if not self._can_be_held(each):
                 raise DependencyError(f"job {each} has begun or ended, so nothing can block it")
-            if len(self.links.get(each, ())) >= MOST_IDS:
+            found = self._unsettled(self.links.get(each, ()))
+            if len(self.waiting_on(found)) >= MOST_IDS or len(found) >= 2 * MOST_IDS:
                 raise DependencyError(f"{MOST_IDS} jobs block job {each} already")
         above = self.canonical(parent) if parent else ""
 
@@ -126,6 +128,25 @@ class Graph:
             chain = " -> ".join((me, *found))
             raise DependencyError(f"the jobs would wait for each other for ever: {chain}")
         return needed, held
+
+    def _unsettled(self, job_ids: Iterable[str]) -> tuple[str, ...]:
+        """All but those that succeeded, which hold nobody back any more. One that failed stays
+        until the job that it blocked has seen it: that job may not start."""
+        return tuple(each for each in job_ids if self.state(each) != "succeeded")
+
+    def settle(self, job: Job, met: Collection[str]) -> None:
+        """Forgets the blockers of a job that its own process counts as done, so that they do not
+        take the place of new ones. If that cannot be written, they go another time."""
+        found = self.links.get(job.node, ())
+        left = tuple(each for each in found if each not in met)
+        if left == found:
+            return
+        links = {**self.links, job.node: left}
+        if not left:
+            del links[job.node]
+        with suppress(OSError):
+            self._registry.write_links(links)
+            self.links = links
 
     def _can_be_held(self, job_id: str) -> bool:
         job, record = self._live(job_id), self._record(job_id)
@@ -142,9 +163,11 @@ class Graph:
         states = {each: self.state(each) for each in self.links}
         gone = [each for each, state in states.items() if state == UNKNOWN][:-_UNKNOWN_KEPT]
         links = {
-            each: found
+            each: left
             for each, found in self.links.items()
-            if states[each] not in FINISHED and each not in gone
+            if states[each] not in FINISHED
+            and each not in gone
+            and (left := self._unsettled(found))
         }
         for each in blocks:
             links[each] = (*links.get(each, ()), job_id)

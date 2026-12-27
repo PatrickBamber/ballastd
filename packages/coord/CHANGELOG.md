@@ -43,7 +43,7 @@ First version, 0.1.0, not released yet.
   `queue.critical_path = false` turns the order off, and `queue.default_tier` (`normal`) is the tier of a job without one. Without
   tiers and dependencies nothing changes, and `--priority` means what it did.
 - `bcoord queue [--json]` shows what runs, what is next, what waits for another job, and the critical path. `bcoord status --json`
-  has the same as `schedule`.
+  has the same as `schedule`. The queue is in the order in which jobs start, so benchmarks are by arrival unless the critical path is in force.
 - `ended.json` and `links.json` in the state directory hold how the last 512 jobs of `bcoord run` ended, and which jobs block others.
 - With a ballastd that enforces the commit limit, `--mem` waits until the job fits under it too.
 - A submitted job that was recorded as `lost` before its supervisor was ready is never started, and stays `lost`. So a

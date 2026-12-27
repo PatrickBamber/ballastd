@@ -69,7 +69,7 @@ bcoord submit --blocks TESTS -- ./fix.sh          # TESTS, which has not begun, 
 bcoord queue                                      # what runs, what is next, what is blocked, the critical path
 ```
 
-`--depends-on` and `--blocks` take up to 32 IDs each, with commas or repeated. They are those of `submit`, `queue` and `status`, also of jobs
+`--depends-on` and `--blocks` take up to 32 IDs each, with commas or repeated. Up to 32 jobs that have not ended can block the same job. They are those of `submit`, `queue` and `status`, also of jobs
 that `bcoord run` started. To block a job is the same as to be a dependency of it. So if the blocking job fails, the other one is not started,
 also if it is of another thread: all jobs run as the same user.
 
@@ -119,7 +119,11 @@ as before. `queue.backfill` works with both. What a job that has begun waits for
 A job that uses `submit` counts as going on by itself. So inside a benchmark use `bcoord run --depends-on ID`, not `submit` and `wait`: a batch job
 that the submitted one depends on would wait for the benchmark, until one of them gives up.
 
-`bcoord queue --json`, and `schedule` in `bcoord status --json`, have `order`, `critical_path` (`current` is the job that has to end
+The queue is shown in the order in which jobs start: what a running job waits for, `latency`, the benchmarks, and then the `batch` jobs that
+they hold back. Benchmarks go by arrival while the critical path is not in force, as `queue.policy` is only for memory. Of the others, those that do
+not queue for memory come first, as they start together. With `first_fit` or `queue.backfill`, a job that fits may start before one ahead of it.
+
+`bcoord queue --json`, and `schedule` in `bcoord status --json`, have `order`, `benchmark_order`, `critical_path` (`current` is the job that has to end
 first, `jobs` the whole path), `running`, `queued` (with `position` and `score`), `blocked` (with `waiting_on`) and `problem`.
 
 ## Jobs that outlive the shell

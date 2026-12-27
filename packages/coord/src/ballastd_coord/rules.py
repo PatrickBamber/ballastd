@@ -17,6 +17,7 @@ __all__ = [
     "must_pause",
     "queue_reason",
     "turn_reason",
+    "upcoming",
 ]
 
 Places = Mapping[str, tuple[float, float, str]]
@@ -81,6 +82,11 @@ def _parked(jobs: Sequence[Job], job: Job) -> bool:
     )
 
 
+def _turn(job: Job, places: Places | None) -> tuple[float, float, str]:
+    """The sort key of a benchmark: ``queue.policy`` has no say in its turn."""
+    return places[job.node] if places else (0.0, job.joined, job.id)
+
+
 def turn_reason(jobs: Sequence[Job], mine: Job, places: Places | None = None) -> str | None:
     """Why this job may not start yet because of a benchmark, or ``None``.
 
@@ -101,11 +107,7 @@ def turn_reason(jobs: Sequence[Job], mine: Job, places: Places | None = None) ->
         inside = any(job.kind == "batch" and job.state == "running" for job in above)
         ahead = running if inside else benchmarks
         return f"a benchmark has its turn: {_names(ahead)}" if ahead else None
-
-    def place(job: Job) -> tuple[float, float, str]:
-        return places[job.node] if places else (0.0, job.joined, job.id)
-
-    first = [job for job in benchmarks if place(job) < place(mine)]
+    first = [job for job in benchmarks if _turn(job, places) < _turn(mine, places)]
     if sooner := {job.id: job for job in (*running, *first)}:
         return f"another benchmark is first: {_names(sooner.values())}"
     busy = [job for job in others if job.kind == "batch" and job.state == "running"]
@@ -219,6 +221,46 @@ def arranged(
     if largest is not None:
         order = tuple(sorted(order, key=lambda item: item.amount > largest))
     return order
+
+
+def _lane(jobs: Sequence[Job], job: Job) -> int:
+    """Which jobs get their turn first, as :func:`turn_reason` has it: what a running job waits
+    for, then ``latency``, then the benchmarks, and then the batch jobs that they hold back."""
+    after = behind(jobs, job.id) - {job.id}
+    begun = {each.kind for each in jobs if each.id in after and each.state != "waiting"}
+    if "benchmark" in begun or (job.kind == "batch" and "batch" in begun):
+        return 0
+    return {"latency": 1, "benchmark": 2}.get(job.kind, 3)
+
+
+def upcoming(
+    jobs: Sequence[Job],
+    ready: Sequence[Job],
+    queue: Rules,
+    *,
+    turns: Mapping[str, float],
+    now: float,
+    largest: int | None = None,
+    places: Places | None = None,
+) -> list[Job]:
+    """The jobs that wait for their turn, in the order in which they start. Only to be shown.
+
+    Benchmarks go by :func:`_turn`, and jobs of one class that queue for memory as in
+    :func:`queue_reason`. Others start together as soon as their class may, so before those."""
+    lanes: dict[tuple[int, str, bool], list[Job]] = {}
+    for job in ready:
+        lanes.setdefault((_lane(jobs, job), job.kind, _queued(jobs, job)), []).append(job)
+    found: list[Job] = []
+    for (_, _, queued), lane in sorted(lanes.items()):
+        if queued:
+            waiting = {job.id: job for job in lane}
+            order = arranged(
+                jobs, waiting, queue, turns=turns, now=now, largest=largest, places=places
+            )
+            found += [waiting[item.id] for item in order]
+        else:
+            found += sorted(lane, key=lambda job: _turn(job, places))
+    return found
 
 
 def queue_reason(

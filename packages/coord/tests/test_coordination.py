@@ -245,6 +245,54 @@ def test_blocks_holds_a_job_that_waits_already(home: Home) -> None:
     assert home.logged() == ["gate", "fix", "target"]
 
 
+def test_blockers_that_ended_make_room_and_failed_ones_still_count(home: Home) -> None:
+    home.start("gate", "--class", "benchmark", gate="go")
+    until(lambda: home.logged() == ["gate"])
+    target = home.start("target", "--mem", "1M")
+    anyway = home.start("anyway", "--mem", "1M", "--allow-failed-dependencies")
+    ids = home.known("target", "anyway")
+    links = home.root / "state" / "bcoord" / "links.json"
+
+    def block(name: str, *blocked: str, code: int = 0) -> None:
+        found = ",".join(ids[each] for each in blocked)
+        command = home.work(name, code=code)
+        done = home.run("run", "--class", "latency", "--blocks", found, "--", *command)
+        assert done.returncode == code, done.stderr
+
+    block("good", "target", "anyway")
+    until(lambda: json.loads(links.read_text()) == {})
+    assert home.queue()["blocked"] == []
+    block("bad", "target", "anyway", code=3)
+    code, said = ended(target)
+    assert (code, "ended as failed" in said) == (76, True)
+    until(lambda: json.loads(links.read_text()) == {})
+    block("good again", "anyway")
+    home.open("go")
+    assert ended(anyway)[0] == 0
+    assert "target" not in home.logged()
+
+
+def test_the_queue_shows_benchmarks_in_the_order_in_which_they_start(home: Home) -> None:
+    assert home.run("config", "set", "queue.policy", "priority").returncode == 0
+    home.start("hold", "--class", "benchmark", gate="go")
+    until(lambda: home.logged() == ["hold"])
+    home.start("low", "--class", "benchmark", "--priority", "1")
+    home.known("low")
+    home.start("high", "--class", "benchmark", "--priority", "9")
+    home.known("high")
+    until(lambda: "low" in str(home.queue()["queued"][1]["why"]))
+    shown = home.queue()
+    names = [each["name"] for each in shown["queued"]]
+    assert "low" not in shown["queued"][0]["why"]
+    status = json.loads(home.run("status", "--json").stdout)["schedule"]
+    assert [each["name"] for each in status["queued"]] == names
+    text = home.run("queue").stdout
+    assert text.index("queued 1: low") < text.index("queued 2: high")
+    home.open("go")
+    assert [ended(each)[0] for each in home.started] == [0, 0, 0]
+    assert home.logged() == ["hold", *names] == ["hold", "low", "high"]
+
+
 def test_a_benchmark_that_depends_on_a_waiting_batch_job_lets_it_go_first(home: Home) -> None:
     home.start("gate", "--class", "benchmark", gate="go")
     until(lambda: home.logged() == ["gate"])

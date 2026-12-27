@@ -365,6 +365,7 @@ class _Run:
         )
         if problem:
             raise _Barred(problem)
+        graph.settle(entry.job, self.met)
         reason = f"it depends on {graph.names(pending)}" if pending else None
         if pending and (pending != entry.job.blocked_on or reason != entry.job.why):
             entry.update(state="waiting", why=reason, blocked_on=pending, ready_at=0.0)

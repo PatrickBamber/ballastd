@@ -31,6 +31,7 @@ def overview(config: Config, registry: Registry, status: Mapping[str, object] | 
             return {
                 "problem": str(exc),
                 "order": None,
+                "benchmark_order": None,
                 "critical_path": None,
                 "running": [],
                 "queued": [],
@@ -52,12 +53,12 @@ def _view(
     jobs = [*graph.jobs, *more]
     plan = graph.plan(queue, more)
     order, places = graph.order(queue, base, now, more)
-    ready = {job.id: job for job in jobs if job.state == "waiting" and not job.blocked_on}
+    ready = [job for job in jobs if job.state == "waiting" and not job.blocked_on]
     most = None if status is None else largest(status)
-    arranged = rules.arranged(jobs, ready, order, turns=turns, now=now, largest=most, places=places)
+    upcoming = rules.upcoming(jobs, ready, order, turns=turns, now=now, largest=most, places=places)
 
     def shown(job: Job) -> Json:
-        standing, waits = plan.standings[job.node], job.id in ready
+        standing, waits = plan.standings[job.node], job in ready
         score = float(standing.points)
         if waits:
             score = plan.score(job.node, now, queue.ageing_s, queue.ageing_boost)
@@ -85,6 +86,7 @@ def _view(
     return {
         "problem": None,
         "order": base.policy if places is None else "critical_path",
+        "benchmark_order": "arrival" if places is None else "critical_path",
         "critical_path": {
             "enabled": queue.critical_path,
             "in_force": places is not None,
@@ -95,8 +97,7 @@ def _view(
         },
         "running": [shown(job) for job in jobs if job.state != "waiting"],
         "queued": [
-            {"position": number, **shown(ready[item.id])}
-            for number, item in enumerate(arranged, start=1)
+            {"position": number, **shown(job)} for number, job in enumerate(upcoming, start=1)
         ],
         "blocked": [
             {
@@ -124,7 +125,8 @@ def lines(found: Json) -> list[str]:
     path = found["critical_path"]
     way = " -> ".join(names.get(each, each) for each in path["jobs"])
     said = [
-        f"order: {found['order'].replace('_', ' ')}",
+        f"order: {found['order'].replace('_', ' ')}"
+        + (", benchmarks by arrival" if found["benchmark_order"] == "arrival" else ""),
         f"critical path: {way or 'none, as no job waits for another'}"
         + (f" ({path['length']:g} {path['unit']})" if way else ""),
     ]

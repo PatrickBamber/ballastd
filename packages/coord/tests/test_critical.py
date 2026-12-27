@@ -297,13 +297,74 @@ def test_links_are_written_for_the_other_job_and_forgotten_with_it(registry: Reg
         gone.leave()
 
 
-def test_a_job_takes_only_so_many_blockers(registry: Registry) -> None:
+def block(registry: Registry, target: Entry, name: str) -> Entry:
+    """A new job that blocks ``target``, declared as ``bcoord run --blocks`` does it."""
+    found = graph(registry)
+    _, blocks = found.check([], [target.job.id])
+    entry = add(registry, name, blocks=blocks)
+    found.link(entry.job.id, blocks)
+    return entry
+
+
+def test_only_blockers_that_have_not_ended_count_for_the_limit(registry: Registry) -> None:
     with registry.locked():
         target = add(registry, "target")
-        registry.write_links({target.job.id: tuple(f"{each:012x}" for each in range(MOST_IDS))})
+        for number in range(MOST_IDS + 5):
+            block(registry, target, str(number)).leave("succeeded")
+        live = [block(registry, target, f"live{number}") for number in range(MOST_IDS)]
+        assert registry.links() == {target.job.id: tuple(each.job.id for each in live)}
         with pytest.raises(DependencyError, match="32 jobs block"):
-            graph(registry).check([], [target.job.id])
+            block(registry, target, "one more")
+        live[0].leave("succeeded")
+        block(registry, target, "in its place").leave("succeeded")
+        for each in (*live[1:], target):
+            each.leave("succeeded")
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled", "lost"])
+def test_a_blocker_that_failed_is_kept_until_the_blocked_job_has_seen_it(
+    registry: Registry, state: str
+) -> None:
+    with registry.locked():
+        target = add(registry, "target")
+        bad = block(registry, target, "bad")
+        bad.leave(state)
+        for number in range(3):
+            block(registry, target, str(number)).leave("succeeded")
+        found = graph(registry)
+        assert bad.job.id in found.needed(target.job)
+        _, why = found.verdict(found.needed(target.job), set(), allow_failed=False)
+        assert why.endswith(f"ended as {state}")
+        target.leave("dependency_failed")
+        assert registry.links() == {}
+
+
+def test_blockers_that_failed_cannot_fill_the_file_beyond_what_is_read(registry: Registry) -> None:
+    with registry.locked():
+        target = add(registry, "target")
+        for number in range(2 * MOST_IDS):
+            block(registry, target, str(number)).leave("failed")
+        with pytest.raises(DependencyError, match="jobs block job"):
+            block(registry, target, "one more")
+        found, met = graph(registry), set[str]()
+        assert found.verdict(found.needed(target.job), met, allow_failed=True) == ((), "")
+        found.settle(target.job, met)
+        assert registry.links() == {}
+        block(registry, target, "one more").leave("succeeded")
         target.leave()
+
+
+def test_blockers_that_count_as_done_are_forgotten_and_no_other(registry: Registry) -> None:
+    with registry.locked():
+        target, other = add(registry, "target"), add(registry, "other")
+        first, second = block(registry, target, "first"), block(registry, target, "second")
+        third = block(registry, other, "third")
+        found = graph(registry)
+        found.settle(target.job, {first.job.id, third.job.id})
+        left = {target.job.id: (second.job.id,), other.job.id: (third.job.id,)}
+        assert registry.links() == found.links == left
+        for each in (target, other, first, second, third):
+            each.leave()
 
 
 @pytest.mark.parametrize("text", ["{", "[]", '{"x": []}', '{"%s": 5}' % ("a" * 12), "[" * 99999])
@@ -563,6 +624,58 @@ def test_the_overview_shows_order_blocks_and_path(registry: Registry) -> None:
     for each in (runs, old, root, leaf):
         each.close()
     assert lines(overview(Config(), registry, None))[-1] == "jobs: none"
+
+
+def test_the_overview_shows_the_order_in_which_jobs_really_start(registry: Registry) -> None:
+    config = Config(enabled=True, queue=QueueSettings(policy="priority"))
+    with registry.locked():
+        entries = [
+            add(registry, "small", memory_bytes=1, priority=1),
+            add(registry, "large", memory_bytes=1, priority=9),
+            add(registry, "plain"),
+            add(registry, "hold", kind="benchmark", state="running"),
+            add(registry, "low", kind="benchmark", priority=1),
+            add(registry, "high", kind="benchmark", priority=9),
+            add(registry, "quick", kind="latency", memory_bytes=1),
+        ]
+        for age, entry in enumerate(reversed(entries)):
+            entry.update(since=time.time() - age)
+    shown = overview(config, registry, None)
+    names = [each["name"] for each in shown["queued"]]
+    assert names == ["quick", "low", "high", "plain", "large", "small"]
+    assert (shown["order"], shown["benchmark_order"]) == ("priority", "arrival")
+    assert lines(shown)[0] == "order: priority, benchmarks by arrival"
+    with registry.locked():
+        jobs = registry.jobs()
+        waiting = [job for job in jobs if job.kind == "benchmark" and job.state == "waiting"]
+        real = []
+        jobs = [job for job in jobs if job.name in ("low", "high")]
+        while waiting:
+            real.append(next(job for job in waiting if rules.turn_reason(jobs, job) is None))
+            waiting.remove(real[-1])
+            jobs.remove(real[-1])
+        assert [job.name for job in real] == ["low", "high"]
+        entries[4].update(tier="background")
+    shown = overview(config, registry, None)
+    names = [each["name"] for each in shown["queued"]]
+    assert names == ["quick", "high", "low", "plain", "large", "small"]
+    assert (shown["order"], shown["benchmark_order"]) == ("critical_path", "critical_path")
+    for entry in entries:
+        entry.close()
+
+
+def test_what_a_running_job_waits_for_is_shown_before_the_benchmarks(registry: Registry) -> None:
+    with registry.locked():
+        outer = add(registry, "outer", state="running")
+        bench = add(registry, "bench", kind="benchmark")
+        inner = add(registry, "inner", parent=outer.job.id)
+        jobs = registry.jobs()
+        assert rules.turn_reason(jobs, inner.job) is None
+        assert rules.turn_reason(jobs, bench.job) is not None
+    shown = overview(Config(enabled=True), registry, None)
+    assert [each["name"] for each in shown["queued"]] == ["inner", "bench"]
+    for entry in (outer, bench, inner):
+        entry.close()
 
 
 def test_the_defaults_of_the_settings() -> None:
