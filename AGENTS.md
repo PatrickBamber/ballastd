@@ -320,7 +320,10 @@ All must pass with zero warnings before committing. Verification runbook:
 - Host reads of a sweep go through `BoundedSweeps`, on a daemon thread of their own: after `probe_timeout_s` the sweep has failed, what comes
   later is thrown away, and no other read begins while one hangs. Never read a GPU driver on the default executor: the end of the process waits for it.
 - A workload that waited for its startup slot starts only right after a sweep that succeeded (`_await_startup_gate`), never on older figures.
-- `DaemonRuntime.stop` ends within `shutdown_timeout_s`. If work is left then, the store stays open and the state directory locked until the process ends.
+  No request reserves or evicts after a sweep that failed while the guard looked (`_require_figures`).
+- The end of the daemon has one deadline, `shutdown_timeout_s` from the signal: requests get half of it, those of linked machines half of the rest,
+  `DaemonRuntime.stop` what is left. If work is left then, the store stays open and the state directory locked until the process ends. A call that never
+  returns cannot hold the process: `_end_now` ends it 10 s later.
 - A `docker` workload's scope is its container cgroup (outside `cgroup_parent`); only
   containers labelled `ballastd.workload_id` are ever stopped or removed, `docker_args`
   never sets name/detach/rm/restart/cgroup-parent/`ballastd.*` labels, and a container is

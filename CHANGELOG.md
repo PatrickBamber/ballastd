@@ -27,7 +27,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A workload that waited for its startup slot could start on old figures after the memory probe had failed. Now a fresh look has to
   succeed right before the start.
 - A GPU driver call that never returned blocked every admission, release, drain and the end of the daemon. A look at the memory now fails
-  after `probe_timeout_s`, and the daemon ends within `shutdown_timeout_s`.
+  after `probe_timeout_s`, and the daemon ends within `shutdown_timeout_s` (at most 10 s later, if a driver call never returns).
+- A reservation or an eviction could rest on old figures if a sweep failed while the memory pressure was checked. The request now fails.
 - `ballast run` and `ballast reserve` refuse an unknown option such as `--priority` on `run`, instead of treating it as the command.
 - `ballastd --version` names `ballastd`. Docs match 0.6.4: queue flags, `BALLAST_OWNER_COMMAND`, the macOS guard, and local MCP setup.
 
