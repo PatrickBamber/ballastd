@@ -25,8 +25,8 @@ from ballastd.orchestrator.bounded import Bounded, BoundedSensor, BoundedSweeps
 from ballastd.probes.protocol import MemInfo
 from ballastd.store.lock import StateDirLock
 from tests.asgi import running
+from tests.ports import free_port
 from tests.test_api import make_config
-from tests.test_e2e_daemon import free_port
 from tests.test_orchestrator_harness import GIB, UMA, SimHost, make_orchestrator, make_store, spec
 
 LIMIT_S = 0.3
@@ -182,14 +182,20 @@ def test_a_reservation_is_not_made_if_the_probe_failed_while_the_guard_looked(
         def broken() -> MemInfo:
             raise ProbeError("no figures")
 
+        looks: list[float] = []
+
         async def look() -> None:
             await looked()
+            looks.append(time.monotonic())
+            if len(looks) == 1:
+                return
             host.probe.read_meminfo = broken  # type: ignore[method-assign]
             with pytest.raises(ProbeError):
                 await orch.sweep()
 
         orch._check_admission = look  # type: ignore[method-assign]
         assert await refused(orch.reserve(GIB, "me", ttl_s=60.0)) == "ProbeError"
+        assert len(looks) == 2
         assert orch.reservation_counts.created == 0
         orch.store.close()
 
