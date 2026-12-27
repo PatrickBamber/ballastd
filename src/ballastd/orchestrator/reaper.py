@@ -13,10 +13,9 @@ mid-start or already being stopped):
   moved to STOPPING, so a renewal that lands during the scan wins.
 * **Stuck stops** (final state STOPPED): STOPPING rows whose previous stop
   attempt could not verify release are retried.
-* **Abandoned starts** (final state FAILED, or STOPPED if the lease of a launched
-  process expired): STARTING rows that no task looks after, because the store failed
-  while the start ended (:meth:`Orchestrator.start_abandoned`). They hold the startup
-  slot of their pools, so they are ended without waiting for a timer.
+* **Abandoned starts** (final state FAILED): STARTING rows that no task looks after,
+  because the store failed while the start ended (:meth:`Orchestrator.start_abandoned`).
+  They hold the startup slot of their pools, so no timer is waited for.
 * **Expired memory reservations** are dropped (their bytes stop counting
   against headroom); see :meth:`Reaper.expire_reservations`.
 
@@ -116,11 +115,7 @@ class Reaper:
                 decisions.append(ReapDecision(wid, lease.lease_id, ReapReason.STOP_RETRY))
                 continue
             if self._orch.start_abandoned(wid):
-                bound = lease.process is not None
-                expired = expiry_reason(lease, self._orch.now_ns()) if bound else None
-                decisions.append(
-                    ReapDecision(wid, lease.lease_id, expired or ReapReason.START_FAILED)
-                )
+                decisions.append(ReapDecision(wid, lease.lease_id, ReapReason.START_FAILED))
                 continue
             if record.state is not _S.RUNNING or lease.process is None:
                 continue
@@ -149,7 +144,7 @@ class Reaper:
             if not self._still_due(decision):
                 continue
             # Synchronous from here to begin_reap: what we read is what it acts on. Only a
-            # non-busy RUNNING or abandoned one is moved to STOPPING by this reap; anything else
+            # RUNNING, non-busy workload is moved to STOPPING by this reap; anything else
             # (released, evicted or stopped since the scan) must not be audited as expired.
             expiring = decision.reason in (
                 ReapReason.TTL_EXPIRED,
@@ -174,11 +169,9 @@ class Reaper:
         return tuple(ReapResult(d, ok) for (d, _), ok in zip(started, results, strict=True))
 
     def _transitions(self, wid: str) -> bool:
-        """Would :meth:`Orchestrator.begin_reap` move ``wid`` to STOPPING now?"""
+        """Would :meth:`Orchestrator.begin_reap` move ``wid`` from RUNNING to STOPPING now?"""
         if self._orch.is_busy(wid):
             return False
-        if self._orch.start_abandoned(wid):
-            return True
         try:
             return self._orch.ledger.entry(wid).state is _S.RUNNING
         except UnknownWorkload:

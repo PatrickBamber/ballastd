@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterator
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ from ballastd.orchestrator import (
     RecoveryBlocked,
     RecoveryOutcome,
     RecoveryReport,
+    WorkloadBusy,
     recover,
 )
 from ballastd.store import DB_FILENAME, StateStore, WorkloadRecord
@@ -178,7 +180,8 @@ async def _restart(host: OwnedHost, path: Path) -> tuple[Orchestrator, RecoveryR
 
 
 async def _release(orch: Orchestrator) -> None:
-    await orch.release(_lease(orch).lease_id, "me")
+    with suppress(WorkloadBusy):
+        await orch.release(_lease(orch).lease_id, "me")
 
 
 async def _drain(orch: Orchestrator) -> None:
@@ -299,6 +302,28 @@ def test_releases_at_the_same_time_settle_the_start_once(
     run(scenario())
 
 
+def test_a_release_that_could_not_release_says_so_and_only_the_other_is_audited(
+    store: StateStore, lock: WriteLock, caplog: pytest.LogCaptureFixture
+) -> None:
+    host = OwnedHost(UMA)
+    orch = make_orchestrator(host, store, SPECS, config=IMPATIENT)
+
+    async def scenario() -> None:
+        await _fail_start(orch, host, lock, "unrecorded")
+        lease_id = _lease(orch).lease_id
+        host.pinned = True
+        with pytest.raises(WorkloadBusy, match="still holds its charge"):
+            await orch.release(lease_id, "me")
+        _assert_held(orch)
+        assert "event=lease.release" not in caplog.text
+        host.pinned = False
+        assert (await orch.release(lease_id, "me")).state is S.FAILED
+        assert caplog.text.count("event=lease.release") == 1
+
+    with caplog.at_level("INFO", logger="ballastd.audit"):
+        run(scenario())
+
+
 def test_a_store_that_is_still_locked_keeps_the_charge(store: StateStore, lock: WriteLock) -> None:
     host = OwnedHost(UMA)
     orch = make_orchestrator(host, store, SPECS)
@@ -409,22 +434,13 @@ async def _fail_ready(orch: Orchestrator, lock: WriteLock, ttl_s: float | None) 
 
 
 @pytest.mark.parametrize("passes", [True, False])
-@pytest.mark.parametrize(
-    ("ttl_s", "reason", "state"),
-    [
-        (60.0, "ttl_expired", S.STOPPED),
-        (None, "start_failed", S.FAILED),
-    ],
-)
+@pytest.mark.parametrize("ttl_s", [60.0, None])
 def test_the_reaper_ends_a_start_whose_result_could_not_be_written(
     *,
     store: StateStore,
     lock: WriteLock,
     passes: bool,
     ttl_s: float | None,
-    reason: str,
-    state: WorkloadState,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """``passes``: readiness passed, or the process ended before it did."""
     host = OwnedHost(UMA)
@@ -445,11 +461,9 @@ def test_the_reaper_ends_a_start_whose_result_could_not_be_written(
         with pytest.raises(AdmissionTimeout, match="already starting"):
             await orch.acquire("x", "other", workload_id="x-1")
         clock.advance(3600)
-        with caplog.at_level("INFO", logger="ballastd.audit"):
-            results = await Reaper(orch).reap_once()
-        assert [(r.decision.reason.value, r.released) for r in results] == [(reason, True)]
-        assert ("event=lease.expire" in caplog.text) is (ttl_s is not None)
-        _assert_settled(orch, state)
+        await _reap(orch)
+        _assert_settled(orch)
+        assert orch.endings["w"].outcome == "failed"
         assert not host.is_alive(host.process_of("w"))
         await orch.acquire("x", "other", workload_id="x-2")
         assert _state(orch, "x-2") is S.RUNNING
@@ -475,6 +489,46 @@ def test_an_operator_stop_ends_a_start_whose_result_could_not_be_written(
         _assert_settled(orch, S.STOPPED)
         await orch.acquire("x", "other", workload_id="x")
         assert _state(orch, "x") is S.RUNNING
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("ends", ["ready", "released", "shutdown"])
+def test_a_resumed_start_tries_again_and_is_not_reaped(
+    store: StateStore, lock: WriteLock, monkeypatch: pytest.MonkeyPatch, ends: str
+) -> None:
+    """Nobody was told that it failed: its owner still relies on the lease."""
+    monkeypatch.setattr("ballastd.orchestrator.engine.RESUME_RETRY_S", 0.05, raising=False)
+    host = OwnedHost(UMA)
+    failures = 0
+
+    def ready(_wid: str, _process: ProcessIdentity) -> bool:
+        nonlocal failures
+        if failures < 2:
+            failures += 1
+            lock.take()
+        return True
+
+    orch = make_orchestrator(host, store, SPECS, readiness=ready)
+
+    async def scenario() -> None:
+        await _fail_ready(orch, lock, None)
+        assert orch.resume_start("w")
+        while failures < 2:
+            await asyncio.sleep(0.001)
+        await asyncio.sleep(0.02)
+        assert await Reaper(orch).reap_once() == ()
+        _assert_held(orch)
+        lock.drop()
+        if ends == "released":
+            await orch.release(_lease(orch).lease_id, "me")
+        elif ends == "shutdown":
+            orch.begin_shutdown()
+        await orch.drain()
+        expected = {"ready": S.RUNNING, "released": S.STOPPED, "shutdown": S.STARTING}
+        assert _state(orch) is expected[ends]
+        assert host.is_alive(host.process_of("w")) is (ends != "released")
+        assert_consistent(orch)
 
     run(scenario())
 
