@@ -18,8 +18,10 @@ from pathlib import Path
 from ballastd_coord import (
     __version__,
     filelock,
+    harness,
     host,
     jobs,
+    mcp,
     platforms,
     runner,
     settings,
@@ -36,6 +38,7 @@ from ballastd_coord.config import (
     size,
     state_directory,
 )
+from ballastd_coord.harness import Wake
 from ballastd_coord.jobs import Jobs, Record, UnknownJob
 from ballastd_coord.notify import Plan, check_webhook, words
 from ballastd_coord.registry import Job, Registry
@@ -45,10 +48,6 @@ from ballastd_coord.supervisor import Refused, Submission
 __all__ = ["exit_status", "main"]
 
 _SUBMITTED = frozenset({"submit", "jobs", "wait", "output", "cancel"})
-_SKILLS = {
-    "claude-code": ".claude/skills/bcoord/SKILL.md",
-    "codex": ".codex/skills/bcoord/SKILL.md",
-}
 
 
 def _positive(text: str) -> float:
@@ -144,13 +143,15 @@ def _job_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser])
         "--wake",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="send a message to the thread when the job ends (default: jobs.wake)",
+        help="run the wake command of jobs.harness when the job ends (default: jobs.wake). If "
+        "there is none, the job starts all the same: ask with `bcoord wait`",
     )
     submit.add_argument("--notify", metavar="COMMAND", help="run this when the job ends")
     submit.add_argument("--webhook", metavar="URL", help="POST to this when the job ends")
     submit.add_argument("--json", action="store_true", dest="as_json")
     listed = commands.add_parser("jobs", help="the submitted jobs, also those that ended")
     listed.add_argument("--mine", action="store_true", help="only those of this thread")
+    listed.add_argument("--thread", type=_claim, metavar="ID", help="only those of thread ID")
     listed.add_argument("--json", action="store_true", dest="as_json")
     wait = commands.add_parser(
         "wait",
@@ -166,6 +167,9 @@ def _job_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser])
     cancel = commands.add_parser("cancel", help="end a submitted job; does not wait for it")
     cancel.add_argument("job", metavar="ID")
     cancel.add_argument("--force", action="store_true", help="also if another thread submitted it")
+    cancel.add_argument(
+        "--thread", type=_claim, metavar="ID", help="your thread, if no variable says it"
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -191,10 +195,21 @@ def _parser() -> argparse.ArgumentParser:
     enable = commands.add_parser("enable", help="turn it on: write the configuration")
     enable.add_argument(
         "--skill",
-        choices=sorted(_SKILLS),
+        choices=sorted(harness.SKILLS),
         action="append",
         default=[],
         help="also tell this agent about it",
+    )
+    commands.add_parser("skill", help="print the instructions for an agent, for any harness")
+    serve = commands.add_parser(
+        "mcp",
+        help="serve the submitted jobs to an agent over MCP (stdio, no port)",
+        description="Without --allow-submit it can only look at jobs, wait and cancel.",
+    )
+    serve.add_argument(
+        "--allow-submit",
+        action="store_true",
+        help="also let the agent start commands, without a shell and with your rights",
     )
     change = commands.add_parser("config", help="show or change a setting")
     deeds = change.add_subparsers(dest="deed", required=True, metavar="get|set|reset")
@@ -220,7 +235,7 @@ def _enable(skills: Sequence[str]) -> int:
             print(f"on: {path}")
     text = files("ballastd_coord").joinpath("SKILL.md").read_bytes()
     for name in skills:
-        target = Path.home() / _SKILLS[name]
+        target = Path.home() / harness.SKILLS[name]
         if target.is_symlink() or (target.exists() and target.read_bytes() != text):
             print(f"left alone, as it was changed: {target}")
             continue
@@ -243,7 +258,7 @@ def _disable() -> int:
         else:
             print("it was off")
     text = files("ballastd_coord").joinpath("SKILL.md").read_bytes()
-    for relative in _SKILLS.values():
+    for relative in harness.SKILLS.values():
         target = Path.home() / relative
         if not target.is_file():
             continue
@@ -254,6 +269,13 @@ def _disable() -> int:
         if not any(target.parent.iterdir()):
             target.parent.rmdir()
         print(f"removed: {target}")
+    return 0
+
+
+def _skill() -> int:
+    sys.stdout.flush()
+    sys.stdout.buffer.write(files("ballastd_coord").joinpath("SKILL.md").read_bytes())
+    sys.stdout.buffer.flush()
     return 0
 
 
@@ -285,6 +307,8 @@ def _change(key: str, typed: str | None) -> int:
         if changed != text:
             settings.write(config_path(), changed)
     print(f"{key} = {value}")
+    if key == "jobs.harness" and (problem := harness.resolve(load().jobs).problem):
+        runner.say(f"{problem}; until that changes, nobody is woken")
     return 0
 
 
@@ -365,19 +389,22 @@ def _run(
     return runner.execute(request, config, registry)
 
 
-def _plan(arguments: argparse.Namespace, config: Config, thread: str) -> Plan:
+def _wake(arguments: argparse.Namespace, config: Config, thread: str) -> Wake:
+    """How the thread is woken, if that was asked for. That it cannot be is no reason to fail."""
+    wanted = config.jobs.wake if arguments.wake is None else arguments.wake
+    return harness.resolve(config.jobs).waker.wake(thread) if wanted else Wake()
+
+
+def _plan(arguments: argparse.Namespace, config: Config, wake: Wake) -> Plan:
     """Whom to tell when the job ends. Everything that is wrong with it is said now."""
     limits = config.jobs
-    wake = limits.wake if arguments.wake is None else arguments.wake
-    if arguments.wake and not thread:
-        raise ConfigError("--wake needs a thread: use --thread, or set it in jobs.thread_env")
     given = arguments.notify is not None
     command = words(arguments.notify if given else limits.notify, "--notify")
     webhook = limits.webhook if arguments.webhook is None else arguments.webhook
     if webhook:
         check_webhook(webhook, remote=limits.webhook_remote)
     return Plan(
-        wake=words(limits.wake_command, "jobs.wake_command") if wake and thread else (),
+        wake=wake.argv,
         command=command,
         webhook=webhook,
         webhook_remote=limits.webhook_remote,
@@ -416,6 +443,7 @@ def _submit(
         runner.say(f"command not found: {command[0]}")
         return runner.NOT_FOUND
     thread = runner.thread_of(arguments.thread, config)
+    wake = _wake(arguments, config, thread)
     asked = Submission(
         command=tuple(command),
         options=_options(arguments, thread),
@@ -426,9 +454,10 @@ def _submit(
             memory_bytes=arguments.mem,
             thread=thread,
             run_id=arguments.run_id or "",
+            wake=bool(wake.argv),
         ),
         key=arguments.key or "",
-        plan=_plan(arguments, config, thread),
+        plan=_plan(arguments, config, wake),
     )
     try:
         record, known = supervisor.submit(asked, config, registry)
@@ -437,8 +466,14 @@ def _submit(
         return 2
     if known:
         runner.say(f"this key has a job already ({record.state}); nothing was started")
+    problem = ""
+    if record.wake is False:
+        problem = wake.problem or ("the job was submitted without it" if wake.argv else "")
+    if problem:
+        runner.say(f"nobody is woken when it ends ({problem}): use `bcoord wait {record.id}`")
     if arguments.as_json:
-        print(json.dumps({**record.shown(), "existing": known}, indent=2))
+        shown = {**record.shown(), "existing": known, "wake_problem": problem}
+        print(json.dumps(shown, indent=2))
     else:
         print(record.id)
     return 0
@@ -462,8 +497,8 @@ def _jobs(arguments: argparse.Namespace, config: Config, registry: Registry) -> 
     with registry.locked():
         found = store.expire(store.all(), limits.keep_s, limits.keep_finished)
         running = registry.jobs()
-    if arguments.mine:
-        mine = runner.thread_of(None, config)
+    if arguments.mine or arguments.thread:
+        mine = runner.thread_of(arguments.thread, config)
         if not mine:
             raise ConfigError("this is no thread that jobs.thread_env knows")
         found = [each for each in found if each.thread == mine]
@@ -536,7 +571,7 @@ def _cancel(arguments: argparse.Namespace, config: Config, registry: Registry) -
         if record.finished:
             print(_line(record, ""))
             return 0
-        mine = runner.thread_of(None, config)
+        mine = runner.thread_of(arguments.thread, config)
         if record.thread and mine != record.thread and not arguments.force:
             runner.say("another thread submitted this job; use --force to end it all the same")
             return 2
@@ -585,6 +620,8 @@ def _main(argv: Sequence[str] | None) -> int:
         "disable": _disable,
         "config": lambda: _config(arguments),
         "checkpoint": lambda: runner.checkpoint(registry),
+        "skill": _skill,
+        "mcp": lambda: mcp.serve(allow_submit=arguments.allow_submit),
         "status": lambda: (
             _one(arguments.job, load(), registry, as_json=arguments.as_json)
             if arguments.job

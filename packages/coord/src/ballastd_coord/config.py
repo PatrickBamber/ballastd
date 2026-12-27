@@ -80,11 +80,15 @@ wait_s = 60
 grace_s = 10
 # Whether what the command started and left running in its process group is ended with the job.
 end_leftovers = true
+# The program that runs your agent. "command": the two settings below say all about it.
+# "t3-code": a preset for T3 Code. "none": nobody is woken; ask with `bcoord wait`.
+harness = "command"
 # The variables that say for which agent thread a job runs. The first that is set counts.
-thread_env = "T3CODE_THREAD_ID"
-# Whether the end of a job wakes that thread, and the command for it.
+thread_env = "BALLAST_OWNER_THREAD"
+# Whether the end of a job wakes that thread, and the command for it (no shell), for example
+# "my-agent send {thread} {message}". {id} is the job. Empty: nobody is woken.
 wake = false
-wake_command = "t3 thread send {thread} {message}"
+wake_command = ""
 # A command and a webhook that are told about the end of every job. Empty: none.
 notify = ""
 webhook = ""
@@ -114,9 +118,10 @@ class JobSettings:
     wait_s: float = 60.0
     grace_s: float = 10.0
     end_leftovers: bool = True
-    thread_env: tuple[str, ...] = ("T3CODE_THREAD_ID",)
+    harness: str = "command"
+    thread_env: tuple[str, ...] = ("BALLAST_OWNER_THREAD",)
     wake: bool = False
-    wake_command: str = "t3 thread send {thread} {message}"
+    wake_command: str = ""
     notify: str = ""
     webhook: str = ""
     webhook_remote: bool = False
@@ -205,6 +210,7 @@ _JOBS: Final[Mapping[str, tuple[str, float, float]]] = {
     "wait_s": ("number", 0, 86_400),
     "grace_s": ("number", 0.1, 3600),
     "end_leftovers": ("true or false", 0, 0),
+    "harness": ("text", 1, 64),
     "thread_env": ("text", 0, 1000),
     "wake": ("true or false", 0, 0),
     "wake_command": ("text", 0, 1000),
@@ -258,6 +264,8 @@ def _jobs(data: Mapping[str, object]) -> JobSettings:
         places.get(name, name): _checked(name, value)
         for name, value in _table(data, "jobs", frozenset(_JOBS)).items()
     }
+    if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", str(found.get("harness", "none"))) is None:
+        raise ConfigError("[jobs] harness has to be a name, such as command, none or t3-code")
     if "thread_env" in found:
         names = tuple(each.strip() for each in str(found["thread_env"]).split(",") if each.strip())
         if any(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", each) is None for each in names):
