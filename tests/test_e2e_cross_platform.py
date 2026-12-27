@@ -20,7 +20,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -31,12 +31,14 @@ from urllib.request import Request, urlopen
 import pytest
 from pydantic import ValidationError
 
+import ballastd
 from ballastd import hostos
 from ballastd.client import BallastClient, DaemonUnreachable
 from ballastd.config import load_config
 from ballastd.drivers.demo import DemoDriver, demo_cgroup
 from ballastd.errors import ConfigError
 from ballastd.lease import ProcessIdentity
+from ballastd.mcp.session import EOF_GRACE_S
 from ballastd.probes.windows_jobs import WindowsJobProbe
 from ballastd.strict import MAX_BYTES
 from ballastd.win32 import Kernel32
@@ -233,6 +235,7 @@ class CrossPlatformDaemon:
     port: int = 0
     proc: subprocess.Popen[bytes] | None = None
     starts: int = 0
+    listen: int = 0
 
     @property
     def url(self) -> str:
@@ -266,7 +269,7 @@ class CrossPlatformDaemon:
                 "--host",
                 "127.0.0.1",
                 "--port",
-                "0",
+                str(self.listen),
                 "--log-level",
                 "info",
             ],
@@ -922,7 +925,7 @@ def _stress_cli_worker(url: str, idx: int, log: StressLog) -> None:
             log.done["cli"] += 1
 
 
-@pytest.mark.parametrize("stop", ["eof", "terminate"] + ([] if ON_WINDOWS else ["interrupt"]))
+@pytest.mark.parametrize("stop", ["eof", "terminate"] + (["tree"] if ON_WINDOWS else ["interrupt"]))
 def test_stdio_disconnect(auth_fake_daemon: CrossPlatformDaemon, stop: str) -> None:
     client = auth_fake_daemon.client(MUTATE_TOKEN)
     args = {"owner": "same", "size": "1MiB", "ttl_s": 300}
@@ -972,10 +975,11 @@ def test_stdio_disconnect(auth_fake_daemon: CrossPlatformDaemon, stop: str) -> N
                 assert reply == {"reservation_id": rid, "released": True, "status": "released"}
                 assert call("release_reservation", release)["isError"]
             assert len(client.call("GET", "/reservations")) == 2
-            began = time.monotonic()
             if stop == "eof":
                 assert proc.stdin
                 proc.stdin.close()
+            elif stop == "tree":
+                _kill_tree(proc)
             elif stop == "interrupt":
                 proc.send_signal(signal.SIGINT)
             else:
@@ -988,13 +992,195 @@ def test_stdio_disconnect(auth_fake_daemon: CrossPlatformDaemon, stop: str) -> N
                 5,
                 "session release",
             )
-            assert time.monotonic() - began < 10
         finally:
             if proc.poll() is None:
                 proc.kill()
     assert made["reservation"].get("attribution_problem") is None
     assert made["waited"] is False
     assert made["wait_ms"] == 0
+
+
+@pytest.mark.parametrize(
+    "stop", ["terminate", "eof", "complete", *(["tree"] if ON_WINDOWS else [])]
+)
+def test_stdio_during_eviction(tmp_path: Path, stop: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fake workload ignores a graceful stop until the daemon escalates."""
+    cfg = _write_daemon_config(
+        tmp_path,
+        driver="fake",
+        workloads=[{"name": "large", "charge": "40GiB", "argv": [sys.executable, "-V"]}],
+    )
+    daemon = CrossPlatformDaemon(tmp_path, cfg, driver="fake")
+    code = (
+        "from ballastd.drivers.fake import FakeDriver;"
+        "FakeDriver.request_stop = lambda self, process: None;"
+        "from ballastd.cli import main; main()"
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.modules[__name__], "BALLAST_CMD", [sys.executable, "-c", code])
+        daemon.start()
+    try:
+        client = daemon.client()
+        client.call("POST", "/leases", {"workload": "large", "owner": "same"})
+        other = client.call("POST", "/reservations", {"size": "1MiB", "owner": "same"})[
+            "reservation"
+        ]
+        with subprocess.Popen(
+            [*BALLAST_CMD, "mcp", "--url", daemon.url],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            env=_clean_env(),
+        ) as proc:
+            try:
+                assert proc.stdin
+                args: dict[str, Any] = {"owner": "same", "size": "30GiB"}
+                if stop == "eof":
+                    args["wait_s"] = 20
+                msg = {
+                    "jsonrpc": "2.0",
+                    "method": "tools/call",
+                    "id": 1,
+                    "params": {"name": "reserve_memory", "arguments": args},
+                }
+                proc.stdin.write(json.dumps(msg) + "\n")
+                proc.stdin.flush()
+                _wait_for(lambda: bool(client.call("GET", "/status")["stopping"]), 10)
+                if stop == "terminate":
+                    proc.terminate()
+                elif stop == "tree":
+                    _kill_tree(proc)
+                else:
+                    if stop == "complete":
+                        assert proc.stdout
+                        made = json.loads(proc.stdout.readline())["result"]["structuredContent"]
+                        assert made["evicted"]
+                        assert made["waited"] is True
+                        assert made["wait_ms"] >= 1000
+                    proc.stdin.close()
+                proc.wait(timeout=6)
+                _wait_for(lambda: not client.call("GET", "/status")["stopping"], 8)
+                _wait_for(
+                    lambda: (
+                        [r["reservation_id"] for r in client.call("GET", "/reservations")]
+                        == [other["reservation_id"]]
+                    ),
+                    5,
+                )
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    finally:
+        daemon.stop()
+
+
+def _kill_tree(proc: subprocess.Popen[str]) -> None:
+    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], check=True, timeout=5)
+
+
+@contextmanager
+def _stdio_proxy(
+    url: str, *command: str, env: dict[str, str] | None = None
+) -> Iterator[subprocess.Popen[str]]:
+    with subprocess.Popen(
+        [*(command or BALLAST_CMD), "mcp", "--url", url],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env=_clean_env(env),
+    ) as proc:
+        try:
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def _send_tool(proc: subprocess.Popen[str], name: str, arguments: dict[str, Any]) -> None:
+    assert proc.stdin
+    params = {"name": name, "arguments": arguments}
+    message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+    proc.stdin.write(json.dumps(message) + "\n")
+    proc.stdin.flush()
+
+
+def _reserve_over_stdio(proc: subprocess.Popen[str]) -> str:
+    _send_tool(proc, "reserve_memory", {"owner": "same", "size": "1MiB"})
+    assert proc.stdout
+    result = json.loads(proc.stdout.readline())["result"]
+    assert not result["isError"], result
+    return str(result["structuredContent"]["reservation"]["reservation_id"])
+
+
+def _reserved(client: BallastClient) -> set[str]:
+    return {r["reservation_id"] for r in client.call("GET", "/reservations")}
+
+
+def test_stdio_proxy_that_dies_leaves_another_proxy_alone(
+    fake_daemon: CrossPlatformDaemon,
+) -> None:
+    client = fake_daemon.client()
+    with _stdio_proxy(fake_daemon.url) as first, _stdio_proxy(fake_daemon.url) as second:
+        mine, other = _reserve_over_stdio(first), _reserve_over_stdio(second)
+        assert _reserved(client) == {mine, other}
+        first.kill()
+        _wait_for(lambda: _reserved(client) == {other}, 5)
+        assert second.stdin
+        second.stdin.close()
+        _wait_for(lambda: not _reserved(client), 5)
+
+
+def test_stdio_proxy_tracks_again_after_a_restart_of_the_daemon(tmp_path: Path) -> None:
+    cfg = _write_daemon_config(tmp_path, driver="fake", workloads=[])
+    daemon = CrossPlatformDaemon(tmp_path, cfg, driver="fake", listen=free_port())
+    daemon.start()
+    try:
+        with _stdio_proxy(daemon.url) as proxy:
+            before = _reserve_over_stdio(proxy)
+            daemon.crash()
+            daemon.start()
+            client = daemon.client()
+            after = _reserve_over_stdio(proxy)
+            assert _reserved(client) == {before, after}
+            proxy.kill()
+            _wait_for(lambda: _reserved(client) == {before}, 5)
+    finally:
+        daemon.stop()
+
+
+def test_stdio_proxy_ends_after_eof_though_the_daemon_never_answers() -> None:
+    """The proxy asks a server that accepts and then says nothing."""
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        url = f"http://127.0.0.1:{silent.getsockname()[1]}"
+        with _stdio_proxy(url) as proxy:
+            _send_tool(proxy, "get_status", {})
+            conn, _ = silent.accept()
+            with conn:
+                assert proxy.stdin
+                proxy.stdin.close()
+                assert proxy.wait(timeout=EOF_GRACE_S + 10) == 0
+
+
+def test_stdio_cleanup_of_a_user_installation(
+    fake_daemon: CrossPlatformDaemon, tmp_path: Path
+) -> None:
+    """``ballastd`` is importable from the user's site directory only."""
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    env = {"PYTHONUSERBASE": str(tmp_path / "user")}
+    ask = [python, "-m", "site", "--user-site"]
+    found = subprocess.run(
+        ask, env=_clean_env(env), text=True, capture_output=True, timeout=30, check=False
+    )
+    site_dir = Path(found.stdout.strip())
+    site_dir.mkdir(parents=True)
+    installed = {str(Path(module.__file__ or "").parents[1]) for module in (ballastd, pytest)}
+    (site_dir / "ballastd-test.pth").write_text("\n".join(sorted(installed)), encoding="utf-8")
+    client = fake_daemon.client()
+    with _stdio_proxy(fake_daemon.url, python, "-m", "ballastd", env=env) as proxy:
+        made = _reserve_over_stdio(proxy)
+        assert _reserved(client) == {made}
+        proxy.kill()
+        _wait_for(lambda: not _reserved(client), 5)
 
 
 def test_concurrent_client_stress_api_cli_mcp(fake_daemon: CrossPlatformDaemon) -> None:

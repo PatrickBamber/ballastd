@@ -26,7 +26,8 @@ async def run_stdio(
 
     Each message is handled in its own task, so a long ``acquire_lease`` never
     blocks ``ping`` or ``get_status``; replies are written whole, one per line,
-    under a lock. On EOF every in-flight request finishes before returning.
+    under a lock. On EOF ``server.on_eof`` is called, then every in-flight request
+    finishes before returning; ``ballast mcp`` limits that time (``Session.end``).
     """
     reader = stdin or sys.stdin
     writer = stdout or sys.stdout
@@ -60,6 +61,8 @@ async def run_stdio(
         task = asyncio.create_task(answer(line))
         pending.add(task)
         task.add_done_callback(pending.discard)
+    if server.on_eof is not None:
+        server.on_eof()
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
 

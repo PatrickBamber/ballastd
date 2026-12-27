@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from functools import partial
 from typing import Any
 
@@ -34,6 +35,17 @@ from ballastd.mcp.session import Session
 from ballastd.ownership import OwnershipChange
 
 __all__ = ["LocalBackend", "RemoteBackend"]
+
+
+@contextmanager
+def _tool_failures() -> Iterator[None]:
+    """What the client raises, as the error of a tool."""
+    try:
+        yield
+    except ApiError as exc:
+        raise ToolFailure(exc.code, exc.message, exc.details or None) from exc
+    except DaemonUnreachable as exc:
+        raise ToolFailure("daemon_unreachable", str(exc)) from exc
 
 
 class LocalBackend:
@@ -128,14 +140,10 @@ class RemoteBackend:
     async def _raw(
         self, method: str, path: str, body: object = None, *, timeout: float | None = None
     ) -> Any:
-        try:
+        with _tool_failures():
             return await asyncio.to_thread(
                 partial(self._client.call, method, path, body, timeout=timeout)
             )
-        except ApiError as exc:
-            raise ToolFailure(exc.code, exc.message, exc.details or None) from exc
-        except DaemonUnreachable as exc:
-            raise ToolFailure("daemon_unreachable", str(exc)) from exc
 
     async def _call(
         self, method: str, path: str, body: object = None, *, timeout: float | None = None
@@ -188,33 +196,42 @@ class RemoteBackend:
         body = request.model_dump(mode="json", exclude_none=True)
         if self._environ is not None:
             given = body.pop("identity", None)
-            try:
+            with _tool_failures():
                 found = await asyncio.to_thread(
                     find_identity, self._client, self._environ, given or {}
                 )
-            except ApiError as exc:
-                raise ToolFailure(exc.code, exc.message, exc.details or None) from exc
-            except DaemonUnreachable as exc:
-                raise ToolFailure("daemon_unreachable", str(exc)) from exc
             if found.identity is not None:
                 body["identity"] = found.identity.model_dump(mode="json", exclude_none=True)
         if self.session is not None:
-            self.session.start()
-        result = await self._call("POST", "/reservations", body, timeout=timeout)
-        if self.session is not None:
-            view = result.get("reservation")
-            if not isinstance(view, dict) or view.get("owner") != request.owner:
-                raise ToolFailure("bad_response", "daemon returned an unexpected reservation")
+            made = await self._reserve_in(self.session, body, timeout)
+            if made is not None:
+                return made
+        return await self._call("POST", "/reservations", body, timeout=timeout)
+
+    async def _reserve_in(
+        self, session: Session, body: JsonObject, timeout: float | None
+    ) -> JsonObject | None:
+        """``None`` if this daemon keeps no session for this proxy.
+
+        ``session_closed`` is said before anything is admitted, for example by a daemon that
+        was started again, so this one answer is safe to repeat with a new session."""
+        stale: str | None = None
+        while True:
+            with _tool_failures():
+                key = await session.start(stale)
+            if key is None:
+                return None
             try:
-                held = ReservationReleaseArgs(
-                    reservation_id=view.get("reservation_id", ""), owner=request.owner
+                return await self._call(
+                    "POST",
+                    "/mcp/reservations",
+                    {"session": key, "request": body},
+                    timeout=timeout,
                 )
-            except ValueError as exc:
-                raise ToolFailure(
-                    "bad_response", "daemon returned an invalid reservation id"
-                ) from exc
-            self.session.record(held.reservation_id, held.owner)
-        return result
+            except ToolFailure as exc:
+                if exc.code != "session_closed" or stale is not None:
+                    raise
+                stale = key
 
     async def renew_reservation(self, request: ReservationRenewArgs) -> JsonObject:
         body = request.model_dump(exclude_none=True, exclude={"reservation_id"})
@@ -223,10 +240,7 @@ class RemoteBackend:
 
     async def release_reservation(self, request: ReservationReleaseArgs) -> JsonObject:
         path = f"/reservations/{quote_segment(request.reservation_id)}"
-        result = await self._call("DELETE", path, {"owner": request.owner})
-        if self.session is not None:
-            self.session.record(request.reservation_id, None)
-        return result
+        return await self._call("DELETE", path, {"owner": request.owner})
 
     async def drain(self, request: DrainRequest) -> JsonObject:
         return await self._call("POST", "/drain", request.model_dump())

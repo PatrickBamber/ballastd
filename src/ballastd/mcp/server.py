@@ -479,6 +479,7 @@ def _validation_details(exc: ValidationError) -> list[JsonObject]:
 
 class McpServer:
     def __init__(self, backend: Backend, *, tools: tuple[Tool, ...] = TOOLS) -> None:
+        self.on_eof: Callable[[], None] | None = None
         self._backend = backend
         self._tools: Mapping[str, Tool] = {t.name: t for t in tools}
         self._descriptions: list[JsonObject] | None = None

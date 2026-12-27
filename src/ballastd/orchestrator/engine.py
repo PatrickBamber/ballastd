@@ -269,6 +269,7 @@ class ReserveResult:
     """The eviction plan that was executed, if any."""
     evicted: tuple[str, ...] = ()
     queue_wait_ns: int = 0
+    """From the first wait for room or the begin of its own eviction; 0 without either."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -460,6 +461,11 @@ class ReservationNotes:
     pid_groups: dict[str, str | None] = field(default_factory=dict)
     refused: dict[str, str] = field(default_factory=dict)
     """Why the cgroup or process that its holder named was not accepted."""
+
+
+def _since(began_ns: int | None) -> int:
+    """Elapsed time, unaffected by changes of the wall clock."""
+    return 0 if began_ns is None else time.perf_counter_ns() - began_ns
 
 
 class Orchestrator:
@@ -1444,7 +1450,7 @@ class Orchestrator:
         began = loop.time()
         deadline = began + max(self.config.admission_timeout_s, wait_s)
 
-        queue_wait_ns = 0
+        waiting_since: int | None = None
 
         def build() -> Reservation:
             return Reservation.create(
@@ -1467,23 +1473,23 @@ class Orchestrator:
             is_turn = self._queue.is_turn(rid)
             reservation = self._try_reserve_memory(build, claim) if is_turn else None
             if reservation is not None:
-                return ReserveResult(reservation, None, queue_wait_ns=queue_wait_ns)
+                return ReserveResult(reservation, None, queue_wait_ns=_since(waiting_since))
             candidates = self._victim_candidates()
             plan = plan_reservation(
                 self._ledger, pool, nbytes, candidates if evict else (), reservation_id=rid
             )
             if is_turn and plan.feasible and plan.needs_eviction:
                 self._queue.leave(rid)
+                waiting_since = waiting_since or time.perf_counter_ns()
                 result = await self._evict_then_reserve_memory(rid, plan, build, claim)
-                return replace(result, queue_wait_ns=queue_wait_ns)
+                return replace(result, queue_wait_ns=_since(waiting_since))
             short = not plan.reasons and not plan.feasible and not self._relief_pending(rid, plan)
             if short or not is_turn:
                 if (left := began + wait_s - loop.time()) > 0:
-                    before = self.now_ns()
+                    waiting_since = waiting_since or time.perf_counter_ns()
                     await self._wait_for_room(
                         rid, lambda: self._could_reserve(rid, pool, nbytes, evict), left
                     )
-                    queue_wait_ns += self.now_ns() - before
                     continue
                 if not short:
                     raise self._queued_behind(rid)
@@ -1504,6 +1510,7 @@ class Orchestrator:
                 raise InsufficientMemory(rid, plan, detail=detail, shortage=shortage)
             if loop.time() >= deadline:
                 raise AdmissionTimeout(f"{rid}: reservation still blocked: {plan.describe()}")
+            waiting_since = waiting_since or time.perf_counter_ns()
             await self._wait_change(self.config.poll_interval_s)
 
     def _admissible(self, pool: str) -> int | None:

@@ -157,6 +157,10 @@ All must pass with zero warnings before committing. Verification runbook:
   environment (`RemoteBackend(environ=None)`). Of a command only `program_name` is sent, never a path or an argument. Clients ask
   `GET /ownership` first and send no `identity` to a daemon without it.
 - A refused target leaves the reservation held in full, with the reason (`Orchestrator.attribution_problem`).
+- A stdio proxy (`ballast mcp`) holds `POST /mcp/session` open; when that connection closes, `_StdioSession` releases what was admitted
+  through it, never by owner, and nothing while the daemon itself shuts down. Admission and its record are one synchronous step. Both
+  routes need `mutate` and a loopback peer or the Unix socket, and are on no link. The key of a session is never logged or on a command
+  line. Only `session_closed`, said before any admission, is repeated with a new session.
 - `bcoord` never stores the arguments, environment, hooks or webhook address of a submitted job, and never starts a job again. Whoever ends one
   spares `bcoord run` and `ballast reserve` around the command (`jobs.targets`), so the memory is given back.
 - `bcoord` assumes no harness: an unknown or unusable `jobs.harness` or wake command means polling, never a failed job; `bcoord mcp`
@@ -433,7 +437,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /host/live` · `GET /flight-recorder` · `GET /environments` · `GET /fleet/suggestions` · `GET /fleet/queue` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
 `POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` · `POST /links/targets/{fingerprint}/share-back` · `DELETE /links/machines/{fingerprint}` ·
 `POST /links/preferences` · `POST /links/introductions` · `POST /links/proposals/{id}/approve`, `/refuse` ·
-`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET|POST /ownership` · `GET|POST /optimise/settings` · `GET|POST /settings/advanced` · `POST /bench` · `POST /tune/plan` · `POST /tune/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
+`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET|POST /ownership` · `GET|POST /optimise/settings` · `GET|POST /settings/advanced` · `POST /bench` · `POST /tune/plan` · `POST /tune/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp` · `POST /mcp/session` · `POST /mcp/reservations`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools

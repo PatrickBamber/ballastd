@@ -3149,6 +3149,7 @@ def mcp(
     if transport == "stdio":
         with stdio_session(client) as session:
             backend.session = session
+            server.on_eof = session.end
             asyncio.run(run_stdio(server))
         return
 
