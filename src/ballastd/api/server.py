@@ -86,6 +86,7 @@ from ballastd.api.schemas import (
     ReserveRequest,
     ReserveResponse,
     StdioReserveRequest,
+    StdioSessionRequest,
     StopRequest,
     TuneApplyRequest,
     TunePlanRequest,
@@ -126,6 +127,7 @@ from ballastd.errors import (
     UnknownReservation,
     UnknownWorkload,
 )
+from ballastd.hostos import local_boot_id
 from ballastd.links import Links
 from ballastd.mcp.server import (
     FORBIDDEN,
@@ -174,6 +176,7 @@ _CONNECTED_S = 0.5
 
 _DRAIN_ALL = DrainBody()
 _NO_ARGUMENTS = NoArguments()
+_RELEASE_AGAIN_S = (0.5, 1.0, 2.0, 4.0, 0.0)
 _NEWEST_RUN = TunePlanRequest()
 
 _STATUS: tuple[tuple[type[BallastError], int], ...] = (
@@ -266,6 +269,12 @@ async def _while_connected(
         task.cancel()
 
 
+def _require_running(request: Request) -> None:
+    """Said before a session is looked up, as a closing daemon has none."""
+    if _service(request).runtime.orchestrator.closing:
+        raise ShuttingDown("the daemon is shutting down; no new reservations are admitted")
+
+
 class _StdioSession(Response):
     """An open response that stands for one ``ballast mcp`` stdio proxy.
 
@@ -287,14 +296,27 @@ class _StdioSession(Response):
     def closing(self) -> bool:
         return self.service.runtime.orchestrator.closing
 
-    def _release(self, rid: str, owner: str, created: int) -> None:
+    def _release(self, rid: str, owner: str, created: int) -> bool:
+        """Whether nothing is left to do for ``rid``."""
         orch = self.service.runtime.orchestrator
         try:
             current = orch.store.get_reservation(rid)
             if current is not None and current.created_at_ns == created:
                 orch.release_reservation(rid, owner)
-        except BallastError:
-            log.warning("stdio reservation cleanup failed")
+        except BallastError as exc:
+            log.warning("cannot release %s of an ended stdio session: %s", rid, exc.code)
+            return False
+        return True
+
+    async def _release_all(self) -> None:
+        """A store that fails for a moment gets a few more attempts; then the TTL applies."""
+        for wait_s in _RELEASE_AGAIN_S:
+            self.held = {rid: of for rid, of in self.held.items() if not self._release(rid, *of)}
+            if not self.held:
+                return
+            await asyncio.sleep(wait_s)
+            if self.closing:
+                return
 
     async def reserve(self, body: ReserveRequest) -> ReserveResponse:
         """Admission and its record are one synchronous step, so none falls in between."""
@@ -329,8 +351,7 @@ class _StdioSession(Response):
         finally:
             self.sessions.pop(self.key, None)
             if not self.closing:
-                for rid, (owner, created) in self.held.items():
-                    self._release(rid, owner, created)
+                await self._release_all()
 
 
 def _json(model: BaseModel | tuple[BaseModel, ...], status: int = 200) -> JSONResponse:
@@ -819,13 +840,19 @@ def _install_routes(app: FastAPI, service: BallastService, auth: AuthConfig) -> 
     sessions: dict[str, _StdioSession] = {}
 
     @app.post("/mcp/session")
-    async def stdio_session(body: NoArguments, _: Mutate, __: Local, request: Request) -> Response:
+    async def stdio_session(
+        body: StdioSessionRequest, _: Mutate, __: Local, request: Request
+    ) -> Response:
+        _require_running(request)
+        if body.boot_id != await asyncio.to_thread(local_boot_id):
+            raise ApiError(403, "loopback_only", "this stdio proxy runs on another computer")
         return _StdioSession(_service(request), sessions)
 
     @app.post("/mcp/reservations")
     async def stdio_reserve(
         body: StdioReserveRequest, _: Mutate, __: Local, request: Request
     ) -> JSONResponse:
+        _require_running(request)
         session = sessions.get(body.session)
         if session is None:
             raise ApiError(409, "session_closed", "stdio reservation session is closed")

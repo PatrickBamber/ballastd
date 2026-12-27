@@ -85,10 +85,10 @@ The proxy holds an authenticated connection to the daemon. When it closes, the d
 releases that session's reservations, including any admitted during disconnect.
 This also works if the proxy is killed. It does not end with the daemon: after a daemon
 restart, reservations made before it stay until they are released or their TTL passes, and
-new ones get a new session. With a daemon on another computer or an older one, the proxy
-says on stderr that only the TTL applies. A tunnel or intermediary on this computer that
-closes idle connections can end the session early. After stdin ends, calls still running
-get up to 10 seconds; then the proxy exits.
+new ones get a new session. If cleanup fails, the TTL applies too. Use `ballast reserve` for a job
+that outlives the agent's session. With a daemon on another computer or an older one, the proxy
+says on stderr that only the TTL applies, also through an SSH tunnel. After stdin ends, calls still running
+get up to 10 seconds; then the proxy says so on stderr and exits with code 1.
 
 ### Over the shell (`ballast reserve` or `bcoord run`)
 

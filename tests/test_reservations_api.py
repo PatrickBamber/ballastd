@@ -13,6 +13,7 @@ from ballastd.api.runtime import ServerSettings
 from ballastd.api.schemas import ReserveRequest
 from ballastd.api.server import _StdioSession, create_app
 from ballastd.config import DaemonConfig
+from ballastd.errors import StateStoreUnavailable
 from ballastd.link_scope import message, operation
 from ballastd.mcp.backends import RemoteBackend
 from ballastd.orchestrator import AdmissionTimeout, InsufficientMemory
@@ -98,11 +99,18 @@ def _open_sessions(
     """Each has a connection of its own; ``gone`` of its client ends it."""
     keys = [f"{n:032x}" for n in range(1, count + 1)]
     left = iter(keys)
+    monkeypatch.setattr("ballastd.api.server.local_boot_id", lambda: "here")
     monkeypatch.setattr("ballastd.api.server.secrets.token_hex", lambda _n: next(left))
     opened = []
     for key in keys:
         proxy = AsgiClient(c.app)
-        opened.append((key, proxy, asyncio.create_task(proxy.request("POST", "/mcp/session", {}))))
+        opened.append(
+            (
+                key,
+                proxy,
+                asyncio.create_task(proxy.request("POST", "/mcp/session", {"boot_id": "here"})),
+            )
+        )
     return opened
 
 
@@ -165,6 +173,12 @@ def test_stdio_reservations_outlive_a_shutdown_of_the_daemon(
         runtime = c.app.state.runtime
         runtime.begin_shutdown()
         await asyncio.wait_for(opened, 5)
+        for path, body in (
+            ("/mcp/session", {"boot_id": "here"}),
+            ("/mcp/reservations", {"session": key, "request": {"owner": "bench", "bytes": 1}}),
+        ):
+            refused = await c.request("POST", path, body)
+            assert refused.data["error"]["code"] == "shutting_down"
         stored = runtime.orchestrator.store.list_reservations()
         assert [r.reservation_id for r in stored] == [made]
 
@@ -179,7 +193,7 @@ def test_stdio_routes_are_only_for_this_computer(
 
     async def scenario(c: AsgiClient) -> None:
         c.peer = peer
-        for path, body in (("/mcp/session", {}), ("/mcp/reservations", reserve)):
+        for path, body in (("/mcp/session", {"boot_id": "x"}), ("/mcp/reservations", reserve)):
             refused = await c.request("POST", path, body, token=MUTATE)
             assert refused.status == 403
             assert refused.data["error"]["code"] == "loopback_only"
@@ -194,6 +208,45 @@ def test_stdio_routes_are_only_for_this_computer(
         assert gone.data["error"]["code"] == "session_closed"
 
     run_app(tmp_path, scenario, auth=AuthConfig.from_tokens(read=[READ], mutate=[MUTATE]))
+
+
+@pytest.mark.parametrize("here", ["here", None])
+def test_a_proxy_behind_a_tunnel_gets_no_session(
+    tmp_path: Path, here: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ballastd.api.server.local_boot_id", lambda: here)
+
+    async def scenario(c: AsgiClient) -> None:
+        refused = await c.request("POST", "/mcp/session", {"boot_id": "elsewhere"})
+        assert refused.status == 403
+        assert refused.data["error"]["code"] == "loopback_only"
+
+    run_app(tmp_path, scenario)
+
+
+def test_a_failed_release_of_an_ended_session_is_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ballastd.api.server._RELEASE_AGAIN_S", (0.01, 0.01))
+
+    async def scenario(c: AsgiClient) -> None:
+        ((key, proxy, opened),) = _open_sessions(c, 1, monkeypatch)
+        await asyncio.sleep(0.05)
+        await _reserve_in(c, key)
+        orch = c.app.state.runtime.orchestrator
+        release, failures = orch.release_reservation, [StateStoreUnavailable("disk")]
+
+        def flaky(*args: Any, **kwargs: Any) -> Any:
+            if failures:
+                raise failures.pop()
+            return release(*args, **kwargs)
+
+        monkeypatch.setattr(orch, "release_reservation", flaky)
+        proxy.gone.set()
+        await opened
+        assert await _ids(c) == set()
+
+    run_app(tmp_path, scenario)
 
 
 def test_a_refused_body_does_not_repeat_the_session_key(tmp_path: Path) -> None:

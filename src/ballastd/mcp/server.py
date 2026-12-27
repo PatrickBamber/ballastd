@@ -300,7 +300,8 @@ TOOLS: tuple[Tool, ...] = (
         "get_status). Say who it is for in `identity`: your `thread_id` (the value of "
         "BALLAST_OWNER_THREAD in your shell, or of the variable your app sets, such as "
         "T3CODE_THREAD_ID in T3 Code), and `run_id` or `job_id` if there is one. "
-        "Always release_reservation when done.",
+        "Always release_reservation when done. Over stdio it also ends when this server ends, "
+        "whatever its TTL: use `ballast reserve SIZE -- CMD` for a job that outlives your session.",
         ReserveRequest,
         Scope.MUTATE,
         _reserve,

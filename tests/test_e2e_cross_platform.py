@@ -964,7 +964,15 @@ def test_stdio_disconnect(auth_fake_daemon: CrossPlatformDaemon, stop: str) -> N
                     future = pool.submit(
                         call, "reserve_memory", {**args, "size": "30GiB", "wait_s": 15}
                     )
-                    _wait_for(lambda: bool(client.call("GET", "/status").get("queue")), 10)
+                    _wait_for(
+                        lambda: any(
+                            q["waited_s"] > 1
+                            for q in client.call("GET", "/status")
+                            .get("queue", {})
+                            .get("waiting", ())
+                        ),
+                        10,
+                    )
                     client.call("DELETE", f"/reservations/{block_id}", {"owner": "same"})
                     extra = future.result()["structuredContent"]
                 assert extra["waited"] is True
@@ -1075,7 +1083,11 @@ def test_stdio_during_eviction(tmp_path: Path, stop: str, monkeypatch: pytest.Mo
 
 
 def _kill_tree(proc: subprocess.Popen[str]) -> None:
-    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], check=True, timeout=5)
+    """The launcher of a virtual environment may end by itself once its child is killed, and
+    ``taskkill`` then reports that it found nothing to end. So the processes are checked."""
+    before = [entry for entry in Kernel32().processes() if entry.parent == proc.pid]
+    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], check=False, timeout=5)
+    _wait_for(lambda: all(_pid_dead(pid) for pid in (proc.pid, *(e.pid for e in before))), 5)
 
 
 @contextmanager
@@ -1158,7 +1170,7 @@ def test_stdio_proxy_ends_after_eof_though_the_daemon_never_answers() -> None:
             with conn:
                 assert proxy.stdin
                 proxy.stdin.close()
-                assert proxy.wait(timeout=EOF_GRACE_S + 10) == 0
+                assert proxy.wait(timeout=EOF_GRACE_S + 10) == 1
 
 
 def test_stdio_cleanup_of_a_user_installation(

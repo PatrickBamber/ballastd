@@ -159,7 +159,7 @@ All must pass with zero warnings before committing. Verification runbook:
 - A refused target leaves the reservation held in full, with the reason (`Orchestrator.attribution_problem`).
 - A stdio proxy (`ballast mcp`) holds `POST /mcp/session` open; when that connection closes, `_StdioSession` releases what was admitted
   through it, never by owner, and nothing while the daemon itself shuts down. Admission and its record are one synchronous step. Both
-  routes need `mutate` and a loopback peer or the Unix socket, and are on no link. The key of a session is never logged or on a command
+  routes need `mutate` and a loopback peer or the Unix socket, a session also the boot id of this host (a tunnel looks like loopback), and are on no link. The key of a session is never logged or on a command
   line. Only `session_closed`, said before any admission, is repeated with a new session.
 - `bcoord` never stores the arguments, environment, hooks or webhook address of a submitted job, and never starts a job again. Whoever ends one
   spares `bcoord run` and `ballast reserve` around the command (`jobs.targets`), so the memory is given back.
