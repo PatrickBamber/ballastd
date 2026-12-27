@@ -19,10 +19,10 @@ python3 scripts/desktop_smoke.py [--wheel FILE]   # clean install with the extra
 scripts/mac_smoke.sh [--wheel FILE|--pypi [VERSION]] [--python PATH]   # installs into a temporary directory and checks it on a real Mac
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--env-file F]
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
-ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [--cgroup P | --pid N] [--no-scope] [--wait S] [--thread ID] [--run-id ID] [--job-id ID] [-- CMD…]
+ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [--cgroup P | --pid N] [--no-scope] [--wait S] [--priority N] [--estimate S] [--thread ID] [--run-id ID] [--job-id ID] [-- CMD…]
 ballast ownership show|set NAME=VALUE…|reset [NAME…|--all]   # how a reservation says who it is for
 ballast reservations|drain [--close]
-ballast lease acquire W [--owner O] [--ttl S|never] [--idle-ttl S|never]   # standing lease, waits for readiness
+ballast lease acquire W [--owner O] [--ttl S|never] [--idle-ttl S|never] [--wait S] [--estimate S]   # standing lease, waits for readiness
 ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # owner default: cli-<user>
 ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]

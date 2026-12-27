@@ -117,7 +117,9 @@ On Linux and macOS, the probe reports no commit limit (`None`), so the two
 
 `macos_*` and `heavy_*` act on macOS only. `macos_guard` is the main switch: while it is off,
 nothing below refuses new work, but `ballast status` still shows the figures. A limit of 0 turns
-its check off. A check that is on and cannot read its figure refuses new work.
+its check off. A check that is on and cannot read its figure refuses new work. The guard is on
+by default. It only gates work that asks ballastd for admission, and never kills a program that
+did not ask.
 
 | Name | Default | Range | Meaning |
 | --- | --- | --- | --- |
