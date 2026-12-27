@@ -51,6 +51,8 @@ from ballastd.api.schemas import (
     PoolPlanView,
     ProfileView,
     PsiView,
+    QueuedView,
+    QueueView,
     RateSampleView,
     ReadyResponse,
     ReclaimView,
@@ -61,6 +63,7 @@ from ballastd.api.schemas import (
     ReserveRequest,
     ReserveResponse,
     ReusableInstance,
+    ShareView,
     StatusResponse,
     SwapView,
     UseView,
@@ -68,7 +71,7 @@ from ballastd.api.schemas import (
     WorkloadEventView,
     WorkloadSummary,
 )
-from ballastd.autosettings import SETTINGS, AutoSettingsChange, Value
+from ballastd.autosettings import SETTINGS, AutoSettingsChange, Number
 from ballastd.buildinfo import build_commit
 from ballastd.errors import (
     BallastError,
@@ -97,6 +100,7 @@ from ballastd.orchestrator.optimise import Kept, metrics_sources
 from ballastd.ownership import OwnershipChange, OwnershipSettings
 from ballastd.probes.activity import read_host_counters
 from ballastd.probes.protocol import SystemPressureProbe
+from ballastd.queuepolicy import DEFAULT_POLICY
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.store import DB_FILENAME, WorkloadRecord
 from ballastd.topology import DomainKind, PoolKind
@@ -148,10 +152,6 @@ def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
     )
 
 
-def _flag_or_count(value: Value) -> bool | int:
-    return value if isinstance(value, int) else int(value)
-
-
 def _evicted_for(cause: Cause | None) -> EvictedForView | None:
     if cause is None:
         return None
@@ -174,9 +174,10 @@ class BallastService:
 
     # -- helpers ---------------------------------------------------------------------
 
-    def _lease_view(self, lease: Lease) -> LeaseView:
+    def _lease_view(self, lease: Lease, record: WorkloadRecord | None = None) -> LeaseView:
+        """``record``: the row of its workload, if the caller has just read it."""
         orch = self.runtime.orchestrator
-        record = orch.store.get_workload(lease.workload_id)
+        record = orch.store.get_workload(lease.workload_id) if record is None else record
         state = record.state if record is not None else WorkloadState.FAILED
         deadline = expires_at_ns(lease)
         return LeaseView(
@@ -380,7 +381,7 @@ class BallastService:
             if record.state is WorkloadState.STARTING
             else None,
             dependants=users.get(record.spec_name, ()) if record.state in CHARGED_STATES else (),
-            use=self._use_view(record.workload_id),
+            use=self._use_view(record),
             starting_for_s=max(0, orch.now_ns() - record.updated_at_ns) / _NS if starting else None,
             typical_start_s=self._typical_start_s(record.spec_name),
             memory=self._memory(record),
@@ -484,10 +485,12 @@ class BallastService:
         st = orch.status()
         topology = orch.ledger.topology
         workloads = []
+        records: dict[str, WorkloadRecord] = {}
         users = self._users()
         for entry in st.workloads:
             record = orch.store.get_workload(entry.workload_id)
             if record is not None and record.state in CHARGED_STATES:
+                records[entry.workload_id] = record
                 workloads.append(self._summary(record, users))
         report = rt.recovery
         age = orch.sweep_age_s()
@@ -544,7 +547,10 @@ class BallastService:
             ),
             measurement_problem=orch.measurement_problem,
             workloads=tuple(sorted(workloads, key=lambda w: w.workload_id)),
-            leases=tuple(self._lease_view(lease) for lease in orch.store.list_leases()),
+            leases=tuple(
+                self._lease_view(lease, records.get(lease.workload_id))
+                for lease in orch.store.list_leases()
+            ),
             reservations=(held := self.reservations()),
             reservation_coverage=self._coverage(held),
             last_sweep_at=None
@@ -556,6 +562,7 @@ class BallastService:
             starting={p: tuple(ws) for p, ws in st.starting.items()},
             stopping=tuple(sorted(st.stopping)),
             inflight=tuple(sorted(st.inflight)),
+            queue=self.queue(),
             unverified=dict(st.unverified),
             inconsistent=st.inconsistent,
             psi=await self._psi(),
@@ -570,6 +577,39 @@ class BallastService:
                     detail=a.detail,
                 )
                 for a in report.actions
+            ),
+        )
+
+    def queue(self) -> QueueView | None:
+        """Who waits, the next one first. ``None``: nobody, and there is no order."""
+        state = self.runtime.orchestrator.queue_state()
+        if not state.waiting and state.rules.policy == DEFAULT_POLICY:
+            return None
+        return QueueView(
+            policy=state.rules.policy,
+            ageing_s=state.rules.ageing_s,
+            backfill=state.rules.backfill,
+            waiting=tuple(
+                QueuedView(
+                    id=ticket.id,
+                    kind=ticket.kind,
+                    stage=ticket.stage,
+                    name=ticket.name,
+                    owner=ticket.owner,
+                    pools=tuple(sorted(ticket.pools)),
+                    bytes=ticket.amount,
+                    priority=ticket.priority,
+                    estimate_s=ticket.estimate_s,
+                    waited_s=max(0.0, item.waited_s),
+                    gives_up_in_s=item.gives_up_in_s,
+                    is_turn=is_turn,
+                    passed=ticket.id in state.passed,
+                )
+                for ticket, item, is_turn in state.waiting
+            ),
+            shares=tuple(
+                ShareView(owner=owner, held_bytes=share.held, served_ago_s=share.served_ago_s)
+                for owner, share in sorted(state.shares.items())
             ),
         )
 
@@ -590,14 +630,14 @@ class BallastService:
     async def activity(self) -> ActivityResponse:
         return await self._activity.view(metrics_sources(self.runtime.orchestrator))
 
-    def _use_view(self, workload_id: str) -> UseView | None:
-        optimiser = self.runtime.optimiser
+    def _use_view(self, record: WorkloadRecord) -> UseView | None:
+        optimiser, workload_id = self.runtime.optimiser, record.workload_id
         now = self.runtime.orchestrator.now_ns()
-        match optimiser.use(workload_id):
+        match optimiser.use(workload_id, record):
             case InUse(last):
                 return UseView(state="in_use", last_used_s=max(0, now - last) / _NS)
             case Idle(since) as idle:
-                protection = optimiser.protection(workload_id, idle)
+                protection = optimiser.protection(workload_id, idle, record)
                 return UseView(
                     state="idle",
                     last_used_s=max(0, now - since) / _NS,
@@ -624,7 +664,7 @@ class BallastService:
                     value=now[name],
                     source=book.source(name),
                     fallback=then[name],
-                    default=each.default,
+                    default=cast(Number, each.default),
                     minimum=each.low,
                     maximum=each.high,
                 )
@@ -660,13 +700,14 @@ class BallastService:
                     name=name,
                     label=each.label,
                     help=each.help,
-                    unit=cast(Literal["switch", "bytes"], each.unit),
+                    unit=cast(Literal["switch", "bytes", "seconds", "choice"], each.unit),
                     value=now[name],
                     source=book.source(name),
                     fallback=then[name],
-                    default=_flag_or_count(each.default),
-                    minimum=_flag_or_count(each.low),
-                    maximum=_flag_or_count(each.high),
+                    default=each.default,
+                    minimum=each.low,
+                    maximum=each.high,
+                    choices=each.choices,
                 )
                 for name, each in ADVANCED_SETTINGS.items()
             ),
@@ -901,6 +942,8 @@ class BallastService:
         ttl_s: TimerChoice = None,
         idle_ttl_s: TimerChoice = None,
         approved_victims: Iterable[str] | None = None,
+        wait_s: float | None = None,
+        estimate_s: float | None = None,
     ) -> AcquireResponse:
         result = await self.runtime.orchestrator.acquire(
             workload,
@@ -908,6 +951,8 @@ class BallastService:
             ttl_s=ttl_s,
             idle_ttl_s=idle_ttl_s,
             approved_victims=approved_victims,
+            wait_s=wait_s,
+            estimate_s=estimate_s,
         )
         return AcquireResponse(
             workload_id=result.workload_id,
@@ -964,6 +1009,8 @@ class BallastService:
             pid_start=request.pid_start,
             wait_s=request.wait_s,
             identity=request.identity,
+            queue_priority=request.queue_priority or 0,
+            estimate_s=request.estimate_s,
         )
         rid = result.reservation.reservation_id
         return ReserveResponse(

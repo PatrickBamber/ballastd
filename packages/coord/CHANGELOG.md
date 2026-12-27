@@ -32,4 +32,6 @@ First version, 0.1.0, not released yet.
 - `bcoord disable` also removes its configuration directory if that is empty.
 - `bcoord` starts its helper processes with `python -P`, so a file such as `selectors.py` in the working directory is not imported by them.
 - Windows: a `batch` job runs below normal priority, and `--mem` also respects the commit limit. `--cpus` is not possible there.
+- `queue.policy` says who goes first when several jobs of a class wait for memory, with `queue.ageing_s` and `queue.backfill`. `auto`, the default, is what
+  ballastd says; without one it is `first_fit`, no order. `--priority` and `--estimate` are for the policies `priority` and `shortest`.
 - With a ballastd that enforces the commit limit, `--mem` waits until the job fits under it too.

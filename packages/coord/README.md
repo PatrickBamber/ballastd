@@ -41,6 +41,11 @@ started. `--max-wait 0` does not wait at all.
 **Priorities are soft.** If the processor is idle, a batch job uses all of it. Only when it is short
 does the batch job get a smaller share.
 
+**Who goes first for memory.** When several jobs of a class wait with `--mem`, `queue.policy` orders them: `fifo`, `priority` (`--priority N`),
+`shortest` (`--estimate SECONDS`), `fair_share` (by agent thread) or `deadline` (`--max-wait`). `first_fit` is no order. The default, `auto`, is
+the policy of ballastd if that runs, else `first_fit`. A job goes ahead of all others once it has waited for `queue.ageing_s`. With
+`queue.backfill = true` a job that fits may pass one that does not. A benchmark keeps its own turn, and a job that another job started does not queue.
+
 **A benchmark** never stops a job. It waits until the batch jobs end. A long batch job can let it
 go first: call `bcoord checkpoint` between two steps. It returns at once if no benchmark waits,
 and otherwise when the benchmark has ended. If a script of yours starts jobs
@@ -172,6 +177,11 @@ headroom = "2G"
 [wait]
 longest_s = 900
 
+[queue]
+policy = "auto"
+ageing_s = 300
+backfill = false
+
 [limits]
 allowed = false
 
@@ -209,6 +219,7 @@ bcoord config reset weights.batch
 ```
 
 The settings are `weights.latency`, `weights.batch`, `weights.benchmark` (1 to 10000), `memory.headroom`, `wait.longest_s`,
+`queue.policy`, `queue.ageing_s`, `queue.backfill`,
 `limits.allowed`, `macos.batch` (`utility`, `background` or `nice`) and those of `[jobs]`, which the file explains. The command refuses what the file would refuse, changes only that one value and keeps your comments. It counts for
 jobs that start afterwards.
 

@@ -16,6 +16,7 @@ __all__ = [
     "Evict",
     "OpenDashboard",
     "Quit",
+    "SetUpLocal",
     "StartLocal",
     "Stop",
     "build_menu",
@@ -67,6 +68,11 @@ class StartLocal:
 
 
 @dataclass(frozen=True, slots=True)
+class SetUpLocal:
+    """Make a configuration for this computer and start its daemon, now and at every login."""
+
+
+@dataclass(frozen=True, slots=True)
 class AnswerLink:
     """Let a dashboard see or control this computer, or refuse it (``access`` is ``None``)."""
 
@@ -81,7 +87,7 @@ class Quit:
 
 
 Destructive = Stop | Evict | Drain
-Confirmed = Destructive | AnswerLink
+Confirmed = Destructive | AnswerLink | SetUpLocal
 Action = Confirmed | OpenDashboard | StartLocal | Quit
 
 
@@ -220,7 +226,13 @@ def _here(local: Local, *, busy: bool) -> list[Entry]:
     """What only this computer can settle, whichever daemon the tray shows."""
     if local.running:
         return [] if busy or not local.requests else [*map(_request, local.requests), SEPARATOR]
+    if local.new:
+        welcome = Entry("Welcome! ballastd is not set up on this computer yet")
+        offer = () if busy else (Entry("Set up this computer\u2026", SetUpLocal()),)
+        return [welcome, *offer, SEPARATOR]
     entries = [Entry("\u25cb ballastd is not running on this computer")]
+    if local.problem is not None:
+        return [*entries, Entry(local.problem), SEPARATOR]
     if local.startable and not busy:
         entries.append(Entry("Start ballastd on this computer", StartLocal()))
     elif not local.startable:
@@ -281,6 +293,15 @@ def sign_in_question(number: str) -> Confirmation:
 
 def confirmation(action: Confirmed) -> Confirmation:
     match action:
+        case SetUpLocal():
+            return Confirmation(
+                "Set up ballastd on this computer?",
+                "ballastd shares the memory of this computer between AI models, so that they do "
+                "not crash it. This reads how much memory there is, writes a configuration and "
+                "a private token file into your own folder, and starts ballastd now and at "
+                "every login. It starts and stops no model.",
+                "Set up",
+            )
         case AnswerLink():
             may = (
                 "see its figures and also start, stop and drain workloads"

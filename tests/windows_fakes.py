@@ -576,11 +576,10 @@ class FakeRegistry:
             raise OSError("no more data")
         return names[index]
 
-    def EnumValue(self, key: FakeKey, index: int) -> tuple[str, object, int]:
-        values = list(key.tree.items())
-        if index >= len(values):
-            raise OSError("no more data")
-        return (*values[index], 0)
+    def QueryValueEx(self, key: FakeKey, name: str) -> tuple[object, int]:
+        if name not in key.tree:
+            raise FileNotFoundError(errno.ENOENT, "no such value", name)
+        return key.tree[name], 0
 
 
 def driver_entry(name: str, device: str, size: object = None) -> dict[str, object]:
