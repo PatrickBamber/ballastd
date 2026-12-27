@@ -15,11 +15,11 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -43,7 +43,10 @@ _TAILSCALE: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
     ipaddress.IPv6Network((0xFD7A115CA1E0 << 80, 48)),
 )
 _PATIENCE_S = 1.0
+_READ_PATIENCE_S = 0.2
 _BUSY = "another change of the links is under way: try again"
+_IN_USE = "another program keeps links.json open, so nothing was changed: try again"
+_T = TypeVar("_T")
 _RANDOM_NAME = re.compile("[0-9a-f]{32}")
 
 
@@ -215,6 +218,24 @@ def _check(info: os.stat_result, place: int | Path, *, directory: bool = False) 
         )
 
 
+def _files_block() -> bool:
+    """Does an open file stop another program from replacing it, as on Windows?"""
+    return hostos.is_windows()
+
+
+def _once_free(action: Callable[[], _T], patience_s: float) -> _T:
+    """Windows neither replaces a file that somebody has open, nor opens one that is just being
+    replaced. Both last a moment only, so ``action`` is tried again for that long."""
+    deadline = time.monotonic() + patience_s
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if not _files_block() or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.01)
+
+
 def _ensure_private_place(directory: Path) -> None:
     """On Windows, ``links_dir`` belongs into the user's own profile."""
     if not hostos.is_windows():
@@ -303,8 +324,11 @@ class Store:
         _check(self.directory.lstat(), self.directory, directory=True)
 
     def read(self) -> State:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = hostos.open_private(self.path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0), "links")
+            fd = _once_free(
+                lambda: hostos.open_private(self.path, flags, "links"), _READ_PATIENCE_S
+            )
         except FileNotFoundError:
             return State()
         with os.fdopen(fd, "rb") as stream:
@@ -339,13 +363,27 @@ class Store:
                 time.sleep(0.02)
             state = self.read()
             yield state
-            with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as output:
-                path = Path(output.name)
+            self._write(state)
+            hostos.sync_directory(self.directory)
+
+    def _write(self, state: State) -> None:
+        """Only while the lock is held. A failure leaves the file as it was, and nothing else."""
+        with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as output:
+            path = Path(output.name)
+            try:
                 output.write(state.model_dump_json(exclude_defaults=True).encode())
                 output.flush()
                 os.fsync(output.fileno())
-            path.replace(self.path)
-            hostos.sync_directory(self.directory)
+                output.close()
+                _once_free(lambda: path.replace(self.path), _PATIENCE_S)
+            except BaseException as exc:
+                with suppress(OSError):
+                    output.close()
+                with suppress(OSError):
+                    _once_free(lambda: path.unlink(missing_ok=True), _READ_PATIENCE_S)
+                if isinstance(exc, PermissionError) and _files_block():
+                    raise LinkError(_IN_USE) from exc
+                raise
 
     def key(self, identity: str) -> Path:
         path = self.directory / f"{identity}.pem"

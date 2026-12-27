@@ -127,7 +127,7 @@ jobs:
           tests/test_queue_surfaces.py tests/test_queue_e2e.py
           tests/test_tray_shortcut.py tests/test_tray_first_run.py
           tests/test_tray_autostart.py tests/test_settings_parity.py
-          tests/test_winloop.py
+          tests/test_winloop.py tests/test_links_two_way.py
 
       - name: Desktop part and first run, installed as a person would
         if: success() || failure()
