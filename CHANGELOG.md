@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **macOS: `POST /reservations` is fast again.** 0.6.4 started 11 system tools for each reservation. The guard now reads its figures
+  from the kernel in the daemon itself, fresh for every check, and starts none; a sweep starts `vm_stat` twice. No limit changed.
+- macOS: two readings of the guard at the same time could make it forget how fast the Mac writes to swap, and admit for up to a second.
 - `ballast run` and `ballast reserve` refuse an unknown option such as `--priority` on `run`, instead of treating it as the command.
 - `ballastd --version` names `ballastd`. Docs match 0.6.4: queue flags, `BALLAST_OWNER_COMMAND`, the macOS guard, and local MCP setup.
 

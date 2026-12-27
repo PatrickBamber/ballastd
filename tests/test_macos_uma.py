@@ -143,17 +143,13 @@ def test_probe_reads_total_and_available() -> None:
     assert isinstance(probe, MemInfoProbe)
     info = probe.read_meminfo()
     assert (info.mem_total, info.mem_available) == (32 * GIB, AVAILABLE_PAGES * PAGE)
-    probe.read_meminfo()
-    assert mac.calls == [
-        ["/usr/sbin/sysctl", "-n", "hw.memsize"],
-        ["/usr/sbin/sysctl", "-n", "vm.pagesize"],
-        ["/usr/bin/vm_stat"],
-        ["/usr/sbin/sysctl", "-n", "kern.memorystatus_level"],
-        ["/usr/sbin/sysctl", "-n", "vm.swapusage"],
-        ["/usr/bin/vm_stat"],
-        ["/usr/sbin/sysctl", "-n", "kern.memorystatus_level"],
-        ["/usr/sbin/sysctl", "-n", "vm.swapusage"],
-    ]
+    del mac.sysctl["hw.memsize"], mac.sysctl["vm.pagesize"]
+    mac.sysctl["kern.memorystatus_level"] = "1"
+    mac.sysctl["vm.swapusage"] = "100/40"
+    again = probe.read_meminfo()
+    assert (again.mem_total, again.mem_available) == (32 * GIB, 32 * GIB // 100)
+    assert (again.swap_total, again.swap_free) == (100, 60)
+    assert mac.calls == [["/usr/bin/vm_stat"], ["/usr/bin/vm_stat"]]
 
 
 @pytest.mark.parametrize("value", [None, "", "-1", "101", "much"])
@@ -173,7 +169,7 @@ def test_unreadable_swap_is_absent_and_warned_about_once(
     probe = mac.memory()
     assert not probe.read_meminfo().swap_on_demand
     probe.read_meminfo()
-    mac.sysctl["vm.swapusage"] = "total = 1.00M  used = 0.00M  free = 1.00M"
+    mac.sysctl["vm.swapusage"] = "1048576/0"
     assert probe.read_meminfo().swap_on_demand
     probe.read_meminfo()
     said = [r.message for r in caplog.records if r.name == "ballastd.probes.macos_uma"]
@@ -181,6 +177,18 @@ def test_unreadable_swap_is_absent_and_warned_about_once(
         "swap cannot be read; it is left out of the memory figures",
         "swap can be read again",
     ]
+
+
+@pytest.mark.parametrize(
+    "key", ["hw.memsize", "vm.pagesize", "kern.memorystatus_level", "kern.bootsessionuuid"]
+)
+def test_probe_fails_closed_on_an_unreadable_key(key: str) -> None:
+    mac = FakeMac()
+    mac.unreadable.add(key)
+    probe = mac.memory()
+    read = probe.read_boot_id if key == "kern.bootsessionuuid" else probe.read_meminfo
+    with pytest.raises(ProbeError):
+        read()
 
 
 def test_probe_normalises_the_boot_session_id() -> None:
@@ -217,7 +225,7 @@ def test_probe_reports_a_missing_or_hanging_tool(fault: Exception) -> None:
         raise fault
 
     with pytest.raises(ProbeError, match="cannot run"):
-        MacosUnifiedMemoryProbe(runner).read_meminfo()
+        MacosUnifiedMemoryProbe(runner, FakeMac()).read_meminfo()
     assert seen[0]["env"] == TOOL_ENV
     assert seen[0]["timeout"] > 0
 

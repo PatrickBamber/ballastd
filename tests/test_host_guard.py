@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import Any
 
 import pytest
@@ -12,6 +12,7 @@ from ballastd.errors import ProbeError
 from ballastd.orchestrator.errors import ThrashDetected
 from ballastd.orchestrator.host_guard import HostGuard, HostVerdict, SignalState, evaluate
 from ballastd.probes.protocol import HostPressure, ProgramUsage
+from tests.fake_mac import PAGE, Disk, FakeMac
 
 GIB = 2**30
 S = 1_000_000_000
@@ -48,7 +49,7 @@ class Probe:
     def __init__(self, *readings: HostPressure | Exception) -> None:
         self.readings = list(readings)
 
-    def read_host_pressure(self) -> HostPressure:
+    def read_host_pressure(self, *, details: bool = True) -> HostPressure:
         found = self.readings.pop(0) if len(self.readings) > 1 else self.readings[0]
         if isinstance(found, Exception):
             raise found
@@ -213,6 +214,54 @@ def test_swap_out_rate_needs_two_readings_and_survives_a_reset() -> None:
     assert rate_at(1) is None
 
 
+def test_a_slow_reading_that_ends_late_does_not_undo_a_later_one() -> None:
+    """A look with details takes a run of ``vm_stat``; an admission can overtake it."""
+    now, mib = [0], 2**20
+    written = {0: 0, 1: 200, 2: 400, 3: 600}
+
+    class Overtaken:
+        during: Callable[[], object] | None = None
+
+        def read_host_pressure(self, *, details: bool = True) -> HostPressure:
+            found = reading(swapped_out_bytes=written[now[0] // S] * mib)
+            if details and self.during is not None:
+                during, self.during = self.during, None
+                during()
+            return found
+
+    probe = Overtaken()
+    guard = HostGuard(probe, clock=lambda: now[0])
+    guard.check()
+    now[0] = 1 * S
+
+    def overtake() -> None:
+        now[0] = 2 * S
+        with pytest.raises(ThrashDetected, match="writing to swap"):
+            guard.require_admission_safe()
+        now[0] = int(3.01 * S)
+
+    probe.during = overtake
+    guard.check()
+    now[0] = int(3.1 * S)
+    with pytest.raises(ThrashDetected, match="writing to swap"):
+        guard.require_admission_safe()
+
+
+def test_the_very_next_admission_sees_that_much_is_written_to_swap() -> None:
+    now = [0]
+    host = quiet_mac()
+    guard = HostGuard(host.pressure(), clock=lambda: now[0])
+    guard.require_admission_safe()
+    now[0] = S
+    guard.require_admission_safe()
+    now[0] = 2 * S
+    host.sysctl[SWAPOUTS] = str(100 * 2**20 // PAGE)
+    with pytest.raises(ThrashDetected, match="writing to swap"):
+        guard.require_admission_safe()
+    now[0] = 3 * S
+    assert not guard.require_admission_safe().refusing
+
+
 def test_other_programs_are_read_only_when_watched() -> None:
     programs = Programs(ProgramUsage(name="llama-server", rss_bytes=12 * GIB, processes=1))
     guard = HostGuard(Probe(reading()), programs)
@@ -245,3 +294,71 @@ def test_unreadable_programs_refuse_only_if_the_caps_are_enforced() -> None:
     assert not guard.check().refusing
     guard.configure(AdvancedSettings(heavy_watch=True, heavy_enforce=True))
     assert guard.check().refusing
+
+
+SEGMENTS = "vm.compressor.segment.total"
+SEGMENT_LIMIT = "vm.compressor.segment.limit"
+LEVEL = "kern.memorystatus_vm_pressure_level"
+SWAPFILES = "vm.compressor.swapper.swapfile_cnt"
+SWAPOUTS = "vm.compressor.swapper.swapouts_total"
+VM = "/System/Volumes/VM"
+
+
+def quiet_mac() -> FakeMac:
+    host = FakeMac()
+    host.sysctl |= {
+        "hw.memsize": str(16 * GIB),
+        LEVEL: "1",
+        SEGMENTS: "100000",
+        SEGMENT_LIMIT: "838860",
+        SWAPFILES: "0",
+        SWAPOUTS: "0",
+        "vm.swapusage": "0/0",
+    }
+    return host
+
+
+@pytest.mark.parametrize(
+    ("key", "bad", "said"),
+    [
+        (LEVEL, "2", "memory pressure"),
+        (SEGMENTS, "503317", "segments"),
+        ("vm.swapusage", f"{9 * GIB}/{8 * GIB + 1}", "swap"),
+        (SWAPFILES, "8", "swap files"),
+        (None, "", "free"),
+    ],
+)
+def test_the_very_next_admission_sees_a_bad_figure(key: str | None, bad: str, said: str) -> None:
+    host = quiet_mac()
+    guard = HostGuard(host.pressure())
+    assert not guard.require_admission_safe().refusing
+    calm, disks = dict(host.sysctl), dict(host.disks)
+    if key is None:
+        host.disks[VM] = Disk(500 * GIB, 8 * GIB - 1)
+    else:
+        host.sysctl[key] = bad
+    with pytest.raises(ThrashDetected, match=said):
+        guard.require_admission_safe()
+    host.sysctl, host.disks = calm, disks
+    assert not guard.require_admission_safe().refusing
+    assert host.calls == []
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        LEVEL,
+        SEGMENTS,
+        SEGMENT_LIMIT,
+        "vm.swapusage",
+        SWAPFILES,
+        SWAPOUTS,
+    ],
+)
+def test_the_very_next_admission_sees_a_key_that_became_unreadable(key: str) -> None:
+    host = quiet_mac()
+    guard = HostGuard(host.pressure())
+    assert not guard.require_admission_safe().refusing
+    host.unreadable.add(key)
+    with pytest.raises(ThrashDetected, match="cannot be read"):
+        guard.require_admission_safe()
