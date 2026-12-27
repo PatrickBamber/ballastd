@@ -242,7 +242,7 @@ def recommend(snapshot: HeadroomSnapshot, limits: HeadroomLimits) -> Recommendat
         shed = max(1, -(-deficit // worker))
         total = max(0, active - shed)
         why = (
-            f"Memory is at least {shortfall} MiB below the safety floor"
+            f"Memory is below the safety floor by {shortfall} MiB, rounded up"
             if deficit > 0
             else "The system is critically short of memory"
         )

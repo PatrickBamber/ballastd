@@ -243,7 +243,7 @@ class HeadroomResponse(StrictModel):
     available_headroom_mib: Annotated[int, Strict(), Field(ge=0)] | None
     """What is left after the safety floor and the reserve. ``None``: not known."""
     shortfall_mib: Annotated[int, Strict(), Field(ge=0)]
-    """How far memory is below the safety floor, at the least."""
+    """How far memory is proven to be below the safety floor, rounded up."""
     limiting_factor: LimitingFactor
     scale_action: ScaleAction
     reason: StrictStr
