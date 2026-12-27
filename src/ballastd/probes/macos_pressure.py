@@ -154,12 +154,13 @@ class MacosPressureProbe:
             "swapfiles", "the number of swap files cannot be read", self._swapfiles
         )
 
-        text = self._vm_stat() if details else None
-        figures["swapped_out_bytes"] = out.attempt(
-            "swapouts",
-            "the pages written to swap cannot be read",
-            lambda: self._swapouts(text) * page_size,
-        )
+        why = "the pages written to swap cannot be read"
+        written = out.attempt("swapouts", why, lambda: self._sysctl.integer(SWAPOUTS))
+        no_key = written is None and "swapouts" not in out.errors
+        text = self._vm_stat() if details or no_key else None
+        if no_key:
+            written = out.attempt("swapouts", why, lambda: _swapouts(text))
+        figures["swapped_out_bytes"] = None if written is None else written * page_size
         if text is not None:
             figures |= self._details(text, page_size, total, figures["available_percent"])
 
@@ -202,17 +203,6 @@ class MacosPressureProbe:
         found = self._sysctl.integer(_SWAPFILES)
         return self._count_swapfiles() if found is None else found
 
-    def _swapouts(self, text: str | None) -> int:
-        """Pages, from ``vm_stat`` only if this macOS has no key for it."""
-        found = self._sysctl.integer(SWAPOUTS)
-        if found is not None:
-            return found
-        if text is None:
-            text = self._vm_stat()
-        if text is None:
-            raise ValueError("vm_stat")
-        return counter(text, "Swapouts")
-
     @staticmethod
     def _details(
         text: str, page_size: int, total: int, percent: int | str | None
@@ -227,3 +217,10 @@ class MacosPressureProbe:
                     parse_vm_stat(text), page_size=page_size, total=total, percent=percent
                 )
         return found
+
+
+def _swapouts(text: str | None) -> int:
+    """Pages, on a macOS that has no key for them."""
+    if text is None:
+        raise ValueError("vm_stat")
+    return counter(text, "Swapouts")

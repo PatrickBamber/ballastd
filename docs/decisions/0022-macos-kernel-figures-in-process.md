@@ -21,6 +21,10 @@ a figure to bound, no setting for it, and nothing old to admit on.
 - What no signal rests on (`mem_available`, the size of the compressor) still takes a `vm_stat`. It is read for the
   status and the crash log, not for an admission.
 
+**Readings overlap.** A look for the crash log takes a run of `vm_stat`, and an admission can overtake it. The rate of
+writing to swap goes by the time at which a reading began, and an older one changes nothing. Before, it could make the
+guard forget the rate for a second and admit while the Mac was swapping.
+
 **`host_statistics64` is not used.** It has every counter of `vm_stat` in one call, but macOS limits how often other
 programs may ask. In a test with a call every 7 ms, 6 to 9 answers of a second were new; for the rest of the second the
 same old copy came back, with no error. `sysctlbyname` gave new figures throughout, and so does `vm_stat`, as it is
