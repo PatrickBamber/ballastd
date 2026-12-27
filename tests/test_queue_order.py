@@ -382,14 +382,6 @@ def test_a_cancelled_waiter_that_returns_goes_to_the_end(store: StateStore) -> N
         cancelled = await asyncio.gather(first, return_exceptions=True)
         assert isinstance(cancelled[0], asyncio.CancelledError)
         assert [row.owner for row in store.list_reservations()] == ["blocker"]
-        if second.done():
-            if second.cancelled():
-                why: object = "cancelled"
-            elif (exc := second.exception()) is not None:
-                why = exc
-            else:
-                why = second.result()
-            raise AssertionError(f"second finished while the blocker still held the pool: {why}")
         await asleep(orch, 1)
         assert [ticket.owner for ticket, _, _ in orch.queue_state().waiting] == ["second"]
         again = asyncio.ensure_future(orch.reserve(40 * GIB, "first", ttl_s=60.0, wait_s=20.0))
@@ -403,6 +395,31 @@ def test_a_cancelled_waiter_that_returns_goes_to_the_end(store: StateStore) -> N
         again_held = await asyncio.wait_for(again, 5)
         assert again_held.reservation.owner == "first"
         orch.release_reservation(again_held.reservation.reservation_id, "first")
+        assert orch.queue_state().waiting == ()
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+def test_a_cancelled_waiter_stays_cancelled_when_notified_in_the_same_turn(
+    store: StateStore,
+) -> None:
+    """A wake-up in the same turn as the cancel must not keep the waiter, or give it the memory."""
+
+    async def scenario() -> None:
+        orch = orchestrator(store, Rules("fifo"))
+        blocker = await orch.reserve(50 * GIB, "blocker", ttl_s=60.0)
+        waiting = asyncio.ensure_future(orch.reserve(40 * GIB, "waiter", ttl_s=60.0, wait_s=2.0))
+        await asleep(orch, 1)
+        orch.set_queue_rules(Rules("fifo"))
+        waiting.cancel()
+        async with asyncio.timeout(1.0):
+            cancelled = await asyncio.gather(waiting, return_exceptions=True)
+        assert isinstance(cancelled[0], asyncio.CancelledError)
+        assert [row.owner for row in store.list_reservations()] == ["blocker"]
+        orch.release_reservation(blocker.reservation.reservation_id, "blocker")
+        await orch.sweep()
+        assert store.list_reservations() == ()
         assert orch.queue_state().waiting == ()
         assert_consistent(orch)
 

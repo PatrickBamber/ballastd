@@ -55,7 +55,6 @@ def test_every_policy_has_its_expected_order() -> None:
         assert order(ITEMS, Rules(name)) == wanted, name
 
 
-# Equal primary keys: whoever waited longer, then the smaller id. Input order is ignored.
 TIED = [
     item("b", 1, "ann", amount=4, priority=5, estimate_s=3.0, gives_up_in_s=3.0),
     item("a", 1, "bob", amount=4, priority=5, estimate_s=3.0, gives_up_in_s=3.0),
@@ -66,6 +65,7 @@ TIED_SHARES = {"ann": Share(0), "bob": Share(0), "cat": Share(0)}
 
 @pytest.mark.parametrize("policy", POLICIES)
 def test_equal_keys_break_ties_by_wait_then_id(policy: str) -> None:
+    """Equal primary keys: whoever waited longer, then the smaller id. Input order is ignored."""
     rules = Rules(policy)
     assert order(TIED, rules, TIED_SHARES) == "c a b"
     assert order(list(reversed(TIED)), rules, TIED_SHARES) == "c a b"
