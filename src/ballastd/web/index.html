@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="ui/assets/style.css" />
     <link rel="stylesheet" href="ui/assets/memory.css" />
     <link rel="stylesheet" href="ui/assets/fleet.css" />
+    <link rel="stylesheet" href="ui/assets/setup.css" />
     <script type="module" src="ui/assets/app.js"></script>
   </head>
   <body id="page">
@@ -152,6 +153,16 @@
     <div id="readout" class="readout" aria-hidden="true" hidden></div>
 
     <main id="main" hidden>
+      <div id="start"></div>
+      <p id="start-guide" class="soft" hidden>
+        Every step in detail:
+        <a
+          href="https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md"
+          target="_blank"
+          rel="noopener noreferrer"
+          >setup guide</a
+        >
+      </p>
       <div id="summary" class="summary"></div>
       <div id="alerts" class="alerts"></div>
 
@@ -440,6 +451,14 @@
         >
         <div class="actions start">
           <button type="button" id="tour-open">Show the introduction</button>
+        </div>
+      </section>
+      <section class="settings" aria-labelledby="advanced-title">
+        <h3 id="advanced-title">Advanced</h3>
+        <form id="advanced-settings" class="tune-form" novalidate></form>
+        <div class="actions start">
+          <button type="button" id="advanced-auto">Auto Optimise settings</button>
+          <button type="button" id="advanced-owners">Who a reservation is for</button>
         </div>
       </section>
       <section class="settings" aria-labelledby="about-title">
