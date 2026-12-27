@@ -185,9 +185,16 @@ def _own(machine: _Machine) -> list[tuple[int, dict[str, Any]]]:
 
 
 class _Fleet:
-    def __init__(self, members: Callable[[], list[dict[str, str]]], request: _Request) -> None:
+    def __init__(
+        self,
+        members: Callable[[], list[dict[str, str]]],
+        request: _Request,
+        known: Callable[[str], str | None],
+    ) -> None:
         self.members = members
         self.request = request
+        self.known = known
+        """Why the last call to a machine failed. That waits longer than a suggestion does."""
         self.slots = asyncio.Semaphore(6)
         self.lock = asyncio.Lock()
         self.found: list[dict[str, Any]] = []
@@ -228,7 +235,7 @@ class _Fleet:
             if status == 200:
                 machine.optimise = _Optimise.model_validate_json(data)
         except TimeoutError:
-            machine.trouble = "slow" if machine.id != "local" else None
+            machine.trouble = None if machine.id == "local" else self.known(machine.id) or "slow"
         except (ValueError, OSError):
             pass
         return machine
@@ -317,8 +324,9 @@ def register_fleet(
     members: Callable[[], list[dict[str, str]]],
     request: _Request,
     read: Callable[[Request], Awaitable[None]],
+    known: Callable[[str], str | None],
 ) -> None:
-    fleet = _Fleet(members, request)
+    fleet = _Fleet(members, request, known)
 
     @app.get("/fleet/suggestions", dependencies=[Depends(read)])
     async def suggestions() -> dict[str, list[dict[str, Any]]]:

@@ -833,15 +833,25 @@ class Links:
     async def _send(
         self, peer_id: str, peer: Peer, scope: str, request: _Request, limit: float | None = None
     ) -> _Reply:
+        """With several silent routes the time is up before the last one was tried. No route
+        answered then, so the machine is not slow but unreachable."""
         limit = limit or (READ_TIMEOUT_S if scope == "read" else CONTROL_TIMEOUT_S)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.load_verify_locations(cadata=peer.certificate)
         context.load_cert_chain(self.store.key(peer.identity))
         waiting = self.slots[peer_id, scope] if scope == "read" else nullcontext()
-        async with asyncio.timeout(limit), waiting:
-            streams = await self._connect(peer_id, peer.ways(), context)
-            reply, _ = await _talk(*streams, request)
+        connecting = False
+        try:
+            async with asyncio.timeout(limit), waiting:
+                connecting = True
+                streams = await self._connect(peer_id, peer.ways(), context)
+                connecting = False
+                reply, _ = await _talk(*streams, request)
+        except TimeoutError as exc:
+            if connecting:
+                raise LinkDown("unreachable") from exc
+            raise
         return reply
 
     def _order(self, peer_id: str, address: Address) -> int:

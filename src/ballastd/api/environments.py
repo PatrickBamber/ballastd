@@ -101,6 +101,10 @@ class Environments:
         ]
         return [local, *peers]
 
+    def trouble(self, machine: str) -> str | None:
+        """Why the last call to a linked machine failed, if it did."""
+        return None if self.links is None else self.links.trouble.get(machine)
+
     def _health(self, member: dict[str, str]) -> dict[str, Any]:
         if member["id"] == "local" or self.links is None:
             return {"state": "online", "reason": None, "last_ok_s": None, "routes": []}
