@@ -106,6 +106,7 @@ from ballastd.orchestrator.advice import (
     pool_level,
     worst_level,
 )
+from ballastd.orchestrator.bounded import Bounded
 from ballastd.orchestrator.evictions import Cause
 from ballastd.orchestrator.host_guard import HostGuard, HostVerdict
 from ballastd.orchestrator.optimise import Kept, metrics_sources
@@ -196,8 +197,10 @@ class BallastService:
     def __init__(self, runtime: DaemonRuntime) -> None:
         self.runtime = runtime
         self._commit = build_commit()
+        self._doctor_calls = Bounded("the doctor", runtime.config.advanced.probe_timeout_s)
         self.benchmarks = Benchmarks()
         runtime.on_shutdown.append(self.benchmarks.close)
+        runtime.on_shutdown.append(self._doctor_calls.close)
         made_up = runtime.settings.driver == "fake"
         self._activity = ActivityMonitor(
             read_host=None if made_up else read_host_counters,
@@ -971,7 +974,10 @@ class BallastService:
             options = cfg.daemon.model_copy(update={"driver": self.runtime.settings.driver})
             cfg = cfg.model_copy(update={"daemon": options})
         state = Path(cfg.state_dir) / DB_FILENAME
-        report = await asyncio.to_thread(lambda: run_doctor(config=cfg, state_path=state))
+        self._doctor_calls.timeout_s = self.runtime.advanced_settings.current.probe_timeout_s
+        report = await asyncio.to_thread(
+            self._doctor_calls.call, lambda: run_doctor(config=cfg, state_path=state)
+        )
         return report.to_json()
 
     def reservations(self) -> tuple[ReservationView, ...]:
@@ -1064,6 +1070,8 @@ class BallastService:
         wait_s: float | None = None,
         estimate_s: float | None = None,
     ) -> AcquireResponse:
+        if ttl_s is None and idle_ttl_s is None:
+            idle_ttl_s = self._default_idle_ttl_s(workload)
         result = await self.runtime.orchestrator.acquire(
             workload,
             owner,
@@ -1079,6 +1087,17 @@ class BallastService:
             evicted=result.evicted,
             plan=None if result.plan is None else plan_view(workload, result.plan),
         )
+
+    def _default_idle_ttl_s(self, workload: str) -> float | None:
+        """The end of a lease that names none: whoever holds it may be gone. The lease counts
+        from before the start, when its holder cannot renew it yet, so the longest start is on
+        top."""
+        orch = self.runtime.orchestrator
+        spec = orch.spec(workload)
+        idle = self.runtime.advanced_settings.current.lease_idle_ttl_s
+        if not idle or spec.ttl_s is not None or spec.idle_ttl_s is not None:
+            return None
+        return idle + orch.acquire_budget_s(workload)
 
     def renew(self, lease_id: str, owner: str) -> LeaseView:
         return self._lease_view(self.runtime.orchestrator.renew(lease_id, owner))

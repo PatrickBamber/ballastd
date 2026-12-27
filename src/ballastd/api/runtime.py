@@ -24,6 +24,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -61,6 +62,7 @@ from ballastd.orchestrator import (
     recover,
 )
 from ballastd.orchestrator.attribution import HostAttributor, ReservationAttributor
+from ballastd.orchestrator.bounded import BoundedSensor, BoundedSweeps
 from ballastd.orchestrator.host_guard import HostGuard, HostVerdict
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
 from ballastd.orchestrator.optimise import Optimiser, Reader
@@ -119,6 +121,9 @@ __all__ = [
 log = logging.getLogger("ballastd")
 
 _FIRST_READING_POLL_S = 0.25
+
+_LAST_LOOK_S = 0.5
+"""What :meth:`DaemonRuntime.stop` has at least, to see that nothing is under way."""
 
 #: Boot id of the in-memory ``fake`` driver (it never spawns real processes).
 FAKE_BOOT_ID = "00000000-0000-4000-8000-000000000000"
@@ -299,10 +304,12 @@ class DaemonRuntime:
         self._factory = components_factory
         self._orchestrator: Orchestrator | None = None
         self.on_shutdown: list[Callable[[], None]] = []
+        self._end_by: float | None = None
         self._optimiser: Optimiser | None = None
         self._auto_settings: SettingsBook | None = None
         self._ownership: OwnershipBook | None = None
         self._advanced_settings: AdvancedBook | None = None
+        self._bounded: list[BoundedSweeps | BoundedSensor] = []
         self._store: StateStore | None = None
         self._lock: StateDirLock | None = None
         self.components: Components | None = None
@@ -377,6 +384,8 @@ class DaemonRuntime:
     def _apply_advanced(self, settings: AdvancedSettings) -> None:
         self.orchestrator.set_commit_guard(settings.commit())
         self.orchestrator.set_queue_rules(settings.queue())
+        for each in self._bounded:
+            each.configure(settings)
         if self.host_guard is not None:
             self.host_guard.configure(settings)
         if self.telemetry is not None:
@@ -488,6 +497,8 @@ class DaemonRuntime:
             log.warning("advanced: %s; the configuration is used instead", advanced.problem)
         if self.host_guard is not None:
             self.host_guard.configure(advanced.current)
+        sweeps = BoundedSweeps(components.sweeper, advanced.current.probe_timeout_s)
+        self._bounded = [sweeps]
         try:
             self._check_launch_context(store)
             policies = {
@@ -498,7 +509,7 @@ class DaemonRuntime:
                 store=store,
                 topology=cfg.topology,
                 driver=components.driver,
-                sweeper=components.sweeper,
+                sweeper=sweeps,
                 cgroups=components.cgroups,
                 specs=cfg.workloads,
                 boot_id=components.boot_id,
@@ -568,8 +579,10 @@ class DaemonRuntime:
         if self.telemetry is not None or self.host_guard is not None:
             self._tasks.append(asyncio.create_task(self._host_loop(), name="ballastd-host"))
         if components.sensor is not None:
+            sensor = BoundedSensor(components.sensor, advanced.current.probe_timeout_s)
+            self._bounded.append(sensor)
             quick = QuickWatch(
-                orchestrator, self._optimiser.cache, self.settings.read_metrics, components.sensor
+                orchestrator, self._optimiser.cache, self.settings.read_metrics, sensor
             )
             self._tasks.append(asyncio.create_task(self._quick_loop(quick), name="ballastd-quick"))
 
@@ -767,16 +780,39 @@ class DaemonRuntime:
                 self.last_reap_error = f"{type(exc).__name__}: {exc}"
                 log.exception("reaper pass crashed")
 
-    def begin_shutdown(self) -> None:
-        """Refuse new admissions and end readiness probing (idempotent, never waits)."""
+    def begin_shutdown(self) -> float:
+        """Refuse new admissions and end readiness probing (idempotent, never waits).
+
+        ``shutdown_timeout_s`` begins with the first call after the start. Returns when it ends, as
+        ``time.monotonic`` counts."""
+        book = self._advanced_settings
+        settings = self.config.advanced if book is None else book.current
+        end_by = self._end_by or time.monotonic() + settings.shutdown_timeout_s
         if self._orchestrator is not None:
             self._orchestrator.begin_shutdown()
+            self._end_by = end_by
         for notify in self.on_shutdown:
             notify()
+        return end_by
+
+    def time_to_end(self) -> float:
+        """How long the end of the daemon may still take, in seconds."""
+        return max(0.0, self.begin_shutdown() - time.monotonic())
 
     async def stop(self, drain_timeout_s: float = 30.0) -> None:
-        if self._orchestrator is not None:
-            self._orchestrator.begin_shutdown()
+        """Ends within ``shutdown_timeout_s``, counted from :meth:`begin_shutdown`. If a
+        launch or a stop still runs by then, the store stays open and the state directory locked
+        until the process is gone: no other daemon takes them over while a worker of this one can
+        still act."""
+        left = max(_LAST_LOOK_S, self.time_to_end())
+        self._end_by = None
+        try:
+            await self._stop_within(left, drain_timeout_s)
+        finally:
+            for each in self._bounded:
+                each.close()
+
+    async def _stop_within(self, longest: float, drain_timeout_s: float) -> None:
         self._stop.set()
         for task in self._tasks:
             task.cancel()
@@ -785,12 +821,21 @@ class DaemonRuntime:
                 await task
         self._tasks = []
         if self._orchestrator is not None:
+            first = min(drain_timeout_s, longest)
             try:
-                await asyncio.wait_for(self._orchestrator.drain(), drain_timeout_s)
+                await asyncio.wait_for(self._orchestrator.drain(), first)
             except TimeoutError:
                 # Never transfer ownership while a worker can still launch or bind.
-                log.warning("shutdown: launches/stops still in progress after %ss", drain_timeout_s)
-                await self._orchestrator.drain()
+                log.warning("shutdown: launches/stops still in progress after %.3gs", first)
+                try:
+                    await asyncio.wait_for(self._orchestrator.drain(), longest - first)
+                except TimeoutError:
+                    log.error(
+                        "shutdown: gave up after %.3gs; the next start settles what is left",
+                        longest,
+                    )
+                    await self._stop_telemetry()
+                    return
         await self._stop_telemetry()
         if self._store is not None:
             self._store.close()

@@ -39,7 +39,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Itera
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Annotated, Any, TypeVar
+from typing import Annotated, Any, Final, TypeVar
 
 import uvicorn
 from fastapi import Depends, FastAPI, Request
@@ -589,7 +589,7 @@ def create_app(
                 yield
             finally:
                 if links:
-                    await links.close()
+                    await links.close(runtime.time_to_end() / 2)
         finally:
             await runtime.stop()
 
@@ -1023,6 +1023,20 @@ def bind_sockets(settings: ServerSettings) -> BoundSockets:
     return bound
 
 
+_MARGIN_S: Final = 10.0
+"""How much longer than ``shutdown_timeout_s`` an orderly end may take before :func:`_end_now`."""
+
+
+def _end_now() -> None:
+    """End the process although a thread of it hangs.
+
+    Python waits for the threads of ``asyncio.to_thread`` at its end, and one that is inside a
+    driver call which never returns cannot be interrupted. The store survives this like a crash."""
+    log.error("shutdown: a call never returned, so the process ends without waiting for it")
+    logging.shutdown()
+    os._exit(1)
+
+
 class _Server(uvicorn.Server):
     """uvicorn server that tells the runtime about SIGINT/SIGTERM at once and closes its sockets.
 
@@ -1044,6 +1058,7 @@ class _Server(uvicorn.Server):
         self.runtime = runtime
         self.bound = bound
         self.loop: asyncio.AbstractEventLoop | None = None
+        self.last: threading.Timer | None = None
 
     def handle_exit(self, sig: int, frame: Any) -> None:
         super().handle_exit(sig, frame)
@@ -1052,6 +1067,14 @@ class _Server(uvicorn.Server):
             self.loop.call_soon_threadsafe(self.runtime.begin_shutdown)
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        """Requests get half of the time that is left; then they are cancelled, and the runtime
+        has the rest to settle launches and stops."""
+        if self.runtime is not None:
+            left = self.runtime.time_to_end()
+            self.config.timeout_graceful_shutdown = left / 2  # type: ignore[assignment]
+            self.last = threading.Timer(left + _MARGIN_S, _end_now)
+            self.last.daemon = True
+            self.last.start()
         try:
             await super().shutdown(sockets)
         finally:
@@ -1118,5 +1141,7 @@ def serve(
         with _stopping_on_ctrl_break(server), asyncio.Runner(loop_factory=loop_factory()) as runner:
             runner.run(main())
     finally:
+        if server.last is not None:
+            server.last.cancel()
         bound.close()
     return bool(server.started)

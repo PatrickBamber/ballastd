@@ -1352,6 +1352,13 @@ async function approveStart(name, plan, changed) {
   });
 }
 
+async function standingUnlessTimed(api, name, where) {
+  const profiles = await api("GET", "profiles", undefined, where);
+  const profile = profiles.find((item) => item.name === name);
+  const open = profile && profile.ttl_s == null && profile.idle_ttl_s == null;
+  return open ? { idle_ttl_s: "never" } : {};
+}
+
 async function startApproved(api, name) {
   let changed = false;
   for (;;) {
@@ -1363,6 +1370,7 @@ async function startApproved(api, name) {
         workload: name,
         owner: ownerFor(state.selected, localName()),
         approved_victims: plan.victims,
+        ...(await standingUnlessTimed(api, name)),
       });
     } catch (error) {
       if (error.code !== "eviction_not_approved") throw error;
@@ -1449,6 +1457,8 @@ async function place(api, name, { from = state.selected, to = null, started = nu
     if (state.selected === environment && state.data) showDetail(workload, id);
     return null;
   }
+  const timers = await standingUnlessTimed(api, workload, { environment });
+  if (state.session !== session || unavailable()) return null;
   try {
     const result = await api(
       "POST",
@@ -1458,6 +1468,7 @@ async function place(api, name, { from = state.selected, to = null, started = nu
         owner: ownerFor(environment, localName()),
         approved_victims: victims,
         placement_group,
+        ...timers,
       },
       { environment },
     );

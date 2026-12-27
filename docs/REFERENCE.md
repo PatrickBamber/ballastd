@@ -441,6 +441,20 @@ against simulated Windows calls. Testing 0.6.3 on an RTX 3080 Laptop GPU exposed
 
   That protects this directory only, not the program files.
 
+## Leases that end by themselves
+
+A program that holds a lease can be killed, and then nobody releases it. So each lease has an end, unless somebody asks for
+a standing one:
+
+- `ttl_s` is a hard limit. `idle_ttl_s` counts from the last renewal (`ballast lease renew`, `POST /leases/{id}/renew`).
+- What the request leaves out comes from the profile. If neither of them names a timer, the daemon sets `idle_ttl_s` to
+  `lease_idle_ttl_s` plus the longest time that the start may take (`acquire_timeout_s` of `GET /profiles`), because nobody can
+  renew a lease before the start is done. The answer shows the sum.
+- `ballast run` renews by itself, at least every 10 seconds. After a `kill -9` its workload stops once that time is over.
+- **A standing lease** has no end: pass `"never"` (`--ttl never` or `--idle-ttl never`). `ballast lease acquire` without a timer and **Start** in the
+  dashboard ask for one, unless the profile names a timer: nobody renews what they start.
+- `lease_idle_ttl_s = 0` turns the default off. Leases that exist already keep the timers that they have.
+
 ## Advanced settings
 
 What most people never need to change. `commit_guard` and `commit_floor_bytes` act on the commit limit, which only Windows has;
@@ -451,6 +465,9 @@ on Linux and macOS they do nothing. All others work everywhere.
 | `commit_guard` | on | on or off | Windows charges all memory, VRAM too, against RAM plus page files. When on, work starts only if that limit has room for it. |
 | `commit_floor_bytes` | 1 GiB | 0 to 1 TiB | How much of the commit limit admissions never use. |
 | `sweep_interval_s` | 2 s | 0.001 s to 3600 s | The daemon looks at free memory this often. The same setting as `[daemon] sweep_interval_s`. |
+| `probe_timeout_s` | 30 s | 1 s to 600 s | A look that takes longer has failed: nothing new is admitted until one succeeds. A GPU driver that hangs then holds nobody up. |
+| `shutdown_timeout_s` | 120 s | 1 s to 3600 s | How long a daemon that stops waits for starts and stops that are under way. What is left then is settled at the next start. |
+| `lease_idle_ttl_s` | 900 s | 0 s to 604800 s | A lease for which neither the request nor the profile names a timer ends this long after its last renewal, on top of the time that its start may take. 0 turns it off. 'never' in the request asks for a standing lease. See [Leases that end by themselves](#leases-that-end-by-themselves). |
 | `bench_probes` | on | on or off | Whether a benchmark times how long this machine's memory takes to read. |
 | `bench_daemon` | on | on or off | Whether a benchmark starts a daemon of its own, with the fake driver, and times it. |
 | `bench_samples` | 30 | 5 to 1000 | How often a benchmark reads the memory of this machine. |

@@ -63,6 +63,7 @@ from ballastd.client import (
     ApiError,
     BallastClient,
     DaemonUnreachable,
+    names_no_timer,
     profile_acquire_timeout,
     quote_segment,
 )
@@ -1566,6 +1567,9 @@ def run(
     BALLAST_LEASE_ID / BALLAST_WORKLOAD_ID set, renews the lease heartbeat and
     releases it when COMMAND exits or on SIGINT/SIGTERM. Without COMMAND the
     lease is held until SIGINT/SIGTERM. Exits with COMMAND's exit status.
+    If neither the options nor the profile name a timer, the daemon ends a lease
+    that is no longer renewed after `lease_idle_ttl_s` (`ballast advanced`), so
+    a killed `ballast run` does not hold the memory for ever.
     `--json` cannot be combined with COMMAND. A workload's queue priority is
     that of its profile; `--priority` belongs to `ballast reserve`.
     """
@@ -2371,7 +2375,8 @@ def lease_acquire(
     Blocks until the workload is running, i.e. its readiness probe passed
     (`starting` until then; see `ballast status`), or the start failed.
     `--ttl never --idle-ttl never` gives a lease that never expires, whatever
-    the profile's defaults; omitting both uses the profile's. Without an
+    the profile's defaults; omitting both uses the profile's, or none if it
+    has none, as nobody renews this lease. Without an
     explicit --timeout the client waits as long as the daemon may take for
     this profile (its startup_timeout_s plus admission), so slow model loads
     are not cut short. Release with `ballast lease release LEASE_ID`.
@@ -2385,6 +2390,9 @@ def lease_acquire(
         body["ttl_s"] = ttl
     if idle_ttl is not None:
         body["idle_ttl_s"] = idle_ttl
+    unnamed = ttl is None and idle_ttl is None
+    if unnamed and _client_errors(as_json, lambda: names_no_timer(client, workload)):
+        body["idle_ttl_s"] = "never"
     _queue_up(client, body, wait_s, estimate_s)
     _warn_of_start(client, workload)
     data = _client_errors(as_json, lambda: client.call("POST", "/leases", body))

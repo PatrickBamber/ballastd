@@ -129,7 +129,8 @@ class AcquireRequest(StrictModel):
     """Ask for a configured workload to be started and leased to ``owner``.
 
     ``ttl_s`` / ``idle_ttl_s``: seconds, ``"never"`` (no such timer: a standing
-    lease, overriding the profile's default) or omitted (the profile's default).
+    lease, overriding the profile's default) or omitted (the profile's default). If neither
+    the request nor the profile names one, ``lease_idle_ttl_s`` of ``[advanced]`` counts.
     """
 
     workload: Identifier

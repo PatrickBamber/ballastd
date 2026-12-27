@@ -337,6 +337,8 @@ class _Run:
             reason = rules.turn_reason(jobs, entry.job)
             if reason is None and self.request.memory_bytes:
                 memory = self._read() if pool is None else None
+                if pool is not None:
+                    room -= rules.unknown_to_ballastd(jobs, entry.job, host.used_below)
                 if POLICIES[queue.policy].holds_back:
                     room -= rules.promised(
                         jobs, entry.job, lambda job: self._marker(job).name in begun
@@ -359,8 +361,6 @@ class _Run:
                 ) or why(entry.job)
                 if reason is None:
                     self.registry.note_turn(self.request.thread)
-                    if memory is not None and memory.problem is None and memory.available is None:
-                        say("the free memory cannot be read here, so --mem is not checked")
             if reason != entry.job.why or reason is None:
                 state = "waiting" if reason else "running"
                 entry.update(state=state, why=reason or "", held_by_ballastd=pool is not None)
@@ -383,7 +383,7 @@ class _Run:
         if memory.problem is not None:
             return memory.problem
         if memory.available is None:
-            return None
+            return "the free memory cannot be read here, so nothing with --mem starts"
         headroom = self.config.headroom_bytes
         return rules.memory_reason(jobs, mine, memory.available, headroom, host.used_below)
 
