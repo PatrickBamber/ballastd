@@ -10,7 +10,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -39,7 +39,6 @@ from ballastd.link_store import (
     digest,
 )
 from ballastd.links import LinkDown, Links, Trouble, link
-from tests.ports import free_port
 
 
 @pytest.fixture(autouse=True)
@@ -59,8 +58,53 @@ domains = [{ id = "host", kind = "host", pool = "ram" }]
 """
 
 
+HELD: dict[tuple[str, int], socket.socket] = {}
+
+
+def hold(port: int = 0) -> Address:
+    """Bind a loopback port and keep it bound, so that nobody else can take it."""
+    sock = socket.socket()
+    try:
+        if sys.platform == "win32":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", port))
+    except OSError:
+        sock.close()
+        raise
+    address = Address(host="127.0.0.1", port=sock.getsockname()[1])
+    HELD[address.host, address.port] = sock
+    return address
+
+
 def free_address() -> Address:
-    return Address(host="127.0.0.1", port=free_port())
+    return hold()
+
+
+@pytest.fixture(autouse=True)
+def held_ports(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A listener at a held address gets the bound socket itself, so the port is never free."""
+    real = asyncio.start_server
+
+    async def start_server(
+        accept: Any, host: str | None = None, port: int | None = None, **more: Any
+    ) -> asyncio.Server:
+        sock = None if host is None or port is None else HELD.pop((host, port), None)
+        if sock is None:
+            return await real(accept, host, port, **more)
+        try:
+            return await real(accept, sock=sock, **more)
+        except BaseException:
+            sock.close()
+            raise
+
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+    try:
+        yield
+    finally:
+        while HELD:
+            HELD.popitem()[1].close()
 
 
 class Node:
@@ -72,10 +116,18 @@ class Node:
         self.address = free_address()
         self.fingerprint = self.links.listen(self.address)
         self.calls: list[tuple[str, str]] = []
+        self.instead: protocol.Handler | None = None
 
     async def dispatch(self, method: str, path: str, body: bytes, access: str) -> tuple[int, bytes]:
+        if self.instead:
+            return await self.instead(method, path, body, access)
         self.calls.append((method, path))
         return 200, b"{}"
+
+    async def stop(self) -> None:
+        """Close the listener and take its port back, so that nobody else answers there."""
+        await self.links.close()
+        hold(self.address.port)
 
     async def pair(self, target: Node, access: Access) -> str:
         """This one sees ``target``; gives the key that it uses for that."""
@@ -347,6 +399,7 @@ def test_a_machine_that_is_off_cannot_be_told_and_is_locked_out_all_the_same(
             assert await a.links.unlink(b.fingerprint) is False
             assert not a.state().grants
             assert a.keys() == {a.fingerprint}
+            b.links.listen(free_address())
             await b.links.start(b.dispatch)
             assert await b.fails(a) == "refused"
             assert a.calls == []
@@ -622,7 +675,10 @@ def test_suggestions_are_bounded(tmp_path: Path) -> None:
             for number in range(10):
                 _, pem = maker.generate(f"m{number}")
                 content = protocol._Introduce(
-                    certificate=pem, addresses=[free_address()], name="m", code="y" * 40
+                    certificate=pem,
+                    addresses=[Address(host="127.0.0.1", port=1 + number)],
+                    name="m",
+                    code="y" * 40,
                 )
                 peer = a.state().peers[b.fingerprint]
                 reply = await a.links._message(b.fingerprint, peer, "/link/introduce", content)
@@ -771,7 +827,7 @@ def test_the_first_route_that_answers_is_used_and_the_others_stand_by(tmp_path: 
             a.links.probe()
             assert a.links.probed == probed
             assert await a.ask(b) == 200
-            await b.links.close()
+            await b.stop()
             assert await a.fails(b) == "not_running"
 
     asyncio.run(scenario())
@@ -830,7 +886,9 @@ def test_when_the_time_is_up_the_routes_that_failed_say_why(
         async with nodes(tmp_path, "a", "b") as (a, b):
             await a.pair(b, "control")
             with a.links.store.edit() as state:
-                state.peers[b.fingerprint].routes = [free_address() for _ in range(7)]
+                state.peers[b.fingerprint].routes = [
+                    Address(host="127.0.0.1", port=port) for port in range(1, 8)
+                ]
             reasons.append(first)
             monkeypatch.setattr(protocol, "READ_TIMEOUT_S", 0.35)
             monkeypatch.setattr(protocol, "_reach", dropped)
@@ -851,8 +909,7 @@ def test_a_machine_that_connects_and_does_not_answer_is_slow(
 
         async with nodes(tmp_path, "a", "b") as (a, b):
             await a.pair(b, "control")
-            await b.links.close()
-            await b.links.start(hangs)
+            b.instead = hangs
             monkeypatch.setattr(protocol, "READ_TIMEOUT_S", 1.0)
             assert await a.fails(b) == "slow"
             over.set()
@@ -936,8 +993,7 @@ def test_a_change_is_never_sent_again_over_another_route(
                 await asyncio.sleep(0.5)
                 return 200, b"{}"
 
-            await b.links.close()
-            await b.links.start(failing)
+            b.instead = failing
             monkeypatch.setattr(protocol, "CONTROL_TIMEOUT_S", 0.2)
             with pytest.raises(LinkDown):
                 await a.ask(b, "POST", "/leases")
