@@ -107,9 +107,28 @@ back. Neither tool turns Auto Optimise on or off.
 ## Advanced settings
 
 `get_advanced_settings` shows whether admissions respect the commit limit of Windows (RAM plus
-page files), how much of it they leave free, and who goes first when several requests wait
-(`queue_policy`). Call `set_advanced_settings` only when the user
+page files), how much of it they leave free, who goes first when several requests wait
+(`queue_policy`), how often the daemon looks at the memory, and how benchmarks and tuning work. Call `set_advanced_settings` only when the user
 asks for a change: it applies to everybody on that machine and stays after a restart.
+
+## Benchmark and tuning
+
+Only when the user asks. `run_benchmark` measures ballastd on its machine, not models: it touches no workload, takes up to
+`bench_time_limit_s` and keeps the result there. `plan_tuning` changes nothing; leave out `run_id` for the newest result. Show
+the plan to the user, and call `apply_tuning` with its `run_id` and `plan_id` only when they agree. It applies to everybody on
+that machine and stays after a restart; `advice` is for a person, in `ballastd.toml`.
+
+```json
+{"tool": "run_benchmark", "arguments": {}}
+```
+
+```json
+{"tool": "plan_tuning", "arguments": {"run_id": "bench-20261226T120000Z-0123abcd"}}
+```
+
+```json
+{"tool": "apply_tuning", "arguments": {"run_id": "bench-20261226T120000Z-0123abcd", "plan_id": "tune-0123456789abcdef"}}
+```
 
 ## Drain safely
 

@@ -4,17 +4,28 @@ const GIB = 2 ** 30;
 const SOURCES = { saved: "Changed", config: "From ballastd.toml", default: "Default" };
 const UNITS = { bytes: "GiB", percent: "%", seconds: "s", count: "" };
 
+const GROUPS = [
+  ["bench_", "Benchmark (ballast bench)"],
+  ["tune_", "Tuning (ballast tune)"],
+];
+const FOLDER = /^(~[\\/]|[A-Za-z]:[\\/]|\/(?!\/))/;
+
+const isText = (unit) => unit === "choice" || unit === "folder";
+const isFolder = (text) =>
+  text === "" || ([...text].length <= 1024 && FOLDER.test(text) && !/(?! )[\p{C}\p{Z}]/u.test(text));
+
 const size = (bytes) => String(Number((bytes / GIB).toFixed(3)));
 const textOf = ({ unit }, value) => String(unit === "bytes" ? value / GIB : value);
 
 const said = ({ unit }, value) => {
   if (unit === "switch") return value ? "on" : "off";
   if (unit === "choice") return value;
+  if (unit === "folder") return value || "the default folder";
   return `${unit === "bytes" ? size(value) : value} ${UNITS[unit]}`.trim();
 };
 
 export function valueOf(setting, text) {
-  if (setting.unit === "switch" || setting.unit === "choice") return text;
+  if (setting.unit === "switch" || isText(setting.unit)) return text;
   if (String(text).trim() === "") return NaN;
   return setting.unit === "bytes" ? Math.round(Number(text) * GIB) : Number(text);
 }
@@ -23,6 +34,9 @@ export function problemOf(setting, text) {
   const { unit, minimum, maximum, choices } = setting;
   if (unit === "switch") return null;
   if (unit === "choice") return choices.includes(text) ? null : `Use one of ${choices.join(", ")}.`;
+  if (unit === "folder") {
+    return isFolder(text) ? null : "Use the full path of a folder on this machine, or nothing for the default.";
+  }
   const value = valueOf(setting, text);
   const whole = unit === "count";
   const right = value >= minimum && value <= maximum && (!whole || Number.isInteger(value));
@@ -86,6 +100,18 @@ function field(setting, shown, wrong, common) {
     );
     return h("select", common, options);
   }
+  if (unit === "folder") {
+    return h("input", {
+      type: "text",
+      class: "adv-folder",
+      autocomplete: "off",
+      spellcheck: "false",
+      placeholder: "Default folder",
+      value: shown,
+      "aria-invalid": String(wrong),
+      ...common,
+    });
+  }
   return h(
     "span",
     { class: "tune-number" },
@@ -136,6 +162,23 @@ export function advancedPanel({ form, load, save }) {
   let draft = {};
   let view = { locked: true, lockedText: "", commit: null, known: false };
 
+  const rows = (settings, key, locked) =>
+    h(
+      "div",
+      { class: "tune-groups", "data-key": key },
+      settings.map((each) => row(each, draft[each.name], locked)),
+    );
+
+  const groups = (settings, locked) => {
+    const rest = settings.filter(({ name }) => !GROUPS.some(([start]) => name.startsWith(start)));
+    const named = GROUPS.flatMap(([start, title]) => {
+      const own = settings.filter(({ name }) => name.startsWith(start));
+      if (!own.length) return [];
+      return [h("h4", { class: "adv-title", "data-key": `${start}title` }, title), rows(own, `${start}rows`, locked)];
+    });
+    return [rows(rest, "groups", locked), ...named];
+  };
+
   const draw = () => {
     if (!found) {
       patch(form, [h("p", { class: "soft", "data-key": "loading" }, "Loading\u2026")]);
@@ -152,11 +195,7 @@ export function advancedPanel({ form, load, save }) {
           ? h("p", { class: "tune-problem", "data-key": "problem", role: "status" }, `At the start, ${problem}. Saving replaces them.`)
           : null,
         gauge(commit, known),
-        h(
-          "div",
-          { class: "tune-groups", "data-key": "groups" },
-          settings.map((each) => row(each, draft[each.name], locked)),
-        ),
+        ...groups(settings, locked),
         h(
           "div",
           { class: "tune-actions", "data-key": "actions" },

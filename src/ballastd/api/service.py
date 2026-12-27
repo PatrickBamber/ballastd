@@ -21,6 +21,7 @@ from ballastd.advancedsettings import SETTINGS as ADVANCED_SETTINGS
 from ballastd.advancedsettings import AdvancedSettingsChange
 from ballastd.api.activity import ActivityMonitor
 from ballastd.api.auth import Scope
+from ballastd.api.bench import Benchmarks, kept_result
 from ballastd.api.runtime import DaemonRuntime
 from ballastd.api.schemas import (
     AboutResponse,
@@ -66,17 +67,23 @@ from ballastd.api.schemas import (
     ShareView,
     StatusResponse,
     SwapView,
+    TuneApplyRequest,
+    TuneApplyResponse,
+    TunePlanRequest,
     UseView,
     WorkloadDetail,
     WorkloadEventView,
     WorkloadSummary,
 )
-from ballastd.autosettings import SETTINGS, AutoSettingsChange, Number
+from ballastd.autosettings import SETTINGS, AutoSettingsChange, Number, Setting, Value
+from ballastd.bench.result import BenchResult
+from ballastd.bench.tune import TunePlan, configured_pools, propose
 from ballastd.buildinfo import build_commit
 from ballastd.errors import (
     BallastError,
     OwnerIdentityRequired,
     ProbeError,
+    TuningChanged,
     UnknownReservation,
     UnknownWorkload,
 )
@@ -152,6 +159,24 @@ def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
     )
 
 
+def _shown(value: Value) -> Value:
+    """A folder in the home of this user starts with ``~``, which the setting takes as well. Any
+    other path stays, as the shown value has to lead to the same folder."""
+    if not isinstance(value, str) or not value or value.startswith("~"):
+        return value
+    try:
+        inside = Path(value).relative_to(Path.home())
+    except (ValueError, RuntimeError):
+        return value
+    return str("~" / inside) if inside.parts else "~/"
+
+
+def _limits(each: Setting) -> tuple[Value | None, Value | None]:
+    if each.unit == "switch":
+        return False, True
+    return (None, None) if each.unit in ("folder", "choice") else (each.low, each.high)
+
+
 def _evicted_for(cause: Cause | None) -> EvictedForView | None:
     if cause is None:
         return None
@@ -166,6 +191,8 @@ class BallastService:
     def __init__(self, runtime: DaemonRuntime) -> None:
         self.runtime = runtime
         self._commit = build_commit()
+        self.benchmarks = Benchmarks()
+        runtime.on_shutdown.append(self.benchmarks.close)
         made_up = runtime.settings.driver == "fake"
         self._activity = ActivityMonitor(
             read_host=None if made_up else read_host_counters,
@@ -700,16 +727,17 @@ class BallastService:
                     name=name,
                     label=each.label,
                     help=each.help,
-                    unit=cast(Literal["switch", "bytes", "seconds", "choice"], each.unit),
-                    value=now[name],
+                    unit=each.unit,
+                    value=_shown(now[name]),
                     source=book.source(name),
-                    fallback=then[name],
+                    fallback=_shown(then[name]),
                     default=each.default,
-                    minimum=each.low,
-                    maximum=each.high,
+                    minimum=low,
+                    maximum=high,
                     choices=each.choices,
                 )
                 for name, each in ADVANCED_SETTINGS.items()
+                for low, high in (_limits(each),)
             ),
             problem=book.problem,
         )
@@ -717,6 +745,35 @@ class BallastService:
     def change_advanced_settings(self, change: AdvancedSettingsChange) -> AdvancedSettingsResponse:
         self.runtime.change_advanced_settings(change)
         return self.advanced_settings()
+
+    async def bench(self) -> BenchResult:
+        """Measure this machine in a process of its own, with the pools of this daemon."""
+        settings = self.runtime.advanced_settings.current
+        return await self.benchmarks.run(settings, self.runtime.config.topology)
+
+    async def tune_plan(self, request: TunePlanRequest) -> TunePlan:
+        """What a benchmark kept on this machine says about the settings now. Changes nothing."""
+        found = await asyncio.to_thread(
+            kept_result, self.runtime.advanced_settings.current, request.run_id
+        )
+        return propose(
+            found.result,
+            self.runtime.advanced_settings.current,
+            configured_pools(self.runtime.config),
+            here=found.here,
+            at=datetime.now(UTC),
+        )
+
+    async def tune_apply(self, request: TuneApplyRequest) -> TuneApplyResponse:
+        """Applies exactly the plan that was shown, or nothing."""
+        plan = await self.tune_plan(TunePlanRequest(run_id=request.run_id))
+        if plan.plan_id != request.plan_id:
+            raise TuningChanged(
+                "the settings or the result changed since this plan was made: look at a new one"
+            )
+        if plan.changes:
+            self.runtime.change_advanced_settings(plan.change())
+        return TuneApplyResponse(applied=plan.changes, advice=plan.advice)
 
     def optimise_plan(self) -> OptimisePlanResponse:
         """Which idle workloads could be stopped, and what that frees."""

@@ -72,6 +72,7 @@ from ballastd.api.schemas import (
     ActivateRequest,
     AutoOptimiseRequest,
     DrainBody,
+    NoArguments,
     OptimiseApplyRequest,
     OwnerRequest,
     PlanRequest,
@@ -81,6 +82,8 @@ from ballastd.api.schemas import (
     ReservationRenewBody,
     ReserveRequest,
     StopRequest,
+    TuneApplyRequest,
+    TunePlanRequest,
 )
 from ballastd.api.service import BallastService
 from ballastd.api.signin import OPEN_SIGN_IN_PATHS, SignInRefused, SignIns, register_sign_in
@@ -89,6 +92,11 @@ from ballastd.autosettings import AutoSettingsChange
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.errors import (
     BallastError,
+    BenchFailed,
+    BenchOutputRefused,
+    BenchResultMissing,
+    BenchResultUnusable,
+    BenchRunning,
     ConfigError,
     DriverError,
     GateClosed,
@@ -106,6 +114,7 @@ from ballastd.errors import (
     SettingsNotSaved,
     StateStoreError,
     TopologyError,
+    TuningChanged,
     UnknownLease,
     UnknownPlan,
     UnknownPool,
@@ -159,6 +168,8 @@ _CONNECTED_S = 0.5
 """How often to look whether the caller of a waiting request is still there."""
 
 _DRAIN_ALL = DrainBody()
+_NO_ARGUMENTS = NoArguments()
+_NEWEST_RUN = TunePlanRequest()
 
 _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (UnknownSpec, 404),
@@ -191,6 +202,12 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (Draining, 503),
     (StateStoreError, 503),
     (SettingsNotSaved, 503),
+    (BenchResultMissing, 404),
+    (BenchRunning, 409),
+    (BenchFailed, 503),
+    (BenchOutputRefused, 409),
+    (BenchResultUnusable, 409),
+    (TuningChanged, 409),
     (ProbeError, 503),
     (StartFailed, 502),
     (DriverError, 502),
@@ -517,6 +534,22 @@ def _advanced_routes(app: FastAPI) -> None:
         return _json(_service(request).change_advanced_settings(body))
 
 
+def _bench_routes(app: FastAPI) -> None:
+    @app.post("/bench")
+    async def bench(_: Mutate, request: Request, body: NoArguments = _NO_ARGUMENTS) -> JSONResponse:
+        return _json(await _service(request).bench())
+
+    @app.post("/tune/plan")
+    async def tune_plan(
+        _: Read, request: Request, body: TunePlanRequest = _NEWEST_RUN
+    ) -> JSONResponse:
+        return _json(await _service(request).tune_plan(body))
+
+    @app.post("/tune/apply")
+    async def tune_apply(body: TuneApplyRequest, _: Mutate, request: Request) -> JSONResponse:
+        return _json(await _service(request).tune_apply(body))
+
+
 def _open_links(directory: Path, name: str) -> Links | None:
     """Linked machines are an extra: without them, this one is managed all the same."""
     try:
@@ -747,6 +780,7 @@ def _install_extras(app: FastAPI) -> None:
     _optimise_routes(app)
     _ownership_routes(app)
     _advanced_routes(app)
+    _bench_routes(app)
 
     @app.get("/about")
     async def about(_: Read, request: Request) -> JSONResponse:

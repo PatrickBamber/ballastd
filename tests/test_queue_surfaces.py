@@ -14,6 +14,7 @@ from ballastd.advancedsettings import SETTINGS, AdvancedSettings, AdvancedSettin
 from ballastd.api import placement, queueview
 from ballastd.api.queueview import _Status, ahead_of, merged
 from ballastd.api.schemas import PlanResponse, ProfileView
+from ballastd.autosettings import Setting
 from ballastd.cli import main
 from ballastd.client import BallastClient
 from ballastd.mcp.server import TOOLS
@@ -23,14 +24,29 @@ from tests.test_advanced_settings import PATH, by_name, daemon
 from tests.test_machines_api import address, machines
 
 GIB = 2**30
+
+
+def _another(rule: Setting) -> Any:
+    """A value that is allowed and is not the default."""
+    if rule.unit == "switch":
+        return not rule.default
+    if rule.unit == "folder":
+        return "~/results"
+    middle = (rule.low + rule.high) / 2
+    return int(middle) if rule.unit in ("count", "bytes") else middle
+
+
 OTHERS: dict[str, tuple[Any, ...]] = {
+    **{name: (_another(rule),) for name, rule in SETTINGS.items()},
+    "sweep_interval_s": (0.05,),
     "commit_guard": (False,),
     "commit_floor_bytes": (0, 2 * GIB),
     "queue_policy": tuple(POLICIES),
     "queue_ageing_s": (0.0, 12.5),
     "queue_backfill": (True,),
 }
-"""Values to try for each setting. A new setting has to be added here."""
+"""Values to try for each setting. The file of the tests has ``[daemon] sweep_interval_s``, and two
+different values are refused."""
 CASES = [(name, value) for name, values in OTHERS.items() for value in values]
 
 

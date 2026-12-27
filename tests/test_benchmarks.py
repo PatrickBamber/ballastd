@@ -9,8 +9,9 @@ from pathlib import Path
 import check_benchmarks
 import pytest
 from benchmark import isolated, journal, report
-from benchmark.common import outside, percentile
+from benchmark.common import outside
 
+from ballastd.bench.result import percentile
 from ballastd.config import load_config
 
 REPO = Path(__file__).resolve().parent.parent
