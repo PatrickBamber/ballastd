@@ -1,7 +1,7 @@
 """Idle/TTL and orphan lease reaper.
 
-Each pass inspects every RUNNING or STOPPING workload that is not busy
-(mid-admission, mid-start or already being stopped):
+Each pass inspects every launched workload that is not busy (mid-admission,
+mid-start or already being stopped):
 
 * **Orphans** (final state FAILED): the bound process belongs to a previous
   boot, its PID is gone, its PID was recycled by a different process (start
@@ -13,6 +13,9 @@ Each pass inspects every RUNNING or STOPPING workload that is not busy
   moved to STOPPING, so a renewal that lands during the scan wins.
 * **Stuck stops** (final state STOPPED): STOPPING rows whose previous stop
   attempt could not verify release are retried.
+* **Abandoned starts** (final state FAILED): STARTING rows that no task looks after,
+  because the store failed while the start ended (:meth:`Orchestrator.start_abandoned`).
+  They hold the startup slot of their pools, so no timer is waited for.
 * **Expired memory reservations** are dropped (their bytes stop counting
   against headroom); see :meth:`Reaper.expire_reservations`.
 
@@ -49,6 +52,7 @@ class ReapReason(StrEnum):
     PID_RECYCLED = "orphan_pid_recycled"
     CGROUP_ESCAPED = "orphan_cgroup_escaped"
     STOP_RETRY = "stop_retry"
+    START_FAILED = "start_failed"
 
 
 _ORPHAN = {
@@ -67,7 +71,7 @@ class ReapDecision:
 
     @property
     def final_state(self) -> WorkloadState:
-        if self.reason in _ORPHAN.values():
+        if self.reason is ReapReason.START_FAILED or self.reason in _ORPHAN.values():
             return _S.FAILED
         return _S.STOPPED
 
@@ -76,7 +80,8 @@ class ReapDecision:
 class ReapResult:
     decision: ReapDecision
     released: bool
-    """Release verified and credited; ``False`` leaves the workload STOPPING."""
+    """Release verified and credited; ``False`` leaves the workload STOPPING (a start
+    without a process on record: STARTING), with its charge."""
 
 
 def expiry_reason(lease: Lease, now_ns: int) -> ReapReason | None:
@@ -108,6 +113,9 @@ class Reaper:
                 continue
             if record.state is _S.STOPPING:
                 decisions.append(ReapDecision(wid, lease.lease_id, ReapReason.STOP_RETRY))
+                continue
+            if self._orch.start_abandoned(wid):
+                decisions.append(ReapDecision(wid, lease.lease_id, ReapReason.START_FAILED))
                 continue
             if record.state is not _S.RUNNING or lease.process is None:
                 continue
@@ -175,6 +183,8 @@ class Reaper:
 
     def _still_due(self, decision: ReapDecision) -> bool:
         """Synchronous re-check right before acting (a renewal may have landed)."""
+        if decision.reason is ReapReason.START_FAILED:
+            return self._orch.start_abandoned(decision.workload_id)
         if decision.reason not in (ReapReason.TTL_EXPIRED, ReapReason.IDLE_EXPIRED):
             return True
         lease = self._orch.store.get_lease(decision.lease_id)
