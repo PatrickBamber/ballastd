@@ -96,6 +96,8 @@ __all__ = [
 
 log = logging.getLogger("ballastd")
 
+_FIRST_READING_POLL_S = 0.25
+
 #: Boot id of the in-memory ``fake`` driver (it never spawns real processes).
 FAKE_BOOT_ID = "00000000-0000-4000-8000-000000000000"
 
@@ -532,10 +534,21 @@ class DaemonRuntime:
             except Exception:
                 log.exception("automatic optimisation failed")
 
+    async def _wait_for_use_reading(self, optimiser: Optimiser) -> None:
+        remaining = optimiser.interval_s
+        while remaining > 0 and not self._stop.is_set():
+            if optimiser.awaiting_first_reading():
+                return
+            pause = min(_FIRST_READING_POLL_S, remaining)
+            await self._sleep(pause)
+            remaining -= pause
+
     async def _use_loop(self, optimiser: Optimiser) -> None:
         while not self._stop.is_set():
             try:
                 await optimiser.observe()
+                await self._wait_for_use_reading(optimiser)
+                continue
             except BallastError as exc:
                 log.warning("reading the use of workloads failed: %s", exc)
             except Exception:

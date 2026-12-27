@@ -29,6 +29,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `ballast queue [--fleet]`, `queue` in `GET /status` and `GET /fleet/queue` show who waits, also on linked machines. Placement prefers a machine
   where fewer are ahead.
 - `ballast init --detect --include-integrated-gpus` also makes a pool for an integrated GPU on Windows.
+- **`ballast tray shortcut install|remove|status`** puts ballastd into the Start menu, into `~/Applications` or into the application menu of Linux.
+- **A first run without a terminal.** On a computer without a configuration the tray offers **Set up this computer**: after a confirmation it does what
+  `ballast init --detect` and `ballast service install --create-tokens` do. The dashboard shows the next steps until there is a first workload.
+- **The commit limit in the dashboard:** Settings, Advanced shows how full it is and changes `commit_guard` and `commit_floor_bytes`. Before, only the
+  command line, the configuration and MCP could. A test now fails if a setting is missing on one of them.
+- CI installs the wheel with its extras on Linux, macOS and Windows, and starts the tray from its shortcut on the last two.
 - CI runs the Windows tests on Windows. Before, those that need the real system ran nowhere.
 
 ### Changed
@@ -37,13 +43,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `ballast mcp config --client codex` also names the variables with the thread, as Codex passes on only those that are named. Print the entry again to get them.
 - `GET /status` and MCP `get_status` answer faster on macOS: memory pressure is read with one call of `sysctl` instead of two.
 - MCP `tools/list` answers faster: the description of each tool is generated once per server.
+- The daemon uses less CPU on Windows with a VRAM pool: of each graphics driver it reads five values from the registry instead of all of them.
+- On a Windows PC without an NVIDIA card, each part that needs `nvidia-smi` looks for it once in 30 seconds instead of in every sweep. If you install the driver while
+  the daemon runs, it can take that long until it is used. Once `nvidia-smi` has run, it is looked for each time, as before.
+- `GET /status` and MCP `get_status` read each workload from the state database once instead of four or five times.
+- `ballast` starts faster: the modules that detect the hardware are loaded only by the commands that need them.
+- A model server that has just started is read at once, so its use and KV-cache advice appear without waiting for the idle-reading interval.
 
 ### Fixed
 
+- A file that replaced a stale Unix socket is left in place even when it reused that socket's inode and timestamp.
 - Windows: a client that reset its connection before it was accepted could end the listener, so nobody reached the daemon, its linked machines or `ballast mcp` over HTTP any more.
 - Malformed input found by the new fuzz tests ends in a clear error: very deep JSON or TOML, bytes that are not UTF-8 on the stdio MCP server, lone
   surrogates in an MCP request, `--wait nan`, huge numbers and timeouts, and a daemon URL with spaces or control characters. A URL such as
   `http://[::1]` without a port now reaches that host, and `bcoord` reads large sizes exactly.
+- **A tray that could not start from a login entry or a menu said nothing.** It now shows the reason in a dialog. For a login entry that an
+  older version made, run `ballast tray autostart enable` again; until then it works as before.
+- On Linux, `ballast tray autostart enable` made an entry for a tray that cannot start without PyGObject. It now says what to install, as the tray does.
+- A second `ballast tray` for the same daemon showed the same icon twice. It now says that one is running, and ends.
+- The dashboard let you save a variable name that can hold a secret under the owners of reservations, and only the daemon refused it.
 - **An integrated Intel GPU took `gpu0` on Windows laptops,** and the NVIDIA card became `gpu1`. `ballast init` now names NVIDIA cards
   first, in the order of `nvidia-smi`, and makes no pool for an integrated GPU, whose memory is RAM. An existing configuration works as before.
 - **Free VRAM on Windows was about 200 MiB too high** for NVIDIA cards: what the driver reserves was missing. It is now never above what

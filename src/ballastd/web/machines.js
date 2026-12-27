@@ -132,7 +132,7 @@ export function requestCard({ fingerprint, name, expires_in_s: left }) {
   );
 }
 
-const cell = (title, ...children) => h("td", { "data-label": title }, ...children);
+const cell = (title, ...children) => h("td", { "data-label": title, role: "cell" }, ...children);
 
 const status = (tone, text) => h("span", { class: "link-state", "data-tone": tone }, text);
 
@@ -152,7 +152,7 @@ function targetRow(target) {
   const offer = target.two_way ? null : OFFERS[target.offer]?.(name);
   return h(
     "tr",
-    { "data-key": id },
+    { "data-key": id, role: "row" },
     cell("Machine", h("strong", null, name), h("div", { class: "soft id" }, address)),
     cell(
       "Status",
@@ -194,7 +194,7 @@ function dashboardRow({ fingerprint: id, name, access, seen_s: seen, introduced_
   const who = name || `Dashboard ${id.slice(0, 8)}`;
   return h(
     "tr",
-    { "data-key": id },
+    { "data-key": id, role: "row" },
     cell(
       "Dashboard",
       h("strong", null, who),
@@ -233,17 +233,17 @@ function table(key, title, note, head, rows) {
     h("p", { class: "soft" }, note),
     h(
       "table",
-      { class: "stacks" },
+      { class: "stacks", role: "table" },
       h(
         "thead",
-        null,
+        { role: "rowgroup" },
         h(
           "tr",
-          null,
-          [...head].map((name) => h("th", { scope: "col" }, name)),
+          { role: "row" },
+          [...head].map((name) => h("th", { scope: "col", role: "columnheader" }, name)),
         ),
       ),
-      h("tbody", null, rows),
+      h("tbody", { role: "rowgroup" }, rows),
     ),
   );
 }
