@@ -219,7 +219,6 @@ VIEWPORTS = (
 )
 ENGINES = ("chromium", "webkit")
 CASES = [(engine, *size) for engine, size in product(ENGINES, VIEWPORTS)]
-TOUCH_CASES = [case for case in CASES if case[3]]
 VIEWS = ("all-map", "all-list", "machine", "workload", "settings", "tour", "confirm")
 
 

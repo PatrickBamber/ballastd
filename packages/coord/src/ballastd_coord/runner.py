@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -482,7 +482,7 @@ def child(arguments: Sequence[str]) -> int:
         return 126
 
 
-def checkpoint(registry: Registry, *, sleep: Callable[[float], None] = time.sleep) -> int:
+def checkpoint(registry: Registry) -> int:
     """Called by a batch job between two pieces of work: returns when no benchmark needs quiet."""
     job_id = os.environ.get("BCOORD_JOB", "")
     if not job_id:
@@ -500,7 +500,7 @@ def checkpoint(registry: Registry, *, sleep: Callable[[float], None] = time.slee
             if reason != told:
                 say(f"pauses: {reason}")
                 told = reason
-            sleep(_POLL_S)
+            time.sleep(_POLL_S)
     except KeyboardInterrupt:
         return 128 + signal.SIGINT
     finally:
