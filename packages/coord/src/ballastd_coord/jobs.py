@@ -28,6 +28,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Final
 
+from ballastd_coord.critical import TIERS, identifiers
 from ballastd_coord.platforms.base import output
 
 if sys.platform != "win32":
@@ -48,7 +49,9 @@ __all__ = [
     "targets",
 ]
 
-FINISHED: Final = frozenset({"succeeded", "failed", "cancelled", "gave_up", "lost"})
+FINISHED: Final = frozenset(
+    {"succeeded", "failed", "cancelled", "gave_up", "dependency_failed", "lost"}
+)
 _ID_RE: Final = re.compile(r"[0-9a-f]{32}")
 _CLAIM_RE: Final = re.compile(r"[A-Za-z0-9][\x21-\x7e]{0,511}")
 _FILES: Final = (
@@ -98,6 +101,11 @@ class Record:
     wake: bool | None = None
     """Whether the thread is woken when the job ends. If not, somebody has to ask. ``None``: an
     earlier build submitted the job and did not write it down."""
+    tier: str = ""
+    priority: int = 0
+    estimate_s: float = 0.0
+    depends_on: tuple[str, ...] = ()
+    blocks: tuple[str, ...] = ()
 
     @property
     def finished(self) -> bool:
@@ -114,12 +122,14 @@ def _parse(text: str) -> Record | None:
         names = {each.name for each in fields(Record)}
         found = {name: value for name, value in data.items() if name in names}
         found["notifications"] = tuple(found.get("notifications", ()))
+        for name in ("depends_on", "blocks"):
+            found[name] = identifiers(found.get(name, ()))
         record = Record(**found)
     except (ValueError, TypeError, AttributeError):
         return None
     texts = (record.id, record.state, record.name, record.thread, record.key)
-    numbers = (record.submitted_at, record.runner)
-    if not all(isinstance(each, str) for each in texts):
+    numbers = (record.submitted_at, record.runner, record.priority, record.estimate_s)
+    if not all(isinstance(each, str) for each in texts) or record.tier not in {"", *TIERS}:
         return None
     return record if all(isinstance(each, int | float) for each in numbers) else None
 

@@ -11,18 +11,19 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Final, TypeGuard
 
 from ballastd_coord import filelock
+from ballastd_coord.critical import MOST_IDS, TIERS, identifiers
 from ballastd_coord.queuepolicy import POLICIES
 
-__all__ = ["Entry", "Job", "Registry"]
+__all__ = ["Entry", "Job", "LinksUnreadable", "Registry"]
 
-_LARGEST: Final = 8192
+_LARGEST: Final = 16384
 _THREADS_KEPT: Final = 256
 _LATEST: Final = 1e12
 _POLICY_KEPT_S: Final = 600.0
@@ -30,6 +31,14 @@ _WHY: Final = 240
 """Characters of a reason. The file of a job has to stay below what is read of it, also if each
 of them takes twelve bytes, or the job would not be on the list."""
 _LARGEST_NOTE: Final = 256 * 1024
+_ENDED_KEPT: Final = 512
+_LARGEST_LINKS: Final = 4 * 2**20
+_TRIES: Final = 5
+_PAUSE_S: Final = 0.02
+
+
+class LinksUnreadable(OSError):
+    """Who blocks whom is not known, so no job may start: it could be one that is blocked."""
 
 
 def _is_time(value: object) -> TypeGuard[float]:
@@ -61,13 +70,47 @@ class Job:
     """How long it will take, as its caller says. 0: it did not say."""
     longest_s: float = 0.0
     """How long it waits at most."""
+    tier: str = ""
+    """Its priority tier. Empty: its caller did not say, so ``queue.default_tier`` counts."""
+    depends_on: tuple[str, ...] = ()
+    blocks: tuple[str, ...] = ()
+    """What its caller declared, as IDs."""
+    blocked_on: tuple[str, ...] = ()
+    """Those that it still waits for, also because they named it with ``--blocks``."""
+    ready_at: float = 0.0
+    """When the last of them ended. 0: it never waited for one, or still does."""
+    submitted: str = ""
+    """The ID of the submitted job that this is the ``bcoord run`` of."""
+
+    @property
+    def node(self) -> str:
+        """The ID that dependencies use."""
+        return self.submitted or self.id
+
+    @property
+    def joined(self) -> float:
+        """Since when it waits for its turn. Time spent on dependencies does not count."""
+        return self.ready_at or self.since
+
+
+_LISTS: Final = ("depends_on", "blocks", "blocked_on")
+
+
+def _ids(value: object) -> tuple[str, ...]:
+    """A list of job IDs from a file. ``ValueError`` if it is something else."""
+    if not isinstance(value, list) or not all(isinstance(each, str) for each in value):
+        raise ValueError("no list of job IDs")
+    return identifiers(value, 2 * MOST_IDS)
 
 
 def _parse(text: str) -> Job | None:
     try:
         data = json.loads(text)
         names = {f.name for f in fields(Job)}
-        job = Job(**{key: value for key, value in data.items() if key in names})
+        found = {key: value for key, value in data.items() if key in names}
+        for name in _LISTS:
+            found[name] = _ids(found.get(name, []))
+        job = Job(**found)
     except (ValueError, TypeError, AttributeError):
         return None
     default = Job("", "", "")
@@ -78,7 +121,7 @@ def _parse(text: str) -> Job | None:
         )
         for f in fields(Job)
     )
-    return job if same else None
+    return job if same and (job.tier in TIERS or not job.tier) else None
 
 
 class Entry:
@@ -95,8 +138,16 @@ class Entry:
         self.job = replace(self.job, **changes)  # type: ignore[arg-type]
         self._registry.write(self._descriptor, self.job)
 
-    def close(self) -> None:
+    def close(self, state: str = "failed", why: str = "") -> None:
         with self._registry.locked():
+            self.leave(state, why)
+
+    def leave(self, state: str = "failed", why: str = "") -> None:
+        """Writes down how the job ended and takes it off the list, in one step for all others.
+        Only while :meth:`Registry.locked` is held."""
+        try:
+            self._registry.note_end(self.job, state, why)
+        finally:
             os.close(self._descriptor)
             _remove(self._path)
 
@@ -213,10 +264,61 @@ class Registry:
         return data if isinstance(data, dict) else {}
 
     def _replace(self, name: str, data: object) -> None:
-        fresh = self.directory / f"{name}.new"
         with suppress(OSError):
-            fresh.write_text(json.dumps(data), encoding="utf-8")
-            fresh.replace(self.directory / name)
+            self._must_replace(name, data)
+
+    def _must_replace(self, name: str, data: object) -> None:
+        """All of it or nothing. On Windows another program may hold the file for a moment."""
+        fresh = self.directory / f"{name}.new"
+        for left in reversed(range(_TRIES)):
+            try:
+                fresh.write_text(json.dumps(data), encoding="utf-8")
+                fresh.replace(self.directory / name)
+                return
+            except PermissionError:
+                if not left:
+                    raise
+                time.sleep(_PAUSE_S)
+
+    def ended(self) -> dict[str, dict[str, str]]:
+        """How the newest jobs of ``bcoord run`` ended. One that is not here did not succeed, as
+        far as anybody knows. Only while :meth:`locked` is held."""
+        names = ("state", "submitted", "why")
+        return {
+            job_id: {name: str(found.get(name, "")) for name in names}
+            for job_id, found in self._note("ended.json").items()
+            if isinstance(found, dict)
+        }
+
+    def note_end(self, job: Job, state: str, why: str) -> None:
+        """Without the note, whoever depends on the job does not start. Only while
+        :meth:`locked` is held."""
+        ended = self.ended()
+        ended[job.id] = {"state": state, "submitted": job.submitted, "why": why[:_WHY]}
+        self._replace("ended.json", dict(list(ended.items())[-_ENDED_KEPT:]))
+        with suppress(OSError):
+            links = self.links()
+            if links.pop(job.node, None) is not None:
+                self.write_links(links)
+
+    def links(self) -> dict[str, tuple[str, ...]]:
+        """For each job those that block it from outside. Only while :meth:`locked` is held."""
+        path = self.directory / "links.json"
+        try:
+            with path.open("rb") as file:
+                data = json.loads(file.read(_LARGEST_LINKS))
+            return {identifiers([each])[0]: _ids(found) for each, found in data.items()}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, AttributeError, RecursionError):
+            raise LinksUnreadable(
+                "links.json in the state directory of bcoord cannot be read, so it is not known "
+                "which jobs block others; remove it if none does"
+            ) from None
+
+    def write_links(self, links: Mapping[str, tuple[str, ...]]) -> None:
+        """Only while :meth:`locked` is held."""
+        self._must_replace("links.json", links)
 
     def note_turn(self, thread: str) -> None:
         """Only while :meth:`locked` is held. Without the file, only a tie is judged worse."""

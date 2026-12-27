@@ -11,17 +11,19 @@ import sys
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import FrameType
 from typing import Final
 
 from ballastd_coord import filelock, harness, host, platforms, rules
 from ballastd_coord.config import AUTO, Config, ConfigError, QueueSettings, load
+from ballastd_coord.dependencies import DependencyError, Graph
 from ballastd_coord.queuepolicy import DEFAULT_POLICY, POLICIES, Rules
-from ballastd_coord.registry import Entry, Job, Registry
+from ballastd_coord.registry import Entry, Job, LinksUnreadable, Registry
 
 __all__ = [
+    "DEPENDENCY_FAILED",
     "GAVE_UP",
     "NOT_FOUND",
     "Request",
@@ -31,11 +33,13 @@ __all__ = [
     "execute",
     "policy_of",
     "ram_pool",
+    "rules_of",
     "say",
     "thread_of",
 ]
 
 GAVE_UP: Final = 75
+DEPENDENCY_FAILED: Final = 76
 NOT_FOUND: Final = 127
 _REFUSED: Final = (4, 6)
 _POLL_S: Final = 0.5
@@ -54,6 +58,17 @@ class Request:
     run_id: str = ""
     priority: int = 0
     estimate_s: float = 0.0
+    tier: str = ""
+    depends_on: tuple[str, ...] = ()
+    blocks: tuple[str, ...] = ()
+    allow_failed: bool = False
+    """Whether a dependency that ended without success counts as done."""
+    submitted: str = ""
+    """The ID of the submitted job that this is for. Its dependencies were checked already."""
+
+
+class _Barred(Exception):
+    """The job may never start, and why."""
 
 
 def policy_of(queue: QueueSettings, status: Mapping[str, object] | None) -> str:
@@ -63,6 +78,17 @@ def policy_of(queue: QueueSettings, status: Mapping[str, object] | None) -> str:
     said = None if status is None else status.get("queue")
     name = said.get("policy") if isinstance(said, dict) else None
     return name if isinstance(name, str) and name in POLICIES else DEFAULT_POLICY
+
+
+def rules_of(
+    queue: QueueSettings, registry: Registry, status: Mapping[str, object] | None
+) -> Rules:
+    """The rules in force. While ballastd does not answer, what it last said to any job counts.
+    Only while the registry is locked."""
+    policy = policy_of(queue, status)
+    if queue.policy == AUTO and status is None:
+        policy = registry.policy() or policy
+    return Rules(policy, queue.ageing_s, queue.backfill)
 
 
 def thread_of(given: str | None, config: Config) -> str:
@@ -94,16 +120,18 @@ class _Patience:
         self._told = ""
         self._told_at = 0.0
 
-    def wait(self, reason: str) -> bool:
-        """``False`` once it took too long."""
+    def wait(self, reason: str, *, counts: bool = True) -> bool:
+        """``False`` once it took too long. The time does not begin while ``counts`` is false."""
         now = time.monotonic()
+        if not counts:
+            self._began = now
         left = self._longest_s - (now - self._began)
         if left <= 0:
             say(f"gave up after {now - self._began:.0f} s, nothing was started: {reason}")
             return False
         plain = re.sub(r"[\d.]+ [GM]iB", "", reason)
         if plain != self._told or now - self._told_at >= _REMIND_S:
-            say(f"waits, for at most {left:.0f} s more: {reason}")
+            say(f"waits, for at most {left:.0f} s more: {reason}" if counts else f"waits: {reason}")
             self._told, self._told_at = plain, now
         time.sleep(min(_POLL_S, left))
         return True
@@ -251,6 +279,9 @@ class _Run:
         self.platform = platforms.detect()
         self.signals = _Signals()
         self.noticed = False
+        self.met: set[str] = set()
+        self.ended = "failed"
+        self.why = ""
 
     def execute(self) -> int:
         request = self.request
@@ -267,18 +298,80 @@ class _Run:
             priority=request.priority,
             estimate_s=request.estimate_s,
             longest_s=self._longest_s,
+            tier=request.tier,
+            submitted=request.submitted,
         )
         try:
             with self.registry.locked():
-                entry = self.registry.add(job)
+                entry = self._enter(job)
             try:
                 return self._wait_and_start(entry)
+            except _Barred as exc:
+                self.ended, self.why = "dependency_failed", str(exc)
+                say(f"{exc}; nothing was started")
+                return DEPENDENCY_FAILED
+            except KeyboardInterrupt:
+                self.ended = "cancelled"
+                raise
             finally:
-                entry.close()
+                entry.close(self.ended, self.why)
+        except DependencyError as exc:
+            say(f"{exc}; nothing was started")
+            return 2
         except KeyboardInterrupt:
             return 128 + (self.signals.received or signal.SIGINT)
         finally:
             self.signals.restore()
+
+    def _enter(self, job: Job) -> Entry:
+        """Puts the job on the list, with its dependencies in the same step. A submitted job was
+        checked when it was submitted, and what it blocks was written down then."""
+        request = self.request
+        if not (request.submitted or request.depends_on or request.blocks):
+            return self.registry.add(job)
+        try:
+            graph = Graph(self.registry, self.config.jobs.grace_s)
+        except LinksUnreadable:
+            if not request.submitted:
+                raise
+            return self.registry.add(
+                replace(job, depends_on=request.depends_on, blocks=request.blocks)
+            )
+        if request.submitted:
+            depends_on = tuple(map(graph.canonical, request.depends_on))
+            blocks = tuple(map(graph.canonical, request.blocks))
+        else:
+            depends_on, blocks = graph.check(request.depends_on, request.blocks, parent=job.parent)
+        job = replace(job, depends_on=depends_on, blocks=blocks)
+        entry = self.registry.add(replace(job, blocked_on=graph.needed(job)))
+        if blocks and not request.submitted:
+            try:
+                graph.link(entry.job.id, blocks)
+            except BaseException:
+                entry.leave()
+                raise
+        return entry
+
+    def _look(self, entry: Entry) -> tuple[Graph | None, str | None]:
+        """All jobs, and why this one waits for others that it depends on, or ``None``.
+        :class:`_Barred` if one of them failed. Only while the registry is locked."""
+        try:
+            graph = Graph(self.registry, self.config.jobs.grace_s)
+        except LinksUnreadable as exc:
+            entry.update(state="waiting", why=str(exc))
+            return None, str(exc)
+        pending, problem = graph.verdict(
+            graph.needed(entry.job), self.met, allow_failed=self.request.allow_failed
+        )
+        if problem:
+            raise _Barred(problem)
+        reason = f"it depends on {graph.names(pending)}" if pending else None
+        if pending and (pending != entry.job.blocked_on or reason != entry.job.why):
+            entry.update(state="waiting", why=reason, blocked_on=pending, ready_at=0.0)
+        elif not pending and entry.job.blocked_on:
+            entry.update(blocked_on=(), ready_at=time.time(), why="")
+            graph.refresh()
+        return graph, reason
 
     def _wait_and_start(self, entry: Entry) -> int:
         patience = _Patience(self._longest_s)
@@ -287,11 +380,16 @@ class _Run:
             if reason is None:
                 code = self._start(entry, pool)
                 if code is not None:
+                    self.ended = "succeeded" if code == 0 else "failed"
+                    if self.signals.received is not None:
+                        self.ended = "cancelled"
                     return code
                 reason = "ballastd refused the memory just now"
                 with self.registry.locked():
                     entry.update(state="waiting", why=reason)
-            if not patience.wait(reason):
+            counts = not entry.job.blocked_on or self.request.longest_wait_s is not None
+            if not patience.wait(reason, counts=counts):
+                self.ended = "gave_up"
                 return GAVE_UP
 
     @property
@@ -299,21 +397,22 @@ class _Run:
         longest = self.request.longest_wait_s
         return self.config.longest_wait_s if longest is None else longest
 
-    def _rules(self, status: Mapping[str, object] | None) -> Rules:
-        """Never from the memory of this process: jobs with different ideas of the order would
-        wait for each other. While ballastd does not answer, what it last said to any job counts;
-        with a file that cannot be read there is no order. Only while the registry is locked."""
+    def _rules(
+        self, status: Mapping[str, object] | None, graph: Graph
+    ) -> tuple[Rules, rules.Places | None]:
+        """The rules, and the critical-path order if that is in force: it replaces the policy.
+
+        Never from the memory of this process: jobs with different ideas of the order would
+        wait for each other. With a file that cannot be read there is no order. Only while the
+        registry is locked."""
         try:
             queue = load().queue
         except ConfigError:
-            return Rules()
-        policy = policy_of(queue, status)
-        if queue.policy == AUTO and self.request.memory_bytes:
-            if status is None:
-                policy = self.registry.policy() or policy
-            else:
-                self.registry.note_policy(policy)
-        return Rules(policy, queue.ageing_s, queue.backfill)
+            return Rules(), None
+        found = rules_of(queue, self.registry, status)
+        if queue.policy == AUTO and status is not None:
+            self.registry.note_policy(found.policy)
+        return graph.order(queue, found, time.time())
 
     def _begun(self) -> frozenset[str]:
         """The jobs whose command has begun, so whose memory is held."""
@@ -321,6 +420,11 @@ class _Run:
 
     def _reason(self, entry: Entry) -> tuple[str | None, str | None]:
         """Decides, and takes the turn in the same step."""
+        if entry.job.blocked_on:
+            with self.registry.locked():
+                _, blocked = self._look(entry)
+            if blocked is not None:
+                return blocked, None
         pool = problem = None
         room = 0
         begun = self._begun()
@@ -332,9 +436,12 @@ class _Run:
             pool, room = found
             problem = self._read().problem
         with self.registry.locked():
-            jobs = self.registry.jobs()
-            queue = self._rules(status)
-            reason = rules.turn_reason(jobs, entry.job)
+            graph, blocked = self._look(entry)
+            if graph is None or blocked is not None:
+                return blocked, pool
+            jobs = graph.jobs
+            queue, places = self._rules(status, graph)
+            reason = rules.turn_reason(jobs, entry.job, places)
             if reason is None and self.request.memory_bytes:
                 memory = self._read() if pool is None else None
                 if pool is not None:
@@ -358,6 +465,7 @@ class _Run:
                     now=time.time(),
                     fits=lambda job: why(job) is None,
                     largest=None if status is None else largest(status),
+                    places=places,
                 ) or why(entry.job)
                 if reason is None:
                     self.registry.note_turn(self.request.thread)
@@ -441,10 +549,21 @@ class _Run:
             marker.unlink(missing_ok=True)
 
 
+def _held(request: Request, registry: Registry) -> bool:
+    """Whether another job was declared to come before this submitted one."""
+    if not request.submitted:
+        return False
+    with registry.locked():
+        return request.submitted in registry.links()
+
+
 def execute(request: Request, config: Config, registry: Registry) -> int:
     if shutil.which(request.command[0]) is None:
         say(f"command not found: {request.command[0]}")
         return NOT_FOUND
+    if not config.enabled and (request.depends_on or request.blocks or _held(request, registry)):
+        say("off, so nobody looks after dependencies; nothing was started: run `bcoord enable`")
+        return 2
     if not config.enabled:
         say("off, so the command runs as it is; `bcoord enable` turns it on")
         _begins()

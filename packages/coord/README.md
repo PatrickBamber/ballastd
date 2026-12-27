@@ -46,6 +46,8 @@ does the batch job get a smaller share.
 the policy of ballastd if that runs, else `first_fit`. A job goes ahead of all others once it has waited for `queue.ageing_s`. With
 `queue.backfill = true` a job that fits may pass one that does not. A benchmark keeps its own turn, and a job that another job started does not queue.
 
+As soon as any job has a tier or a dependency, the [critical path](#tiers-dependencies-and-the-critical-path) takes the place of that policy.
+
 **A benchmark** never stops a job. It waits until the batch jobs end. A long batch job can let it
 go first: call `bcoord checkpoint` between two steps. It returns at once if no benchmark waits,
 and otherwise when the benchmark has ended. If a script of yours starts jobs
@@ -54,6 +56,68 @@ with `bcoord run` itself, it counts as paused while one of them pauses, or waits
 **Only jobs that were started with `bcoord run` take part.** A `latency` job and any other
 program go on during a benchmark. `bcoord` is an agreement between programs that work together, not
 a protection against others.
+
+## Tiers, dependencies and the critical path
+
+`run` and `submit` take these options:
+
+```sh
+bcoord run --tier background -- ./backup.sh       # critical, high, normal (default) or background
+bcoord submit -- make                             # prints an ID, here BUILD
+bcoord submit --depends-on BUILD -- pytest -q     # begins only after BUILD succeeded
+bcoord submit --blocks TESTS -- ./fix.sh          # TESTS, which has not begun, waits for this one too
+bcoord queue                                      # what runs, what is next, what is blocked, the critical path
+```
+
+`--depends-on` and `--blocks` take up to 32 IDs each, with commas or repeated. They are those of `submit`, `queue` and `status`, also of jobs
+that `bcoord run` started. To block a job is the same as to be a dependency of it.
+
+**A job never starts before its dependencies succeeded.** This holds for every class, and also with `queue.critical_path = false`.
+
+| What happens | Result |
+| --- | --- |
+| A dependency failed, was cancelled, gave up, or had a failed dependency itself | nothing is started, exit code 76. A submitted job is `dependency_failed`, with the reason |
+| The same, with `--allow-failed-dependencies` | the job starts |
+| Nobody saw the end of a dependency: `lost`, or its `bcoord` was killed | nothing is started, exit code 76, in any case: the command may still run |
+| An ID is malformed, unknown or no longer remembered | refused, exit code 2 |
+| `--blocks` names a job that has begun or ended | refused, exit code 2 |
+| The jobs would wait for each other for ever, also through the job that started this one | refused, exit code 2 |
+| `bcoord` is off | refused, exit code 2: nobody would look after the dependency |
+| `links.json` is damaged | no job starts until it is readable or removed; `bcoord status` says so |
+
+Time spent on dependencies does not count for `wait.longest_s` or for ageing. An explicit `--max-wait` counts all of it.
+
+**The critical path.** The jobs that have not ended form a graph. For each of them:
+
+- the *effective tier* is the highest of its own and of all jobs that wait for it, directly or not;
+- the *length* is that of the longest chain that begins with it. Each job counts as 1. If any linked job has an `--estimate`, seconds
+  count instead, and a linked job without one counts as the mean of the others. What a running job has done already is not taken off.
+
+The critical path begins with the job that has the highest effective tier, then the greatest length, and goes on to the dependent
+that is first by the same rule. Ties go to the longer wait, then to the smaller ID.
+
+**The order.** The highest score goes first. It is the sum of:
+
+| Points | For |
+| --- | --- |
+| 30000, 20000, 10000, 0 | the effective tier: `critical`, `high`, `normal`, `background` |
+| 4000 | being on the critical path |
+| 2000 | unblocking at least one job |
+| up to 1000 | the length, as a part of the longest one, if it unblocks any |
+| up to 900 | 1 for each job that it unblocks, directly or not |
+| -1000 to 1000 | `--priority` |
+| `queue.ageing_boost` for each second | having waited longer than `queue.ageing_s` |
+
+So a job never passes one of a higher effective tier, but by ageing. The points for ageing have no limit, so new work cannot hold back old
+work for ever. With the defaults, a `background` job passes every new job after 700 seconds at the latest. Equal scores go to the longer wait, then to the
+smaller ID.
+
+This order counts for jobs of one class that wait for memory, and for benchmarks. A `batch` job without `--mem` starts at once if no
+benchmark waits or runs, whatever its tier. It is in force only while some job names a tier or a dependency; otherwise `queue.policy` counts
+as before. `queue.backfill` works with both.
+
+`bcoord queue --json`, and `schedule` in `bcoord status --json`, have `order`, `critical_path` (`current` is the job that has to end
+first, `jobs` the whole path), `running`, `queued` (with `position` and `score`), `blocked` (with `waiting_on`) and `problem`.
 
 ## Jobs that outlive the shell
 
@@ -78,6 +142,7 @@ bcoord cancel ID                             # asks it to end, and forces it aft
 | `succeeded`, `failed` | it ended, with this `exit_code` |
 | `cancelled` | it was ended by `bcoord cancel` |
 | `gave_up` | it waited longer than `--max-wait`; nothing was started |
+| `dependency_failed` | a job that it depends on did not succeed; nothing was started |
 | `lost` | nobody looked after it any more, so its end is not known |
 
 A submitted job keeps two small processes besides `bcoord run` until it ends: about 18 MiB more for each job, measured on Linux (arm64). `submit` frees the
@@ -184,6 +249,9 @@ longest_s = 900
 [queue]
 policy = "auto"
 ageing_s = 300
+ageing_boost = 100
+default_tier = "normal"
+critical_path = true
 backfill = false
 
 [limits]
@@ -223,7 +291,7 @@ bcoord config reset weights.batch
 ```
 
 The settings are `weights.latency`, `weights.batch`, `weights.benchmark` (1 to 10000), `memory.headroom`, `wait.longest_s`,
-`queue.policy`, `queue.ageing_s`, `queue.backfill`,
+`queue.policy`, `queue.ageing_s` (0 to 86400, 0 is off), `queue.ageing_boost` (0.01 to 1000000), `queue.default_tier`, `queue.critical_path`, `queue.backfill`,
 `limits.allowed`, `macos.batch` (`utility`, `background` or `nice`) and those of `[jobs]`, which the file explains. The command refuses what the file would refuse, changes only that one value and keeps your comments. It counts for
 jobs that start afterwards.
 
@@ -294,7 +362,7 @@ real `bcoord` command. A generic client entry:
 | `wait_job` | `job_id`, `timeout_s?` (at most 300, default 60) |
 | `get_output` | `job_id`, `max_bytes?` (at most 1 MiB, default 16384) |
 | `cancel_job` | `job_id`, `thread?` |
-| `submit_job`, only with `--allow-submit` | `command` (a list), `cwd?`, `class?`, `memory?`, `label?`, `key?`, `thread?`, `run_id?`, `max_wait_s?`, `wake?` |
+| `submit_job`, only with `--allow-submit` | `command` (a list), `cwd?`, `class?`, `memory?`, `label?`, `key?`, `thread?`, `run_id?`, `max_wait_s?`, `tier?`, `depends_on?` and `blocks?` (lists of IDs, at most 32), `allow_failed_dependencies?`, `wake?` |
 
 An answer about one job has `done`. A tool that fails answers with `isError` and `{"error": text}`.
 
@@ -310,6 +378,9 @@ One small file for each running job in `~/.local/state/bcoord`, which only you c
 name of the program or your `--label`, the memory and the process ID. It never stores arguments or
 environment variables. The file goes when the job ends. If `bcoord` itself was killed with
 `kill -9`, the command it started goes on, but is no longer on the list.
+
+`ended.json` holds the ID and the result of the last 512 jobs of `bcoord run`, for those that depend on them. `links.json` holds the IDs of
+jobs that others block. Neither has a name, a command or an output.
 
 A submitted job has a directory in `~/.local/state/bcoord/async` with its record and the last part of its output (`jobs.output`). The output is
 what the command prints, so it can hold secrets if the command prints them. The record has the thread, the state, the times and the
