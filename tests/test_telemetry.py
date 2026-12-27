@@ -156,7 +156,7 @@ def test_fewer_files_delete_only_the_extra_ones(place: Path) -> None:
     assert files(place) == {"host.jsonl", "host.1.jsonl", *others}
 
 
-def test_switched_off_writes_nothing_and_keeps_the_files(place: Path) -> None:
+def test_switched_off_writes_only_that_and_keeps_the_files(place: Path) -> None:
     log = TelemetryLog(place, AdvancedSettings())
     log.note(marked(1))
     log.flush()
@@ -164,13 +164,16 @@ def test_switched_off_writes_nothing_and_keeps_the_files(place: Path) -> None:
     log.configure(limits(telemetry_log=False, telemetry_files=1))
     log.note(marked(3))
     log.flush()
-    assert numbers(place) == [1]
+    log.configure(limits(telemetry_log=False, telemetry_files=2))
+    log.flush()
+    assert [entry["kind"] for entry in read_records(place)] == ["decision", "off"]
     log.configure(AdvancedSettings())
     log.note(marked(4))
     log.close()
     log.note(marked(5))
     log.flush()
-    assert numbers(place) == [1, 4]
+    kinds = ["decision", "off", "decision"]
+    assert [entry["kind"] for entry in read_records(place)] == kinds
 
 
 def test_switched_off_from_the_start_makes_no_directory(place: Path) -> None:
@@ -343,7 +346,7 @@ def test_switching_off_during_a_flush_leaves_no_negative_count(
         log.flush()
     log.configure(AdvancedSettings())
     log.flush()
-    assert [e["kind"] for e in read_records(place)] == ["dropped", "decision"]
+    assert [e["kind"] for e in read_records(place)] == ["dropped", "decision", "off"]
 
 
 def test_a_directory_that_is_not_private_is_not_pruned(
@@ -678,4 +681,5 @@ def test_switched_off_there_is_no_problem_any_more(tmp_path: Path) -> None:
     log.flush()
     assert problem(log) is not None
     log.configure(limits(telemetry_log=False))
+    log.flush()
     assert problem(log) is None

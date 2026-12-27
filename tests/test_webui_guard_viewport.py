@@ -344,8 +344,9 @@ def open_advanced(page: Any) -> None:
 
 
 def close_settings(page: Any) -> None:
-    page.locator("#about-close").click()
-    page.locator("#about[open]").wait_for(state="detached")
+    if page.locator("#about[open]").count():
+        page.locator("#about-close").click()
+        page.locator("#about[open]").wait_for(state="detached")
 
 
 def open_details(page: Any) -> None:
@@ -452,8 +453,8 @@ def test_the_live_part_says_the_memory_and_the_pressure(measured: Measured) -> N
 
 def test_the_recorder_tells_how_the_run_ended(measured: Measured) -> None:
     width = measured.width
-    assert "without a clean end" in (measured.read("banner") or ""), measured.broken
-    assert "Computer stopped" in (measured.read("run") or "")
+    assert "No clean end was recorded" in (measured.read("banner") or ""), measured.broken
+    assert "Computer restarted" in (measured.read("run") or "")
     timeline = measured.read("timeline")
     assert timeline, measured.broken
     assert min(timeline["width"], timeline["height"]) > 0, timeline
@@ -463,7 +464,7 @@ def test_the_recorder_tells_how_the_run_ended(measured: Measured) -> None:
     assert endmark, measured.broken
     assert endmark["left"] >= -0.5, endmark
     assert endmark["right"] <= width + 0.5, endmark
-    assert "Computer stopped" in (measured.read("endword") or "")
+    assert "Computer restarted" in (measured.read("endword") or "")
 
 
 def test_the_recorder_lists_the_refusal_and_the_throttle(
@@ -591,6 +592,7 @@ def test_a_setting_saved_in_the_form_is_seen_everywhere(desk: Desk, daemon: Daem
         assert daemon.floor() == GIB
         assert saved_in_the_file(daemon.state) == []
     finally:
+        close_settings(page)
         daemon.reset_floor()
 
 
@@ -606,6 +608,7 @@ def test_a_change_through_the_api_shows_when_the_form_opens_again(
         open_advanced(page)
         input_shows(page, "3")
     finally:
+        close_settings(page)
         daemon.reset_floor()
 
 

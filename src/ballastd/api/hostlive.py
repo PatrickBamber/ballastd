@@ -50,6 +50,7 @@ from ballastd.probes.protocol import (
 from ballastd.probes.windows_memory import WindowsMemoryProbe
 
 __all__ = [
+    "MADE_UP",
     "HostLiveMonitor",
     "HostSource",
     "Recorded",
@@ -59,6 +60,9 @@ __all__ = [
 
 Platform = Literal["linux", "darwin", "win32", "other"]
 _T = TypeVar("_T")
+
+MADE_UP: Final[frozenset[DriverKind]] = frozenset({"fake", "demo"})
+"""Drivers whose host is made up."""
 
 _FRESH_S: Final = 2.0
 _STALE_S: Final = 20.0
@@ -135,7 +139,7 @@ def host_source(
     environ: Mapping[str, str] = os.environ,
 ) -> HostSource | None:
     """The reads of this computer; ``None`` for a driver whose host is made up."""
-    if driver in ("fake", "demo"):
+    if driver in MADE_UP:
         return None
     if hostos.is_macos():
         mac = MacosUnifiedMemoryProbe()

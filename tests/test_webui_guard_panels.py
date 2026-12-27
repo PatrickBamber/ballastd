@@ -273,7 +273,7 @@ def recorded(tmp_path: Path, found: dict[str, Any] | None) -> str:
 def test_an_unclean_end_says_only_what_is_known(tmp_path: Path) -> None:
     said = recorded(tmp_path, stopped("computer"))
     for part in (
-        "The computer stopped without a clean end.",
+        "No clean end was recorded. The computer restarted later.",
         "Lowest available memory 1.00 GiB",
         "Worst pressure Critical",
         "Biggest programs at",
@@ -286,16 +286,22 @@ def test_an_unclean_end_says_only_what_is_known(tmp_path: Path) -> None:
         assert part in said
     assert "panic" not in said.lower()
     daemon = recorded(tmp_path, stopped("daemon"))
-    assert "The daemon stopped without a clean end. The computer kept running." in daemon
+    assert "The daemon started again later. The computer kept running." in daemon
     clean = recorded(tmp_path, stopped("clean"))
-    assert "without a clean end" not in clean
+    assert "No clean end" not in clean
 
 
 def test_every_end_has_its_words(tmp_path: Path) -> None:
     ends = ["clean", "computer", "daemon", "running", "unknown"]
     runs = [run(number, end) for number, end in enumerate(ends)]
     said = recorded(tmp_path, flight(runs=runs, run=0))
-    for words in ("Clean end", "Computer stopped", "Daemon stopped", "Running", "End not known"):
+    for words in (
+        "Clean end",
+        "Computer restarted",
+        "Daemon restarted",
+        "Running",
+        "End not known",
+    ):
         assert words in said
     assert "This run has no sample yet." in said
 
@@ -336,7 +342,7 @@ def test_a_gap_breaks_the_line_and_the_band(tmp_path: Path) -> None:
 def test_the_chart_leaves_out_lanes_without_data(tmp_path: Path) -> None:
     said = evaluate(tmp_path, "text(rec.chartView(given, 600))", stopped("computer"))
     assert "Available memory" in said
-    assert "Computer stopped" in said
+    assert "Computer restarted" in said
     assert "Swap files" not in said
     marks = evaluate(
         tmp_path,

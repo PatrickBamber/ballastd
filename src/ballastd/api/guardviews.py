@@ -15,6 +15,7 @@ from fastapi import FastAPI, Request
 from ballastd import flightlog
 from ballastd.api.flightrecorder import register_flight_recorder
 from ballastd.api.hostlive import (
+    MADE_UP,
     HostLiveMonitor,
     Recorded,
     host_source,
@@ -61,7 +62,12 @@ def register_guard_views(
     boot: Callable[[], str | None],
     reader: Callable[[Request], Awaitable[None]],
 ) -> None:
-    """``boot`` gives the raw id of the current boot, or ``None`` before the daemon started."""
+    """``boot`` gives the raw id of the current boot, or ``None`` before the daemon started.
+
+    A daemon with a made-up host does not show the log that a real one left in ``state_dir``.
+    """
     recorded = partial(recorded_now, state_dir, boot)
-    register_host_live(app, HostLiveMonitor(host_source(driver), recorded), reader)
-    register_flight_recorder(app, lambda: state_dir, boot, reader)
+    source = host_source(driver)
+    log_of = None if driver in MADE_UP else state_dir
+    register_host_live(app, HostLiveMonitor(source, recorded), reader)
+    register_flight_recorder(app, lambda: log_of, boot, reader)

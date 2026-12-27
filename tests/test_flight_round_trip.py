@@ -108,3 +108,35 @@ def test_the_recorder_reads_what_the_crash_log_wrote(tmp_path: Path) -> None:
 
     newest = latest(directory, boot_hash("new"), private=NOBODY)
     assert newest == (clean.samples[0], clean.programs[0])
+
+
+def test_a_recorder_that_was_switched_off_is_no_crash(tmp_path: Path) -> None:
+    directory = tmp_path / "telemetry"
+    log = TelemetryLog(directory, AdvancedSettings(), clock=lambda: NOW, boot_id="old")
+    for record in story():
+        log.note(record)
+    log.flush()
+    log.configure(AdvancedSettings(telemetry_log=False))
+    log.note(stop_record())
+    log.close()
+    write(directory, "new", NOW + 3 * 86_400, *story())
+
+    quiet, now = split_runs(read_log(directory, private=NOBODY).records)
+    assert run_end(quiet, now, now=NOW, boot=boot_hash("new")) == "unknown"
+    assert "recorder.off" in [event.code for event in run_events(quiet, "unknown")]
+
+
+def test_a_recorder_that_was_switched_on_again_tells_the_end(tmp_path: Path) -> None:
+    directory = tmp_path / "telemetry"
+    log = TelemetryLog(directory, AdvancedSettings(), clock=lambda: NOW, boot_id="old")
+    log.note(start_record("0.7.0"))
+    log.configure(AdvancedSettings(telemetry_log=False))
+    log.flush()
+    log.configure(AdvancedSettings())
+    for record in story()[1:]:
+        log.note(record)
+    log.flush()
+    write(directory, "new", NOW + 60, *story())
+
+    crashed, now = split_runs(read_log(directory, private=NOBODY).records)
+    assert run_end(crashed, now, now=NOW + 60, boot=boot_hash("new")) == "computer"

@@ -214,8 +214,8 @@ All must pass with zero warnings before committing. Verification runbook:
   (never one of ballastd's); without a usable key nothing is sent. Rates come from `tokens_since`: per series, none after a restart of the server. An `argv` leaves the API only through `masked` and `homeless` (a home folder is `~`).
 - `GET /host/live` and `GET /flight-recorder` only read, never enter a decision and never cross a link. The recorder log is not trusted: only known
   fields, numbers in range, program names (`flightlog.program_name`) and short codes leave it, never free text, a path or an argument. A damaged line
-  is left out and counted. "The computer stopped" is said only if the next record is of another boot; a crash is never claimed. A daemon with a
-  made-up host (`fake`, `demo`) shows no figure of the real one.
+  is left out and counted. "The computer restarted" is said only if the next record is of another boot; a crash is never claimed, and nothing
+  is said about the end of a run whose recorder was switched off. A daemon with a made-up host (`fake`, `demo`) shows no figure of the real one, also none from its log.
 - ballastd sends nothing about itself to anybody. FastAPI's own telemetry is switched off where an app is made, whatever the environment says.
 - The GUI is static and has no privileges: only the exact `UI_PATHS` (and the two `OPEN_SIGN_IN_PATHS`) skip `AuthGate`, and
   its script uses the public API. Its colours, spacing and type
