@@ -310,11 +310,15 @@ class TelemetryLog:
             self._trim()
 
     def configure(self, settings: AdvancedSettings) -> None:
-        """In force at once. Switched off, it writes nothing and keeps the files."""
+        """In force at once. Switched off, it keeps the files and writes only that it was switched
+        off, so that nobody takes the end of the entries for a crash."""
         with self._lock:
-            self._settings = settings
+            recorded, self._settings = self._settings.telemetry_log, settings
             if not settings.telemetry_log:
-                self._queue.clear()
+                if recorded:
+                    self._queue.clear()
+                    if not self._closed:
+                        self._queue.append(self._line("off", {}))
                 self._dropped = 0
                 self.problem = None
                 return
@@ -335,7 +339,7 @@ class TelemetryLog:
         with self._io:
             with self._lock:
                 settings = self._settings
-                if not settings.telemetry_log or not (self._queue or self._dropped):
+                if not (self._queue or self._dropped):
                     return
                 batch = list(self._queue)
                 self._queue.clear()
@@ -348,7 +352,7 @@ class TelemetryLog:
                 self._write(lines, settings, done)
                 self.problem = None
             except (OSError, PlatformUnsupportedError) as exc:
-                self.problem = _problem_of(exc)
+                self.problem = _problem_of(exc) if self._settings.telemetry_log else None
             with self._lock:
                 written = done[0]
                 if dropped and written:

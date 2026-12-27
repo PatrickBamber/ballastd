@@ -582,6 +582,16 @@ its tab is visible.
   page (up to 5 minutes, kept in the page only).
 - **Workloads:** a card each, with state, share of the pool and controls. **Who uses what**
   draws owners, workloads, pools and dependencies.
+- **Memory guard, live:** how tight the memory of this computer is, with RAM, swap, the disk that swap
+  grows on, and what the system adds: compressor segments (macOS), memory stalls (Linux), commit
+  charge (Windows). Compressor segments, swap files and the heaviest programs come from the recorder
+  log, so they show only while something writes it. Programs are listed by name only. What this system does not have is
+  named as such, and what could not be read is never shown as 0.
+- **Flight recorder:** what happened before the last stop. It reads the recorder log in
+  `<state_dir>/telemetry`, also that of earlier boots, and marks pressure, refused work and
+  throttling on one timeline, with a table of the events. Without a log it says so.
+- **Memory guard settings:** every setting of `[advanced]`, with its range and where its value comes
+  from. A change applies at once, as with `ballast advanced`.
 - **Details:** click a card (or press Enter). A drawer shows reserved, current and highest
   memory, use, owner, run time, events, dependencies, command and server figures. History is
   kept in memory (half an hour, 32 events) and starts again when ballastd restarts. What looks

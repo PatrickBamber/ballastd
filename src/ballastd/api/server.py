@@ -63,6 +63,7 @@ from ballastd.api.auth import (
 )
 from ballastd.api.environments import Environments
 from ballastd.api.fleet import register_fleet
+from ballastd.api.guardviews import register_guard_views
 from ballastd.api.machines import register_machines
 from ballastd.api.placement import register_placement
 from ballastd.api.queueview import register_fleet_queue
@@ -613,6 +614,13 @@ def create_app(
         guarded=auth.enabled,
     )
     register_sign_in(app, auth, signins)
+    register_guard_views(
+        app,
+        driver=settings.driver,
+        state_dir=Path(settings.config.state_dir),
+        boot=lambda: engine.boot_id if (engine := runtime.orchestrator_or_none) else None,
+        reader=_require(Scope.READ),
+    )
     app.state.auth = auth
     app.state.links = links
     app.state.runtime = runtime
