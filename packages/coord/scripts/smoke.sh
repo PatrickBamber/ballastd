@@ -175,7 +175,7 @@ ln -s "$WORK/daemon/bin/ballast" "$WORK/bin/ballast"
 ballast serve --config "$CONFIG" --fake --port "$PORT" >"$WORK/daemon.log" 2>&1 &
 DAEMON=$!
 left=100
-until ballast --url "http://127.0.0.1:$PORT" status >/dev/null 2>&1 || [ "$left" = 0 ]; do
+until ballast status --url "http://127.0.0.1:$PORT" >/dev/null 2>&1 || [ "$left" = 0 ]; do
     left=$((left - 1))
     sleep 0.2
 done
