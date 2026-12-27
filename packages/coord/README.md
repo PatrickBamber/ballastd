@@ -41,6 +41,11 @@ started. `--max-wait 0` does not wait at all.
 **Priorities are soft.** If the processor is idle, a batch job uses all of it. Only when it is short
 does the batch job get a smaller share.
 
+**Who goes first for memory.** When several jobs of a class wait with `--mem`, `queue.policy` orders them: `fifo`, `priority` (`--priority N`),
+`shortest` (`--estimate SECONDS`), `fair_share` (by agent thread) or `deadline` (`--max-wait`). `first_fit` is no order. The default, `auto`, is
+the policy of ballastd if that runs, else `first_fit`. A job goes ahead of all others once it has waited for `queue.ageing_s`. With
+`queue.backfill = true` a job that fits may pass one that does not. A benchmark keeps its own turn, and a job that another job started does not queue.
+
 **A benchmark** never stops a job. It waits until the batch jobs end. A long batch job can let it
 go first: call `bcoord checkpoint` between two steps. It returns at once if no benchmark waits,
 and otherwise when the benchmark has ended. If a script of yours starts jobs
@@ -58,8 +63,8 @@ An agent that waits in its shell for a long command can do nothing else. `submit
 returns at once:
 
 ```sh
-bcoord submit --mem 8G --wake -- pytest -q   # prints the ID of the job
-bcoord jobs                                  # yours and all others; --mine for those of this thread
+bcoord submit --mem 8G -- pytest -q          # prints the ID of the job
+bcoord jobs                                  # yours and all others; --mine or --thread ID for one thread
 bcoord status ID                             # its state, and why it waits
 bcoord wait ID --timeout 60                  # 0 only if it succeeded, else its exit code or 1; 124 if it is not done yet
 bcoord output ID --bytes 16K                 # the last part of what it printed
@@ -92,14 +97,21 @@ shell, but does not make a job faster; the agent hears of the end a few seconds 
 - *the same command is submitted twice:* two jobs, unless both have the same `--key`. Then there is one, also if both
   arrive at once. The same key with another command, other options or in another directory is refused. A repeated submission does not change who is told. A key counts for as long as the record is kept.
 
-**Being told.** `--wake` runs `jobs.wake_command` for the thread that submitted the job. The default is `t3 thread send`, which starts a new turn
-in an idle thread of T3 Code. If the thread is busy, the message is its next turn; if it waits for an answer from
-you, T3 Code takes the message as that answer, so do not use it in a thread that asks questions. `--notify COMMAND` runs a command (no shell) with the record as JSON on its standard
-input and in `BCOORD_JOB_ID`, `_NAME`, `_STATE`, `_EXIT_CODE` and `_THREAD`. `--webhook URL` sends the same JSON with `POST`. It has to be on this computer,
-unless `jobs.webhook_remote` allows others, and then only with `https`. Redirects are not followed. Being told twice is possible, so use the ID.
+**Being told.** `bcoord wait` always works. A message is extra: `--wake`, or `jobs.wake = true`, runs the wake command of
+`jobs.harness` for the thread of the job. Waking is off by default, and no wake command is set. If nobody can be woken (no thread, no
+command, the program not found, an unknown harness), the job starts all the same. `submit` then says on stderr why and
+to use `bcoord wait ID`. `submit --json` and the record have `wake`, which is true only if a wake command is set up for the job.
+`submit --json` also has `wake_problem`. See [Any agent harness](#any-agent-harness).
 
-**Whose job it is.** `jobs.thread_env` may not name a variable that can hold a secret, such as one with `TOKEN` in its name. A job belongs to the thread in the first variable of `jobs.thread_env` that is set, or in `--thread`. Another thread
-needs `--force` to cancel it. That prevents mistakes, not misuse: all jobs run as the same user. With `--mem` and ballastd, the
+`--notify COMMAND` runs a command (no shell) with the record as JSON on its standard input and in `BCOORD_JOB_ID`, `_NAME`, `_STATE`,
+`_EXIT_CODE` and `_THREAD`. `--webhook URL` sends the same JSON with `POST`. It has to be on this computer, unless
+`jobs.webhook_remote` allows others, and then only with `https`. Redirects are not followed. Being told twice is possible, so use
+the ID.
+
+**Whose job it is.** A job belongs to the thread in `--thread`, or in the first variable of `jobs.thread_env` that is set. The default
+is `BALLAST_OWNER_THREAD`, which ballastd reads too. `jobs.thread_env` may not name a variable that can hold a secret, such as one
+with `TOKEN` in its name. Another thread needs `--force` to cancel the job. If no variable names your thread, pass
+`bcoord cancel ID --thread ID`. That prevents mistakes, not misuse: all jobs run as the same user. With `--mem` and ballastd, the
 thread and the job are also shown at the reservation.
 
 ## Platforms
@@ -165,6 +177,11 @@ headroom = "2G"
 [wait]
 longest_s = 900
 
+[queue]
+policy = "auto"
+ageing_s = 300
+backfill = false
+
 [limits]
 allowed = false
 
@@ -177,9 +194,10 @@ shown = "64K"
 wait_s = 60
 grace_s = 10
 end_leftovers = true
-thread_env = "T3CODE_THREAD_ID"
+harness = "command"
+thread_env = "BALLAST_OWNER_THREAD"
 wake = false
-wake_command = "t3 thread send {thread} {message}"
+wake_command = ""
 notify = ""
 webhook = ""
 webhook_remote = false
@@ -201,6 +219,7 @@ bcoord config reset weights.batch
 ```
 
 The settings are `weights.latency`, `weights.batch`, `weights.benchmark` (1 to 10000), `memory.headroom`, `wait.longest_s`,
+`queue.policy`, `queue.ageing_s`, `queue.backfill`,
 `limits.allowed`, `macos.batch` (`utility`, `background` or `nice`) and those of `[jobs]`, which the file explains. The command refuses what the file would refuse, changes only that one value and keeps your comments. It counts for
 jobs that start afterwards.
 
@@ -209,8 +228,77 @@ when nobody else needs the processor, so use it only for jobs that run out of co
 
 ## Agents
 
-`bcoord enable --skill claude-code` or `--skill codex` also writes a short skill, which tells the
-agent when to use `bcoord run`. There is no hook and no MCP server: the agent calls the command.
+`bcoord enable --skill claude-code` or `--skill codex` also writes a short skill, which tells the agent when to use `bcoord`. For any
+other program, `bcoord skill` prints the same text. There is no hook: the agent calls the command, or uses [`bcoord mcp`](#bcoord-mcp).
+
+## Any agent harness
+
+A *harness* is the program that runs your agent. `bcoord` assumes none. `jobs.harness` says how to meet it:
+
+| `jobs.harness` | Thread of a job | Who is woken |
+| --- | --- | --- |
+| `command` (default) | the first variable of `jobs.thread_env` that is set | what `jobs.wake_command` runs; empty: nobody |
+| `none` | the same | nobody |
+| `t3-code` | `T3CODE_THREAD_ID`, then `jobs.thread_env` | `t3 thread send {thread} {message}`; `jobs.wake_command` is ignored |
+
+`--thread` comes before any variable. A name that is not in the table, such as `my-agent`, breaks no command: nobody is woken, and
+`bcoord` says so. Only a value that is no name (small letters, digits and `-`) is refused, as with every other setting.
+
+**A command of your own.** `jobs.wake_command` is a program and its arguments. No shell reads it. `{thread}`, `{message}` and `{id}`
+(the job) are filled in, also inside an argument such as `--to={thread}`. The name of the program cannot hold one. A thread is needed
+only if `{thread}` is used. With a program `my-agent` that sends a message to a thread:
+
+```sh
+bcoord config set jobs.wake_command "my-agent send {thread} {message}"
+bcoord submit --wake --thread ID -- pytest -q
+```
+
+**T3 Code** is a preset that you choose:
+
+```sh
+bcoord config set jobs.harness t3-code
+bcoord submit --wake -- pytest -q
+```
+
+It starts a new turn in an idle thread. If the thread is busy, the message is its next turn. If it waits for an answer from you,
+T3 Code takes the message as that answer, so do not use it in a thread that asks questions.
+
+**Polling** works with every harness, and is what remains if nobody can be woken: `bcoord wait ID --timeout 60`, and again while the
+exit code is 124.
+
+**From an earlier build.** The defaults of `jobs.thread_env` (was `T3CODE_THREAD_ID`) and `jobs.wake_command` (was
+`t3 thread send {thread} {message}`) changed. `bcoord enable` had written every default into the file, so such a `config.toml` still
+holds both T3 Code values and works as before. Only without a file, or without those keys, run
+`bcoord config set jobs.harness t3-code`, and do it before you repeat a `--key` or cancel a job that is still running: until then
+`bcoord` does not know your thread. An installed skill that differs from the new text is left alone: remove the file and run
+`bcoord enable --skill` again.
+
+## `bcoord mcp`
+
+For an agent that speaks the Model Context Protocol. It runs over stdio, with no port, no dependency and no state. Each tool runs the
+real `bcoord` command. A generic client entry:
+
+```json
+{"mcpServers": {"bcoord": {"command": "bcoord", "args": ["mcp"]}}}
+```
+
+| Tool | Arguments |
+| --- | --- |
+| `get_status` | none |
+| `list_jobs` | `thread?` |
+| `get_job` | `job_id` |
+| `wait_job` | `job_id`, `timeout_s?` (at most 300, default 60) |
+| `get_output` | `job_id`, `max_bytes?` (at most 1 MiB, default 16384) |
+| `cancel_job` | `job_id`, `thread?` |
+| `submit_job`, only with `--allow-submit` | `command` (a list), `cwd?`, `class?`, `memory?`, `label?`, `key?`, `thread?`, `run_id?`, `max_wait_s?`, `wake?` |
+
+An answer about one job has `done`. A tool that fails answers with `isError` and `{"error": text}`.
+
+Without `--allow-submit` an agent can look, wait and cancel. With it, it can also start commands, without a shell and with your rights.
+A harness may ask you before it runs something in a shell, and an MCP tool can get around that. Add `"--allow-submit"` to `args` only
+if that is what you want.
+
+On Windows the server starts and `get_status` works. The job tools answer with the error that submitted jobs are not possible there.
 
 ## What it stores
 
@@ -235,4 +323,5 @@ scripts/smoke.sh   # installs into a temporary directory, runs it, also with a r
 ## Why
 
 [Decision record 0011](https://github.com/PatrickBamber/ballastd/blob/main/docs/decisions/0011-coord-add-on.md)
-has the reasons and the limits.
+has the reasons and the limits,
+[0020](https://github.com/PatrickBamber/ballastd/blob/main/docs/decisions/0020-harness-adapters.md) those for harnesses and MCP.
