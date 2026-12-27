@@ -1013,6 +1013,8 @@ def test_an_open_reader_on_windows(tmp_path: Path, lets_go: bool) -> None:
 
 
 def test_readers_and_writers_of_one_file_do_not_fail_each_other(tmp_path: Path) -> None:
+    """The readers pause as every real one does. On Windows a file that is open without a break
+    cannot be replaced at all, however long one waits."""
     store, other = Store(tmp_path / "links"), Store(tmp_path / "links")
     named(store, "0")
     done, problems, seen = threading.Event(), list[Exception](), [0, 0]
@@ -1023,6 +1025,7 @@ def test_readers_and_writers_of_one_file_do_not_fail_each_other(tmp_path: Path) 
                 if not other.read().preferences:
                     raise ValueError("the file was gone for a moment")
                 seen[which] += 1
+                time.sleep(0.005)
         except (OSError, ValueError) as exc:
             problems.append(exc)
 
