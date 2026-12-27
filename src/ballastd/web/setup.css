@@ -173,6 +173,19 @@
   }
 }
 
+.adv-title {
+  margin: var(--space-3) 0 0;
+}
+
+.adv-folder {
+  width: 100%;
+  min-height: 2.75rem;
+}
+
+.tune[data-wrong="true"] .adv-folder {
+  border-color: var(--critical);
+}
+
 .adv-gauge {
   display: grid;
   gap: var(--space-2);

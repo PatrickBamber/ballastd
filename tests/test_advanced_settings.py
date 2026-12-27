@@ -13,6 +13,7 @@ import pytest
 from click.testing import CliRunner
 from pydantic import ValidationError
 
+from ballastd import hostos
 from ballastd.advancedsettings import (
     FILE_NAME,
     SETTINGS,
@@ -26,6 +27,7 @@ from ballastd.api.server import create_app
 from ballastd.autosettings import AutoSettings
 from ballastd.cli import main
 from ballastd.client import BallastClient
+from ballastd.delegation import AUTO_CGROUP_PARENT, resolve_config_cgroups
 from ballastd.ledger import CommitReading
 from ballastd.link_scope import operation
 from ballastd.orchestrator.sweep import SweepReading
@@ -57,13 +59,9 @@ def daemon(
 
 
 def test_defaults_and_ranges() -> None:
-    assert AdvancedSettings().model_dump() == {
-        "commit_guard": True,
-        "commit_floor_bytes": GIB,
-        "queue_policy": "first_fit",
-        "queue_ageing_s": 30.0,
-        "queue_backfill": False,
-    }
+    assert (AdvancedSettings().commit_guard, AdvancedSettings().commit_floor_bytes) == (True, GIB)
+    assert set(AdvancedSettings.model_fields) == set(SETTINGS)
+    assert set(AdvancedSettingsChange.model_fields) == set(SETTINGS)
     assert {n: s.default for n, s in SETTINGS.items()} == AdvancedSettings().model_dump()
     for bad in (
         {"commit_floor_bytes": -1},
@@ -215,3 +213,16 @@ def test_status_and_plan_show_the_commit_limit_of_a_windows_like_host(
         assert status["pools"][0]["admissible_bytes"] == 2 * GIB
 
     daemon(tmp_path, scenario)
+
+
+def test_an_interval_of_either_section_survives_the_resolved_cgroup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hostos, "is_windows", lambda: True)
+    monkeypatch.setattr(hostos, "is_macos", lambda: False)
+    config = parse(tmp_path)
+    daemon = config.daemon.model_copy(update={"cgroup_parent": AUTO_CGROUP_PARENT})
+    config = config.model_copy(update={"daemon": daemon})
+    resolved = resolve_config_cgroups(config, "process")
+    assert resolved.daemon.cgroup_parent != AUTO_CGROUP_PARENT
+    assert resolved.advanced == config.advanced

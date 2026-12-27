@@ -242,6 +242,10 @@ class Optimiser:
             self._pressure.clear()
             self._revision += 1
 
+    def allow_age(self, max_age_s: float) -> None:
+        """How old a sweep may be, after the time between two of them changed."""
+        self._max_age = max_age_s
+
     def _rest(self) -> None:
         """The pause counts from the end of a stop: a slow one must not use it up."""
         self._stopped_at = self._orch.now_ns()

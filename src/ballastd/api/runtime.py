@@ -254,6 +254,13 @@ class ServerSettings:
         ensure_origins_allowed(self.config.api.origins, self.auth)
 
 
+async def _wait(event: asyncio.Event, seconds: float) -> None:
+    """Until ``event`` is set, which clears it, or ``seconds`` have passed."""
+    with suppress(TimeoutError):
+        await asyncio.wait_for(event.wait(), seconds)
+    event.clear()
+
+
 class DaemonRuntime:
     def __init__(
         self,
@@ -275,6 +282,8 @@ class DaemonRuntime:
         self.migration: MigrationReport | None = None
         self.last_reap_error: str | None = None
         self._stop = asyncio.Event()
+        self._sweep_now, self._auto_now = asyncio.Event(), asyncio.Event()
+        """Set when the interval changed, so that a shorter one does not wait for the longer one."""
         self._tasks: list[asyncio.Task[None]] = []
 
     @property
@@ -326,7 +335,11 @@ class DaemonRuntime:
         now = self.advanced_settings.change(change)
         self.orchestrator.set_commit_guard(now.commit())
         self.orchestrator.set_queue_rules(now.queue())
-        audit("settings.advanced", **change.model_dump(exclude_unset=True))
+        self.optimiser.allow_age(self.sweep_max_age_s)
+        if "sweep_interval_s" in change.model_fields_set:
+            self._sweep_now.set()
+            self._auto_now.set()
+        audit("settings.advanced", **change.audited())
 
     def change_auto_settings(self, change: AutoSettingsChange) -> None:
         """Saved, and in force from the next sample on."""
@@ -346,7 +359,9 @@ class DaemonRuntime:
     @property
     def sweep_max_age_s(self) -> float:
         """Observations older than this are stale (``/ready`` fails, ``/status`` says so)."""
-        return 3 * self.config.daemon.sweep_interval_s + 5.0
+        book = self._advanced_settings
+        settings = self.config.advanced if book is None else book.current
+        return 3 * settings.sweep_interval_s + 5.0
 
     @property
     def background_tasks(self) -> tuple[asyncio.Task[None], ...]:
@@ -512,7 +527,6 @@ class DaemonRuntime:
             await asyncio.wait_for(self._stop.wait(), seconds)
 
     async def _sweep_loop(self) -> None:
-        interval = self.config.daemon.sweep_interval_s
         while not self._stop.is_set():
             try:
                 await self.orchestrator.sweep()
@@ -524,11 +538,11 @@ class DaemonRuntime:
                 self.optimiser.sample_pressure()
             except Exception:
                 log.exception("automatic pressure sampling failed")
-            await self._sleep(interval)
+            await _wait(self._sweep_now, self.advanced_settings.current.sweep_interval_s)
 
     async def _auto_loop(self) -> None:
         while not self._stop.is_set():
-            await self._sleep(max(1.0, self.config.daemon.sweep_interval_s))
+            await _wait(self._auto_now, max(1.0, self.advanced_settings.current.sweep_interval_s))
             try:
                 await self.optimiser.automatic()
             except Exception:

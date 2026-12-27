@@ -35,6 +35,7 @@ from pydantic.types import Strict
 
 __all__ = [
     "MAX_BYTES",
+    "MIN_SECONDS",
     "ByteCount",
     "FrozenDict",
     "FrozenMap",

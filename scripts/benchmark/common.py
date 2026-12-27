@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import csv
 import json
-import math
 import os
 import platform
 import re
 import subprocess
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,14 +18,6 @@ GIB = 1 << 30
 MIB = 1 << 20
 CGROUPS = Path("/sys/fs/cgroup")
 REPO = Path(__file__).resolve().parents[2]
-
-
-def percentile(values: Iterable[float], percent: float) -> float:
-    """Nearest rank: always one of the values, never interpolated."""
-    ordered = sorted(values)
-    if not ordered:
-        raise ValueError("no values")
-    return ordered[max(1, math.ceil(percent / 100 * len(ordered))) - 1]
 
 
 def now() -> str:

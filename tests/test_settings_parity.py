@@ -140,6 +140,18 @@ def values(family: Family) -> list[tuple[str, Any]]:
         if rule.unit == "choice":
             found += [(name, each) for each in (*rule.choices, "", "nobody", "FIFO")]
             continue
+        if rule.unit == "folder":
+            inside = str(Path.cwd().resolve())
+            wrong = (
+                "here",
+                "~",
+                "//host/share",
+                "\\\\host\\share",
+                inside + "\n",
+                "~/" + "x" * 1023,
+            )
+            found += [(name, each) for each in ("", "~/x", "~/" + "x" * 1022, inside, *wrong)]
+            continue
         beyond = 2**30 if rule.unit == "bytes" else 1
         found += [
             (name, each)
@@ -193,7 +205,10 @@ def test_the_same_names_and_defaults_everywhere(tmp_path: Path, family: Family) 
     assert set(family.change.model_fields) == set(defaults)
     (tool,) = [t for t in TOOLS if t.name == family.tool]
     assert set(tool.describe()["inputSchema"]["properties"]) == set(defaults)
-    assert told(answer(tmp_path, family)) == defaults
+    shown = dict(defaults)
+    if "sweep_interval_s" in shown:
+        shown["sweep_interval_s"] = make_config(tmp_path).daemon.sweep_interval_s
+    assert told(answer(tmp_path, family)) == shown
     if family.rules is not None:
         assert {name: rule.default for name, rule in family.rules.items()} == defaults
 
@@ -270,7 +285,10 @@ def test_the_page_shows_every_setting_with_its_value(tmp_path: Path, family: Fam
         for each in elements(page, family.area)
         if "selected" in each["attrs"]
     ]
-    assert chosen == [value for value in told(reply).values() if isinstance(value, str)]
+    texts = {name: value for name, value in told(reply).items() if isinstance(value, str)}
+    folders = {n for n in texts if family.rules and family.rules[n].unit == "folder"}
+    assert chosen == [value for name, value in texts.items() if name not in folders]
+    assert all(inputs[name].get("value", "") == texts[name] for name in folders)
     for name, value in told(reply).items():
         attrs = inputs[name]
         if isinstance(value, bool):
@@ -307,7 +325,7 @@ def test_the_page_refuses_what_the_daemon_refuses(tmp_path: Path, family: Family
     for name, value in found:
         rule = None if family.rules is None else family.rules[name]
         given = value
-        if rule is not None and rule.unit not in ("switch", "choice"):
+        if rule is not None and rule.unit not in ("switch", "choice", "folder"):
             given = str(value / 2**30 if rule.unit == "bytes" else value)
         setting = rule and {
             "name": name,
@@ -333,7 +351,7 @@ def test_the_page_refuses_what_the_daemon_refuses(tmp_path: Path, family: Family
 
 def test_every_unit_is_one_that_the_page_can_draw() -> None:
     every = set(get_args(autosettings.Unit))
-    drawn = {"tuning.js": every - {"switch", "bytes", "choice"}, "advanced.js": every}
+    drawn = {"tuning.js": every - {"switch", "bytes", "choice", "folder"}, "advanced.js": every}
     for family in FAMILIES:
         if family.rules is not None:
             assert {rule.unit for rule in family.rules.values()} <= drawn[family.script]

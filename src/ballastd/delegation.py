@@ -283,5 +283,6 @@ def resolve_config_cgroups(
         resolved = resolve_auto(cgroup_root, proc_root, pid=pid)
         prepare_delegated_subtree(resolved, cgroup_root, pid=pid)
         parent = resolved.parent
-    daemon = {**config.daemon.model_dump(), "cgroup_parent": parent}
-    return DaemonConfig.model_validate({**config.model_dump(), "daemon": daemon})
+    given = config.model_dump(exclude_unset=True)
+    daemon = {**given.get("daemon", {}), "cgroup_parent": parent}
+    return DaemonConfig.model_validate({**given, "daemon": daemon})

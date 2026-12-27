@@ -28,7 +28,9 @@ ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
 ballast optimise [--dry-run] [--yes]   # plan, ask, evict idle workloads
 ballast auto show|set NAME=VALUE…|reset NAME…|--all|mode off|balanced|aggressive   # Auto Optimise and its settings
-ballast advanced show|set NAME=VALUE…|reset NAME…|--all   # order of the queue, guard for the commit limit of Windows
+ballast advanced show|set NAME=VALUE…|reset NAME…|--all   # order of the queue, sweep interval, commit guard of Windows, bench_* and tune_*
+ballast bench [--config F] [--set NAME=VALUE]   # time the probes and a private fake-driver daemon
+ballast tune [--run ID|--result PATH] [--apply]   # propose settings from a benchmark; --apply asks the daemon
 ballast queue [--fleet]   # who waits, the next one first
 ballast demo [--port N]   # three linked made-up machines for recordings (docs/DEMO.md)
 ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status  ·  ballast tray shortcut install|remove|status   # needs ballastd[tray]
@@ -70,7 +72,9 @@ All must pass with zero warnings before committing. Verification runbook:
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
 | `queuepolicy.py`, `orchestrator/queue.py` | The queue policies (`POLICIES`, pure; the same file is in `ballastd_coord`) and the tickets of requests being admitted. Why: `docs/decisions/0019-queue-policies.md` |
 | `api/queueview.py` | `GET /fleet/queue`: the queues of all machines in one order; how many are ahead of a start, for placement |
-| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`) and the order of the queue (`queue_policy`, `queue_ageing_s`, `queue_backfill`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json`. GUI: `web/advanced.js`. `tests/test_settings_parity.py` fails if a setting is not in the configuration, API, CLI, MCP and GUI alike |
+| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`) and the order of the queue (`queue_policy`, `queue_ageing_s`, `queue_backfill`), `sweep_interval_s`, `bench_*`, `tune_*`, on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json`. GUI: `web/advanced.js`. `tests/test_settings_parity.py` fails if a setting is not in the configuration, API, CLI, MCP and GUI alike |
+| `bench/` | `ballast bench` and `tune`: `measure` takes figures, `result` keeps them, `tune` proposes (pure), `private` is the measured daemon, `worker` runs a benchmark for a daemon, `timing` is shared with `scripts/benchmark`. Why: `docs/decisions/0018-bench-and-tune.md` |
+| `api/bench.py` | One benchmark process at a time for the daemon, and the results it keeps (`/bench`, `/tune/*`) |
 | `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile and launch configuration, over days (table `cache_use`, schema v8), for the `kv_cache` advice only |
 | `launchfingerprint.py` | `LaunchFingerprint`: which launches count as the same for what was measured of a server (pure). Of a proven vLLM command all but an allowlist of irrelevant options counts, of any other the whole launch |
 | `orchestrator/quickwatch.py`, `orchestrator/swapwatch.py` | Reads a busy vLLM server every 250 ms, for its peaks only; swap of the host and how fast it moves |
@@ -208,6 +212,11 @@ All must pass with zero warnings before committing. Verification runbook:
   Every action uses the `api` of the session that started it (`openSession`), never a
   later token, and sends the `approved_victims` the user saw. The drawer stays with the workload ID it was opened for and never
   moves to a successor by itself.
+- A benchmark starts only its own private daemon with the `fake` driver (loopback, random token, temporary state, ends with its standard
+  input), allocates nothing and never touches a workload. Its output is never in a checkout of ballastd, and `raw.jsonl` and `result.json`
+  name neither machine nor user.
+- `tune` never lowers a setting and never writes `ballastd.toml` (safety floors are advice). `/tune/apply` plans again in the same step and
+  applies only the plan with that `plan_id`. `/bench` and `/tune/*` are on no link.
 - A link carries only what `link_scope.operation` lists, checked on both sides, one hop. What it may do is the
   lesser of the caller's own scope and the target's grant, which is read again for every request. `link_scopes` in
   an ASGI scope is set by `Environments.dispatch` only. No ballastd token crosses a link. The link listener is the one
@@ -396,7 +405,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /environments` · `GET /fleet/suggestions` · `GET /fleet/queue` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
 `POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` · `POST /links/targets/{fingerprint}/share-back` · `DELETE /links/machines/{fingerprint}` ·
 `POST /links/preferences` · `POST /links/introductions` · `POST /links/proposals/{id}/approve`, `/refuse` ·
-`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET|POST /ownership` · `GET|POST /optimise/settings` · `GET|POST /settings/advanced` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
+`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET|POST /ownership` · `GET|POST /optimise/settings` · `GET|POST /settings/advanced` · `POST /bench` · `POST /tune/plan` · `POST /tune/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools
@@ -419,6 +428,9 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | `set_auto_optimise_settings` | mutate | any setting of `[auto_optimise]` (`null` = back to the configuration) |
 | `get_advanced_settings` | read | none |
 | `set_advanced_settings` | mutate | any setting of `[advanced]` (`null` = back to the configuration) |
+| `run_benchmark` | mutate | none |
+| `plan_tuning` | read | `run_id?` |
+| `apply_tuning` | mutate | `run_id`, `plan_id` |
 
 Plugins (`plugins/claude-code`, `plugins/chatgpt`; install: `docs/PLUGINS.md`) wrap this server.
 Their versions follow `ballastd.__version__`; the JSON tool calls in each `SKILL.md` are validated
