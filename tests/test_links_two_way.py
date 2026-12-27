@@ -7,6 +7,8 @@ import json
 import logging
 import platform
 import socket
+import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -20,6 +22,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from ballastd import link_store as storage
 from ballastd import links as protocol
 from ballastd.link_scope import message, operation
 from ballastd.link_store import (
@@ -921,6 +924,122 @@ def test_the_command_line_shares_back_introduces_and_unlinks(tmp_path: Path) -> 
             assert a.fingerprint not in b.state().peers
 
     asyncio.run(scenario())
+
+
+def named(store: Store, name: str) -> None:
+    with store.edit() as state:
+        state.preferences[name] = "prefer"
+
+
+def files(store: Store) -> set[str]:
+    return {found.name for found in store.directory.iterdir()}
+
+
+@pytest.fixture
+def busy_file(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
+    """Lets the next replacements fail as on Windows while somebody has the file open."""
+
+    def fail(times: int) -> None:
+        left = [times]
+        real = Path.replace
+
+        def replace(self: Path, target: Path) -> Path:
+            if left[0]:
+                left[0] -= 1
+                raise PermissionError(13, "Access is denied")
+            return real(self, target)
+
+        monkeypatch.setattr(Path, "replace", replace)
+
+    return fail
+
+
+def test_a_change_waits_until_a_reader_lets_go_of_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy_file: Callable[[int], None]
+) -> None:
+    store = Store(tmp_path / "links")
+    named(store, "first")
+    monkeypatch.setattr(storage, "_files_block", lambda: True)
+    busy_file(3)
+    named(store, "second")
+    assert set(store.read().preferences) == {"first", "second"}
+    assert files(store) == {"links.json", "lock"}
+
+
+def test_a_change_that_cannot_be_saved_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy_file: Callable[[int], None]
+) -> None:
+    store = Store(tmp_path / "links")
+    named(store, "first")
+    monkeypatch.setattr(storage, "_PATIENCE_S", 0.1)
+    monkeypatch.setattr(storage, "_files_block", lambda: True)
+    busy_file(1000)
+    with pytest.raises(LinkError, match="so nothing was changed"):
+        named(store, "second")
+    assert set(store.read().preferences) == {"first"}
+    assert files(store) == {"links.json", "lock"}
+
+
+def test_a_refusal_is_not_repeated_where_an_open_file_can_be_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy_file: Callable[[int], None]
+) -> None:
+    store = Store(tmp_path / "links")
+    monkeypatch.setattr(storage, "_files_block", lambda: False)
+    busy_file(1)
+    with pytest.raises(PermissionError):
+        named(store, "first")
+    assert files(store) == {"lock"}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows refuses to replace an open file")
+@pytest.mark.parametrize("lets_go", [True, False])
+def test_an_open_reader_on_windows(tmp_path: Path, lets_go: bool) -> None:
+    store = Store(tmp_path / "links")
+    named(store, "first")
+    reader = store.path.open("rb")
+    closing = threading.Timer(0.3, reader.close)
+    try:
+        if lets_go:
+            closing.start()
+            named(store, "second")
+        else:
+            with pytest.raises(LinkError, match="so nothing was changed"):
+                named(store, "second")
+    finally:
+        reader.close()
+        closing.cancel()
+    assert set(store.read().preferences) == ({"first", "second"} if lets_go else {"first"})
+    assert files(store) == {"links.json", "lock"}
+
+
+def test_readers_and_writers_of_one_file_do_not_fail_each_other(tmp_path: Path) -> None:
+    store, other = Store(tmp_path / "links"), Store(tmp_path / "links")
+    named(store, "0")
+    done, problems, seen = threading.Event(), list[Exception](), [0, 0]
+
+    def look(which: int) -> None:
+        try:
+            while not done.is_set():
+                if not other.read().preferences:
+                    raise ValueError("the file was gone for a moment")
+                seen[which] += 1
+        except (OSError, ValueError) as exc:
+            problems.append(exc)
+
+    readers = [threading.Thread(target=look, args=(n,)) for n in range(2)]
+    for reader in readers:
+        reader.start()
+    try:
+        for n in range(1, 150):
+            named(store, str(n))
+    finally:
+        done.set()
+        for reader in readers:
+            reader.join()
+    assert not problems, repr(problems[0])
+    assert all(seen)
+    assert len(store.read().preferences) == 150
+    assert files(store) == {"links.json", "lock"}
 
 
 @pytest.mark.parametrize("chosen", [False, True])
