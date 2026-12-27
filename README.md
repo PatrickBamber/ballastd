@@ -235,8 +235,10 @@ Details and how to report a problem: [SECURITY.md](https://github.com/PatrickBam
 
 | Document | For |
 | --- | --- |
+| [Documentation index (Diátaxis)](https://github.com/PatrickBamber/ballastd/blob/main/docs/INDEX.md) | Tutorials, how-to guides, reference, explanation, and ADRs for ballastd and bcoord |
 | [Setup guide](https://github.com/PatrickBamber/ballastd/blob/main/docs/SETUP.md) | Installing, tokens, linking machines, running as a service |
 | [Reference](https://github.com/PatrickBamber/ballastd/blob/main/docs/REFERENCE.md) | How memory is measured, platform notes, configuration, CLI and API |
+| [Order waiting work](https://github.com/PatrickBamber/ballastd/blob/main/docs/QUEUE.md) | Who goes first when several requests wait |
 | [Plugins](https://github.com/PatrickBamber/ballastd/blob/main/docs/PLUGINS.md) | Claude Code, Codex and ChatGPT |
 | [Demo](https://github.com/PatrickBamber/ballastd/blob/main/docs/DEMO.md) | Trying and recording the tray and dashboard |
 | [Verification](https://github.com/PatrickBamber/ballastd/blob/main/docs/verify-ballastd.md) | Checking behaviour end to end |
