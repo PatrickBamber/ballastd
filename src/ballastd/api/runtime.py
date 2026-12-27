@@ -118,6 +118,8 @@ __all__ = [
 
 log = logging.getLogger("ballastd")
 
+_FIRST_READING_POLL_S = 0.25
+
 #: Boot id of the in-memory ``fake`` driver (it never spawns real processes).
 FAKE_BOOT_ID = "00000000-0000-4000-8000-000000000000"
 
@@ -280,6 +282,13 @@ class ServerSettings:
         ensure_origins_allowed(self.config.api.origins, self.auth)
 
 
+async def _wait(event: asyncio.Event, seconds: float) -> None:
+    """Until ``event`` is set, which clears it, or ``seconds`` have passed."""
+    with suppress(TimeoutError):
+        await asyncio.wait_for(event.wait(), seconds)
+    event.clear()
+
+
 class DaemonRuntime:
     def __init__(
         self,
@@ -308,6 +317,8 @@ class DaemonRuntime:
         self._refused_lock = threading.Lock()
         self._noted = asyncio.Event()
         self._stop = asyncio.Event()
+        self._sweep_now, self._auto_now = asyncio.Event(), asyncio.Event()
+        """Set when the interval changed, so that a shorter one does not wait for the longer one."""
         self._tasks: list[asyncio.Task[None]] = []
 
     @property
@@ -357,10 +368,15 @@ class DaemonRuntime:
     def change_advanced_settings(self, change: AdvancedSettingsChange) -> None:
         """Saved, and in force at once."""
         self._apply_advanced(self.advanced_settings.change(change))
-        audit("settings.advanced", **change.model_dump(exclude_unset=True))
+        self.optimiser.allow_age(self.sweep_max_age_s)
+        if "sweep_interval_s" in change.model_fields_set:
+            self._sweep_now.set()
+            self._auto_now.set()
+        audit("settings.advanced", **change.audited())
 
     def _apply_advanced(self, settings: AdvancedSettings) -> None:
         self.orchestrator.set_commit_guard(settings.commit())
+        self.orchestrator.set_queue_rules(settings.queue())
         if self.host_guard is not None:
             self.host_guard.configure(settings)
         if self.telemetry is not None:
@@ -390,7 +406,9 @@ class DaemonRuntime:
     @property
     def sweep_max_age_s(self) -> float:
         """Observations older than this are stale (``/ready`` fails, ``/status`` says so)."""
-        return 3 * self.config.daemon.sweep_interval_s + 5.0
+        book = self._advanced_settings
+        settings = self.config.advanced if book is None else book.current
+        return 3 * settings.sweep_interval_s + 5.0
 
     @property
     def background_tasks(self) -> tuple[asyncio.Task[None], ...]:
@@ -674,7 +692,6 @@ class DaemonRuntime:
             await asyncio.wait_for(self._stop.wait(), seconds)
 
     async def _sweep_loop(self) -> None:
-        interval = self.config.daemon.sweep_interval_s
         while not self._stop.is_set():
             try:
                 await self.orchestrator.sweep()
@@ -686,20 +703,31 @@ class DaemonRuntime:
                 self.optimiser.sample_pressure()
             except Exception:
                 log.exception("automatic pressure sampling failed")
-            await self._sleep(interval)
+            await _wait(self._sweep_now, self.advanced_settings.current.sweep_interval_s)
 
     async def _auto_loop(self) -> None:
         while not self._stop.is_set():
-            await self._sleep(max(1.0, self.config.daemon.sweep_interval_s))
+            await _wait(self._auto_now, max(1.0, self.advanced_settings.current.sweep_interval_s))
             try:
                 await self.optimiser.automatic()
             except Exception:
                 log.exception("automatic optimisation failed")
 
+    async def _wait_for_use_reading(self, optimiser: Optimiser) -> None:
+        remaining = optimiser.interval_s
+        while remaining > 0 and not self._stop.is_set():
+            if optimiser.awaiting_first_reading():
+                return
+            pause = min(_FIRST_READING_POLL_S, remaining)
+            await self._sleep(pause)
+            remaining -= pause
+
     async def _use_loop(self, optimiser: Optimiser) -> None:
         while not self._stop.is_set():
             try:
                 await optimiser.observe()
+                await self._wait_for_use_reading(optimiser)
+                continue
             except BallastError as exc:
                 log.warning("reading the use of workloads failed: %s", exc)
             except Exception:

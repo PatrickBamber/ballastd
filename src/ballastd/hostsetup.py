@@ -35,7 +35,9 @@ __all__ = [
     "Calibration",
     "PoolRecommendation",
     "calibrate",
+    "floor_for_swing",
     "recommend_floor",
+    "recommend_floor_of",
     "render_config",
 ]
 
@@ -48,6 +50,10 @@ def _clamp(value: int, low: int, high: int) -> int:
 
 
 def recommend_floor(pool: MemoryPool, system: str | None = None) -> int:
+    return recommend_floor_of(pool.kind, pool.capacity_bytes, system)
+
+
+def recommend_floor_of(kind: PoolKind, capacity_bytes: int, system: str | None = None) -> int:
     """Conservative static safety floor: 5% of capacity within sane bounds.
 
     Host-visible pools (unified/RAM) keep 1-8 GiB for the OS, page cache and
@@ -56,15 +62,30 @@ def recommend_floor(pool: MemoryPool, system: str | None = None) -> int:
     small Mac runs its memory compressor full. Never more than a quarter of the pool.
     Rounded down to whole MiB.
     """
-    if pool.kind is PoolKind.VRAM:
+    if kind is PoolKind.VRAM:
         low, high = 256 * _MIB, 2 * _GIB
     else:
         low, high = 1 * _GIB, 8 * _GIB
-    if system == "darwin" and pool.kind is PoolKind.UNIFIED:
+    if system == "darwin" and kind is PoolKind.UNIFIED:
         low = 2 * _GIB
-    floor = _clamp(pool.capacity_bytes // 20, low, high)
-    floor = min(floor, pool.capacity_bytes // 4)
+    floor = _clamp(capacity_bytes // 20, low, high)
+    floor = min(floor, capacity_bytes // 4)
     return (floor // _MIB) * _MIB
+
+
+def floor_for_swing(
+    swing: int,
+    capacity_bytes: int,
+    *,
+    least: int,
+    factor: int = 2,
+    spare: int = 256 * _MIB,
+    most_percent: float = 50.0,
+) -> int:
+    """At least ``least``, and enough for ``factor`` times the swing that was seen of the free
+    memory plus ``spare``, but never more than a share of the capacity."""
+    wanted = max(least, _round_up_mib(factor * swing + spare))
+    return min(wanted, capacity_bytes * round(most_percent * 1000) // 100_000)
 
 
 def _toml_str(value: str) -> str:
@@ -332,8 +353,9 @@ def calibrate(
             # Never silently drop a pool from the recommendations.
             raise ProbeError(f"pool {pool.id}: no GPU matches {pool.device!r}")
         swing = max(seen) - min(seen)
-        recommended = max(recommend_floor(pool, system), _round_up_mib(2 * swing + 256 * _MIB))
-        recommended = min(recommended, pool.capacity_bytes // 2)
+        recommended = floor_for_swing(
+            swing, pool.capacity_bytes, least=recommend_floor(pool, system)
+        )
         pools.append(
             PoolRecommendation(
                 pool=pool.id,

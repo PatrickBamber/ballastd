@@ -11,8 +11,9 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
+from ballastd.bench.result import percentile
 from benchmark import adaptive_report
-from benchmark.common import GIB, MIB, REPO, percentile, read_csv, write_json
+from benchmark.common import GIB, MIB, REPO, read_csv, write_json
 
 Json = dict[str, Any]
 Rows = list[dict[str, str]]

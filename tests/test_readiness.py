@@ -701,14 +701,17 @@ def _http_probe(port: int, timeout_s: float = 1.0) -> HttpReadinessProbe:
 
 
 def test_streaming_200_is_ready_without_reading_the_body() -> None:
+    hold = threading.Event()
+
     def stream(conn: socket.socket) -> None:
         conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
-        time.sleep(2)  # the stream stays open
+        hold.wait(2)
 
     port, thread = _raw_server(stream)
     began = time.monotonic()
     outcome = run_probe(_http_probe(port), 1.0)
-    assert outcome.ready, outcome.detail  # was: TimeoutError reading the body
+    hold.set()
+    assert outcome.ready, outcome.detail
     assert outcome.detail == "HTTP 200"
     assert time.monotonic() - began < 0.5
     thread.join(3)

@@ -14,6 +14,8 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 - [Audit log and state](#audit-log-and-state)
 - [macOS](#macos)
 - [Windows](#windows)
+- [Advanced settings](#advanced-settings)
+- [Benchmark and tuning](#benchmark-and-tuning)
 - [Web GUI](#web-gui)
 - [Idle workloads](#idle-workloads)
 - [Linked machines](#linked-machines)
@@ -38,8 +40,8 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 ## Command line, HTTP API and MCP
 
 - **CLI** `ballast` (also installed as `ballastd`): `serve`, `demo`, `status`, `plan`, `run`,
-  `lease acquire|renew|release|list`, `reserve`, `reservations`, `ownership`, `drain`, `optimise`,
-  `init --detect`, `doctor`, `calibrate`, `config check`, `state check`,
+  `lease acquire|renew|release|list`, `reserve`, `reservations`, `queue`, `ownership`, `drain`, `optimise`,
+  `init --detect`, `doctor`, `calibrate`, `bench`, `tune`, `auto`, `advanced`, `config check`, `state check`,
   `service install|uninstall|start|stop|status|print`, `link`, `tray`, `mcp`, `mcp config`.
   Most commands accept `--json`.
 - **HTTP API** on `127.0.0.1:7433`, with an optional Unix socket (not on Windows). Binding any
@@ -52,7 +54,7 @@ Details behind the [README](../README.md). Step-by-step instructions are in
   `release_lease`, `doctor`, `list_reservations`, `reserve_memory`, `renew_reservation`,
   `release_reservation`, `drain`, `get_auto_optimise_settings`, `set_auto_optimise_settings`,
   `get_ownership_settings`, `set_ownership_settings`,
-  `get_advanced_settings`, `set_advanced_settings`.
+  `get_advanced_settings`, `set_advanced_settings`, `run_benchmark`, `plan_tuning`, `apply_tuning`.
   `ballast mcp config --client claude-code|codex|cursor|generic
   [--transport stdio|streamable-http]` prints a client entry. It refers to `BALLASTD_TOKEN`
   (change with `--token-env`) and never contains the secret. It names an address only if you give `--url` or
@@ -214,8 +216,10 @@ IDs are 1 to 512 printable ASCII characters without spaces; a variable with anyt
 - **It is not the attribution.** That is the cgroup or process whose memory is measured, and ballastd verifies it. A reservation can have
   either, both or none. `reservation_coverage` in `GET /status` counts them separately, and `attribution_problem` says why a
   reservation is held in full.
-- **T3 Code** sets `T3CODE_THREAD_ID` for the shells of its agents (seen with Claude, Codex and Antigravity). It sets no variable for
-  the run, so that stays empty unless you pass it.
+- **Any app.** `BALLAST_OWNER_THREAD` is read first, so an app or a launcher that sets it needs no setting. An app with a variable of
+  its own goes into `thread_env`.
+- **T3 Code**, for example, sets `T3CODE_THREAD_ID` for the shells of its agents (seen with Claude, Codex and Antigravity), and
+  `thread_env` names it by default. It sets no variable for the run, so that stays empty unless you pass it.
 - **MCP.** `ballast mcp` over stdio is started by one agent, and reads its own environment if a call names nothing. Codex passes on only the variables that the
   entry names: `ballast mcp config --client codex` includes them. An endpoint that several agents share (`/mcp`, or `ballast mcp --transport
   streamable-http`) cannot know who calls: the agent has to pass `identity`.
@@ -435,12 +439,37 @@ that remain in 0.6.3 and are fixed after it.
 
   That protects this directory only, not the program files.
 
-### Advanced settings
+## Advanced settings
+
+What most people never need to change. `commit_guard` and `commit_floor_bytes` act on the commit limit, which only Windows has;
+on Linux and macOS they do nothing. All others work everywhere.
 
 | Setting | Default | Range | Meaning |
 | --- | --- | --- | --- |
-| `commit_guard` | on | on or off | Admission respects the commit limit of Windows |
-| `commit_floor_bytes` | 1 GiB | 0 to 1 TiB | How much of that limit admission leaves free |
+| `commit_guard` | on | on or off | Windows charges all memory, VRAM too, against RAM plus page files. When on, work starts only if that limit has room for it. |
+| `commit_floor_bytes` | 1 GiB | 0 to 1 TiB | How much of the commit limit admissions never use. |
+| `sweep_interval_s` | 2 s | 0.001 s to 3600 s | The daemon looks at free memory this often. The same setting as `[daemon] sweep_interval_s`. |
+| `bench_probes` | on | on or off | Whether a benchmark times how long this machine's memory takes to read. |
+| `bench_daemon` | on | on or off | Whether a benchmark starts a daemon of its own, with the fake driver, and times it. |
+| `bench_samples` | 30 | 5 to 1000 | How often a benchmark reads the memory of this machine. |
+| `bench_sample_pause_s` | 0.1 s | 0 s to 10 s | How long it waits between two of them. |
+| `bench_requests` | 40 | 5 to 1000 | How often it sends each request to the private daemon. |
+| `bench_cycles` | 20 | 1 to 500 | How many of each it makes and releases in the private daemon. |
+| `bench_starts` | 3 | 1 to 20 | How often it starts the private daemon. |
+| `bench_time_limit_s` | 120 s | 5 s to 600 s | A benchmark that takes longer is cut short, and keeps what it has. |
+| `bench_min_free_bytes` | 1 GiB | 0 to 1 TiB | With less free memory than this, a benchmark starts no private daemon. |
+| `bench_output_dir` | empty | absolute path, `~/...` or empty | Where raw data and results go. Empty: the data folder of the user. Never in a checkout of ballastd. |
+| `tune_min_samples` | 10 | 5 to 1000 | Fewer than this, and tune makes no proposal from them. |
+| `tune_max_age_days` | 30 | 1 to 3650 | Tune refuses a benchmark that is older than this many days. |
+| `tune_sweep_percent` | 2% | 0.1% to 50% | Tune proposes an interval at which the looks take no more than this share of the time. |
+| `tune_sweep_max_s` | 5 s | 1 s to 60 s | Tune never proposes a longer interval than this between two looks. |
+| `tune_min_change_percent` | 20% | 0% to 100% | Tune leaves a value alone if it would grow by less than this share. |
+| `tune_swing_factor` | 2 | 1 to 10 | Tune leaves this many times as much free as the free memory moved during the benchmark. |
+| `tune_spare_bytes` | 256 MiB | 0 to 1 TiB | How much it leaves free on top of that. |
+| `tune_floor_max_percent` | 25% | 1% to 50% | Tune never proposes to leave a larger share of a pool or of the commit limit free. |
+| `queue_policy` | `first_fit` | see [Queue order](#queue-order) | Who goes first when several requests wait |
+| `queue_ageing_s` | 30 | 0 to 86400 | Whoever waited this long goes ahead of all that waited less. 0 turns it off |
+| `queue_backfill` | off | on or off | Work that fits may pass work ahead of it that does not fit |
 
 Change them with `ballast advanced set commit_floor_bytes=2GiB`, over MCP (`set_advanced_settings`), with
 `POST /settings/advanced`, or in the file:
@@ -449,15 +478,95 @@ Change them with `ballast advanced set commit_floor_bytes=2GiB`, over MCP (`set_
 [advanced]
 commit_guard = true
 commit_floor_bytes = 2147483648
+sweep_interval_s = 3.0
+queue_policy = "priority"
+queue_ageing_s = 30.0
+queue_backfill = false
 ```
 
-A change applies at once, is kept in `advanced.json` in the state directory, and counts more than the file.
-`ballast advanced show` says where each value comes from, and `ballast advanced reset` goes back to the file or the
-default. On Linux and macOS, which have no such limit, these two do nothing.
+A change is kept in `advanced.json` in the state directory and counts more than the file. It applies at once; a new
+`sweep_interval_s` counts from the next look on. `sweep_interval_s` can also be set as `[daemon] sweep_interval_s`; two different values are refused.
+`ballast advanced show` says where each value comes from, and `ballast advanced reset` goes back to the file or the default.
 
 `macos_*`, `heavy_*` and `telemetry_*` set the limits of the macOS guard, the opt-in caps for programs that ballastd
 did not start, and the crash log. All of them, with defaults and ranges:
 [Advanced settings reference](reference/advanced-settings.md#macos-guard-other-programs-and-the-crash-log).
+
+### Queue order
+
+A request with `wait_s` (`--wait`) stays in a queue until there is room. That goes for `POST /reservations` and
+`POST /leases`, `ballast reserve`, `ballast run` and `ballast lease acquire`, and the MCP tools `reserve_memory` and
+`acquire_lease`. `queue_policy` says who goes first:
+
+| Policy | Who goes first | What it looks at |
+| --- | --- | --- |
+| `first_fit` | Nobody in particular: whoever fits first. The default, and how ballastd always worked | Nothing |
+| `fifo` | Whoever waits longest | The time of arrival |
+| `priority` | The highest priority | `priority` of the profile in `[policies]`; `queue_priority` (`--priority`) of a reservation |
+| `shortest` | The shortest estimated time | `estimate_s` (`--estimate`). Without one it goes last |
+| `fair_share` | The owner that holds the least memory, then the one that was served longest ago | The thread in `identity`, else `owner` |
+| `deadline` | Whoever gives up soonest | `wait_s`. Without one it goes last |
+
+Equals go by the time of arrival. Under every policy but `first_fit`:
+
+- A request waits for those ahead of it that need the same pool, even if it would fit now. `queue_backfill` lets it pass those
+  that do not fit.
+- Whoever has waited for `queue_ageing_s` goes first, and is not passed. So nobody waits for ever.
+- A request without `wait_s` that is not first is refused at once with `queue_ahead` (409).
+
+The order never changes what fits or what may be evicted. `queue_priority` says nothing about evictions: a reservation keeps
+priority 0 there. A request that has begun to evict keeps its turn.
+
+`ballast queue` shows who waits, the next one first; so does `queue` in `GET /status`, which is there only while somebody waits or a
+policy other than the default is chosen.
+
+**Linked machines.** Every daemon orders its own queue, and a request that came over a link stands in it like any other.
+`ballast queue --fleet` (`GET /fleet/queue`) shows the queues of all linked machines in one order, by the policy of this one.
+`POST /placement` prefers a machine where fewer requests are ahead (`queued`).
+
+`bcoord` follows the policy of ballastd unless its own `queue.policy` names another. How to choose one:
+[Order waiting work](QUEUE.md). Why it is built this way: [decision 0019](decisions/0019-queue-policies.md).
+
+## Benchmark and tuning
+
+```sh
+ballast bench                      # measure this machine; touches no workload
+ballast tune                       # what follows from the newest result; changes nothing
+ballast tune --apply               # ask the daemon to apply that
+ballast advanced reset sweep_interval_s   # undo: back to the file or the default
+```
+
+`bench` prints median, 95th percentile, highest value and count in milliseconds for each thing it timed, and the range of free
+memory in each pool. `tune` prints each change with its reason, what it keeps and why, and the safety floors you can raise by hand.
+
+**What is measured.** The sweep of a daemon on this system, with the real probes and no workloads, so the time is a lower bound
+that grows with workloads. Then a private daemon with the `fake` driver: how long it takes to start, to answer requests, to admit
+and release, and to reserve. These show ballastd's own cost, not that of starting a program or the speed of a model. `bench` takes
+its settings from the daemon on this machine if there is one, and its pools from your `ballastd.toml`, else it detects them.
+`--config` names another file, `--set NAME=VALUE` changes a `bench_*` or `tune_*` setting for one run, and `--url` of another
+machine is ignored: `bench` always measures where you run it. It exits 1 if a part failed or was cut short.
+
+**Safety.** It allocates no memory to test with, starts no workload, and asks the daemon in use only for its settings and safety floors. The private
+daemon listens on loopback with a random token, and ends when the benchmark does, also when that is killed. With less free memory than
+`bench_min_free_bytes` none is started.
+
+**Where data goes.** Each run has a folder `<output>/<run_id>/` with `raw.jsonl`, `result.json` and `daemon.log`. The default
+output folder is `%LOCALAPPDATA%\ballastd\bench` (Windows), `~/Library/Application Support/ballastd/bench` (macOS) or
+`$XDG_DATA_HOME/ballastd/bench` (Linux, default `~/.local/share`); `bench_output_dir` names another one. Whoever may read the settings sees
+that folder, with your home as `~`. A folder in a checkout of
+ballastd and a `\\host\share` path are refused. ballastd never overwrites or deletes a run. `raw.jsonl` and `result.json` name
+neither the machine nor its user; `daemon.log` is error output as it is, so read it before you share it.
+
+**Apply and undo.** A proposal only asks for more care: a longer interval between sweeps and, on Windows, more free commit. Safety
+floors stay advice: you change them in `ballastd.toml` and restart the daemon. `tune` without a result runs a benchmark first;
+`tune --apply` does not. `--apply` makes a new plan from the daemon's settings and results and applies it, so run `tune` first to
+see it. It cannot be used with `--result`, `--set` or `--config`. A result older than `tune_max_age_days`, or from another class of
+machine, is refused. `advanced reset` goes back to the file or the default; to restore a value you had saved, set it again.
+
+**Over HTTP and MCP.** `POST /bench` (MCP `run_benchmark`, mutate) measures the daemon's machine, one run at a time, with the
+daemon's pools. `POST /tune/plan` (`plan_tuning`, read, `run_id` optional) returns `plan_id` and the changes; `POST /tune/apply`
+(`apply_tuning`, mutate, `run_id` and `plan_id`) applies exactly that plan, or answers `tuning_changed`. None of them crosses a
+link. Why: [decision record](decisions/0018-bench-and-tune.md).
 
 ## Web GUI
 

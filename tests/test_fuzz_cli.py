@@ -85,7 +85,7 @@ def isolated(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
         mp.setattr("ballastd.client._UnixConnection.connect", _refused_unix)
         for target in (
             "ballastd.api.server.serve",
-            "uvicorn.run",
+            "ballastd.winloop.run_app",
             "ballastd.mcp.transports.run_stdio",
             "ballastd.supervisor.supervise",
             "ballastd.service.run_command",

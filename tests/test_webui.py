@@ -11,6 +11,7 @@ import subprocess
 import tokenize
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import cache
 from html.parser import HTMLParser
 from importlib.resources import files
 from pathlib import Path
@@ -38,6 +39,9 @@ ASSETS = {
     "suggestions.js": "text/javascript",
     "style.css": "text/css",
     "fleet.css": "text/css",
+    "setup.css": "text/css",
+    "start.js": "text/javascript",
+    "advanced.js": "text/javascript",
     "dom.js": "text/javascript",
     "charts.js": "text/javascript",
     "detail.js": "text/javascript",
@@ -45,12 +49,10 @@ ASSETS = {
     "memory.js": "text/javascript",
     "owners.js": "text/javascript",
     "starting.js": "text/javascript",
-    "advanced.js": "text/javascript",
     "advise.js": "text/javascript",
     "tuning.js": "text/javascript",
     "ownership.js": "text/javascript",
     "memory.css": "text/css",
-    "advanced.css": "text/css",
     "status-green.png": "image/png",
     "status-amber.png": "image/png",
     "status-red.png": "image/png",
@@ -64,7 +66,6 @@ SCRIPTS = (
     "memory.js",
     "advise.js",
     "tuning.js",
-    "advanced.js",
     "ownership.js",
     "visual.js",
     "detail.js",
@@ -72,12 +73,14 @@ SCRIPTS = (
     "pairing.js",
     "signin.js",
     "tour.js",
+    "start.js",
+    "advanced.js",
     "environments.js",
     "map.js",
     "suggestions.js",
     "app.js",
 )
-STYLES = ("style.css", "memory.css", "fleet.css", "advanced.css")
+STYLES = ("style.css", "memory.css", "fleet.css", "setup.css")
 HARNESS = Path(__file__).with_name("webui_harness.mjs")
 NODE = shutil.which("node")
 TOKENS = AuthConfig.from_tokens(read=[READ], mutate=[MUTATE])
@@ -384,13 +387,25 @@ def test_gui_sources_have_no_inline_comments() -> None:
     assert "<!--" not in web_text("index.html")
 
 
+@cache
+def _scripts_in(session: Path) -> Path:
+    directory = session / "webui-scripts"
+    directory.mkdir()
+    (directory / "package.json").write_text('{"type": "module"}', "utf-8")
+    for name in SCRIPTS:
+        (directory / name).write_text(web_text(name), "utf-8")
+    return directory
+
+
+def shared_scripts(tmp_path: Path) -> Path:
+    """The shipped scripts, written once for all tests of this run, which only read them."""
+    return _scripts_in(tmp_path.parent)
+
+
 def run_script(tmp_path: Path, scenario: str, *args: str) -> dict[str, Any]:
     """Run the shipped ``app.js`` in Node against a stub page and a scripted daemon."""
     assert NODE is not None
-    (tmp_path / "package.json").write_text('{"type": "module"}', "utf-8")
-    for name in SCRIPTS:
-        (tmp_path / name).write_text(web_text(name), "utf-8")
-    script = tmp_path / "app.js"
+    script = shared_scripts(tmp_path) / "app.js"
     done = subprocess.run(
         [NODE, str(HARNESS), str(script), scenario, *args],
         capture_output=True,

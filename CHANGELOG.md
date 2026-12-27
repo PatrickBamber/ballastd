@@ -8,9 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`ballast bench` and `ballast tune`.** `bench` times this machine's memory probes and a private daemon with the `fake` driver,
+  touches no workload, and keeps the result outside the repository. `tune` proposes a longer `sweep_interval_s` and, on Windows, a larger
+  `commit_floor_bytes`, only ever more careful than what is set; safety floors are advice. `--apply` changes the daemon's settings.
+  Also `POST /bench`, `/tune/plan`, `/tune/apply` and the MCP tools `run_benchmark`, `plan_tuning`, `apply_tuning`.
+- `[advanced]` has `sweep_interval_s`, `bench_*` and `tune_*`. A view of its settings holds numbers and text, and a folder has
+  no range (`minimum` and `maximum` are null).
 - **Who a reservation is for.** A reservation can name the agent's thread, its run and its job (`identity`), and the program behind it, never its
   arguments. `ballast reserve` and the stdio MCP server find the thread by themselves where the app of the agent
-  names it in the environment, as T3 Code does with `T3CODE_THREAD_ID`. `--thread`, `--run-id` and `--job-id`, or `identity` over HTTP and MCP, come first.
+  names it in the environment: `BALLAST_OWNER_THREAD` first, then the variables of the settings (by default that of T3 Code,
+  `T3CODE_THREAD_ID`). `--thread`, `--run-id` and `--job-id`, or `identity` over HTTP and MCP, come first.
   It is in `ballast status`, `ballast reservations`, `GET /status`, `GET /reservations`, the MCP tools, the dashboard and the audit log. It is a claim: ballastd shows it, and decides nothing from it.
 - **`ballast ownership`**, `GET|POST /ownership`, `[ownership]`, two MCP tools and **Advanced** next to the reservations in the dashboard: which
   variables are read, and whether a reservation has to say who it is for (`required`, off by default).
@@ -22,7 +29,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `GET /status`, `POST /plan`, `ballast status` and MCP show it (`commit`). **A start that was admitted before can now be refused.**
 - **Advanced settings:** `commit_guard` (on) and `commit_floor_bytes` (1 GiB) decide whether that limit counts and how much of it stays
   free. Change them with `ballast advanced`, in `[advanced]` in `ballastd.toml`, over `/settings/advanced` or MCP.
+- **Who goes first when several requests wait** (`queue_policy`): `first_fit` (as before, the default), `fifo`, `priority`, `shortest`,
+  `fair_share` or `deadline`, with `queue_ageing_s` against waiting for ever and `queue_backfill`. They are advanced settings, so `ballast advanced`,
+  `[advanced]`, HTTP and MCP change them. See [Order waiting work](docs/QUEUE.md).
+- A workload can wait for room too: `wait_s` of `POST /leases` and `acquire_lease`, `--wait` of `ballast run` and `ballast lease acquire`.
+- `ballast queue [--fleet]`, `queue` in `GET /status` and `GET /fleet/queue` show who waits, also on linked machines. Placement prefers a machine
+  where fewer are ahead.
 - `ballast init --detect --include-integrated-gpus` also makes a pool for an integrated GPU on Windows.
+- **`ballast tray shortcut install|remove|status`** puts ballastd into the Start menu, into `~/Applications` or into the application menu of Linux.
+- **A first run without a terminal.** On a computer without a configuration the tray offers **Set up this computer**: after a confirmation it does what
+  `ballast init --detect` and `ballast service install --create-tokens` do. The dashboard shows the next steps until there is a first workload.
+- **The commit limit in the dashboard:** Settings, Advanced shows how full it is and changes `commit_guard` and `commit_floor_bytes`. Before, only the
+  command line, the configuration and MCP could. A test now fails if a setting is missing on one of them.
+- CI installs the wheel with its extras on Linux, macOS and Windows, and starts the tray from its shortcut on the last two.
 - CI runs the Windows tests on Windows. Before, those that need the real system ran nowhere.
 - **macOS: a guard stops new work while the Mac itself is short of memory.** Before, ballastd only showed the pressure. It now looks at
   the pressure level of the kernel, the segments of the memory compressor, swap, swap files, the rate of writing to swap and the free
@@ -35,18 +54,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `sweep_interval_s` can be changed while the daemon runs. `[daemon] sweep_interval_s` still works, but values over one hour are
+  now refused, and so is the key in both `[daemon]` and `[advanced]`.
 - macOS: the available memory is now the lowest of three estimates, and `ballast init` proposes a floor of at least 2 GiB (it was 1 GiB on a 16 GiB Mac).
 - `ballast status` says which guard is active on each system instead of `psi: guard disabled`.
 - The state database has schema version 8. It is updated at the first start; an older ballastd then no longer opens it.
 - `ballast mcp config --client codex` also names the variables with the thread, as Codex passes on only those that are named. Print the entry again to get them.
 - `GET /status` and MCP `get_status` answer faster on macOS: memory pressure is read with one call of `sysctl` instead of two.
 - MCP `tools/list` answers faster: the description of each tool is generated once per server.
+- The daemon uses less CPU on Windows with a VRAM pool: of each graphics driver it reads five values from the registry instead of all of them.
+- On a Windows PC without an NVIDIA card, each part that needs `nvidia-smi` looks for it once in 30 seconds instead of in every sweep. If you install the driver while
+  the daemon runs, it can take that long until it is used. Once `nvidia-smi` has run, it is looked for each time, as before.
+- `GET /status` and MCP `get_status` read each workload from the state database once instead of four or five times.
+- `ballast` starts faster: the modules that detect the hardware are loaded only by the commands that need them.
+- A model server that has just started is read at once, so its use and KV-cache advice appear without waiting for the idle-reading interval.
 
 ### Fixed
 
+- A file that replaced a stale Unix socket is left in place even when it reused that socket's inode and timestamp.
+- Windows: a client that reset its connection before it was accepted could end the listener, so nobody reached the daemon, its linked machines or `ballast mcp` over HTTP any more.
 - Malformed input found by the new fuzz tests ends in a clear error: very deep JSON or TOML, bytes that are not UTF-8 on the stdio MCP server, lone
   surrogates in an MCP request, `--wait nan`, huge numbers and timeouts, and a daemon URL with spaces or control characters. A URL such as
   `http://[::1]` without a port now reaches that host, and `bcoord` reads large sizes exactly.
+- **A tray that could not start from a login entry or a menu said nothing.** It now shows the reason in a dialog. For a login entry that an
+  older version made, run `ballast tray autostart enable` again; until then it works as before.
+- On Linux, `ballast tray autostart enable` made an entry for a tray that cannot start without PyGObject. It now says what to install, as the tray does.
+- A second `ballast tray` for the same daemon showed the same icon twice. It now says that one is running, and ends.
+- The dashboard let you save a variable name that can hold a secret under the owners of reservations, and only the daemon refused it.
 - **"no other machine can connect here" said neither why nor when it was over.** The log line came every 15 seconds and hid the error number.
   It now names the cause, for example an address that this machine does not have while its VPN is off, comes once per change, and says when it listens again.
   `GET /links` and `ballast status` show the state. Two tries at the same time can no longer leave one behind that fights the listener of the daemon.

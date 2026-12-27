@@ -28,7 +28,7 @@ from ballastd.probes.windows_gpu import (
     read_class_adapters,
 )
 from ballastd.topology import PoolKind
-from tests.windows_fakes import GIB, FakePdh, FakeRegistry, driver_entry, registry
+from tests.windows_fakes import GIB, FakeKey, FakePdh, FakeRegistry, driver_entry, registry
 
 RADEON = "AMD Radeon RX 9070 XT"
 RADEON_VRAM = 17095983104
@@ -156,6 +156,26 @@ def test_missing_64_bit_size_falls_back_to_the_capped_one() -> None:
     assert adapter.vram_total == 2 * GIB
     (unknown,) = read_class_adapters(registry({"0000": driver_entry("NVIDIA X", "VEN_10DE")}))
     assert not unknown.discrete
+
+
+def test_a_driver_entry_is_asked_only_for_what_is_used() -> None:
+    many = {f"Setting{n}": n for n in range(60)}
+    reg = registry({"0000": many | driver_entry(RADEON, "VEN_1002", RADEON_VRAM)}, {RADEON: DGPU})
+    asked = []
+    query = reg.QueryValueEx
+
+    def note(key: FakeKey, name: str) -> tuple[object, int]:
+        asked.append(name)
+        return query(key, name)
+
+    reg.QueryValueEx = note  # type: ignore[method-assign]
+    (adapter,) = read_class_adapters(reg)
+    assert (adapter.name, adapter.vendor, adapter.vram_total) == (
+        RADEON,
+        GpuVendor.AMD,
+        RADEON_VRAM,
+    )
+    assert len(asked) == len(set(asked)) <= 5
 
 
 def test_missing_class_key_is_a_probe_error() -> None:
