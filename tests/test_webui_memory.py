@@ -270,6 +270,15 @@ def test_promised_memory_that_is_in_swap_is_named(tmp_path: Path) -> None:
     assert "in swap)" not in text(keyed(found, "banner", "pools")[0])
 
 
+def test_no_more_swap_is_named_than_is_promised(tmp_path: Path) -> None:
+    fields = measured(**SHORT) | {"level": "over", "release_credit_bytes": 4 * GIB}
+    swapping = model(outstanding_bytes=7 * GIB)
+    swapping["memory"]["swapped_bytes"] = 5 * GIB
+    found = page(tmp_path, pool=fields, status={"workloads": [swapping]})
+    banner = text(keyed(found, "banner", "pools")[0])
+    assert "3.00 GiB is promised to workloads (3.00 GiB of it is in swap)" in banner
+
+
 def test_the_promised_part_names_only_the_swap_of_running_workloads(tmp_path: Path) -> None:
     def swapping(state: str, name: str, swapped: int) -> dict[str, Any]:
         found = model(state, outstanding_bytes=5 * GIB, workload_id=name)

@@ -815,6 +815,37 @@ def test_only_a_machine_that_asks_after_it_fell_silent_is_blocked_from_here(
     asyncio.run(scenario())
 
 
+def test_a_machine_with_many_silent_routes_is_unreachable_and_not_slow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def dropped(*_: object) -> None:
+        await asyncio.sleep(0.1)
+        raise LinkDown("unreachable")
+
+    async def scenario() -> None:
+        over = asyncio.Event()
+
+        async def hangs(*_: object) -> tuple[int, bytes]:
+            await over.wait()
+            return 200, b""
+
+        async with nodes(tmp_path, "a", "b") as (a, b):
+            await a.pair(b, "control")
+            with a.links.store.edit() as state:
+                state.peers[b.fingerprint].routes = [free_address() for _ in range(7)]
+            monkeypatch.setattr(protocol, "READ_TIMEOUT_S", 0.3)
+            with monkeypatch.context() as patch:
+                patch.setattr(protocol, "_reach", dropped)
+                assert await a.fails(b) == "unreachable"
+            monkeypatch.setattr(protocol, "READ_TIMEOUT_S", 1.5)
+            await b.links.close()
+            await b.links.start(hangs)
+            assert await a.fails(b) == "slow"
+            over.set()
+
+    asyncio.run(scenario())
+
+
 def test_an_offer_with_a_loopback_address_is_approved_only_once(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with nodes(tmp_path, "a", "b") as (a, b):

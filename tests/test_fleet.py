@@ -74,6 +74,8 @@ class Fleet:
     def __init__(self) -> None:
         self.victims: tuple[str, ...] = ()
         self.calls: list[tuple[str, str, str]] = []
+        self.hangs = False
+        self.known: dict[str, str] = {}
         self.members = [
             member("local", "Desk", direction="self", offer="none"),
             member(_SHORT, "Spark"),
@@ -84,6 +86,8 @@ class Fleet:
 
     async def request(self, peer: str, method: str, path: str, body: bytes) -> tuple[int, bytes]:
         self.calls.append((peer, method, path))
+        if peer == _GONE and self.hangs:
+            await asyncio.sleep(60)
         if peer == _GONE:
             details = [{"reason": "unreachable"}]
             error = {"code": "peer_unavailable", "message": "no", "details": details}
@@ -123,7 +127,7 @@ async def suggestions(found: Fleet) -> list[dict[str, Any]]:
     async def read(_: Request) -> None:
         return None
 
-    fleet.register_fleet(application, lambda: found.members, found.request, read)
+    fleet.register_fleet(application, lambda: found.members, found.request, read, found.known.get)
     client = AsgiClient(application)
     first = await client.request("GET", "/fleet/suggestions")
     asked = len(found.calls)
@@ -174,6 +178,18 @@ def test_nothing_is_moved_that_would_stop_something_or_to_a_manual_machine() -> 
     kinds = [s["kind"] for s in asyncio.run(suggestions(reader))]
     assert "move" not in kinds
     assert "free_idle" not in kinds
+
+
+@pytest.mark.parametrize("known", [None, "one_way", "unreachable"])
+def test_a_machine_that_takes_too_long_gets_the_reason_that_is_known(
+    monkeypatch: pytest.MonkeyPatch, known: str | None
+) -> None:
+    monkeypatch.setattr(fleet, "_DEADLINE_S", 0.05)
+    found = Fleet()
+    found.hangs = True
+    found.known = {} if known is None else {_GONE: known}
+    (repair,) = [s for s in asyncio.run(suggestions(found)) if s["kind"] == "repair"]
+    assert repair["trouble"] == (known or "slow")
 
 
 def test_at_most_eight_suggestions(monkeypatch: pytest.MonkeyPatch) -> None:

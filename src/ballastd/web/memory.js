@@ -216,10 +216,10 @@ export function breakdown(pool, status, profiles) {
     free -= part;
     return { key, tone: key, label, about, bytes: part, full };
   };
-  const swapped = swappedDebt(pool, status, { loading: false });
   const names = starting.map((each) => each.spec_name).join(", ") || "A workload";
   const promised = Math.max(0, promisedNet);
   const arriving = Math.min(promised, pool.settling_bytes ?? 0);
+  const swapped = Math.min(promised - arriving, swappedDebt(pool, status, { loading: false }));
   const held = pool.reservation_debt_bytes ?? pool.reserved_bytes ?? 0;
   const inside = [
     cut(
@@ -285,7 +285,7 @@ export function breakdown(pool, status, profiles) {
     calm,
     promised: promised - arriving,
     arriving,
-    swapped: swappedDebt(pool, status, { loading: true }),
+    swapped: Math.min(promised, swappedDebt(pool, status, { loading: true })),
     held,
     floor: pool.floor_bytes,
     room: pool.admissible_bytes,
