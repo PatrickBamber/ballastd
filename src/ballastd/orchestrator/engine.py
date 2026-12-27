@@ -118,6 +118,7 @@ from ballastd.errors import (
     ProbeError,
     ReservationInvalid,
     StaleObservation,
+    StateStoreError,
     UnknownDomain,
     UnknownLease,
     UnknownReservation,
@@ -206,6 +207,9 @@ ReadinessCheck = Callable[[str, ProcessIdentity], bool]
 #: someone else moved it on (release/stop/drain: their stop task owns it), or its
 #: lease expired (stop it, STOPPED).
 ReadyInterrupt = Literal["shutdown", "stopped", "expired"]
+
+RESUME_RETRY_S = 2.0
+"""Pause before a resumed start tries again to write its result down."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,6 +345,10 @@ def _retrieve(future: asyncio.Future[None]) -> None:
     """Mark a detached task's outcome as retrieved (its caller may have been cancelled)."""
     if not future.cancelled():
         future.exception()
+
+
+def _succeeded(task: asyncio.Task[bool]) -> bool:
+    return not task.cancelled() and task.exception() is None and task.result()
 
 
 def _default_id() -> str:
@@ -627,6 +635,31 @@ class Orchestrator:
         can be released, stopped or drained while it starts.
         """
         return workload_id in self._inflight or workload_id in self._stops
+
+    def start_abandoned(self, workload_id: str) -> bool:
+        """A STARTING workload that no task looks after: a store error ended its start.
+
+        Its caller was told that the start failed (:meth:`resume_start` has none, and tries
+        again instead), so the reaper ends it, whatever its timers say. Never one that a
+        shutdown left for the next start to resume, and none while the store is
+        inconsistent, which only recovery settles.
+        """
+        if self.is_busy(workload_id) or workload_id in self._readying:
+            return False
+        if self._closing or self._inconsistent is not None:
+            return False
+        try:
+            return self._ledger.entry(workload_id).state is _S.STARTING
+        except UnknownWorkload:
+            return False
+
+    def _unbound_start(self, wid: str) -> bool:
+        """A start that is over and left no process on record: the row stays STARTING, with
+        its charge, until :meth:`stop_workload` proved its scope empty."""
+        if wid in self._inflight or self._ledger.entry(wid).state is not _S.STARTING:
+            return False
+        lease = self._store.get_lease_by_workload(wid)
+        return lease is None or lease.process is None
 
     def status(self) -> OrchestratorStatus:
         topology = self._ledger.topology
@@ -2020,11 +2053,12 @@ class Orchestrator:
             raise StartFailed(f"{wid}: stopped before it became ready")
         if interrupt == "expired":
             why = "lease expired before the workload became ready"
-            self._audit_lease_expired(lease_id, wid, "expired_while_starting")
         elif warning is not None:
             why = f"{why}. A likely cause: {warning}"
         self._audit_workload("workload.start_failed", wid, reason=why, pid=process.pid)
         self.mark_stopping(wid, reason="lease_expired" if interrupt else "start_failed")
+        if interrupt:
+            self._audit_lease_expired(lease_id, wid, "expired_while_starting")
         await self.stop_workload(wid, _S.STOPPED if interrupt else _S.FAILED)
         if interrupt:
             raise LeaseExpired(f"{wid}: {why}")
@@ -2085,8 +2119,10 @@ class Orchestrator:
         while its readiness probe runs for the rest of its
         ``startup_timeout_s`` (counted from when it entered STARTING, and at
         least ``recovery_ready_timeout_s``), then becomes RUNNING or is stopped
-        with verified release, exactly like a fresh launch. Returns ``False``
-        if there is nothing to resume (no STARTING row, lease or process).
+        with verified release, exactly like a fresh launch. If the store fails when the
+        result is written, it probes again after :data:`RESUME_RETRY_S`: the owner still
+        relies on the lease. Returns ``False`` if there is nothing to resume (no
+        STARTING row, lease or process).
         """
         record = self._store.get_workload(wid)
         lease = self._store.get_lease_by_workload(wid)
@@ -2102,9 +2138,23 @@ class Orchestrator:
         self._readying.add(wid)
 
         async def resume() -> None:
+            interrupt: ReadyInterrupt | None = None
             try:
-                await self._ready_phase(wid, lease.lease_id, process, timeout_s, timed=False)
+                while interrupt is None or interrupt == "expired":
+                    try:
+                        await self._ready_phase(
+                            wid, lease.lease_id, process, timeout_s, timed=False
+                        )
+                        return
+                    except StateStoreError as exc:
+                        if self._closing or self._inconsistent is not None:
+                            raise
+                        log.warning("resuming %s failed, trying again: %s", wid, exc)
+                    self._readying.add(wid)
+                    await asyncio.sleep(RESUME_RETRY_S)
+                    interrupt = self._ready_interrupt(wid, lease.lease_id)
             finally:
+                self._readying.discard(wid)
                 self._notify()
 
         task = asyncio.ensure_future(resume())
@@ -2114,11 +2164,17 @@ class Orchestrator:
         return True
 
     async def _reclaim_scope(self, wid: str) -> bool:
-        """Poll the driver's scope reclaim until the scope is verifiably empty."""
+        """Poll the driver's scope reclaim until the scope is verifiably empty.
+
+        Only briefly if an earlier attempt failed, so that a scope that stays occupied
+        does not hold up every pass of the reaper."""
         if self._scopes is None:
             return False
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.config.kill_timeout_s
+        again = wid in self._unverified
+        deadline = loop.time() + (
+            self.config.poll_interval_s if again else self.config.kill_timeout_s
+        )
         while True:
             try:
                 if await asyncio.to_thread(self._scopes.reclaim_scope, wid):
@@ -2363,9 +2419,11 @@ class Orchestrator:
         )
 
     def mark_stopping(self, wid: str, *, reason: str = "stop") -> None:
-        """STARTING/RUNNING -> STOPPING; the charge stays until release is verified."""
+        """STARTING/RUNNING -> STOPPING; the charge stays until release is verified.
+
+        A start without a process on record is left as it is: it has nothing to signal."""
         previous = self._ledger.entry(wid).state
-        if previous is _S.STOPPING:
+        if previous is _S.STOPPING or self._unbound_start(wid):
             return
         now = self.now_ns()
         self._commit(
@@ -2382,7 +2440,8 @@ class Orchestrator:
 
         The task resolves to ``True`` once the release was verified and credited,
         ``False`` if it could not be verified (the workload then stays STOPPING
-        and keeps its charge; the reaper retries).
+        and keeps its charge; the reaper retries). A start without a process on
+        record has its scope reclaimed instead, and always ends FAILED.
         """
         task = self._stops.get(wid)
         if task is None:
@@ -2409,6 +2468,8 @@ class Orchestrator:
             entry = self._ledger.entry(wid)
         except UnknownWorkload:
             return True  # already released
+        if self._unbound_start(wid):
+            return await self._settle_unbound(wid)
         if entry.state is not _S.STOPPING:
             raise LedgerError(f"{wid} is {entry.state.value}; mark it stopping first")
         lease = self._store.get_lease_by_workload(wid)
@@ -2439,6 +2500,18 @@ class Orchestrator:
         self._finalize(wid, final)
         self._unverified.pop(wid, None)
         await self._release_driver_resources(process)
+        return True
+
+    async def _settle_unbound(self, wid: str) -> bool:
+        """End a start without a process on record, once its scope is proven empty."""
+        if not await self._reclaim_scope(wid):
+            self._unverified[wid] = (
+                "release not verified: the scope of a launch without a recorded process "
+                "could not be proven empty"
+            )
+            return False
+        self._finalize(wid, _S.FAILED)
+        self._unverified.pop(wid, None)
         return True
 
     async def _await_release(self, wid: str, process: ProcessIdentity, timeout_s: float) -> bool:
@@ -2476,7 +2549,11 @@ class Orchestrator:
         )
 
     async def release(self, lease_id: str, owner: str, *, wait: bool = True) -> WorkloadRecord:
-        """Owner releases a lease. Never gated by the thrash guard."""
+        """Owner releases a lease. Never gated by the thrash guard.
+
+        A start without a process on record has already failed: nothing is committed or
+        audited before its scope is proven empty, and then it ends FAILED. If that cannot
+        be proven, nothing was released (:class:`WorkloadBusy`) and the reaper retries."""
         self._require_consistent()
         lease = self._store.get_lease(lease_id)
         if lease is None:
@@ -2516,7 +2593,8 @@ class Orchestrator:
                 reason="lease_released",
             )
             return cancelled
-        if entry.state is not _S.STOPPING:
+        unbound = self._unbound_start(wid)
+        if entry.state is not _S.STOPPING and not unbound:
             self._commit(
                 "release",
                 lambda: self._store.request_release(
@@ -2528,9 +2606,13 @@ class Orchestrator:
             self._audit_workload(
                 "workload.stopping", wid, previous=entry.state.value, reason="lease_released"
             )
+        begins = unbound and wid not in self._stops
         task = self.stop_workload(wid, _S.STOPPED)
-        if wait:
-            await asyncio.shield(task)
+        if begins:
+            task.add_done_callback(lambda done: audit_release() if _succeeded(done) else None)
+        if wait and not await asyncio.shield(task) and unbound:
+            why = self._unverified.get(wid, "release could not be verified")
+            raise WorkloadBusy(f"{wid}: its start failed and still holds its charge: {why}")
         record = self._store.get_workload(wid)
         assert record is not None  # noqa: S101 - workloads are never deleted
         return record
@@ -2559,15 +2641,16 @@ class Orchestrator:
     ) -> asyncio.Task[bool] | None:
         """Move a RUNNING (or readiness-probing STARTING) workload to STOPPING and stop it.
 
-        Also retries the stop of a STOPPING one. ``None`` if it is busy or in
-        another state (nothing changed)."""
+        Also retries the stop of a STOPPING one, and ends an abandoned start
+        (:meth:`start_abandoned`). ``None`` if it is busy or in another state
+        (nothing changed)."""
         if self.is_busy(wid):
             return None
         try:
             state = self._ledger.entry(wid).state
         except UnknownWorkload:
             return None
-        if state is _S.RUNNING or (state is _S.STARTING and wid in self._readying):
+        if state is _S.RUNNING or wid in self._readying or self.start_abandoned(wid):
             self.mark_stopping(wid, reason=reason)
         elif state is not _S.STOPPING:
             return None
