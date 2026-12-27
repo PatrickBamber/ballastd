@@ -516,6 +516,7 @@
 }
 
 .map-node.hub::before {
+  pointer-events: none;
   content: "";
   position: absolute;
   inset: 0;
@@ -1510,10 +1511,6 @@ main,
     linear-gradient(270deg, color-mix(in srgb, var(--brand) 40%, transparent), transparent) right /
       1.25rem 100% no-repeat scroll,
     var(--surface);
-}
-
-.table-wrap td > .actions {
-  flex-wrap: nowrap;
 }
 
 .table-wrap td .who {
