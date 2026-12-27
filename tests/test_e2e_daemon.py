@@ -823,10 +823,10 @@ def test_reserve_hold_releases_on_sigterm(daemon: Daemon) -> None:
 def test_reservation_survives_sigkill_restart(daemon: Daemon) -> None:
     api = daemon.client()
     kept = api.call("POST", "/reservations", {"owner": "k", "size": "12GiB", "ttl_s": 600})
-    api.call("POST", "/reservations", {"owner": "x", "size": "1GiB", "ttl_s": 0.5})
+    api.call("POST", "/reservations", {"owner": "x", "size": "1GiB", "ttl_s": 0.2})
     rid = kept["reservation"]["reservation_id"]
     daemon.kill9()
-    time.sleep(0.6)  # the short one expires while the daemon is down
+    time.sleep(0.3)
     daemon.start()
     api = daemon.client()
     status = api.call("GET", "/status")

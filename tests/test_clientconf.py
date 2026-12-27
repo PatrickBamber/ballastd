@@ -1139,11 +1139,11 @@ def test_reserve_short_ttl_default_renewal_keeps_it_alive(stub: Stub) -> None:
     result = CliRunner().invoke(
         main,
         ["reserve", "1GiB", "--ttl", "0.3", "--url", stub.url, "--",
-         sys.executable, "-c", "import time; time.sleep(1.8)"],
+         sys.executable, "-c", "import time; time.sleep(0.9)"],
     )  # fmt: skip
     assert result.exit_code == 0, result.output
     renewals = stub.calls().count(("POST", "/reservations/rsv-1/renew"))
-    assert renewals >= 1.8 / 0.3  # every 0.15s, i.e. well within the TTL
+    assert renewals >= 0.9 / 0.3
 
 
 # -- _Renewer --------------------------------------------------------------------------

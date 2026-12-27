@@ -190,6 +190,10 @@ class Optimiser:
         self.cache.note(workload_id, reading, self._orch.now_ns())
         return asked
 
+    def awaiting_first_reading(self) -> bool:
+        """A running server with metrics that has not been read since it started."""
+        return any(not self._tracker.seen(wid) for wid in metrics_sources(self._orch))
+
     def use(self, workload_id: str, record: WorkloadRecord | None = None) -> Use | None:
         """``None`` unless it is running. ``record``: its row, if the caller has just read it."""
         found = self._running(workload_id, record)
