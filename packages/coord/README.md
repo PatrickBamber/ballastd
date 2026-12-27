@@ -87,6 +87,8 @@ shell, but does not make a job faster; the agent hears of the end a few seconds 
 
 - *the shell, the turn or the app of the agent ends:* the job goes on. With systemd it is also outside the service that started it. It does not survive a restart of the computer.
 - *the command ends but leaves processes in the background:* those in its session are asked to end, and forced after `jobs.grace_s`. `jobs.end_leftovers = false` leaves them alone. The job counts as done after that, but its reservation goes with the command itself. A process that made a session of its own is not found.
+- *`submit` is killed before the supervisor of the job has taken it over:* the job may become `lost`. It is then never
+  started, and the same `--key` submits a new one.
 - *the supervisor of the job is killed:* a second process ends the job, gives its memory back, records `lost` and still tells you.
 - *both are killed at the same moment:* the command goes on and gives its memory back when it ends. The next
   `bcoord` command that looks at the jobs asks what is left to end, one after `jobs.grace_s` forces it, and once it is gone the job is `lost`. `bcoord wait ID` does
@@ -155,7 +157,8 @@ ignore a request to end also go on without a limit.
 `--mem` is a promise of the job, not a limit. `bcoord` compares it with the memory that is available,
 less what other jobs were promised and do not use yet, less a reserve (`headroom`). On macOS, available means free, purgeable
 and file-backed pages, and never more than the kernel itself counts as free. While macOS reports memory pressure, no job with `--mem` starts,
-with or without ballastd. If the pressure level cannot be read, `bcoord` says so and does not check it.
+with or without ballastd. If the pressure level cannot be read, `bcoord` says so and does not check it. If neither ballastd
+nor the system says how much memory is free, a job with `--mem` waits.
 
 If a ballastd daemon runs and the `ballast` command is on the `PATH`, ballastd decides whether there is room, and the job
 runs inside `ballast reserve --no-evict`. It counts together with the models that ballastd

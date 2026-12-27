@@ -179,7 +179,7 @@ def memory_reason(
     owed = sum(
         max(0, job.memory_bytes - used(job.pid))
         for job in jobs
-        if job.id != mine.id and job.state != "waiting" and not job.held_by_ballastd
+        if job.id != mine.id and job.state != "waiting"
     )
     left = free - owed - headroom
     if mine.memory_bytes <= left:

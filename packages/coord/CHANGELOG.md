@@ -35,3 +35,7 @@ First version, 0.1.0, not released yet.
 - `queue.policy` says who goes first when several jobs of a class wait for memory, with `queue.ageing_s` and `queue.backfill`. `auto`, the default, is what
   ballastd says; without one it is `first_fit`, no order. `--priority` and `--estimate` are for the policies `priority` and `shortest`.
 - With a ballastd that enforces the commit limit, `--mem` waits until the job fits under it too.
+- A submitted job that was recorded as `lost` before its supervisor was ready is never started, and stays `lost`. So a
+  submission that is repeated with the same `--key` runs the command once.
+- If neither ballastd nor the system says how much memory is free, a job with `--mem` waits. It ran unchecked before.
+- While ballastd does not answer, `--mem` also counts what was promised to jobs that it holds memory for, less what they use.

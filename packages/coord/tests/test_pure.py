@@ -264,8 +264,6 @@ def test_memory_that_was_promised_is_not_free() -> None:
         "and 2.0 GiB stay free"
     )
     assert rules.memory_reason([mine, other], mine, 7 * GIB, 2 * GIB, lambda _: 9 * GIB) is None
-    held = job("other", "batch", memory_bytes=6 * GIB, held_by_ballastd=True)
-    assert rules.memory_reason([mine, held], mine, 7 * GIB, 2 * GIB, lambda _: 0) is None
 
 
 def test_the_memory_of_macos() -> None:

@@ -29,7 +29,7 @@ from typing import Any, Final
 
 from ballastd_coord import jobs, platforms
 from ballastd_coord.config import Config
-from ballastd_coord.jobs import Jobs, Output, Record
+from ballastd_coord.jobs import Jobs, Output, Record, UnknownJob
 from ballastd_coord.notify import Notifier, Plan
 from ballastd_coord.registry import Registry
 
@@ -105,7 +105,7 @@ def submit(asked: Submission, config: Config, registry: Registry) -> tuple[Recor
     finally:
         os.close(lock)
     if problem is not None:
-        with registry.locked():
+        with registry.locked(), suppress(UnknownJob):
             store.settled(record.id)
         raise Refused(problem)
     return store.read(record.id), False
@@ -290,8 +290,25 @@ class _Supervisor:
     def _asked_to_stop(self, *_: object) -> None:
         self._stop = True
 
+    def _claim(self) -> bool:
+        """Takes the job over, unless it has ended or expired meanwhile: then nothing may start.
+
+        ``run.lock`` first, then the registry lock. So :meth:`Jobs.settled` either saw this process,
+        or has written down already that the job is lost, which the record read here says."""
+        try:
+            held = self._store.lock(self.record.id, "run.lock")
+        except FileNotFoundError:
+            return False
+        with Registry(self._store.root.parent).locked(), suppress(UnknownJob):
+            self.record = self._store.read(self.record.id)
+            if not self.record.finished:
+                return True
+        os.close(held)
+        return False
+
     def run(self) -> None:
-        self._store.lock(self.record.id, "run.lock")
+        if not self._claim():
+            return
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         for number in (signal.SIGTERM, signal.SIGINT):
             signal.signal(number, self._asked_to_stop)
@@ -414,5 +431,9 @@ def wait_for_word() -> None:
 def supervise(arguments: Sequence[str]) -> int:
     directory, job_id = arguments
     spec = json.loads(sys.stdin.buffer.read())
-    _Supervisor(Jobs(Path(directory)), job_id, spec).run()
+    try:
+        supervisor = _Supervisor(Jobs(Path(directory)), job_id, spec)
+    except UnknownJob:
+        return 0
+    supervisor.run()
     return 0
