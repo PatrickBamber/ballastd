@@ -71,3 +71,4 @@ Documentation for **ballastd** and **bcoord** (`ballastd-coord`) is organised us
 | [0016](decisions/0016-tunable-settings-books.md) | Sensible defaults up front, enthusiast settings under Advanced (`Book`) |
 | [0017](decisions/0017-bcoord-scheduling-and-coordination.md) | `bcoord` scheduling classes, cooperative benchmarks, and lock-based coordination |
 | [0019](decisions/0019-queue-policies.md) | Queue policies: who goes first when several wait for memory |
+| [0020](decisions/0020-harness-adapters.md) | No agent harness is assumed: adapters, polling as the fallback, and `bcoord mcp` |

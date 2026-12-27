@@ -214,8 +214,10 @@ IDs are 1 to 512 printable ASCII characters without spaces; a variable with anyt
 - **It is not the attribution.** That is the cgroup or process whose memory is measured, and ballastd verifies it. A reservation can have
   either, both or none. `reservation_coverage` in `GET /status` counts them separately, and `attribution_problem` says why a
   reservation is held in full.
-- **T3 Code** sets `T3CODE_THREAD_ID` for the shells of its agents (seen with Claude, Codex and Antigravity). It sets no variable for
-  the run, so that stays empty unless you pass it.
+- **Any app.** `BALLAST_OWNER_THREAD` is read first, so an app or a launcher that sets it needs no setting. An app with a variable of
+  its own goes into `thread_env`.
+- **T3 Code**, for example, sets `T3CODE_THREAD_ID` for the shells of its agents (seen with Claude, Codex and Antigravity), and
+  `thread_env` names it by default. It sets no variable for the run, so that stays empty unless you pass it.
 - **MCP.** `ballast mcp` over stdio is started by one agent, and reads its own environment if a call names nothing. Codex passes on only the variables that the
   entry names: `ballast mcp config --client codex` includes them. An endpoint that several agents share (`/mcp`, or `ballast mcp --transport
   streamable-http`) cannot know who calls: the agent has to pass `identity`.

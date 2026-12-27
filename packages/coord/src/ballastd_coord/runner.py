@@ -16,7 +16,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Final
 
-from ballastd_coord import filelock, host, jobs, platforms, rules
+from ballastd_coord import filelock, harness, host, platforms, rules
 from ballastd_coord.config import AUTO, Config, ConfigError, QueueSettings, load
 from ballastd_coord.queuepolicy import DEFAULT_POLICY, POLICIES, Rules
 from ballastd_coord.registry import Entry, Job, Registry
@@ -67,10 +67,7 @@ def policy_of(queue: QueueSettings, status: Mapping[str, object] | None) -> str:
 
 def thread_of(given: str | None, config: Config) -> str:
     """The agent thread that this runs for: the one that was named, else that of the caller."""
-    if given:
-        return given
-    values = (os.environ.get(name, "") for name in config.jobs.thread_env)
-    return next((found for value in values if (found := jobs.identifier(value))), "")
+    return given or harness.resolve(config.jobs).identity.thread(os.environ)
 
 
 def _begins() -> None:
@@ -402,7 +399,7 @@ class _Run:
             weight = str(self.weight)
             cpus = "-" if request.cpus is None else str(request.cpus)
         treatment = self.platform.treatment(request.kind, self.config)
-        inner = [sys.executable, "-m", "ballastd_coord", "_child", str(marker)]
+        inner = [sys.executable, "-P", "-m", "ballastd_coord", "_child", str(marker)]
         inner += [self.platform.name, treatment, weight, cpus, *request.command]
         limiter = None
         if pool is None:
@@ -458,7 +455,7 @@ def child(arguments: Sequence[str]) -> int:
         return 2
     limiter = None if limit is None else platform.limiter(limit)
     if limiter is not None:
-        inner = [sys.executable, "-m", "ballastd_coord", "_child", marker, name, treatment]
+        inner = [sys.executable, "-P", "-m", "ballastd_coord", "_child", marker, name, treatment]
         signals = _Signals()
         try:
             return _exit_code(_launch([*inner, "-", "-", *command], None, limiter, signals))

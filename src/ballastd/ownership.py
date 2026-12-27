@@ -51,8 +51,8 @@ __all__ = [
 FILE_NAME: Final = "ownership.json"
 
 Claim = Annotated[str, Strict(), StringConstraints(pattern=r"^[\x21-\x7e]{1,512}$")]
-"""An identifier of another program: printable ASCII without spaces. Those of T3 Code are long and
-contain ``%`` and ``:``."""
+"""An identifier of another program: printable ASCII without spaces. Some, such as those of T3 Code,
+are long and contain ``%`` and ``:``."""
 
 ProgramName = Annotated[
     str, Strict(), StringConstraints(pattern=r"^[^\s/\\=\x00-\x1f\x7f]{1,120}$")
@@ -95,7 +95,8 @@ class OwnerIdentity(StrictModel):
 
     thread_id: Claim | None = Field(
         default=None,
-        description="The agent's thread. In T3 Code: the value of T3CODE_THREAD_ID in your shell.",
+        description="The agent's thread: the value of BALLAST_OWNER_THREAD in your shell, or of "
+        "the variable your app sets, such as T3CODE_THREAD_ID in T3 Code.",
     )
     run_id: Claim | None = Field(default=None, description="The run or turn of that thread.")
     job_id: Claim | None = Field(default=None, description="The job, for example of bcoord.")

@@ -276,8 +276,9 @@ TOOLS: tuple[Tool, ...] = (
         "held in full. If others hold the memory now, it fails with `insufficient_memory`, "
         "`admissible_bytes` and `retry_after_s`; with `wait_s` (up to 60) it first waits that "
         "long for room. Others may be ahead in the queue (`queue_ahead`, see `queue` of "
-        "get_status). Say who it is for in `identity`: your `thread_id` (in T3 Code the value of "
-        "T3CODE_THREAD_ID in your shell), and `run_id` or `job_id` if there is one. "
+        "get_status). Say who it is for in `identity`: your `thread_id` (the value of "
+        "BALLAST_OWNER_THREAD in your shell, or of the variable your app sets, such as "
+        "T3CODE_THREAD_ID in T3 Code), and `run_id` or `job_id` if there is one. "
         "Always release_reservation when done.",
         ReserveRequest,
         Scope.MUTATE,

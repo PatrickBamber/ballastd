@@ -4,6 +4,7 @@
 MCP-compatible client can coordinate memory and CPU through standard interfaces:
 
 - **MCP (JSON-RPC 2.0)** over stdio or streamable HTTP (`ballast mcp`)
+- **MCP for submitted jobs** over stdio (`bcoord mcp`)
 - **CLI** (`ballast` and `bcoord`)
 - **Local HTTP API** (`http://127.0.0.1:7433` or Unix domain socket)
 
@@ -125,16 +126,22 @@ For long builds or test suites, use `bcoord submit` with a completion hook inste
 blocking a shell call:
 
 - **Command hook (`--notify`):** runs any executable (argv-only, no shell) with the job
-  record as JSON on stdin and `BCOORD_JOB_ID`, `BCOORD_NAME`, `BCOORD_STATE`,
-  `BCOORD_EXIT_CODE`, and `BCOORD_THREAD` in the environment.
+  record as JSON on stdin and `BCOORD_JOB_ID`, `BCOORD_JOB_NAME`, `BCOORD_JOB_STATE`,
+  `BCOORD_JOB_EXIT_CODE`, and `BCOORD_JOB_THREAD` in the environment.
 - **Webhook (`--webhook`):** sends the same JSON via `POST` to a loopback URL (or an HTTPS
   remote URL if `jobs.webhook_remote = true`).
-- **Wake command (`--wake`):** runs `jobs.wake_command` with `{thread}` and `{message}`
-  substituted. Configure `jobs.wake_command` to match your harness's CLI (or leave `wake = false`
-  and use `--notify` / `--webhook`).
+- **Wake command (`--wake`):** runs `jobs.wake_command` with `{thread}`, `{message}`
+  and `{id}` substituted. Set `jobs.wake_command` to match your harness's CLI, or choose a preset
+  with `jobs.harness` (`t3-code`). If nobody can be woken, the job still starts and `submit` says so.
+- **Polling:** `bcoord wait ID --timeout 60` works with every harness and needs no setting.
 
 ```sh
 bcoord submit --mem 4G --key build-main --notify /path/to/on-done -- make -j8
 ```
 
 Use `--key` to make submissions idempotent across agent retries.
+
+An agent without a shell can use `bcoord mcp` (stdio). It looks at jobs, waits for them and cancels
+them; it starts commands only with `bcoord mcp --allow-submit`. `bcoord skill` prints instructions
+for the agent. See the [package README](../../packages/coord/README.md#any-agent-harness) and
+[ADR 0020](../decisions/0020-harness-adapters.md).

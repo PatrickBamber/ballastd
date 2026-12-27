@@ -153,6 +153,7 @@ ignore = [
 "tests/test_webui.py" = ["S603"]
 "packages/coord/src/ballastd_coord/supervisor.py" = ["S101", "S603"]
 "packages/coord/src/ballastd_coord/notify.py" = ["BLE001", "S603"]
+"packages/coord/src/ballastd_coord/mcp.py" = ["BLE001", "S603"]
 "packages/coord/tests/**" = ["S101", "S103", "S310", "S603", "S607"]
 "packages/coord/scripts/*" = ["S311", "S603", "T201"]
 
