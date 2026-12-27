@@ -403,12 +403,14 @@ def shared_scripts(tmp_path: Path) -> Path:
     return _scripts_in(tmp_path.parent)
 
 
-def run_script(tmp_path: Path, scenario: str, *args: str) -> dict[str, Any]:
-    """Run the shipped ``app.js`` in Node against a stub page and a scripted daemon."""
+def run_script(tmp_path: Path, scenario: str, given: str = "{}") -> dict[str, Any]:
+    """Run the shipped ``app.js`` in Node against a stub page and a scripted daemon. ``given``
+    goes in as standard input: a command line of Windows ends at 32,767 characters."""
     assert NODE is not None
     script = shared_scripts(tmp_path) / "app.js"
     done = subprocess.run(
-        [NODE, str(HARNESS), str(script), scenario, *args],
+        [NODE, str(HARNESS), str(script), scenario],
+        input=given,
         capture_output=True,
         encoding="utf-8",
         timeout=30,
@@ -473,7 +475,7 @@ class TestScript:
     def test_available_memory_is_never_rounded_up(self, tmp_path: Path) -> None:
         gib = 2**30
         amounts = {gib - 1: "0.99 GiB", gib: "1.00 GiB", 60 * gib: "60.00 GiB"}
-        shown = run_script(tmp_path, "figures", *map(str, amounts), "-1")
+        shown = run_script(tmp_path, "figures", json.dumps([*amounts, -1]))
         for amount, text in amounts.items():
             assert shown[str(amount)] == {"headroom": text, "bound": text, "free": text}
         assert shown["-1"]["bound"] == "\N{MINUS SIGN}0.01 GiB"

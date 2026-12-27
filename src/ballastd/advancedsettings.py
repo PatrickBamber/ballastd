@@ -9,6 +9,7 @@
 * ``sweep_interval_s``: how often the daemon looks at the memory.
 * ``probe_timeout_s`` and ``shutdown_timeout_s``: how long a look at the memory and the end of the
   daemon may take. ``lease_idle_ttl_s``: when a lease that names no end is over.
+* ``headroom_*``: what ``ballast headroom`` recommends. Advice only: no admission changes.
 * ``bench_*``: how ``ballast bench`` measures. ``tune_*``: how ``ballast tune`` judges that.
 
 Each value comes from the first of these that names it: a change that a person made while the
@@ -24,6 +25,7 @@ from pydantic import Field, ValidationInfo, field_validator
 from pydantic.types import Strict
 
 from ballastd.autosettings import Book, Setting, Value
+from ballastd.headroom import HeadroomLimits
 from ballastd.ledger import CommitGuard
 from ballastd.queuepolicy import DEFAULT_POLICY, POLICIES, Rules
 from ballastd.strict import MIN_SECONDS, StrictModel
@@ -128,6 +130,46 @@ SETTINGS: Final = {
             900.0,
             0.0,
             604800.0,
+        ),
+        Setting(
+            "headroom_per_worker_mib",
+            "Memory of one worker (MiB)",
+            "How much memory `ballast headroom` counts for each further worker. Advice only: no "
+            "admission changes.",
+            "count",
+            1024,
+            16,
+            1048576,
+        ),
+        Setting(
+            "headroom_reserve_mib",
+            "Memory to keep back (MiB)",
+            "How much `ballast headroom` leaves free on top of the safety floor. Advice only: no "
+            "admission changes.",
+            "count",
+            1024,
+            0,
+            1048576,
+        ),
+        Setting(
+            "headroom_max_recommended_slots",
+            "Most workers at once",
+            "`ballast headroom` never recommends more workers than this in total. Advice only: no "
+            "admission changes.",
+            "count",
+            16,
+            1,
+            1024,
+        ),
+        Setting(
+            "headroom_swapout_mib_per_s",
+            "No more workers while swapping (MiB/s)",
+            "`ballast headroom` recommends no more workers while the system writes this much to "
+            "swap each second. 0 turns the check off. Advice only: no admission changes.",
+            "count",
+            32,
+            0,
+            1048576,
         ),
         Setting(
             "bench_probes",
@@ -497,6 +539,10 @@ class AdvancedSettings(StrictModel):
     probe_timeout_s: Annotated[float, Strict()] = 30.0
     shutdown_timeout_s: Annotated[float, Strict()] = 120.0
     lease_idle_ttl_s: Annotated[float, Strict()] = 900.0
+    headroom_per_worker_mib: Annotated[int, Strict()] = 1024
+    headroom_reserve_mib: Annotated[int, Strict()] = 1024
+    headroom_max_recommended_slots: Annotated[int, Strict()] = 16
+    headroom_swapout_mib_per_s: Annotated[int, Strict()] = 32
     bench_probes: Annotated[bool, Strict()] = True
     bench_daemon: Annotated[bool, Strict()] = True
     bench_samples: Annotated[int, Strict()] = 30
@@ -546,6 +592,21 @@ class AdvancedSettings(StrictModel):
     def queue(self) -> Rules:
         return Rules(self.queue_policy, self.queue_ageing_s, self.queue_backfill)
 
+    def headroom(
+        self,
+        per_worker_mib: int | None = None,
+        reserve_mib: int | None = None,
+        max_recommended_slots: int | None = None,
+    ) -> HeadroomLimits:
+        """The limits of one recommendation. ``None``: as set here."""
+        slots = max_recommended_slots
+        return HeadroomLimits(
+            self.headroom_per_worker_mib if per_worker_mib is None else per_worker_mib,
+            self.headroom_reserve_mib if reserve_mib is None else reserve_mib,
+            self.headroom_max_recommended_slots if slots is None else slots,
+            self.headroom_swapout_mib_per_s,
+        )
+
 
 class AdvancedSettingsChange(StrictModel):
     """Body of ``POST /settings/advanced``. What is left out stays as it is; ``null`` goes back
@@ -557,6 +618,12 @@ class AdvancedSettingsChange(StrictModel):
     probe_timeout_s: Annotated[float, _range("probe_timeout_s")] | None = None
     shutdown_timeout_s: Annotated[float, _range("shutdown_timeout_s")] | None = None
     lease_idle_ttl_s: Annotated[float, _range("lease_idle_ttl_s")] | None = None
+    headroom_per_worker_mib: Annotated[int, _range("headroom_per_worker_mib")] | None = None
+    headroom_reserve_mib: Annotated[int, _range("headroom_reserve_mib")] | None = None
+    headroom_max_recommended_slots: (
+        Annotated[int, _range("headroom_max_recommended_slots")] | None
+    ) = None
+    headroom_swapout_mib_per_s: Annotated[int, _range("headroom_swapout_mib_per_s")] | None = None
     bench_probes: Annotated[bool, _range("bench_probes")] | None = None
     bench_daemon: Annotated[bool, _range("bench_daemon")] | None = None
     bench_samples: Annotated[int, _range("bench_samples")] | None = None

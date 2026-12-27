@@ -9,6 +9,7 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 - [Running as a service](#running-as-a-service)
 - [Token file](#token-file)
 - [Reservations and drain](#reservations-and-drain)
+- [Room for more workers](#room-for-more-workers)
 - [Container workloads](#container-workloads)
 - [Readiness](#readiness)
 - [Audit log and state](#audit-log-and-state)
@@ -40,7 +41,7 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 ## Command line, HTTP API and MCP
 
 - **CLI** `ballast` (also installed as `ballastd`): `serve`, `demo`, `status`, `plan`, `run`,
-  `lease acquire|renew|release|list`, `reserve`, `reservations`, `queue`, `ownership`, `drain`, `optimise`,
+  `lease acquire|renew|release|list`, `reserve`, `reservations`, `headroom`, `queue`, `ownership`, `drain`, `optimise`,
   `init --detect`, `doctor`, `calibrate`, `bench`, `tune`, `auto`, `advanced`, `config check`, `state check`,
   `service install|uninstall|start|stop|status|print`, `link`, `tray`, `mcp`, `mcp config`.
   Most commands accept `--json`.
@@ -50,7 +51,7 @@ Details behind the [README](../README.md). Step-by-step instructions are in
   foreign. With tokens, neither are the daemon's own address and `allowed_origins`; the token
   is still required. Without tokens a non-loopback `Host` over TCP is refused too.
 - **MCP**: `ballast mcp --transport stdio` (a proxy to the daemon), or streamable HTTP served
-  by the daemon at `/mcp`. Tools: `get_status`, `plan_workload`, `acquire_lease`,
+  by the daemon at `/mcp`. Tools: `get_status`, `get_headroom_recommendation`, `plan_workload`, `acquire_lease`,
   `release_lease`, `doctor`, `list_reservations`, `reserve_memory`, `renew_reservation`,
   `release_reservation`, `drain`, `get_auto_optimise_settings`, `set_auto_optimise_settings`,
   `get_ownership_settings`, `set_ownership_settings`,
@@ -247,6 +248,98 @@ workloads with verified release. It reports anything it could not release and ex
 `--close` keeps refusing new work (and `/ready` says so) until restart, but only after a
 clean drain. Over HTTP, a daemon whose process ID is not the `expected_pid` in the body
 refuses, and `GET /health?pid=N` tells whether `N` is its process ID (`pid_matches`).
+
+## Room for more workers
+
+`ballast headroom` (`GET /headroom`, MCP `get_headroom_recommendation`) says how many more parallel workers fit in memory
+now. It is advice only: it reserves nothing, changes no state and no admission. It needs the `read` scope and is not carried
+over a link. **CPU load is not an input**, because the daemon does not sample it for decisions. **VRAM is not counted**: only
+the host memory pool and, on Windows while it is enforced, the commit limit.
+
+### The figure
+
+1. For the host pool, take what an admission could use now (`admissible`: headroom minus the safety floor) and subtract the
+   memory to keep back (`reserve_mib`). Where the commit limit counts, do the same for it and take the smaller result.
+2. Divide by the memory of one worker (`per_worker_mib`) and round down. That is what fits.
+3. The answer is what fits, but at most `max_recommended_slots` minus the active reservations of the host pool
+   (`active_workers`), and never below 0.
+
+`available_headroom_mib` is the result of step 1, at least 0. It is `null` when the memory figures are missing or
+cannot be trusted (order 1 below). If only the pressure guard cannot be read, it is still a number.
+`shortfall_mib` is a proven shortage below the safety floor, rounded up to MiB, else 0. It does not count `reserve_mib`, and
+it assumes that reservations whose use cannot be measured are fully used already. `safe_total_concurrency` is
+`active_workers` plus the recommended workers, or less than `active_workers` on `scale_down`.
+
+### Limiting factor
+
+The first one that applies is named:
+
+| Order | `limiting_factor` | When |
+| --- | --- | --- |
+| 1 | `telemetry_unavailable` | There is no host pool, the last sweep failed or is too old, a figure is missing, or the state store is inconsistent |
+| 2 | `telemetry_unavailable` | The pressure guard cannot be read |
+| 3 | `admission_closed` | The daemon is closing or draining |
+| 4 | `memory_pressure`, `swap` or `guard_active` | The pressure guard refuses new work |
+| 5 | `swap` | The host writes `headroom_swapout_mib_per_s` or more to swap each second. A rate that makes no sense counts as `telemetry_unavailable` |
+| 6 | `active_reservations` | An eviction is under way in the host pool |
+| 7 | `max_slots_cap` | The cap on workers allows fewer than what fits |
+| 7 | `active_reservations` | Without what reservations still hold, more would fit |
+| 7 | `commit_limit` | The commit limit of Windows leaves less than the memory |
+| 7 | `memory` | Otherwise |
+
+### Scale action
+
+| `scale_action` | When | Workers recommended |
+| --- | --- | --- |
+| `scale_up` | Nothing refuses and at least one more worker fits | 1 or more |
+| `hold` | No worker fits, something above (1 to 6) refuses, or the telemetry is unknown | 0 |
+| `scale_down` | There is a proven shortage (`shortfall_mib` above 0), or the guard says the system is critically short | 0, and `safe_total_concurrency` is below `active_workers` (never below 0) |
+
+Nothing unknown ever gives `scale_up`. Memory figures that cannot be trusted (order 1) always give `hold`. If they are good and
+only the pressure guard cannot be read, the answer is `hold` too, or `scale_down` where the figures prove a shortage.
+
+Asking leaves no trace in the pressure guard, so it does not change what the next admission is told.
+
+### Request and answer
+
+| Query parameter | CLI flag | Range | Setting if left out |
+| --- | --- | --- | --- |
+| `per_worker_mib` | `--per-worker-mib` | 16 to 1048576 | `headroom_per_worker_mib` |
+| `reserve_mib` | `--reserve-mib` | 0 to 1048576 | `headroom_reserve_mib` |
+| `max_recommended_slots` | `--max-recommended-slots` | 1 to 1024 | `headroom_max_recommended_slots` |
+
+Over HTTP a value is 1 to 10 plain digits. Any other value, and an unknown or repeated parameter, is refused with 422
+(`validation_error`). The CLI exits 2 for what is no whole number or out of range; it also reads `+16` and `1_6` as 16.
+
+```sh
+ballast headroom                              # action and count, the reason, the figures
+ballast headroom --per-worker-mib 2048 --json # the answer of the daemon, unchanged
+curl -s "http://127.0.0.1:7433/headroom?per_worker_mib=1024"
+```
+
+The exit code is 0 for every action. An example answer, with made-up figures:
+
+```json
+{
+  "recommended_additional_workers": 4,
+  "safe_total_concurrency": 6,
+  "available_headroom_mib": 4300,
+  "shortfall_mib": 0,
+  "limiting_factor": "memory",
+  "scale_action": "scale_up",
+  "reason": "4 more workers of 1024 MiB fit in 4300 MiB of usable memory.",
+  "active_workers": 2,
+  "pool": "ram",
+  "per_worker_mib": 1024,
+  "reserve_mib": 1024,
+  "max_recommended_slots": 16,
+  "observed_age_s": 1.2
+}
+```
+
+`observed_age_s` is the age of the figures. Over MCP, call `get_headroom_recommendation` with any of the three parameters, or
+none. A worker counts in `active_workers` only while it has a reservation, so reserve memory for each one and then ask again.
+See [the loop for a harness](how-to/integrate-any-agent-or-mcp-client.md#4-ask-before-you-spawn-workers).
 
 ## Container workloads
 
@@ -472,6 +565,10 @@ on Linux and macOS they do nothing. All others work everywhere.
 | `probe_timeout_s` | 30 s | 1 s to 600 s | A look that takes longer has failed: nothing new is admitted until one succeeds. A GPU driver that hangs then holds nobody up. |
 | `shutdown_timeout_s` | 120 s | 1 s to 3600 s | How long a daemon that stops waits for starts and stops that are under way. What is left then is settled at the next start. |
 | `lease_idle_ttl_s` | 900 s | 0 s to 604800 s | A lease for which neither the request nor the profile names a timer ends this long after its last renewal, on top of the time that its start may take. 0 turns it off. 'never' in the request asks for a standing lease. See [Leases that end by themselves](#leases-that-end-by-themselves). |
+| `headroom_per_worker_mib` | 1024 MiB | 16 to 1048576 MiB | How much memory `ballast headroom` counts for each further worker. Advice only: no admission changes. |
+| `headroom_reserve_mib` | 1024 MiB | 0 to 1048576 MiB | How much `ballast headroom` leaves free on top of the safety floor. Advice only: no admission changes. |
+| `headroom_max_recommended_slots` | 16 | 1 to 1024 | `ballast headroom` never recommends more workers than this in total. Advice only: no admission changes. |
+| `headroom_swapout_mib_per_s` | 32 MiB/s | 0 to 1048576 MiB/s | `ballast headroom` recommends no more workers while the system writes this much to swap each second. 0 turns the check off. Advice only: no admission changes. |
 | `bench_probes` | on | on or off | Whether a benchmark times how long this machine's memory takes to read. |
 | `bench_daemon` | on | on or off | Whether a benchmark starts a daemon of its own, with the fake driver, and times it. |
 | `bench_samples` | 30 | 5 to 1000 | How often a benchmark reads the memory of this machine. |

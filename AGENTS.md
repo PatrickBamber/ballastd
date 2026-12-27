@@ -21,6 +21,7 @@ ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--
 ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
 ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [--cgroup P | --pid N] [--no-scope] [--wait S] [--priority N] [--estimate S] [--thread ID] [--run-id ID] [--job-id ID] [-- CMD…]
 ballast ownership show|set NAME=VALUE…|reset [NAME…|--all]   # how a reservation says who it is for
+ballast headroom [--per-worker-mib N] [--reserve-mib N] [--max-recommended-slots N] [--json]   # how many more workers fit now; advice only
 ballast reservations|drain [--close]
 ballast lease acquire W [--owner O] [--ttl S|never] [--idle-ttl S|never] [--wait S] [--estimate S]   # standing lease, waits for readiness
 ballast lease renew|release LEASE_ID [--owner O]  ·  ballast lease list   # owner default: cli-<user>
@@ -52,6 +53,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | Path | Role |
 | --- | --- |
 | `ledger.py`, `lease.py`, `lifecycle.py`, `topology.py` | Pure core: headroom equation, gates, leases, state machine (mirrors `formal/BallastdLedger.tla`) |
+| `headroom.py` | How many more workers fit: limiting factor and scale action (pure; advice for `GET /headroom`, never a gate) |
 | `store/` | Fail-closed SQLite WAL store + forward-only migrations |
 | `orchestrator/` | Async engine (admit/evict/start/stop), planner, PSI guard, reaper, crash recovery |
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
@@ -152,6 +154,8 @@ All must pass with zero warnings before committing. Verification runbook:
 - Gates use only `headroom = observed_headroom - reservation_debt`. An attributed and
   measured reservation owes `max(0, bytes - usage)`, any other its full size.
   `observed_headroom` ignores reservations and is telemetry only.
+- `GET /headroom` is advice only: it works from the same `admissible` as the gates, never scales up on anything unknown, is on no
+  link and changes no state: it asks the guard with `peek`, which keeps the base of its rates. Its `reason` never quotes an exception.
 - `identity` is a claim of the caller: validated, stored, shown and audited, never a key and never part of a decision about memory (only the order of the queue looks at the thread, `share_key`, and
   `[ownership] required` asks that it is there). It is not `target`. Clients find it, never the daemon: a shared MCP endpoint does not read its own
   environment (`RemoteBackend(environ=None)`). Of a command only `program_name` is sent, never a path or an argument. Clients ask
@@ -430,7 +434,7 @@ All must pass with zero warnings before committing. Verification runbook:
 
 ## HTTP API
 
-`GET /health` (open) · `GET /ui`, `GET /ui/assets/{name}` (open, static) · `GET /ready` · `GET /status` · `GET /doctor` ·
+`GET /health` (open) · `GET /ui`, `GET /ui/assets/{name}` (open, static) · `GET /ready` · `GET /status` · `GET /headroom` · `GET /doctor` ·
 `GET /about` · `GET /activity` · `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
 `DELETE /leases/{id}` · `GET /workloads` · `GET /workloads/{id}` · `POST /workloads/{id}/stop` ·
 `GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
@@ -445,6 +449,7 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | Tool | Scope | Arguments |
 | --- | --- | --- |
 | `get_status` | read | none |
+| `get_headroom_recommendation` | read | `per_worker_mib?`, `reserve_mib?`, `max_recommended_slots?` |
 | `plan_workload` | read | `workload` |
 | `acquire_lease` | mutate | `workload`, `owner`, `ttl_s?`, `idle_ttl_s?` (seconds or `"never"`), `approved_victims?` (ids; omitted = policy decides), `wait_s?` (0 to 60), `estimate_s?` |
 | `release_lease` | mutate | `lease_id`, `owner` |

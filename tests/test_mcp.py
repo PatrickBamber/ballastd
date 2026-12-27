@@ -14,6 +14,7 @@ from ballastd.api.auth import Scope
 from ballastd.api.schemas import (
     AcquireRequest,
     DrainRequest,
+    HeadroomRequest,
     NoArguments,
     ReleaseRequest,
     ReservationReleaseArgs,
@@ -46,6 +47,10 @@ class StubBackend:
     async def get_status(self) -> dict[str, Any]:
         self.calls.append(("status", None))
         return {"pools": []}
+
+    async def headroom(self, request: HeadroomRequest) -> dict[str, Any]:
+        self.calls.append(("headroom", request))
+        return {"recommended_additional_workers": 0}
 
     async def plan_workload(self, workload: str) -> dict[str, Any]:
         if workload == "missing":
@@ -237,7 +242,7 @@ class TestToolList:
                 tool["name"] = "changed"
                 tool["annotations"].clear()
                 tool["inputSchema"]["properties"]["injected"] = {"type": "string"}
-            tools[1]["inputSchema"]["properties"]["workload"].clear()
+            tools[2]["inputSchema"]["properties"]["workload"].clear()
             tools.pop()
         assert json.dumps(listed(server)) == before
 
@@ -265,6 +270,7 @@ class TestTools:
         by_name = {t["name"]: t for t in tools}
         assert set(by_name) == {
             "get_status",
+            "get_headroom_recommendation",
             "plan_workload",
             "acquire_lease",
             "release_lease",

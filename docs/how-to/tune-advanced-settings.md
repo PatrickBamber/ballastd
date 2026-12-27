@@ -184,7 +184,23 @@ curl -s -X POST http://127.0.0.1:7433/settings/advanced \
 
 ---
 
-## 4. Measure this machine, then tune from it
+## 4. Tune the room for more workers (`[advanced]`)
+
+`ballast headroom` says how many more parallel workers fit in memory. The `headroom_*` settings change only that advice,
+never an admission. For workers that need about 2 GiB each, with at most 8 at once:
+
+```sh
+ballast advanced set headroom_per_worker_mib=2048 headroom_max_recommended_slots=8
+ballast headroom
+ballast advanced reset headroom_per_worker_mib headroom_max_recommended_slots
+```
+
+For one answer only, use a flag: `ballast headroom --per-worker-mib 2048`. All four settings:
+[Advanced settings reference](../reference/advanced-settings.md#room-for-more-workers).
+
+---
+
+## 5. Measure this machine, then tune from it
 
 `ballast bench` times the memory probes and a private daemon with the `fake` driver. It starts
 no workload and stops none. `ballast tune` proposes settings that follow from the result, and
@@ -203,7 +219,7 @@ Raw data goes to the data folder of the user. To choose another one, outside eve
 
 ---
 
-## 5. Tune bcoord settings (`~/.config/bcoord/config.toml`)
+## 6. Tune bcoord settings (`~/.config/bcoord/config.toml`)
 
 `bcoord` does not run a daemon, and `bcoord mcp` changes no settings; they live in one small TOML
 file and can be edited safely from the CLI while preserving comments:
