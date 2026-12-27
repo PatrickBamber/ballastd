@@ -523,15 +523,15 @@ def test_fair_share_lets_the_owner_that_holds_less_pass_a_larger_holder(
 @pytest.mark.parametrize(
     ("policy", "large", "small", "wanted"),
     [
-        ("priority", {"queue_priority": 9}, {"queue_priority": 1}, ["large", "small"]),
-        ("deadline", {}, {}, ["small", "large"]),
+        ("priority", 9, 1, ["large", "small"]),
+        ("deadline", 0, 0, ["small", "large"]),
     ],
 )
 def test_priority_and_deadline_ignore_the_size_of_the_request(
     store: StateStore,
     policy: str,
-    large: Job,
-    small: Job,
+    large: int,
+    small: int,
     wanted: list[str],
 ) -> None:
     async def scenario() -> None:
@@ -539,10 +539,11 @@ def test_priority_and_deadline_ignore_the_size_of_the_request(
         blocker = await orch.reserve(50 * GIB, "blocker", ttl_s=60.0)
         got: list[str] = []
 
-        async def one(name: str, size: int, job: Job) -> None:
-            given = dict(job)
+        async def one(name: str, size: int, priority: int) -> None:
             wait_s = 8.0 if name == "small" and policy == "deadline" else 20.0
-            made = await orch.reserve(size * GIB, name, ttl_s=60.0, wait_s=wait_s, **given)  # type: ignore[arg-type]
+            made = await orch.reserve(
+                size * GIB, name, ttl_s=60.0, wait_s=wait_s, queue_priority=priority
+            )
             got.append(name)
             await asyncio.sleep(0.01)
             orch.release_reservation(made.reservation.reservation_id, name)
