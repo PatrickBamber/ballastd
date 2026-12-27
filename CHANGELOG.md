@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `ballast run` and `ballast reserve` refuse an unknown option such as `--priority` on `run`, instead of treating it as the command.
+- `ballastd --version` names `ballastd`. Docs match 0.6.4: queue flags, `BALLAST_OWNER_COMMAND`, the macOS guard, and local MCP setup.
+
 ## [0.6.4] - 2026-12-27
 
 ### Added
