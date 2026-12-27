@@ -628,6 +628,30 @@ class Orchestrator:
         """
         return workload_id in self._inflight or workload_id in self._stops
 
+    def start_abandoned(self, workload_id: str) -> bool:
+        """A STARTING workload that no task looks after: a store error ended its start.
+
+        Its caller was told that the start failed, so the reaper ends it, whatever its
+        timers say. Never one that a shutdown left for the next start to resume, and none
+        while the store is inconsistent, which only recovery settles.
+        """
+        if self.is_busy(workload_id) or workload_id in self._readying:
+            return False
+        if self._closing or self._inconsistent is not None:
+            return False
+        try:
+            return self._ledger.entry(workload_id).state is _S.STARTING
+        except UnknownWorkload:
+            return False
+
+    def _unbound_start(self, wid: str) -> bool:
+        """A start that is over and left no process on record: the row stays STARTING, with
+        its charge, until :meth:`stop_workload` proved its scope empty."""
+        if wid in self._inflight or self._ledger.entry(wid).state is not _S.STARTING:
+            return False
+        lease = self._store.get_lease_by_workload(wid)
+        return lease is None or lease.process is None
+
     def status(self) -> OrchestratorStatus:
         topology = self._ledger.topology
         return OrchestratorStatus(
@@ -2362,9 +2386,11 @@ class Orchestrator:
         )
 
     def mark_stopping(self, wid: str, *, reason: str = "stop") -> None:
-        """STARTING/RUNNING -> STOPPING; the charge stays until release is verified."""
+        """STARTING/RUNNING -> STOPPING; the charge stays until release is verified.
+
+        A start without a process on record is left as it is: it has nothing to signal."""
         previous = self._ledger.entry(wid).state
-        if previous is _S.STOPPING:
+        if previous is _S.STOPPING or self._unbound_start(wid):
             return
         now = self.now_ns()
         self._commit(
@@ -2381,7 +2407,8 @@ class Orchestrator:
 
         The task resolves to ``True`` once the release was verified and credited,
         ``False`` if it could not be verified (the workload then stays STOPPING
-        and keeps its charge; the reaper retries).
+        and keeps its charge; the reaper retries). A start without a process on
+        record has its scope reclaimed instead, and always ends FAILED.
         """
         task = self._stops.get(wid)
         if task is None:
@@ -2408,6 +2435,8 @@ class Orchestrator:
             entry = self._ledger.entry(wid)
         except UnknownWorkload:
             return True  # already released
+        if self._unbound_start(wid):
+            return await self._settle_unbound(wid)
         if entry.state is not _S.STOPPING:
             raise LedgerError(f"{wid} is {entry.state.value}; mark it stopping first")
         lease = self._store.get_lease_by_workload(wid)
@@ -2438,6 +2467,18 @@ class Orchestrator:
         self._finalize(wid, final)
         self._unverified.pop(wid, None)
         await self._release_driver_resources(process)
+        return True
+
+    async def _settle_unbound(self, wid: str) -> bool:
+        """End a start without a process on record, once its scope is proven empty."""
+        if not await self._reclaim_scope(wid):
+            self._unverified[wid] = (
+                "release not verified: the scope of a launch without a recorded process "
+                "could not be proven empty"
+            )
+            return False
+        self._finalize(wid, _S.FAILED)
+        self._unverified.pop(wid, None)
         return True
 
     async def _await_release(self, wid: str, process: ProcessIdentity, timeout_s: float) -> bool:
@@ -2475,7 +2516,10 @@ class Orchestrator:
         )
 
     async def release(self, lease_id: str, owner: str, *, wait: bool = True) -> WorkloadRecord:
-        """Owner releases a lease. Never gated by the thrash guard."""
+        """Owner releases a lease. Never gated by the thrash guard.
+
+        A start without a process on record has already failed: nothing is committed or
+        audited before its scope is proven empty, and then it ends FAILED."""
         self._require_consistent()
         lease = self._store.get_lease(lease_id)
         if lease is None:
@@ -2515,7 +2559,7 @@ class Orchestrator:
                 reason="lease_released",
             )
             return cancelled
-        if entry.state is not _S.STOPPING:
+        if entry.state is not _S.STOPPING and not self._unbound_start(wid):
             self._commit(
                 "release",
                 lambda: self._store.request_release(
@@ -2558,15 +2602,16 @@ class Orchestrator:
     ) -> asyncio.Task[bool] | None:
         """Move a RUNNING (or readiness-probing STARTING) workload to STOPPING and stop it.
 
-        Also retries the stop of a STOPPING one. ``None`` if it is busy or in
-        another state (nothing changed)."""
+        Also retries the stop of a STOPPING one, and ends an abandoned start
+        (:meth:`start_abandoned`). ``None`` if it is busy or in another state
+        (nothing changed)."""
         if self.is_busy(wid):
             return None
         try:
             state = self._ledger.entry(wid).state
         except UnknownWorkload:
             return None
-        if state is _S.RUNNING or (state is _S.STARTING and wid in self._readying):
+        if state is _S.RUNNING or wid in self._readying or self.start_abandoned(wid):
             self.mark_stopping(wid, reason=reason)
         elif state is not _S.STOPPING:
             return None

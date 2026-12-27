@@ -15,9 +15,12 @@ Guarantees:
   - every workload has at least one charge;
   - a workload holds a lease iff it is charged (RESERVED/STARTING/RUNNING/
     STOPPING); the lease is armed and owned by the workload's owner;
-  - RUNNING/STOPPING leases are bound to a process (STARTING may be unbound:
-    the daemon may have crashed between launch and bind); a RESERVED lease is
-    never bound (nothing was launched yet);
+  - RUNNING leases are bound to a process (STARTING may be unbound: the daemon
+    may have crashed between launch and bind); a RESERVED lease is never bound
+    (nothing was launched yet);
+  - an unbound STOPPING lease is never written (:meth:`transition_workload`), but
+    versions up to 0.6.4 could leave one after a store error. It opens, with its
+    charge, so that recovery can prove its scope empty and only then close it;
   - every memory reservation row is a valid :class:`~ballastd.reservation.Reservation`.
 
   Any failure raises a :class:`~ballastd.errors.StateStoreError`; state is
@@ -598,7 +601,8 @@ class StateStore:
         """Persist an ungated lifecycle step (EVICTING, STARTING, RUNNING, STOPPING).
 
         Reservation and terminal states have dedicated operations because they
-        change the lease too. RUNNING requires the lease to be bound to a process.
+        change the lease too. RUNNING and STOPPING require the lease to be bound to a
+        process: a start without one ends in FAILED, once its scope is proven empty.
         """
         dst = require_state(dst, "dst")
         if dst is _S.RESERVED or dst in TERMINAL_STATES:
@@ -606,10 +610,12 @@ class StateStore:
         with self.transaction():
             current = self._require_workload(workload_id)
             check_transition(current.state, dst)
-            if dst is _S.RUNNING:
+            if dst in _BOUND_REQUIRED:
                 lease = self._lease_for(workload_id)
                 if lease is None or lease.process is None:
-                    raise StateStoreConflict(f"{workload_id} cannot run without a bound lease")
+                    raise StateStoreConflict(
+                        f"{workload_id} cannot be {dst.value} without a bound lease"
+                    )
             return self._set_state(current, dst, now_ns)
 
     def reserve_workload(self, workload_id: str, lease: Lease, *, now_ns: int) -> WorkloadRecord:
@@ -751,8 +757,8 @@ class StateStore:
         """Owner releases a lease: cancel a reservation, or ask a launched workload to stop.
 
         A RESERVED workload has no process, so it is closed immediately (lease
-        dropped). A STARTING/RUNNING workload moves to STOPPING and keeps its
-        lease until the daemon verifies the release and calls
+        dropped). A STARTING/RUNNING workload with a process moves to STOPPING and
+        keeps its lease until the daemon verifies the release and calls
         :meth:`finish_workload`.
         """
         with self.transaction():
@@ -990,7 +996,7 @@ def validate_contents(conn: sqlite3.Connection, path: Path) -> None:
                 raise StateStoreCorrupt(f"{record.state.value} workload {wid} has no lease")
             if lease.owner != record.owner:
                 raise StateStoreCorrupt(f"lease of {wid} is not owned by its owner")
-            if record.state in _BOUND_REQUIRED and lease.process is None:
+            if record.state is _S.RUNNING and lease.process is None:
                 raise StateStoreCorrupt(f"{record.state.value} workload {wid} has no process")
             if record.state is _S.RESERVED and lease.process is not None:
                 raise StateStoreCorrupt(f"reserved workload {wid} is bound to a process")
