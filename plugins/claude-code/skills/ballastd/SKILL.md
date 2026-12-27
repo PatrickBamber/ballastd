@@ -22,7 +22,7 @@ while you use them, and release it afterwards.
 | Change that | `set_auto_optimise_settings`, only when the user asks for it |
 | See how an owner is found | `get_ownership_settings` |
 | Change that | `set_ownership_settings`, only when the user asks for it |
-| See the guard for the commit limit (Windows) | `get_advanced_settings` |
+| See the order of the queue, and the guard for the commit limit (Windows) | `get_advanced_settings` |
 | Change that | `set_advanced_settings`, only when the user asks for it |
 | Tear everything down | `drain`, only when the user asks for it |
 

@@ -36,6 +36,7 @@ For design rationale, see [ADR 0011](../decisions/0011-coord-add-on.md) and
   and `fallback-nice`).
 - `--label TEXT`: display label stored instead of the program name (never put secrets here).
 - `--max-wait SECONDS`: override `wait.longest_s` (`0` = do not wait).
+- `--priority N` / `--estimate SECONDS`: for the queue policies `priority` and `shortest`, while jobs wait for `--mem`.
 - `--thread ID` / `--run-id ID`: caller identity claims (1–512 printable ASCII characters
   without spaces).
 
@@ -83,6 +84,9 @@ Override base directories with `XDG_CONFIG_HOME` and `XDG_STATE_HOME`.
 | `weights.benchmark` | `300` | Integer `1` to `10000`. |
 | `memory.headroom` | `"2G"` | Size string (`K`/`M`/`G`/`T`, base 1024); used when `ballastd` is not running. |
 | `wait.longest_s` | `900` | Non-negative seconds before giving up (exit `75`). |
+| `queue.policy` | `"auto"` | `auto` follows ballastd (without one: `first_fit`), or a policy of [Order waiting work](../QUEUE.md). |
+| `queue.ageing_s` | `300` | After this wait a job goes ahead of younger ones; `0` switches it off. |
+| `queue.backfill` | `false` | Whether a job that fits now may pass one that does not fit yet. |
 | `limits.allowed` | `false` | `true` or `false`; enables `--cpus N`. |
 | `macos.batch` | `"utility"` | `"utility"`, `"background"`, or `"nice"`. |
 | `jobs.keep_s` | `259200` | Seconds to retain finished submitted job records (3 days). |
