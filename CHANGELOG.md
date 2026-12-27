@@ -76,6 +76,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Windows: `ballast link` could fail with "Access is denied" and lose the change** when the daemon read `links.json` at that moment, and left a temporary
+  file behind. It now waits a moment for the file, says so if another program keeps it open, and always tidies up.
 - A file that replaced a stale Unix socket is left in place even when it reused that socket's inode and timestamp.
 - Windows: a client that reset its connection before it was accepted could end the listener, so nobody reached the daemon, its linked machines or `ballast mcp` over HTTP any more.
 - Malformed input found by the new fuzz tests ends in a clear error: very deep JSON or TOML, bytes that are not UTF-8 on the stdio MCP server, lone
