@@ -30,6 +30,7 @@ import ctypes
 import importlib
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Any, Final, Protocol
 
@@ -65,6 +66,13 @@ DISPLAY_CLASS_KEY: Final = (
     r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
 )
 DIRECTX_KEY: Final = r"SOFTWARE\Microsoft\DirectX"
+_DRIVER_VALUES: Final = (
+    "DriverDesc",
+    "MatchingDeviceId",
+    "ProviderName",
+    "HardwareInformation.qwMemorySize",
+    "HardwareInformation.MemorySize",
+)
 
 ADAPTER_DEDICATED: Final = r"\GPU Adapter Memory(*)\Dedicated Usage"
 PROCESS_LOCAL: Final = r"\GPU Process Memory(*)\Local Usage"
@@ -72,6 +80,9 @@ PROCESS_DEDICATED: Final = r"\GPU Process Memory(*)\Dedicated Usage"
 
 MIN_DISCRETE_VRAM: Final = 1024**3
 """Integrated GPUs reserve a small carve-out of RAM; less than this is not a VRAM pool."""
+
+NVIDIA_SMI_MISSING_FOR_S: Final = 30.0
+"""A PC without an NVIDIA card would otherwise look for ``nvidia-smi`` several times per sweep."""
 
 PDH_FMT_LARGE: Final = 0x0000_0400
 PDH_OK: Final = 0
@@ -175,8 +186,12 @@ def _load_winreg() -> Any:
         raise ProbeError("the Windows registry is not available on this host") from exc
 
 
-def _subkeys(registry: Any, path: str) -> Iterator[tuple[str, Mapping[str, object]]]:
-    """Every readable subkey of an HKLM key with its values, in name order."""
+def _subkeys(
+    registry: Any, path: str, labels: Sequence[str]
+) -> Iterator[tuple[str, Mapping[str, object]]]:
+    """Every subkey of an HKLM key in name order, with those of the values ``labels`` it has.
+
+    A driver entry has dozens of values, and each costs a call."""
     access = registry.KEY_READ | registry.KEY_WOW64_64KEY
     with registry.OpenKey(registry.HKEY_LOCAL_MACHINE, path, 0, access) as parent:
         names: list[str] = []
@@ -189,9 +204,9 @@ def _subkeys(registry: Any, path: str) -> Iterator[tuple[str, Mapping[str, objec
             values: dict[str, object] = {}
             try:
                 with registry.OpenKey(parent, name, 0, access) as key:
-                    while True:
-                        label, value, _ = registry.EnumValue(key, len(values))
-                        values[str(label)] = value
+                    for label in labels:
+                        with suppress(OSError):
+                            values[label], _ = registry.QueryValueEx(key, label)
             except OSError:
                 pass
             yield name, values
@@ -201,7 +216,7 @@ def read_class_adapters(registry: Any) -> tuple[Adapter, ...]:
     """Every GPU driver entry, including integrated GPUs and cards no longer present."""
     adapters: list[Adapter] = []
     try:
-        for key, values in _subkeys(registry, DISPLAY_CLASS_KEY):
+        for key, values in _subkeys(registry, DISPLAY_CLASS_KEY, _DRIVER_VALUES):
             name = values.get("DriverDesc")
             if not key.isdecimal() or not isinstance(name, str) or not name.strip():
                 continue
@@ -222,7 +237,7 @@ def read_directx_adapters(registry: Any) -> tuple[DirectXAdapter, ...]:
     """The LUIDs DirectX recorded, possibly stale; empty if this host has no such key."""
     adapters = []
     try:
-        for _, values in _subkeys(registry, DIRECTX_KEY):
+        for _, values in _subkeys(registry, DIRECTX_KEY, ("Description", "AdapterLuid")):
             name, luid = values.get("Description"), parse_number(values.get("AdapterLuid"))
             if isinstance(name, str) and luid is not None:
                 adapters.append(DirectXAdapter(name.strip(), luid))
@@ -446,8 +461,10 @@ class WindowsGpuProbe:
     ) -> None:
         self._registry = registry
         self._counters = counters or PdhCounters()
-        self._nvidia = nvidia or NvmlProbe()
-        self._nvidia_processes = nvidia_processes or NvmlProbe()
+        self._nvidia = nvidia or NvmlProbe(missing_for_s=NVIDIA_SMI_MISSING_FOR_S)
+        self._nvidia_processes = nvidia_processes or NvmlProbe(
+            missing_for_s=NVIDIA_SMI_MISSING_FOR_S
+        )
         self._driver = nvidia_driver or NvmlProbe().read_direct
         self._reserved: dict[str, int] = {}
 
