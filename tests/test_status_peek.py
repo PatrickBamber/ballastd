@@ -197,23 +197,24 @@ def test_the_average_is_judged_at_the_limit(
 
 
 @pytest.mark.parametrize(("after", "elapsed"), [(S - 1, False), (S, True)], ids=["below", "at"])
-@pytest.mark.parametrize(("before", "then"), [(20, 0), (0, 5)], ids=["refusing", "clear"])
+@pytest.mark.parametrize(("before", "then"), [(20, 0.5), (0, 5.0)], ids=["refusing", "clear"])
 def test_the_rate_is_kept_for_the_minimum_interval(
-    tmp_path: Path, source: Source, *, before: int, then: int, after: int, elapsed: bool
+    tmp_path: Path, source: Source, *, before: int, then: float, after: int, elapsed: bool
 ) -> None:
+    """The counter moves between the look and the admission, which has to see that."""
+
     async def scenario(c: AsgiClient) -> None:
         assert await admitted(c)
         source.now = 10 * S
         source.write(before * source.limit)
         assert await admitted(c) is not bool(before)
         source.now += after
-        source.write((before + then) * source.limit)
-        await look(c, STATUS)
-        judged = then if elapsed else before / 10
-        assert await admitted(c) is (judged < 1)
-        assert source.check() == pytest.approx(
-            judged * source.limit / (after / S if elapsed else 1)
-        )
+        kept = before * source.limit / 10
+        source.assert_shown(await look(c, STATUS), 0 if elapsed else kept)
+        source.write(int((before + then) * source.limit))
+        rate = then * source.limit if elapsed else kept
+        assert await admitted(c) is (rate < source.limit)
+        assert source.check() == pytest.approx(rate)
 
     serve(tmp_path, source, scenario)
 
