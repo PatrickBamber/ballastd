@@ -23,6 +23,7 @@ from ballastd.cli import main
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.drivers.fake import FakeDriver
 from ballastd.errors import BenchFailed, ProbeError
+from ballastd.hostos import local_boot_id
 from ballastd.orchestrator.attribution import HostAttributor
 from ballastd.probes import CgroupV2Probe
 from tests.asgi import AsgiClient, running
@@ -222,6 +223,8 @@ MUTATING = [
     ("POST", "/workloads/x/stop", {}),
     ("POST", "/profiles/small/activate", {"owner": "o"}),
     ("POST", "/reservations", {"bytes": 1, "owner": "o"}),
+    ("POST", "/mcp/session", {"boot_id": "that of this host"}),
+    ("POST", "/mcp/reservations", {"session": "0" * 32, "request": {"bytes": 1, "owner": "o"}}),
     ("POST", "/reservations/x/renew", {"owner": "o"}),
     ("POST", "/reservations/x/attribution", {"owner": "o", "pid": 1}),
     ("DELETE", "/reservations/x", {"owner": "o"}),
@@ -297,6 +300,8 @@ def test_the_list_above_is_complete(tmp_path: Path) -> None:
 def test_foreign_pages_cannot_change_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_auth: bool
 ) -> None:
+    """``/mcp/session`` answers until its caller hangs up, so that caller has left already."""
+
     async def no_benchmark(*_: object) -> None:
         raise BenchFailed("not in this test")
 
@@ -304,9 +309,18 @@ def test_foreign_pages_cannot_change_state(
     for name in ("HOME", "XDG_DATA_HOME"):
         monkeypatch.setenv(name, str(tmp_path / "user"))
     token = MUTATE if with_auth else None
+    boot_id = local_boot_id()
+    assert boot_id is not None
+    requests = [
+        (method, path, {"boot_id": boot_id} if path == "/mcp/session" else body)
+        for method, path, body in MUTATING
+    ]
+    reached = {"/mcp/session": 200, "/mcp/reservations": 409}
 
     async def scenario(c: AsgiClient) -> None:
-        for method, path, body in MUTATING:
+        leaving = AsgiClient(c.app)
+        leaving.gone.set()
+        for method, path, body in requests:
             for origin in (
                 "https://evil.example",
                 "null",
@@ -316,12 +330,15 @@ def test_foreign_pages_cannot_change_state(
                 r = await c.request(method, path, body, token=token, headers={"origin": origin})
                 assert (r.status, r.data["error"]["code"]) == (403, "forbidden"), (path, origin)
         assert (await c.request("GET", "/leases", token=token)).data == []
-        for method, path, body in MUTATING:
-            rebound = await c.request(
+        for method, path, body in requests:
+            caller = leaving if path == "/mcp/session" else c
+            rebound = await caller.request(
                 method, path, body, token=token, headers={"host": "evil.example:7433"}
             )
             # Any name may reach a daemon that asks for a token (e.g. through a proxy).
             assert (rebound.status == 403) is (not with_auth), path
+            if with_auth and path in reached:
+                assert rebound.status == reached[path], (path, rebound.body)
 
     auth = AuthConfig.from_tokens(mutate=[MUTATE]) if with_auth else None
     run_app(tmp_path, scenario, auth=auth)
