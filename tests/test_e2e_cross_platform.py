@@ -63,6 +63,13 @@ mode = sys.argv[1]
 out_path = Path(sys.argv[2])
 marker = sys.argv[3]
 
+
+def publish(path, text):
+    draft = path.with_name(path.name + ".draft")
+    draft.write_text(text, encoding="utf-8")
+    os.replace(draft, path)
+
+
 if mode == "grandchild":
     time.sleep(600)
 elif mode == "child":
@@ -72,7 +79,7 @@ elif mode == "child":
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    (out_path.parent / "gc.pid").write_text(str(gc.pid), encoding="ascii")
+    publish(out_path.parent / "gc.pid", str(gc.pid))
     time.sleep(600)
 else:
     script = sys.argv[4]
@@ -87,9 +94,9 @@ else:
     while not gc_file.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     gc_pid = int(gc_file.read_text(encoding="ascii").strip())
-    out_path.write_text(
+    publish(
+        out_path,
         json.dumps({"root": os.getpid(), "child": child.pid, "grandchild": gc_pid}),
-        encoding="utf-8",
     )
     time.sleep(600)
 """
@@ -363,6 +370,16 @@ def _skip_if_packaged_windows_python() -> None:
         pytest.skip("Microsoft Store Python cannot run the Windows process driver")
 
 
+def _tree_pids(daemon: CrossPlatformDaemon, pids_file: Path) -> dict[str, int]:
+    """Wait for the PIDs of the process tree; a failure shows the log of daemon and workload."""
+    try:
+        _wait_for(pids_file.exists, timeout=30.0, what=f"process tree PIDs in {pids_file.name}")
+    except AssertionError as exc:
+        raise AssertionError(f"{exc}\n--- daemon log ---\n{daemon.log()}") from None
+    pids: dict[str, int] = json.loads(pids_file.read_text(encoding="utf-8"))
+    return pids
+
+
 def _tree_workload_argv(pids_file: Path, marker: str) -> list[str]:
     return [sys.executable, "-c", _TREE_SCRIPT, "root", str(pids_file), marker, _TREE_SCRIPT]
 
@@ -414,8 +431,7 @@ def test_workload_teardown_on_lease_release(tmp_path: Path) -> None:
         api = daemon.client()
         acquired = api.call("POST", "/leases", {"workload": "tree", "owner": "tree-e2e"})
         lease_id = acquired["lease"]["lease_id"]
-        _wait_for(pids_file.exists, timeout=30.0, what="process tree PIDs file")
-        pids = json.loads(pids_file.read_text(encoding="utf-8"))
+        pids = _tree_pids(daemon, pids_file)
         assert len({pids["root"], pids["child"], pids["grandchild"]}) == 3
         for role, pid in pids.items():
             assert _pid_alive(pid), f"{role} pid {pid} should be alive before release"
@@ -484,8 +500,7 @@ def test_linux_cgroup_process_tree_teardown_if_writable(tmp_path: Path) -> None:
         daemon.start()
         api = daemon.client()
         lease = api.call("POST", "/leases", {"workload": "tree", "owner": "cg"})["lease"]
-        _wait_for(pids_file.exists, timeout=30.0, what="cgroup tree PIDs file")
-        pids = json.loads(pids_file.read_text(encoding="utf-8"))
+        pids = _tree_pids(daemon, pids_file)
         assert len(set(pids.values())) == 3
         for role, pid in pids.items():
             assert _pid_alive(pid), f"{role} pid {pid} should be alive in cgroup"
@@ -562,8 +577,7 @@ def test_crash_and_restart_recovery_leases_reservations_and_state(tmp_path: Path
         lease_id = api.call("POST", "/leases", {"workload": "worker", "owner": "crash-owner"})[
             "lease"
         ]["lease_id"]
-        _wait_for(pids_file.exists, timeout=30.0, what="crash test process tree PIDs")
-        pids = json.loads(pids_file.read_text(encoding="utf-8"))
+        pids = _tree_pids(daemon, pids_file)
 
         kept_id = api.call(
             "POST",
