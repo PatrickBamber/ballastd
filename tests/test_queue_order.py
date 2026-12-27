@@ -379,7 +379,18 @@ def test_a_cancelled_waiter_that_returns_goes_to_the_end(store: StateStore) -> N
         second = asyncio.ensure_future(orch.reserve(40 * GIB, "second", ttl_s=60.0, wait_s=20.0))
         await asleep(orch, 2)
         first.cancel()
-        await asyncio.gather(first, return_exceptions=True)
+        cancelled = await asyncio.gather(first, return_exceptions=True)
+        assert isinstance(cancelled[0], asyncio.CancelledError)
+        assert [row.owner for row in store.list_reservations()] == ["blocker"]
+        if second.done():
+            if second.cancelled():
+                why: object = "cancelled"
+            elif (exc := second.exception()) is not None:
+                why = exc
+            else:
+                why = second.result()
+            raise AssertionError(f"second finished while the blocker still held the pool: {why}")
+        await asleep(orch, 1)
         assert [ticket.owner for ticket, _, _ in orch.queue_state().waiting] == ["second"]
         again = asyncio.ensure_future(orch.reserve(40 * GIB, "first", ttl_s=60.0, wait_s=20.0))
         await asleep(orch, 2)
