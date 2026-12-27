@@ -815,13 +815,34 @@ def test_only_a_machine_that_asks_after_it_fell_silent_is_blocked_from_here(
     asyncio.run(scenario())
 
 
-def test_a_machine_with_many_silent_routes_is_unreachable_and_not_slow(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("first", "says"), [("unreachable", "unreachable"), ("not_running", "not_running")]
+)
+def test_when_the_time_is_up_the_routes_that_failed_say_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: Trouble, says: str
 ) -> None:
+    reasons: list[Trouble] = []
+
     async def dropped(*_: object) -> None:
         await asyncio.sleep(0.1)
-        raise LinkDown("unreachable")
+        raise LinkDown(reasons.pop(0) if reasons else "unreachable")
 
+    async def scenario() -> None:
+        async with nodes(tmp_path, "a", "b") as (a, b):
+            await a.pair(b, "control")
+            with a.links.store.edit() as state:
+                state.peers[b.fingerprint].routes = [free_address() for _ in range(7)]
+            reasons.append(first)
+            monkeypatch.setattr(protocol, "READ_TIMEOUT_S", 0.35)
+            monkeypatch.setattr(protocol, "_reach", dropped)
+            assert await a.fails(b) == says
+
+    asyncio.run(scenario())
+
+
+def test_a_machine_that_connects_and_does_not_answer_is_slow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     async def scenario() -> None:
         over = asyncio.Event()
 
@@ -831,15 +852,9 @@ def test_a_machine_with_many_silent_routes_is_unreachable_and_not_slow(
 
         async with nodes(tmp_path, "a", "b") as (a, b):
             await a.pair(b, "control")
-            with a.links.store.edit() as state:
-                state.peers[b.fingerprint].routes = [free_address() for _ in range(7)]
-            monkeypatch.setattr(protocol, "READ_TIMEOUT_S", 0.3)
-            with monkeypatch.context() as patch:
-                patch.setattr(protocol, "_reach", dropped)
-                assert await a.fails(b) == "unreachable"
-            monkeypatch.setattr(protocol, "READ_TIMEOUT_S", 1.5)
             await b.links.close()
             await b.links.start(hangs)
+            monkeypatch.setattr(protocol, "READ_TIMEOUT_S", 1.0)
             assert await a.fails(b) == "slow"
             over.set()
 

@@ -429,6 +429,11 @@ def _at(address: Address) -> str:
     return f"{host}:{address.port}"
 
 
+def _no_way(reasons: list[Trouble]) -> LinkDown:
+    """Another machine at one address says nothing about the one that is looked for."""
+    return LinkDown(next((found for found in reasons if found != "changed"), "changed"))
+
+
 def _routes(peer: Peer, addresses: list[Address]) -> list[Address]:
     """The further routes of a peer that now names ``addresses``. The one that was paired
     with stays first."""
@@ -833,24 +838,23 @@ class Links:
     async def _send(
         self, peer_id: str, peer: Peer, scope: str, request: _Request, limit: float | None = None
     ) -> _Reply:
-        """With several silent routes the time is up before the last one was tried. No route
-        answered then, so the machine is not slow but unreachable."""
+        """The time may be up before the last of several silent routes was tried. The routes
+        that failed by then say what is wrong, and not that the machine is slow."""
         limit = limit or (READ_TIMEOUT_S if scope == "read" else CONTROL_TIMEOUT_S)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.load_verify_locations(cadata=peer.certificate)
         context.load_cert_chain(self.store.key(peer.identity))
         waiting = self.slots[peer_id, scope] if scope == "read" else nullcontext()
-        connecting = False
+        failed: list[Trouble] = []
         try:
             async with asyncio.timeout(limit), waiting:
-                connecting = True
-                streams = await self._connect(peer_id, peer.ways(), context)
-                connecting = False
+                streams = await self._connect(peer_id, peer.ways(), context, failed)
+                failed.clear()
                 reply, _ = await _talk(*streams, request)
         except TimeoutError as exc:
-            if connecting:
-                raise LinkDown("unreachable") from exc
+            if failed:
+                raise _no_way(failed) from exc
             raise
         return reply
 
@@ -863,12 +867,15 @@ class Links:
         return 3 if trouble == "changed" else 2
 
     async def _connect(
-        self, peer_id: str, addresses: list[Address], context: ssl.SSLContext
+        self,
+        peer_id: str,
+        addresses: list[Address],
+        context: ssl.SSLContext,
+        failed: list[Trouble],
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        """The first route that answers. Another one is tried only while nothing has been sent,
-        so that nothing is ever delivered twice."""
+        """The first route that answers; ``failed`` gets the reasons of those before it. Another
+        one is tried only while nothing has been sent, so that nothing is ever delivered twice."""
         ordered = sorted(addresses, key=lambda address: self._order(peer_id, address))
-        reasons: list[Trouble] = []
         for address in ordered:
             key, began = _at(address), time.perf_counter()
             seconds = _CONNECT_S if len(ordered) == 1 else _ROUTE_S
@@ -877,12 +884,12 @@ class Links:
             except LinkDown as exc:
                 _log.debug("a route failed: %s", exc.reason)
                 self.seen[peer_id, key] = (exc.reason, None)
-                reasons.append(exc.reason)
+                failed.append(exc.reason)
                 continue
             self.seen[peer_id, key] = (None, (time.perf_counter() - began) * 1000)
             self.good[peer_id] = key
             return streams
-        raise LinkDown(next((found for found in reasons if found != "changed"), "changed"))
+        raise _no_way(failed)
 
     def routes(self, machine: str, peer: Peer) -> list[dict[str, Any]]:
         found = []
