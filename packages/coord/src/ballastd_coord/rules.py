@@ -43,7 +43,9 @@ def family(jobs: Sequence[Job], job_id: str) -> set[str]:
 def behind(jobs: Sequence[Job], job_id: str) -> set[str]:
     """This job and all that cannot go on before it ended: those that it was started from, those
     that depend on it, and again what waits for them in the same way. Without dependencies this is
-    :func:`family`. Whatever holds this job back must not be one of them."""
+    :func:`family`. Whatever holds this job back must not be one of them.
+
+    A job that submitted one which depends on this goes on by itself, so it is none of them."""
     known = {job.id: job for job in jobs}
     found: set[str] = set()
     left = [job_id]
@@ -53,7 +55,9 @@ def behind(jobs: Sequence[Job], job_id: str) -> set[str]:
             continue
         found.add(each)
         if (job := known.get(each)) is not None:
-            left += [job.parent, *(other.id for other in jobs if job.node in other.blocked_on)]
+            left += [other.id for other in jobs if job.node in other.blocked_on]
+            if not (job.submitted and job.blocked_on):
+                left.append(job.parent)
     return found
 
 
@@ -69,9 +73,9 @@ def _parked(jobs: Sequence[Job], job: Job) -> bool:
     wait for each other for ever.
     """
     return any(
-        job.id in behind(jobs, other.id)
-        and not other.blocked_on
+        not other.blocked_on
         and (other.state == "paused" or (other.kind == "benchmark" and other.state == "waiting"))
+        and job.id in behind(jobs, other.id)
         for other in jobs
         if other.id != job.id
     )

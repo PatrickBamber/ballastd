@@ -397,6 +397,17 @@ def test_a_job_that_goes_on_after_it_submitted_a_dependent_still_holds_up_a_benc
         assert rules.turn_reason([outer, later, bench], bench) is not None
 
 
+def test_what_a_submitted_job_depends_on_does_not_run_beside_the_one_that_submitted_it() -> None:
+    needed = job("needed", "benchmark")
+    for kind in ("batch", "benchmark"):
+        busy = job("busy", kind, "running")
+        later = job("later", parent="busy", submitted="f" * 32, blocked_on=("needed",))
+        assert "busy" in str(rules.turn_reason([busy, later, needed], needed))
+        assert rules.behind([busy, later, needed], "needed") == {"needed", "later"}
+        nested = replace(later, submitted="")
+        assert rules.turn_reason([busy, nested, needed], needed) is None
+
+
 @pytest.mark.parametrize("more", [[], [Job("second", "benchmark", "second")]])
 def test_what_a_benchmark_waits_for_does_not_wait_for_that_benchmark(more: list[Job]) -> None:
     bench = job("bench", "benchmark", "running")

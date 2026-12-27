@@ -116,6 +116,8 @@ smaller ID.
 This order counts for jobs of one class that wait for memory, and for benchmarks. A `batch` job without `--mem` starts at once if no
 benchmark waits or runs, whatever its tier. It is in force only while some job names a tier or a dependency; otherwise `queue.policy` counts
 as before. `queue.backfill` works with both. What a job that has begun waits for does not queue: neither what it started, nor what that depends on.
+A job that uses `submit` counts as going on by itself. So inside a benchmark use `bcoord run --depends-on ID`, not `submit` and `wait`: a batch job
+that the submitted one depends on would wait for the benchmark, until one of them gives up.
 
 `bcoord queue --json`, and `schedule` in `bcoord status --json`, have `order`, `critical_path` (`current` is the job that has to end
 first, `jobs` the whole path), `running`, `queued` (with `position` and `score`), `blocked` (with `waiting_on`) and `problem`.
