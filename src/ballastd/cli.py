@@ -76,6 +76,7 @@ from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError,
 from ballastd.identify import find_identity
 from ballastd.links import link
 from ballastd.ownership import Detected, OwnershipChange, OwnershipSettings
+from ballastd.queuepolicy import DEFAULT_POLICY
 from ballastd.transientscope import docker_path, new_unit, scope_prefix, wait_for_scope
 
 if TYPE_CHECKING:
@@ -592,6 +593,7 @@ def _human_status(data: dict[str, Any]) -> str:
     reservations = data.get("reservations") or []
     lines.append(f"reservations: {len(reservations)}{_coverage_text(data)}")
     lines += [f"  {_reservation_line(r)}" for r in reservations]
+    lines += _queue_lines(data.get("queue"))
     psi = data["psi"]
     if psi["enabled"]:
         lines.append(
@@ -608,6 +610,20 @@ def _human_status(data: dict[str, Any]) -> str:
     if data.get("inconsistent"):
         lines.append(f"INCONSISTENT: {data['inconsistent']}")
     return "\n".join(lines)
+
+
+def _queue_lines(queue: dict[str, Any] | None) -> list[str]:
+    if queue is None:
+        return []
+    lines = [f"queue: {len(queue['waiting'])} waiting, policy {queue['policy']}"]
+    for each in queue["waiting"]:
+        place = f" on {each['environment_name']}" if "environment_name" in each else ""
+        given = f" estimate={each['estimate_s']:g}s" if each.get("estimate_s") else ""
+        lines.append(
+            f"  {each['id']:<30} {_gib(each['bytes'])}{place} owner={each['owner']} "
+            f"priority={each['priority']}{given} waited={each['waited_s']:.0f}s for={each['stage']}"
+        )
+    return lines
 
 
 def _evicted_line(ending: dict[str, Any]) -> str:
@@ -879,7 +895,7 @@ def optimise(
 
 @main.group()
 def advanced() -> None:
-    """Advanced settings: the guard for the commit limit of Windows.
+    """Advanced settings: the order of waiting work, and the guard for the commit limit of Windows.
 
     Changes apply at once and stay after a restart. They count more than [advanced]
     in ballastd.toml.
@@ -892,6 +908,11 @@ def _human_advanced(found: dict[str, Any]) -> str:
     for each in found["settings"]:
         if each["unit"] == "switch":
             value, allowed = "on" if each["value"] else "off", "on or off"
+        elif each["unit"] == "choice":
+            value, allowed = each["value"], "one of " + ", ".join(each["choices"])
+        elif each["unit"] == "seconds":
+            value = f"{each['value']:g} s"
+            allowed = f"{each['minimum']:g} to {each['maximum']:g} s"
         else:
             value = _gib(each["value"])
             allowed = f"{_gib(each['minimum'])} to {_gib(each['maximum'])}"
@@ -925,9 +946,13 @@ def _setting_value(name: str, text: str) -> object:
     each = ADVANCED_SETTINGS.get(name)
     if each is not None and each.unit == "switch":
         return {"on": True, "true": True, "off": False, "false": False}.get(text.lower(), text)
+    if each is not None and each.unit == "choice":
+        return text
     from ballastd.strict import parse_byte_quantity  # noqa: PLC0415
 
     try:
+        if each is not None and each.unit == "seconds":
+            return float(text)
         return int(text) if text.isdigit() else parse_byte_quantity(text)
     except ValueError:
         return text
@@ -1319,6 +1344,46 @@ def _refuse_json_with_command(as_json: bool, command: tuple[str, ...]) -> None:
         )
 
 
+def _finite_wait(_ctx: click.Context, _param: click.Parameter, value: float | None) -> float | None:
+    if value is not None and not math.isfinite(value):
+        raise click.BadParameter("must be a finite number of seconds")
+    return value
+
+
+_estimate_option = click.option(
+    "--estimate",
+    "estimate_s",
+    type=click.FloatRange(min=0, min_open=True),
+    default=None,
+    callback=_finite_wait,
+    metavar="SECONDS",
+    help="How long the work will take, for the queue policy `shortest`.",
+)
+
+
+def _queue_options(func: _F) -> _F:
+    wait = click.option(
+        "--wait",
+        "wait_s",
+        type=click.FloatRange(min=0, max=60),
+        default=None,
+        callback=_finite_wait,
+        help="Wait in the queue for up to this many seconds instead of failing at once.",
+    )
+    return wait(_estimate_option(func))
+
+
+def _queue_up(
+    client: BallastClient, body: dict[str, Any], wait_s: float | None, estimate_s: float | None
+) -> None:
+    """Only what was given: an older daemon refuses fields that it does not know."""
+    if wait_s is not None:
+        body["wait_s"] = wait_s
+        client.timeout += wait_s
+    if estimate_s is not None:
+        body["estimate_s"] = estimate_s
+
+
 @main.command(context_settings={"ignore_unknown_options": True})
 @click.argument("workload")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
@@ -1331,6 +1396,7 @@ def _refuse_json_with_command(as_json: bool, command: tuple[str, ...]) -> None:
     default=None,
     help="Heartbeat period (default: idle TTL / 3, at most 10s).",
 )
+@_queue_options
 @client_options("mutate")
 @json_option
 def run(
@@ -1341,6 +1407,8 @@ def run(
     ttl_s: float | None,
     idle_ttl_s: float | None,
     renew_every: float | None,
+    wait_s: float | None,
+    estimate_s: float | None,
     as_json: bool,
 ) -> None:
     """Hold a lease on WORKLOAD while running COMMAND (argv, after --).
@@ -1359,6 +1427,7 @@ def run(
         body["ttl_s"] = ttl_s
     if idle_ttl_s is not None:
         body["idle_ttl_s"] = idle_ttl_s
+    _queue_up(client, body, wait_s, estimate_s)
     session = _LeaseSession(client, owner, body)
     raise SystemExit(session.run(command, renew_every=renew_every, as_json=as_json))
 
@@ -1841,12 +1910,6 @@ def _identity(
     return {"identity": found.identity.model_dump(mode="json", exclude_none=True)}
 
 
-def _finite_wait(_ctx: click.Context, _param: click.Parameter, value: float | None) -> float | None:
-    if value is not None and not math.isfinite(value):
-        raise click.BadParameter("must be a finite number of seconds")
-    return value
-
-
 @main.command(context_settings={"ignore_unknown_options": True})
 @click.argument("size")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
@@ -1894,6 +1957,15 @@ def _finite_wait(_ctx: click.Context, _param: click.Parameter, value: float | No
     help="Wait up to this many seconds for room instead of failing at once.",
 )
 @click.option(
+    "--priority",
+    "queue_priority",
+    type=click.IntRange(-1000, 1000),
+    default=None,
+    help="A higher one goes first in the queue, for the queue policy `priority`. It has no say "
+    "in what is evicted.",
+)
+@_estimate_option
+@click.option(
     "--docker-container",
     metavar="NAME",
     help="Measure the new local Docker container named NAME started by COMMAND (Linux).",
@@ -1930,6 +2002,8 @@ def reserve(
     cgroup: str | None,
     pid: int | None,
     wait_s: float | None,
+    queue_priority: int | None,
+    estimate_s: float | None,
     docker_container: str | None,
     scoped: bool,
     thread_id: str | None,
@@ -1983,12 +2057,14 @@ def reserve(
         )
     owner = owner or f"reserve-{os.getpid()}"
     body: dict[str, Any] = {"bytes": nbytes, "owner": owner, "ttl_s": ttl_s, "evict": not no_evict}
-    if pool is not None:
-        body["pool"] = pool
-    if label is not None:
-        body["label"] = label
-    if wait_s is not None:
-        body["wait_s"] = wait_s
+    optional = {
+        "pool": pool,
+        "label": label,
+        "wait_s": wait_s,
+        "queue_priority": queue_priority,
+        "estimate_s": estimate_s,
+    }
+    body |= {name: value for name, value in optional.items() if value is not None}
     if cgroup is not None and pid is not None:
         _fail(
             EXIT_INVALID, "invalid_argument", "give at most one of --cgroup, --pid", as_json=as_json
@@ -2122,6 +2198,7 @@ _OWNER_HELP = "Lease owner id (default: cli-<user>)."
     help="Expire after this many seconds without `lease renew`, or 'never'. Default: the "
     "profile's idle_ttl_s.",
 )
+@_queue_options
 @_connection_options
 @json_option
 def lease_acquire(
@@ -2129,6 +2206,8 @@ def lease_acquire(
     owner: str | None,
     ttl_s: str | None,
     idle_ttl_s: str | None,
+    wait_s: float | None,
+    estimate_s: float | None,
     url: str | None,
     uds: str | None,
     token: str | None,
@@ -2154,6 +2233,7 @@ def lease_acquire(
         body["ttl_s"] = ttl
     if idle_ttl is not None:
         body["idle_ttl_s"] = idle_ttl
+    _queue_up(client, body, wait_s, estimate_s)
     _warn_of_start(client, workload)
     data = _client_errors(as_json, lambda: client.call("POST", "/leases", body))
 
@@ -2220,6 +2300,25 @@ def lease_list(client: BallastClient, as_json: bool) -> None:
         return "\n".join([f"leases: {len(data)}", *(f"  {_lease_line(x)}" for x in data)])
 
     _emit(as_json, data, human)
+
+
+@main.command()
+@click.option("--fleet", is_flag=True, help="Also of the linked machines, in one order.")
+@client_options("read")
+@json_option
+def queue(client: BallastClient, fleet: bool, as_json: bool) -> None:
+    """Show who waits for memory, the next one first.
+
+    `ballast advanced set queue_policy=NAME` changes the order.
+    """
+    if fleet:
+        found = _client_errors(as_json, lambda: client.call("GET", "/fleet/queue"))
+    else:
+        status = _client_errors(as_json, lambda: client.call("GET", "/status"))
+        found = status.get("queue") or {"policy": DEFAULT_POLICY, "waiting": []}
+    lines = _queue_lines(found)
+    lines += [f"  not known: {name}" for name in found.get("unknown", ())]
+    _emit(as_json, found, lambda: "\n".join(lines))
 
 
 @main.command()
