@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from tests.test_api import GIB
-from tests.test_webui import NODE, SCRIPTS, web_text
+from tests.test_webui import NODE, shared_scripts
 from tests.test_webui_dashboard import controls, elements, keyed, profile, show, text, workload
 
 pytestmark = pytest.mark.skipif(NODE is None, reason="needs Node.js")
@@ -346,11 +346,8 @@ def calls(result: dict[str, Any]) -> list[tuple[str, str, Any]]:
 )
 def test_the_map_places_up_to_twelve_machines_without_overlap(tmp_path: Path, width: int) -> None:
     assert NODE is not None
-    (tmp_path / "package.json").write_text('{"type": "module"}', "utf-8")
-    for name in SCRIPTS:
-        (tmp_path / name).write_text(web_text(name), "utf-8")
     script = (
-        f"import {{ layout }} from {json.dumps((tmp_path / 'map.js').as_uri())};"
+        f"import {{ layout }} from {json.dumps((shared_scripts(tmp_path) / 'map.js').as_uri())};"
         "const found = [...Array(13).keys()].map((count) => "
         f"[layout(count, {width}), layout(count, {width})]);"
         "process.stdout.write(JSON.stringify(found));"

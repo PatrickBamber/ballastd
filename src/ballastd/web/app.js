@@ -15,6 +15,8 @@ import { pairing } from "./pairing.js";
 import { suggestions } from "./suggestions.js";
 import { signIn, takeSignIn } from "./signin.js";
 import { introduction } from "./tour.js";
+import { advancedPanel } from "./advanced.js";
+import { startView } from "./start.js";
 import { duration, gib, gibAvailable, h, patch } from "./dom.js";
 import { levelOf, pick, poolCard, STRAINED, strain, unpick } from "./memory.js";
 import { chip, holderText, ownerFor } from "./owners.js";
@@ -582,6 +584,7 @@ function render() {
     $("example").hidden = true;
   }
   renderDetail();
+  renderAdvanced();
   if (!data) {
     const healthy =
       all &&
@@ -593,6 +596,7 @@ function render() {
       });
     renderLogo(state.offline ? "red" : healthy ? "green" : "amber");
     for (const id of [
+      "start",
       "summary",
       "alerts",
       "pools",
@@ -615,6 +619,9 @@ function render() {
   $("read-only").textContent = accessHelp();
   patch($("about-facts"), about ? aboutFacts(data, about) : []);
   const found = alerts(data);
+  const firstRun = state.selected === "local" ? startView(status, profiles) : [];
+  patch($("start"), firstRun);
+  $("start-guide").hidden = !firstRun.length;
   patch(
     $("summary"),
     summary(
@@ -753,6 +760,23 @@ function lockedText(saving) {
   return readOnly()
     ? accessHelp()
     : "No current figures from ballastd, so nothing can be changed now.";
+}
+
+const guard = { session: null, panel: null };
+
+function renderAdvanced() {
+  if (guard.session !== state.session) {
+    guard.session = state.session;
+    guard.panel.forget();
+  }
+  if (!$("about").open) return;
+  const saving = state.pending.has("guard");
+  const refused = !mayLink() || (state.selected === "local" && readOnly());
+  const locked = refused || unavailable() || saving;
+  const words = !saving && refused ? READ_ONLY : lockedText(saving);
+  const commit = state.selected === "local" ? (state.data?.status.commit ?? null) : null;
+  const known = state.selected === "local" || commit != null;
+  guard.panel.render({ locked, lockedText: words, commit, known });
 }
 
 function renderOwnership(status) {
@@ -1899,6 +1923,7 @@ $("unlock-form").addEventListener("submit", async (event) => {
 const openSettings = () => {
   if (!$("about").open) $("about").showModal();
   render();
+  if (!state.locked) guard.panel.open();
   if (!state.locked) refresh();
 };
 $("about-open").addEventListener("click", openSettings);
@@ -1966,6 +1991,48 @@ owners.panel = ownershipPanel({
       if (session === state.session) take(found);
       return "Saved. It applies to the next reservation.";
     }),
+});
+
+guard.panel = advancedPanel({
+  form: $("advanced-settings"),
+  async load() {
+    const { session } = state;
+    try {
+      const found = await openSession()("GET", "settings/advanced", undefined, {
+        environment: "local",
+      });
+      return session === state.session ? found : null;
+    } catch (error) {
+      if (session === state.session) notify("error", explain(error));
+      return null;
+    }
+  },
+  save: (changes, take) =>
+    perform("guard", async (api) => {
+      const { session } = state;
+      const found = await api("POST", "settings/advanced", changes, { environment: "local" });
+      if (session === state.session) take(found);
+      return "Saved. It applies now.";
+    }),
+});
+
+for (const [button, area] of [
+  ["advanced-auto", "auto-advanced"],
+  ["advanced-owners", "owner-advanced"],
+]) {
+  $(button).addEventListener("click", async () => {
+    $("about").close();
+    if (state.selected !== "local") await selectEnvironment("local");
+    if ($(area).hidden) return;
+    const around = $(area).parentElement.closest("details");
+    if (around) around.open = true;
+    $(area).open = true;
+    $(area).scrollIntoView({ block: "start" });
+  });
+}
+
+$("start").addEventListener("click", ({ target }) => {
+  if (target.closest("[data-start]")) tour.open();
 });
 
 $("auto-tuning").addEventListener("input", ({ target }) => {
