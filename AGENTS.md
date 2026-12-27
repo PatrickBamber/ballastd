@@ -27,7 +27,8 @@ ballast mcp --transport stdio|streamable-http
 ballast mcp config --client claude-code|codex|cursor|generic [--transport stdio|streamable-http]
 ballast optimise [--dry-run] [--yes]   # plan, ask, evict idle workloads
 ballast auto show|set NAME=VALUE…|reset NAME…|--all|mode off|balanced|aggressive   # Auto Optimise and its settings
-ballast advanced show|set NAME=VALUE…|reset NAME…|--all   # guard for the commit limit of Windows
+ballast advanced show|set NAME=VALUE…|reset NAME…|--all   # order of the queue, guard for the commit limit of Windows
+ballast queue [--fleet]   # who waits, the next one first
 ballast demo [--port N]   # three linked made-up machines for recordings (docs/DEMO.md)
 ballast tray [--interval S]  ·  ballast tray autostart enable|disable|status   # needs ballastd[tray]
 ballast service install|start|stop|uninstall|status|print [--scope user|system] [--platform auto|systemd|launchd|taskscheduler] [--dry-run]
@@ -66,7 +67,9 @@ All must pass with zero warnings before committing. Verification runbook:
 | `orchestrator/evictions.py` | Which lease ended by an eviction and why, and the cooldown of its profile (pure, in memory only) |
 | `ownership.py`, `identify.py` | Who a reservation is for (`OwnerIdentity`: claims, never used in a decision), `[ownership]`, `<state_dir>/ownership.json`, `detect` (pure); how a client asks `GET /ownership` and finds it. GUI: `web/ownership.js`. Why: `docs/decisions/0013-owner-identity.md` |
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
-| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json` |
+| `queuepolicy.py`, `orchestrator/queue.py` | The queue policies (`POLICIES`, pure; the same file is in `ballastd_coord`) and the tickets of requests being admitted. Why: `docs/decisions/0019-queue-policies.md` |
+| `api/queueview.py` | `GET /fleet/queue`: the queues of all machines in one order; how many are ahead of a start, for placement |
+| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`) and the order of the queue (`queue_policy`, `queue_ageing_s`, `queue_backfill`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json` |
 | `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile and launch configuration, over days (table `cache_use`, schema v8), for the `kv_cache` advice only |
 | `launchfingerprint.py` | `LaunchFingerprint`: which launches count as the same for what was measured of a server (pure). Of a proven vLLM command all but an allowlist of irrelevant options counts, of any other the whole launch |
 | `orchestrator/quickwatch.py`, `orchestrator/swapwatch.py` | Reads a busy vLLM server every 250 ms, for its peaks only; swap of the host and how fast it moves |
@@ -137,7 +140,7 @@ All must pass with zero warnings before committing. Verification runbook:
 - Gates use only `headroom = observed_headroom - reservation_debt`. An attributed and
   measured reservation owes `max(0, bytes - usage)`, any other its full size.
   `observed_headroom` ignores reservations and is telemetry only.
-- `identity` is a claim of the caller: validated, stored, shown and audited, never a key and never part of a decision about memory (only
+- `identity` is a claim of the caller: validated, stored, shown and audited, never a key and never part of a decision about memory (only the order of the queue looks at the thread, `share_key`, and
   `[ownership] required` asks that it is there). It is not `target`. Clients find it, never the daemon: a shared MCP endpoint does not read its own
   environment (`RemoteBackend(environ=None)`). Of a command only `program_name` is sent, never a path or an argument. Clients ask
   `GET /ownership` first and send no `identity` to a daemon without it.
@@ -154,7 +157,11 @@ All must pass with zero warnings before committing. Verification runbook:
   reservation in each). That is checked in the same synchronous step that
   records it (`_check_claim`, symmetric) and on every sweep; an overlapping, replaced,
   unreadable or implausible one is held in full and cannot fail a sweep.
-- A reservation with `wait_s` waits on the ledger only (`_wait_for_room`), never by sweeps of its own; it sweeps
+- The queue policy only orders who is asked. It never changes a gate, a plan or a victim, and `queue_priority` never reaches the planner. The turn
+  is checked in the same synchronous step as the gate or the begin of an eviction; whoever begins one leaves the queue first. The default,
+  `first_fit`, holds nobody back. A request that only waits is in neither `inflight` nor `reserving`. A new policy is a row of `POLICIES`, nothing else.
+- `queuepolicy.py` is the same file in both packages (`tests/test_queuepolicy.py`). A job of bcoord that a live job started never queues behind others.
+- A reservation or a workload with `wait_s` waits on the ledger only (`_wait_for_room`), never by sweeps of its own; it sweeps
   before it decides. A drain or shutdown ends the wait. Swap and the pressure level of macOS never enter a decision.
 - `last_sweep_error`/`sweep_age_s` live on the orchestrator and describe every sweep.
 - `ballast run|reserve` do slow work in `_prepare`, before anything is held; the
@@ -381,7 +388,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /about` · `GET /activity` · `POST /plan` · `GET|POST /leases` · `POST /leases/{id}/renew` ·
 `DELETE /leases/{id}` · `GET /workloads` · `GET /workloads/{id}` · `POST /workloads/{id}/stop` ·
 `GET /profiles` · `POST /profiles/{name}/activate` · `GET|POST /reservations` ·
-`GET /environments` · `GET /fleet/suggestions` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
+`GET /environments` · `GET /fleet/suggestions` · `GET /fleet/queue` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
 `POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` · `POST /links/targets/{fingerprint}/share-back` · `DELETE /links/machines/{fingerprint}` ·
 `POST /links/preferences` · `POST /links/introductions` · `POST /links/proposals/{id}/approve`, `/refuse` ·
 `POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET|POST /ownership` · `GET|POST /optimise/settings` · `GET|POST /settings/advanced` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp`.
@@ -393,11 +400,11 @@ Errors: `{"error": {"code", "message", "details"}}`.
 | --- | --- | --- |
 | `get_status` | read | none |
 | `plan_workload` | read | `workload` |
-| `acquire_lease` | mutate | `workload`, `owner`, `ttl_s?`, `idle_ttl_s?` (seconds or `"never"`), `approved_victims?` (ids; omitted = policy decides) |
+| `acquire_lease` | mutate | `workload`, `owner`, `ttl_s?`, `idle_ttl_s?` (seconds or `"never"`), `approved_victims?` (ids; omitted = policy decides), `wait_s?` (0 to 60), `estimate_s?` |
 | `release_lease` | mutate | `lease_id`, `owner` |
 | `doctor` | read | none |
 | `list_reservations` | read | none |
-| `reserve_memory` | mutate | `bytes` xor `size`, `owner`, `pool?`, `ttl_s?`, `label?`, `evict?`, `cgroup?` or `pid?`, `boot_id?`, `pid_start?`, `identity?`, `wait_s?` (0 to 60) |
+| `reserve_memory` | mutate | `bytes` xor `size`, `owner`, `pool?`, `ttl_s?`, `label?`, `evict?`, `cgroup?` or `pid?`, `boot_id?`, `pid_start?`, `identity?`, `wait_s?` (0 to 60), `queue_priority?`, `estimate_s?` |
 | `renew_reservation` | mutate | `reservation_id`, `owner`, `ttl_s?` |
 | `release_reservation` | mutate | `reservation_id`, `owner` |
 | `drain` | mutate | `close?` |
