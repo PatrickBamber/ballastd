@@ -205,7 +205,7 @@ signalled.
 | `thread_id` | `--thread` | `BALLAST_OWNER_THREAD`, then `thread_env`: `T3CODE_THREAD_ID` |
 | `run_id` | `--run-id` | `BALLAST_OWNER_RUN`, then `run_env`: none |
 | `job_id` | `--job-id` | `BALLAST_OWNER_JOB`, then `job_env`: `BCOORD_ASYNC_JOB`, `BCOORD_JOB` |
-| `command` | | the name of the program, never its path or arguments |
+| `command` | | `BALLAST_OWNER_COMMAND`, else the name of the program; never a path or arguments |
 | `pid` | | the process that asked |
 
 A flag, or a field in the request, comes before a variable. `source` says which it was: `explicit`, `environment` or `mixed`.
@@ -373,8 +373,10 @@ from Linux:
   its parent has ended.
 - **A guard stops new work while macOS itself is short of memory** (`pressure_guard` in `GET /status`): the
   pressure level of the kernel, the segments of the memory compressor, swap (how much, how many files, how
-  fast) and the free space of the volume that holds the swap files. It never stops what runs. A figure that it
-  needs and cannot read also stops new work. Every limit is an [Advanced setting](#advanced-settings).
+  fast) and the free space of the volume that holds the swap files. It is on by default. It only gates work
+  that asks ballastd for admission, never stops what runs, and never kills a program that did not ask
+  ballastd. A figure that it needs and cannot read also stops new work. Every limit is an
+  [Advanced setting](#advanced-settings).
 - **A crash log** in `<state_dir>/telemetry` keeps the last figures through a kernel panic. It holds program
   names, no arguments, paths, users or addresses. See [Diagnose a Mac that crashed](how-to/diagnose-a-crash.md).
 - No PSI, no `--cgroup`, no Docker workloads, no `demo` driver and no

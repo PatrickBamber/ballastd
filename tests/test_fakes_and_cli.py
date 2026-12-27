@@ -8,7 +8,7 @@ from click.testing import CliRunner
 from pydantic import ValidationError
 
 from ballastd import __version__
-from ballastd.cli import main
+from ballastd.cli import _invoked_cli_name, main
 from ballastd.config import load_config
 from ballastd.drivers.fake import FakeDriver
 from ballastd.drivers.protocol import Driver, ExitStatus
@@ -180,6 +180,12 @@ class TestCli:
         result = CliRunner().invoke(main, ["--version"])
         assert result.exit_code == 0
         assert __version__ in result.output
+
+    def test_version_names_the_invoked_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("sys.argv", ["ballastd"])
+        assert _invoked_cli_name() == "ballastd"
+        monkeypatch.setattr("sys.argv", ["ballast"])
+        assert _invoked_cli_name() == "ballast"
 
     def test_config_check_ok(self, tmp_path: Path) -> None:
         cfg = tmp_path / "ballastd.toml"
