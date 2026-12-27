@@ -792,7 +792,8 @@ class Orchestrator:
     async def _wait_change(self, timeout_s: float) -> None:
         event = self._changed
         with suppress(TimeoutError):
-            await asyncio.wait_for(event.wait(), timeout_s)
+            async with asyncio.timeout(timeout_s):
+                await event.wait()
 
     # -- observations ----------------------------------------------------------------
 
