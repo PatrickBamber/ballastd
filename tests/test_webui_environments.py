@@ -210,6 +210,7 @@ def test_a_launch_offers_places_and_starts_only_the_confirmed_one(tmp_path: Path
         "owner": "web-ui.spark",
         "approved_victims": [],
         "placement_group": "chat",
+        "idle_ttl_s": "never",
     }
     assert "Started chat-1 on Mac." in text(done["areas"]["notices"])
 

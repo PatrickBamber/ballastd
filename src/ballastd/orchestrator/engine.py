@@ -1925,11 +1925,14 @@ class Orchestrator:
         The reservation's lease is armed, so it is re-checked on every pass: an
         expired reservation is cancelled instead of launched. If the request
         waited since the thrash guard last passed, the guard is consulted again
-        right before starting (a verdict must not go stale behind a gate).
+        right before starting (a verdict must not go stale behind a gate). The
+        same goes for the figures: after a wait, or if a sweep failed since, a
+        fresh one has to succeed right before the start, or it fails.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.config.admission_timeout_s
         recheck_guard = False
+        waited = False
         while True:
             self._require_open()
             self._require_unexpired(lease_id)
@@ -1940,6 +1943,10 @@ class Orchestrator:
                     await asyncio.to_thread(self._guard.require_admission_safe)
                     recheck_guard = False
                     continue  # the gate may have closed while the guard ran
+                if waited or self._last_sweep_error is not None:
+                    await self.sweep()
+                    waited = False
+                    continue
                 self._begin_start(wid)
                 return
             if loop.time() >= deadline:
@@ -1948,6 +1955,7 @@ class Orchestrator:
                 raise AdmissionTimeout(f"startup gate still closed: {GateClosed(decision)}")
             await self._wait_change(self.config.poll_interval_s)
             recheck_guard = self._guard is not None
+            waited = True
             commit_short = decision.commit is not None and not decision.commit.ok
             if decision.blocking or commit_short:
                 await self.sweep()

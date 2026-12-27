@@ -6,11 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Advanced settings:** `probe_timeout_s` (30 s), `shutdown_timeout_s` (120 s) and `lease_idle_ttl_s` (15 minutes), in `[advanced]`,
+  `ballast advanced`, HTTP, MCP and the dashboard.
+
+### Changed
+
+- **A lease that names no end now has one.** If neither the request nor the profile has `ttl_s` or `idle_ttl_s`, the daemon sets
+  `idle_ttl_s` to `lease_idle_ttl_s` plus the longest time that the start may take. So a client that was killed no longer keeps its workload in
+  memory for ever. `ballast run` renews by itself. **HTTP and MCP clients that neither renew nor name a timer** have to pass `"never"`
+  for a standing lease, or a `ttl_s`. `ballast lease acquire` and **Start** in the dashboard still give a standing lease.
+  `lease_idle_ttl_s = 0` brings the old behaviour back.
+
 ### Fixed
 
 - **macOS: `POST /reservations` is fast again.** 0.6.4 started 11 system tools for each reservation. The guard now reads its figures
   from the kernel in the daemon itself, fresh for every check, and starts none; a sweep starts `vm_stat` twice. No limit changed.
 - macOS: two readings of the guard at the same time could make it forget how fast the Mac writes to swap, and admit for up to a second.
+- A workload that waited for its startup slot could start on old figures after the memory probe had failed. Now a fresh look has to
+  succeed right before the start.
+- A GPU driver call that never returned blocked every admission, release, drain and the end of the daemon. A look at the memory now fails
+  after `probe_timeout_s`, and the daemon ends within `shutdown_timeout_s`.
 - `ballast run` and `ballast reserve` refuse an unknown option such as `--priority` on `run`, instead of treating it as the command.
 - `ballastd --version` names `ballastd`. Docs match 0.6.4: queue flags, `BALLAST_OWNER_COMMAND`, the macOS guard, and local MCP setup.
 

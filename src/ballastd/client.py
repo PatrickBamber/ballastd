@@ -19,6 +19,7 @@ __all__ = [
     "ApiResponse",
     "BallastClient",
     "DaemonUnreachable",
+    "names_no_timer",
     "profile_acquire_timeout",
     "quote_segment",
 ]
@@ -186,6 +187,25 @@ class BallastClient:
         return response.data
 
 
+def _profile(client: BallastClient, workload: str) -> dict[str, Any] | None:
+    try:
+        profiles = client.call("GET", "/profiles")
+    except (ApiError, DaemonUnreachable, ValueError):
+        return None
+    for profile in profiles if isinstance(profiles, list) else ():
+        if isinstance(profile, dict) and profile.get("name") == workload:
+            return profile
+    return None
+
+
+def names_no_timer(client: BallastClient, workload: str) -> bool:
+    """Whether the profile is known and has neither ``ttl_s`` nor ``idle_ttl_s``."""
+    profile = _profile(client, workload)
+    return profile is not None and all(
+        name in profile and profile[name] is None for name in ("ttl_s", "idle_ttl_s")
+    )
+
+
 def profile_acquire_timeout(client: BallastClient, workload: str) -> float | None:
     """The daemon's bound on ``POST /leases`` for ``workload`` (``GET /profiles``).
 
@@ -195,14 +215,8 @@ def profile_acquire_timeout(client: BallastClient, workload: str) -> float | Non
     ``None`` if the daemon is unreachable, older (no such field) or the
     profile is unknown (the acquire itself then reports the error).
     """
-    try:
-        profiles = client.call("GET", "/profiles")
-    except (ApiError, DaemonUnreachable, ValueError):
+    profile = _profile(client, workload)
+    budget = None if profile is None else profile.get("acquire_timeout_s")
+    if isinstance(budget, bool) or not isinstance(budget, int | float):
         return None
-    for profile in profiles if isinstance(profiles, list) else ():
-        if isinstance(profile, dict) and profile.get("name") == workload:
-            budget = profile.get("acquire_timeout_s")
-            if isinstance(budget, bool) or not isinstance(budget, int | float):
-                return None
-            return float(budget) if math.isfinite(budget) and budget > 0 else None
-    return None
+    return float(budget) if math.isfinite(budget) and budget > 0 else None

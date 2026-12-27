@@ -247,8 +247,11 @@ TOOLS: tuple[Tool, ...] = (
         "configured workload profile and lease it to `owner`. Blocks until the workload is "
         "ready (its readiness probe passed) or refused. `ttl_s`/`idle_ttl_s`: seconds, or "
         '"never" for no timer; '
-        "omit for the profile default. With `wait_s` (up to 60) it waits in the queue for room "
-        "instead of failing at once. Release it with release_lease when done.",
+        "omit for the profile default. If the profile has none either, the lease ends some time "
+        "after its last renewal (`lease_idle_ttl_s` of the advanced settings; the answer shows "
+        "`idle_ttl_s`), so name a `ttl_s` that covers the work. "
+        "With `wait_s` (up to 60) it waits in the queue for room instead of failing at once. "
+        "Release it with release_lease when done.",
         AcquireRequest,
         Scope.MUTATE,
         _acquire,

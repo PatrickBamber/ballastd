@@ -72,12 +72,13 @@ All must pass with zero warnings before committing. Verification runbook:
 | `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
 | `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
 | `usage.py`, `idlepolicy.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure); which idle ones are offered (pure, replaceable `OptimisePolicy`); and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
+| `orchestrator/bounded.py` | `Bounded`: a time limit for reads that may never return (NVML, files of the kernel), one at a time; `BoundedSweeps`, `BoundedSensor` |
 | `orchestrator/evictions.py` | Which lease ended by an eviction and why, and the cooldown of its profile (pure, in memory only) |
 | `ownership.py`, `identify.py` | Who a reservation is for (`OwnerIdentity`: claims, never used in a decision), `[ownership]`, `<state_dir>/ownership.json`, `detect` (pure); how a client asks `GET /ownership` and finds it. GUI: `web/ownership.js`. Why: `docs/decisions/0013-owner-identity.md` |
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
 | `queuepolicy.py`, `orchestrator/queue.py` | The queue policies (`POLICIES`, pure; the same file is in `ballastd_coord`) and the tickets of requests being admitted. Why: `docs/decisions/0019-queue-policies.md` |
 | `api/queueview.py` | `GET /fleet/queue`: the queues of all machines in one order; how many are ahead of a start, for placement |
-| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`) and the order of the queue (`queue_policy`, `queue_ageing_s`, `queue_backfill`), `sweep_interval_s`, `bench_*`, `tune_*`, the limits of the macOS guard (`macos_*`, `heavy_*`) and the crash log (`telemetry_*`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json`. GUI: `web/advanced.js`. `tests/test_settings_parity.py` fails if a setting is not in the configuration, API, CLI, MCP and GUI alike |
+| `advancedsettings.py` | `[advanced]`: the guard for the commit limit of Windows (`commit_guard`, `commit_floor_bytes`) and the order of the queue (`queue_policy`, `queue_ageing_s`, `queue_backfill`), `sweep_interval_s`, `probe_timeout_s`, `shutdown_timeout_s`, `lease_idle_ttl_s`, `bench_*`, `tune_*`, the limits of the macOS guard (`macos_*`, `heavy_*`) and the crash log (`telemetry_*`), on the same `Book` and `Setting` as Auto Optimise; `<state_dir>/advanced.json`. GUI: `web/advanced.js`. `tests/test_settings_parity.py` fails if a setting is not in the configuration, API, CLI, MCP and GUI alike |
 | `bench/` | `ballast bench` and `tune`: `measure` takes figures, `result` keeps them, `tune` proposes (pure), `private` is the measured daemon, `worker` runs a benchmark for a daemon, `timing` is shared with `scripts/benchmark`. Why: `docs/decisions/0018-bench-and-tune.md` |
 | `api/bench.py` | One benchmark process at a time for the daemon, and the results it keeps (`/bench`, `/tune/*`) |
 | `orchestrator/cachewatch.py` | The highest fill of the KV cache of each vLLM profile and launch configuration, over days (table `cache_use`, schema v8), for the `kv_cache` advice only |
@@ -313,7 +314,13 @@ All must pass with zero warnings before committing. Verification runbook:
   sizes, states, durations and reasons: never tokens, env values or argv. Emit them only after
   the decision's commit succeeded (no phantom events). `serve` always lets them
   through at INFO (unless `--no-audit-log`), whatever `--log-level`.
-- Lease timers: omitted = profile default, `"never"` = no timer (standing lease), else seconds.
+- Lease timers: omitted = profile default, `"never"` = no timer (standing lease), else seconds. If neither the request nor the profile names
+  any, `BallastService.acquire` sets `idle_ttl_s` to `lease_idle_ttl_s` plus the longest start: whoever holds it may be gone. A caller that nobody
+  renews for (`ballast lease acquire`, **Start** in the GUI) asks for `"never"` itself, and only if the profile names no timer.
+- Host reads of a sweep go through `BoundedSweeps`, on a daemon thread of their own: after `probe_timeout_s` the sweep has failed, what comes
+  later is thrown away, and no other read begins while one hangs. Never read a GPU driver on the default executor: the end of the process waits for it.
+- A workload that waited for its startup slot starts only right after a sweep that succeeded (`_await_startup_gate`), never on older figures.
+- `DaemonRuntime.stop` ends within `shutdown_timeout_s`. If work is left then, the store stays open and the state directory locked until the process ends.
 - A `docker` workload's scope is its container cgroup (outside `cgroup_parent`); only
   containers labelled `ballastd.workload_id` are ever stopped or removed, `docker_args`
   never sets name/detach/rm/restart/cgroup-parent/`ballastd.*` labels, and a container is

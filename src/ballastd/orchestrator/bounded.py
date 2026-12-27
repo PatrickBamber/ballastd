@@ -1,0 +1,131 @@
+"""A time limit for reads of the host that may never return.
+
+A call into a GPU driver or a file of the kernel cannot be interrupted. Whoever waits for one
+without a limit waits as long as the driver hangs, and so does everybody who waits for them.
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from collections.abc import Callable, Mapping
+from typing import Final, Generic, TypeVar
+
+from ballastd.advancedsettings import AdvancedSettings
+from ballastd.errors import ProbeError
+from ballastd.lease import ProcessIdentity
+from ballastd.orchestrator.attribution import AttributedHold
+from ballastd.orchestrator.quickwatch import LoadSensor
+from ballastd.orchestrator.sweep import SweepReading, SweepSource
+
+__all__ = ["Bounded", "BoundedSensor", "BoundedSweeps"]
+
+_T = TypeVar("_T")
+_NO_HOLDS: Final[Mapping[str, AttributedHold]] = {}
+
+
+class _Call(Generic[_T]):
+    """One call, and what became of it."""
+
+    def __init__(self, work: Callable[[], _T]) -> None:
+        self._work = work
+        self.ended = threading.Event()
+        self._result: list[_T] = []
+        self._error: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            self._result.append(self._work())
+        except BaseException as exc:  # noqa: BLE001 - raised again where it is waited for
+            self._error = exc
+        finally:
+            self.ended.set()
+
+    def result(self) -> _T:
+        if self._error is not None:
+            raise self._error
+        return self._result[0]
+
+
+class Bounded:
+    """Makes one call at a time, and gives each no more than ``timeout_s``.
+
+    A call that takes longer is given up: :class:`~ballastd.errors.ProbeError`, and what it
+    returns later is thrown away. Until it does return no other one begins, and each attempt
+    fails at once, so there is never more than one thread that hangs. That is a daemon thread:
+    neither the event loop nor the interpreter waits for it at the end.
+    """
+
+    def __init__(self, what: str, timeout_s: float) -> None:
+        self._what = what
+        self._turn = threading.Lock()
+        self._given_up: threading.Event | None = None
+        self.timeout_s = timeout_s
+
+    @property
+    def timeout_s(self) -> float:
+        return self._timeout_s
+
+    @timeout_s.setter
+    def timeout_s(self, seconds: float) -> None:
+        if not (math.isfinite(seconds) and seconds > 0):
+            raise ValueError("a time limit must be positive and finite")
+        self._timeout_s = seconds
+
+    def call(self, work: Callable[[], _T]) -> _T:
+        limit = self._timeout_s
+        until = time.monotonic() + limit
+        if not self._turn.acquire(timeout=limit):
+            raise ProbeError(f"{self._what} did not get its turn within {limit:g} s")
+        try:
+            if self._given_up is not None and not self._given_up.is_set():
+                raise ProbeError(f"{self._what} still hangs, so it is not tried again yet")
+            self._given_up = None
+            call = _Call(work)
+            threading.Thread(target=call.run, name="ballastd-probe", daemon=True).start()
+            if not call.ended.wait(max(0.0, until - time.monotonic())):
+                self._given_up = call.ended
+                raise ProbeError(f"{self._what} did not return within {limit:g} s")
+            return call.result()
+        finally:
+            self._turn.release()
+
+
+class BoundedSweeps:
+    """A sweep source whose readings have a time limit (``probe_timeout_s``)."""
+
+    def __init__(self, source: SweepSource, timeout_s: float) -> None:
+        self._source = source
+        self._calls = Bounded("reading the memory of this host", timeout_s)
+
+    def configure(self, settings: AdvancedSettings) -> None:
+        self._calls.timeout_s = settings.probe_timeout_s
+
+    def read(
+        self,
+        workloads: Mapping[str, ProcessIdentity | None],
+        holds: Mapping[str, AttributedHold] = _NO_HOLDS,
+    ) -> SweepReading:
+        return self._calls.call(lambda: self._source.read(workloads, holds))
+
+
+class BoundedSensor:
+    """A load sensor that does not know (``None``) when its reading takes too long."""
+
+    def __init__(self, sensor: LoadSensor, timeout_s: float) -> None:
+        self._sensor = sensor
+        self._calls = Bounded("asking the GPUs whether they work", timeout_s)
+
+    def configure(self, settings: AdvancedSettings) -> None:
+        self._calls.timeout_s = settings.probe_timeout_s
+
+    @property
+    def direct(self) -> bool:
+        return self._sensor.direct
+
+    def busy(self) -> bool | None:
+        try:
+            return self._calls.call(self._sensor.busy)
+        except ProbeError:
+            return None

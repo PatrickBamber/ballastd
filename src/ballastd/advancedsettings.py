@@ -7,6 +7,8 @@
 * ``macos_*`` and ``heavy_*``: the limits of the guard on macOS. ``telemetry_*``: the rolling log
   on the disk. A limit of 0 turns its check off.
 * ``sweep_interval_s``: how often the daemon looks at the memory.
+* ``probe_timeout_s`` and ``shutdown_timeout_s``: how long a look at the memory and the end of the
+  daemon may take. ``lease_idle_ttl_s``: when a lease that names no end is over.
 * ``bench_*``: how ``ballast bench`` measures. ``tune_*``: how ``ballast tune`` judges that.
 
 Each value comes from the first of these that names it: a change that a person made while the
@@ -95,6 +97,37 @@ SETTINGS: Final = {
             2.0,
             MIN_SECONDS,
             3600.0,
+        ),
+        Setting(
+            "probe_timeout_s",
+            "Longest look at the memory",
+            "A look that takes longer has failed: nothing new is admitted until one succeeds. A "
+            "GPU driver that hangs then holds nobody up.",
+            "seconds",
+            30.0,
+            1.0,
+            600.0,
+        ),
+        Setting(
+            "shutdown_timeout_s",
+            "Longest end of the daemon",
+            "How long a daemon that stops waits for starts and stops that are under way. What is "
+            "left then is settled at the next start.",
+            "seconds",
+            120.0,
+            1.0,
+            3600.0,
+        ),
+        Setting(
+            "lease_idle_ttl_s",
+            "Leases that name no end",
+            "A lease for which neither the request nor the profile names a timer ends this long "
+            "after its last renewal, on top of the time that its start may take. 0 turns it off. "
+            "'never' in the request asks for a standing lease.",
+            "seconds",
+            900.0,
+            0.0,
+            604800.0,
         ),
         Setting(
             "bench_probes",
@@ -461,6 +494,9 @@ class AdvancedSettings(StrictModel):
     queue_ageing_s: Annotated[float, Strict()] = 30.0
     queue_backfill: Annotated[bool, Strict()] = False
     sweep_interval_s: Annotated[float, Strict()] = 2.0
+    probe_timeout_s: Annotated[float, Strict()] = 30.0
+    shutdown_timeout_s: Annotated[float, Strict()] = 120.0
+    lease_idle_ttl_s: Annotated[float, Strict()] = 900.0
     bench_probes: Annotated[bool, Strict()] = True
     bench_daemon: Annotated[bool, Strict()] = True
     bench_samples: Annotated[int, Strict()] = 30
@@ -518,6 +554,9 @@ class AdvancedSettingsChange(StrictModel):
     commit_guard: Annotated[bool, _range("commit_guard")] | None = None
     commit_floor_bytes: Annotated[int, _range("commit_floor_bytes")] | None = None
     sweep_interval_s: Annotated[float, _range("sweep_interval_s")] | None = None
+    probe_timeout_s: Annotated[float, _range("probe_timeout_s")] | None = None
+    shutdown_timeout_s: Annotated[float, _range("shutdown_timeout_s")] | None = None
+    lease_idle_ttl_s: Annotated[float, _range("lease_idle_ttl_s")] | None = None
     bench_probes: Annotated[bool, _range("bench_probes")] | None = None
     bench_daemon: Annotated[bool, _range("bench_daemon")] | None = None
     bench_samples: Annotated[int, _range("bench_samples")] | None = None
