@@ -14,7 +14,12 @@ const TROUBLE = {
   unreachable: (name, address) => ({
     state: "Can't be reached",
     title: `Can't reach ${name}${address ? ` at ${address}` : ""}`,
-    todo: "Check that it is switched on, on the same network or VPN, and that its firewall lets the link port in.",
+    todo: "Check that it is switched on, on the same network or VPN, and that its firewall and the access rules of the VPN let this machine in on the link port.",
+  }),
+  one_way: (name, address) => ({
+    state: "Blocked from here",
+    title: `${name} asks this machine for figures, but can't be reached from here${address ? ` at ${address}` : ""}`,
+    todo: `It did so in the last minutes, so something probably blocks connections that start here: look at its firewall and at the access rules of the VPN (Tailscale calls them access controls). Its address may also have changed.`,
   }),
   slow: (name) => ({
     state: "Too slow",

@@ -255,6 +255,10 @@
   overflow-wrap: normal;
 }
 
+.live-wide .rec-stack td:first-child {
+  overflow-wrap: anywhere;
+}
+
 .live-wide .rec-stack th,
 .live-wide .rec-stack td,
 .rec-block th,

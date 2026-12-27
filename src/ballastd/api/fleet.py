@@ -34,7 +34,10 @@ _SHORT = ("low", "over")
 
 _REPAIR = {
     "not_running": "Start ballastd on {name}: something answers there, but ballastd does not.",
-    "unreachable": "Check that {name} is on and on the same network or VPN.",
+    "unreachable": "Check that {name} is on and on the same network or VPN, and that no firewall "
+    "or access rule of the VPN blocks connections from here.",
+    "one_way": "{name} asked this machine for something in the last minutes, but cannot be reached "
+    "from here. Check its firewall and the access rules of the VPN.",
     "slow": "{name} does not answer in time. Check its connection.",
     "refused": "{name} no longer accepts this dashboard. Pair it again.",
     "changed": "Another ballastd answers for {name}. Pair again only if you know why.",
@@ -182,9 +185,16 @@ def _own(machine: _Machine) -> list[tuple[int, dict[str, Any]]]:
 
 
 class _Fleet:
-    def __init__(self, members: Callable[[], list[dict[str, str]]], request: _Request) -> None:
+    def __init__(
+        self,
+        members: Callable[[], list[dict[str, str]]],
+        request: _Request,
+        known: Callable[[str], str | None],
+    ) -> None:
         self.members = members
         self.request = request
+        self.known = known
+        """Why the last call to a machine failed. That waits longer than a suggestion does."""
         self.slots = asyncio.Semaphore(6)
         self.lock = asyncio.Lock()
         self.found: list[dict[str, Any]] = []
@@ -225,7 +235,7 @@ class _Fleet:
             if status == 200:
                 machine.optimise = _Optimise.model_validate_json(data)
         except TimeoutError:
-            machine.trouble = "slow" if machine.id != "local" else None
+            machine.trouble = None if machine.id == "local" else self.known(machine.id) or "slow"
         except (ValueError, OSError):
             pass
         return machine
@@ -314,8 +324,9 @@ def register_fleet(
     members: Callable[[], list[dict[str, str]]],
     request: _Request,
     read: Callable[[Request], Awaitable[None]],
+    known: Callable[[str], str | None],
 ) -> None:
-    fleet = _Fleet(members, request)
+    fleet = _Fleet(members, request, known)
 
     @app.get("/fleet/suggestions", dependencies=[Depends(read)])
     async def suggestions() -> dict[str, list[dict[str, Any]]]:

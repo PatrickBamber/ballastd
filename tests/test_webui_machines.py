@@ -133,6 +133,7 @@ def test_no_machine_is_added_without_control_or_without_links(
 REASONS = [
     ("not_running", "Not running", False),
     ("unreachable", "Can't be reached", False),
+    ("one_way", "Blocked from here", False),
     ("slow", "Too slow", False),
     ("refused", "Access revoked", True),
     ("changed", "Identity changed", True),
