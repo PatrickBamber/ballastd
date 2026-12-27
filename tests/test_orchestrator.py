@@ -397,7 +397,7 @@ def test_thrash_guard_blocks_admission_but_not_release(store: StateStore) -> Non
         with pytest.raises(ThrashDetected) as info:
             await orch.acquire("a", "agent", workload_id="a2")
         assert info.value.code == "memory_thrashing"
-        assert info.value.verdict.thrashing
+        assert "psi.some.avg10" in info.value.verdict.reason
         assert store.get_workload("a2") is None
         orch.status()
         rec = await orch.release(res.lease.lease_id, "agent")
@@ -707,7 +707,8 @@ def test_late_readiness_is_rejected(store: StateStore) -> None:
         threading.Event().wait(0.1)
         return True
 
-    orch = make_orchestrator(SimHost(UMA), store, [spec("a", {"host": GIB})], readiness=slow)
+    late = spec("a", {"host": GIB}, startup_timeout_s=0.05)
+    orch = make_orchestrator(SimHost(UMA), store, [late], readiness=slow)
     with pytest.raises(StartFailed, match="not ready within"):
         run(orch.acquire("a", "agent"))
     assert not store.list_leases()

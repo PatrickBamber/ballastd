@@ -21,6 +21,7 @@ from ballastd.advancedsettings import SETTINGS as ADVANCED_SETTINGS
 from ballastd.advancedsettings import AdvancedSettingsChange
 from ballastd.api.activity import ActivityMonitor
 from ballastd.api.auth import Scope
+from ballastd.api.bench import Benchmarks, kept_result
 from ballastd.api.runtime import DaemonRuntime
 from ballastd.api.schemas import (
     AboutResponse,
@@ -39,8 +40,10 @@ from ballastd.api.schemas import (
     DrainResponse,
     EndingView,
     EvictedForView,
+    GuardSignalView,
     KeptView,
     LeaseView,
+    LinkListenerView,
     MemorySampleView,
     MemorySplitView,
     OptimiseApplyResponse,
@@ -49,8 +52,12 @@ from ballastd.api.schemas import (
     PlanResponse,
     PoolHeadroomView,
     PoolPlanView,
+    PressureGuardView,
     ProfileView,
+    ProgramView,
     PsiView,
+    QueuedView,
+    QueueView,
     RateSampleView,
     ReadyResponse,
     ReclaimView,
@@ -61,19 +68,26 @@ from ballastd.api.schemas import (
     ReserveRequest,
     ReserveResponse,
     ReusableInstance,
+    ShareView,
     StatusResponse,
     SwapView,
+    TuneApplyRequest,
+    TuneApplyResponse,
+    TunePlanRequest,
     UseView,
     WorkloadDetail,
     WorkloadEventView,
     WorkloadSummary,
 )
-from ballastd.autosettings import SETTINGS, AutoSettingsChange, Value
+from ballastd.autosettings import SETTINGS, AutoSettingsChange, Number, Setting, Value
+from ballastd.bench.result import BenchResult
+from ballastd.bench.tune import TunePlan, configured_pools, propose
 from ballastd.buildinfo import build_commit
 from ballastd.errors import (
     BallastError,
     OwnerIdentityRequired,
     ProbeError,
+    TuningChanged,
     UnknownReservation,
     UnknownWorkload,
 )
@@ -93,10 +107,12 @@ from ballastd.orchestrator.advice import (
     worst_level,
 )
 from ballastd.orchestrator.evictions import Cause
+from ballastd.orchestrator.host_guard import HostGuard, HostVerdict
 from ballastd.orchestrator.optimise import Kept, metrics_sources
 from ballastd.ownership import OwnershipChange, OwnershipSettings
 from ballastd.probes.activity import read_host_counters
 from ballastd.probes.protocol import SystemPressureProbe
+from ballastd.queuepolicy import DEFAULT_POLICY
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.store import DB_FILENAME, WorkloadRecord
 from ballastd.topology import DomainKind, PoolKind
@@ -148,8 +164,22 @@ def plan_view(name: str, plan: EvictionPlan) -> PlanResponse:
     )
 
 
-def _flag_or_count(value: Value) -> bool | int:
-    return value if isinstance(value, int) else int(value)
+def _shown(value: Value) -> Value:
+    """A folder in the home of this user starts with ``~``, which the setting takes as well. Any
+    other path stays, as the shown value has to lead to the same folder."""
+    if not isinstance(value, str) or not value or value.startswith("~"):
+        return value
+    try:
+        inside = Path(value).relative_to(Path.home())
+    except (ValueError, RuntimeError):
+        return value
+    return str("~" / inside) if inside.parts else "~/"
+
+
+def _limits(each: Setting) -> tuple[Value | None, Value | None]:
+    if each.unit == "switch":
+        return False, True
+    return (None, None) if each.unit in ("folder", "choice") else (each.low, each.high)
 
 
 def _evicted_for(cause: Cause | None) -> EvictedForView | None:
@@ -166,6 +196,8 @@ class BallastService:
     def __init__(self, runtime: DaemonRuntime) -> None:
         self.runtime = runtime
         self._commit = build_commit()
+        self.benchmarks = Benchmarks()
+        runtime.on_shutdown.append(self.benchmarks.close)
         made_up = runtime.settings.driver == "fake"
         self._activity = ActivityMonitor(
             read_host=None if made_up else read_host_counters,
@@ -174,9 +206,10 @@ class BallastService:
 
     # -- helpers ---------------------------------------------------------------------
 
-    def _lease_view(self, lease: Lease) -> LeaseView:
+    def _lease_view(self, lease: Lease, record: WorkloadRecord | None = None) -> LeaseView:
+        """``record``: the row of its workload, if the caller has just read it."""
         orch = self.runtime.orchestrator
-        record = orch.store.get_workload(lease.workload_id)
+        record = orch.store.get_workload(lease.workload_id) if record is None else record
         state = record.state if record is not None else WorkloadState.FAILED
         deadline = expires_at_ns(lease)
         return LeaseView(
@@ -380,10 +413,59 @@ class BallastService:
             if record.state is WorkloadState.STARTING
             else None,
             dependants=users.get(record.spec_name, ()) if record.state in CHARGED_STATES else (),
-            use=self._use_view(record.workload_id),
+            use=self._use_view(record),
             starting_for_s=max(0, orch.now_ns() - record.updated_at_ns) / _NS if starting else None,
             typical_start_s=self._typical_start_s(record.spec_name),
             memory=self._memory(record),
+        )
+
+    @staticmethod
+    def _host_psi(verdict: HostVerdict) -> PsiView:
+        """The verdict of the macOS guard, in the fields that every client knows."""
+        found = verdict.pressure
+        return PsiView(
+            enabled=verdict.enforced,
+            thrashing=verdict.refusing if verdict.enforced else None,
+            reason=verdict.reason if verdict.refusing else None,
+            level=None if found is None else found.level,
+            available_percent=None if found is None else found.available_percent,
+            errors=tuple(s.detail or s.label for s in verdict.signals if s.state == "error"),
+        )
+
+    @staticmethod
+    def _guard_view(verdict: HostVerdict) -> PressureGuardView:
+        return PressureGuardView(
+            enforced=verdict.enforced,
+            refusing=verdict.refusing,
+            reason=verdict.reason if verdict.refusing else None,
+            signals=tuple(
+                GuardSignalView(
+                    name=s.name,
+                    label=s.label,
+                    unit=s.unit,
+                    state=s.state,
+                    value=None if s.value is None else float(s.value),
+                    limit=None if s.limit is None else float(s.limit),
+                    detail=s.detail,
+                )
+                for s in verdict.signals
+            ),
+            heavy_programs=tuple(
+                ProgramView(name=p.name, rss_bytes=p.rss_bytes, processes=p.processes)
+                for p in verdict.programs
+            ),
+        )
+
+    def _link_listener(self) -> LinkListenerView | None:
+        found = self.runtime.listener() if self.runtime.listener else None
+        if found is None or found.state in ("off", "open"):
+            return None
+        return LinkListenerView(
+            state=found.state,
+            reason=found.reason,
+            errno=found.errno,
+            errno_name=found.errno_name,
+            tries=found.tries,
         )
 
     async def _psi(self) -> PsiView:
@@ -391,6 +473,8 @@ class BallastService:
         guard = components.guard if components else None
         if guard is None:
             return await self._system_pressure(components.pressure if components else None)
+        if isinstance(guard, HostGuard):
+            return self._host_psi(await asyncio.to_thread(guard.check))
         verdict = await asyncio.to_thread(guard.check)
         pressure = verdict.pressure
         return PsiView(
@@ -484,17 +568,25 @@ class BallastService:
         st = orch.status()
         topology = orch.ledger.topology
         workloads = []
+        records: dict[str, WorkloadRecord] = {}
         users = self._users()
         for entry in st.workloads:
             record = orch.store.get_workload(entry.workload_id)
             if record is not None and record.state in CHARGED_STATES:
+                records[entry.workload_id] = record
                 workloads.append(self._summary(record, users))
         report = rt.recovery
         age = orch.sweep_age_s()
         swept_at = orch.last_sweep_at
         commit = orch.ledger.commit_headroom()
         commit_admissible = commit.admissible if commit and commit.enforced else None
+        host = rt.host_guard
+        verdict = None if host is None else await asyncio.to_thread(host.check)
+        psi = await self._psi() if verdict is None else self._host_psi(verdict)
         return StatusResponse(
+            pressure_guard=None if verdict is None else self._guard_view(verdict),
+            link_listener=self._link_listener(),
+            telemetry_problem=None if rt.telemetry is None else rt.telemetry.problem,
             commit=None
             if commit is None
             else CommitView(
@@ -544,7 +636,10 @@ class BallastService:
             ),
             measurement_problem=orch.measurement_problem,
             workloads=tuple(sorted(workloads, key=lambda w: w.workload_id)),
-            leases=tuple(self._lease_view(lease) for lease in orch.store.list_leases()),
+            leases=tuple(
+                self._lease_view(lease, records.get(lease.workload_id))
+                for lease in orch.store.list_leases()
+            ),
             reservations=(held := self.reservations()),
             reservation_coverage=self._coverage(held),
             last_sweep_at=None
@@ -556,9 +651,10 @@ class BallastService:
             starting={p: tuple(ws) for p, ws in st.starting.items()},
             stopping=tuple(sorted(st.stopping)),
             inflight=tuple(sorted(st.inflight)),
+            queue=self.queue(),
             unverified=dict(st.unverified),
             inconsistent=st.inconsistent,
-            psi=await self._psi(),
+            psi=psi,
             recovery=()
             if report is None
             else tuple(
@@ -570,6 +666,39 @@ class BallastService:
                     detail=a.detail,
                 )
                 for a in report.actions
+            ),
+        )
+
+    def queue(self) -> QueueView | None:
+        """Who waits, the next one first. ``None``: nobody, and there is no order."""
+        state = self.runtime.orchestrator.queue_state()
+        if not state.waiting and state.rules.policy == DEFAULT_POLICY:
+            return None
+        return QueueView(
+            policy=state.rules.policy,
+            ageing_s=state.rules.ageing_s,
+            backfill=state.rules.backfill,
+            waiting=tuple(
+                QueuedView(
+                    id=ticket.id,
+                    kind=ticket.kind,
+                    stage=ticket.stage,
+                    name=ticket.name,
+                    owner=ticket.owner,
+                    pools=tuple(sorted(ticket.pools)),
+                    bytes=ticket.amount,
+                    priority=ticket.priority,
+                    estimate_s=ticket.estimate_s,
+                    waited_s=max(0.0, item.waited_s),
+                    gives_up_in_s=item.gives_up_in_s,
+                    is_turn=is_turn,
+                    passed=ticket.id in state.passed,
+                )
+                for ticket, item, is_turn in state.waiting
+            ),
+            shares=tuple(
+                ShareView(owner=owner, held_bytes=share.held, served_ago_s=share.served_ago_s)
+                for owner, share in sorted(state.shares.items())
             ),
         )
 
@@ -590,14 +719,14 @@ class BallastService:
     async def activity(self) -> ActivityResponse:
         return await self._activity.view(metrics_sources(self.runtime.orchestrator))
 
-    def _use_view(self, workload_id: str) -> UseView | None:
-        optimiser = self.runtime.optimiser
+    def _use_view(self, record: WorkloadRecord) -> UseView | None:
+        optimiser, workload_id = self.runtime.optimiser, record.workload_id
         now = self.runtime.orchestrator.now_ns()
-        match optimiser.use(workload_id):
+        match optimiser.use(workload_id, record):
             case InUse(last):
                 return UseView(state="in_use", last_used_s=max(0, now - last) / _NS)
             case Idle(since) as idle:
-                protection = optimiser.protection(workload_id, idle)
+                protection = optimiser.protection(workload_id, idle, record)
                 return UseView(
                     state="idle",
                     last_used_s=max(0, now - since) / _NS,
@@ -624,7 +753,7 @@ class BallastService:
                     value=now[name],
                     source=book.source(name),
                     fallback=then[name],
-                    default=each.default,
+                    default=cast(Number, each.default),
                     minimum=each.low,
                     maximum=each.high,
                 )
@@ -660,15 +789,17 @@ class BallastService:
                     name=name,
                     label=each.label,
                     help=each.help,
-                    unit=cast(Literal["switch", "bytes"], each.unit),
-                    value=now[name],
+                    unit=each.unit,
+                    value=_shown(now[name]),
                     source=book.source(name),
-                    fallback=then[name],
-                    default=_flag_or_count(each.default),
-                    minimum=_flag_or_count(each.low),
-                    maximum=_flag_or_count(each.high),
+                    fallback=_shown(then[name]),
+                    default=each.default,
+                    minimum=low,
+                    maximum=high,
+                    choices=each.choices,
                 )
                 for name, each in ADVANCED_SETTINGS.items()
+                for low, high in (_limits(each),)
             ),
             problem=book.problem,
         )
@@ -676,6 +807,35 @@ class BallastService:
     def change_advanced_settings(self, change: AdvancedSettingsChange) -> AdvancedSettingsResponse:
         self.runtime.change_advanced_settings(change)
         return self.advanced_settings()
+
+    async def bench(self) -> BenchResult:
+        """Measure this machine in a process of its own, with the pools of this daemon."""
+        settings = self.runtime.advanced_settings.current
+        return await self.benchmarks.run(settings, self.runtime.config.topology)
+
+    async def tune_plan(self, request: TunePlanRequest) -> TunePlan:
+        """What a benchmark kept on this machine says about the settings now. Changes nothing."""
+        found = await asyncio.to_thread(
+            kept_result, self.runtime.advanced_settings.current, request.run_id
+        )
+        return propose(
+            found.result,
+            self.runtime.advanced_settings.current,
+            configured_pools(self.runtime.config),
+            here=found.here,
+            at=datetime.now(UTC),
+        )
+
+    async def tune_apply(self, request: TuneApplyRequest) -> TuneApplyResponse:
+        """Applies exactly the plan that was shown, or nothing."""
+        plan = await self.tune_plan(TunePlanRequest(run_id=request.run_id))
+        if plan.plan_id != request.plan_id:
+            raise TuningChanged(
+                "the settings or the result changed since this plan was made: look at a new one"
+            )
+        if plan.changes:
+            self.runtime.change_advanced_settings(plan.change())
+        return TuneApplyResponse(applied=plan.changes, advice=plan.advice)
 
     def optimise_plan(self) -> OptimisePlanResponse:
         """Which idle workloads could be stopped, and what that frees."""
@@ -774,7 +934,7 @@ class BallastService:
         # acquire would refuse in either case, so the plan must not claim it fits.
         blockers: list[str] = []
         if psi.thrashing:
-            blockers.append(f"thrash guard would refuse admission: {psi.reason}")
+            blockers.append(f"the memory guard would refuse admission: {psi.reason}")
         if observation_error is not None:
             blockers.append(f"fresh observation failed: {observation_error}")
         reusable = (
@@ -901,6 +1061,8 @@ class BallastService:
         ttl_s: TimerChoice = None,
         idle_ttl_s: TimerChoice = None,
         approved_victims: Iterable[str] | None = None,
+        wait_s: float | None = None,
+        estimate_s: float | None = None,
     ) -> AcquireResponse:
         result = await self.runtime.orchestrator.acquire(
             workload,
@@ -908,6 +1070,8 @@ class BallastService:
             ttl_s=ttl_s,
             idle_ttl_s=idle_ttl_s,
             approved_victims=approved_victims,
+            wait_s=wait_s,
+            estimate_s=estimate_s,
         )
         return AcquireResponse(
             workload_id=result.workload_id,
@@ -964,6 +1128,8 @@ class BallastService:
             pid_start=request.pid_start,
             wait_s=request.wait_s,
             identity=request.identity,
+            queue_priority=request.queue_priority or 0,
+            estimate_s=request.estimate_s,
         )
         rid = result.reservation.reservation_id
         return ReserveResponse(

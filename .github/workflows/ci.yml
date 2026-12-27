@@ -50,10 +50,13 @@ jobs:
 
       - name: Check that the web GUI is packaged
         run: |
-          for name in index.html app.js dom.js charts.js tuning.js advanced.js live.js recorder.js visual.js detail.js environments.js style.css advanced.css guard-panels.css status-green.png status-amber.png status-red.png; do
+          for name in index.html app.js dom.js charts.js tuning.js visual.js detail.js environments.js start.js advanced.js live.js recorder.js style.css setup.css guard-panels.css status-green.png status-amber.png status-red.png; do
             python3 -m zipfile -l dist/*.whl | grep -F "ballastd/web/$name"
             tar -tzf dist/*.tar.gz | grep -F "src/ballastd/web/$name"
           done
+
+      - name: Desktop part, installed as a person would
+        run: uv run python scripts/desktop_smoke.py --wheel dist/*.whl
 
       - name: OSS hygiene check
         run: uv run python scripts/check_hygiene.py
@@ -89,6 +92,10 @@ jobs:
         if: success() || failure()
         run: /bin/bash scripts/mac_smoke.sh --python "$(uv python find)"
 
+      - name: Desktop part and first run, installed as a person would
+        if: success() || failure()
+        run: uv run python scripts/desktop_smoke.py --first-run
+
   windows:
     name: Windows (Python ${{ matrix.python-version }})
     runs-on: windows-latest
@@ -115,6 +122,32 @@ jobs:
           uv run pytest -q tests/test_ctrl_break.py tests/test_commit_limit.py
           tests/test_advanced_settings.py tests/test_windows_gpu.py
           tests/test_windows_gpu_driver.py tests/test_windows_process.py
+          tests/test_bench.py
+          tests/test_queuepolicy.py tests/test_queue_order.py
+          tests/test_queue_surfaces.py tests/test_queue_e2e.py
+          tests/test_tray_shortcut.py tests/test_tray_first_run.py
+          tests/test_tray_autostart.py tests/test_settings_parity.py
+          tests/test_winloop.py
+
+      - name: Desktop part and first run, installed as a person would
+        if: success() || failure()
+        run: uv run python scripts/desktop_smoke.py --first-run
+
+      - name: End-to-end tests with a real daemon
+        if: success() || failure()
+        run: uv run pytest -q --durations=10 tests/test_e2e_cross_platform.py
+
+  linux-process-tree:
+    name: Linux process tree (cgroup v2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Release a lease of a real daemon in a container with a writable cgroup
+        run: python3 scripts/run_e2e_suite.py --mode cgroup
 
   formal:
     name: TLA+ Model Check (TLC)
@@ -130,14 +163,23 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Cache tla2tools.jar
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/tla2tools.jar
+          key: tla2tools-v1.7.4-936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+
       - name: Verify formal/BallastdLedger.tla with TLC
         shell: bash
         run: |
           set -euo pipefail
           scratch=$(mktemp -d)
           trap 'rm -rf "$scratch"' EXIT
-          jar="$scratch/tla2tools.jar"
-          curl -fLsS https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$jar"
+          mkdir -p .cache
+          jar="$PWD/.cache/tla2tools.jar"
+          if [ ! -f "$jar" ]; then
+            curl -fLsS https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$jar"
+          fi
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
           cd formal
           check_ledger() {

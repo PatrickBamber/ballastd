@@ -128,11 +128,14 @@ curl -s -X POST http://127.0.0.1:7433/ownership \
 
 On Windows, VRAM allocations also consume system commit space (RAM + page files). When
 `commit_guard` is enabled, `ballastd` refuses admissions that would leave less than
-`commit_floor_bytes` of commit headroom across all pools. On Linux and macOS these settings
-are stored and validated normally but have no effect at admission time.
+`commit_floor_bytes` of commit headroom across all pools. On Linux and macOS these two settings
+are stored and validated normally but have no effect at admission time. `[advanced]` also holds the
+order of waiting work, which counts on every system: see [QUEUE.md](../QUEUE.md).
 
-> **Surface note:** `[advanced]` is currently exposed on CLI, `ballastd.toml`, HTTP API, and
-> MCP. It does not yet have a Web UI panel.
+### Via Web UI
+
+Open **Settings** (the gear) and go to **Advanced**. The bar shows how full the commit limit is.
+Change the switch or the size in GiB and click **Save**.
 
 ### Via CLI
 
@@ -144,8 +147,18 @@ ballast advanced reset commit_guard
 ballast advanced reset --all
 ```
 
-`ballast advanced set` accepts `on`/`off`/`true`/`false` for `commit_guard`, and either raw
-integer bytes or IEC quantities (`2GiB`, `512MiB`) for `commit_floor_bytes`.
+`ballast advanced set` accepts `on`/`off`/`true`/`false` for a switch, raw integer bytes or IEC
+quantities (`2GiB`, `512MiB`) for a size, and a number for the rest.
+
+On a Mac, for example:
+
+```sh
+ballast advanced set macos_segments_percent=50 macos_vm_free_bytes=16GiB
+ballast advanced set heavy_watch=on                        # only shows other heavy programs
+ballast advanced set heavy_enforce=on heavy_max_processes=16   # also refuses new work
+ballast advanced set macos_refuse_at_warning=off           # refuse at 'critical' only
+ballast advanced set telemetry_log=off                     # no crash log
+```
 
 ### Via `ballastd.toml`
 
@@ -171,10 +184,29 @@ curl -s -X POST http://127.0.0.1:7433/settings/advanced \
 
 ---
 
-## 4. Tune bcoord settings (`~/.config/bcoord/config.toml`)
+## 4. Measure this machine, then tune from it
 
-`bcoord` does not run a daemon or an MCP server; its settings live in one small TOML file
-and can be edited safely from the CLI while preserving comments:
+`ballast bench` times the memory probes and a private daemon with the `fake` driver. It starts
+no workload and stops none. `ballast tune` proposes settings that follow from the result, and
+changes nothing unless `--apply` is there:
+
+```sh
+ballast bench                  # add --json for scripts
+ballast tune                   # only shows what it would change, and why
+ballast tune --apply           # asks the daemon to change those settings
+ballast advanced reset --all   # back to ballastd.toml or the defaults
+```
+
+Raw data goes to the data folder of the user. To choose another one, outside every checkout of
+`ballastd`: `ballast advanced set bench_output_dir=/path/to/results`. Over MCP: `run_benchmark`,
+`plan_tuning`, `apply_tuning`.
+
+---
+
+## 5. Tune bcoord settings (`~/.config/bcoord/config.toml`)
+
+`bcoord` does not run a daemon, and `bcoord mcp` changes no settings; they live in one small TOML
+file and can be edited safely from the CLI while preserving comments:
 
 ```sh
 bcoord config get

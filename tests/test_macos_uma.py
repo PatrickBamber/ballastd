@@ -26,14 +26,17 @@ from tests.fake_mac import AVAILABLE_PAGES, GIB, MAC_BOOT, PAGE, VM_STAT, FakeMa
 
 
 def test_parse_vm_stat_counts_only_obtainable_pages() -> None:
-    assert parse_vm_stat(VM_STAT) == VmStat(page_size=PAGE, available_pages=AVAILABLE_PAGES)
+    assert parse_vm_stat(VM_STAT) == VmStat(PAGE, AVAILABLE_PAGES, 90000)
 
 
-def vm_stat(*, free: int, inactive: int, speculative: int, purgeable: int) -> str:
+def vm_stat(
+    *, free: int, inactive: int, speculative: int, purgeable: int, file_backed: int = 10**9
+) -> str:
     return (
         "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
         f"Pages free: {free}.\nPages inactive: {inactive}.\n"
         f"Pages speculative: {speculative}.\nPages purgeable: {purgeable}.\n"
+        f"File-backed pages: {file_backed}.\nPages occupied by compressor: 0.\n"
     )
 
 
@@ -41,8 +44,27 @@ def test_purgeable_pages_on_the_inactive_list_are_counted_once() -> None:
     """2 GiB free, 6 GiB inactive of which 4 GiB are purgeable: 8 GiB, not 12."""
     gib = GIB // PAGE
     text = vm_stat(free=2 * gib, inactive=6 * gib, speculative=0, purgeable=4 * gib)
-    got = available_bytes(parse_vm_stat(text), page_size=PAGE, total=32 * GIB)
+    got = available_bytes(parse_vm_stat(text), page_size=PAGE, total=32 * GIB, percent=100)
     assert got == 8 * GIB
+
+
+def test_anonymous_inactive_pages_are_not_counted_as_obtainable() -> None:
+    text = vm_stat(free=100, inactive=1000, speculative=10, purgeable=20, file_backed=200)
+    assert parse_vm_stat(text).available_pages == 320
+
+
+@pytest.mark.parametrize("percent", [100, 10, 0])
+def test_the_lowest_of_the_three_estimates_wins(percent: int) -> None:
+    """Figures of a 16 GiB Mac; the percentage of the kernel is only a bound."""
+    text = vm_stat(free=5385, inactive=364870, speculative=3911, purgeable=5319, file_backed=372031)
+    got = available_bytes(parse_vm_stat(text), page_size=PAGE, total=16 * GIB, percent=percent)
+    assert got == min(374166 * PAGE, 16 * GIB * percent // 100)
+
+
+@pytest.mark.parametrize("percent", [-1, 101])
+def test_available_refuses_an_impossible_percentage(percent: int) -> None:
+    with pytest.raises(ProbeError):
+        available_bytes(VmStat(PAGE, 1), page_size=PAGE, total=GIB, percent=percent)
 
 
 @given(
@@ -63,16 +85,25 @@ def test_available_never_exceeds_the_distinct_pages(
         purgeable=overlap + purgeable_active,
     )
     distinct = free + speculative + inactive + purgeable_active
-    assert free + speculative + inactive <= parse_vm_stat(text).available_pages <= distinct
+    found = parse_vm_stat(text).available_pages
+    assert free + speculative + inactive <= found <= distinct
 
 
 def test_parse_vm_stat_without_page_size_in_header() -> None:
     text = VM_STAT.replace("(page size of 16384 bytes)", "")
-    assert parse_vm_stat(text) == VmStat(None, AVAILABLE_PAGES)
+    assert parse_vm_stat(text) == VmStat(None, AVAILABLE_PAGES, 90000)
 
 
 @pytest.mark.parametrize(
-    "row", ["Pages free:", "Pages inactive:", "Pages speculative:", "Pages purgeable:"]
+    "row",
+    [
+        "Pages free:",
+        "Pages inactive:",
+        "Pages speculative:",
+        "Pages purgeable:",
+        "File-backed pages:",
+        "Pages occupied by compressor:",
+    ],
 )
 def test_parse_vm_stat_requires_every_counter_exactly_once(row: str) -> None:
     kept = [line for line in VM_STAT.splitlines() if not line.startswith(row)]
@@ -95,7 +126,7 @@ def test_parse_vm_stat_rejects_empty_output() -> None:
 
 @given(pages=st.integers(0, 2**40), total=st.integers(1, 2**45))
 def test_available_is_clamped_to_total(pages: int, total: int) -> None:
-    got = available_bytes(VmStat(PAGE, pages), page_size=PAGE, total=total)
+    got = available_bytes(VmStat(PAGE, pages), page_size=PAGE, total=total, percent=100)
     assert got == min(total, pages * PAGE)
     assert 0 <= got <= total
 
@@ -103,7 +134,7 @@ def test_available_is_clamped_to_total(pages: int, total: int) -> None:
 @pytest.mark.parametrize(("page_size", "total"), [(0, GIB), (-1, GIB), (PAGE, 0), (4096, GIB)])
 def test_available_refuses_inconsistent_geometry(page_size: int, total: int) -> None:
     with pytest.raises(ProbeError):
-        available_bytes(VmStat(PAGE, 1), page_size=page_size, total=total)
+        available_bytes(VmStat(PAGE, 1), page_size=page_size, total=total, percent=100)
 
 
 def test_probe_reads_total_and_available() -> None:
@@ -117,9 +148,38 @@ def test_probe_reads_total_and_available() -> None:
         ["/usr/sbin/sysctl", "-n", "hw.memsize"],
         ["/usr/sbin/sysctl", "-n", "vm.pagesize"],
         ["/usr/bin/vm_stat"],
+        ["/usr/sbin/sysctl", "-n", "kern.memorystatus_level"],
         ["/usr/sbin/sysctl", "-n", "vm.swapusage"],
         ["/usr/bin/vm_stat"],
+        ["/usr/sbin/sysctl", "-n", "kern.memorystatus_level"],
         ["/usr/sbin/sysctl", "-n", "vm.swapusage"],
+    ]
+
+
+@pytest.mark.parametrize("value", [None, "", "-1", "101", "much"])
+def test_probe_fails_closed_without_the_percentage_of_the_kernel(value: str | None) -> None:
+    mac = FakeMac()
+    del mac.sysctl["kern.memorystatus_level"]
+    if value is not None:
+        mac.sysctl["kern.memorystatus_level"] = value
+    with pytest.raises(ProbeError):
+        mac.memory().read_meminfo()
+
+
+def test_unreadable_swap_is_absent_and_warned_about_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mac = FakeMac()
+    probe = mac.memory()
+    assert not probe.read_meminfo().swap_on_demand
+    probe.read_meminfo()
+    mac.sysctl["vm.swapusage"] = "total = 1.00M  used = 0.00M  free = 1.00M"
+    assert probe.read_meminfo().swap_on_demand
+    probe.read_meminfo()
+    said = [r.message for r in caplog.records if r.name == "ballastd.probes.macos_uma"]
+    assert said == [
+        "swap cannot be read; it is left out of the memory figures",
+        "swap can be read again",
     ]
 
 
@@ -188,7 +248,8 @@ def test_apple_silicon_is_one_unified_pool_with_its_gpu(tmp_path: Path) -> None:
     assert "template for a Linux host" not in text
     config = load_config(path)
     assert config.daemon.driver == "process"
-    assert config.topology.pools[0].floor_bytes > 0
+    assert config.topology.pools[0].floor_bytes == 2 * GIB
+    assert "ballast advanced show" in text
 
 
 def test_intel_mac_has_no_shared_gpu() -> None:

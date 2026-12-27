@@ -49,6 +49,15 @@ jobs:
         working-directory: packages/coord
         run: uv run --no-project --python .venv pytest -q
 
+      - name: Test with a real ballastd next to it
+        if: success() || failure()
+        working-directory: packages/coord
+        env:
+          BCOORD_E2E_NEEDS_BALLASTD: "1"
+        run: |
+          uv pip install -e ../..
+          uv run --no-project --python .venv pytest -q tests/test_e2e_cross_platform.py -k ballastd_integration
+
       - name: Run it from the wheel, also with a real ballastd
         if: (success() || failure()) && runner.os != 'Windows'
         run: /bin/bash packages/coord/scripts/smoke.sh

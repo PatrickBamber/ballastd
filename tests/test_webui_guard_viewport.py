@@ -33,7 +33,7 @@ MUTATE = "test-mutate-token-0000000000"
 CREDIT = "Built by Patrick Bamber"
 GIB = 2**30
 FLOOR = "commit_floor_bytes"
-FLOOR_INPUT = f"#advanced-{FLOOR}"
+FLOOR_INPUT = f"#adv-{FLOOR}"
 SECTIONS = ("live-section", "recorder-section", "advanced-settings")
 HOSTILE_USER = "somebodyprivate"
 HOSTILE = (
@@ -144,12 +144,12 @@ MEASURE = """
     endmark: boxOf("#recorder .rec-stopped text"),
     endword: document.querySelector("#recorder .rec-stopped text")?.textContent ?? null,
     events: text("#recorder section[data-key=events]"),
-    inputs: [...document.querySelectorAll("#advanced-form input")].filter(visible).map((each) => {
+    inputs: [...document.querySelectorAll("#advanced-settings input")]
+      .filter(visible).map((each) => {
       const box = each.getBoundingClientRect();
       return { id: each.id || each.getAttribute("aria-label"), left: box.left, right: box.right };
     }),
     coarse: matchMedia("(pointer: coarse)").matches,
-    credit: document.body.innerText.split("Built by Patrick Bamber").length - 1,
   };
 }
 """
@@ -337,8 +337,15 @@ def open_page(
 
 
 def open_advanced(page: Any) -> None:
-    page.evaluate("() => { document.getElementById('advanced-details').open = true; }")
+    """The form is in the Settings dialog."""
+    if not page.locator("#about[open]").count():
+        page.locator("#about-open").click()
     page.locator(FLOOR_INPUT).wait_for()
+
+
+def close_settings(page: Any) -> None:
+    page.locator("#about-close").click()
+    page.locator("#about[open]").wait_for(state="detached")
 
 
 def open_details(page: Any) -> None:
@@ -380,6 +387,7 @@ class Measured:
     errors: list[str] = field(default_factory=list)
     seen_errors: list[str] = field(default_factory=list)
     about_credit: int = -1
+    page_credit: int = -1
 
     def read(self, key: str) -> Any:
         assert key in self.found, f"{self.case}: not measured: {self.broken}"
@@ -404,25 +412,24 @@ def measured(
     api: Any = pytest.importorskip("playwright.sync_api")
     context, page = open_page(browsers(engine), daemon, result.errors, **options)
     try:
-        for selector in ("#live .live-level", "#recorder .rec-svg", "#advanced-details"):
+        for selector in ("#live .live-level", "#recorder .rec-svg"):
             try:
                 page.locator(selector).wait_for(timeout=30000)
             except api.Error:
                 result.broken.append(f"{selector} did not appear")
+        show_earlier_events(page)
+        result.page_credit = page.locator("body").inner_text().count(CREDIT)
         try:
             open_advanced(page)
         except api.Error:
             result.broken.append("the advanced form did not open")
-        show_earlier_events(page)
         open_details(page)
         page.wait_for_timeout(200)
         result.found = page.evaluate(MEASURE, {"width": width, "sections": list(SECTIONS)})
-        page.locator("#about-open").click()
         page.locator("#about[open] #about-facts > *").first.wait_for()
         result.about_credit = page.locator("#about").inner_text().count(CREDIT)
         result.seen_errors = list(result.errors)
-        page.locator("#about-close").click()
-        page.locator("#about[open]").wait_for(state="detached")
+        close_settings(page)
         shoot(page, result.case)
         yield result
     finally:
@@ -472,7 +479,7 @@ def test_the_recorder_lists_the_refusal_and_the_throttle(
 
 def test_the_advanced_inputs_are_inside_the_screen(measured: Measured) -> None:
     inputs = measured.read("inputs")
-    assert any(each["id"] == f"advanced-{FLOOR}" for each in inputs), measured.broken
+    assert any(each["id"] == f"adv-{FLOOR}" for each in inputs), measured.broken
     out = [each for each in inputs if each["left"] < -0.5 or each["right"] > measured.width + 0.5]
     assert out == []
 
@@ -495,7 +502,7 @@ def test_fields_do_not_make_the_page_zoom(measured: Measured) -> None:
 
 
 def test_the_credit_shows_only_in_settings_about(measured: Measured) -> None:
-    assert measured.read("credit") == 0
+    assert measured.page_credit == 0
     assert measured.about_credit == 1
 
 
@@ -547,13 +554,13 @@ def saved_in_the_file(state: Path) -> list[Any]:
 
 def test_a_setting_saved_in_the_form_is_seen_everywhere(desk: Desk, daemon: Daemon) -> None:
     page = desk.page
-    save = page.locator("#advanced-form [data-key=save]")
+    save = page.locator("#advanced-settings [data-key=save]")
     wanted = 5 * GIB // 2
     try:
         open_advanced(page)
         page.locator(FLOOR_INPUT).fill("2.5")
         save.click()
-        page.locator(f"#advanced-form [data-reset={FLOOR}]").wait_for()
+        page.locator(f"#advanced-settings [data-reset={FLOOR}]").wait_for()
         assert daemon.floor() == wanted
         shown = subprocess.run(
             [
@@ -572,14 +579,14 @@ def test_a_setting_saved_in_the_form_is_seen_everywhere(desk: Desk, daemon: Daem
         assert saved_in_the_file(daemon.state) == [wanted]
 
         page.locator(FLOOR_INPUT).fill("2000")
-        problem = page.locator(f"#advanced-{FLOOR}-help")
+        problem = page.locator(f"#adv-{FLOOR}-help")
         assert "from 0 to 1024 GiB" in problem.inner_text()
         assert save.is_disabled()
         assert daemon.floor() == wanted
-        page.locator("#advanced-form [data-undo]").click()
+        page.locator("#advanced-settings [data-undo]").click()
         input_shows(page, "2.5")
 
-        page.locator(f"#advanced-form [data-reset={FLOOR}]").click()
+        page.locator(f"#advanced-settings [data-reset={FLOOR}]").click()
         input_shows(page, "1")
         assert daemon.floor() == GIB
         assert saved_in_the_file(daemon.state) == []
@@ -593,11 +600,10 @@ def test_a_change_through_the_api_shows_when_the_form_opens_again(
     page = desk.page
     try:
         open_advanced(page)
-        page.evaluate("() => { document.getElementById('advanced-details').open = false; }")
-        page.wait_for_timeout(100)
+        close_settings(page)
         status, found = daemon.call("POST", "/settings/advanced", body={FLOOR: 3 * GIB})
         assert status == 200, found
-        page.locator("#advanced-details summary").click()
+        open_advanced(page)
         input_shows(page, "3")
     finally:
         daemon.reset_floor()
@@ -693,10 +699,11 @@ def test_a_read_token_sees_everything_and_changes_nothing(
         page.locator("#live .live-level").wait_for()
         page.locator("#recorder .rec-svg").wait_for()
         open_advanced(page)
-        controls = page.locator("#advanced-form input, #advanced-form button")
+        controls = page.locator("#advanced-settings input, #advanced-settings button")
         assert controls.count() > 2
         enabled = page.evaluate(
-            "() => [...document.querySelectorAll('#advanced-form input, #advanced-form button')]"
+            "() => [...document.querySelectorAll("
+            "'#advanced-settings input, #advanced-settings button')]"
             ".filter((each) => !each.disabled).map((each) => each.id || each.textContent)"
         )
         assert enabled == []

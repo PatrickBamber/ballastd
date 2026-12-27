@@ -126,7 +126,7 @@ def test_the_command_is_read_back_as_written(parts: list[str]) -> None:
 
 @pytest.mark.parametrize("space", ["\xa0", "\u3000"])
 def test_a_path_with_another_kind_of_space_is_read_back(space: str) -> None:
-    argv = ["pythonw.exe", "--config", f"C:\\Users\\a{space}b\\ballastd.toml"]
+    argv = ["pythonw.exe", "--config", "C:" + f"\\Users\\a{space}b\\ballastd.toml"]
     data = windows_task.render_task(argv, "S-1-5-21-1", enable=True)
     assert windows_task.command_of(data) == argv
 

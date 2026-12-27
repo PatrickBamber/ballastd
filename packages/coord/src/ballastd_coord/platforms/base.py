@@ -22,10 +22,12 @@ _TIMEOUT_S: Final = 10.0
 
 @dataclass(frozen=True, slots=True)
 class Memory:
-    """What is available, in bytes, if it is known, and why nothing may start now, if so."""
+    """What is available, in bytes, if it is known. A ``problem`` holds back every job that asks
+    for memory, also when ballastd has room. A ``notice`` says what could not be checked."""
 
     available: int | None = None
     problem: str | None = None
+    notice: str | None = None
 
 
 class Limiter(Protocol):
@@ -63,8 +65,9 @@ class Backend(Protocol):
     def memory(self) -> Memory: ...
 
 
-def output(argv: Sequence[str]) -> str | None:
-    """What a program of the system prints in the plain ``C`` locale, or ``None`` if it fails."""
+def output(argv: Sequence[str], timeout_s: float = _TIMEOUT_S) -> str | None:
+    """What a program of the system prints in the plain ``C`` locale, or ``None`` if it fails or
+    takes longer than ``timeout_s``."""
     try:
         done = subprocess.run(  # noqa: S603
             argv,
@@ -72,7 +75,7 @@ def output(argv: Sequence[str]) -> str | None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=_TIMEOUT_S,
+            timeout=timeout_s,
             check=False,
         )
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):

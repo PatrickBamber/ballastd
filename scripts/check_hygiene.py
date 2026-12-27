@@ -7,6 +7,7 @@ Stdlib only. Exits 0 if clean, 1 if any finding is detected, 2 on usage/git erro
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import ipaddress
 import re
@@ -15,6 +16,7 @@ import subprocess
 import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 _SALT = "ballastd-hygiene-v1:"
@@ -39,7 +41,10 @@ _DISALLOWED_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.IPv4Network((0xA9FE0000, 16)),  # RFC 3927 link-local
 )
 
-_IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
+_IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.\d)")
+_IPV6_RE = re.compile(
+    r"(?i)(?<!\w)f(?:[cd][0-9a-f]{2}|e[89ab][0-9a-f])(?::[0-9a-f]{0,4}){2,8}(?!\w)"
+)
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 # Patterns are assembled from segments so this script does not match its own source.
@@ -48,11 +53,15 @@ _PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("personal_home_path", re.compile(r"(?<![A-Za-z0-9_])/" + r"Users" + r"/[A-Za-z0-9._-]+")),
     (
         "windows_user_path",
-        re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:" + r"[\\/]Users[\\/]" + r"[^\s\"'`]+"),
+        re.compile(
+            r"(?i)(?<!\w)(?:[a-z]:|/mnt/[a-z]|(?<!:)[\\/]{2,}[^\\/\s]+(?:[\\/]+[^\\/\s]+)+)"
+            r"[\\/]+(?:Users|Documents and Settings)[\\/]+[^\s\\/\"'<>|:*?{}$%`]"
+        ),
     ),
 )
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("gitlab_token", re.compile(r"\bgl" + r"pat-[\w-]{20,}")),
     (
         "private_key_block",
         re.compile(
@@ -90,7 +99,13 @@ class Finding:
 def hash_term(text: str) -> str:
     """Return the salted SHA-256 digest of normalized lowercase alphanumeric text."""
     normalized = "".join(_WORD_RE.findall(text.lower()))
-    return hashlib.sha256((_SALT + normalized).encode("utf-8")).hexdigest()
+    return _digest(normalized)
+
+
+@lru_cache(maxsize=2**18)
+def _digest(candidate: str) -> str:
+    """Source text repeats its words, so most of them are hashed once."""
+    return hashlib.sha256((_SALT + candidate).encode("utf-8")).hexdigest()
 
 
 def _check_blocked_terms(
@@ -108,8 +123,7 @@ def _check_blocked_terms(
     for width in (1, 2, 3):
         for idx in range(len(words) - width + 1):
             candidate = "".join(words[idx : idx + width])
-            digest = hashlib.sha256((_SALT + candidate).encode("utf-8")).hexdigest()
-            if digest in blocked_hashes:
+            if _digest(candidate) in blocked_hashes:
                 return [Finding(path, lineno, "blocked_org_name", "matched confidential org term")]
     for word in words:
         wlen = len(word)
@@ -117,10 +131,7 @@ def _check_blocked_terms(
             if wlen <= length:
                 continue
             for idx in range(wlen - length + 1):
-                digest = hashlib.sha256(
-                    (_SALT + word[idx : idx + length]).encode("utf-8")
-                ).hexdigest()
-                if digest in blocked_hashes:
+                if _digest(word[idx : idx + length]) in blocked_hashes:
                     return [
                         Finding(path, lineno, "blocked_org_name", "matched confidential org term")
                     ]
@@ -148,6 +159,53 @@ def _check_ipv4(line: str, path: str, lineno: int) -> list[Finding]:
     return findings
 
 
+def _ip_findings(line: str, path: str, lineno: int) -> list[Finding]:
+    findings = _check_ipv4(line, path, lineno)
+    for match in _IPV6_RE.finditer(line):
+        try:
+            candidate = match[0]
+            if not candidate.endswith("::"):
+                candidate = candidate.removesuffix(":")
+            address = ipaddress.IPv6Address(candidate)
+        except ValueError:
+            continue
+        if address.is_link_local or address.packed[0] in (252, 253):
+            findings.append(Finding(path, lineno, "private_ipv6", "local IPv6 address"))
+    return findings
+
+
+def _literal_value(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _literal_value(node.left)
+        right = _literal_value(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _literal_ips(text: str, path: str) -> list[Finding]:
+    """Python folds implicit concatenations while parsing. Never execute source."""
+    if not ("'" in text or '"' in text) or not ("." in text or ":" in text):
+        return []
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+    findings = []
+    pending: list[ast.AST] = [tree]
+    while pending:
+        node: ast.AST = pending.pop()
+        if isinstance(node, (ast.BinOp, ast.Constant)):
+            value = _literal_value(node)
+            if value is not None:
+                findings.extend(_ip_findings(value, path, node.lineno))
+                continue
+        pending.extend(ast.iter_child_nodes(node))
+    return findings
+
+
 def scan_text(
     text: str,
     path: str = "<memory>",
@@ -161,12 +219,13 @@ def scan_text(
         for rule, pattern in _PATH_PATTERNS:
             if pattern.search(line):
                 findings.append(Finding(path, lineno, rule, "disallowed local user path"))
-        findings.extend(_check_ipv4(line, path, lineno))
+        findings.extend(_ip_findings(line, path, lineno))
         for rule, pattern in _SECRET_PATTERNS:
             if pattern.search(line):
                 findings.append(Finding(path, lineno, rule, "potential secret or credential"))
         findings.extend(_check_blocked_terms(line, path, lineno, blocked_hashes, substring_lengths))
-    return findings
+    findings.extend(_literal_ips(text, path))
+    return list(dict.fromkeys(findings))
 
 
 def _is_binary(raw: bytes) -> bool:
@@ -193,24 +252,60 @@ def scan_paths(
     return findings
 
 
-def git_tracked_files(repo_root: Path) -> list[Path]:
-    """Return all git-tracked files under ``repo_root``."""
+def _git(repo_root: Path, *args: str) -> str:
     git = shutil.which("git")
     if git is None:
         raise RuntimeError("git executable not found on PATH")
     proc = subprocess.run(  # noqa: S603 - fixed git invocation without shell
-        [git, "ls-files", "-z"],
+        [git, *args],
         cwd=repo_root,
         check=True,
         capture_output=True,
     )
-    entries = [p for p in proc.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p]
+    return proc.stdout.decode("utf-8", errors="surrogateescape")
+
+
+def git_tracked_files(repo_root: Path) -> list[Path]:
+    entries = [p for p in _git(repo_root, "ls-files", "-z").split("\0") if p]
     return [repo_root / entry for entry in entries]
 
 
 def scan_repo(repo_root: Path) -> list[Finding]:
     """Scan all git-tracked files in ``repo_root``."""
     return scan_paths(git_tracked_files(repo_root), root=repo_root)
+
+
+_APACHE_2 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+_NOREPLY = re.compile(
+    r"(?:noreply@github\.com|(?:[0-9]+\+)?[a-z0-9-]+(?:\[bot\])?@users\.noreply\.github\.com)",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def check_licences(root: Path, tracked: list[Path]) -> list[Finding]:
+    findings = []
+    for name in ("LICENSE", "NOTICE"):
+        path = root / name
+        data = b""
+        if path in tracked and path.is_file() and not path.is_symlink():
+            data = path.read_bytes().replace(b"\r\n", b"\n")
+        if name == "LICENSE" and hashlib.sha256(data).hexdigest() != _APACHE_2:
+            findings.append(Finding(name, 1, "apache_license", "expected Apache-2.0 text"))
+        if name == "NOTICE" and not data.strip():
+            findings.append(Finding(name, 1, "notice", "missing or empty NOTICE"))
+    return findings
+
+
+def check_commits(root: Path, base: str | None) -> list[Finding]:
+    revision = f"{base}..HEAD" if base else "HEAD"
+    history = _git(root, "log", "--format=%H%x00%ae%x00%ce", "--end-of-options", revision, "--")
+    findings = []
+    for row in history.splitlines():
+        commit, author, committer = row.split("\0")
+        for role, email in (("author", author), ("committer", committer)):
+            if not _NOREPLY.fullmatch(email):
+                findings.append(Finding(commit, 1, f"{role}_email", "expected GitHub noreply"))
+    return findings
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -223,8 +318,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         help="Optional explicit file paths to scan (defaults to git-tracked files).",
     )
+    parser.add_argument("--base", help="Check base..HEAD identities (default: all history)")
+    parser.add_argument("--root", type=Path, help="Git checkout to inspect")
     args = parser.parse_args(argv)
-    repo_root = Path(__file__).resolve().parent.parent
+    if args.paths and args.base:
+        parser.error("--base requires a repository scan")
+    repo_root = args.root.resolve() if args.root else Path(__file__).resolve().parent.parent
     try:
         if args.paths:
             findings = scan_paths(args.paths)
@@ -232,6 +331,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             tracked = git_tracked_files(repo_root)
             findings = scan_paths(tracked, root=repo_root)
+            findings.extend(check_licences(repo_root, tracked))
+            findings.extend(check_commits(repo_root, args.base))
             count = len(tracked)
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"hygiene check error: {exc}", file=sys.stderr)

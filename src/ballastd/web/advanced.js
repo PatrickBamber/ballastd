@@ -1,339 +1,263 @@
-import { h, patch } from "./dom.js";
-import { position, valueAt } from "./tuning.js";
+import { gib, h, patch } from "./dom.js";
 
-const KIB = 1024;
-const SIZES = [
-  ["TiB", KIB ** 4],
-  ["GiB", KIB ** 3],
-  ["MiB", KIB ** 2],
-  ["KiB", KIB],
-];
-const GROUPS = [
-  ["commit_", "Commit limit (Windows)"],
-  ["macos_", "macOS memory"],
-  ["psi_", "Memory pressure (Linux)"],
-  ["guard_", "Memory guard"],
-  ["heavy_", "Heavy programs"],
-  ["telemetry_", "Crash log"],
-  ["", "Other"],
-];
+const MIB = 2 ** 20;
+const GIB = 2 ** 30;
 const SOURCES = { saved: "Changed", config: "From ballastd.toml", default: "Default" };
-const UNITS = { percent: "%", seconds: "s", count: "", bytes: "GiB" };
-const WORDS = { percent: " percent", seconds: " seconds", count: "", bytes: " GiB" };
-const UP_FRONT = 6;
+const UNITS = { percent: "%", seconds: "s", count: "" };
 
-const whole = (unit) => unit === "count" || unit === "bytes";
-const inBytes = ({ unit }) => unit === "bytes";
-const trimmed = (value, digits) => String(Number(value.toFixed(digits)));
+const GROUPS = [
+  ["macos_", "Memory guard (macOS)"],
+  ["heavy_", "Other programs (macOS)"],
+  ["telemetry_", "Crash log"],
+  ["bench_", "Benchmark (ballast bench)"],
+  ["tune_", "Tuning (ballast tune)"],
+];
+const FOLDER = /^(~[\\/]|[A-Za-z]:[\\/]|\/(?!\/))/;
 
-export function sizeText(bytes) {
-  if (bytes === 0) return "0";
-  const [name, size] = SIZES.find(([, each]) => bytes >= each) ?? SIZES.at(-1);
-  return `${trimmed(bytes / size, 2)} ${name}`;
-}
+const isText = (unit) => unit === "choice" || unit === "folder";
+const isFolder = (text) =>
+  text === "" || ([...text].length <= 1024 && FOLDER.test(text) && !/(?! )[\p{C}\p{Z}]/u.test(text));
 
-export const typed = (setting, value) =>
-  String(inBytes(setting) ? value / KIB ** 3 : value);
+const scaleOf = ({ default: usual }) => (usual > 0 && usual < GIB ? MIB : GIB);
+const unitOf = (setting) =>
+  setting.unit === "bytes" ? (scaleOf(setting) === MIB ? "MiB" : "GiB") : UNITS[setting.unit];
+const textOf = (setting, value) => String(setting.unit === "bytes" ? value / scaleOf(setting) : value);
+
+const said = (setting, value) => {
+  const { unit } = setting;
+  if (unit === "switch") return value ? "on" : "off";
+  if (unit === "choice") return value;
+  if (unit === "folder") return value || "the default folder";
+  const shown = unit === "bytes" ? Number((value / scaleOf(setting)).toFixed(3)) : value;
+  return `${shown} ${unitOf(setting)}`.trim();
+};
 
 export function valueOf(setting, text) {
-  if (setting.unit === "switch") return text === true;
-  const number = String(text).trim() === "" ? Number.NaN : Number(text);
-  return inBytes(setting) ? Math.round(number * KIB ** 3) : number;
+  if (setting.unit === "switch" || isText(setting.unit)) return text;
+  if (String(text).trim() === "") return NaN;
+  return setting.unit === "bytes" ? Math.round(Number(text) * scaleOf(setting)) : Number(text);
 }
 
-export function wrongWith(setting, text) {
-  const { unit, minimum, maximum } = setting;
-  if (unit === "switch") return typeof text === "boolean" ? null : "Turn it on or off.";
+export function problemOf(setting, text) {
+  const { unit, minimum, maximum, choices } = setting;
+  if (unit === "switch") return null;
+  if (unit === "choice") return choices.includes(text) ? null : `Use one of ${choices.join(", ")}.`;
+  if (unit === "folder") {
+    return isFolder(text) ? null : "Use the full path of a folder on this machine, or nothing for the default.";
+  }
   const value = valueOf(setting, text);
-  const fine =
-    Number.isFinite(value) &&
-    value >= minimum &&
-    value <= maximum &&
-    (!whole(unit) || Number.isInteger(value));
-  if (fine) return null;
-  const range = `${typed(setting, minimum)} to ${typed(setting, maximum)}${WORDS[unit]}`;
-  return `Use a ${unit === "count" ? "whole number" : "number"} from ${range}.`;
+  const whole = unit === "count";
+  const right = value >= minimum && value <= maximum && (!whole || Number.isInteger(value));
+  if (right) return null;
+  const kind = whole ? "whole number" : "number";
+  return `Use a ${kind} from ${textOf(setting, minimum)} to ${said(setting, maximum)}.`;
 }
 
-export function said(setting, value) {
-  const { unit } = setting;
-  if (unit === "switch") return value ? "On" : "Off";
-  if (unit === "bytes") return sizeText(value);
-  if (unit === "percent") return `${value}%`;
-  return unit === "seconds" ? `${value} s` : String(value);
-}
-
-export function changesOf(settings, draft) {
+export function pending(settings, draft) {
   const changes = {};
   let wrong = false;
   for (const setting of settings) {
     const text = draft[setting.name];
     if (text === undefined) continue;
-    if (wrongWith(setting, text)) wrong = true;
-    else if (valueOf(setting, text) !== setting.value) {
-      changes[setting.name] = valueOf(setting, text);
-    }
+    if (problemOf(setting, text)) wrong = true;
+    else if (valueOf(setting, text) !== setting.value) changes[setting.name] = valueOf(setting, text);
   }
-  return { changes, wrong };
+  return { changes, wrong, any: wrong || Object.keys(changes).length > 0 };
 }
 
-export const draftWithout = (draft, names) =>
-  Object.fromEntries(Object.entries(draft).filter(([name]) => !names.includes(name)));
-
-export function grouped(settings) {
-  const groups = GROUPS.map(([prefix, title]) => ({ prefix, title, rows: [] }));
-  for (const setting of settings) {
-    groups.find(({ prefix }) => setting.name.startsWith(prefix)).rows.push(setting);
+function gauge(commit, known) {
+  if (!commit && !known) return null;
+  if (!commit) {
+    return h(
+      "p",
+      { class: "adv-note", "data-key": "gauge" },
+      "Only Windows has a commit limit. On this computer the two settings for it change nothing.",
+    );
   }
-  return groups.filter(({ rows }) => rows.length);
+  const { limit_bytes: limit, available_bytes: free, floor_bytes: floor, enforced } = commit;
+  const share = (bytes) => (limit ? Math.min(100, Math.max(0, (100 * bytes) / limit)) : 0);
+  const used = Math.max(0, limit - free);
+  return h(
+    "figure",
+    { class: "adv-gauge", "data-key": "gauge", "data-enforced": String(enforced) },
+    h(
+      "div",
+      { class: "adv-track", "aria-hidden": "true" },
+      h("i", { class: "adv-used", "data-fill": share(used) }),
+      h("i", { class: "adv-floor", "data-fill": enforced ? share(floor) : 0 }),
+    ),
+    h(
+      "figcaption",
+      null,
+      h("span", { class: "adv-key adv-key-used" }, `In use ${gib(used)}`),
+      h("span", { class: "adv-key" }, `Free ${gib(free)}`),
+      h("span", { class: "adv-key adv-key-floor" }, enforced ? `Kept free ${gib(floor)}` : "Limit not respected"),
+      h("span", { class: "soft" }, `Limit ${gib(limit)}`),
+    ),
+  );
 }
 
-const slides = ({ unit, minimum, maximum }) => unit === "percent" && maximum > minimum;
-
-function inputs(setting, text, wrong, locked) {
-  const { name, unit, minimum, maximum } = setting;
-  const common = {
-    id: `advanced-${name}`,
-    "data-advanced": name,
-    "aria-describedby": `advanced-${name}-help`,
-    disabled: locked,
-  };
-  if (unit === "switch") return h("input", { type: "checkbox", checked: text === true, ...common });
-  const number = h(
+function field(setting, shown, wrong, common) {
+  const { unit, minimum, maximum, choices } = setting;
+  if (unit === "switch") {
+    return h("input", { type: "checkbox", role: "switch", class: "adv-switch", checked: shown, ...common });
+  }
+  if (unit === "choice") {
+    const options = choices.map((each) =>
+      h("option", { value: each, "data-key": each, selected: each === shown }, each),
+    );
+    return h("select", common, options);
+  }
+  if (unit === "folder") {
+    return h("input", {
+      type: "text",
+      class: "adv-folder",
+      autocomplete: "off",
+      spellcheck: "false",
+      placeholder: "Default folder",
+      value: shown,
+      "aria-invalid": String(wrong),
+      ...common,
+    });
+  }
+  return h(
     "span",
     { class: "tune-number" },
     h("input", {
       type: "number",
-      inputmode: unit === "count" ? "numeric" : "decimal",
-      min: typed(setting, minimum),
-      max: typed(setting, maximum),
+      inputmode: "decimal",
+      min: textOf(setting, minimum),
+      max: textOf(setting, maximum),
       step: unit === "count" ? 1 : "any",
-      value: text,
-      "aria-invalid": String(wrong != null),
+      value: shown,
+      "aria-invalid": String(wrong),
       ...common,
     }),
-    h("span", { class: "soft", "aria-hidden": "true" }, UNITS[unit]),
-  );
-  if (!slides(setting)) return number;
-  return h(
-    "div",
-    { class: "tune-inputs" },
-    h("input", {
-      type: "range",
-      min: 0,
-      max: 200,
-      value: position(setting, wrong ? setting.value : Number(text)),
-      "data-slide": name,
-      "aria-label": `${setting.label}, slider`,
-      "aria-valuetext": wrong ? null : said(setting, Number(text)),
-      disabled: locked,
-    }),
-    number,
+    h("span", { class: "soft" }, unitOf(setting)),
   );
 }
 
-function row(setting, draft, locked) {
-  const { name, label, help, unit, minimum, maximum, source, fallback } = setting;
-  const text = draft ?? (unit === "switch" ? setting.value : typed(setting, setting.value));
-  const wrong = wrongWith(setting, text);
-  const dirty = draft !== undefined;
-  const range =
-    unit === "switch" ? "" : ` ${said(setting, minimum)} to ${said(setting, maximum)}.`;
+function row(setting, text, locked) {
+  const { name, label, help, unit, source, value, fallback } = setting;
+  const shown = text ?? (unit === "switch" ? value : textOf(setting, value));
+  const problem = problemOf(setting, shown);
+  const dirty = problem != null || valueOf(setting, shown) !== value;
+  const id = `adv-${name}`;
+  const common = { id, "data-adv": name, "aria-describedby": `${id}-help`, disabled: locked };
   return h(
     "div",
-    { class: "tune", "data-key": name, "data-wrong": String(wrong != null) },
+    { class: "tune adv-row", "data-key": name, "data-wrong": String(problem != null) },
     h(
       "div",
       { class: "tune-head" },
-      h("label", { for: `advanced-${name}` }, label),
-      h(
-        "span",
-        { class: "tag", "data-source": dirty ? "draft" : source },
-        dirty ? "Not saved" : SOURCES[source],
-      ),
+      h("label", { for: id }, label),
+      h("span", { class: "tag", "data-source": dirty ? "draft" : source }, dirty ? "Not saved" : SOURCES[source]),
     ),
-    inputs(setting, text, wrong, locked),
-    h(
-      "p",
-      {
-        id: `advanced-${name}-help`,
-        class: wrong ? "tune-problem" : "soft",
-        role: wrong ? "alert" : null,
-      },
-      wrong ?? `${help}${range}`,
-    ),
+    field(setting, shown, problem != null, common),
+    h("p", { id: `${id}-help`, class: problem ? "tune-problem" : "soft" }, problem ?? help),
     source === "saved"
       ? h(
           "button",
-          {
-            type: "button",
-            class: "quiet",
-            "data-key": "reset",
-            "data-reset": name,
-            disabled: locked,
-          },
+          { type: "button", class: "quiet", "data-key": "reset", "data-reset": name, disabled: locked },
           `Back to ${said(setting, fallback)}`,
         )
       : null,
   );
 }
 
-const plural = (count) => `${count} change${count === 1 ? "" : "s"}`;
-
-export function advancedFacts(settings) {
-  return settings.slice(0, UP_FRONT).map((setting) =>
-    h(
-      "div",
-      { class: "advanced-fact", "data-key": setting.name, "data-source": setting.source },
-      h("dt", null, setting.label),
-      h("dd", null, said(setting, setting.value), h("small", null, SOURCES[setting.source])),
-    ),
-  );
-}
-
-export function advancedView(found, draft, { locked, lockedText }) {
-  if (!found) return [h("p", { class: "soft", "data-key": "loading" }, "Loading\u2026")];
-  const { settings, problem } = found;
-  const { changes, wrong } = changesOf(settings, draft);
-  const count = Object.keys(changes).length;
-  return [
-    problem
-      ? h(
-          "p",
-          { class: "tune-problem", "data-key": "problem", role: "status" },
-          `At the start, ${problem}. Saving replaces them.`,
-        )
-      : null,
-    h(
-      "div",
-      { class: "tune-groups", "data-key": "groups" },
-      grouped(settings).map(({ title, rows }) =>
-        h(
-          "fieldset",
-          { "data-key": title },
-          h("legend", null, title),
-          rows.map((setting) => row(setting, draft[setting.name], locked)),
-        ),
-      ),
-    ),
-    h(
-      "div",
-      { class: "tune-actions", "data-key": "actions" },
-      h(
-        "button",
-        {
-          type: "submit",
-          class: "primary",
-          "data-key": "save",
-          disabled: locked || wrong || !count,
-        },
-        count ? `Save ${plural(count)}` : "Save",
-      ),
-      h(
-        "button",
-        {
-          type: "button",
-          "data-key": "undo",
-          "data-undo": "",
-          disabled: locked || !Object.keys(draft).length,
-        },
-        "Undo",
-      ),
-      h(
-        "button",
-        {
-          type: "button",
-          "data-key": "all",
-          "data-reset": "",
-          disabled: locked || !settings.some(({ source }) => source === "saved"),
-        },
-        "Reset all",
-      ),
-      h(
-        "p",
-        { class: "soft", "data-key": "note" },
-        locked
-          ? lockedText
-          : "Changes apply at once and stay after a restart. The same settings: ballast advanced, [advanced] in ballastd.toml, or MCP.",
-      ),
-    ),
-  ].filter(Boolean);
-}
-
-export function advancedPanel({ section, facts, details, changed, form, load, save }) {
+export function advancedPanel({ form, load, save }) {
   let found = null;
   let draft = {};
-  let asked = false;
-  let view = { locked: true, lockedText: "" };
+  let view = { locked: true, lockedText: "", commit: null, known: false };
 
-  const settingOf = (name) => found?.settings.find((each) => each.name === name);
+  const rows = (settings, key, locked) =>
+    h(
+      "div",
+      { class: "tune-groups", "data-key": key },
+      settings.map((each) => row(each, draft[each.name], locked)),
+    );
+
+  const groups = (settings, locked) => {
+    const rest = settings.filter(({ name }) => !GROUPS.some(([start]) => name.startsWith(start)));
+    const named = GROUPS.flatMap(([start, title]) => {
+      const own = settings.filter(({ name }) => name.startsWith(start));
+      if (!own.length) return [];
+      return [h("h4", { class: "adv-title", "data-key": `${start}title` }, title), rows(own, `${start}rows`, locked)];
+    });
+    return [rows(rest, "groups", locked), ...named];
+  };
 
   const draw = () => {
-    patch(facts, found ? advancedFacts(found.settings) : []);
-    const saved = found?.settings.filter(({ source }) => source === "saved").length ?? 0;
-    changed.hidden = !saved;
-    changed.textContent = `${saved} changed`;
-    patch(form, advancedView(found, draft, view));
+    if (!found) {
+      patch(form, [h("p", { class: "soft", "data-key": "loading" }, "Loading\u2026")]);
+      return;
+    }
+    const { settings, problem } = found;
+    const { locked, lockedText, commit, known } = view;
+    const { any, wrong, changes } = pending(settings, draft);
+    const count = Object.keys(changes).length;
+    patch(
+      form,
+      [
+        problem
+          ? h("p", { class: "tune-problem", "data-key": "problem", role: "status" }, `At the start, ${problem}. Saving replaces them.`)
+          : null,
+        gauge(commit, known),
+        ...groups(settings, locked),
+        h(
+          "div",
+          { class: "tune-actions", "data-key": "actions" },
+          h(
+            "button",
+            { type: "submit", class: "primary", "data-key": "save", disabled: locked || wrong || !count },
+            count ? `Save ${count} change${count === 1 ? "" : "s"}` : "Save",
+          ),
+          h("button", { type: "button", "data-key": "undo", "data-undo": "", disabled: locked || !any }, "Undo"),
+          h(
+            "button",
+            {
+              type: "button",
+              "data-key": "all",
+              "data-reset": "",
+              disabled: locked || !settings.some(({ source }) => source === "saved"),
+            },
+            "Reset all",
+          ),
+          h(
+            "p",
+            { class: "soft", "data-key": "note" },
+            locked ? lockedText : "The same settings: ballast advanced, [advanced] in ballastd.toml, or MCP.",
+          ),
+        ),
+      ].filter(Boolean),
+    );
+    for (const fill of form.querySelectorAll("[data-fill]")) fill.style.width = `${fill.dataset.fill}%`;
   };
 
-  const fill = () => {
-    for (const input of form.querySelectorAll("[data-advanced]")) {
-      const setting = settingOf(input.dataset.advanced);
-      const kept = draft[setting.name];
-      if (setting.unit === "switch") input.checked = kept ?? setting.value;
-      else input.value = kept ?? typed(setting, setting.value);
-    }
-    for (const input of form.querySelectorAll("[data-slide]")) {
-      const setting = settingOf(input.dataset.slide);
-      const kept = draft[setting.name];
-      const fine = kept !== undefined && !wrongWith(setting, kept);
-      input.value = String(position(setting, fine ? Number(kept) : setting.value));
-    }
-  };
-
-  const take = (next, kept = {}) => {
+  const take = (next) => {
     found = next;
-    draft = kept;
+    draft = {};
     draw();
-    fill();
+    for (const input of form.querySelectorAll("[data-adv]")) {
+      const setting = found.settings.find(({ name }) => name === input.dataset.adv);
+      if (setting.unit === "switch") input.checked = setting.value;
+      else input.value = textOf(setting, setting.value);
+    }
   };
-
-  const refresh = async () => {
-    asked = true;
-    const next = await load();
-    if (!next) asked = false;
-    else if (!Object.keys(draft).length) take(next);
-  };
-
-  details.addEventListener("toggle", () => {
-    if (details.open && !Object.keys(draft).length) refresh();
-  });
 
   form.addEventListener("input", ({ target }) => {
-    const slid = target.dataset.slide;
-    const name = slid ?? target.dataset.advanced;
-    const setting = settingOf(name);
+    const setting = found?.settings.find(({ name }) => name === target.dataset.adv);
     if (!setting) return;
-    const next =
-      setting.unit === "switch"
-        ? target.checked
-        : slid
-          ? String(valueAt(setting, target.value))
-          : target.value;
-    if (!wrongWith(setting, next) && valueOf(setting, next) === setting.value) delete draft[name];
-    else draft[name] = next;
+    const text = setting.unit === "switch" ? target.checked : target.value;
+    if (!problemOf(setting, text) && valueOf(setting, text) === setting.value) delete draft[setting.name];
+    else draft[setting.name] = text;
     draw();
-    const twin = form.querySelector(`[${slid ? "data-advanced" : "data-slide"}="${name}"]`);
-    if (slid) twin.value = next;
-    else if (twin && !wrongWith(setting, next)) {
-      twin.value = String(position(setting, Number(next)));
-    }
   });
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     if (!found || view.locked) return;
-    const { changes, wrong } = changesOf(found.settings, draft);
+    const { changes, wrong } = pending(found.settings, draft);
     if (!wrong && Object.keys(changes).length) save(changes, take);
   });
 
@@ -342,30 +266,26 @@ export function advancedPanel({ section, facts, details, changed, form, load, sa
     if (!found || !button || button.disabled) return;
     if (button.dataset.undo != null) take(found);
     else if (button.dataset.reset != null) {
-      const names = button.dataset.reset
-        ? [button.dataset.reset]
-        : found.settings.map(({ name }) => name);
-      save(Object.fromEntries(names.map((name) => [name, null])), (next) =>
-        take(next, draftWithout(draft, names)),
-      );
+      const names = button.dataset.reset ? [button.dataset.reset] : found.settings.map(({ name }) => name);
+      save(Object.fromEntries(names.map((name) => [name, null])), take);
     }
   });
 
   return {
-    render(offered, next) {
-      section.hidden = !offered;
+    async open() {
+      draw();
+      if (Object.keys(draft).length) return;
+      const next = await load();
+      if (next && !Object.keys(draft).length) take(next);
+    },
+    render(next) {
       view = next;
-      if (!offered) return;
-      if (!asked) refresh();
       draw();
     },
     forget() {
       found = null;
       draft = {};
-      asked = false;
-      details.open = false;
       patch(form, []);
-      patch(facts, []);
     },
   };
 }

@@ -8,7 +8,7 @@ import plistlib
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -20,6 +20,7 @@ from ballastd import hostos
 from ballastd.cli import EXIT_INVALID, main
 from ballastd.service import ServiceError
 from ballastd.tray import autostart as module
+from ballastd.tray import desktop
 from ballastd.tray.autostart import DesktopEntry, LaunchAgent, RunKey
 
 SECRET = "env-token-" + "t" * 20
@@ -304,6 +305,7 @@ def host(
         monkeypatch.setattr(RunKey, "enable", _unlimited_path(tmp_path, RunKey.enable))
     monkeypatch.setattr(module, "resolve_executable", lambda: Path(COMMAND[0]))
     monkeypatch.setattr(module, "missing_modules", list)
+    monkeypatch.setattr(desktop, "require_backend", lambda: None, raising=False)
     files = {
         "linux": tmp_path / "xdg" / "autostart" / "ballastd-tray.desktop",
         "macos": tmp_path / "home" / "Library" / "LaunchAgents" / "dev.ballastd.tray.plist",
@@ -338,6 +340,7 @@ def test_cli_enable_status_disable(host: tuple[str, str, Any]) -> None:
     assert run("enable") == f"start at login: enabled ({location})\n"
     written = content()
     assert b"tray" in written
+    assert b"--from-menu" in written
     for secret in (SECRET, ADDRESS, "daemon.invalid", "--token", "--url"):
         assert secret.encode() not in written
     enabled = {"enabled": True, "location": location, "program_found": False}
@@ -356,6 +359,7 @@ def test_cli_reports_a_foreign_file(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setattr(module, "resolve_executable", lambda: Path(COMMAND[0]))
     monkeypatch.setattr(module, "missing_modules", list)
+    monkeypatch.setattr(desktop, "require_backend", lambda: None, raising=False)
     path = tmp_path / "autostart" / "ballastd-tray.desktop"
     path.parent.mkdir()
     path.write_bytes(b"mine")
@@ -460,3 +464,61 @@ def test_status_says_that_a_file_is_not_ours(
     done = CliRunner().invoke(main, ["tray", "autostart", "status"])
     assert "was not made by ballast" in done.stderr
     assert "autostart enable" not in done.stderr
+
+
+@pytest.mark.parametrize("length", [100, 206, 207, 218])
+def test_a_long_path_on_windows_still_starts_at_login(
+    monkeypatch: pytest.MonkeyPatch, registry: Registry, length: int
+) -> None:
+    """``pythonw`` has no error stream, so the tray also shows the reason without the flag."""
+    on_system(monkeypatch, "windows")
+    program = "x" * length
+    monkeypatch.setattr(module, "missing_modules", list)
+    monkeypatch.setattr(module, "resolve_windowless_python", lambda: program)
+    done = CliRunner().invoke(main, ["tray", "autostart", "enable"])
+    assert done.exit_code == 0, done.output
+    _, line = registry.values["ballastd-tray"]
+    assert len(line) <= 260
+    full = f"{program} -P -m ballastd tray --from-menu"
+    assert line == (full if len(full) <= 260 else full.removesuffix(" --from-menu"))
+
+
+@pytest.mark.parametrize("command", [["autostart", "enable"], ["shortcut", "install"]])
+@pytest.mark.parametrize("display", ["", ":0"])
+@pytest.mark.parametrize("backend", ["none", "without menus", "good"])
+def test_linux_makes_no_entry_for_a_tray_without_a_backend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+    display: str,
+    backend: str,
+) -> None:
+    on_system(monkeypatch, "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("DISPLAY", display)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setattr(module, "missing_modules", list)
+    monkeypatch.setattr(module, "resolve_executable", lambda: Path(COMMAND[0]))
+    gi, pystray = ModuleType("gi"), ModuleType("pystray")
+
+    def require_version(name: str, version: str) -> None:
+        if backend != "good":
+            raise ValueError(f"Namespace {name} {version} not available")
+
+    vars(gi)["require_version"] = require_version
+    vars(pystray)["Icon"] = SimpleNamespace(HAS_MENU=backend == "good")
+    monkeypatch.setitem(sys.modules, "gi", gi)
+    monkeypatch.setitem(sys.modules, "pystray", None if backend == "none" else pystray)
+    done = CliRunner().invoke(main, ["tray", *command, "--json"])
+    made = [path for path in tmp_path.rglob("*") if path.is_file()]
+    if backend == "good":
+        assert done.exit_code == 0, done.output
+        assert len(made) == 1
+        return
+    assert done.exit_code == EXIT_INVALID
+    error = json.loads(done.stdout)["error"]
+    assert error["code"] == "tray_unavailable"
+    if not (backend == "none" and display):
+        assert "no tray support" in error["message"]
+    assert made == []

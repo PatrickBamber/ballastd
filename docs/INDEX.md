@@ -25,6 +25,7 @@ Documentation for **ballastd** and **bcoord** (`ballastd-coord`) is organised us
 | --- | --- |
 | [Setting up ballastd](SETUP.md) | Install on Windows (AMD/NVIDIA), macOS, DGX Spark, or Linux; configure tokens, services, tray, and linked machines. |
 | [How to tune Advanced settings](how-to/tune-advanced-settings.md) | View, change, and reset `[auto_optimise]`, `[ownership]`, `[advanced]`, and `bcoord` settings across UI, CLI, config, HTTP API, and MCP. |
+| [Order waiting work](QUEUE.md) | Choose who goes first when several wait for memory: policies, settings, and the queue of all linked machines. |
 | [How to integrate any agent or MCP client](how-to/integrate-any-agent-or-mcp-client.md) | Harness-agnostic guide for MCP (stdio/streamable-HTTP), CLI, caller identity claims, and `bcoord submit` hooks. |
 | [Plugins for Claude Code, Codex and ChatGPT](PLUGINS.md) | Ready-made client marketplace plugins and skill setup. |
 | [How to develop and verify ballastd and bcoord](how-to/develop-and-verify.md) | Run `pytest`, `ruff`, `mypy`, `packages/coord` tests, hygiene checks, and TLC formal checks. |
@@ -69,3 +70,7 @@ Documentation for **ballastd** and **bcoord** (`ballastd-coord`) is organised us
 | [0015](decisions/0015-admission-ledger-and-verified-release.md) | Memory-pool admission ledger, eviction, cooldowns, and 3-way verified release |
 | [0016](decisions/0016-tunable-settings-books.md) | Sensible defaults up front, enthusiast settings under Advanced (`Book`) |
 | [0017](decisions/0017-bcoord-scheduling-and-coordination.md) | `bcoord` scheduling classes, cooperative benchmarks, and lock-based coordination |
+| [0018](decisions/0018-bench-and-tune.md) | A benchmark users can run (`ballast bench`), and careful tuning from it (`ballast tune`) |
+| [0019](decisions/0019-queue-policies.md) | Queue policies: who goes first when several wait for memory |
+| [0020](decisions/0020-harness-adapters.md) | No agent harness is assumed: adapters, polling as the fallback, and `bcoord mcp` |
+| [0021](decisions/0021-macos-pressure-guard-and-crash-log.md) | The admission guard of macOS, its limits, and the crash log |

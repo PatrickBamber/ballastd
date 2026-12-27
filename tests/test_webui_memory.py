@@ -667,6 +667,13 @@ def test_the_pressure_of_a_mac_is_shown_in_its_own_words(
     assert "NaN" not in everything(found)
 
 
+def test_a_pressure_without_a_share_has_no_bar(tmp_path: Path) -> None:
+    psi = {"enabled": True, "thrashing": False, "level": "normal", "available_percent": None}
+    found = page(tmp_path, pool=measured(), status={"psi": psi})
+    shown = keyed(found, "pressure", "pools")[0]
+    assert text(shown) == "Memory pressurenormalas the system reports it"
+
+
 def test_swapped_memory_is_named_and_not_drawn_as_taken(tmp_path: Path) -> None:
     swapped = model()
     swapped["usage"]["host"] += 3 * GIB

@@ -10,13 +10,13 @@ from __future__ import annotations
 import io
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from ballastd.audit import AUDIT_LOGGER, audit, format_fields
+from ballastd.audit import AUDIT_LOGGER, AuditEvent, AuditValue, audit, format_fields, listen
 from ballastd.cli import configure_daemon_logging
 from ballastd.errors import ProbeError, StateStoreUnavailable
 from ballastd.lifecycle import WorkloadState
@@ -576,3 +576,78 @@ def test_lease_release_is_audited_only_after_its_commit(
         assert len(events(audit_log, "lease.release")) == 1
 
     run(scenario())
+
+
+def test_listeners_hear_decisions_until_they_unsubscribe() -> None:
+    heard: list[tuple[AuditEvent, dict[str, AuditValue]]] = []
+
+    def hear(event: AuditEvent, fields: Mapping[str, AuditValue]) -> None:
+        heard.append((event, dict(fields)))
+
+    first, second = listen(hear), listen(hear)
+    try:
+        audit("guard.refuse", errors=1)
+        assert heard == [("guard.refuse", {"errors": 1})] * 2
+        first()
+        first()
+        audit("guard.clear")
+        assert heard[2:] == [("guard.clear", {})]
+    finally:
+        first()
+        second()
+    audit("guard.clear")
+    assert len(heard) == 3
+
+
+def test_listeners_hear_decisions_while_the_audit_log_is_off(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    heard: list[AuditEvent] = []
+    logger = logging.getLogger(AUDIT_LOGGER)
+    level = logger.level
+    logger.setLevel(logging.CRITICAL + 1)
+    stop = listen(lambda event, _: heard.append(event))
+    try:
+        audit("drain.begin", close=True)
+    finally:
+        stop()
+        logger.setLevel(level)
+    assert heard == ["drain.begin"]
+    assert not [r for r in caplog.records if r.name == AUDIT_LOGGER]
+
+
+def test_a_failing_listener_breaks_nothing_and_is_reported_once_without_the_fields(
+    audit_log: pytest.LogCaptureFixture,
+) -> None:
+    def fail(_: AuditEvent, fields: Mapping[str, AuditValue]) -> None:
+        raise RuntimeError(str(dict(fields)))
+
+    heard: list[AuditEvent] = []
+    stops = [listen(fail), listen(lambda event, _: heard.append(event))]
+    try:
+        audit("lease.renew", owner="cli-someone")
+        audit("lease.renew", owner="cli-someone")
+    finally:
+        for stop in stops:
+            stop()
+    assert heard == ["lease.renew", "lease.renew"]
+    (warning,) = [r for r in audit_log.records if r.levelno == logging.WARNING]
+    assert warning.name == "ballastd"
+    assert warning.getMessage() == "an audit listener failed (RuntimeError)"
+    assert warning.exc_info is None
+    assert len(events(audit_log)) == 2
+
+
+def test_a_listener_cannot_change_the_logged_fields(
+    audit_log: pytest.LogCaptureFixture,
+) -> None:
+    def spoil(_: AuditEvent, fields: Mapping[str, AuditValue]) -> None:
+        assert isinstance(fields, dict)
+        fields["close"] = False
+
+    stop = listen(spoil)
+    try:
+        audit("drain.begin", close=True)
+    finally:
+        stop()
+    assert only(audit_log, "drain.begin")["close"] is True

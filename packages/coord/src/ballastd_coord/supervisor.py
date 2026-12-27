@@ -121,7 +121,15 @@ def _launch(store: Jobs, record: Record, asked: Submission, config: Config) -> s
         "end_leftovers": config.jobs.end_leftovers,
         "output_bytes": config.jobs.output_bytes,
     }
-    argv = [sys.executable, "-m", "ballastd_coord", "_supervise", str(store.root.parent), record.id]
+    argv = [
+        sys.executable,
+        "-P",
+        "-m",
+        "ballastd_coord",
+        "_supervise",
+        str(store.root.parent),
+        record.id,
+    ]
     process = subprocess.Popen(
         [*platforms.detect().prefix(100, None), *argv],
         stdin=subprocess.PIPE,
@@ -290,7 +298,7 @@ class _Supervisor:
         watchdog = _Watchdog(self._store, self.record.id, self._notifier, self._spec)
         runner = subprocess.Popen(
             [
-                *(sys.executable, "-m", "ballastd_coord"),
+                *(sys.executable, "-P", "-m", "ballastd_coord"),
                 *("_told", str(self._directory / "command.pid"), "run"),
                 *self._spec["options"],
                 "--",

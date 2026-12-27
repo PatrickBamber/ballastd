@@ -22,7 +22,7 @@ from ballastd.api.server import create_app
 from ballastd.cli import main
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.drivers.fake import FakeDriver
-from ballastd.errors import ProbeError
+from ballastd.errors import BenchFailed, ProbeError
 from ballastd.orchestrator.attribution import HostAttributor
 from ballastd.probes import CgroupV2Probe
 from tests.asgi import AsgiClient, running
@@ -231,6 +231,13 @@ MUTATING = [
     ("POST", "/optimise/settings", {"cooldown_s": 60}),
     ("POST", "/settings/advanced", {"commit_guard": True}),
     ("POST", "/optimise/apply", {"plan_id": "opt-x"}),
+    ("POST", "/bench", {}),
+    ("POST", "/tune/plan", {}),
+    (
+        "POST",
+        "/tune/apply",
+        {"run_id": "bench-20260101T000000Z-00000000", "plan_id": "tune-0000000000000000"},
+    ),
     ("POST", "/ownership", {"detect": True}),
     ("POST", "/placement", {"environment": "local", "workload": "small"}),
     ("POST", f"/environments/{'a' * 64}/drain", {}),
@@ -287,7 +294,15 @@ def test_the_list_above_is_complete(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("with_auth", [False, True])
-def test_foreign_pages_cannot_change_state(tmp_path: Path, with_auth: bool) -> None:
+def test_foreign_pages_cannot_change_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_auth: bool
+) -> None:
+    async def no_benchmark(*_: object) -> None:
+        raise BenchFailed("not in this test")
+
+    monkeypatch.setattr("ballastd.api.bench.Benchmarks.run", no_benchmark)
+    for name in ("HOME", "XDG_DATA_HOME"):
+        monkeypatch.setenv(name, str(tmp_path / "user"))
     token = MUTATE if with_auth else None
 
     async def scenario(c: AsgiClient) -> None:

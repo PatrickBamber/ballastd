@@ -26,15 +26,18 @@ every amount unknown (``pool:-``).
 Only identifiers, sizes, states, durations and reasons are logged: callers
 never pass tokens, environment values or argv, and :func:`audit` takes no
 free-form message.
+
+:func:`listen` hands every decision to a callback as well, also while the logger is off.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable, Mapping
 from typing import Literal
 
-__all__ = ["AUDIT_LOGGER", "AuditEvent", "AuditValue", "audit", "format_fields"]
+__all__ = ["AUDIT_LOGGER", "AuditEvent", "AuditValue", "audit", "format_fields", "listen"]
 
 #: Child of the ``ballastd`` logger; ``ballast serve`` always lets its INFO lines through.
 AUDIT_LOGGER = "ballastd.audit"
@@ -69,11 +72,55 @@ AuditEvent = Literal[
     "optimise.settings",
     "ownership.settings",
     "settings.advanced",
+    "guard.refuse",
+    "guard.clear",
 ]
 
 AuditValue = str | int | float | bool | None
 
 _log = logging.getLogger(AUDIT_LOGGER)
+_trouble = logging.getLogger("ballastd")
+
+
+class _Listener:
+    def __init__(self, callback: Callable[[AuditEvent, Mapping[str, AuditValue]], None]) -> None:
+        self.callback = callback
+        self.complained = False
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, kind: type[BaseException] | None, *_: object) -> bool:
+        if kind is None or not issubclass(kind, Exception):
+            return False
+        if not self.complained:
+            self.complained = True
+            _trouble.warning("an audit listener failed (%s)", kind.__name__)
+        return True
+
+
+_listeners: dict[_Listener, None] = {}
+
+
+def listen(
+    callback: Callable[[AuditEvent, Mapping[str, AuditValue]], None],
+) -> Callable[[], None]:
+    """Call ``callback`` with every decision until the returned function is called.
+
+    It runs inside the decision, so it must be quick and must not block."""
+    listener = _Listener(callback)
+    _listeners[listener] = None
+
+    def stop() -> None:
+        _listeners.pop(listener, None)
+
+    return stop
+
+
+def _tell(event: AuditEvent, fields: dict[str, AuditValue]) -> None:
+    for listener in tuple(_listeners):
+        with listener:
+            listener.callback(event, dict(fields))
 
 
 def _render(value: AuditValue) -> str:
@@ -98,7 +145,7 @@ def format_fields(event: AuditEvent, fields: dict[str, AuditValue]) -> str:
 
 
 def audit(event: AuditEvent, /, **fields: AuditValue) -> None:
-    """Emit one structured INFO audit line on :data:`AUDIT_LOGGER`."""
-    if not _log.isEnabledFor(logging.INFO):
-        return
-    _log.info("%s", format_fields(event, fields), extra={"audit": {"event": event, **fields}})
+    """Emit one structured INFO audit line on :data:`AUDIT_LOGGER` and tell the listeners."""
+    if _log.isEnabledFor(logging.INFO):
+        _log.info("%s", format_fields(event, fields), extra={"audit": {"event": event, **fields}})
+    _tell(event, fields)

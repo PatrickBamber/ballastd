@@ -432,6 +432,9 @@ def test_mcp_http(tmp_path: Path) -> None:
             "set_ownership_settings",
             "get_advanced_settings",
             "set_advanced_settings",
+            "run_benchmark",
+            "plan_tuning",
+            "apply_tuning",
         ]
 
         status = await c.request(
