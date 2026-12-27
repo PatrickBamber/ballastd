@@ -55,6 +55,27 @@ const NO_ANSWER = (name) => ({
 export const trouble = (reason, name, address = null) =>
   (TROUBLE[reason] ?? NO_ANSWER)(name, address);
 
+const UNBOUND = {
+  address_unavailable: ({ host }) =>
+    `This machine does not have the address ${host} now, for example because a VPN is not up yet.`,
+  port_in_use: ({ port }) => `Another program holds port ${port}. Close that program.`,
+  not_permitted: ({ port }) =>
+    `This machine may not use port ${port}, or the system has reserved it.`,
+  failed: () => "The log of ballastd on this machine says why.",
+};
+
+function unheard(listener) {
+  if (listener?.state !== "retrying") return null;
+  const why = (UNBOUND[listener.reason] ?? UNBOUND.failed)(listener);
+  return h(
+    "div",
+    { class: "blank", "data-key": "unheard" },
+    h("h4", null, "No other machine can connect here"),
+    h("p", { class: "soft", role: "status" }, `${why} ballastd keeps trying.`),
+    listener.errno_name && h("p", { class: "soft id" }, listener.errno_name),
+  );
+}
+
 export const readableKey = (key) => key.match(/.{4}/g) ?? [];
 
 export function keyView(key, title) {
@@ -132,7 +153,7 @@ export function requestCard({ fingerprint, name, expires_in_s: left }) {
   );
 }
 
-const cell = (title, ...children) => h("td", { "data-label": title }, ...children);
+const cell = (title, ...children) => h("td", { "data-label": title, role: "cell" }, ...children);
 
 const status = (tone, text) => h("span", { class: "link-state", "data-tone": tone }, text);
 
@@ -152,7 +173,7 @@ function targetRow(target) {
   const offer = target.two_way ? null : OFFERS[target.offer]?.(name);
   return h(
     "tr",
-    { "data-key": id },
+    { "data-key": id, role: "row" },
     cell("Machine", h("strong", null, name), h("div", { class: "soft id" }, address)),
     cell(
       "Status",
@@ -194,7 +215,7 @@ function dashboardRow({ fingerprint: id, name, access, seen_s: seen, introduced_
   const who = name || `Dashboard ${id.slice(0, 8)}`;
   return h(
     "tr",
-    { "data-key": id },
+    { "data-key": id, role: "row" },
     cell(
       "Dashboard",
       h("strong", null, who),
@@ -233,17 +254,17 @@ function table(key, title, note, head, rows) {
     h("p", { class: "soft" }, note),
     h(
       "table",
-      { class: "stacks" },
+      { class: "stacks", role: "table" },
       h(
         "thead",
-        null,
+        { role: "rowgroup" },
         h(
           "tr",
-          null,
-          [...head].map((name) => h("th", { scope: "col" }, name)),
+          { role: "row" },
+          [...head].map((name) => h("th", { scope: "col", role: "columnheader" }, name)),
         ),
       ),
-      h("tbody", null, rows),
+      h("tbody", { role: "rowgroup" }, rows),
     ),
   );
 }
@@ -327,6 +348,7 @@ export function machinesSection(links, access) {
   const allowed = links.dashboards.filter((item) => item.access);
   const empty = !targets.length && !links.dashboards.length;
   return [
+    unheard(links.listener),
     ...(links.proposals ?? []).map((proposal) => proposalCard(proposal, links.name, own)),
     ...pending.map(requestCard),
     empty &&

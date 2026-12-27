@@ -16,7 +16,7 @@ from ballastd.orchestrator import (
     evaluate,
     refault_rates,
 )
-from ballastd.orchestrator.psi_guard import RefaultRates, RefaultSample
+from ballastd.orchestrator.psi_guard import RefaultRates, RefaultSample, ThrashVerdict
 from ballastd.probes.fake import FakeProbe
 from ballastd.probes.protocol import MemoryPressure, PressureStall, RefaultCounters
 from tests.test_orchestrator_harness import ManualClock
@@ -140,6 +140,7 @@ def test_guard_tracks_refault_baseline() -> None:
     assert verdict.thrashing
     with pytest.raises(ThrashDetected) as info:
         guard.require_admission_safe()  # rate reused within the min interval
+    assert isinstance(info.value.verdict, ThrashVerdict)
     assert info.value.verdict.rates is not None
     clock.advance(2.0)
     assert not guard.check().thrashing  # counters flat again: rate drops to zero

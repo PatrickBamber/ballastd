@@ -44,16 +44,19 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
+from urllib.parse import urlsplit
 
 import click
 from pydantic import ValidationError
 
 from ballastd import __version__, hostos
 from ballastd.advancedsettings import SETTINGS as ADVANCED_SETTINGS
-from ballastd.advancedsettings import AdvancedSettingsChange
+from ballastd.advancedsettings import AdvancedBook, AdvancedSettings, AdvancedSettingsChange
 from ballastd.autosettings import SETTINGS, AutoSettingsChange
 from ballastd.client import (
     DEFAULT_URL,
@@ -63,7 +66,14 @@ from ballastd.client import (
     profile_acquire_timeout,
     quote_segment,
 )
-from ballastd.clientconf import Role, local_url, resolve_connection, without_other_daemon
+from ballastd.clientconf import (
+    CONFIG_FILENAME,
+    Role,
+    local_url,
+    resolve_connection,
+    user_config_dir,
+    without_other_daemon,
+)
 from ballastd.config import (
     DaemonConfig,
     DriverKind,
@@ -72,17 +82,27 @@ from ballastd.config import (
     windows_problem,
 )
 from ballastd.delegation import resolve_config_cgroups
-from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
-from ballastd.hostsetup import detected_config, render_config
+from ballastd.errors import (
+    BallastError,
+    BenchFailed,
+    BenchResultMissing,
+    ConfigError,
+    PlatformUnsupportedError,
+    StateStoreError,
+)
 from ballastd.identify import find_identity
 from ballastd.links import link
 from ballastd.ownership import Detected, OwnershipChange, OwnershipSettings
+from ballastd.queuepolicy import DEFAULT_POLICY
 from ballastd.transientscope import docker_path, new_unit, scope_prefix, wait_for_scope
 
 if TYPE_CHECKING:
     from ballastd.api.schemas import DrainResponse
+    from ballastd.bench.result import BenchResult
+    from ballastd.bench.tune import PoolNow, TunePlan
     from ballastd.drivers.docker import DockerDriver
     from ballastd.store import StateStore
+    from ballastd.topology import Topology
 
 # Keep this module importable on every OS (incl. Windows, where there is no ``fcntl``):
 # the daemon, its state store and the service manager are imported lazily, inside the
@@ -111,6 +131,9 @@ EXIT_NOT_EXECUTABLE = 127
 
 _GIB = 2**30
 _F = TypeVar("_F", bound=Callable[..., Any])
+_T = TypeVar("_T")
+_UNUSABLE = "The address or the token of ballastd cannot be used. `ballast tray` says why"
+"""For a dialog of the tray, as the reason can quote either."""
 
 
 # -- output helpers --------------------------------------------------------------------
@@ -593,22 +616,109 @@ def _human_status(data: dict[str, Any]) -> str:
     reservations = data.get("reservations") or []
     lines.append(f"reservations: {len(reservations)}{_coverage_text(data)}")
     lines += [f"  {_reservation_line(r)}" for r in reservations]
-    psi = data["psi"]
-    if psi["enabled"]:
+    lines += _queue_lines(data.get("queue"))
+    lines += _pressure_lines(data)
+    if (sweep := _sweep_line(data)) is not None:
+        lines.append(sweep)
+    if data.get("inconsistent"):
+        lines.append(f"INCONSISTENT: {data['inconsistent']}")
+    return "\n".join(lines)
+
+
+def _pressure_lines(data: dict[str, Any]) -> list[str]:
+    """What stops new work on this host, and what does not work now."""
+    lines, psi = [], data["psi"]
+    if guard := data.get("pressure_guard"):
+        lines += _guard_lines(guard)
+    elif psi["enabled"]:
         lines.append(
             f"psi: some.avg10={psi['some_avg10']} full.avg10={psi['full_avg10']} "
             f"thrashing={psi['thrashing']}"
             + ("" if psi.get("some_limit") is None else f" starts_stop_at={psi['some_limit']}")
         )
     else:
-        lines.append("psi: guard disabled")
+        lines.append(_no_guard_line(data))
+    if listener := data.get("link_listener"):
+        lines.append(_listener_line(listener))
+    if problem := data.get("telemetry_problem"):
+        lines.append(f"crash log: cannot be written ({problem})")
     if (pressure := psi.get("level")) is not None:
-        lines.append(f"memory pressure: {pressure} ({psi['available_percent']}% available)")
-    if (sweep := _sweep_line(data)) is not None:
-        lines.append(sweep)
-    if data.get("inconsistent"):
-        lines.append(f"INCONSISTENT: {data['inconsistent']}")
-    return "\n".join(lines)
+        free = psi.get("available_percent")
+        lines.append(
+            f"memory pressure: {pressure}" + ("" if free is None else f" ({free}% available)")
+        )
+    return lines
+
+
+def _guard_figure(value: float | None, unit: str) -> str:
+    if value is None:
+        return "-"
+    match unit:
+        case "bytes":
+            return _gib(int(value))
+        case "bytes_per_s":
+            return f"{value / 2**20:.1f} MiB/s"
+        case "percent":
+            return f"{value:.1f}%"
+        case _:
+            return f"{value:g}"
+
+
+def _guard_lines(guard: dict[str, Any]) -> list[str]:
+    """What the macOS guard looks at now, with the limits in force."""
+    if not guard["enforced"]:
+        first = "pressure guard: macOS, off (`ballast advanced set macos_guard=on`)"
+    elif guard["refusing"]:
+        first = f"pressure guard: macOS, REFUSING new work: {guard['reason']}"
+    else:
+        first = "pressure guard: macOS, on"
+    lines = [first]
+    for each in guard["signals"]:
+        now = (
+            (each["detail"] or "-")
+            if each["unit"] == "level"
+            else _guard_figure(each["value"], each["unit"])
+        )
+        limit = each["limit"]
+        side = "refuses below" if each["name"] == "disk" else "refuses from"
+        held = "" if limit is None else f", {side} {_guard_figure(limit, each['unit'])}"
+        lines.append(f"  {each['label'].rstrip(',')}: {now}{held} [{each['state']}]")
+    for each in guard["heavy_programs"]:
+        size = _gib(each["rss_bytes"])
+        lines.append(f"    {each['name']}: up to {size} in {each['processes']} process(es)")
+    return lines
+
+
+def _no_guard_line(data: dict[str, Any]) -> str:
+    if commit := data.get("commit"):
+        how = "on" if commit["enforced"] else "off (`ballast advanced set commit_guard=on`)"
+        return f"pressure guard: commit limit of Windows, {how}"
+    return "pressure guard: PSI (Linux), off or not available for this driver"
+
+
+def _listener_line(listener: dict[str, Any]) -> str:
+    why = (listener.get("reason") or "failed").replace("_", " ")
+    code = listener.get("errno_name") or listener.get("errno")
+    again = f", tried {listener['tries']} times, trying again"
+    return (
+        f"links: no other machine can connect here: {why}"
+        + ("" if code is None else f" ({code})")
+        + (again if listener["state"] == "retrying" else "")
+    )
+
+
+def _queue_lines(queue: dict[str, Any] | None) -> list[str]:
+    if queue is None:
+        return []
+    lines = [f"queue: {len(queue['waiting'])} waiting, policy {queue['policy']}"]
+    for each in queue["waiting"]:
+        place = f" on {each['environment_name']}" if "environment_name" in each else ""
+        given = f" estimate={each['estimate_s']:g}s" if each.get("estimate_s") else ""
+        lines.append(
+            f"  {each['id']:<30} {_gib(each['bytes'])}{place} owner={each['owner']} "
+            f"priority={each['priority']}{given} waited={each['waited_s']:.0f}s for={each['stage']}"
+        )
+    return lines
 
 
 def _evicted_line(ending: dict[str, Any]) -> str:
@@ -780,7 +890,7 @@ def plan(client: BallastClient, workload: str, as_json: bool) -> None:
         if data.get("startup_warning"):
             lines.append(f"  warning: {data['startup_warning']}")
         if data.get("thrashing"):
-            lines.append(f"  thrash guard would refuse: {data.get('thrash_reason')}")
+            lines.append(f"  the memory guard would refuse: {data.get('thrash_reason')}")
         return "\n".join(lines)
 
     _emit(as_json, data, human)
@@ -880,7 +990,10 @@ def optimise(
 
 @main.group()
 def advanced() -> None:
-    """Advanced settings: the guard for the commit limit of Windows.
+    """Advanced settings: the order of waiting work, the guard for the commit limit of Windows, how
+    often the daemon looks at the memory, and how `ballast bench` (bench_*) and `ballast tune`
+    (tune_*) work. macos_* and heavy_* are the limits of the guard on macOS, telemetry_* is the
+    crash log. A limit of 0 turns its check off.
 
     Changes apply at once and stay after a restart. They count more than [advanced]
     in ballastd.toml.
@@ -891,29 +1004,51 @@ def _human_advanced(found: dict[str, Any]) -> str:
     came = {"saved": "changed here", "config": "from ballastd.toml", "default": "default"}
     lines = [f"warning: {found['problem']}"] if found["problem"] else []
     for each in found["settings"]:
+        value = _setting_text(each, each["value"])
         if each["unit"] == "switch":
-            value, allowed = "on" if each["value"] else "off", "on or off"
+            allowed = "on or off"
+        elif each["unit"] == "choice":
+            allowed = "one of " + ", ".join(each["choices"])
+        elif each["unit"] == "folder":
+            allowed = "a folder"
         else:
-            value = _gib(each["value"])
-            allowed = f"{_gib(each['minimum'])} to {_gib(each['maximum'])}"
-        lines.append(f"  {each['name']:<24} {value:>10}  {allowed}, {came[each['source']]}")
+            low, high = (_setting_text(each, each[end]) for end in ("minimum", "maximum"))
+            allowed = f"{low} to {high}"
+        lines.append(f"  {each['name']:<30} {value:>10}  {allowed}, {came[each['source']]}")
     return "\n".join(lines)
+
+
+def _setting_text(each: dict[str, Any], value: Any) -> str:
+    match each["unit"]:
+        case "switch":
+            return "on" if value else "off"
+        case "folder":
+            return value or "(user data)"
+        case "choice":
+            return str(value)
+        case "bytes":
+            return _gib(value) if value >= 2**30 or not value else f"{value / 2**20:g}MiB"
+        case unit:
+            return f"{value:g}{ {'percent': '%', 'seconds': ' s'}.get(unit, '') }"
+
+
+def _setting_problems(exc: ValidationError) -> str:
+    return "; ".join(
+        f"{'.'.join(map(str, e['loc']))} "
+        + (
+            "is no setting; `ballast advanced show` lists them"
+            if e["type"] == "extra_forbidden"
+            else e["msg"].removeprefix("Value error, ")
+        )
+        for e in exc.errors()
+    )
 
 
 def _change_advanced(client: BallastClient, values: dict[str, Any], as_json: bool) -> None:
     try:
         change = AdvancedSettingsChange.model_validate(values)
     except ValidationError as exc:
-        problems = [
-            f"{'.'.join(map(str, e['loc']))} "
-            + (
-                "is no setting; `ballast advanced show` lists them"
-                if e["type"] == "extra_forbidden"
-                else e["msg"].removeprefix("Value error, ")
-            )
-            for e in exc.errors()
-        ]
-        _fail(EXIT_INVALID, "invalid_setting", "; ".join(problems), as_json=as_json)
+        _fail(EXIT_INVALID, "invalid_setting", _setting_problems(exc), as_json=as_json)
     body = change.model_dump(exclude_unset=True)
     found = _client_errors(
         as_json, lambda: _auto_call(client, "POST", "/settings/advanced", body, as_json)
@@ -926,12 +1061,24 @@ def _setting_value(name: str, text: str) -> object:
     each = ADVANCED_SETTINGS.get(name)
     if each is not None and each.unit == "switch":
         return {"on": True, "true": True, "off": False, "false": False}.get(text.lower(), text)
+    if each is not None and each.unit in ("folder", "choice"):
+        return text
+    if each is not None and each.unit in ("seconds", "percent", "count"):
+        try:
+            return int(text) if each.unit == "count" else float(text)
+        except ValueError:
+            return text
     from ballastd.strict import parse_byte_quantity  # noqa: PLC0415
 
     try:
         return int(text) if text.isdigit() else parse_byte_quantity(text)
     except ValueError:
         return text
+
+
+def _setting_values(changes: tuple[str, ...]) -> dict[str, object]:
+    pairs = [change.partition("=") for change in changes]
+    return {name: _setting_value(name, text) for name, _, text in pairs}
 
 
 @advanced.command("show")
@@ -961,12 +1108,8 @@ def advanced_set(
     as_json: bool,
 ) -> None:
     """Change settings, for example: ballast advanced set commit_floor_bytes=2GiB"""
-    values = {}
-    for change in changes:
-        name, _, text = change.partition("=")
-        values[name] = _setting_value(name, text)
     client = _resolve_client("mutate", url, uds, token, timeout, as_json=as_json)
-    _change_advanced(client, values, as_json)
+    _change_advanced(client, _setting_values(changes), as_json)
 
 
 @advanced.command("reset")
@@ -1159,7 +1302,7 @@ def ownership_set(
     timeout: float,
     as_json: bool,
 ) -> None:
-    """Change settings: ballast ownership set required=true thread_env=T3CODE_THREAD_ID,MY_ID"""
+    """Change settings: ballast ownership set required=true thread_env=MY_ID,T3CODE_THREAD_ID"""
     values: dict[str, Any] = {}
     for change in changes:
         name, given, text = change.partition("=")
@@ -1320,6 +1463,46 @@ def _refuse_json_with_command(as_json: bool, command: tuple[str, ...]) -> None:
         )
 
 
+def _finite_wait(_ctx: click.Context, _param: click.Parameter, value: float | None) -> float | None:
+    if value is not None and not math.isfinite(value):
+        raise click.BadParameter("must be a finite number of seconds")
+    return value
+
+
+_estimate_option = click.option(
+    "--estimate",
+    "estimate_s",
+    type=click.FloatRange(min=0, min_open=True),
+    default=None,
+    callback=_finite_wait,
+    metavar="SECONDS",
+    help="How long the work will take, for the queue policy `shortest`.",
+)
+
+
+def _queue_options(func: _F) -> _F:
+    wait = click.option(
+        "--wait",
+        "wait_s",
+        type=click.FloatRange(min=0, max=60),
+        default=None,
+        callback=_finite_wait,
+        help="Wait in the queue for up to this many seconds instead of failing at once.",
+    )
+    return wait(_estimate_option(func))
+
+
+def _queue_up(
+    client: BallastClient, body: dict[str, Any], wait_s: float | None, estimate_s: float | None
+) -> None:
+    """Only what was given: an older daemon refuses fields that it does not know."""
+    if wait_s is not None:
+        body["wait_s"] = wait_s
+        client.timeout += wait_s
+    if estimate_s is not None:
+        body["estimate_s"] = estimate_s
+
+
 @main.command(context_settings={"ignore_unknown_options": True})
 @click.argument("workload")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
@@ -1332,6 +1515,7 @@ def _refuse_json_with_command(as_json: bool, command: tuple[str, ...]) -> None:
     default=None,
     help="Heartbeat period (default: idle TTL / 3, at most 10s).",
 )
+@_queue_options
 @client_options("mutate")
 @json_option
 def run(
@@ -1342,6 +1526,8 @@ def run(
     ttl_s: float | None,
     idle_ttl_s: float | None,
     renew_every: float | None,
+    wait_s: float | None,
+    estimate_s: float | None,
     as_json: bool,
 ) -> None:
     """Hold a lease on WORKLOAD while running COMMAND (argv, after --).
@@ -1360,6 +1546,7 @@ def run(
         body["ttl_s"] = ttl_s
     if idle_ttl_s is not None:
         body["idle_ttl_s"] = idle_ttl_s
+    _queue_up(client, body, wait_s, estimate_s)
     session = _LeaseSession(client, owner, body)
     raise SystemExit(session.run(command, renew_every=renew_every, as_json=as_json))
 
@@ -1842,12 +2029,6 @@ def _identity(
     return {"identity": found.identity.model_dump(mode="json", exclude_none=True)}
 
 
-def _finite_wait(_ctx: click.Context, _param: click.Parameter, value: float | None) -> float | None:
-    if value is not None and not math.isfinite(value):
-        raise click.BadParameter("must be a finite number of seconds")
-    return value
-
-
 @main.command(context_settings={"ignore_unknown_options": True})
 @click.argument("size")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
@@ -1895,6 +2076,15 @@ def _finite_wait(_ctx: click.Context, _param: click.Parameter, value: float | No
     help="Wait up to this many seconds for room instead of failing at once.",
 )
 @click.option(
+    "--priority",
+    "queue_priority",
+    type=click.IntRange(-1000, 1000),
+    default=None,
+    help="A higher one goes first in the queue, for the queue policy `priority`. It has no say "
+    "in what is evicted.",
+)
+@_estimate_option
+@click.option(
     "--docker-container",
     metavar="NAME",
     help="Measure the new local Docker container named NAME started by COMMAND (Linux).",
@@ -1931,6 +2121,8 @@ def reserve(
     cgroup: str | None,
     pid: int | None,
     wait_s: float | None,
+    queue_priority: int | None,
+    estimate_s: float | None,
     docker_container: str | None,
     scoped: bool,
     thread_id: str | None,
@@ -1984,12 +2176,14 @@ def reserve(
         )
     owner = owner or f"reserve-{os.getpid()}"
     body: dict[str, Any] = {"bytes": nbytes, "owner": owner, "ttl_s": ttl_s, "evict": not no_evict}
-    if pool is not None:
-        body["pool"] = pool
-    if label is not None:
-        body["label"] = label
-    if wait_s is not None:
-        body["wait_s"] = wait_s
+    optional = {
+        "pool": pool,
+        "label": label,
+        "wait_s": wait_s,
+        "queue_priority": queue_priority,
+        "estimate_s": estimate_s,
+    }
+    body |= {name: value for name, value in optional.items() if value is not None}
     if cgroup is not None and pid is not None:
         _fail(
             EXIT_INVALID, "invalid_argument", "give at most one of --cgroup, --pid", as_json=as_json
@@ -2123,6 +2317,7 @@ _OWNER_HELP = "Lease owner id (default: cli-<user>)."
     help="Expire after this many seconds without `lease renew`, or 'never'. Default: the "
     "profile's idle_ttl_s.",
 )
+@_queue_options
 @_connection_options
 @json_option
 def lease_acquire(
@@ -2130,6 +2325,8 @@ def lease_acquire(
     owner: str | None,
     ttl_s: str | None,
     idle_ttl_s: str | None,
+    wait_s: float | None,
+    estimate_s: float | None,
     url: str | None,
     uds: str | None,
     token: str | None,
@@ -2155,6 +2352,7 @@ def lease_acquire(
         body["ttl_s"] = ttl
     if idle_ttl is not None:
         body["idle_ttl_s"] = idle_ttl
+    _queue_up(client, body, wait_s, estimate_s)
     _warn_of_start(client, workload)
     data = _client_errors(as_json, lambda: client.call("POST", "/leases", body))
 
@@ -2221,6 +2419,25 @@ def lease_list(client: BallastClient, as_json: bool) -> None:
         return "\n".join([f"leases: {len(data)}", *(f"  {_lease_line(x)}" for x in data)])
 
     _emit(as_json, data, human)
+
+
+@main.command()
+@click.option("--fleet", is_flag=True, help="Also of the linked machines, in one order.")
+@client_options("read")
+@json_option
+def queue(client: BallastClient, fleet: bool, as_json: bool) -> None:
+    """Show who waits for memory, the next one first.
+
+    `ballast advanced set queue_policy=NAME` changes the order.
+    """
+    if fleet:
+        found = _client_errors(as_json, lambda: client.call("GET", "/fleet/queue"))
+    else:
+        status = _client_errors(as_json, lambda: client.call("GET", "/status"))
+        found = status.get("queue") or {"policy": DEFAULT_POLICY, "waiting": []}
+    lines = _queue_lines(found)
+    lines += [f"  not known: {name}" for name in found.get("unknown", ())]
+    _emit(as_json, found, lambda: "\n".join(lines))
 
 
 @main.command()
@@ -2321,6 +2538,7 @@ def init(
 ) -> None:
     """Generate a starter ballastd.toml (validated before it is written)."""
     from ballastd.delegation import user_delegation_available  # noqa: PLC0415
+    from ballastd.hostsetup import detected_config, render_config  # noqa: PLC0415
     from ballastd.probes import HardwareDetector  # noqa: PLC0415
     from ballastd.topology import Topology  # noqa: PLC0415
 
@@ -2357,8 +2575,11 @@ def init(
         return
     mode = "w" if force else "x"
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with output.open(mode, encoding="utf-8") as fh:
-        fh.write(text)
+    try:
+        with output.open(mode, encoding="utf-8") as fh:
+            fh.write(text)
+    except FileExistsError:
+        _fail(EXIT_INVALID, "output_exists", f"refusing to overwrite {output} (use --force)")
     click.echo(f"wrote {output}", err=True)
 
 
@@ -2475,6 +2696,338 @@ def calibrate(
     _emit(as_json, result.to_json(), human)
 
 
+@dataclass(frozen=True)
+class _BenchContext:
+    """Settings, pools and safety floors for ``bench`` and ``tune``, and where they came from."""
+
+    settings: AdvancedSettings
+    source: str
+    topology: Topology | None
+    """``None``: no configuration was found, so the pools are detected when they are needed."""
+    pools: Mapping[str, PoolNow]
+    """What is configured for each pool that is known."""
+
+
+def _is_here(client: BallastClient) -> bool:
+    host = urlsplit(client.target).hostname
+    return client.target.startswith("unix:") or host in ("127.0.0.1", "localhost", "::1")
+
+
+def _daemon_settings(client: BallastClient) -> tuple[AdvancedSettings, dict[str, PoolNow]]:
+    """Its settings and pools. An older daemon, which does not tell its interval, is a
+    :class:`KeyError`: a guess could be shorter than what is in force."""
+    from ballastd.bench.tune import pools_now  # noqa: PLC0415
+
+    found = client.call("GET", "/settings/advanced")
+    values = {e["name"]: e["value"] for e in found["settings"]}
+    if "sweep_interval_s" not in values:
+        raise KeyError("sweep_interval_s")
+    pools = client.call("GET", "/status")["pools"]
+    now = pools_now(
+        {pool["pool"]: int(pool["floor_bytes"]) for pool in pools},
+        {domain: pool["pool"] for pool in pools for domain in pool["domains"]},
+        [profile["charges"] for profile in client.call("GET", "/profiles")],
+    )
+    return AdvancedSettings.model_validate(values), now
+
+
+def _bench_context(
+    config_path: Path | None, client: BallastClient, changes: tuple[str, ...], as_json: bool
+) -> _BenchContext:
+    """From ``config_path``; else the daemon of this machine; else the user's configuration file;
+    else the defaults. ``changes`` count more, for this command only."""
+    from ballastd.bench.tune import configured_pools  # noqa: PLC0415
+
+    usual = user_config_dir() / CONFIG_FILENAME
+    file = config_path or (usual if usual.is_file() else None)
+    config = None if file is None else _load_config_or_exit(file, as_json=as_json)
+    topology = None if config is None else config.topology
+    settings, source = AdvancedSettings(), "the defaults"
+    pools = {} if config is None else configured_pools(config)
+    if config is not None:
+        book = AdvancedBook(config.advanced, Path(config.state_dir))
+        settings, source = book.current, f"{file} and what was saved for it"
+    if config_path is None and _is_here(client):
+        try:
+            settings, pools = _daemon_settings(client)
+            source = f"the daemon at {client.target}"
+        except (ApiError, DaemonUnreachable, ValueError, KeyError, TypeError) as exc:
+            if not isinstance(exc, DaemonUnreachable):
+                _warn(f"the daemon at {client.target} did not tell its settings: using {source}")
+    settings = _with_changes(settings, changes, as_json)
+    return _BenchContext(settings, source, topology, pools)
+
+
+def _with_changes(
+    settings: AdvancedSettings, changes: tuple[str, ...], as_json: bool
+) -> AdvancedSettings:
+    values = _setting_values(changes)
+    if other := [name for name in values if not name.startswith(("bench_", "tune_"))]:
+        message = f"{', '.join(other)}: --set takes bench_* and tune_* only"
+        _fail(EXIT_INVALID, "invalid_setting", message, as_json=as_json)
+    try:
+        return AdvancedSettings.model_validate({**settings.model_dump(), **values})
+    except ValidationError as exc:
+        _fail(EXIT_INVALID, "invalid_setting", _setting_problems(exc), as_json=as_json)
+
+
+def _bench_errors(as_json: bool, func: Callable[[], _T]) -> _T:
+    try:
+        return func()
+    except BallastError as exc:
+        code = EXIT_FAILED if isinstance(exc, BenchFailed) else EXIT_INVALID
+        _fail(code, exc.code, str(exc), as_json=as_json)
+
+
+def _run_bench(context: _BenchContext, as_json: bool) -> tuple[BenchResult, Path]:
+    from ballastd.bench.measure import BenchJob, run_bench  # noqa: PLC0415
+    from ballastd.probes import HardwareDetector  # noqa: PLC0415
+
+    def measure() -> tuple[BenchResult, Path]:
+        topology = context.topology or HardwareDetector().detect().topology
+        job = BenchJob(settings=context.settings, topology=topology)
+        return run_bench(job, lambda text: click.echo(f"ballast bench: {text}", err=True))
+
+    return _bench_errors(as_json, measure)
+
+
+_FIGURES = {
+    "memory_read": "read free memory",
+    "gpu_read": "read GPU memory",
+    "sweep": "one look of the daemon at all memory",
+    "daemon_start": "start a daemon until it is ready",
+    "get_health": "GET /health",
+    "get_ready": "GET /ready",
+    "get_status": "GET /status",
+    "get_profiles": "GET /profiles",
+    "post_plan": "POST /plan (a decision)",
+    "admit": "admit and start (fake driver)",
+    "release": "stop and verify (fake driver)",
+    "reserve": "reserve memory",
+    "release_reservation": "release a reservation",
+}
+
+
+def _human_bench(result: BenchResult, folder: Path, source: str) -> str:
+    here = result.machine
+    lines = [
+        f"{here.system} {here.architecture}, {here.cpus} CPUs, {here.memory_gib} GiB, "
+        f"ballastd {result.version}, {result.duration_s:.1f} s",
+        f"  {'milliseconds':<38} {'median':>9} {'p95':>9} {'highest':>9} {'n':>5}",
+    ]
+    lines += [
+        f"  {_FIGURES[f.name]:<38} {f.p50_ms:>9.2f} {f.p95_ms:>9.2f} {f.highest_ms:>9.2f} "
+        f"{f.count:>5}"
+        for f in result.figures
+    ]
+    lines += [
+        f"  {span.pool}: {_gib(span.lowest_bytes)} to {_gib(span.highest_bytes)} free of "
+        f"{_gib(span.capacity_bytes)}"
+        for span in result.pools
+    ]
+    if result.commit is not None:
+        low, high = _gib(result.commit.lowest_bytes), _gib(result.commit.highest_bytes)
+        lines.append(
+            f"  commit limit: {low} to {high} free of {_gib(result.commit.capacity_bytes)}"
+        )
+    lines += [f"  NOT COMPLETE: {problem}" for problem in result.problems]
+    lines += [f"settings from {source}", f"kept in {folder}", "next: ballast tune"]
+    return "\n".join(lines)
+
+
+def _bench_options(func: _F) -> _F:
+    for option in reversed(
+        (
+            click.option(
+                "--config",
+                "config_path",
+                type=click.Path(path_type=Path),
+                default=None,
+                help="Use the pools and settings of this ballastd.toml. Default: the settings of "
+                "the daemon on this machine, and the pools of your own ballastd.toml, else what "
+                "is detected.",
+            ),
+            click.option(
+                "--set",
+                "changes",
+                multiple=True,
+                metavar="NAME=VALUE",
+                help="Another value of a bench_* or tune_* setting, this time only. "
+                "`ballast advanced show` lists them.",
+            ),
+            _connection_options,
+            json_option,
+        )
+    ):
+        func = option(func)
+    return func
+
+
+@main.command()
+@_bench_options
+def bench(
+    config_path: Path | None,
+    changes: tuple[str, ...],
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Measure how fast ballastd is on this machine. Touches no workload.
+
+    It reads the memory a few times, and times a private daemon that launches nothing. Raw data
+    and the result are kept in a new folder outside the repository. Exits 1 if a part failed.
+    """
+    client = _resolve_client("read", url, uds, token, timeout, as_json=as_json)
+    context = _bench_context(config_path, client, changes, as_json)
+    result, folder = _run_bench(context, as_json)
+    data = {**result.model_dump(mode="json"), "folder": str(folder)}
+    _emit(as_json, data, lambda: _human_bench(result, folder, context.source))
+    if not result.complete:
+        raise SystemExit(EXIT_FAILED)
+
+
+def _human_tune(plan: TunePlan, *, applied: bool) -> str:
+    def shown(unit: str, value: float) -> str:
+        return _setting_text({"unit": unit}, value)
+
+    lines = [f"from {plan.run_id}"]
+    lines += [
+        f"  {'changed' if applied else 'change'} {c.name}: {shown(c.unit, c.current)} -> "
+        f"{shown(c.unit, c.proposed)}  ({c.why})"
+        for c in plan.changes
+    ]
+    lines += [f"  keep {k.name}  ({k.why})" for k in plan.kept]
+    for a in plan.advice:
+        now = "not known" if a.current is None else _gib(a.current)
+        lines += [
+            f"  by hand, floor of pool {a.pool}: {now} -> {_gib(a.proposed)}  ({a.why})",
+            f"    in ballastd.toml, then restart the daemon: {a.line}",
+        ]
+    if applied:
+        lines.append("applied. Undo: ballast advanced reset NAME")
+    elif plan.changes:
+        lines.append("nothing was changed. To apply it: ballast tune --apply")
+    else:
+        lines.append("no setting needs a change")
+    return "\n".join(lines)
+
+
+def _tune_result(
+    context: _BenchContext, run_id: str | None, file: Path | None, as_json: bool
+) -> BenchResult:
+    from ballastd.bench.result import (  # noqa: PLC0415
+        latest_run,
+        load_run,
+        output_folder,
+        read_result,
+    )
+
+    def find() -> BenchResult | None:
+        if file is not None:
+            return read_result(file)
+        folder = output_folder(context.settings.bench_output_dir)
+        if run_id is not None:
+            return load_run(folder, run_id)
+        try:
+            return latest_run(folder)
+        except BenchResultMissing:
+            return None
+
+    return _bench_errors(as_json, find) or _run_bench(context, as_json)[0]
+
+
+@main.command()
+@click.option("--run", "run_id", default=None, help="Use this benchmark. Default: the newest.")
+@click.option(
+    "--result",
+    "file",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Use this result.json, or the folder it is in.",
+)
+@click.option("--apply", "apply_it", is_flag=True, help="Change the settings of the daemon.")
+@_bench_options
+def tune(
+    run_id: str | None,
+    file: Path | None,
+    apply_it: bool,
+    config_path: Path | None,
+    changes: tuple[str, ...],
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    timeout: float,
+    as_json: bool,
+) -> None:
+    """Propose settings for this machine from a benchmark, and say why.
+
+    Changes nothing without --apply. That needs the daemon, which checks the proposal again and
+    refuses it if it is another one by now. Runs a benchmark first if there is none. A proposal is
+    only ever more careful than what is set. Safety floors are advice: you change them yourself.
+    """
+    if (run_id and file) or (apply_it and (file or changes or config_path)):
+        message = (
+            "--apply uses the settings and results of the daemon: not with --result, --set or "
+            "--config"
+            if apply_it
+            else "--run and --result exclude each other"
+        )
+        _fail(EXIT_INVALID, "invalid_arguments", message, as_json=as_json)
+    role: Role = "mutate" if apply_it else "read"
+    client = _resolve_client(role, url, uds, token, timeout, as_json=as_json)
+    if apply_it:
+        plan = _apply_tuning(client, run_id, as_json)
+    else:
+        plan = _local_plan(
+            _bench_context(config_path, client, changes, as_json), run_id, file, as_json
+        )
+    data = {**plan.model_dump(mode="json"), "applied": apply_it and bool(plan.changes)}
+    _emit(as_json, data, lambda: _human_tune(plan, applied=bool(data["applied"])))
+
+
+def _local_plan(
+    context: _BenchContext, run_id: str | None, file: Path | None, as_json: bool
+) -> TunePlan:
+    from ballastd.bench.result import machine_class  # noqa: PLC0415
+    from ballastd.bench.tune import propose  # noqa: PLC0415
+
+    result = _tune_result(context, run_id, file, as_json)
+    return _bench_errors(
+        as_json,
+        lambda: propose(
+            result,
+            context.settings,
+            context.pools,
+            here=machine_class(),
+            at=datetime.now(UTC),
+        ),
+    )
+
+
+def _apply_tuning(client: BallastClient, run_id: str | None, as_json: bool) -> TunePlan:
+    """The daemon plans and applies: it has the settings, and only its own machine's results."""
+    from ballastd.bench.tune import TunePlan  # noqa: PLC0415
+
+    asked = {} if run_id is None else {"run_id": run_id}
+
+    def ask() -> TunePlan:
+        try:
+            plan = TunePlan.model_validate(client.call("POST", "/tune/plan", asked))
+            chosen = {"run_id": plan.run_id, "plan_id": plan.plan_id}
+            if plan.changes:
+                client.call("POST", "/tune/apply", chosen)
+        except ApiError as exc:
+            if exc.code != "not_found" and exc.status != 405:
+                raise
+            _fail(EXIT_REFUSED, "not_supported", "this daemon is too old for this", as_json=as_json)
+        return plan
+
+    plan: TunePlan = _client_errors(as_json, ask)
+    return plan
+
+
 # -- mcp -------------------------------------------------------------------------------
 
 
@@ -2538,8 +3091,7 @@ def mcp(
         asyncio.run(run_stdio(server))
         return
 
-    import uvicorn  # noqa: PLC0415
-
+    from ballastd import winloop  # noqa: PLC0415
     from ballastd.api.auth import AuthConfig, ensure_bind_allowed  # noqa: PLC0415
 
     try:
@@ -2548,7 +3100,7 @@ def mcp(
     except ConfigError as exc:
         _fail(EXIT_INVALID, exc.code, str(exc))
     click.echo(f"ballast mcp listening on http://{host}:{port}/mcp -> {client.target}", err=True)
-    uvicorn.run(
+    winloop.run_app(
         create_mcp_app(server, auth),
         host=host,
         port=port,
@@ -2647,6 +3199,7 @@ def mcp_config(
     show_default=True,
     help="Seconds between two looks at the daemon.",
 )
+@click.option("--from-menu", is_flag=True, hidden=True, help="Nobody reads the terminal.")
 @click.pass_context
 def tray(
     ctx: click.Context,
@@ -2655,6 +3208,7 @@ def tray(
     token: str | None,
     timeout: float,
     interval: float,
+    from_menu: bool,
 ) -> None:
     """Show the daemon's health, workloads and leases in the tray or menu bar.
 
@@ -2662,7 +3216,7 @@ def tray(
     limits these actions; reading the state is limited to 10 seconds.
     """
     if ctx.invoked_subcommand is not None:
-        given = [name for name in ctx.params if _is_given(ctx, name)]
+        given = [name.replace("_", "-") for name in ctx.params if _is_given(ctx, name)]
         if given:
             _fail(
                 EXIT_INVALID,
@@ -2671,10 +3225,20 @@ def tray(
                 "set BALLAST_URL or the default configuration instead",
             )
         return
+    from ballastd.clientconf import user_config_dir  # noqa: PLC0415
+    from ballastd.tray.alert import alert  # noqa: PLC0415
     from ballastd.tray.app import TrayApp  # noqa: PLC0415
     from ballastd.tray.desktop import DesktopUnavailable, open_desktop  # noqa: PLC0415
-    from ballastd.tray.local import find_local  # noqa: PLC0415
     from ballastd.tray.session import connect  # noqa: PLC0415
+    from ballastd.tray.setup import find_here  # noqa: PLC0415
+    from ballastd.tray.single import AlreadyRunning, only_one  # noqa: PLC0415
+
+    unseen = from_menu or sys.stderr is None
+
+    def refuse(code: str, message: str, shown: str | None = None) -> NoReturn:
+        if unseen:
+            alert(shown or message)
+        _fail(EXIT_INVALID, code, message)
 
     warned: set[str] = set()
 
@@ -2688,12 +3252,21 @@ def tray(
         dial()
         desktop = open_desktop(warn_once)
     except ValueError as exc:
-        _fail(EXIT_INVALID, "invalid_argument", str(exc))
+        refuse("invalid_argument", str(exc), _UNUSABLE)
     except DesktopUnavailable as exc:
-        _fail(EXIT_INVALID, "tray_unavailable", str(exc))
+        refuse("tray_unavailable", str(exc))
     named = url is not None or uds is not None
-    here = (lambda: None) if named else find_local
-    TrayApp(desktop, dial, find_local=here, interval_s=interval).run()
+    directory = user_config_dir()
+    here = (lambda: None) if named else (lambda: find_here(directory, os.environ))
+    watched = uds or url or os.environ.get("BALLAST_UDS") or os.environ.get("BALLAST_URL") or ""
+    try:
+        with only_one(directory, watched):
+            TrayApp(desktop, dial, find_local=here, interval_s=interval).run()
+    except AlreadyRunning:
+        message = "ballastd is running already: look for its icon next to the clock"
+        if unseen:
+            alert(message)
+        click.echo(message)
 
 
 def _is_given(ctx: click.Context, name: str) -> bool:
@@ -2705,12 +3278,43 @@ def tray_autostart() -> None:
     """Start the tray at login, for this user only."""
 
 
+def _require_tray_extra(as_json: bool) -> None:
+    from ballastd.tray.autostart import missing_modules  # noqa: PLC0415
+    from ballastd.tray.desktop import DesktopUnavailable, require_backend  # noqa: PLC0415
+
+    if missing := missing_modules():
+        _fail(
+            EXIT_INVALID,
+            "tray_unavailable",
+            f"the tray would not start, {' and '.join(missing)} missing: install `ballastd[tray]`",
+            as_json=as_json,
+        )
+    try:
+        require_backend()
+    except DesktopUnavailable as exc:
+        _fail(EXIT_INVALID, "tray_unavailable", str(exc), as_json=as_json)
+
+
 def _autostart_result(as_json: bool, change: Callable[[Any], None]) -> None:
-    from ballastd.service import ServiceError  # noqa: PLC0415
     from ballastd.tray.autostart import autostart  # noqa: PLC0415
 
+    _entry_result(
+        as_json, change, autostart, ("start at login", "enabled", "disabled"), "autostart enable"
+    )
+
+
+def _entry_result(
+    as_json: bool,
+    change: Callable[[Any], None],
+    find: Callable[[], Any],
+    words: tuple[str, str, str],
+    again: str,
+) -> None:
+    from ballastd.service import ServiceError  # noqa: PLC0415
+
+    what, on, off = words
     try:
-        entry = autostart()
+        entry = find()
         change(entry)
         enabled = entry.is_enabled()
         program = entry.program() if enabled else None
@@ -2722,15 +3326,15 @@ def _autostart_result(as_json: bool, change: Callable[[Any], None]) -> None:
             "program_found": works if enabled else None,
         }
     except (OSError, ServiceError) as exc:
-        _fail(EXIT_INVALID, "autostart_failed", str(exc), as_json=as_json)
-    state = "enabled" if data["enabled"] else "disabled"
-    _emit(as_json, data, lambda: f"start at login: {state} ({data['location']})")
+        _fail(EXIT_INVALID, f"{again.partition(' ')[0]}_failed", str(exc), as_json=as_json)
+    state = on if data["enabled"] else off
+    _emit(as_json, data, lambda: f"{what}: {state} ({data['location']})")
     if enabled and not ours:
         _warn(f"{data['location']} was not made by ballast")
     elif enabled and not works:
         _warn(
             f"the entry starts {program or 'a program that cannot be read from it'}, which is "
-            "not there: run `ballast tray autostart enable` again"
+            f"not there: run `ballast tray {again}` again"
         )
 
 
@@ -2738,16 +3342,10 @@ def _autostart_result(as_json: bool, change: Callable[[Any], None]) -> None:
 @json_option
 def tray_autostart_enable(as_json: bool) -> None:
     """Start the tray at every login. Enabling it again updates the path."""
-    from ballastd.tray.autostart import missing_modules, tray_command  # noqa: PLC0415
+    from ballastd.tray.autostart import login_command  # noqa: PLC0415
 
-    if missing := missing_modules():
-        _fail(
-            EXIT_INVALID,
-            "tray_unavailable",
-            f"the tray would not start, {' and '.join(missing)} missing: install `ballastd[tray]`",
-            as_json=as_json,
-        )
-    _autostart_result(as_json, lambda entry: entry.enable(tray_command()))
+    _require_tray_extra(as_json)
+    _autostart_result(as_json, lambda entry: entry.enable(login_command()))
 
 
 @tray_autostart.command("disable")
@@ -2762,6 +3360,45 @@ def tray_autostart_disable(as_json: bool) -> None:
 def tray_autostart_status(as_json: bool) -> None:
     """Say whether the tray starts at login."""
     _autostart_result(as_json, lambda _: None)
+
+
+@tray.group("shortcut")
+def tray_shortcut() -> None:
+    """Put ballastd into the menu of programs, for this user only.
+
+    Start menu on Windows, ~/Applications on macOS, the application menu on Linux.
+    """
+
+
+def _shortcut_result(as_json: bool, change: Callable[[Any], None]) -> None:
+    from ballastd.tray.shortcut import shortcut  # noqa: PLC0415
+
+    words = ("in the menu of programs", "yes", "no")
+    _entry_result(as_json, change, shortcut, words, "shortcut install")
+
+
+@tray_shortcut.command("install")
+@json_option
+def tray_shortcut_install(as_json: bool) -> None:
+    """Add the shortcut. Installing it again updates the path."""
+    from ballastd.tray.shortcut import menu_command  # noqa: PLC0415
+
+    _require_tray_extra(as_json)
+    _shortcut_result(as_json, lambda entry: entry.enable(menu_command()))
+
+
+@tray_shortcut.command("remove")
+@json_option
+def tray_shortcut_remove(as_json: bool) -> None:
+    """Remove the shortcut and its icon."""
+    _shortcut_result(as_json, lambda entry: entry.disable())
+
+
+@tray_shortcut.command("status")
+@json_option
+def tray_shortcut_status(as_json: bool) -> None:
+    """Say whether the shortcut is there. Warns if what it starts is not."""
+    _shortcut_result(as_json, lambda _: None)
 
 
 # -- service ---------------------------------------------------------------------------

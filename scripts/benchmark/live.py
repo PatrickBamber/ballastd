@@ -6,15 +6,14 @@ import os
 import random
 import time
 from pathlib import Path
-from typing import Any
 
+from ballastd.bench.timing import Call, timed_requests
 from ballastd.client import BallastClient
 from ballastd.clientconf import resolve_connection
 from benchmark.common import (
     cgroup_of,
     cpu_seconds,
     gpu_by_pid,
-    milliseconds,
     now,
     pids_of,
     record_run,
@@ -91,7 +90,7 @@ def latency(
     client: BallastClient, daemon: str, workload: str, rounds: int, requests: int
 ) -> list[Row]:
     rows: list[Row] = []
-    calls: list[tuple[str, str, Any]] = [
+    calls: list[Call] = [
         ("GET", "/health", None),
         ("GET", "/status", None),
         ("GET", "/workloads", None),
@@ -102,22 +101,16 @@ def latency(
     for method, path, body in calls:
         client.request(method, path, body)
     for number in range(1, rounds + 1):
-        batch = calls * requests
-        order.shuffle(batch)
-        for method, path, body in batch:
-            begun = time.monotonic()
-            answer = client.request(method, path, body)
-            if answer.status != 200:
-                raise RuntimeError(f"{method} {path} answered {answer.status}")
-            rows.append(
-                {
-                    "daemon": daemon,
-                    "round": number,
-                    "endpoint": f"{method} {path}",
-                    "ms": milliseconds(begun),
-                    "status": answer.status,
-                }
-            )
+        rows += (
+            {
+                "daemon": daemon,
+                "round": number,
+                "endpoint": f"{answer.method} {answer.path}",
+                "ms": answer.ms,
+                "status": answer.status,
+            }
+            for answer in timed_requests(client, calls, requests, order)
+        )
     return rows
 
 

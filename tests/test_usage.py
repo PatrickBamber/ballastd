@@ -135,3 +135,12 @@ def test_equal_totals_with_other_counters_are_use() -> None:
     see(tracker, QUIET, 0, 0)
     see(tracker, replace(QUIET, counters=frozenset({("t", "e=1", 5.0)})), 500, 500)
     assert use(tracker) == InUse(500)
+
+
+def test_seen_is_forgotten_when_the_workload_stops() -> None:
+    tracker = UseTracker()
+    assert not tracker.seen("w")
+    see(tracker, QUIET, 0, 0)
+    assert tracker.seen("w")
+    tracker.keep_only(())
+    assert not tracker.seen("w")

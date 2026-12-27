@@ -212,3 +212,21 @@ the page and in the tray; Cancel signs nothing in; the address bar never holds a
 without installing it. None contains a token.
 
 Then `kill %1 %2; rm -rf "$TWO"`.
+
+## 10. Benchmark and tuning
+
+Against the daemon of section 1 (start it again if you cleaned up). Give it a scratch output folder and a low share of time, so that
+`tune` is likely to propose a change. `--set` would not do: the daemon applies from its own folder.
+
+```sh
+ballast advanced set bench_output_dir="$WORK/bench" tune_sweep_percent=0.1 --url "$BALLAST_URL"
+ballast bench --url "$BALLAST_URL"
+ballast tune --url "$BALLAST_URL"
+ballast tune --apply --url "$BALLAST_URL"
+ballast advanced reset sweep_interval_s --url "$BALLAST_URL"
+```
+
+Expect: `bench` exits 0 and names a folder in `$WORK/bench` with `raw.jsonl`, `result.json` and `daemon.log`; `tune` changes nothing;
+`tune --apply` reports each change, and `ballast advanced show` then says `changed here` for it. "no setting needs a change" is also a
+correct answer. No private daemon is left running.
+

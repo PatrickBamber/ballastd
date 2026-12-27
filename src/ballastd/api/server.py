@@ -66,12 +66,14 @@ from ballastd.api.fleet import register_fleet
 from ballastd.api.guardviews import register_guard_views
 from ballastd.api.machines import register_machines
 from ballastd.api.placement import register_placement
+from ballastd.api.queueview import register_fleet_queue
 from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings, build_components
 from ballastd.api.schemas import (
     AcquireRequest,
     ActivateRequest,
     AutoOptimiseRequest,
     DrainBody,
+    NoArguments,
     OptimiseApplyRequest,
     OwnerRequest,
     PlanRequest,
@@ -81,6 +83,8 @@ from ballastd.api.schemas import (
     ReservationRenewBody,
     ReserveRequest,
     StopRequest,
+    TuneApplyRequest,
+    TunePlanRequest,
 )
 from ballastd.api.service import BallastService
 from ballastd.api.signin import OPEN_SIGN_IN_PATHS, SignInRefused, SignIns, register_sign_in
@@ -89,6 +93,11 @@ from ballastd.autosettings import AutoSettingsChange
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.errors import (
     BallastError,
+    BenchFailed,
+    BenchOutputRefused,
+    BenchResultMissing,
+    BenchResultUnusable,
+    BenchRunning,
     ConfigError,
     DriverError,
     GateClosed,
@@ -106,6 +115,7 @@ from ballastd.errors import (
     SettingsNotSaved,
     StateStoreError,
     TopologyError,
+    TuningChanged,
     UnknownLease,
     UnknownPlan,
     UnknownPool,
@@ -128,6 +138,7 @@ from ballastd.orchestrator import (
     InsufficientMemory,
     LeaseEvicted,
     OrchestratorInconsistent,
+    QueuedBehind,
     RecentlyEvicted,
     RecoveryBlocked,
     ShuttingDown,
@@ -137,6 +148,7 @@ from ballastd.orchestrator import (
     WorkloadBusy,
 )
 from ballastd.ownership import OwnershipChange
+from ballastd.winloop import loop_factory
 
 __all__ = [
     "ApiError",
@@ -157,6 +169,8 @@ _CONNECTED_S = 0.5
 """How often to look whether the caller of a waiting request is still there."""
 
 _DRAIN_ALL = DrainBody()
+_NO_ARGUMENTS = NoArguments()
+_NEWEST_RUN = TunePlanRequest()
 
 _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (UnknownSpec, 404),
@@ -174,6 +188,7 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (OwnerIdentityRequired, 422),
     (ReservationConflict, 409),
     (InsufficientMemory, 409),
+    (QueuedBehind, 409),
     (EvictionFailed, 409),
     (DrainNotApproved, 409),
     (EvictionNotApproved, 409),
@@ -188,6 +203,12 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (Draining, 503),
     (StateStoreError, 503),
     (SettingsNotSaved, 503),
+    (BenchResultMissing, 404),
+    (BenchRunning, 409),
+    (BenchFailed, 503),
+    (BenchOutputRefused, 409),
+    (BenchResultUnusable, 409),
+    (TuningChanged, 409),
     (ProbeError, 503),
     (StartFailed, 502),
     (DriverError, 502),
@@ -514,6 +535,22 @@ def _advanced_routes(app: FastAPI) -> None:
         return _json(_service(request).change_advanced_settings(body))
 
 
+def _bench_routes(app: FastAPI) -> None:
+    @app.post("/bench")
+    async def bench(_: Mutate, request: Request, body: NoArguments = _NO_ARGUMENTS) -> JSONResponse:
+        return _json(await _service(request).bench())
+
+    @app.post("/tune/plan")
+    async def tune_plan(
+        _: Read, request: Request, body: TunePlanRequest = _NEWEST_RUN
+    ) -> JSONResponse:
+        return _json(await _service(request).tune_plan(body))
+
+    @app.post("/tune/apply")
+    async def tune_apply(body: TuneApplyRequest, _: Mutate, request: Request) -> JSONResponse:
+        return _json(await _service(request).tune_apply(body))
+
+
 def _open_links(directory: Path, name: str) -> Links | None:
     """Linked machines are an extra: without them, this one is managed all the same."""
     try:
@@ -540,6 +577,7 @@ def create_app(
     auth = replace(settings.auth, sessions=signins)
     if links:
         runtime.on_shutdown.append(links.begin_shutdown)
+        runtime.listener = lambda: links.listening
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -567,6 +605,7 @@ def create_app(
     environments.install(_access)
     register_placement(app, environments.members, environments.request)
     register_fleet(app, environments.members, environments.request, _require(Scope.READ))
+    register_fleet_queue(app, environments.members, environments.request, _require(Scope.READ))
     register_machines(
         app,
         links,
@@ -656,14 +695,18 @@ def _install_routes(app: FastAPI, service: BallastService, auth: AuthConfig) -> 
             spec = _service(request).runtime.orchestrator.spec(body.workload)
             if spec.placement_group != body.placement_group:
                 raise ApiError(409, "placement_changed", "Profile changed. Request a new plan.")
-        result = await _service(request).acquire(
+        acquiring = _service(request).acquire(
             body.workload,
             body.owner,
             ttl_s=body.ttl_s,
             idle_ttl_s=body.idle_ttl_s,
             approved_victims=body.approved_victims,
+            wait_s=body.wait_s,
+            estimate_s=body.estimate_s,
         )
-        return _json(result, 201)
+        if body.wait_s:
+            return _json(await _while_connected(request, acquiring), 201)
+        return _json(await acquiring, 201)
 
     @app.post("/leases/{lease_id}/renew")
     async def renew(lease_id: str, body: OwnerRequest, _: Mutate, request: Request) -> JSONResponse:
@@ -746,6 +789,7 @@ def _install_extras(app: FastAPI) -> None:
     _optimise_routes(app)
     _ownership_routes(app)
     _advanced_routes(app)
+    _bench_routes(app)
 
     @app.get("/about")
     async def about(_: Read, request: Request) -> JSONResponse:
@@ -867,8 +911,12 @@ def _remove_stale_socket(path: Path, lock_fd: int) -> None:
     if _answers(path):
         raise ConfigError(f"{path} is in use by a running server")
     record = _read_record(lock_fd)
-    with suppress(FileNotFoundError):
+    try:
         found = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(found.st_mode):
+        raise ConfigError(f"{path} exists and is not a socket")
     if record != _identity(found):
         raise ConfigError(
             f"{path} is a socket that ballastd has no record of (0.2.0 left one at every stop); "
@@ -1061,8 +1109,8 @@ def serve(
         await task
 
     try:
-        with _stopping_on_ctrl_break(server):
-            asyncio.run(main())
+        with _stopping_on_ctrl_break(server), asyncio.Runner(loop_factory=loop_factory()) as runner:
+            runner.run(main())
     finally:
         bound.close()
     return bool(server.started)

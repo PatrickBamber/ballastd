@@ -19,6 +19,8 @@ from ballastd.api.schemas import (
     ReservationReleaseArgs,
     ReservationRenewArgs,
     ReserveRequest,
+    TuneApplyRequest,
+    TunePlanRequest,
 )
 from ballastd.autosettings import AutoSettingsChange
 from ballastd.mcp import SUPPORTED_PROTOCOL_VERSIONS, McpServer, ToolFailure
@@ -79,6 +81,15 @@ class StubBackend:
         return {}
 
     async def change_advanced_settings(self, change: AdvancedSettingsChange) -> dict[str, Any]:
+        return {}
+
+    async def bench(self) -> dict[str, Any]:
+        return {}
+
+    async def tune_plan(self, request: TunePlanRequest) -> dict[str, Any]:
+        return {}
+
+    async def tune_apply(self, request: TuneApplyRequest) -> dict[str, Any]:
         return {}
 
     async def auto_settings(self) -> dict[str, Any]:
@@ -269,6 +280,9 @@ class TestTools:
             "set_auto_optimise_settings",
             "get_advanced_settings",
             "set_advanced_settings",
+            "run_benchmark",
+            "plan_tuning",
+            "apply_tuning",
         }
         for tool in tools:
             schema = tool["inputSchema"]

@@ -5,11 +5,17 @@ from __future__ import annotations
 import json
 import shutil
 from collections.abc import Sequence
+from typing import Final
 
 from ballastd_coord import filelock
 from ballastd_coord.platforms.base import output
 
 __all__ = ["Ballast", "parse_family", "used_below"]
+
+_BALLAST_TIMEOUT_S: Final = 45.0
+"""``ballast`` starts a Python with many modules, which took about 20 s on a loaded Windows
+computer. Its own ``--timeout`` bounds only the wait for the daemon. Giving up too early means that
+memory is no longer reserved with ballastd, without a word."""
 
 
 def parse_family(text: str, root: int) -> int:
@@ -53,7 +59,7 @@ class Ballast:
         """``None`` if ballastd is not installed, not running, or does not let this user look."""
         if self.command is None:
             return None
-        text = output([self.command, "status", "--json", "--timeout", "5"])
+        text = output([self.command, "status", "--json", "--timeout", "5"], _BALLAST_TIMEOUT_S)
         if text is None:
             return None
         try:

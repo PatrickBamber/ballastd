@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import importlib
 import io
+import os
 import subprocess
 import threading
 import webbrowser
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
 
     from ballastd.tray.app import Desktop
 
-__all__ = ["DesktopUnavailable", "load_icon", "open_desktop"]
+__all__ = ["DesktopUnavailable", "load_icon", "open_desktop", "require_backend"]
 
 _NAME = "ballast-tray"
 _TITLE = "ballastd"
@@ -127,8 +128,7 @@ class _PystrayDesktop:
 
 class LinuxDesktop(_PystrayDesktop):
     def __init__(self, pystray: Any, warn: Callable[[str], None]) -> None:
-        if not pystray.Icon.HAS_MENU:
-            raise DesktopUnavailable(_LINUX_HELP)
+        _require_menu(pystray)
         super().__init__(pystray)
         repository = importlib.import_module("gi.repository")
         self._glib, self._gtk = repository.GLib, repository.Gtk
@@ -311,11 +311,43 @@ class WindowsDesktop(_PystrayDesktop):
         return bool(user32.MessageBoxW(None, text, _TITLE, style) == _IDOK)
 
 
+def _require_menu(pystray: Any) -> None:
+    """The backend for plain X11, which needs no system package, has no menu."""
+    if not pystray.Icon.HAS_MENU:
+        raise DesktopUnavailable(_LINUX_HELP)
+
+
+def require_backend() -> None:
+    """:class:`DesktopUnavailable` if a tray cannot start on this Linux system.
+
+    Outside a graphical session, as over SSH, pystray never loads. Then only the system packages
+    are looked for, as the entry that is about to be made is for a later session.
+    """
+    if not hostos.is_linux():
+        return
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        _require_menu(_load_pystray())
+        return
+    try:
+        importlib.import_module("gi").require_version("Gtk", "3.0")
+    except Exception:  # noqa: BLE001
+        raise DesktopUnavailable(_LINUX_HELP) from None
+
+
 def open_desktop(warn: Callable[[str], None]) -> Desktop:
     """The desktop of this session; :class:`DesktopUnavailable` if it has none to offer."""
+    pystray = _load_pystray()
+    if hostos.is_windows():
+        return WindowsDesktop(pystray)
+    if hostos.is_macos():
+        return MacDesktop(pystray)
+    return LinuxDesktop(pystray, warn)
+
+
+def _load_pystray() -> Any:
     try:
         importlib.import_module("PIL.Image")
-        pystray = importlib.import_module("pystray")
+        return importlib.import_module("pystray")
     except ModuleNotFoundError as exc:
         if exc.name in {"PIL", "pystray"}:
             raise DesktopUnavailable(
@@ -324,11 +356,6 @@ def open_desktop(warn: Callable[[str], None]) -> Desktop:
         raise DesktopUnavailable(_no_backend(exc)) from None
     except Exception as exc:  # noqa: BLE001
         raise DesktopUnavailable(_no_backend(exc)) from None
-    if hostos.is_windows():
-        return WindowsDesktop(pystray)
-    if hostos.is_macos():
-        return MacDesktop(pystray)
-    return LinuxDesktop(pystray, warn)
 
 
 def _no_backend(exc: Exception) -> str:

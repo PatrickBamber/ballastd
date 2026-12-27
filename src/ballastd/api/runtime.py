@@ -23,16 +23,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from ballastd import failedoutput, hostos
-from ballastd.advancedsettings import AdvancedBook, AdvancedSettingsChange
+from ballastd import __version__, failedoutput, hostos
+from ballastd.advancedsettings import AdvancedBook, AdvancedSettings, AdvancedSettingsChange
 from ballastd.api.auth import AuthConfig, ensure_bind_allowed, ensure_origins_allowed
-from ballastd.audit import audit
+from ballastd.audit import AuditEvent, AuditValue, audit, listen
 from ballastd.autosettings import AutoSettingsChange, SettingsBook
 from ballastd.config import DEFAULT_PORT, DaemonConfig, DriverKind, concrete_cgroup_parent
 from ballastd.drivers.dispatch import DispatchDriver
@@ -59,6 +61,7 @@ from ballastd.orchestrator import (
     recover,
 )
 from ballastd.orchestrator.attribution import HostAttributor, ReservationAttributor
+from ballastd.orchestrator.host_guard import HostGuard, HostVerdict
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
 from ballastd.orchestrator.optimise import Optimiser, Reader
 from ballastd.orchestrator.quickwatch import CALM_S, LoadSensor, QuickWatch
@@ -70,20 +73,39 @@ from ballastd.probes import (
     CgroupV2Probe,
     DrmFdinfoProbe,
     LinuxUMAProbe,
+    MacosPressureProbe,
     MacosPrivateMemory,
     NvmlProbe,
     ProcessGroupProbe,
+    ProgramList,
     RocmSysfsProbe,
     SharedGpuUsage,
     WindowsGpuProbe,
     WindowsJobProbe,
     WindowsMemoryProbe,
 )
-from ballastd.probes.protocol import CgroupProbe, GpuVendor, SystemPressureProbe
+from ballastd.probes.protocol import (
+    CgroupProbe,
+    GpuVendor,
+    HostPressureProbe,
+    SystemPressureProbe,
+)
+from ballastd.reservation import PidTarget
 from ballastd.store import DB_FILENAME, StateStore
 from ballastd.store.lock import StateDirLock
 from ballastd.store.migrations import MigrationReport, open_store
+from ballastd.telemetry import (
+    TelemetryLog,
+    decision_record,
+    programs_record,
+    sample_record,
+    start_record,
+    stop_record,
+)
 from ballastd.topology import PoolKind
+
+if TYPE_CHECKING:
+    from ballastd.links import ListenerState
 
 __all__ = [
     "FAKE_BOOT_ID",
@@ -96,6 +118,8 @@ __all__ = [
 
 log = logging.getLogger("ballastd")
 
+_FIRST_READING_POLL_S = 0.25
+
 #: Boot id of the in-memory ``fake`` driver (it never spawns real processes).
 FAKE_BOOT_ID = "00000000-0000-4000-8000-000000000000"
 
@@ -106,7 +130,7 @@ class Components:
     sweeper: SweepSource
     cgroups: CgroupProbe
     boot_id: str
-    guard: ThrashGuard | None = None
+    guard: ThrashGuard | HostGuard | None = None
     liveness: ProcessLiveness | None = None
     """Reaper liveness (``None``: the driver's view)."""
     attributor: ReservationAttributor | None = None
@@ -117,10 +141,15 @@ class Components:
     """What the system says about its memory, for people only (``None``: it says nothing)."""
 
 
-def macos_components(config: DaemonConfig, probe: ProcessGroupProbe | None = None) -> Components:
+def macos_components(
+    config: DaemonConfig,
+    probe: ProcessGroupProbe | None = None,
+    pressure: HostPressureProbe | None = None,
+) -> Components:
     """The ``process`` driver on macOS: process groups, ``ps`` and ``vm_stat``.
 
-    There is no PSI, so no thrash guard; the kernel's own pressure level is only shown.
+    There is no PSI. :class:`HostGuard` takes its place: the pressure level of the kernel, the
+    segments of the compressor, swap and the disk behind it.
     Reservations can be attributed to a process with its descendants, not to a cgroup.
     A VRAM pool cannot be observed and is refused.
     """
@@ -141,6 +170,7 @@ def macos_components(config: DaemonConfig, probe: ProcessGroupProbe | None = Non
         ),
         groups,
         groups.host.read_boot_id(),
+        HostGuard(pressure or MacosPressureProbe(), ProgramList(), config.advanced),
         attributor=HostAttributor(groups),
         pressure=groups.host,
     )
@@ -252,6 +282,13 @@ class ServerSettings:
         ensure_origins_allowed(self.config.api.origins, self.auth)
 
 
+async def _wait(event: asyncio.Event, seconds: float) -> None:
+    """Until ``event`` is set, which clears it, or ``seconds`` have passed."""
+    with suppress(TimeoutError):
+        await asyncio.wait_for(event.wait(), seconds)
+    event.clear()
+
+
 class DaemonRuntime:
     def __init__(
         self,
@@ -272,7 +309,16 @@ class DaemonRuntime:
         self.recovery: RecoveryReport | None = None
         self.migration: MigrationReport | None = None
         self.last_reap_error: str | None = None
+        self.listener: Callable[[], ListenerState] | None = None
+        """How the listener for other machines does (``None``: there are no links)."""
+        self.telemetry: TelemetryLog | None = None
+        self._unlisten: list[Callable[[], None]] = []
+        self._refused: frozenset[str] = frozenset()
+        self._refused_lock = threading.Lock()
+        self._noted = asyncio.Event()
         self._stop = asyncio.Event()
+        self._sweep_now, self._auto_now = asyncio.Event(), asyncio.Event()
+        """Set when the interval changed, so that a shorter one does not wait for the longer one."""
         self._tasks: list[asyncio.Task[None]] = []
 
     @property
@@ -321,8 +367,26 @@ class DaemonRuntime:
 
     def change_advanced_settings(self, change: AdvancedSettingsChange) -> None:
         """Saved, and in force at once."""
-        self.orchestrator.set_commit_guard(self.advanced_settings.change(change).commit())
-        audit("settings.advanced", **change.model_dump(exclude_unset=True))
+        self._apply_advanced(self.advanced_settings.change(change))
+        self.optimiser.allow_age(self.sweep_max_age_s)
+        if "sweep_interval_s" in change.model_fields_set:
+            self._sweep_now.set()
+            self._auto_now.set()
+        audit("settings.advanced", **change.audited())
+
+    def _apply_advanced(self, settings: AdvancedSettings) -> None:
+        self.orchestrator.set_commit_guard(settings.commit())
+        self.orchestrator.set_queue_rules(settings.queue())
+        if self.host_guard is not None:
+            self.host_guard.configure(settings)
+        if self.telemetry is not None:
+            self.telemetry.configure(settings)
+        self._noted.set()
+
+    @property
+    def host_guard(self) -> HostGuard | None:
+        guard = self.components.guard if self.components else None
+        return guard if isinstance(guard, HostGuard) else None
 
     def change_auto_settings(self, change: AutoSettingsChange) -> None:
         """Saved, and in force from the next sample on."""
@@ -342,7 +406,9 @@ class DaemonRuntime:
     @property
     def sweep_max_age_s(self) -> float:
         """Observations older than this are stale (``/ready`` fails, ``/status`` says so)."""
-        return 3 * self.config.daemon.sweep_interval_s + 5.0
+        book = self._advanced_settings
+        settings = self.config.advanced if book is None else book.current
+        return 3 * settings.sweep_interval_s + 5.0
 
     @property
     def background_tasks(self) -> tuple[asyncio.Task[None], ...]:
@@ -416,6 +482,12 @@ class DaemonRuntime:
         components = self._factory(cfg, self.settings.driver)
         self.components = components
         store = self._open_store()
+        advanced = AdvancedBook(cfg.advanced, Path(cfg.state_dir))
+        self._advanced_settings = advanced
+        if advanced.problem is not None:
+            log.warning("advanced: %s; the configuration is used instead", advanced.problem)
+        if self.host_guard is not None:
+            self.host_guard.configure(advanced.current)
         try:
             self._check_launch_context(store)
             policies = {
@@ -446,11 +518,8 @@ class DaemonRuntime:
         self._store = store
         orchestrator.keep_output = partial(failedoutput.keep, Path(self.config.state_dir))
         self._orchestrator = orchestrator
-        advanced = AdvancedBook(cfg.advanced, Path(cfg.state_dir))
-        self._advanced_settings = advanced
-        if advanced.problem is not None:
-            log.warning("advanced: %s; the configuration is used instead", advanced.problem)
-        orchestrator.set_commit_guard(advanced.current.commit())
+        self._start_telemetry(advanced.current, components.boot_id)
+        self._apply_advanced(advanced.current)
         self.recovery = report
         for rid, why in report.dropped_reservations:
             log.warning("recovery: dropped reservation %s (%s)", rid, why)
@@ -496,18 +565,133 @@ class DaemonRuntime:
             asyncio.create_task(self._sweep_loop(), name="ballastd-sweep"),
             asyncio.create_task(self._reap_loop(reaper), name="ballastd-reaper"),
         ]
+        if self.telemetry is not None or self.host_guard is not None:
+            self._tasks.append(asyncio.create_task(self._host_loop(), name="ballastd-host"))
         if components.sensor is not None:
             quick = QuickWatch(
                 orchestrator, self._optimiser.cache, self.settings.read_metrics, components.sensor
             )
             self._tasks.append(asyncio.create_task(self._quick_loop(quick), name="ballastd-quick"))
 
+    def _start_telemetry(self, settings: AdvancedSettings, boot_id: str) -> None:
+        """The crash log, for real hosts only, and what the guard and the ledger tell it."""
+        loop = asyncio.get_running_loop()
+        if (guard := self.host_guard) is not None:
+            guard.on_admission = self._guard_judged
+            self._know_managed(guard)
+
+            def changed(event: AuditEvent, _: Mapping[str, AuditValue]) -> None:
+                if event.startswith(("lease.", "reservation.", "workload.")):
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(self._know_managed, guard)
+
+            self._unlisten.append(listen(changed))
+        if self.settings.driver != "process":
+            return
+        telemetry = TelemetryLog(
+            Path(self.config.state_dir) / "telemetry", settings, boot_id=boot_id
+        )
+        telemetry.note(start_record(__version__))
+
+        def decided(event: AuditEvent, fields: Mapping[str, AuditValue]) -> None:
+            telemetry.note(decision_record(event, fields))
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._noted.set)
+
+        self.telemetry = telemetry
+        self._unlisten.append(listen(decided))
+
+    async def _stop_telemetry(self) -> None:
+        while self._unlisten:
+            self._unlisten.pop()()
+        if self.telemetry is not None:
+            telemetry, self.telemetry = self.telemetry, None
+            telemetry.note(stop_record())
+            await asyncio.to_thread(telemetry.flush)
+            await asyncio.to_thread(telemetry.close)
+
+    def _guard_judged(self, verdict: HostVerdict, *, programs: bool = True) -> None:
+        """Said once for each set of reasons, however often a client asks again. A verdict
+        without a look at the other ``programs`` leaves what was said of them as it is."""
+        names = {s.name for s in verdict.signals if s.refuses} if verdict.refusing else set()
+        with self._refused_lock:
+            before = self._refused
+            unseen = not programs and verdict.enforced
+            found = frozenset(names | (before & {"processes"}) if unseen else names)
+            self._refused = found
+            if found and found != before:
+                audit("guard.refuse", signals=",".join(sorted(found)))
+            elif before and not found:
+                audit("guard.clear")
+
+    def _know_managed(self, guard: HostGuard) -> None:
+        """What the ledger counts already is no other program. Asked again after each change."""
+        if self._stop.is_set():
+            return
+        leases = (lease.process for lease in self.store.list_leases())
+        targets = (r.target for r in self.store.list_reservations())
+        guard.managed = frozenset(
+            [p.pid for p in leases if p is not None]
+            + [t.pid for t in targets if isinstance(t, PidTarget)]
+        )
+
+    async def _look_at_host(self) -> bool:
+        """One entry of the crash log: the figures first, as ``ps`` can take long on a host that
+        is short of memory. Whether the guard refuses new work."""
+        guard, telemetry = self.host_guard, self.telemetry
+        verdict = HostVerdict(False, (), None)
+        if guard is not None:
+            self._know_managed(guard)
+            verdict = await asyncio.to_thread(partial(guard.check, programs=False))
+            self._guard_judged(verdict, programs=False)
+        if telemetry is not None:
+            ledger = self.orchestrator.ledger
+            rooms = ((p.kind, ledger.pool_headroom(p.id)) for p in ledger.topology.pools)
+            pools = [
+                (kind.value, room.observed_available, room.headroom)
+                for kind, room in rooms
+                if room.observed_available is not None and room.headroom is not None
+            ]
+            telemetry.note(sample_record(verdict, pools))
+            await asyncio.to_thread(telemetry.flush)
+            count = self.advanced_settings.current.telemetry_processes
+            if guard is not None and count and self.advanced_settings.current.telemetry_log:
+                programs = await asyncio.to_thread(guard.read_programs)
+                if programs:
+                    telemetry.note(programs_record(programs, count))
+                    await asyncio.to_thread(telemetry.flush)
+        return verdict.refusing
+
+    async def _host_loop(self) -> None:
+        clock = asyncio.get_running_loop().time
+        while not self._stop.is_set():
+            refusing = False
+            try:
+                refusing = await self._look_at_host()
+            except Exception:
+                log.exception("looking at the memory of this host failed")
+            looked = clock()
+            while not self._stop.is_set():
+                settings = self.advanced_settings.current
+                pause = settings.telemetry_interval_s
+                if refusing:
+                    pause = min(pause, settings.telemetry_pressure_interval_s)
+                left = looked + pause - clock()
+                if left <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(self._noted.wait(), left)
+                except TimeoutError:
+                    break
+                self._noted.clear()
+                if self.telemetry is not None:
+                    await asyncio.to_thread(self.telemetry.flush)
+
     async def _sleep(self, seconds: float) -> None:
         with suppress(TimeoutError):
             await asyncio.wait_for(self._stop.wait(), seconds)
 
     async def _sweep_loop(self) -> None:
-        interval = self.config.daemon.sweep_interval_s
         while not self._stop.is_set():
             try:
                 await self.orchestrator.sweep()
@@ -519,20 +703,31 @@ class DaemonRuntime:
                 self.optimiser.sample_pressure()
             except Exception:
                 log.exception("automatic pressure sampling failed")
-            await self._sleep(interval)
+            await _wait(self._sweep_now, self.advanced_settings.current.sweep_interval_s)
 
     async def _auto_loop(self) -> None:
         while not self._stop.is_set():
-            await self._sleep(max(1.0, self.config.daemon.sweep_interval_s))
+            await _wait(self._auto_now, max(1.0, self.advanced_settings.current.sweep_interval_s))
             try:
                 await self.optimiser.automatic()
             except Exception:
                 log.exception("automatic optimisation failed")
 
+    async def _wait_for_use_reading(self, optimiser: Optimiser) -> None:
+        remaining = optimiser.interval_s
+        while remaining > 0 and not self._stop.is_set():
+            if optimiser.awaiting_first_reading():
+                return
+            pause = min(_FIRST_READING_POLL_S, remaining)
+            await self._sleep(pause)
+            remaining -= pause
+
     async def _use_loop(self, optimiser: Optimiser) -> None:
         while not self._stop.is_set():
             try:
                 await optimiser.observe()
+                await self._wait_for_use_reading(optimiser)
+                continue
             except BallastError as exc:
                 log.warning("reading the use of workloads failed: %s", exc)
             except Exception:
@@ -596,6 +791,7 @@ class DaemonRuntime:
                 # Never transfer ownership while a worker can still launch or bind.
                 log.warning("shutdown: launches/stops still in progress after %ss", drain_timeout_s)
                 await self._orchestrator.drain()
+        await self._stop_telemetry()
         if self._store is not None:
             self._store.close()
             self._store = None

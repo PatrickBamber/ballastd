@@ -24,13 +24,16 @@ from pydantic import (
 from pydantic.types import Strict
 
 from ballastd.autosettings import AutoSettings, Source
+from ballastd.bench.result import RunId
+from ballastd.bench.tune import Advice, Change
 from ballastd.lease import BootId, CgroupPath, Pid, StartTimeTicks, TimerRequest
 from ballastd.ledger import PoolHeadroom
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator.advice import AdviceKind, Level
+from ballastd.orchestrator.host_guard import SignalState, SignalUnit
 from ballastd.orchestrator.optimise import AutoMode, KeptCode
 from ballastd.ownership import OwnerIdentity, OwnershipSettings
-from ballastd.probes.protocol import PressureLevel
+from ballastd.probes.protocol import HostSignal, PressureLevel
 from ballastd.readiness import ReadinessProbe
 from ballastd.reservation import (
     DEFAULT_RESERVATION_TTL_S,
@@ -85,6 +88,8 @@ __all__ = [
     "PoolPlanView",
     "ProfileView",
     "PsiView",
+    "QueueView",
+    "QueuedView",
     "ReadyResponse",
     "RecoveryActionView",
     "ReleaseBody",
@@ -97,8 +102,12 @@ __all__ = [
     "ReservationView",
     "ReserveRequest",
     "ReserveResponse",
+    "ShareView",
     "StatusResponse",
     "StopRequest",
+    "TuneApplyRequest",
+    "TuneApplyResponse",
+    "TunePlanRequest",
     "WorkloadActivityView",
     "WorkloadSummary",
 ]
@@ -107,6 +116,13 @@ _State = Annotated[WorkloadState, Field(strict=False), BeforeValidator(enum_inpu
 
 
 # -- requests --------------------------------------------------------------------
+
+
+MAX_ESTIMATE_S = 30 * 86400.0
+
+ReserveWait = Annotated[float, Strict(), Field(ge=0, le=MAX_RESERVE_WAIT_S)]
+Estimate = Annotated[float, Strict(), Field(gt=0, le=MAX_ESTIMATE_S)]
+QueuePriority = Annotated[int, Strict(), Field(ge=-1000, le=1000)]
 
 
 class AcquireRequest(StrictModel):
@@ -127,6 +143,11 @@ class AcquireRequest(StrictModel):
     """The only workload ids this request may evict, usually a plan's ``victims``. If
     others are needed by then, it is refused (``eviction_not_approved``) and nothing is
     stopped. Omitted: any the eviction policy allows."""
+    wait_s: ReserveWait | None = None
+    """Wait up to this long in the queue for room instead of failing at once. The order of the
+    queue is ``queue_policy`` of the advanced settings."""
+    estimate_s: Estimate | None = None
+    """How long the work will take. Only the queue policy ``shortest`` looks at it."""
 
 
 class ReleaseRequest(StrictModel):
@@ -177,9 +198,6 @@ PositiveBytes = Annotated[int, Strict(), Field(gt=0, le=MAX_BYTES)]
 SizeText = Annotated[str, Strict(), StringConstraints(min_length=2, max_length=32)]
 
 
-ReserveWait = Annotated[float, Strict(), Field(ge=0, le=MAX_RESERVE_WAIT_S)]
-
-
 class ReserveRequest(StrictModel):
     """Body of ``POST /reservations`` (and the ``reserve_memory`` MCP tool).
 
@@ -210,6 +228,11 @@ class ReserveRequest(StrictModel):
     if the PID belongs to a later process by now."""
     identity: OwnerIdentity | None = None
     """Who the memory is for: thread, run, job. Shown to people, and not verified."""
+    queue_priority: QueuePriority | None = None
+    """A higher one goes first under the queue policy ``priority``. For an eviction the
+    reservation keeps priority 0."""
+    estimate_s: Estimate | None = None
+    """How long the work will take. Only the queue policy ``shortest`` looks at it."""
     wait_s: ReserveWait | None = None
     """Wait up to this many seconds for room, instead of failing at once, if other work
     holds the memory now. The check and the reservation stay one step, so between them
@@ -314,20 +337,26 @@ class AutoSettingsResponse(StrictModel):
     """Why saved changes were left out at the start."""
 
 
+AdvancedValue = StrictBool | StrictInt | StrictFloat | StrictStr
+
+
 class AdvancedSettingView(StrictModel):
     """One setting of ``[advanced]``, with all that a form needs."""
 
     name: StrictStr
     label: StrictStr
     help: StrictStr
-    unit: Literal["switch", "bytes"]
-    value: StrictBool | StrictInt
+    unit: Literal["percent", "seconds", "count", "switch", "bytes", "folder", "choice"]
+    value: AdvancedValue
     source: Literal["saved", "config", "default"]
-    fallback: StrictBool | StrictInt
+    fallback: AdvancedValue
     """The value after a reset: that of the configuration file, or the default."""
-    default: StrictBool | StrictInt
-    minimum: StrictBool | StrictInt
-    maximum: StrictBool | StrictInt
+    default: AdvancedValue
+    minimum: AdvancedValue | None
+    """``None`` for a ``folder`` or a ``choice``, as is ``maximum``."""
+    maximum: AdvancedValue | None
+    choices: tuple[StrictStr, ...] = ()
+    """What a ``choice`` may be."""
 
 
 class AdvancedSettingsResponse(StrictModel):
@@ -365,6 +394,29 @@ class OptimiseApplyRequest(StrictModel):
     """Body of ``POST /optimise/apply``: a plan that the caller has seen and approves."""
 
     plan_id: Identifier
+
+
+class TunePlanRequest(StrictModel):
+    """Body of ``POST /tune/plan``."""
+
+    run_id: RunId | None = Field(
+        default=None, description="Which benchmark to use. Omit for the newest one."
+    )
+
+
+class TuneApplyRequest(StrictModel):
+    """Body of ``POST /tune/apply``: a plan that the caller has seen and approves."""
+
+    run_id: RunId = Field(description="`run_id` of the plan that the user saw.")
+    plan_id: Annotated[str, StringConstraints(pattern=r"^tune-[0-9a-f]{16}$")] = Field(
+        description="`plan_id` of that plan. Refused if the plan is another one by now."
+    )
+
+
+class TuneApplyResponse(StrictModel):
+    applied: tuple[Change, ...]
+    advice: tuple[Advice, ...]
+    """What only a person can change, in ``ballastd.toml``."""
 
 
 class DrainRequest(StrictModel):
@@ -635,7 +687,7 @@ class PlanResponse(StrictModel):
     pools: tuple[PoolPlanView, ...]
     summary: StrictStr
     thrashing: StrictBool | None = None
-    """``None`` when the PSI guard is disabled."""
+    """``None`` when the guard of this host is off."""
     thrash_reason: StrictStr | None = None
     observation_error: StrictStr | None = None
     """Set if a fresh probe sweep failed; the plan then uses the last observation."""
@@ -717,7 +769,7 @@ class OptimiseApplyResponse(StrictModel):
 
 class PsiView(StrictModel):
     enabled: StrictBool
-    """Whether pressure can stop new starts (the PSI guard, Linux only)."""
+    """Whether pressure can stop new starts (PSI on Linux, the guard of macOS)."""
     thrashing: StrictBool | None = None
     reason: StrictStr | None = None
     some_avg10: StrictFloat | None = None
@@ -726,10 +778,49 @@ class PsiView(StrictModel):
     """New starts stop at this ``some_avg10``."""
     full_limit: StrictFloat | None = None
     level: PressureLevel | None = None
-    """The kernel's own memory pressure (macOS only). It stops nothing."""
+    """The kernel's own memory pressure (macOS only)."""
     available_percent: Annotated[StrictInt, Field(ge=0, le=100)] | None = None
     """The share of memory that the kernel counts as available (macOS only)."""
     errors: tuple[StrictStr, ...] = ()
+
+
+class GuardSignalView(StrictModel):
+    name: HostSignal
+    label: StrictStr
+    unit: SignalUnit
+    state: SignalState
+    value: StrictFloat | None = None
+    limit: StrictFloat | None = None
+    detail: StrictStr | None = None
+
+
+class ProgramView(StrictModel):
+    name: StrictStr
+    rss_bytes: ByteCount
+    """Added up, so an upper bound: forked processes share memory."""
+    processes: StrictInt
+
+
+class PressureGuardView(StrictModel):
+    """The guard of a macOS host: what it looks at, and which limits hold."""
+
+    enforced: StrictBool
+    refusing: StrictBool
+    reason: StrictStr | None = None
+    signals: tuple[GuardSignalView, ...]
+    heavy_programs: tuple[ProgramView, ...] = ()
+    """Programs that ballastd did not start (only with ``heavy_watch``)."""
+
+
+class LinkListenerView(StrictModel):
+    """Why no other machine can connect here now. The address is not told: this is open to
+    everybody who may read the status."""
+
+    state: Literal["retrying", "closed"]
+    reason: StrictStr | None = None
+    errno: StrictInt | None = None
+    errno_name: StrictStr | None = None
+    tries: StrictInt = 0
 
 
 class RecoveryActionView(StrictModel):
@@ -831,6 +922,48 @@ class ReadyResponse(StrictModel):
     checks: FrozenMap[StrictStr, CheckView]
 
 
+TotalBytes = Annotated[int, Strict(), Field(ge=0, le=2**80)]
+"""Over several pools together, so more than one of them may have."""
+
+
+class QueuedView(StrictModel):
+    """One request that waits. Times are ages, as the clocks of two machines differ."""
+
+    id: Identifier
+    kind: Literal["workload", "reservation"]
+    stage: Literal["room", "start"]
+    """``room``: waits for memory. ``start``: has it, and waits for the startup slot."""
+    name: StrictStr | None = None
+    """The profile, or the label of the reservation."""
+    owner: StrictStr
+    pools: tuple[Identifier, ...]
+    bytes: TotalBytes
+    priority: StrictInt
+    estimate_s: StrictFloat | None = None
+    waited_s: StrictFloat
+    gives_up_in_s: StrictFloat | None = None
+    is_turn: StrictBool
+    passed: StrictBool = False
+    """It holds nobody up now: it does not fit, and the settings let others pass it."""
+
+
+class ShareView(StrictModel):
+    """What an owner has had already. Only under the policy ``fair_share``."""
+
+    owner: StrictStr
+    held_bytes: TotalBytes
+    served_ago_s: StrictFloat | None = None
+
+
+class QueueView(StrictModel):
+    policy: StrictStr
+    ageing_s: StrictFloat
+    backfill: StrictBool
+    waiting: tuple[QueuedView, ...] = ()
+    """The next one first."""
+    shares: tuple[ShareView, ...] = ()
+
+
 class StatusResponse(StrictModel):
     auto_optimise: AutoMode = "off"
     auto_history: tuple[StrictStr, ...] = ()
@@ -869,15 +1002,24 @@ class StatusResponse(StrictModel):
     """The last one per profile; the daemon forgets them when it restarts."""
     measurement_problem: StrictStr | None = None
     """Why the unified-memory GPU usage in the last sweep was incomplete."""
+    queue: QueueView | None = None
+    """Left out while nobody waits and there is no order, for the same reason as ``commit``."""
     commit: CommitView | None = None
     """Only on a host with a commit limit (Windows). Left out elsewhere: a linked dashboard of
     an earlier version refuses a status with a field it does not know."""
+    pressure_guard: PressureGuardView | None = None
+    """Only on macOS. Left out elsewhere, likewise."""
+    link_listener: LinkListenerView | None = None
+    """Only while the listener for other machines is configured and cannot listen."""
+    telemetry_problem: StrictStr | None = None
+    """Only while the crash log cannot be written."""
 
     @model_serializer(mode="wrap")
-    def _without_commit(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+    def _without_absent(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
-        if self.commit is None:
-            data.pop("commit", None)
+        for name in ("commit", "queue", "pressure_guard", "link_listener", "telemetry_problem"):
+            if getattr(self, name) is None:
+                data.pop(name, None)
         return data
 
 

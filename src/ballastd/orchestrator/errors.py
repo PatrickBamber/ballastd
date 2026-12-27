@@ -5,14 +5,13 @@ from __future__ import annotations
 import math
 from collections.abc import Collection, Iterable
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from ballastd.errors import BallastError, LeaseError
 
 if TYPE_CHECKING:
     from ballastd.orchestrator.evictions import Evicted
     from ballastd.orchestrator.planner import EvictionPlan
-    from ballastd.orchestrator.psi_guard import ThrashVerdict
 
 __all__ = [
     "AdmissionTimeout",
@@ -24,6 +23,7 @@ __all__ = [
     "LeaseEvicted",
     "OrchestratorError",
     "OrchestratorInconsistent",
+    "QueuedBehind",
     "RecentlyEvicted",
     "RecoveryBlocked",
     "Shortage",
@@ -43,12 +43,20 @@ class UnknownSpec(OrchestratorError):
     code: ClassVar[str] = "unknown_spec"
 
 
+class Refusal(Protocol):
+    """The verdict of an admission guard."""
+
+    @property
+    def reason(self) -> str: ...
+
+
 class ThrashDetected(OrchestratorError):
-    """Admission refused: the host is thrashing (PSI stall or refault storm)."""
+    """Admission refused: the host is thrashing (PSI stall or refault storm), or macOS is
+    short of memory, compressor segments, swap or disk space for it."""
 
     code: ClassVar[str] = "memory_thrashing"
 
-    def __init__(self, verdict: ThrashVerdict) -> None:
+    def __init__(self, verdict: Refusal) -> None:
         self.verdict = verdict
         super().__init__(f"admission blocked: {verdict.reason}")
 
@@ -87,6 +95,24 @@ class InsufficientMemory(OrchestratorError):
     def details(self) -> list[dict[str, object]]:
         """For a reservation: what would fit now, and when to ask again."""
         return [] if self.shortage is None else [asdict(self.shortage)]
+
+
+class QueuedBehind(OrchestratorError):
+    """Others that wait are ahead of it, by the queue policy in force; nothing was stopped."""
+
+    code: ClassVar[str] = "queue_ahead"
+
+    def __init__(self, request_id: str, policy: str, ahead: int) -> None:
+        self.policy = policy
+        self.ahead = ahead
+        self.retry_after_s = 1.0
+        super().__init__(
+            f"{request_id}: {ahead} waiting request(s) are ahead of it (queue policy "
+            f"{policy!r}); ask again, or wait in the queue with wait_s"
+        )
+
+    def details(self) -> list[dict[str, object]]:
+        return [{"policy": self.policy, "ahead": self.ahead, "retry_after_s": self.retry_after_s}]
 
 
 class EvictionFailed(OrchestratorError):

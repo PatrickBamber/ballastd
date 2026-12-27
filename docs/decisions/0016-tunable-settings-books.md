@@ -27,7 +27,7 @@ Three settings books currently use this mechanism:
 | --- | --- | --- | --- |
 | Auto Optimise | `[auto_optimise]` | `<state_dir>/auto-optimise.json` | Web UI (**Workloads > Advanced**), CLI (`ballast auto`), HTTP API (`/optimise/settings`), MCP (`get_auto_optimise_settings` / `set_auto_optimise_settings`), `ballastd.toml` |
 | Ownership | `[ownership]` | `<state_dir>/ownership.json` | Web UI (**Reservations > Advanced: who a reservation is for**), CLI (`ballast ownership`), HTTP API (`/ownership`), MCP (`get_ownership_settings` / `set_ownership_settings`), `ballastd.toml` |
-| Advanced (Windows commit guard) | `[advanced]` | `<state_dir>/advanced.json` | CLI (`ballast advanced`), HTTP API (`/settings/advanced`), MCP (`get_advanced_settings` / `set_advanced_settings`), `ballastd.toml`, Web UI |
+| Advanced (Windows commit guard, queue, macOS guard, crash log) | `[advanced]` | `<state_dir>/advanced.json` | Web UI (**Settings > Advanced**), CLI (`ballast advanced`), HTTP API (`/settings/advanced`), MCP (`get_advanced_settings` / `set_advanced_settings`), `ballastd.toml` |
 
 Design rules enforced by `Book` and `Setting`:
 
@@ -70,12 +70,12 @@ Design rules enforced by `Book` and `Setting`:
 ## Consequences
 
 - **Consistent experience across every interface:** a user or automation tool can inspect
-  and adjust the same settings from CLI, config, HTTP API, MCP, or (for Auto Optimise and
-  Ownership) the collapsed Advanced sections of the Web UI.
+  and adjust the same settings from CLI, config, HTTP API, MCP, or
+  the Advanced sections of the Web UI.
 - **Zero-restart tuning:** changes take effect immediately (and for Auto Optimise, safely
   clear the current pressure streak and end any pass in progress).
 - **Two places to look if debugging precedence:** an operator who edits `ballastd.toml` must
   remember that a prior runtime override in `<state_dir>/*.json` takes precedence until reset.
   Every `show` command and API response mitigates this by displaying each setting's `source`.
-- **UI gap to track:** `[advanced]` (`commit_guard`, `commit_floor_bytes`) is implemented on
-  CLI, config, HTTP API, and MCP, and is not yet rendered as a Web UI panel.
+- **No gap between interfaces:** `tests/test_settings_parity.py` fails if a setting, its range or
+  its default is missing or different on one of them.

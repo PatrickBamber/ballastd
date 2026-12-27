@@ -606,11 +606,13 @@ function gauge(key, label, value, share, tone, note) {
     { class: "mem-head aside mem-strain", "data-key": key, "data-tone": tone },
     h("dt", null, label),
     h("dd", null, value),
-    h(
-      "dd",
-      { class: "mem-gauge", "aria-hidden": "true" },
-      h("span", { "data-key": "fill", "data-wide": Math.min(100, 100 * share) }),
-    ),
+    share == null
+      ? null
+      : h(
+          "dd",
+          { class: "mem-gauge", "aria-hidden": "true" },
+          h("span", { "data-key": "fill", "data-wide": Math.min(100, 100 * share) }),
+        ),
     h("dd", { class: "mem-note" }, note),
   );
 }
@@ -636,8 +638,10 @@ function strains(pool, { psi }) {
   if (psi?.level) {
     const tone = { normal: "calm", warning: "warning" }[psi.level] ?? "critical";
     const free = psi.available_percent;
-    const note = `the system counts ${free}% as available`;
-    found.push(gauge("pressure", "Memory pressure", psi.level, 1 - free / 100, tone, note));
+    const known = free != null;
+    const note = known ? `the system counts ${free}% as available` : "as the system reports it";
+    const share = known ? 1 - free / 100 : null;
+    found.push(gauge("pressure", "Memory pressure", psi.level, share, tone, note));
   }
   return found;
 }
