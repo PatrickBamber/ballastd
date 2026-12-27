@@ -591,7 +591,7 @@ export function pairing({ begin, open, notify, changed, links: current }) {
       ),
       h("p", { class: "soft" }, "Keep this window open: closing it cancels the invitation."),
       h("div", { class: "invitation" }, text, copied),
-      keyView(made.fingerprint, "Key of this machine"),
+      keyView(made.fingerprint, "Machine fingerprint (public)"),
       waitingLine("Waiting for the other dashboard", left),
       h(
         "div",
