@@ -29,6 +29,7 @@ from ballastd.link_scope import operation
 from ballastd.link_store import Address
 from ballastd.links import LinkBusy, LinkError, Links, _host, link
 from tests.asgi import running
+from tests.ports import free_port
 from tests.test_api import MUTATE, READ, make_config
 
 
@@ -39,9 +40,7 @@ def _cli(directory: Path, *args: str, code: str | None = None) -> str:
 
 
 def _listen(directory: Path) -> Address:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        address = Address(host="127.0.0.1", port=sock.getsockname()[1])
+    address = Address(host="127.0.0.1", port=free_port())
     _cli(directory, "listen", address.host, str(address.port))
     return address
 

@@ -39,6 +39,7 @@ from ballastd.lease import ProcessIdentity
 from ballastd.probes.windows_jobs import WindowsJobProbe
 from ballastd.strict import MAX_BYTES
 from ballastd.win32 import Kernel32
+from tests.ports import free_port
 
 ON_WINDOWS: bool = sys.platform == "win32"
 ON_LINUX: bool = sys.platform.startswith("linux")
@@ -129,12 +130,6 @@ def _pid_alive(pid: int) -> bool:
 
 def _pid_dead(pid: int) -> bool:
     return not _pid_alive(pid)
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -1173,7 +1168,7 @@ def test_adversarial_duplicate_daemon_start_fails_closed(
         "--host",
         "127.0.0.1",
         "--port",
-        str(_free_port()),
+        str(free_port()),
         timeout=90.0,
     )
     assert second.returncode != 0
@@ -1228,7 +1223,7 @@ def test_adversarial_permission_and_bind_errors(tmp_path: Path) -> None:
         str(cfg),
         "--fake",
         "--port",
-        str(_free_port()),
+        str(free_port()),
         timeout=90.0,
     )
     assert bad_state.returncode != 0
@@ -1250,7 +1245,7 @@ def test_adversarial_permission_and_bind_errors(tmp_path: Path) -> None:
         "--host",
         "0.0.0.0",
         "--port",
-        str(_free_port()),
+        str(free_port()),
         timeout=90.0,
     )
     assert refused_bind.returncode == 2
@@ -1268,7 +1263,7 @@ def test_adversarial_permission_and_bind_errors(tmp_path: Path) -> None:
             "--env-file",
             str(env_file),
             "--port",
-            str(_free_port()),
+            str(free_port()),
             timeout=90.0,
         )
         assert bad_env.returncode == 2

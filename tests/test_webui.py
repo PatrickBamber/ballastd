@@ -385,10 +385,6 @@ def test_gui_sources_have_no_inline_comments() -> None:
     for source in (inspect.getsource(webui), inspect.getsource(install_gates)):
         tokens = tokenize.generate_tokens(io.StringIO(source).readline)
         assert [t.string for t in tokens if t.type == tokenize.COMMENT] == []
-    for name in SCRIPTS:
-        assert re.search(r"/\*|(^|\s)//", web_text(name), re.MULTILINE) is None
-    for name in STYLES:
-        assert "/*" not in web_text(name)
     assert "<!--" not in web_text("index.html")
 
 

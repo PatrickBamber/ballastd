@@ -43,7 +43,7 @@ jobs:
         run: uv run mypy
 
       - name: Test suite (pytest)
-        run: uv run pytest -q
+        run: uv run pytest -q -n 4 --dist loadfile
 
       - name: Build and check sdist and wheel
         run: uv run python scripts/check_release_package.py --out-dir dist
@@ -86,7 +86,7 @@ jobs:
         run: uv sync --extra dev --extra tray --extra links
 
       - name: Test suite (pytest)
-        run: uv run pytest -q
+        run: uv run pytest -q -n 4 --dist loadfile
 
       - name: Smoke test, installed and run as on a real Mac
         if: success() || failure()

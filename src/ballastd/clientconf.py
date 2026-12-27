@@ -169,11 +169,9 @@ def _config_endpoint(path: Path, warn: Callable[[str], None]) -> str | None:
     return f"http://{client_host(api.host)}:{api.port}"
 
 
-def local_url(
-    environ: Mapping[str, str] | None = None, warn: Callable[[str], None] = lambda _: None
-) -> str:
+def local_url(warn: Callable[[str], None] = lambda _: None) -> str:
     """The address of this machine's own daemon, whatever the environment names."""
-    config = user_config_dir(environ=environ) / CONFIG_FILENAME
+    config = user_config_dir() / CONFIG_FILENAME
     return _config_endpoint(config, warn) or DEFAULT_URL
 
 
@@ -246,7 +244,6 @@ def resolve_installed(
     port: int | None = None,
     env_file: Path | None = None,
     token: str | None = None,
-    environ: Mapping[str, str] | None = None,
     warn: Callable[[str], None] = lambda _: None,
 ) -> Connection:
     """How to reach the daemon of an installed service, to change something there.
@@ -255,14 +252,13 @@ def resolve_installed(
     endpoint in the environment counts, as that can be any host, nor do the tokens next to
     it. :class:`ConfigError` if ``config`` is needed, but does not tell the address.
     """
-    environ = os.environ if environ is None else environ
     source = "the installed service"
     if host is None or port is None:
         api = _api_config(config)
         host, port = api.host if host is None else host, api.port if port is None else port
         source = f"{source} and {config}"
     names = (*CLIENT_TOKEN_ENV, *role_token_vars("mutate"))
-    environ = without_other_daemon(environ, warn)
+    environ = without_other_daemon(os.environ, warn)
     places = [("", {"--token": token} if token else {})]
     if env_file is not None and not token:
         places.append((f"{env_file}:", _env_file_tokens(env_file, warn)))

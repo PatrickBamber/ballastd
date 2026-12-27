@@ -102,8 +102,8 @@ def _load() -> Any:
 class MacosPrivateMemory:
     """:class:`PrivateMemoryReader` over ``proc_pidinfo`` and ``proc_pid_rusage``."""
 
-    def __init__(self, library: Any = None) -> None:
-        self._library = _load() if library is None else library
+    def __init__(self) -> None:
+        self._library = _load()
 
     def private_bytes(self, pid: int, started: int) -> int | None:
         if self._library is None:

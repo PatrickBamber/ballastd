@@ -39,6 +39,7 @@ from ballastd.readiness import HttpReadinessProbe, TcpReadinessProbe, run_probe
 from ballastd.store import DB_FILENAME, StateStore
 from ballastd.store.migrations import open_store
 from ballastd.workload import WorkloadSpec
+from tests.ports import free_port
 from tests.test_orchestrator import assert_consistent, run
 from tests.test_orchestrator_harness import (
     FAST,
@@ -103,12 +104,6 @@ def store(tmp_path: Path) -> Iterator[StateStore]:
     s = StateStore.create(tmp_path / DB_FILENAME)
     yield s
     s.close()
-
-
-def closed_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def probed(name: str, probe: dict[str, Any], *, startup_timeout_s: float = 5.0) -> WorkloadSpec:
@@ -237,7 +232,7 @@ def test_http_probe_status_range_and_unreachable(web: _StatusServer) -> None:
     custom = probe.model_copy(update={"status_min": 300, "status_max": 399})
     assert run_probe(HttpReadinessProbe.model_validate(custom.model_dump()), 1.0).ready
     gone = HttpReadinessProbe.model_validate(
-        {"kind": "http", "url": f"http://127.0.0.1:{closed_port()}/"}
+        {"kind": "http", "url": f"http://127.0.0.1:{free_port()}/"}
     )
     outcome = run_probe(gone, 1.0)
     assert not outcome.ready
@@ -247,7 +242,7 @@ def test_http_probe_status_range_and_unreachable(web: _StatusServer) -> None:
 def test_tcp_probe(web: _StatusServer) -> None:
     up = TcpReadinessProbe.model_validate({"kind": "tcp", "port": web.server_address[1]})
     assert run_probe(up, 1.0).ready
-    down = TcpReadinessProbe.model_validate({"kind": "tcp", "port": closed_port()})
+    down = TcpReadinessProbe.model_validate({"kind": "tcp", "port": free_port()})
     assert not run_probe(down, 1.0).ready
 
 
@@ -289,7 +284,7 @@ def test_stays_starting_until_probe_passes(store: StateStore, web: _StatusServer
 
 def test_unreachable_probe_fails_at_startup_timeout_and_releases(store: StateStore) -> None:
     host = SimHost(UMA)
-    url = f"http://127.0.0.1:{closed_port()}/health"
+    url = f"http://127.0.0.1:{free_port()}/health"
     orch = make_orchestrator(
         host,
         store,
@@ -382,7 +377,7 @@ def test_only_successful_probed_starts_are_timed(store: StateStore) -> None:
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     tcp = {"kind": "tcp", "port": int(listener.getsockname()[1])}
-    closed = {"kind": "tcp", "port": closed_port()}
+    closed = {"kind": "tcp", "port": free_port()}
     specs = [
         probed("llama", tcp, startup_timeout_s=1000),
         probed("broken", closed, startup_timeout_s=0.5),
@@ -484,7 +479,7 @@ def _probing_orchestrator(
 ) -> tuple[SimHost, Orchestrator]:
     """A workload whose probe never passes (closed port) and a long startup budget."""
     host = SimHost(UMA)
-    url = f"http://127.0.0.1:{closed_port()}/health"
+    url = f"http://127.0.0.1:{free_port()}/health"
     workload = probed("vllm", {"kind": "http", "url": url}, startup_timeout_s=30)
     if spec_extra:
         workload = WorkloadSpec.model_validate({**workload.model_dump(), **spec_extra})
@@ -577,7 +572,7 @@ def test_shutdown_while_probing_leaves_it_starting_and_next_start_resumes(
 def test_shutdown_never_kills_a_resumed_workload(tmp_path: Path) -> None:
     host = SimHost(UMA)
     path = tmp_path / DB_FILENAME
-    url = f"http://127.0.0.1:{closed_port()}/health"
+    url = f"http://127.0.0.1:{free_port()}/health"
     specs = [probed("vllm", {"kind": "http", "url": url}, startup_timeout_s=30)]
     first = StateStore.create(path)
     process = host.launch("vllm", specs[0].launch)
@@ -642,7 +637,7 @@ def test_lease_expiry_while_probing_stops_it_at_once(
 def test_recovery_stops_a_starting_workload_whose_lease_expired(tmp_path: Path) -> None:
     host = SimHost(UMA)
     path = tmp_path / DB_FILENAME
-    url = f"http://127.0.0.1:{closed_port()}/health"
+    url = f"http://127.0.0.1:{free_port()}/health"
     specs = [probed("vllm", {"kind": "http", "url": url}, startup_timeout_s=30)]
     first = StateStore.create(path)
     process = host.launch("vllm", specs[0].launch)

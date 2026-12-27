@@ -32,8 +32,8 @@ class HardwareReport:
 class AllGpus:
     """NVIDIA + AMD GPU memory in one read; fails only if every source fails."""
 
-    def __init__(self, sources: tuple[GpuMemoryProbe, ...] | None = None) -> None:
-        self._sources = sources if sources is not None else (NvmlProbe(), RocmSysfsProbe())
+    def __init__(self) -> None:
+        self._sources: tuple[GpuMemoryProbe, ...] = (NvmlProbe(), RocmSysfsProbe())
 
     def read_gpu_memory(self) -> tuple[GpuMemory, ...]:
         cards: list[GpuMemory] = []

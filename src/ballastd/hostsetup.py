@@ -28,7 +28,7 @@ from ballastd.probes import (
     NvmlProbe,
     SharedGpuUsage,
 )
-from ballastd.probes.protocol import GpuMemoryProbe, MemInfoProbe, PressureProbe
+from ballastd.probes.protocol import MemInfoProbe, PressureProbe
 from ballastd.topology import MemoryPool, PoolKind, Topology
 
 __all__ = [
@@ -291,7 +291,6 @@ def calibrate(
     interval_s: float = 1.0,
     meminfo: MemInfoProbe | None = None,
     pressure: PressureProbe | None = None,
-    gpus: GpuMemoryProbe | None = None,
     cgroup: str | None = None,
     cgroups: CgroupV2Probe | None = None,
     shared_gpus: SharedGpuUsage | None = None,
@@ -315,8 +314,7 @@ def calibrate(
     proc = LinuxUMAProbe()
     meminfo = meminfo or proc
     pressure = pressure or proc
-    if gpus is None and any(p.kind is PoolKind.VRAM for p in topology.pools):
-        gpus = AllGpus()
+    gpus = AllGpus() if any(p.kind is PoolKind.VRAM for p in topology.pools) else None
     avail: dict[str, list[int]] = {p.id: [] for p in topology.pools}
     psi: list[float] = []
     seen_use: list[tuple[int, int]] = []  # (working set, GPU) of each sample

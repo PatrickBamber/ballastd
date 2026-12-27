@@ -23,7 +23,8 @@ from typing import Any
 import pytest
 
 from ballastd.client import BallastClient, DaemonUnreachable
-from tests.test_demo import free_port, start
+from tests.ports import free_port
+from tests.test_demo import start
 
 CREDIT = "Built by Patrick Bamber"
 HEADERS = {
@@ -219,7 +220,6 @@ VIEWPORTS = (
 )
 ENGINES = ("chromium", "webkit")
 CASES = [(engine, *size) for engine, size in product(ENGINES, VIEWPORTS)]
-TOUCH_CASES = [case for case in CASES if case[3]]
 VIEWS = ("all-map", "all-list", "machine", "workload", "settings", "tour", "confirm")
 
 

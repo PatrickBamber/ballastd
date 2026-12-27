@@ -15,6 +15,7 @@ import pytest
 
 from ballastd.link_store import Address, Store
 from ballastd.links import LinkError, Links, ListenerState
+from tests.ports import free_port
 from tests.test_webui import NODE
 from tests.test_webui_machines import HERE, links, settings, words
 
@@ -46,8 +47,7 @@ def _taken(port: int = 0) -> socket.socket:
 
 
 def _configured(directory: Path) -> tuple[Links, int]:
-    with _socket() as sock:
-        port = int(sock.getsockname()[1])
+    port = free_port()
     links = Links(directory)
     links.listen(Address(host="127.0.0.1", port=port))
     return links, port

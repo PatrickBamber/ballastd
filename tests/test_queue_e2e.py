@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import threading
@@ -22,6 +21,7 @@ from typing import Any
 import pytest
 
 from ballastd.client import BallastClient, DaemonUnreachable
+from tests.ports import free_port
 
 CONFIG = """\
 state_dir = "state"
@@ -98,9 +98,7 @@ def daemon(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Daemon]:
     config = tmp_path / "ballastd.toml"
     program = Path(sys.executable).as_posix()
     config.write_text(CONFIG.format(policy=request.param, program=program), encoding="utf-8")
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+    port = free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("BALLAST", "T3CODE"))}
     env |= {"XDG_CONFIG_HOME": str(tmp_path / "home"), "HOME": str(tmp_path / "home")}
     log = tmp_path / "daemon.log"

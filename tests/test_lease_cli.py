@@ -27,12 +27,12 @@ from ballastd.api.schemas import AcquireRequest, ProfileView
 from ballastd.cli import _fit_acquire_timeout, default_cli_owner, main
 from ballastd.client import BallastClient, DaemonUnreachable
 from ballastd.mcp.backends import RemoteBackend
+from tests.ports import free_port
 from tests.test_e2e_daemon import (
     BALLAST,
     GIB,
     Daemon,
     ballast,
-    free_port,
     marked_pids,
     pid_alive,
     wait_for,
