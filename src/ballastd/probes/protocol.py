@@ -327,7 +327,9 @@ class SystemPressureProbe(Protocol):
 
 @runtime_checkable
 class HostPressureProbe(Protocol):
-    def read_host_pressure(self) -> HostPressure: ...
+    def read_host_pressure(self, *, details: bool = True) -> HostPressure:
+        """``details=False`` may leave out the figures that no signal rests on."""
+        ...
 
 
 @runtime_checkable

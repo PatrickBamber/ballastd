@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -22,10 +20,9 @@ from ballastd.probes import (
     MacosPressureProbe,
 )
 from ballastd.probes.fake import FakeProbe
-from ballastd.probes.macos_pressure import SYSCTL_KEYS, parse_sysctl
 from ballastd.probes.protocol import HostPressure
 from ballastd.topology import Topology
-from tests.fake_mac import GIB, PAGE, Disk, FakeMac, done
+from tests.fake_mac import GIB, PAGE, Disk, FakeMac
 
 VM = "/System/Volumes/VM"
 SEGMENTS = "vm.compressor.segment.total"
@@ -33,6 +30,9 @@ LIMIT = "vm.compressor.segment.limit"
 SWAPFILES = "vm.compressor.swapper.swapfile_cnt"
 LEVEL = "kern.memorystatus_vm_pressure_level"
 PERCENT = "kern.memorystatus_level"
+SWAPOUTS = "vm.compressor.swapper.swapouts_total"
+SWAP = "vm.swapusage"
+SYSCTL_SIGNALS = ("level", "segments", "swap", "swapfiles", "swapouts")
 SIGNALS = ("level", "segments", "swap", "swapfiles", "swapouts", "disk")
 on_a_mac = pytest.mark.skipif(sys.platform != "darwin", reason="needs a real Mac")
 
@@ -60,7 +60,7 @@ def mac() -> FakeMac:
         SEGMENTS: "101713",
         LIMIT: "838860",
         SWAPFILES: "0",
-        "vm.swapusage": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)",
+        SWAP: "0/0",
     }
     return found
 
@@ -92,7 +92,7 @@ def test_real_figures() -> None:
     assert found.swapped_out_bytes == 7 * PAGE
     assert (found.vm_total, found.vm_free) == (500 * GIB, 100 * GIB)
     assert (dict(found.errors), found.unsupported) == ({}, ())
-    assert host.calls == [["/usr/sbin/sysctl", *SYSCTL_KEYS], ["/usr/bin/vm_stat"]]
+    assert host.calls == [["/usr/bin/vm_stat"]]
 
 
 def test_the_panic_is_readable() -> None:
@@ -101,7 +101,7 @@ def test_the_panic_is_readable() -> None:
         LEVEL: "4",
         SEGMENTS: "838861",
         SWAPFILES: "12",
-        "vm.swapusage": "total = 12288.00M  used = 11000.50M  free = 1287.50M  (encrypted)",
+        SWAP: f"{12288 * 2**20}/{1100050 * 2**20 // 100}",
     }
     found = host.pressure().read_host_pressure()
     assert (found.level, found.swapfiles) == ("critical", 12)
@@ -146,13 +146,14 @@ def test_swap_files_are_counted_if_the_key_is_missing() -> None:
         (LIMIT, "0", "segments"),
         (LIMIT, "-1", "segments"),
         (SWAPFILES, "x", "swapfiles"),
-        ("vm.swapusage", None, "swap"),
-        ("vm.swapusage", "total = ?", "swap"),
+        (SWAP, None, "swap"),
+        (SWAP, "total = ?", "swap"),
+        (SWAPOUTS, "many", "swapouts"),
     ],
 )
 def test_one_bad_row_fails_its_own_signal_only(key: str, value: str | None, signal: str) -> None:
     host = mac()
-    del host.sysctl[key]
+    host.sysctl.pop(key, None)
     if value is not None:
         host.sysctl[key] = value
     found = host.pressure().read_host_pressure()
@@ -161,52 +162,87 @@ def test_one_bad_row_fails_its_own_signal_only(key: str, value: str | None, sign
     covered(found)
 
 
-def test_a_repeated_row_fails_its_own_signal_only() -> None:
+@pytest.mark.parametrize(
+    ("key", "signal"),
+    [
+        (LEVEL, "level"),
+        (PERCENT, "level"),
+        (SEGMENTS, "segments"),
+        (LIMIT, "segments"),
+        (SWAP, "swap"),
+        (SWAPFILES, "swapfiles"),
+        (SWAPOUTS, "swapouts"),
+    ],
+)
+def test_one_unreadable_key_fails_its_own_signal_only(key: str, signal: str) -> None:
     host = mac()
-
-    def twice(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        result = host(argv, **kwargs)
-        if argv[0] != "/usr/sbin/sysctl":
-            return result
-        return done(result.stdout + f"{SEGMENTS}: 1\n")
-
-    found = MacosPressureProbe(twice, disk=host.disk).read_host_pressure()
-    assert set(found.errors) == {"segments"}
+    host.unreadable.add(key)
+    found = host.pressure().read_host_pressure()
+    assert set(found.errors) == {signal}
+    assert not found.unsupported
     covered(found)
 
 
-@pytest.mark.parametrize("output", ["", "nonsense\n", "vm.other: 1\n"])
-def test_unusable_sysctl_output_is_refused(output: str) -> None:
-    with pytest.raises(ProbeError):
-        parse_sysctl(output)
-
-
-@pytest.mark.parametrize(
-    "broken", [done(""), done("garbage"), done("hw.memsize: 1\n", rc=2), OSError("gone")]
-)
-def test_a_failed_sysctl_call_is_an_error_of_every_signal_it_feeds(
-    broken: subprocess.CompletedProcess[str] | OSError,
-) -> None:
+def test_no_readable_key_is_an_error_of_every_signal_it_feeds() -> None:
     host = mac()
-    working = True
-
-    def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if argv[0] == "/usr/sbin/sysctl" and not working:
-            if isinstance(broken, OSError):
-                raise broken
-            return broken
-        return host(argv, **kwargs)
-
-    probe = MacosPressureProbe(runner, disk=host.disk)
-    with_nothing_remembered = MacosPressureProbe(runner, disk=host.disk)
+    probe = host.pressure()
+    with_nothing_remembered = host.pressure()
     probe.read_host_pressure()
-    working = False
+    host.unreadable |= {*host.sysctl, SWAPOUTS}
     found = probe.read_host_pressure()
-    assert set(found.errors) == {"level", "segments", "swap", "swapfiles"}
-    assert (found.mem_total, found.swapped_out_bytes) == (16 * GIB, 7 * PAGE)
+    assert set(found.errors) == set(SYSCTL_SIGNALS)
+    assert found.mem_total == 16 * GIB
     covered(found)
     with pytest.raises(ProbeError):
         with_nothing_remembered.read_host_pressure()
+
+
+def test_without_details_no_program_runs_and_every_signal_has_its_figure() -> None:
+    host = mac()
+    host.sysctl[SWAPOUTS] = "9"
+    found = host.pressure().read_host_pressure(details=False)
+    assert host.calls == []
+    covered(found)
+    assert (dict(found.errors), found.unsupported) == ({}, ())
+    assert found.swapped_out_bytes == 9 * PAGE
+    assert (found.mem_available, found.compressor_bytes) == (None, None)
+
+
+@pytest.mark.parametrize("details", [True, False])
+def test_the_key_of_the_swapouts_goes_before_vm_stat(details: bool) -> None:
+    host = mac()
+    host.sysctl[SWAPOUTS] = "9"
+    found = host.pressure().read_host_pressure(details=details)
+    assert found.swapped_out_bytes == 9 * PAGE
+
+
+@pytest.mark.parametrize("details", [True, False])
+def test_swapouts_come_from_vm_stat_if_the_key_is_missing(details: bool) -> None:
+    host = mac()
+    found = host.pressure().read_host_pressure(details=details)
+    assert found.swapped_out_bytes == 7 * PAGE
+    assert host.calls == [["/usr/bin/vm_stat"]]
+    assert not found.errors
+
+
+@pytest.mark.parametrize("details", [True, False])
+def test_an_unreadable_swapouts_key_is_not_replaced_by_vm_stat(details: bool) -> None:
+    host = mac()
+    host.unreadable.add(SWAPOUTS)
+    found = host.pressure().read_host_pressure(details=details)
+    assert set(found.errors) == {"swapouts"}
+    assert found.swapped_out_bytes is None
+    covered(found)
+
+
+@pytest.mark.parametrize("vm_stat", ["", VM_STAT.replace("Swapouts:", "Other:")])
+def test_swapouts_without_key_or_vm_stat_are_an_error(vm_stat: str) -> None:
+    host = mac()
+    host.vm_stat = vm_stat
+    found = host.pressure().read_host_pressure(details=False)
+    assert set(found.errors) == {"swapouts"}
+    assert found.swapped_out_bytes is None
+    covered(found)
 
 
 @pytest.mark.parametrize(
@@ -232,7 +268,7 @@ def test_the_root_volume_stands_in_only_if_there_is_no_swap_volume() -> None:
             raise PermissionError("/private/secret")
         return Disk(1, 1)
 
-    found = MacosPressureProbe(host, disk=denied).read_host_pressure()
+    found = MacosPressureProbe(host, sysctl=host, disk=denied).read_host_pressure()
     assert found.vm_free is None
     assert found.errors["disk"] == "the volume of the swap files cannot be read"
     covered(found)
@@ -302,7 +338,7 @@ def test_doctor_on_macos_names_the_guard(
 @pytest.mark.parametrize(("system", "floor"), [("darwin", 2 * GIB), ("linux", 1 * GIB)])
 def test_calibrate_uses_the_floor_of_the_system(system: str, floor: int) -> None:
     host = mac()
-    host.sysctl["vm.swapusage"] = "total = 0.00M  used = 0.00M  free = 0.00M"
+    host.sysctl[SWAP] = "0/0"
     found = calibrate(
         Topology.unified(capacity_bytes=16 * GIB, floor_bytes=0),
         samples=1,

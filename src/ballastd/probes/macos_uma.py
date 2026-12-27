@@ -1,4 +1,4 @@
-"""macOS unified memory, read with the system's own ``sysctl`` and ``vm_stat``.
+"""macOS unified memory, read with ``sysctlbyname`` and the system's own ``vm_stat``.
 
 On Apple Silicon the CPU and the GPU allocate from one physical pool, so a host
 is one ``unified`` pool of ``hw.memsize`` bytes. What a new allocation could
@@ -18,9 +18,10 @@ percentage of the kernel also counts memory that programs use now, so it is only
 ever a bound. The minimum is what all three allow. The pool's safety floor covers
 the rest.
 
-The parsers are pure functions, tested on every OS. A missing, repeated or
-malformed counter raises :class:`~ballastd.errors.ProbeError`; it is never read
-as zero. The exception is the swap figure of :class:`~ballastd.probes.protocol.MemInfo`,
+``vm_stat`` is run for each reading, as nothing else tells the inactive pages now (see
+:mod:`ballastd.probes.macos_sysctl`). The parsers are pure functions, tested on every OS.
+A missing, repeated or malformed counter raises :class:`~ballastd.errors.ProbeError`; it is
+never read as zero. The exception is the swap figure of :class:`~ballastd.probes.protocol.MemInfo`,
 which is for people only: if it cannot be read, it is reported as absent and a
 warning is logged once. No admission rests on it, because the guard of this host
 reads swap itself (:mod:`ballastd.probes.macos_pressure`) and refuses if it cannot.
@@ -40,6 +41,7 @@ from pydantic import TypeAdapter
 from ballastd.errors import ProbeError
 from ballastd.lease import BootId
 from ballastd.probes.linux_uma import count, reading
+from ballastd.probes.macos_sysctl import MacosSysctl, SysctlReader
 from ballastd.probes.protocol import (
     GpuMemory,
     GpuVendor,
@@ -51,6 +53,8 @@ from ballastd.probes.protocol import (
 
 __all__ = [
     "AVAILABLE_COUNTERS",
+    "PRESSURE_LEVELS",
+    "SWAPOUTS",
     "TOOL_ENV",
     "AppleGpuProbe",
     "MacosUnifiedMemoryProbe",
@@ -59,9 +63,8 @@ __all__ = [
     "available_bytes",
     "counter",
     "parse_swap_counters",
-    "parse_swap_usage",
     "parse_vm_stat",
-    "read_sysctl",
+    "required",
     "run_tool",
 ]
 
@@ -69,7 +72,6 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 _log = logging.getLogger(__name__)
 
-_SYSCTL = "/usr/sbin/sysctl"
 _VM_STAT = "/usr/bin/vm_stat"
 _TOOL_TIMEOUT_S = 5.0
 
@@ -86,11 +88,11 @@ AVAILABLE_COUNTERS = (
 """``vm_stat`` rows that describe pages a new allocation could still obtain."""
 
 _PAGE_SIZE_RE = re.compile(r"\(page size of ([0-9]+) bytes\)")
-_SWAP_RE = re.compile(r"total = ([0-9]+)\.([0-9]{2})M +used = ([0-9]+)\.([0-9]{2})M +free = .*")
-_LEVELS: Final[Mapping[str, PressureLevel]] = {"1": "normal", "2": "warning", "4": "critical"}
+PRESSURE_LEVELS: Final[Mapping[int, PressureLevel]] = {1: "normal", 2: "warning", 4: "critical"}
 """``kern.memorystatus_vm_pressure_level``, as in ``DISPATCH_MEMORYPRESSURE_*``."""
-_PRESSURE = ("kern.memorystatus_vm_pressure_level", "kern.memorystatus_level")
-"""Read together: ``sysctl -n`` prints one line for each, in this order."""
+_SWAPINS: Final = "vm.compressor.swapper.swapins_total"
+SWAPOUTS: Final = "vm.compressor.swapper.swapouts_total"
+"""Pages, the same figure as ``Swapouts`` of ``vm_stat``. Not every version of macOS has it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,17 +132,6 @@ def parse_vm_stat(text: str) -> VmStat:
             ),
             compressor_pages=counter(text, "Pages occupied by compressor"),
         )
-
-
-def parse_swap_usage(text: str) -> tuple[int, int]:
-    """``(total, used)`` bytes of ``vm.swapusage``, which counts in hundredths of a MiB."""
-    with reading("vm.swapusage"):
-        match = _SWAP_RE.fullmatch(text.strip())
-        if match is None:
-            raise ValueError(text)
-        whole, part, used, used_part = map(count, match.groups())
-        total_bytes = (100 * whole + part) * 2**20 // 100
-        return total_bytes, min(total_bytes, (100 * used + used_part) * 2**20 // 100)
 
 
 def parse_swap_counters(text: str, page_size: int) -> SwapCounters:
@@ -196,23 +187,27 @@ def _output(argv: list[str], runner: Runner) -> str:
     return done.stdout
 
 
-def read_sysctl(name: str, runner: Runner) -> str:
-    return _output([_SYSCTL, "-n", name], runner).strip()
+def required(name: str, sysctl: SysctlReader) -> int:
+    """A number that every macOS has."""
+    value = sysctl.integer(name)
+    if value is None:
+        raise ProbeError(f"this macOS has no {name}")
+    return value
 
 
-def _positive_sysctl(name: str, runner: Runner) -> int:
-    with reading(name):
-        value = count(read_sysctl(name, runner))
-        if value <= 0:
-            raise ValueError(name)
-        return value
+def _positive(name: str, sysctl: SysctlReader) -> int:
+    value = required(name, sysctl)
+    if value == 0:
+        raise ProbeError(f"{name} is zero")
+    return value
 
 
 class MacosUnifiedMemoryProbe:
     """``MemInfoProbe`` over ``sysctl`` and ``vm_stat``, plus the boot session id."""
 
-    def __init__(self, runner: Runner = subprocess.run) -> None:
+    def __init__(self, runner: Runner = subprocess.run, sysctl: SysctlReader | None = None) -> None:
         self._runner = runner
+        self._sysctl = sysctl or MacosSysctl()
         self._geometry: tuple[int, int] | None = None
         self._boot_id: str | None = None
         self._swap_unreadable = False
@@ -221,33 +216,44 @@ class MacosUnifiedMemoryProbe:
         """``kern.bootsessionuuid``: a new UUID on every boot, constant until the next."""
         if self._boot_id is None:
             with reading("kern.bootsessionuuid"):
-                raw = read_sysctl("kern.bootsessionuuid", self._runner).lower()
-                self._boot_id = TypeAdapter(BootId).validate_python(raw)
+                raw = self._sysctl.text("kern.bootsessionuuid")
+                if raw is None:
+                    raise ValueError("no boot session id")
+                self._boot_id = TypeAdapter(BootId).validate_python(raw.strip().lower())
         return self._boot_id
 
     def _sizes(self) -> tuple[int, int]:
         """``(physical memory, page size)`` in bytes."""
         if self._geometry is None:
             self._geometry = (
-                _positive_sysctl("hw.memsize", self._runner),
-                _positive_sysctl("vm.pagesize", self._runner),
+                _positive("hw.memsize", self._sysctl),
+                _positive("vm.pagesize", self._sysctl),
             )
         return self._geometry
 
     def read_swap_counters(self) -> SwapCounters:
-        return parse_swap_counters(_output([_VM_STAT], self._runner), self._sizes()[1])
+        page_size = self._sizes()[1]
+        pages_in, pages_out = self._sysctl.integer(_SWAPINS), self._sysctl.integer(SWAPOUTS)
+        if pages_in is None or pages_out is None:
+            return parse_swap_counters(_output([_VM_STAT], self._runner), page_size)
+        return SwapCounters(in_bytes=pages_in * page_size, out_bytes=pages_out * page_size)
 
     def read_system_pressure(self) -> SystemPressure:
         """The kernel's own level, and the share of memory it counts as available."""
-        text = _output([_SYSCTL, "-n", *_PRESSURE], self._runner)
         with reading("macOS memory pressure"):
-            level, percent = (line.strip() for line in text.splitlines())
-            return SystemPressure(level=_LEVELS[level], available_percent=count(percent))
+            return SystemPressure(
+                level=PRESSURE_LEVELS[
+                    required("kern.memorystatus_vm_pressure_level", self._sysctl)
+                ],
+                available_percent=required("kern.memorystatus_level", self._sysctl),
+            )
 
     def _swap(self) -> tuple[int, int] | None:
         try:
-            found = parse_swap_usage(read_sysctl("vm.swapusage", self._runner))
+            found = self._sysctl.swap_usage()
         except ProbeError:
+            found = None
+        if found is None:
             if not self._swap_unreadable:
                 self._swap_unreadable = True
                 _log.warning("swap cannot be read; it is left out of the memory figures")
@@ -261,8 +267,7 @@ class MacosUnifiedMemoryProbe:
         """Total and available bytes, and swap as far as it can be read."""
         total, page_size = self._sizes()
         stat = parse_vm_stat(_output([_VM_STAT], self._runner))
-        with reading("kern.memorystatus_level"):
-            percent = count(read_sysctl("kern.memorystatus_level", self._runner))
+        percent = required("kern.memorystatus_level", self._sysctl)
         swap = self._swap()
         swap_total, swap_used = swap or (0, 0)
         with reading("macOS memory"):
@@ -280,18 +285,17 @@ class MacosUnifiedMemoryProbe:
 class AppleGpuProbe:
     """The integrated GPU of an Apple Silicon host: it has no memory of its own."""
 
-    def __init__(self, runner: Runner = subprocess.run) -> None:
-        self._runner = runner
+    def __init__(self, sysctl: SysctlReader | None = None) -> None:
+        self._sysctl = sysctl or MacosSysctl()
 
     def read_gpu_memory(self) -> tuple[GpuMemory, ...]:
         """One shared-memory GPU on Apple Silicon, none on an Intel Mac.
 
         ``hw.optional.arm64`` is 1 on Apple Silicon and does not exist on Intel.
         """
-        arm = run_tool([_SYSCTL, "-n", "hw.optional.arm64"], self._runner)
-        if arm.returncode != 0 or arm.stdout.strip() != "1":
+        if self._sysctl.integer("hw.optional.arm64") != 1:
             return ()
-        name = read_sysctl("machdep.cpu.brand_string", self._runner)
+        name = self._sysctl.text("machdep.cpu.brand_string")
         with reading("Apple GPU"):
             return (
                 GpuMemory(

@@ -55,6 +55,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `store/` | Fail-closed SQLite WAL store + forward-only migrations |
 | `orchestrator/` | Async engine (admit/evict/start/stop), planner, PSI guard, reaper, crash recovery |
 | `probes/`, `drivers/` | Host observation; argv-only drivers (`process` = cgroup v2, on macOS process groups, on Windows Job Objects; `demo`, `fake`) |
+| `probes/macos_sysctl.py` | macOS: figures of the kernel through `sysctlbyname`, fresh for each call. Why not `host_statistics64`: `docs/decisions/0022-macos-kernel-figures-in-process.md` |
 | `probes/macos_uma.py`, `probes/process_group.py`, `drivers/macos_process.py` | macOS: `sysctl`/`vm_stat` memory, `ps`/`killpg` scopes, process-group driver (wired by `macos_components`) |
 | `orchestrator/host_guard.py`, `probes/macos_pressure.py`, `probes/programs.py` | `HostGuard`, the admission guard of macOS: pressure level, compressor segments, swap, swap files, disk behind it; opt-in caps for programs that ballastd did not start, by name. Why: `docs/decisions/0021-macos-pressure-guard-and-crash-log.md` |
 | `telemetry.py` | The crash log `<state_dir>/telemetry/host*.jsonl`: rotated, synced, built from a list of allowed fields only |
@@ -178,6 +179,9 @@ All must pass with zero warnings before committing. Verification runbook:
 - `HostGuard` (macOS) can only refuse an admission: it never stops, signals or evicts, and gates no release. A figure that an
   enabled check needs and that is missing refuses; only a key that this macOS does not have (`unsupported`) and the first sample of a rate do not.
   A swap figure that cannot be read fails the guard, never the sweep. No limit is a constant: each is a row of `[advanced]`, and 0 turns it off.
+- `HostGuard` reads every signal from the kernel at each admission and remembers none (but the base of the swap-out rate). Never use
+  `host_statistics64` for a decision: after a few calls in a second macOS answers with a copy up to a second old, without an error.
+  `vm_stat` is exempt. A key that is there and unreadable refuses; only an absent swap-out key falls back to `vm_stat`.
 - A crash log record is made only by the constructors in `telemetry.py`, from allowed fields: never an owner, label, id, argument, path, address or
   free text. Program names pass `safe_name`. Its files are private; a failure to write is shown (`telemetry_problem`) and stops nothing.
   Figures are on the disk before `ps` runs.
