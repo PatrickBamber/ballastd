@@ -38,11 +38,12 @@ FILE_NAME: Final = "auto-optimise.json"
 
 ActiveMode = Literal["balanced", "aggressive"]
 Source = Literal["saved", "config", "default"]
-Unit = Literal["percent", "seconds", "count", "switch", "bytes"]
-Value = int | float
+Unit = Literal["percent", "seconds", "count", "switch", "bytes", "choice"]
+Number = int | float
+Value = Number | str
 
 
-def _shown(value: Value) -> str:
+def _shown(value: Number) -> str:
     """An integer in full, as one from a file can be too large for a float."""
     return f"{value:g}" if isinstance(value, float) else str(value)
 
@@ -56,14 +57,20 @@ class Setting:
     help: str
     unit: Unit
     default: Value
-    low: Value
-    high: Value
+    low: Number = 0
+    high: Number = 0
+    choices: tuple[str, ...] = ()
+    """For the unit ``choice``: the names that are allowed."""
 
     def check(self, value: object) -> Value:
         """The value, or a :class:`ValueError` that says what is allowed."""
         if self.unit == "switch":
             if not isinstance(value, bool):
                 raise ValueError("has to be true or false")
+            return value
+        if self.unit == "choice":
+            if not isinstance(value, str) or value not in self.choices:
+                raise ValueError(f"has to be one of {', '.join(self.choices)}")
             return value
         whole = self.unit in ("count", "bytes")
         unit = {"percent": " percent", "seconds": " seconds", "bytes": " bytes"}.get(self.unit, "")
@@ -158,7 +165,8 @@ SETTINGS: Final = {
 
 
 def _range(name: str) -> object:
-    return Field(ge=SETTINGS[name].low, le=SETTINGS[name].high, description=SETTINGS[name].help)
+    each = SETTINGS[name]
+    return Field(ge=each.low, le=each.high, description=each.help)
 
 
 class AutoSettings(StrictModel):

@@ -85,6 +85,8 @@ __all__ = [
     "PoolPlanView",
     "ProfileView",
     "PsiView",
+    "QueueView",
+    "QueuedView",
     "ReadyResponse",
     "RecoveryActionView",
     "ReleaseBody",
@@ -97,6 +99,7 @@ __all__ = [
     "ReservationView",
     "ReserveRequest",
     "ReserveResponse",
+    "ShareView",
     "StatusResponse",
     "StopRequest",
     "WorkloadActivityView",
@@ -107,6 +110,13 @@ _State = Annotated[WorkloadState, Field(strict=False), BeforeValidator(enum_inpu
 
 
 # -- requests --------------------------------------------------------------------
+
+
+MAX_ESTIMATE_S = 30 * 86400.0
+
+ReserveWait = Annotated[float, Strict(), Field(ge=0, le=MAX_RESERVE_WAIT_S)]
+Estimate = Annotated[float, Strict(), Field(gt=0, le=MAX_ESTIMATE_S)]
+QueuePriority = Annotated[int, Strict(), Field(ge=-1000, le=1000)]
 
 
 class AcquireRequest(StrictModel):
@@ -127,6 +137,11 @@ class AcquireRequest(StrictModel):
     """The only workload ids this request may evict, usually a plan's ``victims``. If
     others are needed by then, it is refused (``eviction_not_approved``) and nothing is
     stopped. Omitted: any the eviction policy allows."""
+    wait_s: ReserveWait | None = None
+    """Wait up to this long in the queue for room instead of failing at once. The order of the
+    queue is ``queue_policy`` of the advanced settings."""
+    estimate_s: Estimate | None = None
+    """How long the work will take. Only the queue policy ``shortest`` looks at it."""
 
 
 class ReleaseRequest(StrictModel):
@@ -177,9 +192,6 @@ PositiveBytes = Annotated[int, Strict(), Field(gt=0, le=MAX_BYTES)]
 SizeText = Annotated[str, Strict(), StringConstraints(min_length=2, max_length=32)]
 
 
-ReserveWait = Annotated[float, Strict(), Field(ge=0, le=MAX_RESERVE_WAIT_S)]
-
-
 class ReserveRequest(StrictModel):
     """Body of ``POST /reservations`` (and the ``reserve_memory`` MCP tool).
 
@@ -210,6 +222,11 @@ class ReserveRequest(StrictModel):
     if the PID belongs to a later process by now."""
     identity: OwnerIdentity | None = None
     """Who the memory is for: thread, run, job. Shown to people, and not verified."""
+    queue_priority: QueuePriority | None = None
+    """A higher one goes first under the queue policy ``priority``. For an eviction the
+    reservation keeps priority 0."""
+    estimate_s: Estimate | None = None
+    """How long the work will take. Only the queue policy ``shortest`` looks at it."""
     wait_s: ReserveWait | None = None
     """Wait up to this many seconds for room, instead of failing at once, if other work
     holds the memory now. The check and the reservation stay one step, so between them
@@ -314,20 +331,26 @@ class AutoSettingsResponse(StrictModel):
     """Why saved changes were left out at the start."""
 
 
+AdvancedValue = StrictBool | StrictInt | StrictFloat | StrictStr
+
+
 class AdvancedSettingView(StrictModel):
     """One setting of ``[advanced]``, with all that a form needs."""
 
     name: StrictStr
     label: StrictStr
     help: StrictStr
-    unit: Literal["switch", "bytes"]
-    value: StrictBool | StrictInt
+    unit: Literal["switch", "bytes", "seconds", "choice"]
+    value: AdvancedValue
     source: Literal["saved", "config", "default"]
-    fallback: StrictBool | StrictInt
+    fallback: AdvancedValue
     """The value after a reset: that of the configuration file, or the default."""
-    default: StrictBool | StrictInt
-    minimum: StrictBool | StrictInt
-    maximum: StrictBool | StrictInt
+    default: AdvancedValue
+    minimum: StrictBool | StrictInt | StrictFloat
+    """Without a meaning for a ``choice``, as is ``maximum``."""
+    maximum: StrictBool | StrictInt | StrictFloat
+    choices: tuple[StrictStr, ...] = ()
+    """What a ``choice`` may be."""
 
 
 class AdvancedSettingsResponse(StrictModel):
@@ -831,6 +854,48 @@ class ReadyResponse(StrictModel):
     checks: FrozenMap[StrictStr, CheckView]
 
 
+TotalBytes = Annotated[int, Strict(), Field(ge=0, le=2**80)]
+"""Over several pools together, so more than one of them may have."""
+
+
+class QueuedView(StrictModel):
+    """One request that waits. Times are ages, as the clocks of two machines differ."""
+
+    id: Identifier
+    kind: Literal["workload", "reservation"]
+    stage: Literal["room", "start"]
+    """``room``: waits for memory. ``start``: has it, and waits for the startup slot."""
+    name: StrictStr | None = None
+    """The profile, or the label of the reservation."""
+    owner: StrictStr
+    pools: tuple[Identifier, ...]
+    bytes: TotalBytes
+    priority: StrictInt
+    estimate_s: StrictFloat | None = None
+    waited_s: StrictFloat
+    gives_up_in_s: StrictFloat | None = None
+    is_turn: StrictBool
+    passed: StrictBool = False
+    """It holds nobody up now: it does not fit, and the settings let others pass it."""
+
+
+class ShareView(StrictModel):
+    """What an owner has had already. Only under the policy ``fair_share``."""
+
+    owner: StrictStr
+    held_bytes: TotalBytes
+    served_ago_s: StrictFloat | None = None
+
+
+class QueueView(StrictModel):
+    policy: StrictStr
+    ageing_s: StrictFloat
+    backfill: StrictBool
+    waiting: tuple[QueuedView, ...] = ()
+    """The next one first."""
+    shares: tuple[ShareView, ...] = ()
+
+
 class StatusResponse(StrictModel):
     auto_optimise: AutoMode = "off"
     auto_history: tuple[StrictStr, ...] = ()
@@ -869,15 +934,18 @@ class StatusResponse(StrictModel):
     """The last one per profile; the daemon forgets them when it restarts."""
     measurement_problem: StrictStr | None = None
     """Why the unified-memory GPU usage in the last sweep was incomplete."""
+    queue: QueueView | None = None
+    """Left out while nobody waits and there is no order, for the same reason as ``commit``."""
     commit: CommitView | None = None
     """Only on a host with a commit limit (Windows). Left out elsewhere: a linked dashboard of
     an earlier version refuses a status with a field it does not know."""
 
     @model_serializer(mode="wrap")
-    def _without_commit(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+    def _without_absent(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
-        if self.commit is None:
-            data.pop("commit", None)
+        for name in ("commit", "queue"):
+            if getattr(self, name) is None:
+                data.pop(name, None)
         return data
 
 
