@@ -452,6 +452,8 @@ def test_sharing_offers_the_tailscale_address_first_and_sends_what_was_chosen(
     assert sent(result) == [("POST", "links/invitation", {"host": "192.0.2.5", "port": 7435})]
     assert invited["pairing"]["title"] == "Paste this on the other computer"
     assert key_shown(invited, "pairing-body") == [HERE]
+    assert "Machine fingerprint (public)" in words(invited, "pairing-body")
+    assert "Key of this machine" not in words(invited, "pairing-body")
 
 
 def test_an_open_listener_keeps_its_address(tmp_path: Path) -> None:

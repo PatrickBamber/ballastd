@@ -123,11 +123,11 @@ function openSession() {
 }
 
 const CONTROL_HELP =
-  "Paste one token from BALLASTD_MUTATE_TOKEN, without the variable name or commas, from the daemon’s environment " +
-  "(usually ~/.config/ballastd/ballastd.env on that machine).";
-const READ_ONLY =
-  "Your token is read-only. For a control token, open Settings → Unlock full control. " +
-  CONTROL_HELP;
+  "To unlock full control, click the ballastd tray icon on the computer that runs this ballastd, " +
+  "choose Open dashboard, and confirm the 6-digit number shown there.";
+const TOKEN_HELP =
+  "Paste one token from BALLASTD_MUTATE_TOKEN, without the variable name or commas, from the daemon’s environment.";
+const READ_ONLY = `Your token is read-only. ${CONTROL_HELP}`;
 
 const linked = () => state.environments.length > 1;
 const machine = (id = state.selected) => label(state.environments, id);
@@ -1938,7 +1938,7 @@ for (const name of ["about", "detail"]) {
     if (event.target === $(name)) $(name).close();
   });
 }
-$("unlock-help").textContent = CONTROL_HELP;
+$("unlock-help").textContent = `${CONTROL_HELP} Or paste a control token here.`;
 $("access-level").addEventListener("click", () => {
   openSettings();
   if (readOnly()) $("control-token").focus();
@@ -1969,7 +1969,7 @@ $("unlock-form").addEventListener("submit", async (event) => {
     $("unlock-error").textContent =
       (found?.access === "read"
         ? "That is a read-only token. "
-        : "Could not verify full control. ") + CONTROL_HELP;
+        : "Could not verify full control. ") + TOKEN_HELP;
     return;
   }
   endSession({ locked: false });
