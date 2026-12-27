@@ -478,6 +478,7 @@ def test_mcp_stdio(auth_daemon: Daemon) -> None:
     names = {t["name"] for t in replies[2]["result"]["tools"]}
     assert names == {
         "get_status",
+        "get_headroom_recommendation",
         "plan_workload",
         "acquire_lease",
         "release_lease",

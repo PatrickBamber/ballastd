@@ -102,7 +102,7 @@ import time
 import uuid
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, TypeVar
 
 from ballastd.audit import AuditEvent, AuditValue, audit
@@ -268,6 +268,8 @@ class ReserveResult:
     plan: EvictionPlan | None
     """The eviction plan that was executed, if any."""
     evicted: tuple[str, ...] = ()
+    queue_wait_ns: int = 0
+    """From the first wait for room or the begin of its own eviction; 0 without either."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,6 +461,11 @@ class ReservationNotes:
     pid_groups: dict[str, str | None] = field(default_factory=dict)
     refused: dict[str, str] = field(default_factory=dict)
     """Why the cgroup or process that its holder named was not accepted."""
+
+
+def _since(began_ns: int | None) -> int:
+    """Elapsed time, unaffected by changes of the wall clock."""
+    return 0 if began_ns is None else time.perf_counter_ns() - began_ns
 
 
 class Orchestrator:
@@ -1443,6 +1450,8 @@ class Orchestrator:
         began = loop.time()
         deadline = began + max(self.config.admission_timeout_s, wait_s)
 
+        waiting_since: int | None = None
+
         def build() -> Reservation:
             return Reservation.create(
                 reservation_id=rid,
@@ -1464,17 +1473,20 @@ class Orchestrator:
             is_turn = self._queue.is_turn(rid)
             reservation = self._try_reserve_memory(build, claim) if is_turn else None
             if reservation is not None:
-                return ReserveResult(reservation, None, ())
+                return ReserveResult(reservation, None, queue_wait_ns=_since(waiting_since))
             candidates = self._victim_candidates()
             plan = plan_reservation(
                 self._ledger, pool, nbytes, candidates if evict else (), reservation_id=rid
             )
             if is_turn and plan.feasible and plan.needs_eviction:
                 self._queue.leave(rid)
-                return await self._evict_then_reserve_memory(rid, plan, build, claim)
+                waiting_since = waiting_since or time.perf_counter_ns()
+                result = await self._evict_then_reserve_memory(rid, plan, build, claim)
+                return replace(result, queue_wait_ns=_since(waiting_since))
             short = not plan.reasons and not plan.feasible and not self._relief_pending(rid, plan)
             if short or not is_turn:
                 if (left := began + wait_s - loop.time()) > 0:
+                    waiting_since = waiting_since or time.perf_counter_ns()
                     await self._wait_for_room(
                         rid, lambda: self._could_reserve(rid, pool, nbytes, evict), left
                     )
@@ -1498,6 +1510,7 @@ class Orchestrator:
                 raise InsufficientMemory(rid, plan, detail=detail, shortage=shortage)
             if loop.time() >= deadline:
                 raise AdmissionTimeout(f"{rid}: reservation still blocked: {plan.describe()}")
+            waiting_since = waiting_since or time.perf_counter_ns()
             await self._wait_change(self.config.poll_interval_s)
 
     def _admissible(self, pool: str) -> int | None:
@@ -1758,11 +1771,11 @@ class Orchestrator:
         self._audit_reservation("reservation.attribute_refused", current, reason=why)
 
     def attribution_problem(self, reservation: Reservation) -> str | None:
-        """Why the reservation is held in full, or ``None`` if its use is measured."""
+        """Why a requested attribution failed, if any."""
         rid = reservation.reservation_id
         if reservation.target is None:
             refused = self._held.refused.get(rid)
-            return "no cgroup or process was named" if refused is None else f"refused: {refused}"
+            return None if refused is None else f"refused: {refused}"
         try:
             measured = self._ledger.reservation(rid).usage is not None
         except UnknownReservation:

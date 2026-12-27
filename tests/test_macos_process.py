@@ -557,6 +557,24 @@ def test_daemon_launches_measures_adopts_and_releases(mac: Mac, tmp_path: Path) 
     assert list((tmp_path / "state/launches").iterdir()) == []
 
 
+def test_background_child_is_credited_after_leader_exit(mac: Mac, tmp_path: Path) -> None:
+    _, child = leaderless_group(tmp_path, new_session=False)
+
+    async def scenario(c: AsgiClient) -> None:
+        made = await c.request("POST", "/reservations", {"bytes": GIB, "owner": "me", "pid": child})
+        assert made.status in (200, 201), made.data
+
+        async def measured() -> bool:
+            return bool((await pool(c))["reservation_debt_bytes"] < GIB)
+
+        await until(measured)
+
+    try:
+        asyncio.run(mac.serve(scenario))
+    finally:
+        os.kill(child, signal.SIGKILL)
+
+
 def test_reservation_for_a_process_owes_only_what_it_does_not_use(mac: Mac) -> None:
     code = f"b = bytearray(b'x' * {128 * MIB}); print(flush=True); input()"
     with spawn(

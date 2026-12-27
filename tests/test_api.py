@@ -417,6 +417,7 @@ def test_mcp_http(tmp_path: Path) -> None:
         names = [t["name"] for t in tools["result"]["tools"]]
         assert names == [
             "get_status",
+            "get_headroom_recommendation",
             "plan_workload",
             "acquire_lease",
             "release_lease",

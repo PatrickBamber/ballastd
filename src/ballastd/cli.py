@@ -49,7 +49,7 @@ from datetime import UTC, datetime
 from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import click
 from pydantic import ValidationError
@@ -929,6 +929,54 @@ def plan(client: BallastClient, workload: str, as_json: bool) -> None:
         raise SystemExit(EXIT_FAILED)
 
 
+def _headroom_option(name: str, text: str) -> Callable[[_F], _F]:
+    """A flag for one request, with the range of its advanced setting."""
+    each = ADVANCED_SETTINGS[f"headroom_{name}"]
+    return click.option(
+        f"--{name.replace('_', '-')}",
+        name,
+        type=click.IntRange(int(each.low), int(each.high)),
+        default=None,
+        metavar="N",
+        help=f"{text} Default: the advanced setting {each.name}.",
+    )
+
+
+def _human_headroom(found: dict[str, Any]) -> str:
+    usable = found["available_headroom_mib"]
+    age = found["observed_age_s"]
+    lines = [
+        f"{found['scale_action']}: {found['recommended_additional_workers']} more worker(s), "
+        f"{found['safe_total_concurrency']} in total",
+        f"  {found['reason']}",
+        f"  limited by: {found['limiting_factor']}",
+        f"  usable memory: {'not known' if usable is None else f'{usable} MiB'} "
+        f"(pool {found['pool'] or '-'}, "
+        + ("not measured yet)" if age is None else f"measured {age:.1f}s ago)"),
+        f"  counted with: {found['per_worker_mib']} MiB for each worker, {found['reserve_mib']} "
+        f"MiB kept back, at most {found['max_recommended_slots']} at once, "
+        f"{found['active_workers']} active",
+    ]
+    return "\n".join(lines)
+
+
+@main.command()
+@_headroom_option("per_worker_mib", "Memory that one worker needs, in MiB.")
+@_headroom_option("reserve_mib", "Memory to leave free on top of the safety floor, in MiB.")
+@_headroom_option("max_recommended_slots", "Never recommend more workers in total than this.")
+@client_options("read")
+@json_option
+def headroom(client: BallastClient, as_json: bool, **given: int | None) -> None:
+    """How many more parallel workers are safe to start now, and what limits that.
+
+    It reserves nothing: hold memory for each worker with `ballast reserve`, then ask again.
+    """
+    query = urlencode({name: value for name, value in given.items() if value is not None})
+    path = f"/headroom?{query}" if query else "/headroom"
+    found = _client_errors(as_json, lambda: client.call("GET", path))
+    _emit(as_json, found, lambda: _human_headroom(found))
+
+
 def _human_optimise_plan(plan: dict[str, Any]) -> str:
     lines = []
     for found in plan["reclaim"]:
@@ -1782,16 +1830,7 @@ CONTAINER_WAIT_S = 60.0
 """After this a reservation says that its container is not there yet, and goes on looking."""
 
 
-def _local_boot_id() -> str | None:
-    """This host's boot id, so a daemon elsewhere refuses our cgroups and PIDs."""
-    try:
-        if hostos.is_windows():
-            return str(importlib.import_module("ballastd.probes.windows_jobs").read_boot_id())
-        probes = importlib.import_module("ballastd.probes")
-        probe = probes.MacosUnifiedMemoryProbe if hostos.is_macos() else probes.LinuxUMAProbe
-        return str(probe().read_boot_id())
-    except BallastError:
-        return None
+_local_boot_id = hostos.local_boot_id
 
 
 class _ReservationSession(_HeldSession):
@@ -3141,11 +3180,16 @@ def mcp(
     )
     from ballastd.mcp.backends import RemoteBackend  # noqa: PLC0415
     from ballastd.mcp.server import McpServer  # noqa: PLC0415
+    from ballastd.mcp.session import stdio_session  # noqa: PLC0415
     from ballastd.mcp.transports import create_mcp_app, run_stdio  # noqa: PLC0415
 
-    server = McpServer(RemoteBackend(client, os.environ if transport == "stdio" else None))
+    backend = RemoteBackend(client, os.environ if transport == "stdio" else None)
+    server = McpServer(backend)
     if transport == "stdio":
-        asyncio.run(run_stdio(server))
+        with stdio_session(client) as session:
+            backend.session = session
+            server.on_eof = session.end
+            asyncio.run(run_stdio(server))
         return
 
     from ballastd import winloop  # noqa: PLC0415

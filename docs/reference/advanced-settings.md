@@ -29,7 +29,7 @@ or invalid at startup, the daemon starts with `config`/`default` values and repo
 | --- | --- | --- | --- | --- | --- | --- |
 | Auto Optimise | `[auto_optimise]` | `auto-optimise.json` | `ballast auto show\|set\|reset` | `GET`/`POST /optimise/settings` | `get_auto_optimise_settings`, `set_auto_optimise_settings` | **Workloads > Advanced** |
 | Ownership | `[ownership]` | `ownership.json` | `ballast ownership show\|set\|reset` | `GET`/`POST /ownership` | `get_ownership_settings`, `set_ownership_settings` | **Detailed tables > Reservations > Advanced: who a reservation is for** |
-| Advanced (Windows commit guard, queue, macOS guard, crash log, sweep interval, `ballast bench` and `tune`) | `[advanced]` | `advanced.json` | `ballast advanced show\|set\|reset` | `GET`/`POST /settings/advanced` | `get_advanced_settings`, `set_advanced_settings` | **Settings > Advanced** |
+| Advanced (Windows commit guard, queue, macOS guard, crash log, sweep interval, `ballast headroom`, `ballast bench` and `tune`) | `[advanced]` | `advanced.json` | `ballast advanced show\|set\|reset` | `GET`/`POST /settings/advanced` | `get_advanced_settings`, `set_advanced_settings` | **Settings > Advanced** |
 
 Auth scopes across HTTP API and MCP:
 
@@ -149,6 +149,20 @@ more than once: the sum is an upper bound. It never signals, pauses or stops a p
 What is in the crash log and how to read it:
 [Diagnose a Mac that crashed](../how-to/diagnose-a-crash.md). Why these limits:
 [ADR 0021](../decisions/0021-macos-pressure-guard-and-crash-log.md).
+
+### Room for more workers
+
+The `headroom_*` settings are used by `ballast headroom` only (also `GET /headroom` and MCP
+`get_headroom_recommendation`). They are advice: no admission changes. A query or CLI flag replaces the first three for one
+answer. CPU load is not an input and VRAM is not counted. See
+[the reference](../REFERENCE.md#room-for-more-workers).
+
+| Name | Type (unit) | Default | Range | Description |
+| --- | --- | --- | --- | --- |
+| `headroom_per_worker_mib` | `int` (count, MiB) | `1024` | `16` to `1048576` | How much memory `ballast headroom` counts for each further worker. Advice only: no admission changes. |
+| `headroom_reserve_mib` | `int` (count, MiB) | `1024` | `0` to `1048576` | How much `ballast headroom` leaves free on top of the safety floor. Advice only: no admission changes. |
+| `headroom_max_recommended_slots` | `int` (count) | `16` | `1` to `1024` | `ballast headroom` never recommends more workers than this in total. Advice only: no admission changes. |
+| `headroom_swapout_mib_per_s` | `int` (count, MiB/s) | `32` | `0` to `1048576` | `ballast headroom` recommends no more workers while the system writes this much to swap each second. 0 turns the check off. Advice only: no admission changes. |
 
 ### Time limits, benchmark and tuning
 

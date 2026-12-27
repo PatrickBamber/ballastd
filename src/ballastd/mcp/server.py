@@ -31,6 +31,7 @@ from ballastd.api.auth import Scope
 from ballastd.api.schemas import (
     AcquireRequest,
     DrainRequest,
+    HeadroomRequest,
     NoArguments,
     PlanRequest,
     ReleaseRequest,
@@ -93,6 +94,7 @@ class ToolFailure(Exception):
 
 class Backend(Protocol):
     async def get_status(self) -> JsonObject: ...
+    async def headroom(self, request: HeadroomRequest) -> JsonObject: ...
     async def plan_workload(self, workload: str) -> JsonObject: ...
     async def acquire_lease(self, request: AcquireRequest) -> JsonObject: ...
     async def release_lease(self, request: ReleaseRequest) -> JsonObject: ...
@@ -148,6 +150,10 @@ async def _status(backend: Backend, _: NoArguments) -> JsonObject:
     return await backend.get_status()
 
 
+async def _headroom(backend: Backend, args: HeadroomRequest) -> JsonObject:
+    return await backend.headroom(args)
+
+
 async def _plan(backend: Backend, args: PlanRequest) -> JsonObject:
     return await backend.plan_workload(args.workload)
 
@@ -177,7 +183,8 @@ async def _renew_reservation(backend: Backend, args: ReservationRenewArgs) -> Js
 
 
 async def _release_reservation(backend: Backend, args: ReservationReleaseArgs) -> JsonObject:
-    return await backend.release_reservation(args)
+    await backend.release_reservation(args)
+    return {"reservation_id": args.reservation_id, "released": True, "status": "released"}
 
 
 async def _drain(backend: Backend, args: DrainRequest) -> JsonObject:
@@ -230,6 +237,20 @@ TOOLS: tuple[Tool, ...] = (
         NoArguments,
         Scope.READ,
         _status,
+    ),
+    Tool(
+        "get_headroom_recommendation",
+        "Room for more workers",
+        "How many more parallel workers (subagents, test runs, builds) are safe to start on this "
+        "host now, and what limits that. Call it before you start workers in parallel. Obey "
+        "`scale_action`: `scale_up` allows up to `recommended_additional_workers` more, `hold` "
+        "none, and after `scale_down` run no more than `safe_total_concurrency`. The answer "
+        "reserves nothing: hold memory for each worker with reserve_memory, then ask again. Only "
+        "workers with a reservation are in `active_workers`. Give `per_worker_mib` if you know "
+        "what one worker needs. Read-only.",
+        HeadroomRequest,
+        Scope.READ,
+        _headroom,
     ),
     Tool(
         "plan_workload",
@@ -299,7 +320,8 @@ TOOLS: tuple[Tool, ...] = (
         "get_status). Say who it is for in `identity`: your `thread_id` (the value of "
         "BALLAST_OWNER_THREAD in your shell, or of the variable your app sets, such as "
         "T3CODE_THREAD_ID in T3 Code), and `run_id` or `job_id` if there is one. "
-        "Always release_reservation when done.",
+        "Always release_reservation when done. Over stdio it also ends when this server ends, "
+        "whatever its TTL: use `ballast reserve SIZE -- CMD` for a job that outlives your session.",
         ReserveRequest,
         Scope.MUTATE,
         _reserve,
@@ -478,6 +500,7 @@ def _validation_details(exc: ValidationError) -> list[JsonObject]:
 
 class McpServer:
     def __init__(self, backend: Backend, *, tools: tuple[Tool, ...] = TOOLS) -> None:
+        self.on_eof: Callable[[], None] | None = None
         self._backend = backend
         self._tools: Mapping[str, Tool] = {t.name: t for t in tools}
         self._descriptions: list[JsonObject] | None = None

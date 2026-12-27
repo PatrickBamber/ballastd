@@ -1,9 +1,11 @@
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const GIB = 2 ** 30;
 const TOKEN_A = "a".repeat(24);
 const TOKEN_B = "b".repeat(24);
 const [, , script, scenario] = process.argv;
+const scripted = JSON.parse(readFileSync(0, "utf-8"));
 
 class FakeNode {
   constructor(nodeType, nodeName) {
@@ -193,7 +195,7 @@ globalThis.document = {
   addEventListener() {},
 };
 const kept = new Map(
-  JSON.parse(process.argv[4] ?? "{}").firstVisit ? [] : [["ballastd.introduced", "1"]],
+  scripted.firstVisit ? [] : [["ballastd.introduced", "1"]],
 );
 globalThis.localStorage = {
   getItem: (key) => kept.get(key) ?? null,
@@ -247,7 +249,7 @@ const world = {
   },
 };
 
-const given = scenario === "scripted" ? JSON.parse(process.argv[4]) : {};
+const given = scenario === "scripted" ? scripted : {};
 if (given.view !== null) stored.set("ballastd.view", given.view ?? "list");
 globalThis.location = {
   origin: "http://127.0.0.1:7433",
@@ -834,7 +836,7 @@ const scenarios = {
 
   async figures() {
     const seen = {};
-    for (const bytes of process.argv.slice(4).map(Number)) {
+    for (const bytes of scripted) {
       world.pool.admissible_bytes = bytes;
       world.pool.observed_headroom_bytes = bytes;
       world.pool.observed_available_bytes = Math.max(0, bytes) + 4 * GIB;

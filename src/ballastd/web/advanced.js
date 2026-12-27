@@ -6,6 +6,7 @@ const SOURCES = { saved: "Changed", config: "From ballastd.toml", default: "Defa
 const UNITS = { percent: "%", seconds: "s", count: "" };
 
 const GROUPS = [
+  ["headroom_", "Room for more workers (ballast headroom)"],
   ["macos_", "Memory guard (macOS)"],
   ["heavy_", "Other programs (macOS)"],
   ["telemetry_", "Crash log"],

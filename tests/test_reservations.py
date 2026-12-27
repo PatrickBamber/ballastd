@@ -697,6 +697,21 @@ class TestOrchestrator:
 
         run(scenario())
 
+    def test_both_reservations_report_time_waiting_for_eviction(self, store: StateStore) -> None:
+        host, orch = _uma_orch(store)
+        host.behaviour["small"] = "stubborn"
+
+        async def scenario() -> None:
+            await orch.acquire("small", "a", workload_id="small")
+            first = asyncio.create_task(orch.reserve(50 * GIB, "first", ttl_s=60))
+            while not orch.ledger.locked_pools():
+                await asyncio.sleep(0)
+            second = await orch.reserve(5 * GIB, "second", ttl_s=60)
+            assert second.queue_wait_ns > 0
+            assert (await first).queue_wait_ns > 0
+
+        run(scenario())
+
     def test_cancelled_reservation_gives_up_its_switch(self, store: StateStore) -> None:
         host, orch = _uma_orch(store)
         host.behaviour["small"] = "unkillable"
