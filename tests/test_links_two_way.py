@@ -778,7 +778,7 @@ def test_the_first_route_that_answers_is_used_and_the_others_stand_by(tmp_path: 
     asyncio.run(scenario())
 
 
-def test_a_machine_that_reaches_this_one_but_not_the_other_way_round_is_told_apart(
+def test_only_a_machine_that_asks_after_it_fell_silent_is_blocked_from_here(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def silent(*_: object) -> None:
@@ -789,14 +789,47 @@ def test_a_machine_that_reaches_this_one_but_not_the_other_way_round_is_told_apa
             await a.pair(b, "control")
             assert await a.links.share_back(b.fingerprint, "read") == "done"
             (key,) = a.state().grants
+            real = protocol._reach
+
+            async def blocked(address: Address, fingerprint: str, *more: Any) -> Any:
+                if fingerprint == b.fingerprint:
+                    await silent()
+                return await real(address, fingerprint, *more)
+
             assert await b.ask(a) == 200
-            monkeypatch.setattr(protocol, "_reach", silent)
-            assert await a.fails(b) == "one_way"
-            assert a.links.trouble[b.fingerprint] == "one_way"
-            a.links.heard[key] -= protocol._HEARD_LATELY_S
-            assert await a.fails(b) == "unreachable"
-            a.links.heard.clear()
-            assert await a.fails(b) == "unreachable"
+            assert await a.ask(b) == 200
+            with monkeypatch.context() as patch:
+                patch.setattr(protocol, "_reach", blocked)
+                assert await a.fails(b) == "unreachable"
+                assert await a.fails(b) == "unreachable"
+                await asyncio.sleep(0.05)
+                assert await b.ask(a) == 200
+                assert await a.fails(b) == "one_way"
+                assert a.links.trouble[b.fingerprint] == "one_way"
+                a.links.silent[b.fingerprint] -= 2 * protocol._HEARD_LATELY_S
+                a.links.heard[key] -= protocol._HEARD_LATELY_S
+                assert await a.fails(b) == "unreachable"
+            assert await a.ask(b) == 200
+            assert not a.links.silent
+
+    asyncio.run(scenario())
+
+
+def test_an_offer_with_a_loopback_address_is_approved_only_once(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with nodes(tmp_path, "a", "b") as (a, b):
+            await a.pair(b, "read")
+            with a.links.store.edit() as state:
+                state.advertised = [Address(host="127.0.0.1", port=1), Address(host="::1", port=2)]
+                state.advertised.append(Address(host="192.0.2.7", port=3))
+            assert await a.links.share_back(b.fingerprint, "read") == "pending"
+            ((key, _),) = b.proposals()
+            b.links.approve_proposal(key, None)
+            assert await a.links.share_back(b.fingerprint, "read") == "done"
+            peer = b.state().peers[a.fingerprint]
+            assert (peer.host, len(peer.routes), len(peer.ways())) == ("192.0.2.7", 2, 1)
+            assert await a.links.share_back(b.fingerprint, "read") == "done"
+            assert not b.proposals()
 
     asyncio.run(scenario())
 
@@ -821,7 +854,7 @@ def test_the_loopback_address_of_another_machine_is_no_way_to_it(
         certificate="",
         routes=[Address(host=each, port=7435) for each in further],
     )
-    assert [found.host for found in peer.addresses()] == (used or [host, *further])
+    assert [found.host for found in peer.ways()] == (used or [host, *further])
 
 
 def test_another_machine_at_an_address_does_not_hide_the_other_routes(tmp_path: Path) -> None:

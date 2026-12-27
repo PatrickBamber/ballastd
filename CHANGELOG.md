@@ -76,10 +76,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- A linked machine that reaches this one, but cannot be reached from here, for example because of an access rule of the VPN, is said to be just that. "Can't
-  be reached" now names those rules too. The loopback address that a machine behind a proxy names for itself is no longer tried as a way to it.
+- A linked machine that still asks this one for figures, but cannot be reached from here, for example because of an access rule of the VPN, is shown as
+  "Blocked from here". "Can't be reached" now names those rules too. A loopback address that a machine behind a proxy names for itself next to others is no
+  longer tried as a way to it.
 - The dashboard says how much of the memory promised to workloads is in swap, which is why there may be no room for new work while little is in use.
-- The dashboard's table of heavy programs fits a phone with a long program name, and `ballast bench` shows the home folder as `~`.
+- The dashboard's table of heavy programs fits a phone with a long program name, and `ballast bench` shows your home folder as `~`, also
+  in `folder` of `--json`. `ballast tune --result` takes such a path.
 - **Windows: `ballast link` could fail with "Access is denied" and lose the change** when the daemon read `links.json` at that moment, and left a temporary
   file behind. It now waits a moment for the file, says so if that does not help, and tidies up.
 - A file that replaced a stale Unix socket is left in place even when it reused that socket's inode and timestamp.
