@@ -29,7 +29,7 @@ Over MCP, give `wait_s` to `reserve_memory` or `acquire_lease`.
 ballast advanced set queue_policy=priority
 ```
 
-An agent can do the same with the MCP tool `set_advanced_settings`, and `[advanced]` in `ballastd.toml` holds what counts
+In the dashboard it is under **Settings > Advanced**. An agent can do the same with the MCP tool `set_advanced_settings`, and `[advanced]` in `ballastd.toml` holds what counts
 from the start. A change applies at once, also to those that wait already.
 
 ## 3. Look at it

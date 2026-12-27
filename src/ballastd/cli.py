@@ -111,6 +111,8 @@ EXIT_NOT_EXECUTABLE = 127
 
 _GIB = 2**30
 _F = TypeVar("_F", bound=Callable[..., Any])
+_UNUSABLE = "The address or the token of ballastd cannot be used. `ballast tray` says why"
+"""For a dialog of the tray, as the reason can quote either."""
 
 
 # -- output helpers --------------------------------------------------------------------
@@ -2456,8 +2458,11 @@ def init(
         return
     mode = "w" if force else "x"
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with output.open(mode, encoding="utf-8") as fh:
-        fh.write(text)
+    try:
+        with output.open(mode, encoding="utf-8") as fh:
+            fh.write(text)
+    except FileExistsError:
+        _fail(EXIT_INVALID, "output_exists", f"refusing to overwrite {output} (use --force)")
     click.echo(f"wrote {output}", err=True)
 
 
@@ -2746,6 +2751,7 @@ def mcp_config(
     show_default=True,
     help="Seconds between two looks at the daemon.",
 )
+@click.option("--from-menu", is_flag=True, hidden=True, help="Nobody reads the terminal.")
 @click.pass_context
 def tray(
     ctx: click.Context,
@@ -2754,6 +2760,7 @@ def tray(
     token: str | None,
     timeout: float,
     interval: float,
+    from_menu: bool,
 ) -> None:
     """Show the daemon's health, workloads and leases in the tray or menu bar.
 
@@ -2761,7 +2768,7 @@ def tray(
     limits these actions; reading the state is limited to 10 seconds.
     """
     if ctx.invoked_subcommand is not None:
-        given = [name for name in ctx.params if _is_given(ctx, name)]
+        given = [name.replace("_", "-") for name in ctx.params if _is_given(ctx, name)]
         if given:
             _fail(
                 EXIT_INVALID,
@@ -2770,10 +2777,20 @@ def tray(
                 "set BALLAST_URL or the default configuration instead",
             )
         return
+    from ballastd.clientconf import user_config_dir  # noqa: PLC0415
+    from ballastd.tray.alert import alert  # noqa: PLC0415
     from ballastd.tray.app import TrayApp  # noqa: PLC0415
     from ballastd.tray.desktop import DesktopUnavailable, open_desktop  # noqa: PLC0415
-    from ballastd.tray.local import find_local  # noqa: PLC0415
     from ballastd.tray.session import connect  # noqa: PLC0415
+    from ballastd.tray.setup import find_here  # noqa: PLC0415
+    from ballastd.tray.single import AlreadyRunning, only_one  # noqa: PLC0415
+
+    unseen = from_menu or sys.stderr is None
+
+    def refuse(code: str, message: str, shown: str | None = None) -> NoReturn:
+        if unseen:
+            alert(shown or message)
+        _fail(EXIT_INVALID, code, message)
 
     warned: set[str] = set()
 
@@ -2787,12 +2804,21 @@ def tray(
         dial()
         desktop = open_desktop(warn_once)
     except ValueError as exc:
-        _fail(EXIT_INVALID, "invalid_argument", str(exc))
+        refuse("invalid_argument", str(exc), _UNUSABLE)
     except DesktopUnavailable as exc:
-        _fail(EXIT_INVALID, "tray_unavailable", str(exc))
+        refuse("tray_unavailable", str(exc))
     named = url is not None or uds is not None
-    here = (lambda: None) if named else find_local
-    TrayApp(desktop, dial, find_local=here, interval_s=interval).run()
+    directory = user_config_dir()
+    here = (lambda: None) if named else (lambda: find_here(directory, os.environ))
+    watched = uds or url or os.environ.get("BALLAST_UDS") or os.environ.get("BALLAST_URL") or ""
+    try:
+        with only_one(directory, watched):
+            TrayApp(desktop, dial, find_local=here, interval_s=interval).run()
+    except AlreadyRunning:
+        message = "ballastd is running already: look for its icon next to the clock"
+        if unseen:
+            alert(message)
+        click.echo(message)
 
 
 def _is_given(ctx: click.Context, name: str) -> bool:
@@ -2804,12 +2830,43 @@ def tray_autostart() -> None:
     """Start the tray at login, for this user only."""
 
 
+def _require_tray_extra(as_json: bool) -> None:
+    from ballastd.tray.autostart import missing_modules  # noqa: PLC0415
+    from ballastd.tray.desktop import DesktopUnavailable, require_backend  # noqa: PLC0415
+
+    if missing := missing_modules():
+        _fail(
+            EXIT_INVALID,
+            "tray_unavailable",
+            f"the tray would not start, {' and '.join(missing)} missing: install `ballastd[tray]`",
+            as_json=as_json,
+        )
+    try:
+        require_backend()
+    except DesktopUnavailable as exc:
+        _fail(EXIT_INVALID, "tray_unavailable", str(exc), as_json=as_json)
+
+
 def _autostart_result(as_json: bool, change: Callable[[Any], None]) -> None:
-    from ballastd.service import ServiceError  # noqa: PLC0415
     from ballastd.tray.autostart import autostart  # noqa: PLC0415
 
+    _entry_result(
+        as_json, change, autostart, ("start at login", "enabled", "disabled"), "autostart enable"
+    )
+
+
+def _entry_result(
+    as_json: bool,
+    change: Callable[[Any], None],
+    find: Callable[[], Any],
+    words: tuple[str, str, str],
+    again: str,
+) -> None:
+    from ballastd.service import ServiceError  # noqa: PLC0415
+
+    what, on, off = words
     try:
-        entry = autostart()
+        entry = find()
         change(entry)
         enabled = entry.is_enabled()
         program = entry.program() if enabled else None
@@ -2821,15 +2878,15 @@ def _autostart_result(as_json: bool, change: Callable[[Any], None]) -> None:
             "program_found": works if enabled else None,
         }
     except (OSError, ServiceError) as exc:
-        _fail(EXIT_INVALID, "autostart_failed", str(exc), as_json=as_json)
-    state = "enabled" if data["enabled"] else "disabled"
-    _emit(as_json, data, lambda: f"start at login: {state} ({data['location']})")
+        _fail(EXIT_INVALID, f"{again.partition(' ')[0]}_failed", str(exc), as_json=as_json)
+    state = on if data["enabled"] else off
+    _emit(as_json, data, lambda: f"{what}: {state} ({data['location']})")
     if enabled and not ours:
         _warn(f"{data['location']} was not made by ballast")
     elif enabled and not works:
         _warn(
             f"the entry starts {program or 'a program that cannot be read from it'}, which is "
-            "not there: run `ballast tray autostart enable` again"
+            f"not there: run `ballast tray {again}` again"
         )
 
 
@@ -2837,16 +2894,10 @@ def _autostart_result(as_json: bool, change: Callable[[Any], None]) -> None:
 @json_option
 def tray_autostart_enable(as_json: bool) -> None:
     """Start the tray at every login. Enabling it again updates the path."""
-    from ballastd.tray.autostart import missing_modules, tray_command  # noqa: PLC0415
+    from ballastd.tray.autostart import login_command  # noqa: PLC0415
 
-    if missing := missing_modules():
-        _fail(
-            EXIT_INVALID,
-            "tray_unavailable",
-            f"the tray would not start, {' and '.join(missing)} missing: install `ballastd[tray]`",
-            as_json=as_json,
-        )
-    _autostart_result(as_json, lambda entry: entry.enable(tray_command()))
+    _require_tray_extra(as_json)
+    _autostart_result(as_json, lambda entry: entry.enable(login_command()))
 
 
 @tray_autostart.command("disable")
@@ -2861,6 +2912,45 @@ def tray_autostart_disable(as_json: bool) -> None:
 def tray_autostart_status(as_json: bool) -> None:
     """Say whether the tray starts at login."""
     _autostart_result(as_json, lambda _: None)
+
+
+@tray.group("shortcut")
+def tray_shortcut() -> None:
+    """Put ballastd into the menu of programs, for this user only.
+
+    Start menu on Windows, ~/Applications on macOS, the application menu on Linux.
+    """
+
+
+def _shortcut_result(as_json: bool, change: Callable[[Any], None]) -> None:
+    from ballastd.tray.shortcut import shortcut  # noqa: PLC0415
+
+    words = ("in the menu of programs", "yes", "no")
+    _entry_result(as_json, change, shortcut, words, "shortcut install")
+
+
+@tray_shortcut.command("install")
+@json_option
+def tray_shortcut_install(as_json: bool) -> None:
+    """Add the shortcut. Installing it again updates the path."""
+    from ballastd.tray.shortcut import menu_command  # noqa: PLC0415
+
+    _require_tray_extra(as_json)
+    _shortcut_result(as_json, lambda entry: entry.enable(menu_command()))
+
+
+@tray_shortcut.command("remove")
+@json_option
+def tray_shortcut_remove(as_json: bool) -> None:
+    """Remove the shortcut and its icon."""
+    _shortcut_result(as_json, lambda entry: entry.disable())
+
+
+@tray_shortcut.command("status")
+@json_option
+def tray_shortcut_status(as_json: bool) -> None:
+    """Say whether the shortcut is there. Warns if what it starts is not."""
+    _shortcut_result(as_json, lambda _: None)
 
 
 # -- service ---------------------------------------------------------------------------
