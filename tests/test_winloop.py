@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import socket
 import struct
 import sys
@@ -84,7 +85,7 @@ def test_clients_that_reset_before_the_accept_are_skipped_without_a_report() -> 
 def test_an_accept_that_fails_at_once_is_repeated_only_if_the_client_is_gone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    proactor: Any = vars(winloop)["ServerProactor"]
+    proactor: Any = importlib.import_module("ballastd.winproactor").ServerProactor
     real = proactor._accept_one
     failures = [10054, 10054, 64]
 
@@ -112,7 +113,7 @@ def test_an_accept_that_fails_at_once_is_repeated_only_if_the_client_is_gone(
 
 @windows
 def test_a_connection_that_is_gone_can_still_be_shut_down() -> None:
-    kind: Any = vars(winloop)["Connection"]
+    kind: Any = importlib.import_module("ballastd.winproactor").Connection
     with socket.socket() as plain, pytest.raises(OSError, match="10057"):
         plain.shutdown(socket.SHUT_RDWR)
     with kind(socket.AF_INET) as tolerant:

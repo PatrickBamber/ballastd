@@ -143,6 +143,7 @@ ignore = [
 "tests/test_windows_process.py" = ["S603"]
 # Click commands receive one positional parameter per CLI option.
 "src/ballastd/cli.py" = ["PLR0917"]
+"src/ballastd/winproactor.py" = ["S101"]
 "scripts/check_release_package.py" = ["S603"]
 "scripts/run_e2e_suite.py" = ["S108", "S603", "S607"]
 "scripts/benchmark/*.py" = ["PLW1510", "S310", "S311", "S603"]
