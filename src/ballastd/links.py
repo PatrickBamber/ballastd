@@ -105,6 +105,8 @@ _NOTICE_S = 5.0
 _ROUTE_S = 3.0
 """How long one of several routes may take to connect before the next one is tried."""
 _PROBE_S = 60.0
+_HEARD_LATELY_S = 300.0
+"""A machine that cannot be reached, but asked for something this recently, is on."""
 _PROPOSAL_S = 24 * 3600.0
 _OFFER_AGAIN_S: dict[Offer, float] = {"pending": 60.0, "needs_update": 3600.0}
 """After a successful call, at most this often."""
@@ -131,7 +133,9 @@ class LinkBusy(LinkError):
     """Nothing was sent, as too many changes on that machine are still under way."""
 
 
-Trouble = Literal["not_running", "unreachable", "slow", "refused", "changed", "waiting", "failed"]
+Trouble = Literal[
+    "not_running", "unreachable", "one_way", "slow", "refused", "changed", "waiting", "failed"
+]
 
 
 class LinkDown(LinkError):
@@ -425,6 +429,11 @@ def _at(address: Address) -> str:
     return f"{host}:{address.port}"
 
 
+def _no_way(reasons: list[Trouble]) -> LinkDown:
+    """Another machine at one address says nothing about the one that is looked for."""
+    return LinkDown(next((found for found in reasons if found != "changed"), "changed"))
+
+
 def _routes(peer: Peer, addresses: list[Address]) -> list[Address]:
     """The further routes of a peer that now names ``addresses``. The one that was paired
     with stays first."""
@@ -499,6 +508,8 @@ class Links:
         """Per machine, and changes apart from figures: one that hangs holds up nothing else."""
         self.answered: dict[str, float] = {}
         """When each machine last answered."""
+        self.silent: dict[str, float] = {}
+        """Since when each machine cannot be reached."""
         self.good: dict[str, str] = {}
         """The route of each machine that answered last."""
         self.seen: dict[tuple[str, str], tuple[Trouble | None, float | None]] = {}
@@ -740,7 +751,14 @@ class Links:
 
     def _forget(self, machine: str) -> None:
         """What was learned about the way to a machine."""
-        for found in (self.trouble, self.waiting, self.answered, self.good, self.offered):
+        for found in (
+            self.trouble,
+            self.waiting,
+            self.answered,
+            self.silent,
+            self.good,
+            self.offered,
+        ):
             found.pop(machine, None)
         for route in [route for route in (*self.seen, *self.probed) if route[0] == machine]:
             self.seen.pop(route, None)
@@ -784,6 +802,7 @@ class Links:
 
     def _answered(self, peer_id: str, peer: Peer, reply: _Reply) -> None:
         self.trouble[peer_id] = None
+        self.silent.pop(peer_id, None)
         self.waiting.pop(peer_id, None)
         self.answered[peer_id] = time.monotonic()
         if reply.access != peer.access:
@@ -797,22 +816,46 @@ class Links:
             reason = exc.reason
         if reason == "refused" and time.time() < self.waiting.get(peer_id, 0):
             reason = "waiting"
-        if peer_id in self.store.read().peers:
-            self.trouble[peer_id] = reason
+        state = self.store.read()
+        if peer_id not in state.peers:
+            return LinkDown(reason)
+        if reason != "unreachable":
+            self.silent.pop(peer_id, None)
+        elif self._heard_since(state, peer_id, self.silent.setdefault(peer_id, time.time())):
+            reason = "one_way"
+        self.trouble[peer_id] = reason
         return LinkDown(reason)
+
+    def _heard_since(self, state: State, machine: str, silent: float) -> bool:
+        """Did it ask for something lately, and after it could not be reached any more? Before
+        that proves nothing: it may have been switched off since."""
+        since = max(silent, time.time() - _HEARD_LATELY_S)
+        return any(
+            grant.machine == machine and self.heard.get(key, 0) > since
+            for key, grant in state.grants.items()
+        )
 
     async def _send(
         self, peer_id: str, peer: Peer, scope: str, request: _Request, limit: float | None = None
     ) -> _Reply:
+        """The time may be up before the last of several silent routes was tried. The routes
+        that failed by then say what is wrong, and not that the machine is slow."""
         limit = limit or (READ_TIMEOUT_S if scope == "read" else CONTROL_TIMEOUT_S)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.load_verify_locations(cadata=peer.certificate)
         context.load_cert_chain(self.store.key(peer.identity))
         waiting = self.slots[peer_id, scope] if scope == "read" else nullcontext()
-        async with asyncio.timeout(limit), waiting:
-            streams = await self._connect(peer_id, peer.addresses(), context)
-            reply, _ = await _talk(*streams, request)
+        failed: list[Trouble] = []
+        try:
+            async with asyncio.timeout(limit), waiting:
+                streams = await self._connect(peer_id, peer.ways(), context, failed)
+                failed.clear()
+                reply, _ = await _talk(*streams, request)
+        except TimeoutError as exc:
+            if failed:
+                raise _no_way(failed) from exc
+            raise
         return reply
 
     def _order(self, peer_id: str, address: Address) -> int:
@@ -824,12 +867,15 @@ class Links:
         return 3 if trouble == "changed" else 2
 
     async def _connect(
-        self, peer_id: str, addresses: list[Address], context: ssl.SSLContext
+        self,
+        peer_id: str,
+        addresses: list[Address],
+        context: ssl.SSLContext,
+        failed: list[Trouble],
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        """The first route that answers. Another one is tried only while nothing has been sent,
-        so that nothing is ever delivered twice."""
+        """The first route that answers; ``failed`` gets the reasons of those before it. Another
+        one is tried only while nothing has been sent, so that nothing is ever delivered twice."""
         ordered = sorted(addresses, key=lambda address: self._order(peer_id, address))
-        reasons: list[Trouble] = []
         for address in ordered:
             key, began = _at(address), time.perf_counter()
             seconds = _CONNECT_S if len(ordered) == 1 else _ROUTE_S
@@ -838,16 +884,16 @@ class Links:
             except LinkDown as exc:
                 _log.debug("a route failed: %s", exc.reason)
                 self.seen[peer_id, key] = (exc.reason, None)
-                reasons.append(exc.reason)
+                failed.append(exc.reason)
                 continue
             self.seen[peer_id, key] = (None, (time.perf_counter() - began) * 1000)
             self.good[peer_id] = key
             return streams
-        raise LinkDown(next((found for found in reasons if found != "changed"), "changed"))
+        raise _no_way(failed)
 
     def routes(self, machine: str, peer: Peer) -> list[dict[str, Any]]:
         found = []
-        for address in peer.addresses():
+        for address in peer.ways():
             key = _at(address)
             seen = self.seen.get((machine, key))
             if seen is None:
@@ -867,7 +913,7 @@ class Links:
             return
         now = time.monotonic()
         for machine, peer in self.store.read().peers.items():
-            addresses = peer.addresses()
+            addresses = peer.ways()
             for address in addresses if len(addresses) > 1 else []:
                 route = machine, _at(address)
                 due = now - self.probed.get(route, -_PROBE_S) >= _PROBE_S
@@ -1089,7 +1135,7 @@ class Links:
             try:
                 content = _Introduce(
                     certificate=about.certificate,
-                    addresses=about.addresses(),
+                    addresses=about.ways(),
                     name=about.name if about.name.isprintable() else "",
                     code=code,
                 )
@@ -1189,7 +1235,10 @@ class Links:
                 if peer is None or offer.renew or not self._usable_key(peer.identity):
                     made, _ = self.store.generate(self.name)
                 if peer is None:
-                    first = offer.addresses[0]
+                    first = next(
+                        (a for a in offer.addresses if classify(a.host) != "loopback"),
+                        offer.addresses[0],
+                    )
                     peer = state.peers[machine] = Peer(
                         host=first.host,
                         port=first.port,

@@ -818,6 +818,41 @@ def ballast(*args: str) -> tuple[int, str]:
     return done.exit_code, done.output
 
 
+def test_bench_shows_no_home_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = Path.home() / "bench" / RUN_ID
+    monkeypatch.setattr("ballastd.cli._run_bench", lambda *_: (result(), folder))
+    code, said = ballast("bench", "--json")
+    assert code == 0
+    assert json.loads(said)["folder"] == str(Path("~") / "bench" / RUN_ID)
+    code, said = ballast("bench")
+    assert f"kept in {Path('~') / 'bench' / RUN_ID}" in said
+    assert str(Path.home()) not in said
+
+
+@pytest.mark.parametrize(
+    "folder", [Path.home().parent / "another" / "bench" / RUN_ID, Path("/srv/bench") / RUN_ID]
+)
+def test_bench_names_a_folder_of_nobody_or_of_others_in_full(
+    monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    monkeypatch.setattr("ballastd.cli._run_bench", lambda *_: (result(), folder))
+    assert json.loads(ballast("bench", "--json")[1])["folder"] == str(folder)
+
+
+def test_tune_takes_the_folder_that_bench_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    kept = keep(tmp_path / "bench", result()).parent
+    monkeypatch.setattr("ballastd.cli._run_bench", lambda *_: (result(), kept))
+    named = json.loads(ballast("bench", "--json")[1])["folder"]
+    assert named.startswith("~")
+    said = ballast("tune", "--result", named, "--json")[1]
+    assert "another kind of machine" in said, "the result was not found"
+
+
 def test_tune_without_apply_sends_nothing_that_changes(
     tmp_path: Path, sent: list[tuple[str, str, Any]]
 ) -> None:

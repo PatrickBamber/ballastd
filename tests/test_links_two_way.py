@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from click.testing import CliRunner
@@ -24,6 +24,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from ballastd import link_store as storage
 from ballastd import links as protocol
+from ballastd.api.environments import _WHY
+from ballastd.api.fleet import _REPAIR
 from ballastd.link_scope import message, operation
 from ballastd.link_store import (
     Access,
@@ -36,7 +38,7 @@ from ballastd.link_store import (
     classify,
     digest,
 )
-from ballastd.links import LinkDown, Links, link
+from ballastd.links import LinkDown, Links, Trouble, link
 
 
 @pytest.fixture(autouse=True)
@@ -774,6 +776,131 @@ def test_the_first_route_that_answers_is_used_and_the_others_stand_by(tmp_path: 
             assert await a.fails(b) == "not_running"
 
     asyncio.run(scenario())
+
+
+def test_only_a_machine_that_asks_after_it_fell_silent_is_blocked_from_here(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def silent(*_: object) -> None:
+        raise LinkDown("unreachable")
+
+    async def scenario() -> None:
+        async with nodes(tmp_path, "a", "b") as (a, b):
+            await a.pair(b, "control")
+            assert await a.links.share_back(b.fingerprint, "read") == "done"
+            (key,) = a.state().grants
+            real = protocol._reach
+
+            async def blocked(address: Address, fingerprint: str, *more: Any) -> Any:
+                if fingerprint == b.fingerprint:
+                    await silent()
+                return await real(address, fingerprint, *more)
+
+            assert await b.ask(a) == 200
+            assert await a.ask(b) == 200
+            with monkeypatch.context() as patch:
+                patch.setattr(protocol, "_reach", blocked)
+                assert await a.fails(b) == "unreachable"
+                assert await a.fails(b) == "unreachable"
+                await asyncio.sleep(0.05)
+                assert await b.ask(a) == 200
+                assert await a.fails(b) == "one_way"
+                assert a.links.trouble[b.fingerprint] == "one_way"
+                a.links.silent[b.fingerprint] -= 2 * protocol._HEARD_LATELY_S
+                a.links.heard[key] -= protocol._HEARD_LATELY_S
+                assert await a.fails(b) == "unreachable"
+            assert await a.ask(b) == 200
+            assert not a.links.silent
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("first", "says"), [("unreachable", "unreachable"), ("not_running", "not_running")]
+)
+def test_when_the_time_is_up_the_routes_that_failed_say_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: Trouble, says: str
+) -> None:
+    reasons: list[Trouble] = []
+
+    async def dropped(*_: object) -> None:
+        await asyncio.sleep(0.1)
+        raise LinkDown(reasons.pop(0) if reasons else "unreachable")
+
+    async def scenario() -> None:
+        async with nodes(tmp_path, "a", "b") as (a, b):
+            await a.pair(b, "control")
+            with a.links.store.edit() as state:
+                state.peers[b.fingerprint].routes = [free_address() for _ in range(7)]
+            reasons.append(first)
+            monkeypatch.setattr(protocol, "READ_TIMEOUT_S", 0.35)
+            monkeypatch.setattr(protocol, "_reach", dropped)
+            assert await a.fails(b) == says
+
+    asyncio.run(scenario())
+
+
+def test_a_machine_that_connects_and_does_not_answer_is_slow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        over = asyncio.Event()
+
+        async def hangs(*_: object) -> tuple[int, bytes]:
+            await over.wait()
+            return 200, b""
+
+        async with nodes(tmp_path, "a", "b") as (a, b):
+            await a.pair(b, "control")
+            await b.links.close()
+            await b.links.start(hangs)
+            monkeypatch.setattr(protocol, "READ_TIMEOUT_S", 1.0)
+            assert await a.fails(b) == "slow"
+            over.set()
+
+    asyncio.run(scenario())
+
+
+def test_an_offer_with_a_loopback_address_is_approved_only_once(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with nodes(tmp_path, "a", "b") as (a, b):
+            await a.pair(b, "read")
+            with a.links.store.edit() as state:
+                state.advertised = [Address(host="127.0.0.1", port=1), Address(host="::1", port=2)]
+                state.advertised.append(Address(host="192.0.2.7", port=3))
+            assert await a.links.share_back(b.fingerprint, "read") == "pending"
+            ((key, _),) = b.proposals()
+            b.links.approve_proposal(key, None)
+            assert await a.links.share_back(b.fingerprint, "read") == "done"
+            peer = b.state().peers[a.fingerprint]
+            assert (peer.host, len(peer.routes), len(peer.ways())) == ("192.0.2.7", 2, 1)
+            assert await a.links.share_back(b.fingerprint, "read") == "done"
+            assert not b.proposals()
+
+    asyncio.run(scenario())
+
+
+def test_every_reason_has_its_words() -> None:
+    assert set(_WHY) == set(_REPAIR) == set(get_args(Trouble))
+
+
+@pytest.mark.parametrize(
+    ("host", "used"),
+    [("192.0.2.7", ["192.0.2.7", "198.51.100.7"]), ("127.0.0.1", None), ("localhost", None)],
+)
+def test_the_loopback_address_of_another_machine_is_no_way_to_it(
+    host: str, used: list[str] | None
+) -> None:
+    further = ["127.0.0.1", "::1", "198.51.100.7"]
+    peer = Peer(
+        host=host,
+        port=7435,
+        identity="a" * 64,
+        name="b",
+        certificate="",
+        routes=[Address(host=each, port=7435) for each in further],
+    )
+    assert [found.host for found in peer.ways()] == (used or [host, *further])
 
 
 def test_another_machine_at_an_address_does_not_hide_the_other_routes(tmp_path: Path) -> None:

@@ -2808,7 +2808,22 @@ _FIGURES = {
 }
 
 
-def _human_bench(result: BenchResult, folder: Path, source: str) -> str:
+def _with_home(path: Path) -> Path:
+    try:
+        return path.expanduser()
+    except RuntimeError:
+        return path
+
+
+def _without_home(path: Path) -> str:
+    """With ``~`` for your own home folder, whose path tells your name."""
+    try:
+        return str(Path("~") / path.relative_to(Path.home()))
+    except (ValueError, RuntimeError):
+        return str(path)
+
+
+def _human_bench(result: BenchResult, folder: str, source: str) -> str:
     here = result.machine
     lines = [
         f"{here.system} {here.architecture}, {here.cpus} CPUs, {here.memory_gib} GiB, "
@@ -2882,8 +2897,9 @@ def bench(
     client = _resolve_client("read", url, uds, token, timeout, as_json=as_json)
     context = _bench_context(config_path, client, changes, as_json)
     result, folder = _run_bench(context, as_json)
-    data = {**result.model_dump(mode="json"), "folder": str(folder)}
-    _emit(as_json, data, lambda: _human_bench(result, folder, context.source))
+    shown = _without_home(folder)
+    data = {**result.model_dump(mode="json"), "folder": shown}
+    _emit(as_json, data, lambda: _human_bench(result, shown, context.source))
     if not result.complete:
         raise SystemExit(EXIT_FAILED)
 
@@ -2926,7 +2942,7 @@ def _tune_result(
 
     def find() -> BenchResult | None:
         if file is not None:
-            return read_result(file)
+            return read_result(_with_home(file))
         folder = output_folder(context.settings.bench_output_dir)
         if run_id is not None:
             return load_run(folder, run_id)

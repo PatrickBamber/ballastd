@@ -604,7 +604,13 @@ def create_app(
     environments = Environments(app, name, links)
     environments.install(_access)
     register_placement(app, environments.members, environments.request)
-    register_fleet(app, environments.members, environments.request, _require(Scope.READ))
+    register_fleet(
+        app,
+        environments.members,
+        environments.request,
+        _require(Scope.READ),
+        environments.trouble,
+    )
     register_fleet_queue(app, environments.members, environments.request, _require(Scope.READ))
     register_machines(
         app,

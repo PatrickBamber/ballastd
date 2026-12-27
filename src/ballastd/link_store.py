@@ -45,7 +45,9 @@ _TAILSCALE: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
 _PATIENCE_S = 1.0
 _READ_PATIENCE_S = 0.2
 _BUSY = "another change of the links is under way: try again"
-_IN_USE = "another program keeps links.json open, so nothing was changed: try again"
+_IN_USE = (
+    "links.json is open in another program or write-protected, so nothing was changed: try again"
+)
 _T = TypeVar("_T")
 _RANDOM_NAME = re.compile("[0-9a-f]{32}")
 
@@ -97,6 +99,14 @@ class Peer(Listener):
 
     def addresses(self) -> list[Address]:
         return [Address(host=self.host, port=self.port), *self.routes]
+
+    def ways(self) -> list[Address]:
+        """The addresses to try. A machine whose listener is on loopback, behind a proxy, may
+        name that address. From here it is this computer, unless that machine was paired over
+        loopback as well."""
+        near = classify(self.host) == "loopback"
+        first, *further = self.addresses()
+        return [first, *(a for a in further if near or classify(a.host) != "loopback")]
 
 
 class Proposal(Strict):

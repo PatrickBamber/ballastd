@@ -26,7 +26,11 @@ _RECENT_S = 300.0
 
 _WHY: dict[Trouble, str] = {
     "not_running": "ballastd is not running on that machine",
-    "unreachable": "That machine cannot be reached. It may be off or on another network",
+    "unreachable": "That machine cannot be reached. It may be off or on another network, or a "
+    "firewall or an access rule of the VPN blocks connections from here",
+    "one_way": "That machine asked this one for something in the last minutes, but cannot be "
+    "reached from here. A firewall or an "
+    "access rule of the VPN may block connections from here",
     "slow": "That machine did not answer in time",
     "refused": "That machine no longer accepts this dashboard. Pair it again",
     "changed": "Another ballastd answers there than the one that was paired. Pair it again",
@@ -96,6 +100,10 @@ class Environments:
             for key, peer in state.peers.items()
         ]
         return [local, *peers]
+
+    def trouble(self, machine: str) -> str | None:
+        """Why the last call to a linked machine failed, if it did."""
+        return None if self.links is None else self.links.trouble.get(machine)
 
     def _health(self, member: dict[str, str]) -> dict[str, Any]:
         if member["id"] == "local" or self.links is None:
