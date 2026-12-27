@@ -5,7 +5,8 @@ short-lived process (``reserve-<pid>``), so it does not say which agent asked. A
 :class:`OwnerIdentity` does: the agent's thread, its run, the job, the program.
 
 All of it is a *claim*. The daemon checks its form and its length, keeps it and shows it, but never
-decides anything about memory from it, and it gives nobody access to a reservation. It is not the
+decides from it whether memory is given, and it gives nobody access to a reservation. Only the
+order of waiting requests looks at the thread (:func:`share_key`). It is not the
 attribution (:mod:`ballastd.reservation`), which names the cgroup or process whose memory is
 measured, and which the daemon verifies itself.
 
@@ -44,6 +45,7 @@ __all__ = [
     "ProgramName",
     "detect",
     "program_name",
+    "share_key",
 ]
 
 FILE_NAME: Final = "ownership.json"
@@ -151,6 +153,12 @@ class OwnershipChange(StrictModel):
     required: StrictBool | None = Field(
         default=None, description="Refuse a reservation that names no thread, run or job."
     )
+
+
+def share_key(owner: str, identity: OwnerIdentity | None) -> str:
+    """Whose share of the machine a request uses, for the order of the queue only: the agent
+    thread if it names one, since ``owner`` is often just one short-lived process."""
+    return owner if identity is None or identity.thread_id is None else identity.thread_id
 
 
 def program_name(command: Sequence[str]) -> str | None:

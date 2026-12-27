@@ -107,7 +107,8 @@ back. Neither tool turns Auto Optimise on or off.
 ## Advanced settings
 
 `get_advanced_settings` shows whether admissions respect the commit limit of Windows (RAM plus
-page files) and how much of it they leave free. Call `set_advanced_settings` only when the user
+page files), how much of it they leave free, and who goes first when several requests wait
+(`queue_policy`). Call `set_advanced_settings` only when the user
 asks for a change: it applies to everybody on that machine and stays after a restart.
 
 ## Drain safely

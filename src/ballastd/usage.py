@@ -113,6 +113,10 @@ class UseTracker:
     def keep_only(self, workload_ids: Container[str]) -> None:
         self._tracks = {wid: t for wid, t in self._tracks.items() if wid in workload_ids}
 
+    def seen(self, workload_id: str) -> bool:
+        """Whether this workload has been observed at least once since it started."""
+        return workload_id in self._tracks
+
     def uses(self, workload_id: str) -> tuple[int, ...]:
         """When each separate use of its server ended, oldest first, :data:`USES_KEPT` at most.
         Requests less than a minute apart are one use, and so is a long one. Neither a restart

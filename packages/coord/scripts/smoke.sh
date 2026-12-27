@@ -189,6 +189,8 @@ check "ballastd shows whose memory it is" 0 "thread=smoke-thread" \
 check "the exit code comes through ballastd" 4 "" bcoord run --mem 1G -- sh -c 'exit 4'
 check "ballastd has no room" 75 "ballastd has room for" \
     bcoord run --mem 900T --max-wait 1 -- echo ran
+check "waiting jobs start in the order of ballastd's policy" 0 "priority: ann-2 bob-1 ann-1" \
+    "$PYTHON" "$ROOT/packages/coord/scripts/queue_order.py"
 check "disable" 0 "off" bcoord disable
 check "off again" 0 "off (" bcoord status
 
