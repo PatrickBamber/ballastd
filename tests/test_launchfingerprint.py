@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+from pathlib import Path
 from typing import Any, NoReturn
 
 import pytest
@@ -404,8 +405,8 @@ def test_another_memory_option_is_another_digest(one: list[str], other: list[str
 
 def test_another_model_or_directory_is_another_digest() -> None:
     assert digest(["vllm", "serve", "org/other"]) != serve()
-    assert serve(cwd="/srv/a") != serve(cwd="/srv/b")
-    assert serve(cwd="/srv/a") != serve()
+    assert serve(cwd=str(Path("/srv/a").absolute())) != serve(cwd=str(Path("/srv/b").absolute()))
+    assert serve(cwd=str(Path("/srv/a").absolute())) != serve()
 
 
 @pytest.mark.parametrize(
@@ -447,7 +448,7 @@ def test_a_container_with_its_own_entry_point_counts_in_full() -> None:
         {"argv": [*SCRIPT[:2], "vllm serve M --max-model-len 4096 --port 1"]},
         {"argv": ["/bin/bash", *SCRIPT[1:]]},
         {"env": {"PORT": "1"}},
-        {"cwd": "/srv"},
+        {"cwd": str(Path("/srv").absolute())},
     ],
 )
 def test_of_a_script_every_argument_and_variable_counts(change: dict[str, Any]) -> None:

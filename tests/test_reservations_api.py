@@ -11,10 +11,12 @@ import pytest
 from ballastd.api.auth import AuthConfig
 from ballastd.api.runtime import ServerSettings
 from ballastd.api.schemas import ReserveRequest
-from ballastd.api.server import create_app
+from ballastd.api.server import _StdioSession, create_app
 from ballastd.config import DaemonConfig
+from ballastd.errors import StateStoreUnavailable
+from ballastd.link_scope import message, operation
 from ballastd.mcp.backends import RemoteBackend
-from ballastd.orchestrator import InsufficientMemory
+from ballastd.orchestrator import AdmissionTimeout, InsufficientMemory
 from tests.asgi import AsgiClient, running
 from tests.test_api import GIB, MUTATE, READ, make_config, run_app
 
@@ -66,6 +68,194 @@ def test_reserve_request_validation(tmp_path: Path, body: dict[str, Any], fragme
         assert resp.data["error"]["code"] == "validation_error"
         assert fragment.lower() in str(resp.data).lower()
         assert (await c.request("GET", "/reservations")).data == []
+
+    run_app(tmp_path, scenario)
+
+
+def test_closed_stdio_session_cannot_leave_a_late_admission(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        other = (await _reserve(c, size="1GiB"))["reservation"]
+        sessions: dict[str, _StdioSession] = {}
+        session = _StdioSession(c.app.state.service, sessions)
+        body = ReserveRequest(owner="bench", bytes=1)
+        with pytest.raises(AdmissionTimeout):
+            await session.reserve(body)
+        response = await c.request(
+            "POST",
+            "/mcp/reservations",
+            {"session": session.key, "request": body.model_dump(exclude_none=True)},
+        )
+        assert response.status == 409
+        assert response.data["error"]["code"] == "session_closed"
+        listed = (await c.request("GET", "/reservations")).data
+        assert [row["reservation_id"] for row in listed] == [other["reservation_id"]]
+
+    run_app(tmp_path, scenario)
+
+
+def _open_sessions(
+    c: AsgiClient, count: int, monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[str, AsgiClient, asyncio.Task[Any]]]:
+    """Each has a connection of its own; ``gone`` of its client ends it."""
+    keys = [f"{n:032x}" for n in range(1, count + 1)]
+    left = iter(keys)
+    monkeypatch.setattr("ballastd.api.server.local_boot_id", lambda: "here")
+    monkeypatch.setattr("ballastd.api.server.secrets.token_hex", lambda _n: next(left))
+    opened = []
+    for key in keys:
+        proxy = AsgiClient(c.app)
+        opened.append(
+            (
+                key,
+                proxy,
+                asyncio.create_task(proxy.request("POST", "/mcp/session", {"boot_id": "here"})),
+            )
+        )
+    return opened
+
+
+async def _reserve_in(c: AsgiClient, key: str, **body: Any) -> Any:
+    request = {"owner": "bench", "bytes": GIB, **body}
+    return await c.request("POST", "/mcp/reservations", {"session": key, "request": request})
+
+
+async def _ids(c: AsgiClient) -> set[str]:
+    return {row["reservation_id"] for row in (await c.request("GET", "/reservations")).data}
+
+
+def test_stdio_session_releases_only_what_it_reserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        plain = (await _reserve(c, size="1GiB"))["reservation"]["reservation_id"]
+        first, second = _open_sessions(c, 2, monkeypatch)
+        await asyncio.sleep(0.05)
+        mine = (await _reserve_in(c, first[0])).data["reservation"]["reservation_id"]
+        theirs = (await _reserve_in(c, second[0])).data["reservation"]["reservation_id"]
+        assert await _ids(c) == {plain, mine, theirs}
+        first[1].gone.set()
+        assert (await first[2]).status == 200
+        assert await _ids(c) == {plain, theirs}
+        assert (await _reserve_in(c, first[0])).data["error"]["code"] == "session_closed"
+        second[1].gone.set()
+        await second[2]
+        assert await _ids(c) == {plain}
+
+    run_app(tmp_path, scenario)
+
+
+def test_stdio_session_ends_a_waiting_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        blocker = (await _reserve(c, bytes=50 * GIB))["reservation"]["reservation_id"]
+        ((key, proxy, opened),) = _open_sessions(c, 1, monkeypatch)
+        await asyncio.sleep(0.05)
+        waiting = asyncio.create_task(_reserve_in(c, key, bytes=40 * GIB, wait_s=30))
+        await asyncio.sleep(0.2)
+        assert not waiting.done()
+        proxy.gone.set()
+        await opened
+        refused = await asyncio.wait_for(waiting, 5)
+        assert refused.status == 503
+        assert await _ids(c) == {blocker}
+
+    run_app(tmp_path, scenario)
+
+
+def test_stdio_reservations_outlive_a_shutdown_of_the_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        ((key, _, opened),) = _open_sessions(c, 1, monkeypatch)
+        await asyncio.sleep(0.05)
+        made = (await _reserve_in(c, key)).data["reservation"]["reservation_id"]
+        runtime = c.app.state.runtime
+        runtime.begin_shutdown()
+        await asyncio.wait_for(opened, 5)
+        for path, body in (
+            ("/mcp/session", {"boot_id": "here"}),
+            ("/mcp/reservations", {"session": key, "request": {"owner": "bench", "bytes": 1}}),
+        ):
+            refused = await c.request("POST", path, body)
+            assert refused.data["error"]["code"] == "shutting_down"
+        stored = runtime.orchestrator.store.list_reservations()
+        assert [r.reservation_id for r in stored] == [made]
+
+    run_app(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("peer", [("192.0.2.7", 4000), None])
+def test_stdio_routes_are_only_for_this_computer(
+    tmp_path: Path, peer: tuple[str, int] | None
+) -> None:
+    reserve = {"session": "0" * 32, "request": {"owner": "bench", "bytes": 1}}
+
+    async def scenario(c: AsgiClient) -> None:
+        c.peer = peer
+        for path, body in (("/mcp/session", {"boot_id": "x"}), ("/mcp/reservations", reserve)):
+            refused = await c.request("POST", path, body, token=MUTATE)
+            assert refused.status == 403
+            assert refused.data["error"]["code"] == "loopback_only"
+            assert operation("POST", path) is None
+            assert message("POST", path) is None
+        for c.peer in (("127.0.0.1", 1), ("::1", 1), ("::ffff:127.0.0.1", 1)):
+            gone = await c.request("POST", "/mcp/reservations", reserve, token=MUTATE)
+            assert gone.data["error"]["code"] == "session_closed"
+        c.peer = None
+        c.server = ("/run/ballastd.sock", None)
+        gone = await c.request("POST", "/mcp/reservations", reserve, token=MUTATE)
+        assert gone.data["error"]["code"] == "session_closed"
+
+    run_app(tmp_path, scenario, auth=AuthConfig.from_tokens(read=[READ], mutate=[MUTATE]))
+
+
+@pytest.mark.parametrize("here", ["here", None])
+def test_a_proxy_behind_a_tunnel_gets_no_session(
+    tmp_path: Path, here: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ballastd.api.server.local_boot_id", lambda: here)
+
+    async def scenario(c: AsgiClient) -> None:
+        refused = await c.request("POST", "/mcp/session", {"boot_id": "elsewhere"})
+        assert refused.status == 403
+        assert refused.data["error"]["code"] == "loopback_only"
+
+    run_app(tmp_path, scenario)
+
+
+def test_a_failed_release_of_an_ended_session_is_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ballastd.api.server._RELEASE_AGAIN_S", (0.01, 0.01))
+
+    async def scenario(c: AsgiClient) -> None:
+        ((key, proxy, opened),) = _open_sessions(c, 1, monkeypatch)
+        await asyncio.sleep(0.05)
+        await _reserve_in(c, key)
+        orch = c.app.state.runtime.orchestrator
+        release, failures = orch.release_reservation, [StateStoreUnavailable("disk")]
+
+        def flaky(*args: Any, **kwargs: Any) -> Any:
+            if failures:
+                raise failures.pop()
+            return release(*args, **kwargs)
+
+        monkeypatch.setattr(orch, "release_reservation", flaky)
+        proxy.gone.set()
+        await opened
+        assert await _ids(c) == set()
+
+    run_app(tmp_path, scenario)
+
+
+def test_a_refused_body_does_not_repeat_the_session_key(tmp_path: Path) -> None:
+    key = "ABCDEF" * 6
+
+    async def scenario(c: AsgiClient) -> None:
+        refused = await _reserve_in(c, key)
+        assert refused.status == 422
+        assert key not in refused.body.decode()
 
     run_app(tmp_path, scenario)
 
@@ -323,6 +513,8 @@ def test_reservation_and_drain_scopes(tmp_path: Path) -> None:
         assert (await c.request("GET", "/reservations")).status == 401
         assert (await c.request("GET", "/reservations", token=READ)).status == 200
         for method, path, payload in (
+            ("POST", "/mcp/session", {}),
+            ("POST", "/mcp/reservations", {"session": "gone", "request": body}),
             ("POST", "/reservations", body),
             ("POST", "/reservations/x/renew", {"owner": "o"}),
             ("DELETE", "/reservations/x", {"owner": "o"}),
@@ -439,7 +631,10 @@ def test_a_short_wait_gets_the_room_that_a_poll_would_miss(tmp_path: Path) -> No
         await asyncio.sleep(0.2)
         assert not waiting.done()
         await c.request("DELETE", f"/reservations/{first}", {"owner": "bench"})
-        assert (await asyncio.wait_for(waiting, 10)).status == 201
+        admitted = await asyncio.wait_for(waiting, 10)
+        assert admitted.status == 201
+        assert admitted.data["waited"] is True
+        assert admitted.data["wait_ms"] > 0
         for wrong in (-1, 61, True, "5"):
             bad = await c.request("POST", "/reservations", {**body, "wait_s": wrong})
             assert bad.status == 422

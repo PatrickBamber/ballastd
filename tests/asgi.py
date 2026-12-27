@@ -28,6 +28,7 @@ class AsgiClient:
         self.app = app
         self.server: tuple[str, int | None] = ("127.0.0.1", 80)
         """What uvicorn reports; ``(path, None)`` for a Unix socket."""
+        self.peer: tuple[str, int] | None = ("127.0.0.1", 50000)
         self.gone = asyncio.Event()
         """Set it to hang up while a request is being answered."""
 
@@ -61,7 +62,7 @@ class AsgiClient:
             "root_path": "",
             "headers": [(k.encode(), v.encode()) for k, v in hdrs.items()],
             "server": self.server,
-            "client": ("127.0.0.1", 50000),
+            "client": self.peer,
         }
         sent = False
 

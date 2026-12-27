@@ -1152,6 +1152,8 @@ class BallastService:
         )
         rid = result.reservation.reservation_id
         return ReserveResponse(
+            waited=result.queue_wait_ns > 0,
+            wait_ms=result.queue_wait_ns / 1_000_000,
             reservation=self._reservation_view(result.reservation),
             evicted=result.evicted,
             plan=None if result.plan is None else plan_view(rid, result.plan),
