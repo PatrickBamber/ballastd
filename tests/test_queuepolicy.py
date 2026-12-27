@@ -55,6 +55,62 @@ def test_every_policy_has_its_expected_order() -> None:
         assert order(ITEMS, Rules(name)) == wanted, name
 
 
+TIED = [
+    item("b", 1, "ann", amount=4, priority=5, estimate_s=3.0, gives_up_in_s=3.0),
+    item("a", 1, "bob", amount=4, priority=5, estimate_s=3.0, gives_up_in_s=3.0),
+    item("c", 9, "cat", amount=4, priority=5, estimate_s=3.0, gives_up_in_s=3.0),
+]
+TIED_SHARES = {"ann": Share(0), "bob": Share(0), "cat": Share(0)}
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+def test_equal_keys_break_ties_by_wait_then_id(policy: str) -> None:
+    """Equal primary keys: whoever waited longer, then the smaller id. Input order is ignored."""
+    rules = Rules(policy)
+    assert order(TIED, rules, TIED_SHARES) == "c a b"
+    assert order(list(reversed(TIED)), rules, TIED_SHARES) == "c a b"
+
+
+@pytest.mark.parametrize("policy", ["shortest", "deadline"])
+def test_a_missing_estimate_or_deadline_goes_last(policy: str) -> None:
+    items = [
+        item("late", 9, estimate_s=None, gives_up_in_s=None),
+        item("soon", 1, estimate_s=1.0, gives_up_in_s=1.0),
+        item("also", 8, estimate_s=None, gives_up_in_s=None),
+    ]
+    assert order(items, Rules(policy)) == "soon late also"
+
+
+def test_fair_share_counts_held_bytes_and_queued_amounts_not_the_request_size() -> None:
+    """A holder waits behind a newcomer. A second request of the holder waits behind both.
+    The size of the request that is asked now does not move it."""
+    items = [
+        item("ann-big", 9, "ann", amount=40),
+        item("bob", 1, "bob", amount=4),
+        item("ann-small", 8, "ann", amount=4),
+    ]
+    shares = {"ann": Share(40), "bob": Share(0)}
+    assert order(items, Rules("fair_share"), shares) == "bob ann-big ann-small"
+    mixed = [
+        item("large", 9, "ann", amount=40, priority=1, gives_up_in_s=20.0),
+        item("small", 1, "bob", amount=1, priority=9, gives_up_in_s=2.0),
+    ]
+    assert order(mixed, Rules("priority")) == "small large"
+    assert order(mixed, Rules("deadline")) == "small large"
+    assert order(mixed, Rules("fair_share"), {"ann": Share(0), "bob": Share(8)}) == "large small"
+
+
+def test_ageing_is_the_starvation_bound_when_a_holder_or_a_late_deadline_waits() -> None:
+    held = item("held", 31.0, "ann", amount=40, priority=0, gives_up_in_s=50.0)
+    fresh = item("fresh", 1.0, "bob", amount=4, priority=9, gives_up_in_s=1.0)
+    shares = {"ann": Share(40), "bob": Share(0)}
+    for policy in ("fair_share", "deadline", "priority"):
+        rules = Rules(policy)
+        assert order([held, fresh], rules, shares) == "fresh held", policy
+        aged = Rules(policy, ageing_s=30.0)
+        assert order([held, fresh], aged, shares) == "held fresh", policy
+
+
 def test_an_owner_that_was_served_longest_ago_goes_first_among_equals() -> None:
     items = [item("a", 9, "ann"), item("b", 1, "bob"), item("c", 0, "cat")]
     shares = {"ann": Share(0, 1.0), "bob": Share(0, 5.0)}

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from ballastd.errors import LedgerError, UnsatisfiableCharge
 from ballastd.ledger import CommitGuard, CommitReading
 from ballastd.orchestrator import (
     Draining,
@@ -339,3 +340,222 @@ def test_the_state_says_who_holds_nobody_up() -> None:
     queue.changed()
     assert queue.state().passed == {"b"}
     assert [each.id for each, _, _ in queue.state().waiting] == ["a", "c", "b"]
+
+
+def test_zero_exact_fit_and_oversized_reservations_never_join_the_queue(
+    store: StateStore,
+) -> None:
+    async def scenario() -> None:
+        orch = orchestrator(store, Rules("fifo"))
+        await orch.sweep()
+        with pytest.raises(LedgerError, match="at least one byte"):
+            await orch.reserve(0, "zero", ttl_s=60.0, wait_s=1.0)
+        with pytest.raises(UnsatisfiableCharge):
+            await orch.reserve(60 * GIB + 1, "over", ttl_s=60.0, wait_s=1.0)
+        with pytest.raises(UnsatisfiableCharge):
+            await orch.reserve(64 * GIB, "huge", ttl_s=60.0, wait_s=1.0)
+        assert orch.queue_state().waiting == ()
+        exact = await orch.reserve(60 * GIB, "exact", ttl_s=60.0)
+        assert exact.reservation.bytes == 60 * GIB
+        with pytest.raises(InsufficientMemory):
+            await orch.reserve(1, "one", ttl_s=60.0)
+        orch.release_reservation(exact.reservation.reservation_id, "exact")
+        held = await orch.reserve(10 * GIB, "held", ttl_s=60.0)
+        rest = await orch.reserve(50 * GIB, "rest", ttl_s=60.0)
+        assert rest.reservation.bytes == 50 * GIB
+        orch.release_reservation(held.reservation.reservation_id, "held")
+        orch.release_reservation(rest.reservation.reservation_id, "rest")
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+def test_a_cancelled_waiter_that_returns_goes_to_the_end(store: StateStore) -> None:
+    async def scenario() -> None:
+        orch = orchestrator(store, Rules("fifo"))
+        blocker = await orch.reserve(50 * GIB, "blocker", ttl_s=60.0)
+        first = asyncio.ensure_future(orch.reserve(40 * GIB, "first", ttl_s=60.0, wait_s=20.0))
+        await asleep(orch, 1)
+        second = asyncio.ensure_future(orch.reserve(40 * GIB, "second", ttl_s=60.0, wait_s=20.0))
+        await asleep(orch, 2)
+        first.cancel()
+        cancelled = await asyncio.gather(first, return_exceptions=True)
+        assert isinstance(cancelled[0], asyncio.CancelledError)
+        assert [row.owner for row in store.list_reservations()] == ["blocker"]
+        await asleep(orch, 1)
+        assert [ticket.owner for ticket, _, _ in orch.queue_state().waiting] == ["second"]
+        again = asyncio.ensure_future(orch.reserve(40 * GIB, "first", ttl_s=60.0, wait_s=20.0))
+        await asleep(orch, 2)
+        assert [ticket.owner for ticket, _, _ in orch.queue_state().waiting] == ["second", "first"]
+        orch.release_reservation(blocker.reservation.reservation_id, "blocker")
+        held = await asyncio.wait_for(second, 5)
+        assert held.reservation.owner == "second"
+        assert not again.done()
+        orch.release_reservation(held.reservation.reservation_id, "second")
+        again_held = await asyncio.wait_for(again, 5)
+        assert again_held.reservation.owner == "first"
+        orch.release_reservation(again_held.reservation.reservation_id, "first")
+        assert orch.queue_state().waiting == ()
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+def test_a_cancelled_waiter_stays_cancelled_when_notified_in_the_same_turn(
+    store: StateStore,
+) -> None:
+    """A wake-up in the same turn as the cancel must not keep the waiter, or give it the memory."""
+
+    async def scenario() -> None:
+        orch = orchestrator(store, Rules("fifo"))
+        blocker = await orch.reserve(50 * GIB, "blocker", ttl_s=60.0)
+        waiting = asyncio.ensure_future(orch.reserve(40 * GIB, "waiter", ttl_s=60.0, wait_s=2.0))
+        await asleep(orch, 1)
+        orch.set_queue_rules(Rules("fifo"))
+        waiting.cancel()
+        async with asyncio.timeout(1.0):
+            cancelled = await asyncio.gather(waiting, return_exceptions=True)
+        assert isinstance(cancelled[0], asyncio.CancelledError)
+        assert [row.owner for row in store.list_reservations()] == ["blocker"]
+        orch.release_reservation(blocker.reservation.reservation_id, "blocker")
+        await orch.sweep()
+        assert store.list_reservations() == ()
+        assert orch.queue_state().waiting == ()
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+def test_identity_is_kept_from_the_wait_through_admit_and_release(store: StateStore) -> None:
+    async def scenario() -> None:
+        orch = orchestrator(store, Rules("fair_share"))
+        blocker = await orch.reserve(50 * GIB, "blocker", ttl_s=60.0)
+        who = OwnerIdentity(thread_id="ann", run_id="run-1", job_id="job-9")
+        waiting = asyncio.ensure_future(
+            orch.reserve(
+                40 * GIB,
+                "proc",
+                ttl_s=60.0,
+                wait_s=20.0,
+                identity=who,
+                queue_priority=3,
+                estimate_s=12.0,
+            )
+        )
+        await asleep(orch, 1)
+        ticket, _, _ = orch.queue_state().waiting[0]
+        assert (ticket.owner, ticket.priority, ticket.estimate_s) == ("ann", 3, 12.0)
+        assert [row.owner for row in store.list_reservations()] == ["blocker"]
+        shares = orch.queue_state().shares
+        assert shares["ann"].held == 0
+        assert shares["blocker"].held == 50 * GIB
+        orch.release_reservation(blocker.reservation.reservation_id, "blocker")
+        made = await asyncio.wait_for(waiting, 5)
+        assert made.reservation.owner == "proc"
+        assert made.reservation.identity == who
+        listed = store.list_reservations()
+        assert listed[0].identity == who
+        orch.release_reservation(made.reservation.reservation_id, "proc")
+        assert store.list_reservations() == ()
+        assert orch.queue_state().waiting == ()
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+def test_run_and_job_without_a_thread_keep_the_owner_as_the_share(store: StateStore) -> None:
+    async def scenario() -> None:
+        orch = orchestrator(store, Rules("fair_share"))
+        blocker = await orch.reserve(50 * GIB, "blocker", ttl_s=60.0)
+        who = OwnerIdentity(run_id="run-1", job_id="job-9")
+        waiting = asyncio.ensure_future(
+            orch.reserve(40 * GIB, "proc", ttl_s=60.0, wait_s=20.0, identity=who)
+        )
+        await asleep(orch, 1)
+        ticket, _, _ = orch.queue_state().waiting[0]
+        assert ticket.owner == "proc"
+        orch.release_reservation(blocker.reservation.reservation_id, "blocker")
+        made = await asyncio.wait_for(waiting, 5)
+        assert made.reservation.identity == who
+        orch.release_reservation(made.reservation.reservation_id, "proc")
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+def test_fair_share_lets_the_owner_that_holds_less_pass_a_larger_holder(
+    store: StateStore,
+) -> None:
+    async def scenario() -> None:
+        orch = orchestrator(store, Rules("fair_share"))
+        holder = await orch.reserve(
+            40 * GIB, "ann-held", ttl_s=60.0, identity=OwnerIdentity(thread_id="ann")
+        )
+        blocker = await orch.reserve(20 * GIB, "blocker", ttl_s=60.0)
+        got: list[str] = []
+
+        async def one(name: str, thread: str) -> None:
+            made = await orch.reserve(
+                10 * GIB,
+                name,
+                ttl_s=60.0,
+                wait_s=20.0,
+                identity=OwnerIdentity(thread_id=thread),
+            )
+            got.append(name)
+            await asyncio.sleep(0.01)
+            orch.release_reservation(made.reservation.reservation_id, name)
+
+        first = asyncio.ensure_future(one("ann-next", "ann"))
+        await asleep(orch, 1)
+        second = asyncio.ensure_future(one("bob", "bob"))
+        await asleep(orch, 2)
+        assert [ticket.owner for ticket, _, _ in orch.queue_state().waiting] == ["bob", "ann"]
+        orch.release_reservation(blocker.reservation.reservation_id, "blocker")
+        await asyncio.wait_for(asyncio.gather(first, second), 10)
+        assert got == ["bob", "ann-next"]
+        orch.release_reservation(holder.reservation.reservation_id, "ann-held")
+        assert_consistent(orch)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("policy", "large", "small", "wanted"),
+    [
+        ("priority", 9, 1, ["large", "small"]),
+        ("deadline", 0, 0, ["small", "large"]),
+    ],
+)
+def test_priority_and_deadline_ignore_the_size_of_the_request(
+    store: StateStore,
+    policy: str,
+    large: int,
+    small: int,
+    wanted: list[str],
+) -> None:
+    async def scenario() -> None:
+        orch = orchestrator(store, Rules(policy))
+        blocker = await orch.reserve(50 * GIB, "blocker", ttl_s=60.0)
+        got: list[str] = []
+
+        async def one(name: str, size: int, priority: int) -> None:
+            wait_s = 8.0 if name == "small" and policy == "deadline" else 20.0
+            made = await orch.reserve(
+                size * GIB, name, ttl_s=60.0, wait_s=wait_s, queue_priority=priority
+            )
+            got.append(name)
+            await asyncio.sleep(0.01)
+            orch.release_reservation(made.reservation.reservation_id, name)
+
+        first = asyncio.ensure_future(one("large", 40, large))
+        await asleep(orch, 1)
+        second = asyncio.ensure_future(one("small", 20, small))
+        await asleep(orch, 2)
+        assert [ticket.owner for ticket, _, _ in orch.queue_state().waiting] == wanted
+        orch.release_reservation(blocker.reservation.reservation_id, "blocker")
+        await asyncio.wait_for(asyncio.gather(first, second), 10)
+        assert got == wanted
+        assert_consistent(orch)
+
+    run(scenario())
