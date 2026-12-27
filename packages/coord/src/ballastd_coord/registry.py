@@ -15,13 +15,26 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
-from typing import Final
+from typing import Final, TypeGuard
 
 from ballastd_coord import filelock
+from ballastd_coord.queuepolicy import POLICIES
 
 __all__ = ["Entry", "Job", "Registry"]
 
 _LARGEST: Final = 8192
+_THREADS_KEPT: Final = 256
+_LATEST: Final = 1e12
+_POLICY_KEPT_S: Final = 600.0
+_WHY: Final = 240
+"""Characters of a reason. The file of a job has to stay below what is read of it, also if each
+of them takes twelve bytes, or the job would not be on the list."""
+_LARGEST_NOTE: Final = 256 * 1024
+
+
+def _is_time(value: object) -> TypeGuard[float]:
+    """Of a file that anything may have damaged. JSON has integers that no float can hold."""
+    return isinstance(value, int | float) and not isinstance(value, bool) and 0 <= value <= _LATEST
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +56,11 @@ class Job:
     """The agent thread it runs for, as its caller says."""
     run_id: str = ""
     since: float = 0.0
+    priority: int = 0
+    estimate_s: float = 0.0
+    """How long it will take, as its caller says. 0: it did not say."""
+    longest_s: float = 0.0
+    """How long it waits at most."""
 
 
 def _parse(text: str) -> Job | None:
@@ -56,7 +74,7 @@ def _parse(text: str) -> Job | None:
     same = all(
         isinstance(
             getattr(job, f.name),
-            (int, float) if f.name == "since" else type(getattr(default, f.name)),
+            (int, float) if f.type == "float" else type(getattr(default, f.name)),
         )
         for f in fields(Job)
     )
@@ -129,6 +147,7 @@ class Registry:
     @staticmethod
     def write(descriptor: int, job: Job) -> None:
         """Spaces fill up to the old size, as a file is not shrunk under somebody's lock."""
+        job = replace(job, why=job.why[:_WHY])
         data = json.dumps(asdict(job)).encode().ljust(os.fstat(descriptor).st_size)
         os.lseek(descriptor, 0, os.SEEK_SET)
         while data:
@@ -164,6 +183,45 @@ class Registry:
             if stale:
                 _remove(path)
         return sorted(found, key=lambda job: (job.since, job.id))
+
+    def turns(self) -> dict[str, float]:
+        """When a job of each thread last got its turn. Only while :meth:`locked` is held."""
+        data = self._note("turns.json")
+        return {thread: float(at) for thread, at in data.items() if _is_time(at)}
+
+    def policy(self) -> str | None:
+        """What ballastd last said to any job, if that is not long ago. All jobs read it here:
+        two that remember different orders would wait for each other. Only while
+        :meth:`locked` is held."""
+        data = self._note("policy.json")
+        name, at = data.get("policy"), data.get("at")
+        if not _is_time(at) or not 0 <= time.time() - at <= _POLICY_KEPT_S:
+            return None
+        return name if isinstance(name, str) and name in POLICIES else None
+
+    def note_policy(self, name: str) -> None:
+        """Only while :meth:`locked` is held."""
+        self._replace("policy.json", {"policy": name, "at": time.time()})
+
+    def _note(self, name: str) -> dict[str, object]:
+        """What a file of :meth:`_replace` holds. Nothing, if it is damaged in any way."""
+        try:
+            with (self.directory / name).open("rb") as file:
+                data = json.loads(file.read(_LARGEST_NOTE))
+        except (OSError, ValueError, RecursionError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _replace(self, name: str, data: object) -> None:
+        fresh = self.directory / f"{name}.new"
+        with suppress(OSError):
+            fresh.write_text(json.dumps(data), encoding="utf-8")
+            fresh.replace(self.directory / name)
+
+    def note_turn(self, thread: str) -> None:
+        """Only while :meth:`locked` is held. Without the file, only a tie is judged worse."""
+        latest = sorted({**self.turns(), thread: time.time()}.items(), key=lambda one: one[1])
+        self._replace("turns.json", dict(latest[-_THREADS_KEPT:]))
 
     def pause(self, job_id: str, reason: str | None) -> None:
         """Marks a job that asks at its checkpoint. Its own process does not write meanwhile, as
