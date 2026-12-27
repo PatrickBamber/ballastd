@@ -1669,13 +1669,7 @@ class Links:
 
     async def close(self, within_s: float = math.inf) -> None:
         """Requests of other machines that still run after ``within_s`` are cancelled."""
-        if within_s < math.inf:
-            last = asyncio.get_running_loop().call_later(within_s, self._drop_known)
-            try:
-                await self.close()
-            finally:
-                last.cancel()
-            return
+        until = asyncio.get_running_loop().time() + within_s
         self._closed = True
         if self.retry:
             self.retry.cancel()
@@ -1687,15 +1681,13 @@ class Links:
             task.cancel()
         await asyncio.gather(*work, return_exceptions=True)
         async with self._lock:
-            await self._unlisten()
+            await self._unlisten(until)
             self._tries, self._said = 0, None
             self._publish(ListenerState("closed"))
 
-    def _drop_known(self) -> None:
-        for task in self.known:
-            task.cancel()
-
-    async def _unlisten(self) -> None:
+    async def _unlisten(self, until: float = math.inf) -> None:
+        """Nobody can join ``known`` once those that arrive have ended, so ``until`` counts from
+        there for all of them."""
         retry, self.retry = self.retry, None
         if retry and retry is not asyncio.current_task():
             retry.cancel()
@@ -1708,7 +1700,13 @@ class Links:
                 server.close()
             for task in self.arriving:
                 task.cancel()
-            await asyncio.gather(*self.arriving, *self.known, return_exceptions=True)
+            await asyncio.gather(*self.arriving, return_exceptions=True)
+            known = [*self.known]
+            if known and until < math.inf:
+                left = max(0.0, until - asyncio.get_running_loop().time())
+                for task in (await asyncio.wait(known, timeout=left))[1]:
+                    task.cancel()
+            await asyncio.gather(*known, return_exceptions=True)
             await server.wait_closed()
 
     def _admit(self, identity: str, task: asyncio.Task[None] | None) -> bool:

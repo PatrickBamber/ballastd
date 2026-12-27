@@ -968,7 +968,8 @@ def test_another_machine_at_an_address_does_not_hide_the_other_routes(tmp_path: 
     asyncio.run(scenario())
 
 
-def test_a_request_that_hangs_does_not_keep_the_listener(tmp_path: Path) -> None:
+@pytest.mark.parametrize("within_s", [0.0, 0.2])
+def test_a_request_that_hangs_does_not_keep_the_listener(tmp_path: Path, within_s: float) -> None:
     async def scenario() -> None:
         inside = asyncio.Event()
 
@@ -983,7 +984,7 @@ def test_a_request_that_hangs_does_not_keep_the_listener(tmp_path: Path) -> None
             asked = asyncio.ensure_future(a.ask(b, "POST", "/leases"))
             await inside.wait()
             async with asyncio.timeout(10):
-                await b.links.close(0.2)
+                await b.links.close(within_s)
             with pytest.raises(LinkDown):
                 await asked
 

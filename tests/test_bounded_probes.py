@@ -170,9 +170,10 @@ def test_the_end_of_the_daemon_ends_every_wait(hang: Hang) -> None:
         calls.call(lambda: 7)
 
 
+@pytest.mark.parametrize("fails_at", [2, 3])
 @pytest.mark.parametrize("asked", ["reserve", "acquire"])
-def test_nothing_is_admitted_or_evicted_if_the_probe_failed_while_the_guard_looked(
-    tmp_path: Path, asked: str
+def test_nothing_goes_on_if_the_probe_failed_while_the_guard_looked(
+    tmp_path: Path, asked: str, fails_at: int
 ) -> None:
     host = SimHost(UMA)
     specs = [spec(name, {"host": 40 * GIB}) for name in ("a", "b")]
@@ -189,7 +190,7 @@ def test_nothing_is_admitted_or_evicted_if_the_probe_failed_while_the_guard_look
         async def look() -> None:
             await looked()
             looks.append(time.monotonic())
-            if len(looks) == 1:
+            if len(looks) != fails_at:
                 return
             host.probe.read_meminfo = broken  # type: ignore[method-assign]
             with pytest.raises(ProbeError):
@@ -203,11 +204,13 @@ def test_nothing_is_admitted_or_evicted_if_the_probe_failed_while_the_guard_look
             else orch.reserve(40 * GIB, "me", ttl_s=60.0)
         )
         assert await refused(request) == "ProbeError"
-        assert len(looks) == 2
+        assert len(looks) == fails_at
         assert orch.reservation_counts.created == 0
         entry = orch.store.get_workload(victim)
         assert entry is not None
-        assert entry.state is WorkloadState.RUNNING
+        left_alone = entry.state is WorkloadState.RUNNING
+        assert left_alone is (fails_at == 2)
+        assert len(host.fake.launched) == 1
         orch.store.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 30))

@@ -1224,6 +1224,7 @@ class Orchestrator:
         # EvictionDone: every victim verified released. Only now may the lease timer start.
         await self.sweep()
         await self._check_admission()
+        self._require_figures()
         lease = self._try_reserve(req)
         if lease is None:
             raise GateClosed(self._ledger.admission_gate(wid))
