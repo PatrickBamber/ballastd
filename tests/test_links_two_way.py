@@ -59,6 +59,7 @@ domains = [{ id = "host", kind = "host", pool = "ram" }]
 
 
 HELD: dict[tuple[str, int], socket.socket] = {}
+USED: list[socket.socket] = []
 
 
 def free_address() -> Address:
@@ -73,6 +74,19 @@ def free_address() -> Address:
         raise
     address = Address(host="127.0.0.1", port=sock.getsockname()[1])
     HELD[address.host, address.port] = sock
+    return address
+
+
+def dead_address() -> Address:
+    """Where every connection is refused, and nobody else can listen: one end of a live connection.
+
+    A port that is only bound will not do. macOS answers nothing there, so the caller waits."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    USED.append(listener)
+    address = free_address()
+    sock = HELD.pop((address.host, address.port))
+    USED.append(sock)
+    sock.connect(listener.getsockname())
     return address
 
 
@@ -99,6 +113,8 @@ def held_ports(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     finally:
         while HELD:
             HELD.popitem()[1].close()
+        while USED:
+            USED.pop().close()
 
 
 class Node:
@@ -121,7 +137,7 @@ class Node:
     def lose(self, other: Node) -> None:
         """``other`` is off for this one: all it knows is an address where nobody listens."""
         with self.links.store.edit() as state:
-            peer, off = state.peers[other.fingerprint], free_address()
+            peer, off = state.peers[other.fingerprint], dead_address()
             peer.host, peer.port, peer.routes = off.host, off.port, []
 
     async def pair(self, target: Node, access: Access) -> str:
@@ -798,7 +814,7 @@ def test_the_first_route_that_answers_is_used_and_the_others_stand_by(tmp_path: 
     async def scenario() -> None:
         async with nodes(tmp_path, "a", "b", "c") as (a, b, c):
             await a.pair(b, "control")
-            dead, stranger = free_address(), c.address
+            dead, stranger = dead_address(), c.address
             with a.links.store.edit() as state:
                 peer = state.peers[b.fingerprint]
                 peer.host, peer.port = dead.host, dead.port
