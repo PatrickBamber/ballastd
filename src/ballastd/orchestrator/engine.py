@@ -1067,6 +1067,11 @@ class Orchestrator:
             await asyncio.to_thread(self._guard.require_admission_safe)
             self._require_open()
 
+    def _require_figures(self) -> None:
+        """Another sweep may have failed while the guard looked: what is known is then old."""
+        if self._last_sweep_error is not None:
+            raise ProbeError(f"the last look at the memory failed: {self._last_sweep_error}")
+
     def _require_open(self) -> None:
         self._require_consistent()
         if self._closing:
@@ -1110,6 +1115,7 @@ class Orchestrator:
         while True:
             await self.sweep()
             await self._check_admission()
+            self._require_figures()
             is_turn = self._queue.is_turn(wid)
             lease = self._try_reserve(req) if is_turn else None
             if lease is not None:
@@ -1453,8 +1459,7 @@ class Orchestrator:
         while True:
             await self.sweep()
             await self._check_admission()
-            if self._last_sweep_error is not None:
-                continue
+            self._require_figures()
             is_turn = self._queue.is_turn(rid)
             reservation = self._try_reserve_memory(build, claim) if is_turn else None
             if reservation is not None:
@@ -1605,8 +1610,7 @@ class Orchestrator:
             raise EvictionFailed(f"{rid}: release of {', '.join(failed)} could not be verified")
         await self.sweep()
         await self._check_admission()
-        if self._last_sweep_error is not None:
-            await self.sweep()
+        self._require_figures()
         reservation = self._try_reserve_memory(build, claim)
         if reservation is None:
             raise GateClosed(self._ledger.reservation_gate(rid, pool, nbytes))

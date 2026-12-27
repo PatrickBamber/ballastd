@@ -872,7 +872,7 @@ def test_when_the_time_is_up_the_routes_that_failed_say_why(
     reasons: list[Trouble] = []
 
     async def dropped(*_: object) -> None:
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.4)
         raise LinkDown(reasons.pop(0) if reasons else "unreachable")
 
     async def scenario() -> None:
@@ -883,7 +883,7 @@ def test_when_the_time_is_up_the_routes_that_failed_say_why(
                     Address(host="127.0.0.1", port=port) for port in range(1, 8)
                 ]
             reasons.append(first)
-            monkeypatch.setattr(protocol, "READ_TIMEOUT_S", 0.35)
+            monkeypatch.setattr(protocol, "READ_TIMEOUT_S", 1.4)
             monkeypatch.setattr(protocol, "_reach", dropped)
             assert await a.fails(b) == says
 
@@ -964,6 +964,28 @@ def test_another_machine_at_an_address_does_not_hide_the_other_routes(tmp_path: 
             assert await a.ask(b) == 200
             found = a.links.routes(b.fingerprint, a.state().peers[b.fingerprint])
             assert [route["state"] for route in found] == ["offline", "in_use"]
+
+    asyncio.run(scenario())
+
+
+def test_a_request_that_hangs_does_not_keep_the_listener(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        inside = asyncio.Event()
+
+        async def hangs(*_: object) -> tuple[int, bytes]:
+            inside.set()
+            await asyncio.Event().wait()
+            return 200, b"{}"
+
+        async with nodes(tmp_path, "a", "b") as (a, b):
+            await a.pair(b, "control")
+            b.instead = hangs
+            asked = asyncio.ensure_future(a.ask(b, "POST", "/leases"))
+            await inside.wait()
+            async with asyncio.timeout(10):
+                await b.links.close(0.2)
+            with pytest.raises(LinkDown):
+                await asked
 
     asyncio.run(scenario())
 

@@ -589,7 +589,7 @@ def create_app(
                 yield
             finally:
                 if links:
-                    await links.close()
+                    await links.close(runtime.time_to_end() / 2)
         finally:
             await runtime.stop()
 
@@ -1023,7 +1023,7 @@ def bind_sockets(settings: ServerSettings) -> BoundSockets:
     return bound
 
 
-_MARGIN_S: Final = 3.0
+_MARGIN_S: Final = 10.0
 """How much longer than ``shutdown_timeout_s`` an orderly end may take before :func:`_end_now`."""
 
 
@@ -1071,7 +1071,7 @@ class _Server(uvicorn.Server):
         has the rest to settle launches and stops."""
         if self.runtime is not None:
             left = self.runtime.time_to_end()
-            self.config.timeout_graceful_shutdown = max(1, int(left / 2))
+            self.config.timeout_graceful_shutdown = left / 2  # type: ignore[assignment]
             self.last = threading.Timer(left + _MARGIN_S, _end_now)
             self.last.daemon = True
             self.last.start()

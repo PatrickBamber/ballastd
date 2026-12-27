@@ -783,18 +783,17 @@ class DaemonRuntime:
     def begin_shutdown(self) -> float:
         """Refuse new admissions and end readiness probing (idempotent, never waits).
 
-        ``shutdown_timeout_s`` begins with the first call. Returns when it ends, as
+        ``shutdown_timeout_s`` begins with the first call after the start. Returns when it ends, as
         ``time.monotonic`` counts."""
-        if self._end_by is None:
-            book = self._advanced_settings
-            settings = self.config.advanced if book is None else book.current
-            longest = settings.shutdown_timeout_s
-            self._end_by = time.monotonic() + longest
+        book = self._advanced_settings
+        settings = self.config.advanced if book is None else book.current
+        end_by = self._end_by or time.monotonic() + settings.shutdown_timeout_s
         if self._orchestrator is not None:
             self._orchestrator.begin_shutdown()
+            self._end_by = end_by
         for notify in self.on_shutdown:
             notify()
-        return self._end_by
+        return end_by
 
     def time_to_end(self) -> float:
         """How long the end of the daemon may still take, in seconds."""

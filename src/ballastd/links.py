@@ -13,6 +13,7 @@ import errno
 import hmac
 import ipaddress
 import logging
+import math
 import os
 import platform
 import re
@@ -1666,7 +1667,15 @@ class Links:
                 context.load_verify_locations(cadata=grant.certificate)
                 self.trusted.add(identity)
 
-    async def close(self) -> None:
+    async def close(self, within_s: float = math.inf) -> None:
+        """Requests of other machines that still run after ``within_s`` are cancelled."""
+        if within_s < math.inf:
+            last = asyncio.get_running_loop().call_later(within_s, self._drop_known)
+            try:
+                await self.close()
+            finally:
+                last.cancel()
+            return
         self._closed = True
         if self.retry:
             self.retry.cancel()
@@ -1681,6 +1690,10 @@ class Links:
             await self._unlisten()
             self._tries, self._said = 0, None
             self._publish(ListenerState("closed"))
+
+    def _drop_known(self) -> None:
+        for task in self.known:
+            task.cancel()
 
     async def _unlisten(self) -> None:
         retry, self.retry = self.retry, None
