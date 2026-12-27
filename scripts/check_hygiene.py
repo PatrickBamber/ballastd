@@ -16,6 +16,7 @@ import subprocess
 import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 _SALT = "ballastd-hygiene-v1:"
@@ -98,7 +99,13 @@ class Finding:
 def hash_term(text: str) -> str:
     """Return the salted SHA-256 digest of normalized lowercase alphanumeric text."""
     normalized = "".join(_WORD_RE.findall(text.lower()))
-    return hashlib.sha256((_SALT + normalized).encode("utf-8")).hexdigest()
+    return _digest(normalized)
+
+
+@lru_cache(maxsize=2**18)
+def _digest(candidate: str) -> str:
+    """Source text repeats its words, so most of them are hashed once."""
+    return hashlib.sha256((_SALT + candidate).encode("utf-8")).hexdigest()
 
 
 def _check_blocked_terms(
@@ -116,8 +123,7 @@ def _check_blocked_terms(
     for width in (1, 2, 3):
         for idx in range(len(words) - width + 1):
             candidate = "".join(words[idx : idx + width])
-            digest = hashlib.sha256((_SALT + candidate).encode("utf-8")).hexdigest()
-            if digest in blocked_hashes:
+            if _digest(candidate) in blocked_hashes:
                 return [Finding(path, lineno, "blocked_org_name", "matched confidential org term")]
     for word in words:
         wlen = len(word)
@@ -125,10 +131,7 @@ def _check_blocked_terms(
             if wlen <= length:
                 continue
             for idx in range(wlen - length + 1):
-                digest = hashlib.sha256(
-                    (_SALT + word[idx : idx + length]).encode("utf-8")
-                ).hexdigest()
-                if digest in blocked_hashes:
+                if _digest(word[idx : idx + length]) in blocked_hashes:
                     return [
                         Finding(path, lineno, "blocked_org_name", "matched confidential org term")
                     ]

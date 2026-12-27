@@ -73,7 +73,6 @@ from ballastd.config import (
 )
 from ballastd.delegation import resolve_config_cgroups
 from ballastd.errors import BallastError, ConfigError, PlatformUnsupportedError, StateStoreError
-from ballastd.hostsetup import detected_config, render_config
 from ballastd.identify import find_identity
 from ballastd.links import link
 from ballastd.ownership import Detected, OwnershipChange, OwnershipSettings
@@ -2420,6 +2419,7 @@ def init(
 ) -> None:
     """Generate a starter ballastd.toml (validated before it is written)."""
     from ballastd.delegation import user_delegation_available  # noqa: PLC0415
+    from ballastd.hostsetup import detected_config, render_config  # noqa: PLC0415
     from ballastd.probes import HardwareDetector  # noqa: PLC0415
     from ballastd.topology import Topology  # noqa: PLC0415
 

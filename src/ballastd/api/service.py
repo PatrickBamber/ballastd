@@ -174,9 +174,10 @@ class BallastService:
 
     # -- helpers ---------------------------------------------------------------------
 
-    def _lease_view(self, lease: Lease) -> LeaseView:
+    def _lease_view(self, lease: Lease, record: WorkloadRecord | None = None) -> LeaseView:
+        """``record``: the row of its workload, if the caller has just read it."""
         orch = self.runtime.orchestrator
-        record = orch.store.get_workload(lease.workload_id)
+        record = orch.store.get_workload(lease.workload_id) if record is None else record
         state = record.state if record is not None else WorkloadState.FAILED
         deadline = expires_at_ns(lease)
         return LeaseView(
@@ -380,7 +381,7 @@ class BallastService:
             if record.state is WorkloadState.STARTING
             else None,
             dependants=users.get(record.spec_name, ()) if record.state in CHARGED_STATES else (),
-            use=self._use_view(record.workload_id),
+            use=self._use_view(record),
             starting_for_s=max(0, orch.now_ns() - record.updated_at_ns) / _NS if starting else None,
             typical_start_s=self._typical_start_s(record.spec_name),
             memory=self._memory(record),
@@ -484,10 +485,12 @@ class BallastService:
         st = orch.status()
         topology = orch.ledger.topology
         workloads = []
+        records: dict[str, WorkloadRecord] = {}
         users = self._users()
         for entry in st.workloads:
             record = orch.store.get_workload(entry.workload_id)
             if record is not None and record.state in CHARGED_STATES:
+                records[entry.workload_id] = record
                 workloads.append(self._summary(record, users))
         report = rt.recovery
         age = orch.sweep_age_s()
@@ -544,7 +547,10 @@ class BallastService:
             ),
             measurement_problem=orch.measurement_problem,
             workloads=tuple(sorted(workloads, key=lambda w: w.workload_id)),
-            leases=tuple(self._lease_view(lease) for lease in orch.store.list_leases()),
+            leases=tuple(
+                self._lease_view(lease, records.get(lease.workload_id))
+                for lease in orch.store.list_leases()
+            ),
             reservations=(held := self.reservations()),
             reservation_coverage=self._coverage(held),
             last_sweep_at=None
@@ -624,14 +630,14 @@ class BallastService:
     async def activity(self) -> ActivityResponse:
         return await self._activity.view(metrics_sources(self.runtime.orchestrator))
 
-    def _use_view(self, workload_id: str) -> UseView | None:
-        optimiser = self.runtime.optimiser
+    def _use_view(self, record: WorkloadRecord) -> UseView | None:
+        optimiser, workload_id = self.runtime.optimiser, record.workload_id
         now = self.runtime.orchestrator.now_ns()
-        match optimiser.use(workload_id):
+        match optimiser.use(workload_id, record):
             case InUse(last):
                 return UseView(state="in_use", last_used_s=max(0, now - last) / _NS)
             case Idle(since) as idle:
-                protection = optimiser.protection(workload_id, idle)
+                protection = optimiser.protection(workload_id, idle, record)
                 return UseView(
                     state="idle",
                     last_used_s=max(0, now - since) / _NS,
