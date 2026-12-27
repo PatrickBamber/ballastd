@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ from tests.test_unified_usage import GIB, JOB, SparkHost, spark
 
 __all__ = ["spark", "stub", "xdg"]
 
+COMMAND = ("--", sys.executable, "-c", "pass")
 THREAD = "thread:delegated-task:command%3Amcp%3Ac46f693a:delegate-task%3A45947057"
 PRIVATE = "do-not-keep-0123456789"
 SETTINGS = {
@@ -212,10 +214,24 @@ def test_identity_never_changes_headroom(tmp_path: Path, spark: SparkHost) -> No
     run_spark(tmp_path, spark, scenario)
 
 
+@pytest.fixture
+def pid_spark(spark: SparkHost, monkeypatch: pytest.MonkeyPatch) -> SparkHost:
+    """Windows has no directory descriptors for reading the simulated procfs."""
+    if sys.platform == "win32":
+
+        def usage(pid: int, start_time_ticks: int) -> int:
+            assert spark.groups.read_start_time(pid) == start_time_ticks
+            assert spark.scopes[JOB].pid == pid
+            return spark.scopes[JOB].anon
+
+        monkeypatch.setattr(spark.groups, "read_process_usage", usage)
+    return spark
+
+
 def test_a_refused_target_stays_held_in_full_with_the_reason(
-    tmp_path: Path, spark: SparkHost
+    tmp_path: Path, pid_spark: SparkHost
 ) -> None:
-    pid = spark.set(JOB, gpu=GIB).pid
+    pid = pid_spark.set(JOB, gpu=GIB).pid
 
     async def scenario(c: AsgiClient) -> None:
         body = {"bytes": 3 * GIB, "owner": "me", "identity": {"thread_id": THREAD}}
@@ -245,11 +261,11 @@ def test_a_refused_target_stays_held_in_full_with_the_reason(
         assert (coverage["attributed"], coverage["measured"]) == (1, 1)
         assert coverage["attributed_since_start"] == 1
 
-    run_spark(tmp_path, spark, scenario)
+    run_spark(tmp_path, pid_spark, scenario)
 
 
-def test_a_pid_with_the_wrong_start_reserves_nothing(tmp_path: Path, spark: SparkHost) -> None:
-    pid = spark.set(JOB, gpu=GIB).pid
+def test_a_pid_with_the_wrong_start_reserves_nothing(tmp_path: Path, pid_spark: SparkHost) -> None:
+    pid = pid_spark.set(JOB, gpu=GIB).pid
 
     async def scenario(c: AsgiClient) -> None:
         body = {**RESERVE, "pid": pid, "pid_start": 1}
@@ -258,7 +274,7 @@ def test_a_pid_with_the_wrong_start_reserves_nothing(tmp_path: Path, spark: Spar
         alone = await c.request("POST", "/reservations", {**RESERVE, "pid_start": 1})
         assert alone.status == 422
 
-    run_spark(tmp_path, spark, scenario)
+    run_spark(tmp_path, pid_spark, scenario)
 
 
 def test_settings_change_at_once_and_say_where_they_come_from(tmp_path: Path) -> None:
@@ -398,11 +414,11 @@ def reserve(stub: Stub, *args: str, env: dict[str, str] | None = None) -> Any:
 def test_the_command_line_finds_the_thread_and_hides_the_arguments(stub: Stub) -> None:
     reserving(stub)
     env = {"T3CODE_THREAD_ID": THREAD, "MY_TOKEN": PRIVATE}
-    result = reserve(stub, "--run-id", "r7", "--", "true", f"--token={PRIVATE}", env=env)
+    result = reserve(stub, "--run-id", "r7", *COMMAND, f"--token={PRIVATE}", env=env)
     assert result.exit_code == 0, result.output
     who = sent(stub)["identity"]
     assert (who["thread_id"], who["run_id"], who["source"]) == (THREAD, "r7", "mixed")
-    assert who["command"] == "true"
+    assert who["command"] == Path(sys.executable).name
     assert PRIVATE not in json.dumps([body for *_, body in stub.seen])
     assert PRIVATE not in result.output
 
@@ -410,14 +426,22 @@ def test_the_command_line_finds_the_thread_and_hides_the_arguments(stub: Stub) -
 def test_flags_beat_the_environment(stub: Stub) -> None:
     reserving(stub)
     env = {"T3CODE_THREAD_ID": THREAD, "BALLAST_OWNER_JOB": "env-job"}
-    reserve(stub, "--thread", "flag", "--job-id", "flag-job", "--", "true", env=env)
+    reserve(
+        stub,
+        "--thread",
+        "flag",
+        "--job-id",
+        "flag-job",
+        *COMMAND,
+        env=env,
+    )
     who = sent(stub)["identity"]
     assert (who["thread_id"], who["job_id"], who["source"]) == ("flag", "flag-job", "explicit")
 
 
 def test_a_flag_that_is_no_identifier_reserves_nothing(stub: Stub) -> None:
     reserving(stub)
-    result = reserve(stub, "--thread", "two words", "--", "true")
+    result = reserve(stub, "--thread", "two words", *COMMAND)
     assert result.exit_code == EXIT_INVALID
     assert "two words" not in result.output
     assert not stub.decisions()
@@ -427,7 +451,13 @@ def test_a_flag_that_is_no_identifier_reserves_nothing(stub: Stub) -> None:
 def test_an_older_daemon_gets_no_field_that_it_would_refuse(stub: Stub, answer: int) -> None:
     reserving(stub)
     stub.routes[("GET", "/ownership")] = (answer, {"detail": "Not Found"})
-    result = reserve(stub, "--thread", "mine", "--", "true", env={"T3CODE_THREAD_ID": THREAD})
+    result = reserve(
+        stub,
+        "--thread",
+        "mine",
+        *COMMAND,
+        env={"T3CODE_THREAD_ID": THREAD},
+    )
     assert result.exit_code == 0, result.output
     assert "identity" not in sent(stub)
 
@@ -453,7 +483,7 @@ def test_settings_of_a_newer_daemon_still_turn_detection_off(stub: Stub) -> None
     ):
         stub.routes[("GET", "/ownership")] = (200, {"settings": settings})
         stub.seen.clear()
-        result = reserve(stub, "--", "true", env={"T3CODE_THREAD_ID": THREAD})
+        result = reserve(stub, *COMMAND, env={"T3CODE_THREAD_ID": THREAD})
         assert result.exit_code == 0, result.output
         assert "identity" not in sent(stub)
 

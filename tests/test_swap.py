@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -40,7 +41,9 @@ def test_what_is_in_memory_as_well_counts_once(
     assert groups.read_workload_usage("job", "/ballast/job").swapped_bytes == expected
 
 
-def test_the_counters_are_bytes(tmp_path: Path) -> None:
+def test_the_counters_are_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if not hasattr(os, "sysconf"):
+        monkeypatch.setattr(os, "sysconf", {"SC_PAGE_SIZE": 4096}.__getitem__, raising=False)
     put(tmp_path / "vmstat", "pswpin 2\npswpout 3\n")
     found = LinuxUMAProbe(tmp_path).read_swap_counters()
     assert found.out_bytes * 2 == found.in_bytes * 3
