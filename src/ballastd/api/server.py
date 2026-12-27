@@ -867,8 +867,12 @@ def _remove_stale_socket(path: Path, lock_fd: int) -> None:
     if _answers(path):
         raise ConfigError(f"{path} is in use by a running server")
     record = _read_record(lock_fd)
-    with suppress(FileNotFoundError):
+    try:
         found = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(found.st_mode):
+        raise ConfigError(f"{path} exists and is not a socket")
     if record != _identity(found):
         raise ConfigError(
             f"{path} is a socket that ballastd has no record of (0.2.0 left one at every stop); "

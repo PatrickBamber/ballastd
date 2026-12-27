@@ -48,9 +48,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the daemon runs, it can take that long until it is used. Once `nvidia-smi` has run, it is looked for each time, as before.
 - `GET /status` and MCP `get_status` read each workload from the state database once instead of four or five times.
 - `ballast` starts faster: the modules that detect the hardware are loaded only by the commands that need them.
+- A model server that has just started is read at once, so its use and KV-cache advice appear without waiting for the idle-reading interval.
 
 ### Fixed
 
+- A file that replaced a stale Unix socket is left in place even when it reused that socket's inode and timestamp.
 - Malformed input found by the new fuzz tests ends in a clear error: very deep JSON or TOML, bytes that are not UTF-8 on the stdio MCP server, lone
   surrogates in an MCP request, `--wait nan`, huge numbers and timeouts, and a daemon URL with spaces or control characters. A URL such as
   `http://[::1]` without a port now reaches that host, and `bcoord` reads large sizes exactly.
