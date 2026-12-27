@@ -230,7 +230,8 @@ TOOLS: tuple[Tool, ...] = (
         "configured workload profile and lease it to `owner`. Blocks until the workload is "
         "ready (its readiness probe passed) or refused. `ttl_s`/`idle_ttl_s`: seconds, or "
         '"never" for no timer; '
-        "omit for the profile default. Release it with release_lease when done.",
+        "omit for the profile default. With `wait_s` (up to 60) it waits in the queue for room "
+        "instead of failing at once. Release it with release_lease when done.",
         AcquireRequest,
         Scope.MUTATE,
         _acquire,
@@ -274,7 +275,8 @@ TOOLS: tuple[Tool, ...] = (
         "measured and only the rest stays held; otherwise the reservation is unattributed and "
         "held in full. If others hold the memory now, it fails with `insufficient_memory`, "
         "`admissible_bytes` and `retry_after_s`; with `wait_s` (up to 60) it first waits that "
-        "long for room. Say who it is for in `identity`: your `thread_id` (in T3 Code the value of "
+        "long for room. Others may be ahead in the queue (`queue_ahead`, see `queue` of "
+        "get_status). Say who it is for in `identity`: your `thread_id` (in T3 Code the value of "
         "T3CODE_THREAD_ID in your shell), and `run_id` or `job_id` if there is one. "
         "Always release_reservation when done.",
         ReserveRequest,
@@ -357,8 +359,9 @@ TOOLS: tuple[Tool, ...] = (
         "get_advanced_settings",
         "Advanced settings",
         "Whether admissions respect the commit limit (RAM plus page files, Windows) and how "
-        "much of it they leave free: value, allowed range, default, and where each value comes "
-        "from. Read-only.",
+        "much of it they leave free, and in which order waiting work gets its turn "
+        "(`queue_policy`, `queue_ageing_s`, `queue_backfill`): value, allowed range, default, and "
+        "where each value comes from. Read-only.",
         NoArguments,
         Scope.READ,
         _advanced_settings,
