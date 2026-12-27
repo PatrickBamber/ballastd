@@ -226,7 +226,13 @@ def load_config(path: Path) -> DaemonConfig:
     try:
         with path.open("rb") as fh:
             data = tomllib.load(fh)
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+    except (
+        OSError,
+        UnicodeDecodeError,
+        tomllib.TOMLDecodeError,
+        RecursionError,
+        ValueError,
+    ) as exc:
         raise ConfigError(f"cannot read config {path}: {exc}") from exc
     config = DaemonConfig.model_validate(data)
     base = path.parent.resolve()

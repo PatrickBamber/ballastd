@@ -323,7 +323,9 @@ class DaemonRuntime:
 
     def change_advanced_settings(self, change: AdvancedSettingsChange) -> None:
         """Saved, and in force at once."""
-        self.orchestrator.set_commit_guard(self.advanced_settings.change(change).commit())
+        now = self.advanced_settings.change(change)
+        self.orchestrator.set_commit_guard(now.commit())
+        self.orchestrator.set_queue_rules(now.queue())
         audit("settings.advanced", **change.model_dump(exclude_unset=True))
 
     def change_auto_settings(self, change: AutoSettingsChange) -> None:
@@ -453,6 +455,7 @@ class DaemonRuntime:
         if advanced.problem is not None:
             log.warning("advanced: %s; the configuration is used instead", advanced.problem)
         orchestrator.set_commit_guard(advanced.current.commit())
+        orchestrator.set_queue_rules(advanced.current.queue())
         self.recovery = report
         for rid, why in report.dropped_reservations:
             log.warning("recovery: dropped reservation %s (%s)", rid, why)

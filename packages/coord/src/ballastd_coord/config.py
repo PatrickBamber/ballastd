@@ -8,16 +8,21 @@ import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Final
 
+from ballastd_coord.queuepolicy import POLICIES
+
 __all__ = [
+    "AUTO",
     "CLASSES",
     "DEFAULT_TEXT",
     "MACOS_BATCH",
     "Config",
     "ConfigError",
     "JobSettings",
+    "QueueSettings",
     "config_path",
     "load",
     "parse",
@@ -25,9 +30,10 @@ __all__ = [
     "size",
 ]
 
+AUTO: Final = "auto"
 CLASSES: Final = ("latency", "batch", "benchmark")
 MACOS_BATCH: Final = ("background", "utility", "nice")
-_SIZE_RE: Final = re.compile(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(?:iB|B)?", re.IGNORECASE)
+_SIZE_RE: Final = re.compile(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(?:iB|B)?", re.IGNORECASE | re.ASCII)
 _UNITS: Final = {"": 0, "K": 1, "M": 2, "G": 3, "T": 4}
 
 DEFAULT_TEXT: Final = """\
@@ -46,6 +52,15 @@ headroom = "2G"
 [wait]
 # How long a job waits for memory or a benchmark before it gives up, in seconds.
 longest_s = 900
+
+[queue]
+# Who goes first when several jobs of a class wait for memory: "first_fit" (no order), "fifo",
+# "priority", "shortest", "fair_share" or "deadline". "auto" is what ballastd says, if it runs.
+policy = "auto"
+# Whoever has waited this long goes ahead of all that waited less, in seconds. 0 turns it off.
+ageing_s = 300
+# Whether a job that fits may pass one that is ahead of it and does not fit.
+backfill = false
 
 [limits]
 # Allows `bcoord run --cpus N`, a hard limit. It costs throughput: use it for runaway jobs only.
@@ -111,6 +126,13 @@ class JobSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class QueueSettings:
+    policy: str = AUTO
+    ageing_s: float = 300.0
+    backfill: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     enabled: bool = False
     weights: Mapping[str, int] = field(
@@ -121,6 +143,10 @@ class Config:
     limits_allowed: bool = False
     macos_batch: str = "utility"
     jobs: JobSettings = field(default_factory=JobSettings)
+    queue: QueueSettings = field(default_factory=QueueSettings)
+
+
+_MAX_SIZE_BYTES: Final = 2**63 - 1
 
 
 def size(text: str) -> int:
@@ -128,7 +154,24 @@ def size(text: str) -> int:
     found = _SIZE_RE.fullmatch(text.strip())
     if found is None:
         raise ValueError(f"{text!r} is no size, for example 2G or 512M")
-    return int(float(found[1]) * 1024 ** _UNITS[found[2].upper()])
+    unit: int = 1 << (10 * _UNITS[found[2].upper()])
+    digits = found[1]
+    if "." not in digits:
+        try:
+            result = int(digits) * unit
+        except ValueError as exc:
+            raise ValueError(f"{text!r} is too large to be a size") from exc
+    else:
+        try:
+            exact = Decimal(digits) * unit
+        except InvalidOperation as exc:
+            raise ValueError(f"{text!r} is too large to be a size") from exc
+        if not exact.is_finite():
+            raise ValueError(f"{text!r} is too large to be a size")
+        result = int(exact)
+    if result > _MAX_SIZE_BYTES:
+        raise ValueError(f"{text!r} is too large to be a size")
+    return result
 
 
 def _directory(variable: str, fallback: str) -> Path:
@@ -197,7 +240,7 @@ def _checked(name: str, value: object) -> object:
         raise wrong
     if kind == "whole number" and not isinstance(value, int):
         raise wrong
-    if not math.isfinite(value) or not low <= value <= high:
+    if (isinstance(value, float) and not math.isfinite(value)) or not low <= value <= high:
         raise wrong
     return float(value) if kind == "number" else value
 
@@ -225,6 +268,24 @@ def _jobs(data: Mapping[str, object]) -> JobSettings:
     return JobSettings(**found)
 
 
+def _queue(data: Mapping[str, object]) -> QueueSettings:
+    default = QueueSettings()
+    table = _table(data, "queue", frozenset({"policy", "ageing_s", "backfill"}))
+    policy = table.get("policy", default.policy)
+    ageing = table.get("ageing_s", default.ageing_s)
+    backfill = table.get("backfill", default.backfill)
+    if not isinstance(policy, str) or policy not in (AUTO, *POLICIES):
+        raise ConfigError(f"[queue] policy has to be one of {', '.join((AUTO, *POLICIES))}")
+    wrong = ConfigError("[queue] ageing_s has to be a number of seconds, from 0 to 86400")
+    if isinstance(ageing, bool) or not isinstance(ageing, int | float):
+        raise wrong
+    if not 0 <= ageing <= 86400:
+        raise wrong
+    if not isinstance(backfill, bool):
+        raise ConfigError("[queue] backfill has to be true or false")
+    return QueueSettings(policy, float(ageing), backfill)
+
+
 def read(path: Path | None = None) -> str | None:
     """The text of the file with its own line ends, or ``None`` if there is no file."""
     try:
@@ -241,13 +302,16 @@ def load(path: Path | None = None) -> Config:
     return Config() if text is None else parse(text)
 
 
+_TABLES: Final = frozenset({"weights", "memory", "wait", "queue", "limits", "jobs", "macos"})
+
+
 def parse(text: str) -> Config:
     """What the text of the file means. Unknown keys and wrong values are refused."""
     try:
         data = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, RecursionError, ValueError) as exc:
         raise ConfigError(f"the configuration is no valid TOML: {exc}") from exc
-    if unknown := sorted(set(data) - {"weights", "memory", "wait", "limits", "jobs", "macos"}):
+    if unknown := sorted(set(data) - _TABLES):
         raise ConfigError(f"the configuration has unknown keys: {', '.join(unknown)}")
     default = Config()
     weights = {**default.weights}
@@ -269,7 +333,11 @@ def parse(text: str) -> Config:
         raise ConfigError(f"[memory] headroom: {exc}") from exc
     if isinstance(longest, bool) or not isinstance(longest, int | float):
         raise ConfigError("[wait] longest_s has to be a number of seconds")
-    if not math.isfinite(longest) or longest < 0:
+    try:
+        longest_float = float(longest)
+    except OverflowError as exc:
+        raise ConfigError("[wait] longest_s has to be a number of seconds") from exc
+    if not math.isfinite(longest_float) or longest_float < 0:
         raise ConfigError("[wait] longest_s has to be a number of seconds")
     if not isinstance(allowed, bool):
         raise ConfigError("[limits] allowed has to be true or false")
@@ -277,8 +345,9 @@ def parse(text: str) -> Config:
         enabled=True,
         weights=weights,
         headroom_bytes=headroom_bytes,
-        longest_wait_s=float(longest),
+        longest_wait_s=longest_float,
         limits_allowed=allowed,
         macos_batch=str(batch),
         jobs=_jobs(data),
+        queue=_queue(data),
     )

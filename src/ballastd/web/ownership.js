@@ -26,6 +26,8 @@ const FIELDS = [
 ];
 const SOURCES = { default: "Default", config: "From the file", saved: "Changed" };
 const NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const SECRET =
+  /TOKEN|SECRET|PASSW|CREDENTIAL|AUTHORIZ|COOKIE|API_?KEY|(?:^|_)(?:KEY|PASS|AUTH|PAT)(?:_|$)/i;
 
 const isList = (value) => Array.isArray(value);
 const names = (text) =>
@@ -60,11 +62,13 @@ export function coverageText(coverage) {
   return `${identified} of ${active} say who they are for. The use of ${measured} is measured, the others are held in full.`;
 }
 
-function problemOf(value) {
+export function problemOf(value) {
   if (!isList(value)) return null;
   if (value.length > 16) return "At most 16 names.";
   const wrong = value.find((each) => !NAME.test(each));
-  return wrong === undefined ? null : `${wrong} cannot be the name of a variable.`;
+  if (wrong !== undefined) return `${wrong} cannot be the name of a variable.`;
+  const secret = value.find((each) => SECRET.test(each));
+  return secret === undefined ? null : `${secret} can hold a secret, so it is not allowed.`;
 }
 
 function field({ name, label, help }, { settings, sources }, draft, locked) {

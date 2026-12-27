@@ -1488,8 +1488,10 @@
   white-space: normal;
 }
 
-.mem-legend tr:hover .mem-open {
-  color: var(--brand-bright);
+@media (hover: hover) {
+  .mem-legend tr:hover .mem-open {
+    color: var(--brand-bright);
+  }
 }
 
 .part-list {
