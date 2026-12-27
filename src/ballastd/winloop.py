@@ -14,9 +14,12 @@ from __future__ import annotations
 import asyncio
 import sys
 from collections.abc import Callable
-from typing import Final
+from contextlib import suppress
+from typing import Any, Final
 
-__all__ = ["CLIENT_GONE", "loop_factory"]
+import uvicorn
+
+__all__ = ["CLIENT_GONE", "loop_factory", "run_app"]
 
 CLIENT_GONE: Final = frozenset({64, 121, 1236, 10053, 10054, 10057})
 """Windows errors about the one connection that is being accepted: ``ERROR_NETNAME_DELETED``,
@@ -27,7 +30,6 @@ if sys.platform == "win32":
     import importlib
     import socket
     import struct
-    from typing import Any
 
     _overlapped: Any = importlib.import_module("_overlapped")
 
@@ -150,3 +152,12 @@ else:
     def loop_factory() -> Callable[[], asyncio.AbstractEventLoop] | None:
         """For ``asyncio.Runner``: ``None``, so asyncio makes its own choice."""
         return None
+
+
+def run_app(app: Any, **options: Any) -> None:
+    """``uvicorn.run`` on the loop of :func:`loop_factory`, which not every version accepts."""
+    server = uvicorn.Server(uvicorn.Config(app, **options))
+    with suppress(KeyboardInterrupt), asyncio.Runner(loop_factory=loop_factory()) as runner:
+        runner.run(server.serve())
+    if not server.started:
+        sys.exit(3)
