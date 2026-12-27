@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-27
+
 ### Added
 
 - **`ballast bench` and `ballast tune`.** `bench` times this machine's memory probes and a private daemon with the `fake` driver,
