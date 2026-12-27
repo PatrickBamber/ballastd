@@ -39,8 +39,10 @@ class Mac:
 
     def __init__(self) -> None:
         self.now: HostPressure | Exception = reading()
+        self.asked: list[bool] = []
 
     def read_host_pressure(self, *, details: bool = True) -> HostPressure:
+        self.asked.append(details)
         if isinstance(self.now, Exception):
             raise self.now
         return self.now
@@ -112,6 +114,24 @@ def test_pressure_refuses_leases_reservations_and_plans_but_no_release(tmp_path:
         assert (await reserve(c)).status in (200, 201)
 
     daemon(tmp_path, mac, scenario)
+
+
+def test_only_the_crash_log_asks_for_figures_that_decide_nothing(tmp_path: Path) -> None:
+    mac = Mac()
+    mac.now = reading(mem_available=5 * 2**30, compressor_bytes=2**30)
+
+    async def scenario(c: AsgiClient) -> None:
+        while True not in mac.asked:
+            await asyncio.sleep(0.01)
+        mac.asked.clear()
+        assert (await reserve(c)).status in (200, 201)
+        assert (await c.request("GET", "/status")).status == 200
+        assert mac.asked == [False, False, False]
+
+    daemon(tmp_path, mac, scenario, driver="process")
+    samples = [r for r in read_records(tmp_path / "state" / "telemetry") if r["kind"] == "sample"]
+    assert samples[0]["mem_available_bytes"] == 5 * 2**30
+    assert samples[0]["compressor_bytes"] == 2**30
 
 
 def test_an_unreadable_mac_refuses_and_says_so(tmp_path: Path) -> None:

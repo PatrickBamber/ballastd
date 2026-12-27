@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import Any
 
 import pytest
@@ -12,7 +12,7 @@ from ballastd.errors import ProbeError
 from ballastd.orchestrator.errors import ThrashDetected
 from ballastd.orchestrator.host_guard import HostGuard, HostVerdict, SignalState, evaluate
 from ballastd.probes.protocol import HostPressure, ProgramUsage
-from tests.fake_mac import Disk, FakeMac
+from tests.fake_mac import PAGE, Disk, FakeMac
 
 GIB = 2**30
 S = 1_000_000_000
@@ -212,6 +212,54 @@ def test_swap_out_rate_needs_two_readings_and_survives_a_reset() -> None:
     assert rate_at(2) == 200 * mib
     assert rate_at(4) is None
     assert rate_at(1) is None
+
+
+def test_a_slow_reading_that_ends_late_does_not_undo_a_later_one() -> None:
+    """A look with details takes a run of ``vm_stat``; an admission can overtake it."""
+    now, mib = [0], 2**20
+    written = {0: 0, 1: 200, 2: 400, 3: 600}
+
+    class Overtaken:
+        during: Callable[[], object] | None = None
+
+        def read_host_pressure(self, *, details: bool = True) -> HostPressure:
+            found = reading(swapped_out_bytes=written[now[0] // S] * mib)
+            if details and self.during is not None:
+                during, self.during = self.during, None
+                during()
+            return found
+
+    probe = Overtaken()
+    guard = HostGuard(probe, clock=lambda: now[0])
+    guard.check()
+    now[0] = 1 * S
+
+    def overtake() -> None:
+        now[0] = 2 * S
+        with pytest.raises(ThrashDetected, match="writing to swap"):
+            guard.require_admission_safe()
+        now[0] = int(3.01 * S)
+
+    probe.during = overtake
+    guard.check()
+    now[0] = int(3.1 * S)
+    with pytest.raises(ThrashDetected, match="writing to swap"):
+        guard.require_admission_safe()
+
+
+def test_the_very_next_admission_sees_that_much_is_written_to_swap() -> None:
+    now = [0]
+    host = quiet_mac()
+    guard = HostGuard(host.pressure(), clock=lambda: now[0])
+    guard.require_admission_safe()
+    now[0] = S
+    guard.require_admission_safe()
+    now[0] = 2 * S
+    host.sysctl[SWAPOUTS] = str(100 * 2**20 // PAGE)
+    with pytest.raises(ThrashDetected, match="writing to swap"):
+        guard.require_admission_safe()
+    now[0] = 3 * S
+    assert not guard.require_admission_safe().refusing
 
 
 def test_other_programs_are_read_only_when_watched() -> None:

@@ -32,7 +32,8 @@ _XSW_USAGE: Final = struct.Struct("=QQQIi")
 
 class SysctlReader(Protocol):
     def integer(self, name: str) -> int | None:
-        """A number, never negative."""
+        """A number, never negative. One of 4 bytes is refused from ``2**31`` on, also where the
+        kernel means it without a sign."""
         ...
 
     def text(self, name: str) -> str | None: ...
@@ -71,10 +72,13 @@ class MacosSysctl:
             raise ProbeError(f"{name} cannot be read on this system")
         buffer = ctypes.create_string_buffer(_LONGEST)
         size = ctypes.c_size_t(_LONGEST)
+        ctypes.set_errno(0)
         if self._library.sysctlbyname(name.encode("ascii"), buffer, ctypes.byref(size), None, 0):
             if ctypes.get_errno() == errno.ENOENT:
                 return None
             raise ProbeError(f"{name} cannot be read")
+        if size.value > _LONGEST:
+            raise ProbeError(f"{name} is too long")
         return buffer.raw[: size.value]
 
     def integer(self, name: str) -> int | None:

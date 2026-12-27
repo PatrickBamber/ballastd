@@ -286,12 +286,15 @@ class HostGuard:
         """In force from the next check on."""
         self._settings = settings
 
-    def _swapout_rate(self, written: int | None) -> float | None:
+    def _swapout_rate(self, written: int | None, now: int) -> float | None:
+        """``now`` is from before ``written`` was read. Readings overlap, and one that began
+        before the base was read changes nothing: a rate must not be forgotten for it."""
         with self._lock:
-            now = self._clock()
+            if self._base is not None and now < self._base[0]:
+                return self._rate
             if written is None:
                 self._base, self._rate = None, None
-            elif self._base is None or now < self._base[0]:
+            elif self._base is None:
                 self._base, self._rate = (now, written), None
             elif now - self._base[0] >= _RATE_INTERVAL_NS:
                 grown = written - self._base[1]
@@ -314,6 +317,7 @@ class HostGuard:
         limits = self._settings
         if not programs:
             limits = limits.model_copy(update={"heavy_watch": False})
+        began = self._clock()
         try:
             pressure = self._pressure.read_host_pressure(details=details)
         except (BallastError, OSError, ValueError) as exc:
@@ -325,7 +329,7 @@ class HostGuard:
                 detail=f"the memory of this host cannot be read ({type(exc).__name__})",
             )
             return HostVerdict(limits.macos_guard, (broken,), None)
-        rate = self._swapout_rate(pressure.swapped_out_bytes)
+        rate = self._swapout_rate(pressure.swapped_out_bytes, began)
         found = self.read_programs() if limits.heavy_watch else None
         return evaluate(pressure, rate, found, limits)
 
