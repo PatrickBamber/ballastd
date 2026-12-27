@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import socket
 import sys
 import time
 import tomllib
@@ -29,6 +28,7 @@ from ballastd.store import DB_FILENAME, StateStore
 from ballastd.topology import Topology
 from ballastd.workload import LaunchSpec
 from tests.helpers import GIB, UMA
+from tests.ports import free_port
 
 BOOT = "01234567-0123-0123-0123-0123456789ab"
 
@@ -306,9 +306,7 @@ def test_cli_init_example_and_force(tmp_path: Path) -> None:
 
 
 def test_cli_status_unreachable_and_local_state(tmp_path: Path) -> None:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     result = CliRunner().invoke(main, ["status", "--url", f"http://127.0.0.1:{port}"])
     assert result.exit_code == EXIT_UNREACHABLE
     assert "daemon_unreachable" in result.output

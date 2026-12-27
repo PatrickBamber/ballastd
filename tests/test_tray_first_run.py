@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import socket
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -24,6 +23,7 @@ from ballastd.tray.session import ActionFailed
 from ballastd.tray.setup import NewComputer, find_new
 from ballastd.tray.single import AlreadyRunning, only_one
 from ballastd.tray.view import SetUpLocal, StartLocal
+from tests.ports import free_port
 from tests.test_tray import FakeDesktop, FakeSession, finish
 from tests.test_tray_local import FakeLocal, actions, menu
 
@@ -278,9 +278,7 @@ def test_what_stands_in_the_way_is_said_in_the_menu_and_left_alone(
     for name in ("BALLAST_URL", "BALLAST_UDS", "BALLAST_TOKEN", "BALLASTD_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    port = free_port()
     monkeypatch.setattr(clientconf, "DEFAULT_URL", f"http://127.0.0.1:{port}")
     config = tmp_path / "ballastd/ballastd.toml"
     config.parent.mkdir()

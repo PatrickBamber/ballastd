@@ -261,7 +261,7 @@ def owned_by_user(st: os.stat_result, feature: str, *, writable: int) -> bool:
     return st.st_uid == geteuid(feature) and not st.st_mode & writable
 
 
-def open_private(path: Path, flags: int, feature: str, mode: int = 0o600) -> int:
+def open_private(path: Path, flags: int, feature: str) -> int:
     """``os.open`` that never follows a symlink at ``path`` and is not inherited.
 
     Windows has no ``O_NOFOLLOW``: the opened file is compared with what ``path``
@@ -269,9 +269,9 @@ def open_private(path: Path, flags: int, feature: str, mode: int = 0o600) -> int
     """
     require_daemon_host(feature)
     if not is_windows():
-        return os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     extra = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
-    fd = os.open(path, flags | extra, mode)
+    fd = os.open(path, flags | extra, 0o600)
     try:
         named = path.lstat()
         if is_redirect(named) or not os.path.samestat(named, os.fstat(fd)):

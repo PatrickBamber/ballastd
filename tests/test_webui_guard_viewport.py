@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests.flight_fixture import line, panic_log, write_log
-from tests.test_demo import free_port
+from tests.ports import free_port
 
 ROOT = Path(__file__).resolve().parent.parent
 READ = "test-read-token-000000000000"

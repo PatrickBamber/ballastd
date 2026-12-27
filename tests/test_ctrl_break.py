@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from ballastd.client import BallastClient, DaemonUnreachable
-from tests.test_e2e_daemon import free_port
+from tests.ports import free_port
 
 _STAND_IN = """
 import asyncio, contextlib, os, signal, sys

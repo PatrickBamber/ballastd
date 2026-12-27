@@ -27,6 +27,7 @@ from ballastd.demo import DEMO_HOST, DEMO_PORT, INITIAL, ExampleModel, demo_conf
 from ballastd.metrics import tokens_since
 from ballastd.tray.model import Health
 from ballastd.tray.session import connect
+from tests.ports import free_port
 
 ROOT = Path(__file__).resolve().parent.parent
 BOGUS = "bogus-value-" + "z" * 20
@@ -65,12 +66,6 @@ def test_the_documentation_names_the_demo_workloads(tmp_path: Path) -> None:
     text = (ROOT / "docs" / "DEMO.md").read_text("utf-8")
     missing = [w.name for w in demo_config(tmp_path).workloads if w.name not in text]
     assert missing == []
-
-
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _default_interrupt() -> None:

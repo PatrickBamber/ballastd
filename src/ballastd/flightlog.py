@@ -1345,13 +1345,13 @@ def run_events(run: Run, end: RunEnd) -> list[Event]:
     return events
 
 
-def cap_events(events: Sequence[Event], most: int = MAX_EVENTS) -> tuple[list[Event], int]:
+def cap_events(events: Sequence[Event]) -> tuple[list[Event], int]:
     """Drop ``info`` first, then the oldest. Returns what is left and how many were dropped."""
-    excess = max(0, len(events) - most)
+    excess = max(0, len(events) - MAX_EVENTS)
     informative = [index for index, event in enumerate(events) if event.tone == "info"]
     gone = set(informative[:excess])
     kept = [event for index, event in enumerate(events) if index not in gone]
-    return kept[max(0, len(kept) - most) :], excess
+    return kept[max(0, len(kept) - MAX_EVENTS) :], excess
 
 
 def spread(count: int, most: int) -> list[int]:

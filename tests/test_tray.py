@@ -839,8 +839,8 @@ class FakeSession(Session):
 
 
 def finish() -> None:
-    for thread in threading.enumerate():
-        if thread.name.startswith("ballast-tray-"):
+    while found := [t for t in threading.enumerate() if t.name.startswith("ballast-tray-")]:
+        for thread in found:
             thread.join(5)
             assert not thread.is_alive()
 

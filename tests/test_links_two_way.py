@@ -39,6 +39,7 @@ from ballastd.link_store import (
     digest,
 )
 from ballastd.links import LinkDown, Links, Trouble, link
+from tests.ports import free_port
 
 
 @pytest.fixture(autouse=True)
@@ -59,9 +60,7 @@ domains = [{ id = "host", kind = "host", pool = "ram" }]
 
 
 def free_address() -> Address:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return Address(host="127.0.0.1", port=sock.getsockname()[1])
+    return Address(host="127.0.0.1", port=free_port())
 
 
 class Node:

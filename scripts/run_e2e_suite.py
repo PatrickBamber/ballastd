@@ -37,10 +37,10 @@ def _venv_python() -> str:
     return sys.executable
 
 
-def _run_step(name: str, argv: list[str], env: dict[str, str] | None = None) -> SuiteResult:
+def _run_step(name: str, argv: list[str]) -> SuiteResult:
     print(f"\n=== [{name}] ===", flush=True)
     print(f"$ {' '.join(argv)}", flush=True)
-    done = subprocess.run(argv, cwd=ROOT, env=env, check=False)
+    done = subprocess.run(argv, cwd=ROOT, check=False)
     print(f"=== [{name}] exit={done.returncode} ===", flush=True)
     return SuiteResult(name=name, returncode=done.returncode)
 

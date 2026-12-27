@@ -205,9 +205,8 @@ def _post(url: str, record: Record, timeout_s: float, *, remote: bool) -> str | 
 
 
 class Notifier:
-    def __init__(self, plan: Plan, *, sleep: Callable[[float], None] = time.sleep) -> None:
+    def __init__(self, plan: Plan) -> None:
         self._plan = plan
-        self._sleep = sleep
 
     def _ways(self, record: Record) -> Mapping[str, Callable[[], str | None]]:
         plan, found = self._plan, {}
@@ -233,7 +232,7 @@ class Notifier:
             tried = 0
             while tried < self._plan.attempts:
                 if tried:
-                    self._sleep(self._plan.pause_s * 2 ** (tried - 1))
+                    time.sleep(self._plan.pause_s * 2 ** (tried - 1))
                 tried += 1
                 try:
                     problem = deliver()

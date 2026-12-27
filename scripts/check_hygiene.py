@@ -236,7 +236,6 @@ def scan_paths(
     paths: Iterable[Path],
     *,
     root: Path | None = None,
-    blocked_hashes: frozenset[str] = BLOCKED_TERM_HASHES,
 ) -> list[Finding]:
     """Scan the given files on disk, skipping binary files and missing paths."""
     findings: list[Finding] = []
@@ -248,7 +247,7 @@ def scan_paths(
             continue
         label = str(file_path.relative_to(root)) if root is not None else str(file_path)
         text = raw.decode("utf-8", errors="replace")
-        findings.extend(scan_text(text, label, blocked_hashes=blocked_hashes))
+        findings.extend(scan_text(text, label))
     return findings
 
 
