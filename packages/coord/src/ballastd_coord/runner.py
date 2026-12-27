@@ -250,6 +250,7 @@ class _Run:
         self.ballast = host.Ballast()
         self.platform = platforms.detect()
         self.signals = _Signals()
+        self.noticed = False
 
     def execute(self) -> int:
         request = self.request
@@ -320,7 +321,7 @@ class _Run:
 
     def _reason(self, entry: Entry) -> tuple[str | None, str | None]:
         """Decides, and takes the turn in the same step."""
-        pool = None
+        pool = problem = None
         room = 0
         begun = self._begun()
         status = self.ballast.status() if self.request.memory_bytes else None
@@ -329,12 +330,13 @@ class _Run:
             if found is None:
                 return "ballastd cannot measure the memory now", None
             pool, room = found
+            problem = self._read().problem
         with self.registry.locked():
             jobs = self.registry.jobs()
             queue = self._rules(status)
             reason = rules.turn_reason(jobs, entry.job)
             if reason is None and self.request.memory_bytes:
-                memory = self.platform.memory() if pool is None else None
+                memory = self._read() if pool is None else None
                 if POLICIES[queue.policy].holds_back:
                     room -= rules.promised(
                         jobs, entry.job, lambda job: self._marker(job).name in begun
@@ -342,7 +344,7 @@ class _Run:
 
                 def why(job: Job) -> str | None:
                     if memory is None:
-                        return self._beyond(job.memory_bytes, room)
+                        return problem or self._beyond(job.memory_bytes, room)
                     return self._memory(jobs, job, memory)
 
                 turns = self.registry.turns() if POLICIES[queue.policy].uses_shares else {}
@@ -363,6 +365,14 @@ class _Run:
                 state = "waiting" if reason else "running"
                 entry.update(state=state, why=reason or "", held_by_ballastd=pool is not None)
         return reason, pool
+
+    def _read(self) -> platforms.Memory:
+        """What the platform says, with its notice passed on once."""
+        memory = self.platform.memory()
+        if memory.notice is not None and not self.noticed:
+            say(memory.notice)
+            self.noticed = True
+        return memory
 
     def _marker(self, job: Job) -> Path:
         """Exists while the command of the job runs, so after its memory is held."""

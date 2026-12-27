@@ -107,6 +107,11 @@ def test_an_invitation_pasted_into_a_dashboard_links_two_machines(tmp_path: Path
                 **at,
                 "fingerprint": invited["fingerprint"],
                 "open": True,
+                "state": "open",
+                "reason": None,
+                "errno": None,
+                "errno_name": None,
+                "tries": 0,
             }
             assert open_["inviting_s"] > 0
             pasted = f"  {invited['invitation'][:30]}\n{invited['invitation'][30:]}  "
@@ -226,10 +231,15 @@ def test_an_address_that_cannot_be_used_leaves_the_listener_as_it_was(tmp_path: 
                 found = await there.request("POST", "/links/invitation", taken, token=MUTATE)
                 assert found.status == 409, found.data
                 shown = await there.request("GET", "/links", token=MUTATE)
-                assert (shown.data["listener"]["port"], shown.data["listener"]["open"]) == (
-                    first["port"],
-                    False,
+                listener = shown.data["listener"]
+                assert (listener["port"], listener["open"]) == (first["port"], False)
+                assert (listener["state"], listener["reason"], listener["errno_name"]) == (
+                    "retrying",
+                    "port_in_use",
+                    "EADDRINUSE",
                 )
+                assert listener["errno"]
+                assert listener["tries"] >= 1
 
     asyncio.run(scenario())
 

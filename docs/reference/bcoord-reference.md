@@ -34,7 +34,9 @@ For design rationale, see [ADR 0011](../decisions/0011-coord-add-on.md),
 - `--mem SIZE`: wait until `SIZE` (e.g. `512M`, `2G`, `4GiB`; powers of 1024) is available.
   Delegates to `ballast reserve --no-evict` when `ballastd` is running and `ballast` is on
   `PATH`; otherwise checks host free memory minus `memory.headroom` and other `bcoord` jobs'
-  unallocated promises.
+  unallocated promises. On macOS, a job with `--mem` also waits while the kernel reports memory
+  pressure (warning or critical), with or without `ballastd`. An unreadable pressure level is
+  reported once and does not block.
 - `--cpus N`: hard CPU limit (only allowed when `limits.allowed = true`; refused on Windows
   and `fallback-nice`).
 - `--label TEXT`: display label stored instead of the program name (never put secrets here).

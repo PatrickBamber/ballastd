@@ -48,7 +48,7 @@ from ballastd.probes import ProcessGroupProbe
 from ballastd.probes.protocol import ScopeState
 from ballastd.workload import LaunchSpec
 from tests.asgi import AsgiClient, running
-from tests.fake_mac import AVAILABLE_PAGES, GIB, PAGE, FakeMac
+from tests.fake_mac import AVAILABLE_PAGES, GIB, PAGE, FakeMac, calm_mac
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX process groups")
 
@@ -486,7 +486,8 @@ class Mac:
         self.natives: list[MacosProcessDriver] = []
 
     def components(self, config: DaemonConfig, _driver: DriverKind) -> Components:
-        made = macos_components(config, FakeMac().groups())
+        mac = calm_mac()
+        made = macos_components(config, mac.groups(), mac.pressure())
         assert isinstance(made.driver, DispatchDriver)
         assert isinstance(made.driver.process, MacosProcessDriver)
         self.natives.append(made.driver.process)

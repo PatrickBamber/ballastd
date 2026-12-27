@@ -27,7 +27,7 @@ Three settings books currently use this mechanism:
 | --- | --- | --- | --- |
 | Auto Optimise | `[auto_optimise]` | `<state_dir>/auto-optimise.json` | Web UI (**Workloads > Advanced**), CLI (`ballast auto`), HTTP API (`/optimise/settings`), MCP (`get_auto_optimise_settings` / `set_auto_optimise_settings`), `ballastd.toml` |
 | Ownership | `[ownership]` | `<state_dir>/ownership.json` | Web UI (**Reservations > Advanced: who a reservation is for**), CLI (`ballast ownership`), HTTP API (`/ownership`), MCP (`get_ownership_settings` / `set_ownership_settings`), `ballastd.toml` |
-| Advanced (Windows commit guard) | `[advanced]` | `<state_dir>/advanced.json` | Web UI (**Settings > Advanced**), CLI (`ballast advanced`), HTTP API (`/settings/advanced`), MCP (`get_advanced_settings` / `set_advanced_settings`), `ballastd.toml` |
+| Advanced (Windows commit guard, queue, macOS guard, crash log) | `[advanced]` | `<state_dir>/advanced.json` | Web UI (**Settings > Advanced**), CLI (`ballast advanced`), HTTP API (`/settings/advanced`), MCP (`get_advanced_settings` / `set_advanced_settings`), `ballastd.toml` |
 
 Design rules enforced by `Book` and `Setting`:
 

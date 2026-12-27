@@ -60,8 +60,9 @@ def test_every_surface_knows_every_setting() -> None:
     assert set(schema) == names
     assert schema["queue_policy"]["anyOf"][0]["enum"] == list(POLICIES)
     assert SETTINGS["queue_policy"].choices == tuple(POLICIES)
-    reference = Path(__file__).resolve().parents[1] / "docs" / "REFERENCE.md"
-    text = reference.read_text(encoding="utf-8")
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    pages = (docs / "REFERENCE.md", docs / "reference" / "advanced-settings.md")
+    text = "".join(page.read_text(encoding="utf-8") for page in pages)
     assert [name for name in (*names, *POLICIES) if f"`{name}`" not in text] == []
 
 

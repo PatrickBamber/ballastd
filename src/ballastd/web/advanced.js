@@ -1,10 +1,14 @@
 import { gib, h, patch } from "./dom.js";
 
+const MIB = 2 ** 20;
 const GIB = 2 ** 30;
 const SOURCES = { saved: "Changed", config: "From ballastd.toml", default: "Default" };
-const UNITS = { bytes: "GiB", percent: "%", seconds: "s", count: "" };
+const UNITS = { percent: "%", seconds: "s", count: "" };
 
 const GROUPS = [
+  ["macos_", "Memory guard (macOS)"],
+  ["heavy_", "Other programs (macOS)"],
+  ["telemetry_", "Crash log"],
   ["bench_", "Benchmark (ballast bench)"],
   ["tune_", "Tuning (ballast tune)"],
 ];
@@ -14,20 +18,24 @@ const isText = (unit) => unit === "choice" || unit === "folder";
 const isFolder = (text) =>
   text === "" || ([...text].length <= 1024 && FOLDER.test(text) && !/(?! )[\p{C}\p{Z}]/u.test(text));
 
-const size = (bytes) => String(Number((bytes / GIB).toFixed(3)));
-const textOf = ({ unit }, value) => String(unit === "bytes" ? value / GIB : value);
+const scaleOf = ({ default: usual }) => (usual > 0 && usual < GIB ? MIB : GIB);
+const unitOf = (setting) =>
+  setting.unit === "bytes" ? (scaleOf(setting) === MIB ? "MiB" : "GiB") : UNITS[setting.unit];
+const textOf = (setting, value) => String(setting.unit === "bytes" ? value / scaleOf(setting) : value);
 
-const said = ({ unit }, value) => {
+const said = (setting, value) => {
+  const { unit } = setting;
   if (unit === "switch") return value ? "on" : "off";
   if (unit === "choice") return value;
   if (unit === "folder") return value || "the default folder";
-  return `${unit === "bytes" ? size(value) : value} ${UNITS[unit]}`.trim();
+  const shown = unit === "bytes" ? Number((value / scaleOf(setting)).toFixed(3)) : value;
+  return `${shown} ${unitOf(setting)}`.trim();
 };
 
 export function valueOf(setting, text) {
   if (setting.unit === "switch" || isText(setting.unit)) return text;
   if (String(text).trim() === "") return NaN;
-  return setting.unit === "bytes" ? Math.round(Number(text) * GIB) : Number(text);
+  return setting.unit === "bytes" ? Math.round(Number(text) * scaleOf(setting)) : Number(text);
 }
 
 export function problemOf(setting, text) {
@@ -125,7 +133,7 @@ function field(setting, shown, wrong, common) {
       "aria-invalid": String(wrong),
       ...common,
     }),
-    h("span", { class: "soft" }, UNITS[unit]),
+    h("span", { class: "soft" }, unitOf(setting)),
   );
 }
 

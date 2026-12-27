@@ -112,7 +112,7 @@ class _Machines:
     def view(self) -> dict[str, Any]:
         links, now = self.links, time.time()
         state = links.store.read()
-        listener = state.listener
+        listener, listening = state.listener, links.listening
         matching = {g.machine: key for key, g in state.grants.items() if g.access and g.machine}
         introducible = [
             {"a": a, "b": b, "a_name": state.peers[a].name, "b_name": state.peers[b].name}
@@ -128,6 +128,11 @@ class _Machines:
                 "port": listener.port,
                 "fingerprint": listener.identity,
                 "open": links.server is not None,
+                "state": listening.state,
+                "reason": listening.reason,
+                "errno": listening.errno,
+                "errno_name": listening.errno_name,
+                "tries": listening.tries,
             },
             "inviting_s": max(0.0, state.expires - now) if state.inviting() else None,
             "dashboards": [

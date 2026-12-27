@@ -337,6 +337,7 @@ def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
             "memory_from": "ballastd" if ballastd else "system",
             "free_bytes": memory.available,
             "memory_problem": memory.problem,
+            "memory_notice": memory.notice,
             "headroom_bytes": config.headroom_bytes,
             "queue": {**asdict(config.queue), "in_force": policy},
             "jobs": [asdict(job) for job in jobs],
@@ -354,6 +355,8 @@ def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
     print(f"memory: {free} available; checked by {keeper}")
     if memory.problem:
         print(f"memory: {memory.problem}, so jobs with --mem wait")
+    if memory.notice:
+        print(f"memory: {memory.notice}")
     print(f"queue: {policy}" + (" (auto)" if config.queue.policy == "auto" else ""))
     if not jobs:
         print("jobs: none")
