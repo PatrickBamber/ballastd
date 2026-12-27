@@ -22,6 +22,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `GET /status`, `POST /plan`, `ballast status` and MCP show it (`commit`). **A start that was admitted before can now be refused.**
 - **Advanced settings:** `commit_guard` (on) and `commit_floor_bytes` (1 GiB) decide whether that limit counts and how much of it stays
   free. Change them with `ballast advanced`, in `[advanced]` in `ballastd.toml`, over `/settings/advanced` or MCP.
+- **Who goes first when several requests wait** (`queue_policy`): `first_fit` (as before, the default), `fifo`, `priority`, `shortest`,
+  `fair_share` or `deadline`, with `queue_ageing_s` against waiting for ever and `queue_backfill`. They are advanced settings, so `ballast advanced`,
+  `[advanced]`, HTTP and MCP change them. See [Order waiting work](docs/QUEUE.md).
+- A workload can wait for room too: `wait_s` of `POST /leases` and `acquire_lease`, `--wait` of `ballast run` and `ballast lease acquire`.
+- `ballast queue [--fleet]`, `queue` in `GET /status` and `GET /fleet/queue` show who waits, also on linked machines. Placement prefers a machine
+  where fewer are ahead.
 - `ballast init --detect --include-integrated-gpus` also makes a pool for an integrated GPU on Windows.
 - CI runs the Windows tests on Windows. Before, those that need the real system ran nowhere.
 
@@ -34,6 +40,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Malformed input found by the new fuzz tests ends in a clear error: very deep JSON or TOML, bytes that are not UTF-8 on the stdio MCP server, lone
+  surrogates in an MCP request, `--wait nan`, huge numbers and timeouts, and a daemon URL with spaces or control characters. A URL such as
+  `http://[::1]` without a port now reaches that host, and `bcoord` reads large sizes exactly.
 - **An integrated Intel GPU took `gpu0` on Windows laptops,** and the NVIDIA card became `gpu1`. `ballast init` now names NVIDIA cards
   first, in the order of `nvidia-smi`, and makes no pool for an integrated GPU, whose memory is RAM. An existing configuration works as before.
 - **Free VRAM on Windows was about 200 MiB too high** for NVIDIA cards: what the driver reserves was missing. It is now never above what
