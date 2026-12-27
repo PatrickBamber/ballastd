@@ -350,8 +350,14 @@ class _BallastGroup(click.Group):
             return super().invoke(ctx)
 
 
+def _invoked_cli_name() -> str:
+    """``ballast`` or ``ballastd``, whichever started this process."""
+    name = Path(sys.argv[0]).stem.lower()
+    return name if name in {"ballast", "ballastd"} else "ballast"
+
+
 @click.group(cls=_BallastGroup, context_settings={"help_option_names": ["-h", "--help"]})
-@click.version_option(__version__, prog_name="ballast")
+@click.version_option(__version__, prog_name=_invoked_cli_name())
 def main() -> None:
     """Coordinate memory-heavy local AI workloads."""
 
@@ -873,7 +879,7 @@ def status(
     state_path: Path | None,
     as_json: bool,
 ) -> None:
-    """Show memory pools, headroom, workloads, leases, reservations and PSI state.
+    """Show memory pools, headroom, workloads, leases, reservations and the pressure guard.
 
     Exits 1 if the daemon reports itself inconsistent or not ready.
     """
@@ -1527,7 +1533,7 @@ def _queue_up(
         body["estimate_s"] = estimate_s
 
 
-@main.command(context_settings={"ignore_unknown_options": True})
+@main.command()
 @click.argument("workload")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 @click.option("--owner", default=None, help="Lease owner id (default: run-<pid>).")
@@ -1560,6 +1566,8 @@ def run(
     BALLAST_LEASE_ID / BALLAST_WORKLOAD_ID set, renews the lease heartbeat and
     releases it when COMMAND exits or on SIGINT/SIGTERM. Without COMMAND the
     lease is held until SIGINT/SIGTERM. Exits with COMMAND's exit status.
+    `--json` cannot be combined with COMMAND. A workload's queue priority is
+    that of its profile; `--priority` belongs to `ballast reserve`.
     """
     _check_intervals(as_json, ttl_s, idle_ttl_s, renew_every)
     _refuse_json_with_command(as_json, command)
@@ -2053,7 +2061,7 @@ def _identity(
     return {"identity": found.identity.model_dump(mode="json", exclude_none=True)}
 
 
-@main.command(context_settings={"ignore_unknown_options": True})
+@main.command()
 @click.argument("size")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 @click.option("--pool", default=None, help="Pool to reserve in (optional on single-pool hosts).")
@@ -2167,6 +2175,7 @@ def reserve(
     process and what that starts (or --cgroup / --pid), and only what it does not use
     yet stays held. Where that is not
     possible the reservation is "unattributed" and held in full throughout.
+    `--json` cannot be combined with COMMAND.
     """
     from ballastd.reservation import MAX_RESERVATION_TTL_S  # noqa: PLC0415
     from ballastd.strict import MIN_SECONDS  # noqa: PLC0415

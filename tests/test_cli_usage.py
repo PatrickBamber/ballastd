@@ -13,6 +13,8 @@ from ballastd.cli import main
     [
         (["status", "--json", "--bad"], "--bad"),
         (["status", "--bad", "--json"], "--bad"),
+        (["run", "--json", "--bad", "workload"], "--bad"),
+        (["reserve", "--bad", "--json", "1MiB"], "--bad"),
         (["--json", "status", "--bad"], "--json"),
         (["plan", "--json"], "WORKLOAD"),
         (["reserve", "--json", "--ttl", "abc", "1MiB"], "abc"),

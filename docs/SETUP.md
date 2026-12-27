@@ -77,6 +77,8 @@ Task Manager too.
 
 Verified on a MacBook Pro (M2 Pro, 16 GiB). `ballast status` shows swap use and memory
 pressure, and a [guard](REFERENCE.md#macos) refuses new work while macOS itself is short of memory.
+The guard is on by default. It only gates work that asks ballastd for admission, and never
+kills a program that ballastd did not start.
 When you run `ballast reserve --wait 30 2GiB -- ./job`,
 the request can wait up to 30 seconds for room. The daemon credits measured private
 memory of the command and its descendants once against the hold.

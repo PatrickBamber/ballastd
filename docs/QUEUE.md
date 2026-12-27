@@ -20,9 +20,9 @@ Over MCP, give `wait_s` to `reserve_memory` or `acquire_lease`.
 | --- | --- | --- |
 | The most work done, whatever the order | `first_fit` | |
 | Whoever came first | `fifo` | |
-| Important work first | `priority` | `--priority 5`, or `priority` in `[policies.NAME]` for a profile |
-| Quick jobs not stuck behind long ones | `shortest` | `--estimate 90` |
-| No agent that takes everything | `fair_share` | `--thread ID`, if ballastd does not find the thread itself |
+| Important work first | `priority` | `ballast reserve --priority 5`, or `priority` in `[policies.NAME]` for a profile |
+| Quick jobs not stuck behind long ones | `shortest` | `--estimate 90` on `reserve`, `run` or `lease acquire` |
+| No agent that takes everything | `fair_share` | `ballast reserve --thread ID`, if ballastd does not find the thread itself; a lease uses `owner` |
 | Nobody who gives up | `deadline` | |
 
 ```sh

@@ -356,6 +356,29 @@ def test_a_figure_that_is_no_number_is_refused_before_anything_is_sent(
     assert (done.exit_code, type(done.exception)) == (2, SystemExit), done.output
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["run", "--priority", "5", "one"],
+        ["run", "one", "--priority", "5"],
+        ["run", "--thread", "t1", "one"],
+        ["reserve", "--not-a-flag", "1GiB"],
+    ],
+)
+def test_run_and_reserve_refuse_an_unknown_option(argv: list[str]) -> None:
+    done = CliRunner().invoke(main, argv)
+    assert done.exit_code == 2, done.output
+    assert "No such option" in done.output
+
+
+def test_command_flags_after_a_double_dash_are_not_ballast_options() -> None:
+    done = CliRunner().invoke(
+        main, ["run", "one", "--url", "http://127.0.0.1:1", "--", "true", "--priority", "5"]
+    )
+    assert done.exit_code == 3, done.output
+    assert "No such option" not in done.output
+
+
 def test_the_daemon_refuses_what_is_no_number_as_well(tmp_path: Path) -> None:
     async def scenario(c: AsgiClient) -> None:
         for value in (float("nan"), float("inf"), -1.0, 10**400, True, "5"):
