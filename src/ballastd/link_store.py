@@ -93,7 +93,11 @@ class Peer(Listener):
     """The user chose the name, so the machine cannot change it."""
 
     def addresses(self) -> list[Address]:
-        return [Address(host=self.host, port=self.port), *self.routes]
+        """A machine whose listener is on loopback, behind a proxy, may name that address. From
+        here it is this computer, unless that machine was paired over loopback as well."""
+        near = classify(self.host) == "loopback"
+        further = [found for found in self.routes if near or classify(found.host) != "loopback"]
+        return [Address(host=self.host, port=self.port), *further]
 
 
 class Proposal(Strict):

@@ -818,6 +818,17 @@ def ballast(*args: str) -> tuple[int, str]:
     return done.exit_code, done.output
 
 
+def test_bench_shows_no_home_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = Path.home() / "bench" / RUN_ID
+    monkeypatch.setattr("ballastd.cli._run_bench", lambda *_: (result(), folder))
+    code, said = ballast("bench", "--json")
+    assert code == 0
+    assert json.loads(said)["folder"] == str(Path("~") / "bench" / RUN_ID)
+    code, said = ballast("bench")
+    assert f"kept in {Path('~') / 'bench' / RUN_ID}" in said
+    assert str(Path.home()) not in said
+
+
 def test_tune_without_apply_sends_nothing_that_changes(
     tmp_path: Path, sent: list[tuple[str, str, Any]]
 ) -> None:

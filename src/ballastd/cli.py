@@ -92,6 +92,7 @@ from ballastd.errors import (
 )
 from ballastd.identify import find_identity
 from ballastd.links import link
+from ballastd.masking import homeless
 from ballastd.ownership import Detected, OwnershipChange, OwnershipSettings
 from ballastd.queuepolicy import DEFAULT_POLICY
 from ballastd.transientscope import docker_path, new_unit, scope_prefix, wait_for_scope
@@ -2808,7 +2809,7 @@ _FIGURES = {
 }
 
 
-def _human_bench(result: BenchResult, folder: Path, source: str) -> str:
+def _human_bench(result: BenchResult, folder: str, source: str) -> str:
     here = result.machine
     lines = [
         f"{here.system} {here.architecture}, {here.cpus} CPUs, {here.memory_gib} GiB, "
@@ -2882,8 +2883,9 @@ def bench(
     client = _resolve_client("read", url, uds, token, timeout, as_json=as_json)
     context = _bench_context(config_path, client, changes, as_json)
     result, folder = _run_bench(context, as_json)
-    data = {**result.model_dump(mode="json"), "folder": str(folder)}
-    _emit(as_json, data, lambda: _human_bench(result, folder, context.source))
+    (shown,) = homeless((str(folder),))
+    data = {**result.model_dump(mode="json"), "folder": shown}
+    _emit(as_json, data, lambda: _human_bench(result, shown, context.source))
     if not result.complete:
         raise SystemExit(EXIT_FAILED)
 

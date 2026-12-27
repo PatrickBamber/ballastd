@@ -89,7 +89,8 @@ Links are kept next to the configuration unless `links_dir` says otherwise, and 
 off. Nothing listens before a machine is shared for the first time.
 
 A machine that does not answer is told apart by what went wrong: the port refuses (ballastd is not running),
-nothing answers (unreachable), too slow, not approved yet, approval revoked, or another identity. The dashboard
+nothing answers (unreachable), nothing answers although that machine asked here within five minutes (it reaches this one, but
+not the other way round, as with an access rule of a VPN), too slow, not approved yet, approval revoked, or another identity. The dashboard
 says so in words, with what to do.
 
 In the dashboard, inviting and approving need a configured token. Without one every local program has the API and

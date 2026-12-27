@@ -257,6 +257,19 @@ def test_an_overcommitted_pool_says_what_makes_it_so(tmp_path: Path) -> None:
     assert "9.00 GiB short of the safety floor" in text(keyed(found, "heads", "pools")[0])
 
 
+def test_promised_memory_that_is_in_swap_is_named(tmp_path: Path) -> None:
+    fields = measured(**SHORT) | {"level": "over", "admissible_bytes": -9 * GIB}
+    swapping = model(outstanding_bytes=7 * GIB)
+    swapping["memory"]["swapped_bytes"] = 5 * GIB
+    more = model(outstanding_bytes=2 * GIB, workload_id="qwen-2")
+    more["memory"]["swapped_bytes"] = 3 * GIB
+    found = page(tmp_path, pool=fields, status={"workloads": [swapping, more]})
+    banner = text(keyed(found, "banner", "pools")[0])
+    assert "is promised to workloads (7.00 GiB of it is in swap)" in banner
+    found = page(tmp_path, pool=fields | {"kind": "vram"}, status={"workloads": [swapping]})
+    assert "in swap)" not in text(keyed(found, "banner", "pools")[0])
+
+
 def test_an_incomplete_reading_is_said(tmp_path: Path) -> None:
     found = page(tmp_path, status={"measurement_problem": "no answer from the driver"})
     assert "no answer from the driver" in text(found["areas"]["alerts"])
