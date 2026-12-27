@@ -547,11 +547,13 @@ class DaemonRuntime:
         while not self._stop.is_set():
             try:
                 await optimiser.observe()
+                await self._wait_for_use_reading(optimiser)
+                continue
             except BallastError as exc:
                 log.warning("reading the use of workloads failed: %s", exc)
             except Exception:
                 log.exception("reading the use of workloads crashed")
-            await self._wait_for_use_reading(optimiser)
+            await self._sleep(optimiser.interval_s)
 
     async def _quick_loop(self, quick: QuickWatch) -> None:
         while not self._stop.is_set():
