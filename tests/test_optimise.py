@@ -22,6 +22,7 @@ from ballastd.api.server import create_app
 from ballastd.autosettings import AutoSettings
 from ballastd.cli import main
 from ballastd.client import ApiError, ApiResponse, BallastClient
+from ballastd.errors import BallastError
 from ballastd.idlepolicy import IdleWorkload
 from ballastd.launchfingerprint import LaunchFingerprint
 from ballastd.orchestrator import Orchestrator
@@ -839,5 +840,62 @@ def test_a_server_that_just_started_is_read_before_the_idle_interval(
                     break
                 assert asyncio.get_running_loop().time() - began < 2.0, shown["use"]
                 await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())
+
+
+def test_the_reading_goes_on_after_one_error_between_two_readings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = parse(tmp_path, workload("llm", 4))
+    config = config.model_copy(
+        update={"daemon": config.daemon.model_copy(update={"idle_after_s": 0.4})}
+    )
+
+    async def scenario() -> None:
+        async with running(create_app(ServerSettings(config=config, driver="fake"))) as client:
+            optimiser = client.app.state.runtime.optimiser
+            read, failed = asyncio.Event(), asyncio.Event()
+            asked = optimiser.awaiting_first_reading
+
+            async def observe() -> None:
+                if failed.is_set():
+                    read.set()
+
+            def awaiting() -> bool:
+                if not failed.is_set():
+                    failed.set()
+                    raise BallastError("the store did not answer")
+                return bool(asked())
+
+            monkeypatch.setattr(optimiser, "observe", observe)
+            monkeypatch.setattr(optimiser, "awaiting_first_reading", awaiting)
+            await asyncio.wait_for(read.wait(), 5)
+
+    asyncio.run(scenario())
+
+
+def test_a_reading_that_always_fails_is_not_repeated_without_a_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = parse(tmp_path, workload("llm", 4))
+
+    async def scenario() -> None:
+        async with running(create_app(ServerSettings(config=config, driver="fake"))) as client:
+            optimiser = client.app.state.runtime.optimiser
+            tries = 0
+
+            async def observe() -> None:
+                nonlocal tries
+                tries += 1
+                if tries > 50:
+                    await asyncio.sleep(1)
+                raise BallastError("the store did not answer")
+
+            optimiser.interval_s = 0.2
+            monkeypatch.setattr(optimiser, "observe", observe)
+            monkeypatch.setattr(optimiser, "awaiting_first_reading", lambda: True)
+            await asyncio.sleep(1.1)
+            assert 1 <= tries <= 10
 
     asyncio.run(scenario())
