@@ -24,6 +24,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -120,6 +121,9 @@ __all__ = [
 log = logging.getLogger("ballastd")
 
 _FIRST_READING_POLL_S = 0.25
+
+_LAST_LOOK_S = 0.5
+"""What :meth:`DaemonRuntime.stop` has at least, to see that nothing is under way."""
 
 #: Boot id of the in-memory ``fake`` driver (it never spawns real processes).
 FAKE_BOOT_ID = "00000000-0000-4000-8000-000000000000"
@@ -300,6 +304,7 @@ class DaemonRuntime:
         self._factory = components_factory
         self._orchestrator: Orchestrator | None = None
         self.on_shutdown: list[Callable[[], None]] = []
+        self._end_by: float | None = None
         self._optimiser: Optimiser | None = None
         self._auto_settings: SettingsBook | None = None
         self._ownership: OwnershipBook | None = None
@@ -775,19 +780,40 @@ class DaemonRuntime:
                 self.last_reap_error = f"{type(exc).__name__}: {exc}"
                 log.exception("reaper pass crashed")
 
-    def begin_shutdown(self) -> None:
-        """Refuse new admissions and end readiness probing (idempotent, never waits)."""
+    def begin_shutdown(self) -> float:
+        """Refuse new admissions and end readiness probing (idempotent, never waits).
+
+        ``shutdown_timeout_s`` begins with the first call. Returns when it ends, as
+        ``time.monotonic`` counts."""
+        if self._end_by is None:
+            book = self._advanced_settings
+            settings = self.config.advanced if book is None else book.current
+            longest = settings.shutdown_timeout_s
+            self._end_by = time.monotonic() + longest
         if self._orchestrator is not None:
             self._orchestrator.begin_shutdown()
         for notify in self.on_shutdown:
             notify()
+        return self._end_by
+
+    def time_to_end(self) -> float:
+        """How long the end of the daemon may still take, in seconds."""
+        return max(0.0, self.begin_shutdown() - time.monotonic())
 
     async def stop(self, drain_timeout_s: float = 30.0) -> None:
-        """Ends within ``shutdown_timeout_s``. If a launch or a stop still runs by then, the store
-        stays open and the state directory locked until the process is gone: no other daemon
-        takes them over while a worker of this one can still act."""
-        if self._orchestrator is not None:
-            self._orchestrator.begin_shutdown()
+        """Ends within ``shutdown_timeout_s``, counted from :meth:`begin_shutdown`. If a
+        launch or a stop still runs by then, the store stays open and the state directory locked
+        until the process is gone: no other daemon takes them over while a worker of this one can
+        still act."""
+        left = max(_LAST_LOOK_S, self.time_to_end())
+        self._end_by = None
+        try:
+            await self._stop_within(left, drain_timeout_s)
+        finally:
+            for each in self._bounded:
+                each.close()
+
+    async def _stop_within(self, longest: float, drain_timeout_s: float) -> None:
         self._stop.set()
         for task in self._tasks:
             task.cancel()
@@ -796,18 +822,18 @@ class DaemonRuntime:
                 await task
         self._tasks = []
         if self._orchestrator is not None:
-            longest = self.advanced_settings.current.shutdown_timeout_s
             first = min(drain_timeout_s, longest)
             try:
                 await asyncio.wait_for(self._orchestrator.drain(), first)
             except TimeoutError:
                 # Never transfer ownership while a worker can still launch or bind.
-                log.warning("shutdown: launches/stops still in progress after %ss", first)
+                log.warning("shutdown: launches/stops still in progress after %.3gs", first)
                 try:
                     await asyncio.wait_for(self._orchestrator.drain(), longest - first)
                 except TimeoutError:
                     log.error(
-                        "shutdown: gave up after %ss; the next start settles what is left", longest
+                        "shutdown: gave up after %.3gs; the next start settles what is left",
+                        longest,
                     )
                     await self._stop_telemetry()
                     return

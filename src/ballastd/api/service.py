@@ -200,6 +200,7 @@ class BallastService:
         self._doctor_calls = Bounded("the doctor", runtime.config.advanced.probe_timeout_s)
         self.benchmarks = Benchmarks()
         runtime.on_shutdown.append(self.benchmarks.close)
+        runtime.on_shutdown.append(self._doctor_calls.close)
         made_up = runtime.settings.driver == "fake"
         self._activity = ActivityMonitor(
             read_host=None if made_up else read_host_counters,

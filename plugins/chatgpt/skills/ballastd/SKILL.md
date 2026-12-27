@@ -26,7 +26,8 @@ do not start work.
    ```
 
 2. `acquire_lease` starts it and waits until it is ready. Set a `ttl_s` that
-   covers the work, and keep `lease.lease_id`.
+   covers the work, and keep `lease.lease_id`. If you and the profile name no
+   timer, the daemon sets an `idle_ttl_s`: see the answer.
 
    ```json
    {"tool": "acquire_lease", "arguments": {"workload": "coder-llm", "owner": "codex-task-1", "ttl_s": 3600, "idle_ttl_s": "never"}}

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import math
 import threading
-import time
 from collections.abc import Callable, Mapping
 from typing import Final, Generic, TypeVar
 
@@ -31,6 +30,7 @@ class _Call(Generic[_T]):
     def __init__(self, work: Callable[[], _T]) -> None:
         self._work = work
         self.ended = threading.Event()
+        self.answered = threading.Event()
         self._result: list[_T] = []
         self._error: BaseException | None = None
 
@@ -41,6 +41,7 @@ class _Call(Generic[_T]):
             self._error = exc
         finally:
             self.ended.set()
+            self.answered.set()
 
     def result(self) -> _T:
         if self._error is not None:
@@ -54,13 +55,19 @@ class Bounded:
     A call that takes longer is given up: :class:`~ballastd.errors.ProbeError`, and what it
     returns later is thrown away. Until it does return no other one begins, and each attempt
     fails at once, so there is never more than one thread that hangs. That is a daemon thread:
-    neither the event loop nor the interpreter waits for it at the end.
+    neither the event loop nor the interpreter waits for it at the end. The time of a call
+    begins with its turn, so a caller that had to wait for another one gets all of it.
+
+    :meth:`close` ends every wait at once, now and later: whoever waits is a thread that the end
+    of the process would wait for.
     """
 
     def __init__(self, what: str, timeout_s: float) -> None:
         self._what = what
         self._turn = threading.Lock()
         self._given_up: threading.Event | None = None
+        self._answered: threading.Event | None = None
+        self._closed = False
         self.timeout_s = timeout_s
 
     @property
@@ -73,9 +80,13 @@ class Bounded:
             raise ValueError("a time limit must be positive and finite")
         self._timeout_s = seconds
 
+    def close(self) -> None:
+        self._closed = True
+        if self._answered is not None:
+            self._answered.set()
+
     def call(self, work: Callable[[], _T]) -> _T:
         limit = self._timeout_s
-        until = time.monotonic() + limit
         if not self._turn.acquire(timeout=limit):
             raise ProbeError(f"{self._what} did not get its turn within {limit:g} s")
         try:
@@ -83,9 +94,15 @@ class Bounded:
                 raise ProbeError(f"{self._what} still hangs, so it is not tried again yet")
             self._given_up = None
             call = _Call(work)
+            self._answered = call.answered
+            if self._closed:
+                raise ProbeError(f"{self._what} is over: the daemon ends")
             threading.Thread(target=call.run, name="ballastd-probe", daemon=True).start()
-            if not call.ended.wait(max(0.0, until - time.monotonic())):
+            call.answered.wait(limit)
+            if not call.ended.is_set():
                 self._given_up = call.ended
+                if self._closed:
+                    raise ProbeError(f"{self._what} was given up: the daemon ends")
                 raise ProbeError(f"{self._what} did not return within {limit:g} s")
             return call.result()
         finally:
@@ -101,6 +118,9 @@ class BoundedSweeps:
 
     def configure(self, settings: AdvancedSettings) -> None:
         self._calls.timeout_s = settings.probe_timeout_s
+
+    def close(self) -> None:
+        self._calls.close()
 
     def read(
         self,
@@ -119,6 +139,9 @@ class BoundedSensor:
 
     def configure(self, settings: AdvancedSettings) -> None:
         self._calls.timeout_s = settings.probe_timeout_s
+
+    def close(self) -> None:
+        self._calls.close()
 
     @property
     def direct(self) -> bool:

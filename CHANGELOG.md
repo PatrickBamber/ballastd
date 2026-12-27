@@ -16,8 +16,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A lease that names no end now has one.** If neither the request nor the profile has `ttl_s` or `idle_ttl_s`, the daemon sets
   `idle_ttl_s` to `lease_idle_ttl_s` plus the longest time that the start may take. So a client that was killed no longer keeps its workload in
   memory for ever. `ballast run` renews by itself. **HTTP and MCP clients that neither renew nor name a timer** have to pass `"never"`
-  for a standing lease, or a `ttl_s`. `ballast lease acquire` and **Start** in the dashboard still give a standing lease.
-  `lease_idle_ttl_s = 0` brings the old behaviour back.
+  for a standing lease, or a `ttl_s`. `ballast lease acquire` and **Start** in the dashboard still give a standing lease;
+  those of 0.6.4 and before name no timer, so with this daemon their lease has the new end, also over a link. `lease_idle_ttl_s = 0` brings the old behaviour back.
 
 ### Fixed
 

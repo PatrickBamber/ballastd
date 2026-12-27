@@ -296,7 +296,7 @@ class _Supervisor:
         ``run.lock`` first, then the registry lock. So :meth:`Jobs.settled` either saw this process,
         or has written down already that the job is lost, which the record read here says."""
         try:
-            held = self._store.lock(self.record.id, "run.lock")
+            held = self._store.lock(self.record.id, "run.lock", create=False)
         except FileNotFoundError:
             return False
         with Registry(self._store.root.parent).locked(), suppress(UnknownJob):

@@ -79,6 +79,37 @@ def test_a_job_keeps_its_memory_while_ballastd_does_not_answer_another(
         b.close()
 
 
+def test_memory_promised_while_ballastd_did_not_answer_still_counts_when_it_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = Config(enabled=True)
+    registry = Registry(tmp_path / "state")
+    monkeypatch.setattr(runner, "load", lambda: config)
+    monkeypatch.setattr(host, "used_below", lambda _: 10 * GIB)
+    pool = {"kind": "ram", "pool": "ram", "headroom_bytes": 45 * GIB, "floor_bytes": 0}
+
+    def second(memory_bytes: int) -> str | None:
+        request = runner.Request(kind="batch", command=("fake",), memory_bytes=memory_bytes)
+        run = runner._Run(request, config, registry)
+        run.platform = SimpleNamespace(memory=lambda: Memory(available=45 * GIB))
+        monkeypatch.setattr(run, "ballast", SimpleNamespace(status=lambda: {"pools": [pool]}))
+        with registry.locked():
+            entry = registry.add(Job(id="", name="b", kind="batch", memory_bytes=memory_bytes))
+        try:
+            return run._reason(entry)[0]
+        finally:
+            entry.close()
+
+    with registry.locked():
+        alone = Job(id="", name="a", kind="batch", state="running", memory_bytes=30 * GIB)
+        first = registry.add(alone)
+    try:
+        assert second(30 * GIB) is not None
+        assert second(20 * GIB) is None
+    finally:
+        first.close()
+
+
 def test_memory_that_cannot_be_read_starts_nothing_with_mem(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

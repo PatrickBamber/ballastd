@@ -188,10 +188,7 @@ class BallastClient:
 
 
 def _profile(client: BallastClient, workload: str) -> dict[str, Any] | None:
-    try:
-        profiles = client.call("GET", "/profiles")
-    except (ApiError, DaemonUnreachable, ValueError):
-        return None
+    profiles = client.call("GET", "/profiles")
     for profile in profiles if isinstance(profiles, list) else ():
         if isinstance(profile, dict) and profile.get("name") == workload:
             return profile
@@ -199,7 +196,9 @@ def _profile(client: BallastClient, workload: str) -> dict[str, Any] | None:
 
 
 def names_no_timer(client: BallastClient, workload: str) -> bool:
-    """Whether the profile is known and has neither ``ttl_s`` nor ``idle_ttl_s``."""
+    """Whether the profile is known and has neither ``ttl_s`` nor ``idle_ttl_s``.
+
+    Raises what :meth:`BallastClient.call` raises: a guess would end a lease that has to stay."""
     profile = _profile(client, workload)
     return profile is not None and all(
         name in profile and profile[name] is None for name in ("ttl_s", "idle_ttl_s")
@@ -215,7 +214,10 @@ def profile_acquire_timeout(client: BallastClient, workload: str) -> float | Non
     ``None`` if the daemon is unreachable, older (no such field) or the
     profile is unknown (the acquire itself then reports the error).
     """
-    profile = _profile(client, workload)
+    try:
+        profile = _profile(client, workload)
+    except (ApiError, DaemonUnreachable, ValueError):
+        return None
     budget = None if profile is None else profile.get("acquire_timeout_s")
     if isinstance(budget, bool) or not isinstance(budget, int | float):
         return None

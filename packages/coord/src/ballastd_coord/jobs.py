@@ -172,8 +172,8 @@ class Jobs:
         self.write(record)
         return record, descriptor
 
-    def lock(self, job_id: str, name: str, *, take: bool = True) -> int:
-        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    def lock(self, job_id: str, name: str, *, take: bool = True, create: bool = True) -> int:
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | (os.O_CREAT if create else 0)
         descriptor = os.open(self.directory(job_id) / name, flags, 0o600)
         if not take:
             os.close(descriptor)

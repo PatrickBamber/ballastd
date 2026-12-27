@@ -61,25 +61,19 @@ domains = [{ id = "host", kind = "host", pool = "ram" }]
 HELD: dict[tuple[str, int], socket.socket] = {}
 
 
-def hold(port: int = 0) -> Address:
+def free_address() -> Address:
     """Bind a loopback port and keep it bound, so that nobody else can take it."""
     sock = socket.socket()
     try:
         if sys.platform == "win32":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        else:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", port))
+        sock.bind(("127.0.0.1", 0))
     except OSError:
         sock.close()
         raise
     address = Address(host="127.0.0.1", port=sock.getsockname()[1])
     HELD[address.host, address.port] = sock
     return address
-
-
-def free_address() -> Address:
-    return hold()
 
 
 @pytest.fixture(autouse=True)
@@ -124,10 +118,11 @@ class Node:
         self.calls.append((method, path))
         return 200, b"{}"
 
-    async def stop(self) -> None:
-        """Close the listener and take its port back, so that nobody else answers there."""
-        await self.links.close()
-        hold(self.address.port)
+    def lose(self, other: Node) -> None:
+        """``other`` is off for this one: all it knows is an address where nobody listens."""
+        with self.links.store.edit() as state:
+            peer, off = state.peers[other.fingerprint], free_address()
+            peer.host, peer.port, peer.routes = off.host, off.port, []
 
     async def pair(self, target: Node, access: Access) -> str:
         """This one sees ``target``; gives the key that it uses for that."""
@@ -395,12 +390,10 @@ def test_a_machine_that_is_off_cannot_be_told_and_is_locked_out_all_the_same(
         async with nodes(tmp_path, "a", "b") as (a, b):
             await a.pair(b, "control")
             await a.links.share_back(b.fingerprint, "control")
-            await b.links.close()
+            a.lose(b)
             assert await a.links.unlink(b.fingerprint) is False
             assert not a.state().grants
             assert a.keys() == {a.fingerprint}
-            b.links.listen(free_address())
-            await b.links.start(b.dispatch)
             assert await b.fails(a) == "refused"
             assert a.calls == []
 
@@ -460,7 +453,7 @@ def test_a_key_that_nothing_ties_to_a_machine_is_reported_if_it_cannot_be_told(
         async with nodes(tmp_path, "a", "b") as (a, b):
             await a.pair(b, "control")
             await b.pair(a, "control")
-            await b.links.close()
+            a.lose(b)
             assert await a.links.unlink(b.fingerprint) is False
             assert a.links.untied() == 1
 
@@ -827,7 +820,7 @@ def test_the_first_route_that_answers_is_used_and_the_others_stand_by(tmp_path: 
             a.links.probe()
             assert a.links.probed == probed
             assert await a.ask(b) == 200
-            await b.stop()
+            a.lose(b)
             assert await a.fails(b) == "not_running"
 
     asyncio.run(scenario())

@@ -38,4 +38,5 @@ First version, 0.1.0, not released yet.
 - A submitted job that was recorded as `lost` before its supervisor was ready is never started, and stays `lost`. So a
   submission that is repeated with the same `--key` runs the command once.
 - If neither ballastd nor the system says how much memory is free, a job with `--mem` waits. It ran unchecked before.
-- While ballastd does not answer, `--mem` also counts what was promised to jobs that it holds memory for, less what they use.
+- While ballastd does not answer, `--mem` also counts what was promised to jobs that it holds memory for, less what they use. When it answers
+  again, the memory of jobs that began in between counts, as ballastd holds none for them.

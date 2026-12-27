@@ -1453,6 +1453,8 @@ class Orchestrator:
         while True:
             await self.sweep()
             await self._check_admission()
+            if self._last_sweep_error is not None:
+                continue
             is_turn = self._queue.is_turn(rid)
             reservation = self._try_reserve_memory(build, claim) if is_turn else None
             if reservation is not None:
@@ -1603,6 +1605,8 @@ class Orchestrator:
             raise EvictionFailed(f"{rid}: release of {', '.join(failed)} could not be verified")
         await self.sweep()
         await self._check_admission()
+        if self._last_sweep_error is not None:
+            await self.sweep()
         reservation = self._try_reserve_memory(build, claim)
         if reservation is None:
             raise GateClosed(self._ledger.reservation_gate(rid, pool, nbytes))

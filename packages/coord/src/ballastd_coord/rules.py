@@ -112,6 +112,19 @@ def promised(jobs: Sequence[Job], mine: Job, began: Callable[[Job], bool]) -> in
     )
 
 
+def unknown_to_ballastd(jobs: Sequence[Job], mine: Job, used: Callable[[int], int]) -> int:
+    """The memory of jobs that began while ballastd did not answer, less what they use: it holds
+    nothing for them, so its figures do not have this in them."""
+    return sum(
+        max(0, job.memory_bytes - used(job.pid))
+        for job in jobs
+        if job.id != mine.id
+        and job.state != "waiting"
+        and job.memory_bytes
+        and not job.held_by_ballastd
+    )
+
+
 def queue_reason(
     jobs: Sequence[Job],
     mine: Job,

@@ -2390,7 +2390,8 @@ def lease_acquire(
         body["ttl_s"] = ttl
     if idle_ttl is not None:
         body["idle_ttl_s"] = idle_ttl
-    if ttl is None and idle_ttl is None and names_no_timer(client, workload):
+    unnamed = ttl is None and idle_ttl is None
+    if unnamed and _client_errors(as_json, lambda: names_no_timer(client, workload)):
         body["idle_ttl_s"] = "never"
     _queue_up(client, body, wait_s, estimate_s)
     _warn_of_start(client, workload)

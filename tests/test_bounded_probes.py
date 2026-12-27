@@ -123,6 +123,79 @@ def test_a_second_caller_waits_for_its_turn_and_reads_anew(hang: Hang) -> None:
     assert got == ["old", "new"]
 
 
+def test_a_caller_that_waited_for_its_turn_gets_all_of_its_time() -> None:
+    calls = Bounded("the probe", 1.0)
+    inside = threading.Event()
+
+    def slow() -> None:
+        inside.set()
+        time.sleep(0.8)
+
+    first = threading.Thread(target=calls.call, args=(slow,))
+    first.start()
+    assert inside.wait(5)
+
+    def second() -> int:
+        time.sleep(0.5)
+        return 7
+
+    assert calls.call(second) == 7
+    assert calls.call(lambda: 8) == 8
+    first.join(5)
+
+
+def test_the_end_of_the_daemon_ends_every_wait(hang: Hang) -> None:
+    calls = Bounded("the probe", 60)
+    hang.on = True
+    said: list[str] = []
+
+    def ask() -> None:
+        try:
+            calls.call(hang)
+        except ProbeError as exc:
+            said.append(str(exc))
+
+    waiting = [threading.Thread(target=ask) for _ in range(3)]
+    for each in waiting:
+        each.start()
+    until_s = time.monotonic() + 5
+    while not hang.calls and time.monotonic() < until_s:
+        time.sleep(0.01)
+    calls.close()
+    for each in waiting:
+        each.join(5)
+    assert len(said) == 3
+    assert hang.calls == 1
+    with pytest.raises(ProbeError):
+        calls.call(lambda: 7)
+
+
+def test_a_reservation_is_not_made_if_the_probe_failed_while_the_guard_looked(
+    tmp_path: Path,
+) -> None:
+    host = SimHost(UMA)
+    orch = make_orchestrator(host, make_store(tmp_path), [spec("w", {"host": GIB})])
+
+    async def scenario() -> None:
+        looked = orch._check_admission
+
+        def broken() -> MemInfo:
+            raise ProbeError("no figures")
+
+        async def look() -> None:
+            await looked()
+            host.probe.read_meminfo = broken  # type: ignore[method-assign]
+            with pytest.raises(ProbeError):
+                await orch.sweep()
+
+        orch._check_admission = look  # type: ignore[method-assign]
+        assert await refused(orch.reserve(GIB, "me", ttl_s=60.0)) == "ProbeError"
+        assert orch.reservation_counts.created == 0
+        orch.store.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 30))
+
+
 def test_a_sensor_that_hangs_does_not_know(hang: Hang) -> None:
     class Sensor:
         direct = True
@@ -334,15 +407,18 @@ import sys, time
 from pathlib import Path
 from ballastd.cli import main
 from ballastd.drivers.demo import SyntheticHost
+from ballastd.drivers.fake import FakeDriver
 
-flag, real = Path(sys.argv.pop(1)), SyntheticHost.read
+flag, name = Path(sys.argv.pop(1)), sys.argv.pop(1)
+where = SyntheticHost if name == "read" else FakeDriver
+real = getattr(where, name)
 
-def read(self, *args):
+def hangs(self, *args):
     while flag.exists():
         time.sleep(0.05)
     return real(self, *args)
 
-SyntheticHost.read = read
+setattr(where, name, hangs)
 main()
 """
 
@@ -352,8 +428,8 @@ state_dir = "state"
 driver = "fake"
 sweep_interval_s = 0.1
 [advanced]
-probe_timeout_s = 1.0
-shutdown_timeout_s = 5.0
+probe_timeout_s = 300.0
+shutdown_timeout_s = 3.0
 [topology]
 pools = [{ id = "unified", kind = "unified", capacity_bytes = "64GiB", floor_bytes = "4GiB" }]
 domains = [{ id = "host", kind = "host", pool = "unified" }]
@@ -364,11 +440,12 @@ launch = { argv = ["/usr/bin/true"] }
 """
 
 
-def test_a_real_daemon_ends_while_its_probe_hangs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("hanging", ["read", "launch", "request_stop"])
+def test_a_real_daemon_ends_although_a_call_never_returns(tmp_path: Path, hanging: str) -> None:
     config, flag, log = tmp_path / "ballastd.toml", tmp_path / "hang", tmp_path / "log"
     config.write_text(_CONFIG)
     port = free_port()
-    argv = [sys.executable, "-c", _DAEMON, str(flag), "serve", "--config", str(config)]
+    argv = [sys.executable, "-c", _DAEMON, str(flag), hanging, "serve", "--config", str(config)]
     windows = sys.platform == "win32"
     flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     with log.open("wb") as out:
@@ -390,15 +467,22 @@ def test_a_real_daemon_ends_while_its_probe_hangs(tmp_path: Path) -> None:
             except DaemonUnreachable:
                 pass
             time.sleep(0.1)
-        lease = client.call("POST", "/leases", {"workload": "w", "owner": "me"})["lease"]
-        flag.touch()
-        time.sleep(1.5)
-        path = f"/leases/{lease['lease_id']}"
-        assert client.call("DELETE", path, {"owner": "me"})["state"] == "stopping"
+        asked = {"workload": "w", "owner": "me"}
+        if hanging == "launch":
+            flag.touch()
+            with pytest.raises(DaemonUnreachable):
+                client.call("POST", "/leases", asked, timeout=1)
+        else:
+            lease = client.call("POST", "/leases", asked)["lease"]
+            flag.touch()
+            path = f"/leases/{lease['lease_id']}"
+            answer = client.call("DELETE", path, {"owner": "me", "wait": False})
+            assert answer["state"] == "stopping"
+            time.sleep(0.5)
         daemon.send_signal(
             getattr(signal, "CTRL_BREAK_EVENT") if windows else signal.SIGTERM  # noqa: B009
         )
-        daemon.wait(timeout=20)
+        daemon.wait(timeout=12)
         assert flag.exists()
     finally:
         daemon.kill()

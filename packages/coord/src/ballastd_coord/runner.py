@@ -337,6 +337,8 @@ class _Run:
             reason = rules.turn_reason(jobs, entry.job)
             if reason is None and self.request.memory_bytes:
                 memory = self._read() if pool is None else None
+                if pool is not None:
+                    room -= rules.unknown_to_ballastd(jobs, entry.job, host.used_below)
                 if POLICIES[queue.policy].holds_back:
                     room -= rules.promised(
                         jobs, entry.job, lambda job: self._marker(job).name in begun

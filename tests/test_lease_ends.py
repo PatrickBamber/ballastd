@@ -14,7 +14,7 @@ from click.testing import CliRunner
 from ballastd.api.runtime import DaemonRuntime, ServerSettings
 from ballastd.api.server import create_app
 from ballastd.cli import main
-from ballastd.client import BallastClient
+from ballastd.client import BallastClient, DaemonUnreachable
 from tests.asgi import AsgiClient, running
 from tests.test_api import make_config
 
@@ -143,3 +143,19 @@ def test_lease_acquire_asks_for_a_standing_lease_unless_a_timer_is_named(
     assert done.exit_code == 0, done.output
     assert json.loads(done.output)["workload_id"] == "w-1"
     assert bodies == [{"workload": "w", "owner": "me", **sent}]
+
+
+def test_lease_acquire_does_not_guess_if_the_profile_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[str] = []
+
+    def call(self: BallastClient, method: str, path: str, *_: Any, **__: Any) -> Any:
+        if method != "GET":
+            sent.append(path)
+        raise DaemonUnreachable("no answer in time")
+
+    monkeypatch.setattr(BallastClient, "call", call)
+    done = CliRunner().invoke(main, ["lease", "acquire", "w", "--owner", "me"])
+    assert done.exit_code == 3
+    assert not sent
