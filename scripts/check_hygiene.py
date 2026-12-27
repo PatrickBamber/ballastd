@@ -54,7 +54,7 @@ _PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "windows_user_path",
         re.compile(
             r"(?i)(?<!\w)(?:[a-z]:|/mnt/[a-z]|(?<!:)[\\/]{2,}[^\\/\s]+(?:[\\/]+[^\\/\s]+)+)"
-            r"[\\/]+(?:Users|Documents and Settings)[\\/]+[^\s\\/\"'<>|:*?]"
+            r"[\\/]+(?:Users|Documents and Settings)[\\/]+[^\s\\/\"'<>|:*?{}$%`]"
         ),
     ),
 )
