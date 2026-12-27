@@ -503,6 +503,8 @@ class Links:
         """Per machine, and changes apart from figures: one that hangs holds up nothing else."""
         self.answered: dict[str, float] = {}
         """When each machine last answered."""
+        self.silent: dict[str, float] = {}
+        """Since when each machine cannot be reached."""
         self.good: dict[str, str] = {}
         """The route of each machine that answered last."""
         self.seen: dict[tuple[str, str], tuple[Trouble | None, float | None]] = {}
@@ -744,7 +746,14 @@ class Links:
 
     def _forget(self, machine: str) -> None:
         """What was learned about the way to a machine."""
-        for found in (self.trouble, self.waiting, self.answered, self.good, self.offered):
+        for found in (
+            self.trouble,
+            self.waiting,
+            self.answered,
+            self.silent,
+            self.good,
+            self.offered,
+        ):
             found.pop(machine, None)
         for route in [route for route in (*self.seen, *self.probed) if route[0] == machine]:
             self.seen.pop(route, None)
@@ -788,6 +797,7 @@ class Links:
 
     def _answered(self, peer_id: str, peer: Peer, reply: _Reply) -> None:
         self.trouble[peer_id] = None
+        self.silent.pop(peer_id, None)
         self.waiting.pop(peer_id, None)
         self.answered[peer_id] = time.monotonic()
         if reply.access != peer.access:
@@ -802,16 +812,21 @@ class Links:
         if reason == "refused" and time.time() < self.waiting.get(peer_id, 0):
             reason = "waiting"
         state = self.store.read()
-        if reason == "unreachable" and self._heard_lately(state, peer_id):
+        if peer_id not in state.peers:
+            return LinkDown(reason)
+        if reason != "unreachable":
+            self.silent.pop(peer_id, None)
+        elif self._heard_since(state, peer_id, self.silent.setdefault(peer_id, time.time())):
             reason = "one_way"
-        if peer_id in state.peers:
-            self.trouble[peer_id] = reason
+        self.trouble[peer_id] = reason
         return LinkDown(reason)
 
-    def _heard_lately(self, state: State, machine: str) -> bool:
-        since = time.time() - _HEARD_LATELY_S
+    def _heard_since(self, state: State, machine: str, silent: float) -> bool:
+        """Did it ask for something lately, and after it could not be reached any more? Before
+        that proves nothing: it may have been switched off since."""
+        since = max(silent, time.time() - _HEARD_LATELY_S)
         return any(
-            grant.machine == machine and self.heard.get(key, 0) >= since
+            grant.machine == machine and self.heard.get(key, 0) > since
             for key, grant in state.grants.items()
         )
 
@@ -825,7 +840,7 @@ class Links:
         context.load_cert_chain(self.store.key(peer.identity))
         waiting = self.slots[peer_id, scope] if scope == "read" else nullcontext()
         async with asyncio.timeout(limit), waiting:
-            streams = await self._connect(peer_id, peer.addresses(), context)
+            streams = await self._connect(peer_id, peer.ways(), context)
             reply, _ = await _talk(*streams, request)
         return reply
 
@@ -861,7 +876,7 @@ class Links:
 
     def routes(self, machine: str, peer: Peer) -> list[dict[str, Any]]:
         found = []
-        for address in peer.addresses():
+        for address in peer.ways():
             key = _at(address)
             seen = self.seen.get((machine, key))
             if seen is None:
@@ -881,7 +896,7 @@ class Links:
             return
         now = time.monotonic()
         for machine, peer in self.store.read().peers.items():
-            addresses = peer.addresses()
+            addresses = peer.ways()
             for address in addresses if len(addresses) > 1 else []:
                 route = machine, _at(address)
                 due = now - self.probed.get(route, -_PROBE_S) >= _PROBE_S
@@ -1103,7 +1118,7 @@ class Links:
             try:
                 content = _Introduce(
                     certificate=about.certificate,
-                    addresses=about.addresses(),
+                    addresses=about.ways(),
                     name=about.name if about.name.isprintable() else "",
                     code=code,
                 )
@@ -1203,7 +1218,10 @@ class Links:
                 if peer is None or offer.renew or not self._usable_key(peer.identity):
                     made, _ = self.store.generate(self.name)
                 if peer is None:
-                    first = offer.addresses[0]
+                    first = next(
+                        (a for a in offer.addresses if classify(a.host) != "loopback"),
+                        offer.addresses[0],
+                    )
                     peer = state.peers[machine] = Peer(
                         host=first.host,
                         port=first.port,

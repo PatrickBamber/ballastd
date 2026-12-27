@@ -94,9 +94,10 @@ function workloadSegments(pool, workload) {
   return { used, segments: parts?.length ? parts : [all] };
 }
 
-function swappedDebt(pool, status) {
+function swappedDebt(pool, status, { loading }) {
   if (pool.kind === "vram") return 0;
   return status.workloads
+    .filter((each) => loading || !isStarting(each.state))
     .filter((each) => Object.keys(each.charges).every((domain) => pool.domains.includes(domain)))
     .reduce(
       (sum, each) => sum + Math.min(each.outstanding_bytes ?? 0, each.memory?.swapped_bytes ?? 0),
@@ -215,7 +216,7 @@ export function breakdown(pool, status, profiles) {
     free -= part;
     return { key, tone: key, label, about, bytes: part, full };
   };
-  const swapped = swappedDebt(pool, status);
+  const swapped = swappedDebt(pool, status, { loading: false });
   const names = starting.map((each) => each.spec_name).join(", ") || "A workload";
   const promised = Math.max(0, promisedNet);
   const arriving = Math.min(promised, pool.settling_bytes ?? 0);
@@ -284,7 +285,7 @@ export function breakdown(pool, status, profiles) {
     calm,
     promised: promised - arriving,
     arriving,
-    swapped,
+    swapped: swappedDebt(pool, status, { loading: true }),
     held,
     floor: pool.floor_bytes,
     room: pool.admissible_bytes,

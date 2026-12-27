@@ -505,7 +505,8 @@ configuration, pass `ballast link --directory DIR ...`.
 | Shown | Meaning | What to do |
 | --- | --- | --- |
 | Not running | Something answered at the address, but ballastd did not | On that machine: the tray's **Start**, or `ballast service start` |
-| Can't be reached | Nothing answered | Check that it is on, on the same network or VPN, and that its firewall lets the link port in. If its address changed, share back again from there, or pair again |
+| Can't be reached | Nothing answered | Check that it is on, on the same network or VPN, and that its firewall and the access rules of the VPN let the link port in. If its address changed, share back again from there, or pair again |
+| Blocked from here | Nothing answered, although that machine asked this one for something in the last five minutes, after it could not be reached any more | Something probably blocks connections that start here: look at its firewall and the access rules of the VPN, such as the access controls of Tailscale. Its address may also have changed |
 | Too slow | It did not answer in time | It may be busy or on a poor connection. The page keeps trying |
 | Access revoked | That machine no longer lets this dashboard in | Its approval was revoked or expired. Pair again |
 | Identity changed | Another ballastd answers at that address | It was set up again, or the address belongs to another machine. Pair again only if you know why |

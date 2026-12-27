@@ -18,8 +18,8 @@ const TROUBLE = {
   }),
   one_way: (name, address) => ({
     state: "Blocked from here",
-    title: `${name} reaches this machine, but this machine can't reach it${address ? ` at ${address}` : ""}`,
-    todo: `${name} is on. Something blocks connections that start here: look at its firewall and at the access rules of the VPN (Tailscale calls them access controls). Its address may also have changed.`,
+    title: `${name} asks this machine for figures, but can't be reached from here${address ? ` at ${address}` : ""}`,
+    todo: `It did so in the last minutes, so something probably blocks connections that start here: look at its firewall and at the access rules of the VPN (Tailscale calls them access controls). Its address may also have changed.`,
   }),
   slow: (name) => ({
     state: "Too slow",

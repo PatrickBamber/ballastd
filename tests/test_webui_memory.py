@@ -270,6 +270,28 @@ def test_promised_memory_that_is_in_swap_is_named(tmp_path: Path) -> None:
     assert "in swap)" not in text(keyed(found, "banner", "pools")[0])
 
 
+def test_the_promised_part_names_only_the_swap_of_running_workloads(tmp_path: Path) -> None:
+    def swapping(state: str, name: str, swapped: int) -> dict[str, Any]:
+        found = model(state, outstanding_bytes=5 * GIB, workload_id=name)
+        found["memory"]["swapped_bytes"] = swapped * GIB
+        return found
+
+    part = ["emit", ["pools", "data-seg", "unified/free/promised", "pointerover"]]
+    said = []
+    for running in (0, 1):
+        workloads = [swapping("starting", "qwen-1", 3), swapping("running", "qwen-2", running)]
+        found = show(
+            tmp_path,
+            profiles=[profile("qwen", charges=CHARGES)],
+            pool=measured() | {"settling_bytes": 5 * GIB},
+            status={"workloads": workloads},
+            steps=[part],
+        )["seen"][-1]
+        said.append(text(keyed(found, "explain", "pools")[0]))
+    assert "in swap" not in said[0]
+    assert "1.00 GiB of it is in swap" in said[1]
+
+
 def test_an_incomplete_reading_is_said(tmp_path: Path) -> None:
     found = page(tmp_path, status={"measurement_problem": "no answer from the driver"})
     assert "no answer from the driver" in text(found["areas"]["alerts"])

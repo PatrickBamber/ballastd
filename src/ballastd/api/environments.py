@@ -26,8 +26,10 @@ _RECENT_S = 300.0
 
 _WHY: dict[Trouble, str] = {
     "not_running": "ballastd is not running on that machine",
-    "unreachable": "That machine cannot be reached. It may be off or on another network",
-    "one_way": "That machine reaches this one, but this one cannot reach it. A firewall or an "
+    "unreachable": "That machine cannot be reached. It may be off or on another network, or a "
+    "firewall or an access rule of the VPN blocks connections from here",
+    "one_way": "That machine asked this one for something in the last minutes, but cannot be "
+    "reached from here. A firewall or an "
     "access rule of the VPN may block connections from here",
     "slow": "That machine did not answer in time",
     "refused": "That machine no longer accepts this dashboard. Pair it again",
