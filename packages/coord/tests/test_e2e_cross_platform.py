@@ -36,6 +36,13 @@ from pathlib import Path
 mode = sys.argv[1]
 out_path = Path(sys.argv[2])
 
+
+def publish(path, text):
+    draft = path.with_name(path.name + ".draft")
+    draft.write_text(text, encoding="utf-8")
+    os.replace(draft, path)
+
+
 if mode == "grandchild":
     time.sleep(600)
 elif mode == "child":
@@ -45,7 +52,7 @@ elif mode == "child":
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    (out_path.parent / "gc.pid").write_text(str(gc.pid), encoding="ascii")
+    publish(out_path.parent / "gc.pid", str(gc.pid))
     time.sleep(600)
 else:
     script = sys.argv[3]
@@ -60,9 +67,9 @@ else:
     while not gc_file.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     gc_pid = int(gc_file.read_text(encoding="ascii").strip())
-    out_path.write_text(
+    publish(
+        out_path,
         json.dumps({"root": os.getpid(), "child": child.pid, "grandchild": gc_pid}),
-        encoding="utf-8",
     )
     time.sleep(600)
 """
