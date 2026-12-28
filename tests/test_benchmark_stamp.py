@@ -107,6 +107,60 @@ def test_reworded_prose_passes_and_a_changed_number_fails(
     assert entry(tmp_path, "README.md", "Speed")["figures"] in out
 
 
+def figures(text: str) -> str:
+    return stamp.digest(stamp.parse_lines(text))
+
+
+def test_a_sign_is_part_of_the_figure() -> None:
+    texts = [f"Throughput rose {sign}5% in the benchmark." for sign in ("", "+", "-", "\u2212")]
+    assert len({figures(text) for text in texts}) == 4
+    assert figures(texts[0]) == "ef2d127de37b942b"
+
+
+@pytest.mark.parametrize("sign", ["-", "\u2212"])
+def test_a_waiver_fails_after_a_sign_is_reversed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], sign: str
+) -> None:
+    claim = "## Speed\n\nThroughput rose +5% in the benchmark.\n"
+    write(tmp_path, "README.md", claim)
+    sidecar(tmp_path, entry(tmp_path, "README.md", "Speed"))
+    assert run(tmp_path, capsys)[0] == 0
+    write(tmp_path, "README.md", claim.replace("+", sign))
+    code, out = run(tmp_path, capsys)
+    assert code == 1
+    assert "[changed_figures]" in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["{}5%", "- {}5%", "({}5%)", "|{}5%|", "**{}5%**", "_{}5%_", "`{}5%`", "+1%/{}5%", "{}1,234.5"],
+)
+def test_where_a_sign_counts(text: str) -> None:
+    assert len({figures(text.format(sign)) for sign in ("", "+", "-", "\u2212")}) == 4
+
+
+@pytest.mark.parametrize(
+    ("text", "plain"),
+    [
+        ("- 5 ms", "5 ms"),
+        ("+ 5 ms", "5 ms"),
+        ("- **5 ms**", "5 ms"),
+        ("5-6 ms", "5 to 6 ms"),
+        ("5\u22126 ms", "5 to 6 ms"),
+        ("5 - 6 ms", "5 to 6 ms"),
+        ("5%-6%", "5% to 6%"),
+        ("5ms-6ms", "5 to 6 ms"),
+        ("2\u00d7-3\u00d7", "2 to 3"),
+        ("**5**-**6**", "5 to 6"),
+        ("`5`-6", "5 to 6"),
+        ("qwen-4", "qwen 4"),
+        ("2026-12-24", "2026 12 24"),
+    ],
+)
+def test_what_is_no_sign(text: str, plain: str) -> None:
+    assert figures(text) == figures(plain)
+
+
 def test_a_new_row_and_a_new_report_fail(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

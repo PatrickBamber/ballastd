@@ -20,7 +20,9 @@ A unit is stamped if its text has 7 to 40 lowercase hex digits with a letter and
 that name a commit. Without full history (a shallow clone, or no git) only the syntax is
 checked. Otherwise ``scripts/benchmark_stamps.json`` needs an entry with a commit and its
 evidence, or with a waiver. ``figures`` of an entry is a digest of all numbers of the unit
-outside fenced code: prose may be reworded, a changed number needs a new review.
+outside fenced code: prose may be reworded, a changed number needs a new review. A plus,
+hyphen or U+2212 directly before a number is part of it, but not one that follows a word,
+another number or a unit, as in a range.
 
 Exits 0 if clean, 1 if there is a finding, 2 on an error.
 """
@@ -52,7 +54,10 @@ HEADING = re.compile(r"^ {0,3}#{1,6}\s+(.*?)\s*#*\s*$")
 ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
 PIPE = re.compile(r"(?<!\\)\|")
 RULE = re.compile(r":?-+:?")
-NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)*")
+NUMBER = re.compile(
+    "(?:(?<![\\w%)\\]}.*`+\u2212\u00d7-])[*_`]*(?P<sign>[+\u2212-]))?"
+    r"(?P<value>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)*)"
+)
 FIGURE = re.compile(
     "\\d\\s?(?:%|\u00d7|x(?![\\w-])|(?:ns|ms|\u00b5s|\u03bcs|s|h|seconds?|minutes?|hours?|times|[KMG]i?B|"
     "tok(?:ens)?(?:/s| per second)?|(?:req|requests|ops|jobs)(?:/s|/min| per second| per minute)|"
@@ -127,10 +132,10 @@ def parse_lines(text: str) -> list[Line]:
 
 def digest(lines: Sequence[Line]) -> str:
     numbers = [
-        found.replace(",", "")
+        (found["sign"] or "") + found["value"].replace(",", "")
         for line in lines
         if not line.fenced
-        for found in NUMBER.findall(line.text)
+        for found in NUMBER.finditer(line.text)
     ]
     return hashlib.sha256("\n".join(numbers).encode()).hexdigest()[:16]
 
