@@ -29,6 +29,7 @@ from ballastd.store.migrations import (
     snapshot_schema,
 )
 from ballastd.store.schema import APPLICATION_ID, reference_schema
+from ballastd.store.sqlite import ScopeBreach
 from tests.helpers import BOOT_ID
 
 S = WorkloadState
@@ -291,7 +292,7 @@ def test_to_v8_keeps_workloads_and_forgets_the_cache_figures(tmp_path: Path, ver
     conn.close()
     report = migrate(path)
     assert (report.from_version, report.to_version) == (version, SCHEMA_VERSION)
-    assert report.applied[-1] == "launch configuration of the KV cache figures"
+    assert report.applied[-2] == "launch configuration of the KV cache figures"
     with StateStore.open(path) as store:
         run = store.get_workload("run")
         assert run is not None
@@ -303,3 +304,44 @@ def test_to_v8_keeps_workloads_and_forgets_the_cache_figures(tmp_path: Path, ver
     with contextlib.closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM cache_use").fetchone() == (0,)
         assert conn.execute("SELECT COUNT(*) FROM workload_launches").fetchone() == (0,)
+
+
+def test_to_v9_adds_an_empty_table_and_keeps_the_rest(tmp_path: Path) -> None:
+    path = tmp_path / DB_FILENAME
+    digest = "a" * 64
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("BEGIN")
+    for stmt in SCHEMA_SNAPSHOTS[8]:
+        conn.execute(stmt)
+    conn.execute("INSERT INTO workloads VALUES ('run', 'llama', 'agent', 'running', 1, 5)")
+    conn.execute(_C, ("run", "host", GIB))
+    lease = ("l", "run", "agent", 3, None, None, BOOT_ID, 42, 7, "/a.scope", 3, 3, 0)
+    conn.execute("INSERT INTO leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", lease)
+    conn.execute("INSERT INTO cache_use VALUES ('llama', ?, 1024, 512, 100, 7, 3)", (digest,))
+    conn.execute("INSERT INTO workload_launches VALUES ('run', ?)", (digest,))
+    conn.execute("PRAGMA user_version = 8")
+    conn.execute("COMMIT")
+    conn.close()
+    report = migrate(path)
+    assert (report.from_version, report.to_version) == (8, 9)
+    assert report.applied == ("scopes that a process escaped from",)
+    with StateStore.open(path) as store:
+        run = store.get_workload("run")
+        assert run is not None
+        assert run.launch is not None
+        assert run.launch.digest == digest
+        assert store.cache_use("llama", run.launch) is not None
+        assert store.list_breaches() == ()
+        breach = ScopeBreach(workload_id="run", boot_id=BOOT_ID, scope="/a.scope")
+        store.record_breach(breach)
+        store.record_breach(breach)
+    assert not migrate(path).migrated
+    with StateStore.open(path) as store:
+        assert store.get_breach("run") == breach
+        store.transition_workload("run", S.STOPPING, now_ns=6)
+        store.finish_workload("run", S.STOPPED, now_ns=7)
+        assert store.list_breaches() == ()
+        with pytest.raises(StateStoreConflict):
+            store.record_breach(breach)

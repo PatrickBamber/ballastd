@@ -453,11 +453,11 @@ def breached(driver: WindowsProcessDriver, process: ProcessIdentity) -> None:
     for _ in range(2):
         assert not driver.is_drained(process)
         assert driver.jobs.scope_state(process.cgroup_path) is ScopeState.POPULATED
-        with pytest.raises(DriverError, match="running until ballastd is restarted"):
+        with pytest.raises(DriverError, match="running until an operator acknowledges it"):
             driver.kill(process)
-        with pytest.raises(DriverError, match="running until ballastd is restarted"):
+        with pytest.raises(DriverError, match="running until an operator acknowledges it"):
             driver.finalize(process)
-        with pytest.raises(DriverError, match="running until ballastd is restarted"):
+        with pytest.raises(DriverError, match="running until an operator acknowledges it"):
             driver.reclaim_scope(workload)
 
 

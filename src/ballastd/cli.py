@@ -831,10 +831,10 @@ def _attribution_text(r: dict[str, Any]) -> str:
     return f"{kind}={where} {state}"
 
 
-def _open_state(path: Path) -> StateStore:
-    """Open a local store read-only; imported on use to keep the client commands light."""
+def _open_state(path: Path, *, read_only: bool = True) -> StateStore:
+    """Open a local store; imported on use to keep the client commands light."""
     store: StateStore = importlib.import_module("ballastd.store").StateStore.open(
-        path, read_only=True
+        path, read_only=read_only
     )
     return store
 
@@ -4064,6 +4064,39 @@ def config_check(path: Path, as_json: bool) -> None:
 @main.group()
 def state() -> None:
     """State store commands."""
+
+
+@state.command("breaches")
+@click.argument("path", type=click.Path(path_type=Path))
+@click.option(
+    "--acknowledge",
+    metavar="WORKLOAD_ID",
+    help="Nothing of this workload runs any more: let the next start release its memory.",
+)
+@json_option
+def state_breaches(path: Path, acknowledge: str | None, as_json: bool) -> None:
+    """Workloads that a process escaped from on Windows, whose memory therefore stays held.
+
+    End what is left of the workload yourself and stop ballastd before you use --acknowledge,
+    then start it again. A restart of Windows ends them all and needs no acknowledgement.
+    """
+    _require_daemon_host("reading a local state store", as_json=as_json)
+    try:
+        if acknowledge is None:
+            with _open_state(path) as store:
+                found = store.list_breaches()
+        else:
+            lock = importlib.import_module("ballastd.store.lock").StateDirLock
+            with lock.acquire(path.parent), _open_state(path, read_only=False) as store:
+                found = (store.acknowledge_breach(acknowledge),)
+    except StateStoreError as exc:
+        _fail(EXIT_INVALID, exc.code, str(exc), as_json=as_json)
+    what = "acknowledged" if acknowledge is not None else "breached"
+    _emit(
+        as_json,
+        {"ok": True, what: [each.model_dump(mode="json") for each in found]},
+        lambda: "\n".join(f"{what}: {b.workload_id} ({b.scope})" for b in found) or "no breaches",
+    )
 
 
 @state.command("check")

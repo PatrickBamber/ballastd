@@ -102,6 +102,10 @@ commit space (RAM + page files), read via `K32GetPerformanceInfo`. When `commit_
 commit_available - all_workload_debt - all_reservation_debt >= commit_floor_bytes + total_charge
 ```
 
+While `commit_guard` is `true` on Windows and the limit could not be read, every gate and plan
+refuses a non-zero charge with the reason `commit unobserved`. The request waits for a reading,
+as for a memory pool that was not observed, and nothing is evicted for it.
+
 On Linux and macOS, the probe reports no commit limit (`None`), so the two
 `commit_*` settings are stored and validated but have no effect.
 
