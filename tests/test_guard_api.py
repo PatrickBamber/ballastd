@@ -7,7 +7,7 @@ import json
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -830,6 +830,102 @@ def test_a_later_process_with_the_pid_of_an_ended_member_is_not_taken_for_it(
     assert host.alive(child)
     assert {call.key for call in host.calls} == {later}
     assert member not in engine._ancestry.spared
+    engine.close()
+
+
+def _reusing(
+    host: SyntheticGuardHost, member: ProcessKey, left: tuple[int, ...], name: str, memory: int
+) -> tuple[Callable[[str], tuple[int, ...]], list[ProcessKey]]:
+    """A scope whose ``member`` ends, and whose PID a later process gets, after the scope named
+    it and before its start time is read. ``left`` stays in the scope."""
+    later: list[ProcessKey] = []
+
+    def scopes(_: str) -> tuple[int, ...]:
+        if later:
+            return left
+        host.exit(member)
+        following, host._next_pid = host._next_pid, member.pid
+        later.append(host.spawn(name, memory=memory))
+        host._next_pid = following
+        assert later[0].pid == member.pid
+        assert later[0] != member
+        return (member.pid, *left)
+
+    return scopes, later
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("deep", [False, True])
+@pytest.mark.parametrize("watched", [False, True])
+@pytest.mark.parametrize("omitted", [False, True])
+def test_what_a_member_left_is_never_touched_if_its_pid_was_reused_before_it_was_identified(
+    tmp_path: Path, omitted: bool, watched: bool, deep: bool, scoped: bool
+) -> None:
+    """``scoped``: what it left is in the scope too. ``watched``: all were known to be nobody's
+    before the scope was declared. ``omitted``: the list of that look misses the member."""
+    host = pressed()
+    member = host.spawn("python", memory=GIB)
+    above = host.spawn("python", parent=member, memory=GIB) if deep else member
+    child = host.spawn("pytest", parent=above, memory=GIB)
+    left = (child.pid,) if scoped else ()
+    reusing, later = _reusing(host, member, left, "python", GIB)
+    held = not watched
+    _, engine = _scoped(tmp_path, host, lambda path: reusing(path) if held else ())
+    if watched:
+        run(engine, host, 4)
+    held = True
+    host.set_memory(child, 46 * GIB)
+    with _missing(host, member) if omitted else nullcontext():
+        run(engine, host, 2)
+    assert later
+    late = host.spawn("pytest", parent=child, memory=GIB)
+    run(engine, host, 16)
+    host.exit(later[0])
+    run(engine, host, 16)
+    assert not {call.key for call in host.calls} & {child, late, above}
+    assert host.alive(child)
+    assert host.alive(late)
+    assert not engine._unmatched
+    assert member not in engine._ancestry.spared
+    engine.close()
+
+
+@pytest.mark.parametrize("below", [False, True])
+def test_a_process_that_reused_the_pid_of_a_member_before_it_was_identified_is_not_spared(
+    tmp_path: Path, below: bool
+) -> None:
+    """``below``: the heavy one is a later child of it. A list that is read again before the
+    next look at the scopes has them already."""
+    host = pressed()
+    member = host.spawn("python", memory=GIB)
+    child = host.spawn("pytest", parent=member, memory=GIB)
+    memory = GIB if below else 46 * GIB
+    scopes, later = _reusing(host, member, (), "python" if below else "pytest", memory)
+    _, engine = _scoped(tmp_path, host, scopes)
+    run(engine, host, 2)
+    heavy_one = host.spawn("pytest", parent=later[0], memory=46 * GIB) if below else later[0]
+    assert engine._look_again(host.host)
+    assert heavy_one.pid in engine._ancestry.untouchable
+    run(engine, host, 16)
+    assert not host.alive(heavy_one)
+    assert host.alive(child)
+    assert {call.key for call in host.calls} == {heavy_one}
+    assert not {later[0], heavy_one} & engine._ancestry.spared
+    engine.close()
+
+
+def test_a_member_with_the_pid_of_a_process_that_the_list_still_had_is_protected(
+    tmp_path: Path,
+) -> None:
+    """It is in the scope itself, and stays there: only the look that found it leaves it out."""
+    host = pressed()
+    before = host.spawn("python", memory=GIB)
+    reusing, later = _reusing(host, before, (), "pytest", 46 * GIB)
+    _, engine = _scoped(tmp_path, host, lambda path: reusing(path) or (later[0].pid,))
+    run(engine, host, 16)
+    assert not host.calls
+    assert host.alive(later[0])
+    assert later[0] in engine._ancestry.spared
     engine.close()
 
 

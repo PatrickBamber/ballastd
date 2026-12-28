@@ -85,7 +85,8 @@ and opens no port. The wrapper counts other wrappers through private slot files.
   hidden too, all of them are left alone.
 - A member of a declared scope can end, or be hidden, between the listing of the scope and the
   look at its start time. The process that the list of just before has under that PID counts as
-  declared, with all below it. A later process with the same PID does not.
+  declared, with all below it. A later process with the same PID does not, also if it had the
+  PID already when the start time was read. If it is a member itself, the next look finds it.
 - macOS has no handle that stays with one process, so a tiny window remains between the check
   and the signal.
 - Not verified on real macOS or Windows hardware beyond CI.

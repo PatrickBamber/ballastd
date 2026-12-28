@@ -119,6 +119,25 @@ def _level_name(state: PressureState) -> LevelName:
     return names[state.level]
 
 
+def _later(rows: Collection[ProcessRow], declared: Collection[ProcessKey]) -> frozenset[ProcessKey]:
+    """Those of ``declared`` that have the PID of an earlier process of ``rows``, which were
+    read before: one that is listed itself, or that a listed process names as its parent
+    though it is older than the declared one."""
+    listed = {row.key.pid: row.key for row in rows}
+    children: dict[int, list[ProcessKey]] = {}
+    for row in rows:
+        if row.parent not in listed:
+            children.setdefault(row.parent, []).append(row.key)
+
+    def follows(key: ProcessKey) -> bool:
+        before = listed.get(key.pid)
+        if before is not None:
+            return not key.may_precede(before)
+        return any(not key.may_precede(child) for child in children.get(key.pid, ()))
+
+    return frozenset(key for key in declared if follows(key))
+
+
 def _no_launches() -> Mapping[ProcessKey, str]:
     return {}
 
@@ -132,7 +151,8 @@ class GuardEngine:
     """What the last look at the declared workloads found, with the listed processes that have
     a PID of :attr:`_unmatched`."""
     _unmatched: tuple[int, ...] = ()
-    """PIDs that it found and that the system did not know."""
+    """PIDs that it found and that the system did not know, or knew as a process later than
+    the one that the list of just before had."""
     _found: tuple[holds.Hold, ...] = ()
     """What the run before left paused or lowered when its journal was read, until that is
     this run's. That one may be about to do what it recorded, see :meth:`_released`."""
@@ -808,7 +828,14 @@ class GuardEngine:
     ) -> None:
         """``rows`` were read before ``unmatched`` was found. So a listed process with such a
         PID is the member itself, or had ended by then: it is declared under the start time
-        that the list has. A later process with that PID has another one."""
+        that the list has. A later process with that PID has another one.
+
+        If a declared process is such a later one, the member may have ended before its start
+        time was read. Then its PID counts as unmatched, and the later one is not declared: if
+        it is a member, the next look finds it in the list."""
+        later = _later(rows, declared)
+        declared = tuple(key for key in declared if key not in later)
+        unmatched = tuple(sorted({*unmatched, *(key.pid for key in later)}))
         alive = {row.key for row in rows}
         gone = [key for key in self._holds if key not in alive and self._ended_for_sure(host, key)]
         members = {row.key for row in rows if row.key.pid in unmatched}
