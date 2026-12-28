@@ -105,14 +105,28 @@ def _highest(found: tuple[Signal, ...]) -> Level:
     return max((each.level for each in found), default=Level.NORMAL)
 
 
+def _begins_anew(state: PressureState, settings: GuardSettings, now_ns: int) -> bool:
+    """Whether too much time without a reading lies before the one at ``now_ns``.
+
+    With a long ``interval_s`` the usual time between two readings is no gap, but one failed
+    reading between them always makes one."""
+    if not state.known or state.read_at_ns is None:
+        return True
+    return now_ns - state.read_at_ns > max(STALE_S, 1.5 * settings.interval_s) * _NS
+
+
 def advance(
     state: PressureState, reading: HostReading | None, settings: GuardSettings, now_ns: int
 ) -> PressureState:
-    """The state after one look at the host; ``reading`` is ``None`` if that failed."""
+    """The state after one look at the host; ``reading`` is ``None`` if that failed.
+
+    After too long without a reading a level begins anew: nobody can tell that it lasted."""
     if reading is None:
         last = state.read_at_ns
         known = state.known and last is not None and now_ns - last <= STALE_S * _NS
         return replace(state, better_since_ns=None, known=known)
+    if _begins_anew(state, settings, now_ns):
+        state = PressureState()
     found = signals(reading, settings)
     asked = _highest(found)
     seen = replace(state, read_at_ns=now_ns, known=True, signals=found)
