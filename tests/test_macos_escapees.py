@@ -162,6 +162,8 @@ def records(tmp_path: Path) -> list[str]:
 
 
 ESCAPEES = f"{LEADER}-{START}.escapees"
+MEMBERS = f"{LEADER}-{START}.members"
+OTHER_BOOT = "6f1c2c1e-0000-4000-8000-0000000000ff"
 
 
 def test_a_child_that_left_the_group_keeps_the_scope_populated(tmp_path: Path, host: Host) -> None:
@@ -201,6 +203,107 @@ def test_a_member_seen_in_the_group_is_followed_out_of_it(tmp_path: Path, host: 
     driver.kill(process)
     assert ("process", CHILD, SIGKILL) in host.signals
     assert driver.is_drained(process)
+
+
+def restart(tmp_path: Path, host: Host) -> Launched:
+    return Launched(tmp_path / "launches", host, host.probe())
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_a_member_seen_in_the_group_is_followed_over_a_restart(
+    tmp_path: Path, host: Host, failed: bool
+) -> None:
+    """Seen inside by one daemon; it left and lost its parent before the next one looked."""
+    driver, process = launched(tmp_path, host)
+    if failed:
+        host.processes[CHILD].pgid = LEADER
+        host.broken = f"4500 {LEADER} {LEADER} S bad"
+        with pytest.raises(ProbeError):
+            driver.probe.look(SCOPE)
+        host.broken = None
+        host.processes[CHILD].pgid = CHILD
+        host.end(LEADER)
+    else:
+        seen_inside_then_left(host, driver.probe)
+    later = restart(tmp_path, host)
+    assert later.probe.group_of_pid(CHILD) == SCOPE
+    targets = {"r": PidTarget(pid=CHILD, start_time_ticks=START)}
+    assert later.probe.read_trees(targets, (SCOPE,)) == {}
+    assert not later.is_drained(process)
+    assert later.probe.escapees(SCOPE) == {(CHILD, START)}
+    assert records(tmp_path) == [ESCAPEES, "job.json"]
+    assert not restart(tmp_path, host).is_drained(process)
+    host.processes[CHILD].stubborn = False
+    last = restart(tmp_path, host)
+    assert not last.reclaim_scope("job"), "it signals, and the next call finds nothing left"
+    assert last.reclaim_scope("job")
+    assert ("process", CHILD, SIGKILL) in host.signals
+    assert records(tmp_path) == []
+
+
+def test_a_member_seen_before_a_restart_does_not_prove_the_group(
+    tmp_path: Path, host: Host
+) -> None:
+    """As before, a group without its leader is unproven to a new daemon, and not signalled."""
+    driver, process = launched(tmp_path, host)
+    host.processes[CHILD].pgid = LEADER
+    host.spawn(GRANDCHILD, LEADER, LEADER)
+    driver.probe.look(SCOPE)
+    host.end(LEADER)
+    host.processes[GRANDCHILD].pgid = GRANDCHILD
+    later = restart(tmp_path, host)
+    for _ in range(2):
+        with pytest.raises(GroupUnproven):
+            later.probe.look(SCOPE)
+    assert later.probe.escapees(SCOPE) == {(GRANDCHILD, START)}
+    with pytest.raises(DriverError):
+        later.kill(process)
+    assert host.signals == [("process", GRANDCHILD, SIGKILL)]
+    assert MEMBERS in records(tmp_path)
+    host.processes[CHILD].pgid = CHILD
+    assert not later.is_drained(process)
+    host.end(CHILD)
+    assert later.is_drained(process)
+
+
+def test_a_member_seen_before_a_restart_is_no_proof_of_a_later_group(
+    tmp_path: Path, host: Host
+) -> None:
+    driver, process = launched(tmp_path, host)
+    host.processes[CHILD].pgid = LEADER
+    driver.probe.look(SCOPE)
+    host.end(CHILD)
+    host.end(LEADER)
+    host.spawn(LEADER, 1, LEADER, started=LATER)
+    host.spawn(CHILD, LEADER, LEADER, started=LATER)
+    later = restart(tmp_path, host)
+    assert later.is_drained(process)
+    later.kill(process)
+    assert host.signals == []
+    later.finalize(process)
+    assert records(tmp_path) == []
+
+
+def test_a_member_is_stored_even_if_the_record_of_escapees_is_not(
+    tmp_path: Path, host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, process = launched(tmp_path, host)
+    host.spawn(GRANDCHILD, LEADER, LEADER)
+    replace = Path.replace
+
+    def fail(self: Path, target: Path) -> Path:
+        if target.name == ESCAPEES:
+            raise OSError("disk full")
+        return replace(self, target)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(Path, "replace", fail)
+        with pytest.raises(ProbeError, match="cannot store"):
+            driver.probe.look(SCOPE)
+    host.end(CHILD)
+    host.processes[GRANDCHILD].pgid = GRANDCHILD
+    host.end(LEADER)
+    assert not restart(tmp_path, host).is_drained(process)
 
 
 def test_a_member_that_left_belongs_to_the_workload_before_the_next_look(
@@ -299,9 +402,10 @@ def test_what_an_escapee_starts_later_is_followed(tmp_path: Path, host: Host) ->
 def test_only_pids_and_start_times_are_stored(tmp_path: Path, host: Host) -> None:
     driver, process = launched(tmp_path, host)
     driver.is_drained(process)
-    assert records(tmp_path) == [ESCAPEES, "job.json"]
-    stored = json.loads((tmp_path / "launches" / ESCAPEES).read_text())
-    assert stored == {"boot_id": MAC_BOOT.lower(), "escapees": [[CHILD, START]]}
+    assert records(tmp_path) == [ESCAPEES, MEMBERS, "job.json"]
+    for name, key, pid in ((ESCAPEES, "escapees", CHILD), (MEMBERS, "members", LEADER)):
+        stored = json.loads((tmp_path / "launches" / name).read_text())
+        assert stored == {"boot_id": MAC_BOOT.lower(), key: [[pid, START]]}
 
 
 def test_a_reused_pid_neither_holds_the_scope_nor_is_signalled(tmp_path: Path, host: Host) -> None:
@@ -376,13 +480,14 @@ def test_the_record_survives_a_restart(tmp_path: Path, host: Host) -> None:
     assert records(tmp_path) == []
 
 
-@pytest.mark.parametrize("damage", ["{", "[]", '{"boot_id": 1, "escapees": []}'])
-def test_a_damaged_record_is_unknown(tmp_path: Path, host: Host, damage: str) -> None:
+@pytest.mark.parametrize("name", [ESCAPEES, MEMBERS])
+@pytest.mark.parametrize("damage", ["{", "[]", '{"boot_id": 1, "escapees": [], "members": []}'])
+def test_a_damaged_record_is_unknown(tmp_path: Path, host: Host, damage: str, name: str) -> None:
     driver, process = launched(tmp_path, host)
     driver.is_drained(process)
     host.end(LEADER)
     host.end(CHILD)
-    (tmp_path / "launches" / ESCAPEES).write_text(damage)
+    (tmp_path / "launches" / name).write_text(damage)
     restarted = Launched(tmp_path / "launches", host, host.probe())
     with pytest.raises(DriverError):
         restarted.is_drained(process)
@@ -394,10 +499,13 @@ def test_the_record_of_another_boot_is_void_and_dropped(tmp_path: Path, host: Ho
     driver, process = launched(tmp_path, host)
     driver.is_drained(process)
     host.end(LEADER)
-    old = {"boot_id": "6f1c2c1e-0000-4000-8000-0000000000ff", "escapees": [[CHILD, START]]}
-    for name in (ESCAPEES, "77-5.escapees"):
+    for name in (ESCAPEES, "77-5.escapees", MEMBERS, "77-5.members"):
+        old = {"boot_id": OTHER_BOOT, name.rpartition(".")[2]: [[CHILD, START]]}
         (tmp_path / "launches" / name).write_text(json.dumps(old))
+    host.spawn(77, 1, 77)
+    host.spawn(78, 77, 78)
     restarted = Launched(tmp_path / "launches", host, host.probe())
+    assert restarted.probe.group_of_pid(78) == group_scope(78, START)
     assert restarted.is_drained(process)
     restarted.finalize(process)
     assert records(tmp_path) == []
