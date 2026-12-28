@@ -94,6 +94,9 @@ and opens no port. The wrapper counts other wrappers through private slot files.
   up again, and what got the ID in between gets its priority back. Two things cannot be undone:
   a niceness, which an ordinary user cannot lower again, and a priority given back to a later
   process that was itself low and got the ID in the moment of the call.
+- The main thread of a Linux process can end before the others, and the process then looks like a
+  zombie. It counts as alive while any thread of it lives. If that cannot be told, its record
+  stays and a problem is reported.
 - Not verified on real macOS or Windows hardware beyond CI.
 
 ## Follow-ups

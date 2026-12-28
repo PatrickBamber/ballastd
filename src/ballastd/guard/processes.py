@@ -43,6 +43,7 @@ __all__ = [
     "MacosProcessTable",
     "WindowsProcessTable",
     "for_this_system",
+    "linux_alive",
     "linux_stat",
     "linux_status",
     "scope_reader",
@@ -52,6 +53,8 @@ __all__ = [
 _PS: Final = "/bin/ps"
 _PS_COLUMNS: Final = ("pid", "ppid", "uid", "ruid", "stat", "rss", "lstart", "command")
 _ENDED: Final = ("Z", "X", "x")
+_LOOKS: Final = 8
+"""How often the threads of a process whose main one ended are looked at before giving up."""
 _US: Final = 1_000_000
 _WALKS: Final = 3
 _SZOMB: Final = 5
@@ -59,16 +62,20 @@ _SZOMB: Final = 5
 
 @dataclass(frozen=True, slots=True)
 class LinuxStat:
-    """What ``/proc/<pid>/stat`` says of a process."""
+    """What ``/proc/<pid>/stat`` says of a process, or of one thread in its ``task``."""
 
     comm: str
     state: str
     parent: int
     started: int
     """Clock ticks after boot."""
+    threads: int
+    """How many the process has, with those that ended and were not waited for."""
 
     @property
-    def ended(self) -> bool:
+    def thread_ended(self) -> bool:
+        """Of a process that is only its main thread: the others may live on, see
+        :func:`linux_alive`."""
         return self.state in _ENDED
 
 
@@ -90,7 +97,65 @@ def linux_stat(proc_root: Path, pid: int) -> LinuxStat | None:
             return None
         head, _, tail = text.rpartition(")")
         fields = tail.split()
-        return LinuxStat(head.partition("(")[2], fields[0], int(fields[1]), int(fields[19]))
+        return LinuxStat(
+            comm=head.partition("(")[2],
+            state=fields[0],
+            parent=int(fields[1]),
+            started=int(fields[19]),
+            threads=int(fields[17]),
+        )
+
+
+def _linux_threads(proc_root: Path, pid: int) -> tuple[LinuxStat | None, int, frozenset[int]]:
+    """A thread that lives, its ID, and all that had ended before one was found."""
+    ended: set[int] = set()
+    threads = proc_root / str(pid) / "task"
+    with reading(f"the threads of process {pid}"):
+        try:
+            tids = sorted(int(entry.name) for entry in threads.iterdir())
+        except (FileNotFoundError, ProcessLookupError):
+            tids = []
+    for tid in tids:
+        found = linux_stat(threads, tid)
+        if found is not None and not found.thread_ended:
+            return found, tid, frozenset(ended)
+        if found is not None:
+            ended.add(tid)
+    return None, 0, frozenset(ended)
+
+
+def linux_alive(proc_root: Path, pid: int) -> tuple[LinuxStat, int] | None:
+    """The process ``pid`` and a thread of it that lives, whose state it has. ``None`` if there
+    is no such process or all its threads ended.
+
+    The main thread can end before the others. Linux then shows the process as a zombie, but
+    counts more than one thread. A list alone does not prove that none of them lives: one can
+    start another and end while it is read. It does if the same ended ones are found twice
+    and the process had no others in between.
+
+    Raises :class:`ProbeError` if it cannot be told."""
+    released = False
+    before: frozenset[int] = frozenset()
+    for _ in range(_LOOKS):
+        found = linux_stat(proc_root, pid)
+        if found is None:
+            return None
+        if not found.thread_ended:
+            return found, pid
+        if found.threads == 1 or (released and not found.threads):
+            return None
+        if not found.threads:
+            released = True
+            continue
+        living, tid, ended = _linux_threads(proc_root, pid)
+        if living is not None:
+            again = linux_stat(proc_root, pid)
+            if again is not None and again.started == found.started:
+                return replace(again, state=living.state), tid
+        elif ended == before and len(ended) == found.threads:
+            return None
+        before = ended
+    raise ProbeError(f"whether a thread of process {pid} still lives cannot be told")
 
 
 def linux_status(proc_root: Path, pid: int) -> tuple[tuple[int, int] | None, int]:
@@ -117,7 +182,10 @@ def linux_status(proc_root: Path, pid: int) -> tuple[tuple[int, int] | None, int
 
 
 class LinuxProcessTable:
-    """One pass over ``/proc``. A process that ends during it or cannot be read is left out."""
+    """One pass over ``/proc``. A process that ends during it or cannot be read is left out.
+
+    One whose main thread ended is read through a thread that lives: only that one still has
+    the memory, the arguments and the program."""
 
     def __init__(self, proc_root: Path = Path("/proc"), *, euid: int | None = None) -> None:
         self._root = proc_root
@@ -134,8 +202,8 @@ class LinuxProcessTable:
         return self._probe.read_boot_id()
 
     def started(self, pid: int) -> int | None:
-        found = linux_stat(self._root, pid)
-        return None if found is None or found.ended else found.started
+        found = linux_alive(self._root, pid)
+        return None if found is None else found[0].started
 
     def key_of(self, pid: int) -> ProcessKey | None:
         started = self.started(pid)
@@ -157,13 +225,19 @@ class LinuxProcessTable:
 
     def _row(self, pid: int) -> ProcessRow | None:
         try:
-            stat = linux_stat(self._root, pid)
+            alive = linux_alive(self._root, pid)
+            if alive is None:
+                return None
+            stat, tid = alive
+            directory = self._root / str(pid)
             users, anonymous = linux_status(self._root, pid)
+            if tid != pid:
+                directory = directory / "task" / str(tid)
+                _, anonymous = linux_status(directory.parent, tid)
         except ProbeError:
             return None
-        if stat is None or stat.ended or users is None:
+        if users is None:
             return None
-        directory = self._root / str(pid)
         try:
             raw = (directory / "cmdline").read_bytes()
         except OSError:

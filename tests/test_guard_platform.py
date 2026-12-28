@@ -9,6 +9,7 @@ from __future__ import annotations
 import calendar
 import ctypes
 import os
+import platform
 import signal
 import subprocess
 import sys
@@ -1344,3 +1345,185 @@ def test_real_linux_lower_and_restore(child: Child) -> None:
     with pytest.raises(ProcessGone):
         guard.lower(ProcessKey(child.pid, began + 1), nice=True)
     assert calls.get_nice(child.pid) == niceness
+
+
+def main_thread_ended(
+    root: Path, pid: int = 10, *, others: Mapping[int, str], started: int = 500, count: int = 0
+) -> None:
+    """The main thread is a zombie; ``others`` are the states of the other threads."""
+    linux_process(root, pid, state="Z", started=started, threads=tuple(others), argv=())
+    count = count or 1 + len(others)
+    for at, tid, state in (
+        (f"{pid}", pid, "Z"),
+        *((f"{pid}/task/{tid}", tid, state) for tid, state in {pid: "Z", **others}.items()),
+    ):
+        fields = [state, "1", *["0"] * 15, str(count), "0", str(started), "0"]
+        put(root, f"{at}/stat", f"{tid} (python3) {' '.join(fields)}\n")
+    for tid in others:
+        put(root, f"{pid}/task/{tid}/status", "Uid:\t1000\t1000\t1000\t1000\nRssAnon:\t2 kB\n")
+        put(root, f"{pid}/task/{tid}/cmdline", "python3\0-m\0pytest\0")
+
+
+def test_linux_a_process_lives_while_any_thread_does(tmp_path: Path) -> None:
+    linux_process(tmp_path, 10, threads=(15, 16))
+    calls = FakeLinuxCalls()
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    table = processes.LinuxProcessTable(tmp_path, euid=1000)
+    key = ProcessKey(10, 500)
+    previous = guard.lower(key, nice=False)
+    main_thread_ended(tmp_path, others={15: "Z", 16: "T"})
+    assert table.lives(key)
+    (row,) = table.read()
+    assert (row.key, row.mine, row.paused, row.memory) == (key, True, True, 2048)
+    assert row.argv == ("python3", "-m", "pytest")
+    assert holds.release([holds.Hold(key, BOOT, True, True, previous)], guard, BOOT) == ((), ())
+    assert calls.sent == [(10, getattr(signal, "SIGCONT", 18))]
+    assert calls.io[16] == calls.sched[16] == 0
+
+
+@pytest.mark.parametrize("others", [{}, {15: "Z"}, {15: "X", 16: "Z"}])
+def test_linux_a_process_without_a_living_thread_is_forgotten(
+    tmp_path: Path, others: dict[int, str]
+) -> None:
+    main_thread_ended(tmp_path, others=others)
+    calls = FakeLinuxCalls()
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    table = processes.LinuxProcessTable(tmp_path, euid=1000)
+    hold = holds.Hold(ProcessKey(10, 500), BOOT, True, True, {"sched": 0})
+    assert table.started(10) is None
+    assert table.read() == ()
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert calls.sent == []
+
+
+@pytest.mark.parametrize("how", ["refused", "garbled", "unlisted", "uncounted"])
+def test_linux_a_record_stays_if_nobody_can_tell_whether_a_thread_lives(
+    tmp_path: Path, how: str
+) -> None:
+    main_thread_ended(tmp_path, others={15: "S"}, count=3 if how == "uncounted" else 0)
+    match how:
+        case "unlisted":
+            (tmp_path / "10/task").rename(tmp_path / "away")
+            put(tmp_path, "10/task", "")
+        case "uncounted":
+            main_thread_ended(tmp_path, others={15: "Z"}, count=3)
+        case _:
+            damage(tmp_path / "10/task", 15, "stat", how)
+    calls = FakeLinuxCalls()
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    hold = holds.Hold(ProcessKey(10, 500), BOOT, True, True, {"sched": 0})
+    left, problems = holds.release([hold], guard, BOOT)
+    assert left == (hold,)
+    assert len(problems) == 1
+    assert calls.sent == []
+    with pytest.raises(ProbeError):
+        processes.LinuxProcessTable(tmp_path, euid=1000).started(10)
+
+
+def test_linux_a_later_process_whose_main_thread_ended_is_left_alone(tmp_path: Path) -> None:
+    main_thread_ended(tmp_path, others={15: "S"}, started=501)
+    calls = FakeLinuxCalls()
+    calls.io, calls.sched = {15: 3 << 13}, {15: 3}
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    hold = holds.Hold(ProcessKey(10, 500), BOOT, True, True, {"io": 0, "sched": 0})
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert calls.sent == []
+    assert (calls.io, calls.sched) == ({15: 3 << 13}, {15: 3})
+
+
+def test_linux_a_pid_reused_while_the_threads_are_read_is_the_later_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main_thread_ended(tmp_path, others={15: "S"})
+    look = processes._linux_threads
+
+    def reused(root: Path, pid: int) -> tuple[processes.LinuxStat | None, int, frozenset[int]]:
+        main_thread_ended(root, others={15: "S"}, started=501)
+        return look(root, pid)
+
+    monkeypatch.setattr(processes, "_linux_threads", reused)
+    assert processes.LinuxProcessTable(tmp_path, euid=1000).started(10) == 501
+
+
+LEADER_EXITS = """
+import ctypes, platform, sys, threading, time
+def work():
+    with open(sys.argv[1], "ab", buffering=0) as out:
+        for _ in range(3000):
+            out.write(b".")
+            time.sleep(0.02)
+threading.Thread(target=work).start()
+sys.stdin.readline()
+number = {"x86_64": 60, "aarch64": 93}[platform.machine()]
+ctypes.CDLL(None).syscall(ctypes.c_long(number), ctypes.c_long(0))
+"""
+
+
+@pytest.fixture
+def leaving(tmp_path: Path) -> Iterator[Child]:
+    """A child whose main thread ends when it is told to, while a worker goes on."""
+    made = Child.__new__(Child)
+    made.path = tmp_path / "ticks"
+    made.launcher = subprocess.Popen(
+        [sys.executable, "-c", LEADER_EXITS, str(made.path)], stdin=subprocess.PIPE, text=True
+    )
+    made.pid = made.launcher.pid
+    try:
+        assert made.grows()
+        yield made
+    finally:
+        if made.launcher.stdin is not None:
+            made.launcher.stdin.close()
+        made.end()
+
+
+@pytest.mark.linux
+@pytest.mark.skipif(
+    sys.platform != "linux" or platform.machine() not in ("x86_64", "aarch64"),
+    reason="needs pidfd, /proc and the number of a system call",
+)
+@pytest.mark.parametrize("pause", ["never", "paused"])
+def test_real_linux_a_lowered_worker_is_restored_after_the_main_thread_ended(
+    leaving: Child, pause: str
+) -> None:
+    guard, calls = control.LinuxControl(), control.LinuxCalls()
+    root = Path("/proc")
+    pid = leaving.pid
+    began = processes.started(pid)
+    assert began is not None
+    key = ProcessKey(pid, began)
+    (worker,) = (
+        int(each.name) for each in (root / f"{pid}/task").iterdir() if each.name != f"{pid}"
+    )
+
+    def of_worker() -> tuple[int, int | None]:
+        return calls.get_scheduler(worker), calls.ioprio_get(worker)
+
+    before = of_worker()
+    previous = guard.lower(key, nice=False)
+    lowered = of_worker()
+    assert lowered != before
+    assert leaving.launcher.stdin is not None
+    leaving.launcher.stdin.write("\n")
+    leaving.launcher.stdin.flush()
+    deadline = time.monotonic() + 10
+    while (stat := processes.linux_stat(root, pid)) is not None and stat.state != "Z":
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert stat is not None
+    assert of_worker() == lowered
+    row = real_row(leaving)
+    assert processes.started(pid) == began
+    assert str(leaving.path) in row().argv
+    assert row().memory > 0
+    if pause != "never":
+        guard.pause(key)
+        assert leaving.stands_still()
+        assert row().paused
+    hold = holds.Hold(key, BOOT, pause != "never", True, previous)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert of_worker() == before
+    assert leaving.grows()
+    guard.terminate(key)
+    leaving.launcher.wait(10)
+    assert processes.started(pid) is None

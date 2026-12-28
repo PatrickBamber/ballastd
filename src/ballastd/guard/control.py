@@ -20,7 +20,7 @@ from typing import Any, Final, Protocol
 from ballastd import hostos
 from ballastd.errors import PlatformUnsupportedError, ProbeError
 from ballastd.guard.model import ControlError, ProcessControl, ProcessGone, ProcessKey
-from ballastd.guard.processes import MacosIdentity, linux_stat, linux_status
+from ballastd.guard.processes import MacosIdentity, linux_alive, linux_stat, linux_status
 from ballastd.guard.windows import (
     BELOW_NORMAL_PRIORITY_CLASS,
     IDLE_PRIORITY_CLASS,
@@ -182,10 +182,11 @@ class LinuxControl:
         return None
 
     def _prove(self, key: ProcessKey) -> None:
+        """A process goes on while any thread of it lives, also after its main thread ended."""
         _refuse(key, self._calls.getpid())
         with _changing(key):
-            found = linux_stat(self._root, key.pid)
-            if found is None or found.ended or found.started != key.started:
+            found = linux_alive(self._root, key.pid)
+            if found is None or found[0].started != key.started:
                 raise _gone(key)
             users = linux_status(self._root, key.pid)[0]
         own = self._calls.geteuid()
