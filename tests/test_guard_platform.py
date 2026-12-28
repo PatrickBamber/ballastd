@@ -1074,6 +1074,152 @@ def test_linux_a_program_replaced_before_it_was_lowered_is_restored_as_it_was(
     assert calls.sched == {10: 3, 15: 0}
 
 
+def replaced_before(
+    root: Path,
+    main: tuple[int, int],
+    worker: tuple[int, int],
+    *,
+    program: str | None = "the new program",
+    by_worker: bool = True,
+) -> tuple[StartingCalls, control.LinuxControl, holds.Hold]:
+    """Threads 10 and 15 had these I/O classes and schedulers and were lowered. Then one of them
+    replaced the program, or 15 just ended if that is still ``the program``. With ``None`` the
+    program can never be told."""
+    linux_process(root, 10, threads=(15,))
+    if program is not None:
+        put(root, "10/task/10/auxv", "the program")
+    calls = StartingCalls(root)
+    calls.io, calls.sched = {10: main[0], 15: worker[0]}, {10: main[1], 15: worker[1]}
+    guard = control.LinuxControl(root, calls=calls)
+    key = ProcessKey(10, 500)
+    peeked = guard.peek(key, nice=False)
+    previous = guard.lower(key, nice=False)
+    assert previous == peeked
+    if by_worker:
+        calls.io[10], calls.sched[10] = calls.of(15)
+    (root / "10/task/15").rmdir()
+    if program is not None:
+        put(root, "10/task/10/auxv", program)
+    return (
+        calls,
+        control.LinuxControl(root, calls=calls),
+        holds.Hold(key, BOOT, False, True, previous),
+    )
+
+
+@pytest.mark.parametrize("program", ["the new program", None])
+@pytest.mark.parametrize(("main", "worker"), [(0, 3), (3, 0)])
+def test_linux_a_record_stays_if_it_does_not_tell_who_replaced_the_program(
+    tmp_path: Path, main: int, worker: int, program: str | None
+) -> None:
+    """Nor does a later attempt change the scheduler. It is over once that is not lowered."""
+    calls, guard, hold = replaced_before(tmp_path, (0, main), (0, worker), program=program)
+    left: tuple[holds.Hold, ...] = (hold,)
+    for _ in range(2):
+        left, problems = holds.release(left, guard, BOOT)
+        assert left == (hold,)
+        assert "sched" in problems[0]
+        assert calls.of(10) == (0, 3)
+    calls.sched[10] = 0
+    assert holds.release(left, guard, BOOT) == ((), ())
+    assert calls.of(10) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    ("main", "worker", "left_idle"),
+    [
+        ((0, 5), (0, 0), False),
+        ((0, 0), (0, 5), False),
+        ((0, 0), ((3 << 13) | 7, 0), False),
+        ((3 << 13, 0), (0, 0), True),
+        ((0, 0), (4, 0), True),
+    ],
+)
+def test_linux_a_thread_that_replaced_the_program_gets_its_own_priority_back(
+    tmp_path: Path, main: tuple[int, int], worker: tuple[int, int], left_idle: bool
+) -> None:
+    """Or keeps its own. If the threads had different I/O classes and it now has what both would
+    have, it stays idle and that is told."""
+    calls, guard, hold = replaced_before(tmp_path, main, worker)
+    left, problems = holds.release([hold], guard, BOOT)
+    if left_idle:
+        assert left == (hold,)
+        assert "io" in problems[0]
+        assert calls.of(10) == (3 << 13, worker[1])
+    else:
+        assert (left, problems) == ((), ())
+        assert calls.of(10) == worker
+
+
+@pytest.mark.parametrize("main", [0, 3])
+def test_linux_a_worker_that_only_ended_does_not_keep_the_record(tmp_path: Path, main: int) -> None:
+    calls, guard, hold = replaced_before(
+        tmp_path, (0, main), (0, 3 - main), program="the program", by_worker=False
+    )
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert calls.of(10) == (0, main)
+
+
+@pytest.mark.parametrize("fixed", ["sys/kernel/randomize_va_space", "10/task/10/personality"])
+def test_linux_a_program_without_random_addresses_is_not_recorded(
+    tmp_path: Path, fixed: str
+) -> None:
+    """The same file would look the same after it was started again."""
+    put(tmp_path, fixed, "0" if fixed.startswith("sys") else "00040000")
+    _, guard, hold = replaced_before(tmp_path, (0, 0), (0, 3), program="the program")
+    assert control._PROGRAM not in hold.previous
+    left, problems = holds.release([hold], guard, BOOT)
+    assert left == (hold,)
+    assert "sched" in problems[0]
+
+
+def test_linux_a_thread_of_a_lowered_one_that_ended_is_not_left_silently(tmp_path: Path) -> None:
+    """The main thread was never lowered, and the program cannot be told."""
+    linux_process(tmp_path, 10, threads=(15,))
+    calls = StartingCalls(tmp_path)
+    calls.sched = {10: 5}
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    key = ProcessKey(10, 500)
+    hold = holds.Hold(key, BOOT, False, True, guard.lower(key, nice=False))
+    calls.ends = True
+    calls.start(15)
+    assert calls.of(21) == (3 << 13, 3)
+    left, problems = holds.release([hold], guard, BOOT)
+    assert left == (hold,)
+    assert "sched" in problems[0]
+    assert calls.sched[10] == 5
+
+
+def test_linux_a_recorded_program_is_not_that_of_a_child() -> None:
+    previous = {"io": 0, "sched": 0, "sched:15": 3, control._PROGRAM: 7}
+    assert holds.shared(previous) == {"io": 0, "sched": 0}
+
+
+def test_linux_a_worker_that_was_batch_and_replaces_the_program_later_is_not_raised(
+    tmp_path: Path,
+) -> None:
+    """While the threads are first listed."""
+    linux_process(tmp_path, 10, threads=(15,))
+    put(tmp_path, "10/maps", "the program")
+    put(tmp_path, "10/task/10/auxv", "the program")
+    calls = StartingCalls(tmp_path)
+    calls.sched = {15: 3}
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    key = ProcessKey(10, 500)
+    hold = holds.Hold(key, BOOT, False, True, guard.lower(key, nice=False))
+
+    def replace() -> None:
+        (tmp_path / "10/task/15").rmdir()
+        put(tmp_path, "10/maps", "")
+        put(tmp_path, "10/task/10/auxv", "the new program")
+
+    at_list(guard, 1, replace)
+    left, problems = holds.release([hold], guard, BOOT)
+    assert left == (hold,)
+    assert "sched" in problems[0]
+    assert calls.of(10) == (0, 3)
+
+
 def lstart(second: int) -> str:
     return time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(second))
 
@@ -2288,3 +2434,47 @@ def test_real_linux_a_lowered_worker_that_replaces_the_program_at_the_first_list
     assert holds.release([hold], guard, BOOT) == ((), ())
     assert child.of(pid) == before
     assert len(list(Path("/proc/self/fd").iterdir())) == descriptors
+
+
+@pytest.mark.linux
+@real_linux
+@pytest.mark.parametrize(("main", "worker"), [("other", "batch"), ("batch", "other")])
+def test_real_linux_a_worker_that_replaced_the_program_before_the_restoration_keeps_the_record(
+    commanded: Callable[..., Commanded], main: str, worker: str
+) -> None:
+    """It has the ID and start time of the main thread, but not the scheduler that one had. That
+    is noticed by a later daemon too, which has only the record."""
+    child, guard = commanded(main, worker=True), control.LinuxControl()
+    child.tell(worker)
+    pid = child.key.pid
+    assert {child.of(pid)[1], child.of(child.worker)[1]} == {0, 3}
+    io, _ = child.of(child.worker)
+    descriptors = len(list(Path("/proc/self/fd").iterdir()))
+    previous = guard.lower(child.key, nice=False)
+    lowered = child.of(child.worker)
+    child.tell("exec")
+    assert child.of(pid) == lowered
+    assert processes.started(pid) == child.key.started
+    hold = holds.Hold(child.key, BOOT, False, True, previous)
+    left: tuple[holds.Hold, ...] = (hold,)
+    for later in (guard, control.LinuxControl()):
+        left, problems = holds.release(left, later, BOOT)
+        assert left == (hold,)
+        assert f"process {pid}" in problems[0]
+        assert child.of(pid) == (io, 3)
+    assert len(list(Path("/proc/self/fd").iterdir())) == descriptors
+
+
+@pytest.mark.linux
+@real_linux
+def test_real_linux_a_worker_like_the_main_thread_that_replaced_the_program_is_restored(
+    commanded: Callable[..., Commanded],
+) -> None:
+    child, guard = commanded("other", worker=True), control.LinuxControl()
+    before = child.of(child.worker)
+    previous = guard.lower(child.key, nice=False)
+    child.tell("exec")
+    assert child.of(child.key.pid) != before
+    hold = holds.Hold(child.key, BOOT, False, True, previous)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert child.of(child.key.pid) == before

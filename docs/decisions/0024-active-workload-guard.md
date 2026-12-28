@@ -115,8 +115,15 @@ and opens no port. The wrapper counts other wrappers through private slot files.
   goes a moment after the ID has changed; the guard waits 50 ms for that. A main thread that was
   `SCHED_BATCH` before is restored before the first list, so that it is not idle any more and cannot
   be mixed up with a lowered one that takes over its ID. If that file cannot be
-  read, a main thread that is found both idle and `SCHED_BATCH` again is restored again. One that
-  replaced the program before the restoration is taken for the main one.
+  read, a main thread that is found both idle and `SCHED_BATCH` again is restored again.
+- One that replaced the program before the restoration is noticed by a number in the record: a hash
+  of `/proc/<pid>/auxv`, whose random addresses differ each time a program starts. It is recorded
+  only if the threads had different priorities, needs no open file, and also serves a later daemon
+  or the watchdog. Linux does not tell which thread replaced the program. If all that it can have
+  been had the same, it gets that back. Else that priority is left alone, the record stays and a
+  problem is reported until the process ends or no thread of it is lowered any more. The same holds
+  if the number is missing (the file cannot be read, or addresses are not random) and none of the
+  other recorded threads is left, even if they only ended.
 - The main thread of a Linux process can end before the others, and the process then looks like a
   zombie. It counts as alive while any thread of it lives. If that cannot be told, its record
   stays and a problem is reported.

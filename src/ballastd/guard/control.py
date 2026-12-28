@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import os
 import platform
 import signal
@@ -60,6 +61,10 @@ _REPLACING_S: Final = 0.05
 of the old program is gone."""
 _ENDING_S: Final = 0.05
 """How long a thread that is about to end may still be listed."""
+_PROGRAM: Final = "program:memory"
+"""Names, in a record, the program that ran when its threads were lowered. Like the figures of
+single threads it does not hold for a child."""
+_NO_RANDOM_ADDRESSES: Final = 0x0040000
 _CLASS_ORDER: Final = (IDLE_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, 0x20, 0x8000, 0x80, 0x100)
 
 
@@ -205,6 +210,47 @@ def of_later(previous: Mapping[str, int], name: str) -> int:
     return raised.pop() if len(raised) == 1 else 0
 
 
+def _program(proc_root: Path, pid: int) -> int | None:
+    """A number that stays the same until the process replaces its program, ``None`` if it cannot
+    be told.
+
+    Linux gives each program random addresses when it starts, also if it is the same file again,
+    and lists some in ``auxv``. The number can be written down, so it also serves a later daemon
+    or a watchdog. Without random addresses it would not tell one start from the next."""
+    try:
+        alive = linux_alive(proc_root, pid)
+        if alive is None:
+            return None
+        task = proc_root / str(pid) / "task" / str(alive[1])
+        listed = (task / "auxv").read_bytes()
+    except (OSError, ProbeError):
+        return None
+    with suppress(OSError, ValueError):
+        if int((proc_root / "sys/kernel/randomize_va_space").read_text()) == 0:
+            return None
+    with suppress(OSError, ValueError):
+        if int((task / "personality").read_text(), 16) & _NO_RANDOM_ADDRESSES:
+            return None
+    if not listed:
+        return None
+    return int.from_bytes(hashlib.sha256(listed).digest()[:8], "big") >> 1
+
+
+def _differ(previous: Mapping[str, int]) -> bool:
+    """Whether the threads did not all have the same, so that it matters which one it was."""
+    return any(
+        value != previous.get(name.partition(":")[0])
+        for name, value in previous.items()
+        if ":" in name and name != _PROGRAM
+    )
+
+
+def _with_program(previous: dict[str, int], program: int | None) -> dict[str, int]:
+    if program is not None and _differ(previous):
+        previous[_PROGRAM] = program
+    return previous
+
+
 class _Program:
     """Whether a process still runs the program it had when this was made.
 
@@ -254,6 +300,11 @@ class _Restoration:
     inherited: frozenset[int] = frozenset()
     """Threads that were there before any was restored."""
     failed: list[OSError | ProbeError] = field(default_factory=list)
+    raised: set[int] = field(default_factory=set)
+    """Threads that were there and not idle after they were restored."""
+    unclear: dict[str, frozenset[int]] = field(default_factory=dict)
+    """For a program that was replaced: the values its threads may have been lowered to, by
+    attribute, where nobody can tell what the one that replaced it had before."""
 
 
 class LinuxControl:
@@ -412,6 +463,7 @@ class LinuxControl:
         self._prove(key)
         previous: dict[str, int] = {}
         with _changing(key):
+            program = _program(self._root, key.pid)
             threads = self._threads(key)
             self._prove(key)
             for name, get, _, wanted in self._attributes(nice):
@@ -420,13 +472,14 @@ class LinuxControl:
                 }
                 if any(wanted(old) is not None for old in before.values()):
                     previous.update(_pack(name, key.pid, before))
-        return previous
+        return _with_program(previous, program)
 
     def lower(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
         """I/O class idle and ``SCHED_BATCH``; ``nice`` also adds 10 to a niceness below 10."""
         self._prove(key)
         previous: dict[str, int] = {}
         with _changing(key):
+            program = _program(self._root, key.pid)
             threads = self._threads(key)
             self._prove(key)
             for step in self._attributes(nice):
@@ -445,7 +498,7 @@ class LinuxControl:
                     before[tid] = old
                 if changed:
                     previous.update(_pack(name, key.pid, before))
-        return previous
+        return _with_program(previous, program)
 
     def _restore(self, key: ProcessKey, tid: int, step: _Attribute, value: int) -> bool:
         """Whether it was lowered and no longer is.
@@ -586,6 +639,92 @@ class LinuxControl:
             time.sleep(_REPLACING_S)
         return program.replaced() is False
 
+    def _another_lives(self, key: ProcessKey, previous: Mapping[str, int]) -> bool:
+        """Whether a recorded thread other than the main one is still there. All of them end
+        when the program is replaced."""
+        tids = {
+            int(name.partition(":")[2])
+            for name in previous
+            if ":" in name and name != _PROGRAM and name != f"{name.partition(':')[0]}:{key.pid}"
+        }
+        return any(self._has(key, tid) for tid in tids)
+
+    def _was_replaced(self, key: ProcessKey, previous: Mapping[str, int]) -> bool | None:
+        """Whether the program was replaced since the record was made, ``None`` if it may have
+        been. Asked only if the threads had different priorities.
+
+        The one that replaces it has the ID of the main thread a moment before the new program
+        is there."""
+        recorded = previous.get(_PROGRAM)
+        for last in (False, True):
+            now = _program(self._root, key.pid)
+            if recorded is not None and now is not None and recorded != now:
+                return True
+            if self._another_lives(key, previous):
+                return False
+            if not last:
+                time.sleep(_REPLACING_S)
+        return None if recorded is None or now is None else False
+
+    def _take_for_another(self, run: _Restoration, *, sure: bool) -> None:
+        """From now on the main thread, and what it starts, is one of the old program that is
+        not known: it gets back what each that it can have been had.
+
+        It has kept what that one was lowered to, or had if that was not lowered. It is none of
+        those that were restored before if it is idle and they were not idle any more. If those
+        that are left had different values, the attribute is left alone, see :meth:`_tell`.
+
+        If it is not ``sure`` that the program was replaced, a thread that is not recorded can be
+        lowered even where the main one is not."""
+        key, previous = run.key, run.previous
+        restored: set[int] = set()
+        if "io" in previous:
+            now = self._read(key, key.pid, self._calls.ioprio_get)
+            if now is not None and _is_lowest("io", now):
+                restored = run.raised
+        found: dict[str, int] = {}
+        for name, get, _, wanted in self._attributes(nice=True):
+            if name not in previous:
+                continue
+            had = {
+                int(each.partition(":")[2]): value
+                for each, value in previous.items()
+                if each.startswith(f"{name}:")
+            }
+            every = {previous[name], *had.values()}
+            possible = {value for tid, value in had.items() if tid not in restored}
+            if key.pid not in had or key.pid not in restored:
+                possible.add(previous[name])
+            possible = possible or every
+            now = self._read(key, key.pid, get)
+            lowered = {old: wanted(old) for old in possible}
+            same = {old for old, new in lowered.items() if now == (old if new is None else new)}
+            if not same:
+                same = {old for old, new in lowered.items() if new is not None}
+            if len(same) == 1 and lowered[old := next(iter(same))] is not None:
+                found[name] = old
+            elif len(same) > 1 or not sure:
+                run.unclear[name] = frozenset(
+                    new for old in every if (new := wanted(old)) is not None
+                )
+        run.previous = found
+
+    def _tell(self, run: _Restoration) -> None:
+        """Adds a problem if a thread of a replaced program may still be lowered, and nobody can
+        tell whether it was, or what it had."""
+        if not run.unclear:
+            return
+        threads, _ = self._listed(run.key)
+        for name, get, _, _ in self._attributes(nice=True):
+            lowered = run.unclear.get(name, frozenset())
+            if any(self._read(run.key, tid, get) in lowered for tid in threads):
+                run.failed.append(
+                    ProbeError(
+                        f"which thread replaced the program, and so had what {name} priority, "
+                        "cannot be told"
+                    )
+                )
+
     def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
         """What we lowered and is still so. An ordinary user cannot lower a niceness again.
 
@@ -602,6 +741,10 @@ class LinuxControl:
         A new one that may have chosen ``SCHED_BATCH`` itself is left alone. It is no problem if
         all threads there were at some moment before it had been restored; else it is told.
 
+        If the threads had different priorities and one replaced the program since, it has the ID
+        and start time of the main one, but not what that one had. It gets its own back if the
+        record tells that, else it is left alone and that is told.
+
         One that fails does not keep the others low; it is told at the end."""
         if not previous:
             return
@@ -609,7 +752,12 @@ class LinuxControl:
         with _changing(key):
             run = _Restoration(key, previous, _Program(self._root, key.pid))
             try:
+                replaced = _differ(previous) and self._was_replaced(key, previous)
+                if replaced is not False:
+                    self._take_for_another(run, sure=replaced is True)
+                    run.program.renew()
                 self._restore_all(run)
+                self._tell(run)
             finally:
                 run.program.close()
             if run.failed:
@@ -658,22 +806,33 @@ class LinuxControl:
     def _visit(self, run: _Restoration, tid: int, known: bool) -> bool:
         """Restores a thread that was not seen before. Whether it had its own priority, see
         :meth:`_restore_thread`. With ``known`` one with its ID was seen."""
-        key, previous = run.key, run.previous
+        key = run.key
         born = self._born(key, tid)
         later = known
         if known and (born is None or (tid, born) in run.seen):
-            if tid != key.pid or self._is_own(key, previous, run.program):
+            if tid != key.pid or self._is_own(key, run.previous, run.program):
                 return True
             later = False
         if tid == key.pid:
-            later = run.program.replaced() is True
+            replaced = run.program.replaced()
+            later = replaced is True
+            if _differ(run.previous) and (
+                later or (replaced is None and known and not self._another_lives(key, run.previous))
+            ):
+                self._take_for_another(run, sure=later)
+                later = True
+        previous = run.previous
         run.seen.add((tid, born))
         if later and tid == key.pid:
             run.program.renew()
         elif tid not in run.inherited and self._may_have_chosen(key, tid, previous, later):
             run.unsure.add((tid, born))
             return True
-        return self._restore_thread(key, tid, previous, run.failed, later=later)
+        own = self._restore_thread(key, tid, previous, run.failed, later=later)
+        now = self._read(key, tid, self._calls.ioprio_get)
+        if now is not None and not _is_lowest("io", now):
+            run.raised.add(tid)
+        return own
 
     def _all_restored(self, run: _Restoration, whole: frozenset[int]) -> bool:
         """Whether all threads there were at some moment had been restored before it. What
