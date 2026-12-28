@@ -199,7 +199,7 @@ def _literal_ips(text: str, path: str) -> list[Finding]:
         return []
     try:
         tree = ast.parse(text)
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return []
     findings = []
     pending: list[ast.AST] = [tree]
@@ -351,6 +351,7 @@ _RAW_CHANGE = re.compile(
 )
 _IDENTITY = re.compile(rb"([^<>]*)<([^<>]*)> -?[0-9]+ [+-][0-9]+")
 _GITLINK = b"160000"
+_UNSCANNED_HEADERS = frozenset((b"tree", b"parent", b"gpgsig", b"gpgsig-sha256"))
 _CHUNK_BYTES = 16 * 1024 * 1024
 _POOL_BYTES = 4 * 1024 * 1024
 _MAX_WORKERS = 4
@@ -439,6 +440,16 @@ class _History:
             else:
                 self.findings.append(finding)
 
+    def check_binary(self, blob: str, raw: bytes) -> None:
+        """Only secrets are looked for, as chance matches the other rules in packed data."""
+        self.binary += 1
+        text = raw.replace(b"\x00", b"").decode("utf-8", errors="replace")
+        self.findings.extend(
+            Finding(self.label(blob), 1, rule, "potential secret or credential in a binary file")
+            for rule in dict.fromkeys(rule for rule, _ in _SECRET_PATTERNS)
+            if any(name == rule and pattern.search(text) for name, pattern in _SECRET_PATTERNS)
+        )
+
     def check_message(self, text: str, label: str) -> None:
         found = self.line_findings(text, label)
         found.extend(Finding(label, *hit) for hit in _literal_hits(text))
@@ -468,11 +479,19 @@ class _History:
             if not _NOREPLY.fullmatch(email):
                 self.findings.append(Finding(label, 1, f"{role}_email", "expected GitHub noreply"))
             self.check_message(name.strip(), label)
+            self.findings.extend(self.line_findings(email, label))
         for key, value in headers:
-            if key == b"mergetag":
+            if key not in _UNSCANNED_HEADERS and key not in (b"author", b"committer"):
                 self.check_message(value.decode("utf-8", errors="replace"), label)
         if separator:
             self.check_message(message.decode("utf-8", errors="replace"), label)
+
+
+def _blob_text(raw: bytes) -> str | None:
+    """The text of a blob, also of UTF-16 with its mark, or ``None`` for a binary file."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    return None if _is_binary(raw) else raw.decode("utf-8", errors="replace")
 
 
 def _printable(text: str) -> str:
@@ -654,10 +673,11 @@ def _scan_objects(root: Path, index: dict[str, tuple[str, int]], history: _Histo
                     history.check_message(text, f"tag {object_id}")
                 else:
                     history.check_raw_data(object_id)
-                    if _is_binary(raw):
-                        history.binary += 1
+                    decoded = _blob_text(raw)
+                    if decoded is None:
+                        history.check_binary(object_id, raw)
                     else:
-                        blobs.append((object_id, raw.decode("utf-8", errors="replace")))
+                        blobs.append((object_id, decoded))
             texts = [text for _, text in blobs]
             literal = (
                 map(_literal_hits, texts)
@@ -679,6 +699,9 @@ def scan_history(
         if not allow_shallow:
             raise RuntimeError("shallow clone: fetch the full history or use --allow-shallow")
         print("hygiene check warning: shallow clone, the scan is partial", file=sys.stderr)
+    grafts = _history_git(root, "rev-parse", "--git-path", "info/grafts").decode("utf-8").strip()
+    if (root / grafts).exists():
+        raise RuntimeError("a grafts file hides part of the history: remove it first")
     listed = _history_git(root, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/")
     refs = [ref for ref in listed.split() if ref != b"refs/remotes/origin/HEAD"]
     if not refs:
@@ -717,7 +740,7 @@ def _report_history(report: HistoryReport) -> int:
     print(
         f"history check ok: 0 findings across {report.scope()}; "
         f"{report.reviewed} reviewed finding(s) in the baseline, "
-        f"{report.binary} binary blob(s) checked by path only"
+        f"{report.binary} binary blob(s) checked for paths and secrets only"
     )
     return 0
 

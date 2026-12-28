@@ -204,6 +204,10 @@ def test_a_fence_does_not_split_a_section_and_a_lead_in_counts() -> None:
         "Latency dropped from 12 to 4 ms.\n",
         "Measured 2x faster than before.\n",
         "The median was 12 GB.\n",
+        "Throughput was 41 tok/s.\n",
+        "Median latency 12 ns.\n",
+        "We measured 300 requests/s.\n",
+        "The p95 was 1.2 h.\n",
         "```x``` is the mark.\n\n## Later\n\nThe median was 1 ms.\n",
     ],
 )
