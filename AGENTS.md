@@ -75,7 +75,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
 | `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
 | `usage.py`, `idlepolicy.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure); which idle ones are offered (pure, replaceable `OptimisePolicy`); and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
-| `orchestrator/bounded.py` | `Bounded`: a time limit for reads that may never return (NVML, files of the kernel), one at a time; `BoundedSweeps`, `BoundedSensor` |
+| `orchestrator/bounded.py` | `Bounded`: a time limit for reads that may never return (NVML, files of the kernel), one at a time; `BoundedSweeps`, `BoundedSensor`; `DaemonCalls`: the calls of the loop that looks at the host, on daemon threads |
 | `orchestrator/evictions.py` | Which lease ended by an eviction and why, and the cooldown of its profile (pure, in memory only) |
 | `ownership.py`, `identify.py` | Who a reservation is for (`OwnerIdentity`: claims, never used in a decision), `[ownership]`, `<state_dir>/ownership.json`, `detect` (pure); how a client asks `GET /ownership` and finds it. GUI: `web/ownership.js`. Why: `docs/decisions/0013-owner-identity.md` |
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
@@ -187,7 +187,10 @@ All must pass with zero warnings before committing. Verification runbook:
   `first_fit`, holds nobody back. A request that only waits is in neither `inflight` nor `reserving`. A new policy is a row of `POLICIES`, nothing else.
 - `queuepolicy.py` is the same file in both packages (`tests/test_queuepolicy.py`). A job of bcoord that a live job started never queues behind others.
 - A reservation or a workload with `wait_s` waits on the ledger only (`_wait_for_room`), never by sweeps of its own; it sweeps
-  before it decides. A drain or shutdown ends the wait. Swap never enters the ledger; only `HostGuard` looks at it and at the pressure level of macOS.
+  before it decides. Under memory pressure it asks only the guard (`_wait_for_calm`), one request for all, until the same deadline; then
+  `memory_thrashing`. The verdict and the reservation, or the start, are one step (`_admitting`); any await after a verdict makes it stale. With a guard nobody is admitted after its deadline (`_too_late`), also on a first verdict; only a workload that got its memory in time may start later.
+  Status reads use `peek()` of the guard (`Peeks`): one shared daemon thread, never the default executor, and unreadable after `PEEK_LIMIT_S`.
+  The guard is asked on a thread of its own, one call at a time (`_GuardLook`): while one hangs, no other begins and nobody is admitted. A drain or shutdown ends the wait. Swap never enters the ledger; only `HostGuard` looks at it and at the pressure level of macOS.
 - `HostGuard` (macOS) can only refuse an admission: it never stops, signals or evicts, and gates no release. A figure that an
   enabled check needs and that is missing refuses; only a key that this macOS does not have (`unsupported`) and the first sample of a rate do not.
   A swap figure that cannot be read fails the guard, never the sweep. No limit is a constant: each is a row of `[advanced]`, and 0 turns it off.

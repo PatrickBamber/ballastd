@@ -62,7 +62,7 @@ from ballastd.orchestrator import (
     recover,
 )
 from ballastd.orchestrator.attribution import HostAttributor, ReservationAttributor
-from ballastd.orchestrator.bounded import BoundedSensor, BoundedSweeps
+from ballastd.orchestrator.bounded import BoundedSensor, BoundedSweeps, DaemonCalls
 from ballastd.orchestrator.host_guard import HostGuard, HostVerdict
 from ballastd.orchestrator.liveness import ProcessLiveness, read_boot_id
 from ballastd.orchestrator.optimise import Optimiser, Reader
@@ -332,6 +332,8 @@ class DaemonRuntime:
         self._refused: frozenset[str] = frozenset()
         self._refused_lock = threading.Lock()
         self._noted = asyncio.Event()
+        self._host_calls = DaemonCalls("ballastd-host")
+        """Every blocking call of the loop that looks at the host."""
         self._stop = asyncio.Event()
         self._sweep_now, self._auto_now = asyncio.Event(), asyncio.Event()
         """Set when the interval changed, so that a shorter one does not wait for the longer one."""
@@ -627,14 +629,20 @@ class DaemonRuntime:
         self.telemetry = telemetry
         self._unlisten.append(listen(decided))
 
-    async def _stop_telemetry(self) -> None:
+    async def _stop_telemetry(self, longest: float) -> None:
+        """A write that hangs is left behind after ``longest`` seconds. The last one does not wait
+        for a look at the host that still hangs."""
         while self._unlisten:
             self._unlisten.pop()()
         if self.telemetry is not None:
             telemetry, self.telemetry = self.telemetry, None
             telemetry.note(stop_record())
-            await asyncio.to_thread(telemetry.flush)
-            await asyncio.to_thread(telemetry.close)
+            try:
+                await asyncio.wait_for(
+                    DaemonCalls("ballastd-log-end").run(telemetry.close), longest
+                )
+            except TimeoutError:
+                log.warning("shutdown: the crash log could not be ended within %.3gs", longest)
 
     def _guard_judged(self, verdict: HostVerdict, *, programs: bool = True) -> None:
         """Said once for each set of reasons, however often a client asks again. A verdict
@@ -668,7 +676,7 @@ class DaemonRuntime:
         verdict = HostVerdict(False, (), None)
         if guard is not None:
             self._know_managed(guard)
-            verdict = await asyncio.to_thread(partial(guard.check, programs=False))
+            verdict = await self._host_calls.run(partial(guard.check, programs=False))
             self._guard_judged(verdict, programs=False)
         if telemetry is not None:
             ledger = self.orchestrator.ledger
@@ -679,13 +687,13 @@ class DaemonRuntime:
                 if room.observed_available is not None and room.headroom is not None
             ]
             telemetry.note(sample_record(verdict, pools))
-            await asyncio.to_thread(telemetry.flush)
+            await self._host_calls.run(telemetry.flush)
             count = self.advanced_settings.current.telemetry_processes
             if guard is not None and count and self.advanced_settings.current.telemetry_log:
-                programs = await asyncio.to_thread(guard.read_programs)
+                programs = await self._host_calls.run(guard.read_programs)
                 if programs:
                     telemetry.note(programs_record(programs, count))
-                    await asyncio.to_thread(telemetry.flush)
+                    await self._host_calls.run(telemetry.flush)
         return verdict.refusing
 
     async def _host_loop(self) -> None:
@@ -711,7 +719,7 @@ class DaemonRuntime:
                     break
                 self._noted.clear()
                 if self.telemetry is not None:
-                    await asyncio.to_thread(self.telemetry.flush)
+                    await self._host_calls.run(self.telemetry.flush)
 
     async def _sleep(self, seconds: float) -> None:
         with suppress(TimeoutError):
@@ -826,6 +834,11 @@ class DaemonRuntime:
                 each.close()
 
     async def _stop_within(self, longest: float, drain_timeout_s: float) -> None:
+        end_by = time.monotonic() + longest
+
+        def left() -> float:
+            return max(_LAST_LOOK_S, end_by - time.monotonic())
+
         self._stop.set()
         for task in self._tasks:
             task.cancel()
@@ -847,9 +860,9 @@ class DaemonRuntime:
                         "shutdown: gave up after %.3gs; the next start settles what is left",
                         longest,
                     )
-                    await self._stop_telemetry()
+                    await self._stop_telemetry(left())
                     return
-        await self._stop_telemetry()
+        await self._stop_telemetry(left())
         if self._store is not None:
             self._store.close()
             self._store = None

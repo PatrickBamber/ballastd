@@ -25,6 +25,7 @@ from typing import Final, Literal, Protocol
 from ballastd.advancedsettings import AdvancedSettings
 from ballastd.errors import BallastError
 from ballastd.orchestrator.errors import ThrashDetected
+from ballastd.orchestrator.psi_guard import Peeks
 from ballastd.probes.protocol import (
     HostPressure,
     HostPressureProbe,
@@ -273,6 +274,10 @@ class HostGuard:
         self._lock = threading.Lock()
         self._base: tuple[int, int] | None = None
         self._rate: float | None = None
+        self._peeks = Peeks(
+            lambda: self.check(details=False, peek=True),
+            lambda: self._unread(self._settings, "could not be read in time"),
+        )
         self.managed: frozenset[int] = frozenset()
         """Process groups and processes that the ledger already counts."""
         self.on_admission: Callable[[HostVerdict], None] | None = None
@@ -314,6 +319,17 @@ class HostGuard:
         except (BallastError, OSError, ValueError):
             return None
 
+    async def peek(self) -> HostVerdict:
+        """:meth:`check` with ``peek``, for status reads: a guard that hangs holds up nobody,
+        and is told as one that cannot be read."""
+        return await self._peeks.ask()
+
+    @staticmethod
+    def _unread(limits: AdvancedSettings, why: str) -> HostVerdict:
+        detail = f"the memory of this host {why}"
+        broken = Signal("level", "memory pressure", "level", "error", detail=detail)
+        return HostVerdict(limits.macos_guard, (broken,), None)
+
     def check(
         self, *, programs: bool = True, details: bool = True, peek: bool = False
     ) -> HostVerdict:
@@ -327,14 +343,7 @@ class HostGuard:
         try:
             pressure = self._pressure.read_host_pressure(details=details)
         except (BallastError, OSError, ValueError) as exc:
-            broken = Signal(
-                "level",
-                "memory pressure",
-                "level",
-                "error",
-                detail=f"the memory of this host cannot be read ({type(exc).__name__})",
-            )
-            return HostVerdict(limits.macos_guard, (broken,), None)
+            return self._unread(limits, f"cannot be read ({type(exc).__name__})")
         rate = self._swapout_rate(pressure.swapped_out_bytes, began, peek=peek)
         found = self.read_programs() if limits.heavy_watch else None
         return evaluate(pressure, rate, found, limits)

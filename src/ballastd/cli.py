@@ -1566,7 +1566,8 @@ def _queue_options(func: _F) -> _F:
         type=click.FloatRange(min=0, max=60),
         default=None,
         callback=_finite_wait,
-        help="Wait in the queue for up to this many seconds instead of failing at once.",
+        help="Wait in the queue for up to this many seconds, for room and for memory pressure "
+        "to pass, instead of failing at once.",
     )
     return wait(_estimate_option(func))
 
@@ -2148,7 +2149,8 @@ def _identity(
     type=click.FloatRange(min=0, max=60),
     default=None,
     callback=_finite_wait,
-    help="Wait up to this many seconds for room instead of failing at once.",
+    help="Wait up to this many seconds for room and for memory pressure to pass, instead of "
+    "failing at once.",
 )
 @click.option(
     "--priority",
