@@ -9,6 +9,7 @@ which also counts shared pages in every process that maps them.
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
 import threading
 import time
@@ -180,7 +181,7 @@ class MacosIdentity:
     """When a macOS process started, in microseconds, and whose it is.
 
     ``libproc`` tells microseconds, and is asked for processes of our own user. Any other
-    gets the whole seconds of ``ps``.
+    gets the whole seconds of ``ps``. A :class:`ProcessKey` says which of the two it has.
     """
 
     def __init__(
@@ -193,6 +194,7 @@ class MacosIdentity:
         self._runner = runner
         self.library = macos_private._load() if library is None else library
         self._euid = euid
+        self.kill: Callable[[int, int], None] = os.kill
 
     @property
     def euid(self) -> int:
@@ -226,36 +228,57 @@ class MacosIdentity:
 
     def look(self, pid: int) -> tuple[int, int] | None:
         """``(start, user)`` of a live process, or ``None`` if there is none. ``user`` is ours
-        only if the effective and the real one are."""
+        only if the effective and the real one are. Raises :class:`ProbeError` if neither
+        ``libproc`` nor ``ps`` tells of it and it is not known to be gone."""
         return self.own(pid) or self._listed(pid)
 
     def user_of(self, key: ProcessKey) -> int | None:
         """Whose the live process ``key`` is, or ``None`` if it ended or its PID was given to
         another one.
 
-        A key in whole seconds is taken for one that came from ``ps``: its second is all there
-        is to compare. For any other, ``ps`` can only tell that it is not that process. Raises
-        :class:`ProbeError` if the second is the same and ``libproc`` tells no more."""
+        Of a key that came from ``ps`` the second is all there is to compare. Any other is the
+        same process only if ``libproc`` tells the same microsecond; ``ps`` can only tell that
+        it is not. Raises :class:`ProbeError` if the second is the same and ``libproc`` does
+        not answer, or if it is not known where a key in whole seconds came from and
+        ``libproc`` tells another microsecond: that is the same process or a later one."""
         own = self.own(key.pid)
         found = own or self._listed(key.pid)
         if found is None or found[0] // _US != key.started // _US:
             return None
         begun, user = found
-        if begun == key.started or key.started % _US == 0:
+        if key.exact is False or (own is not None and begun == key.started):
             return user
         if own is None:
             raise ProbeError(f"the exact start time of process {key.pid} cannot be read")
+        if key.exact is None and key.started % _US == 0:
+            raise ProbeError(f"nobody knows how exact the recorded start of process {key.pid} is")
         return None
 
+    def _absent(self, pid: int) -> bool:
+        """Whether the system knows no process ``pid``, not even one that has ended and was
+        not waited for."""
+        try:
+            self.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except (OSError, OverflowError):
+            return False
+        return False
+
     def _listed(self, pid: int) -> tuple[int, int] | None:
-        """What ``ps`` tells, see :meth:`look`."""
+        """What ``ps`` tells, see :meth:`look`.
+
+        It fails in the same way if there is no such process and if it could not look, so only
+        the system itself can then tell that the process is gone."""
         argv = [_PS, "-p", str(pid), "-o", "uid=", "-o", "ruid=", "-o", "stat="]
         argv += ["-o", "lstart="]
         done = run_tool(argv, self._runner)
         if done.returncode < 0:
             raise ProbeError("ps was ended by a signal")
         if done.returncode != 0 or not done.stdout.strip():
-            return None
+            if self._absent(pid):
+                return None
+            raise ProbeError(f"ps does not tell of process {pid}")
         with reading("ps"):
             user, real, state, begun = done.stdout.strip().split(maxsplit=3)
             if state.startswith("Z"):
@@ -340,8 +363,8 @@ class MacosProcessTable:
         mine = user == real == self._identity.euid
         unsure = False
         memory = rss * 1024
+        exact = self._identity.own(pid) if mine else None
         if mine:
-            exact = self._identity.own(pid)
             mine = exact is not None or self._identity.library is None
             unsure = not mine
             if exact is not None:
@@ -349,7 +372,7 @@ class MacosProcessTable:
                 footprint = self._identity.footprint(pid)
                 memory = memory if footprint is None else footprint
         return ProcessRow(
-            key=ProcessKey(pid, begun),
+            key=ProcessKey(pid, begun, exact=exact is not None),
             parent=parent,
             name=PurePosixPath(first).name.removeprefix("-"),
             argv=_split_command(fields[11] if len(fields) > 11 else "", first),

@@ -70,7 +70,7 @@ def _number(value: object) -> int:
 
 
 def _read(raw: object) -> Hold:
-    if not isinstance(raw, dict) or set(raw) != {
+    if not isinstance(raw, dict) or set(raw) - {"exact"} != {
         "pid",
         "started",
         "boot_id",
@@ -81,6 +81,9 @@ def _read(raw: object) -> Hold:
         raise ValueError("not a record")
     previous = raw["previous"]
     boot_id, paused, lowered = raw["boot_id"], raw["paused"], raw["lowered"]
+    exact = raw.get("exact")
+    if exact is not None and not isinstance(exact, bool):
+        raise ValueError("not a record")
     if not isinstance(previous, dict) or len(previous) > _MOST_PRIORITIES:
         raise ValueError("no priority")
     if not isinstance(boot_id, str) or not isinstance(paused, bool):
@@ -88,7 +91,7 @@ def _read(raw: object) -> Hold:
     if not isinstance(lowered, bool) or _number(raw["pid"]) <= 1:
         raise ValueError("not a record")
     return Hold(
-        ProcessKey(_number(raw["pid"]), _number(raw["started"])),
+        ProcessKey(_number(raw["pid"]), _number(raw["started"]), exact),
         boot_id,
         paused,
         lowered,
@@ -133,6 +136,7 @@ class Journal:
                 {
                     "pid": each.key.pid,
                     "started": each.key.started,
+                    **({} if each.key.exact is None else {"exact": each.key.exact}),
                     "boot_id": each.boot_id,
                     "paused": each.paused,
                     "lowered": each.lowered,

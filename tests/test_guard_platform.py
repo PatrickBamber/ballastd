@@ -481,6 +481,12 @@ class FakePs:
             (103, 1, 501, "Z", 0, "(python)", ""),
         ]
 
+    def kill(self, pid: int, number: int) -> None:
+        """What the system says of ``pid``, whatever ``ps`` does."""
+        assert number == 0
+        if all(row[0] != pid for row in self.rows):
+            raise ProcessLookupError
+
     def __call__(self, argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         if "-p" in argv:
             pid = int(argv[argv.index("-p") + 1])
@@ -501,7 +507,9 @@ def mac_identity(ps: FakePs) -> processes.MacosIdentity:
     library = FakeLibproc(
         {100: (501, BEGUN * 1_000_000 + 42, 5 * MIB), 102: (0, BEGUN * 1_000_000 + 7, MIB)}
     )
-    return processes.MacosIdentity(ps, library=library, euid=501)
+    identity = processes.MacosIdentity(ps, library=library, euid=501)
+    identity.kill = ps.kill
+    return identity
 
 
 def test_macos_table() -> None:
@@ -551,10 +559,17 @@ class FakeMacCalls(control.MacosCalls):
             self.nice = value
 
 
+def listed(ps: FakePs, identity: processes.MacosIdentity, pid: int = 100) -> ProcessKey:
+    """The key of ``pid`` as the process list gives it."""
+    rows = processes.MacosProcessTable(ps, identity=identity).read()
+    return next(row.key for row in rows if row.key.pid == pid)
+
+
 def test_macos_control() -> None:
     ps = FakePs()
     calls = FakeMacCalls()
-    guard = control.MacosControl(ps, identity=mac_identity(ps), calls=calls)
+    identity = mac_identity(ps)
+    guard = control.MacosControl(ps, identity=identity, calls=calls)
     key = ProcessKey(100, BEGUN * 1_000_000 + 42)
     guard.pause(key)
     guard.resume(key)
@@ -572,7 +587,7 @@ def test_macos_control() -> None:
     with pytest.raises(ProcessGone):
         guard.pause(ProcessKey(100, BEGUN))
     with pytest.raises(ControlError, match="another user"):
-        guard.pause(ProcessKey(102, BEGUN * 1_000_000))
+        guard.pause(listed(ps, identity, 102))
     with pytest.raises(ControlError):
         guard.pause(ProcessKey(1, BEGUN))
     assert calls.signals == []
@@ -641,19 +656,125 @@ def test_macos_a_process_that_is_gone_is_forgotten(how: str) -> None:
 
 
 @pytest.mark.parametrize("answers", [False, True])
-def test_macos_a_record_in_whole_seconds_can_be_released(answers: bool) -> None:
+def test_macos_a_record_in_whole_seconds_can_be_released(tmp_path: Path, answers: bool) -> None:
     """It was written while only ``ps`` told the start time."""
     ps, identity = stopped_mac()
+    library, identity.library = identity.library, None
+    key = listed(ps, identity)
+    identity.library = library
+    assert key == ProcessKey(100, BEGUN * 1_000_000)
     if answers:
         identity.library.processes[100] = (501, EXACT, 5 * MIB)
     calls = FakeMacCalls()
     guard = control.MacosControl(ps, identity=identity, calls=calls)
-    key = ProcessKey(100, BEGUN * 1_000_000)
     held = holds.Hold(key, BOOT, True, True, {"background": 0})
-    assert holds.release([held], guard, BOOT) == ((), ())
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    journal.save([held])
+    assert holds.release(journal.load()[0], guard, BOOT) == ((), ())
     assert calls.signals == [(100, getattr(signal, "SIGCONT", 19))]
     assert calls.priorities == [(4, 100, 0)]
     assert processes.MacosProcessTable(ps, identity=identity).lives(key)
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_macos_a_ps_that_fails_does_not_say_that_a_process_ended(code: int) -> None:
+    """``ps`` answers just so for a PID that nobody has."""
+    ps, identity = stopped_mac()
+
+    def failing(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        problem = "ps: sysctl: Cannot allocate memory"
+        return subprocess.CompletedProcess(argv, code, "", problem)
+
+    identity._runner = failing
+    calls = FakeMacCalls()
+    guard = control.MacosControl(identity=identity, calls=calls)
+    held = holds.Hold(ProcessKey(100, EXACT), BOOT, True)
+    left, problems = holds.release([held], guard, BOOT)
+    assert left == (held,)
+    assert len(problems) == 1
+    assert calls.signals == []
+    table = processes.MacosProcessTable(ps, identity=identity)
+    with pytest.raises(ProbeError):
+        table.lives(held.key)
+    with pytest.raises(ProbeError):
+        table.started(100)
+    identity.library.processes[100] = (501, EXACT, 5 * MIB)
+    assert holds.release(left, guard, BOOT) == ((), ())
+    assert calls.signals == [(100, getattr(signal, "SIGCONT", 19))]
+    del identity.library.processes[100], ps.rows[0]
+    assert not table.lives(held.key)
+    assert holds.release([held], guard, BOOT) == ((), ())
+    assert len(calls.signals) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="signal 0 is something else on Windows")
+def test_macos_the_system_tells_whether_a_process_is_gone() -> None:
+    identity = processes.MacosIdentity(
+        lambda argv, **_: done(argv, "", 1), library=FakeLibproc({}), euid=501
+    )
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait(30)
+    assert identity.look(ended.pid) is None
+    with pytest.raises(ProbeError):
+        identity.look(os.getpid())
+
+    def refused(pid: int, number: int) -> None:
+        raise PermissionError(1, "not permitted")
+
+    identity.kill = refused
+    with pytest.raises(ProbeError):
+        identity.look(ended.pid)
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_macos_an_exact_start_that_ends_in_zeros_is_compared_exactly(
+    tmp_path: Path, saved: bool
+) -> None:
+    ps, identity = stopped_mac()
+    whole = BEGUN * 1_000_000
+    identity.library.processes[100] = (501, whole, 5 * MIB)
+    held = holds.Hold(listed(ps, identity), BOOT, True)
+    assert held.key == ProcessKey(100, whole)
+    if saved:
+        journal = holds.Journal(tmp_path / holds.FILE_NAME)
+        journal.save([held])
+        (held,) = journal.load()[0]
+    calls = FakeMacCalls()
+    guard = control.MacosControl(ps, identity=identity, calls=calls)
+    table = processes.MacosProcessTable(ps, identity=identity)
+    assert table.lives(held.key)
+    identity.library.processes[100] = (501, whole + 42, 5 * MIB)
+    assert not table.lives(held.key)
+    assert holds.release([held], guard, BOOT) == ((), ())
+    assert calls.signals == []
+    del identity.library.processes[100]
+    with pytest.raises(ProbeError):
+        table.lives(held.key)
+    left, problems = holds.release([held], guard, BOOT)
+    assert (left, len(problems)) == ((held,), 1)
+    assert calls.signals == []
+
+
+def test_macos_a_record_that_does_not_say_how_exact_it_is(tmp_path: Path) -> None:
+    """An earlier build wrote none of that down. In doubt nothing is sent and nothing lost."""
+    ps, identity = stopped_mac()
+    whole = BEGUN * 1_000_000
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    journal.save([holds.Hold(ProcessKey(100, whole), BOOT, True)])
+    assert "exact" not in journal.path.read_text()
+    records, problem = journal.load()
+    assert problem is None
+    calls = FakeMacCalls()
+    guard = control.MacosControl(ps, identity=identity, calls=calls)
+    for begun in (None, whole + 42):
+        if begun is not None:
+            identity.library.processes[100] = (501, begun, 5 * MIB)
+        left, problems = holds.release(records, guard, BOOT)
+        assert (left, len(problems)) == (records, 1)
+        assert calls.signals == []
+    identity.library.processes[100] = (501, whole, 5 * MIB)
+    assert holds.release(records, guard, BOOT) == ((), ())
+    assert calls.signals == [(100, getattr(signal, "SIGCONT", 19))]
 
 
 class FakeWindowsApi:

@@ -467,7 +467,13 @@ def on_macos(
             }
             return super().proc_pidinfo(pid, a, b, ref, size)
 
-    table = MacosProcessTable(ps, identity=MacosIdentity(ps, library=Library({}), euid=501))
+    def kill(pid: int, _: int) -> None:
+        if pid not in host._processes:
+            raise ProcessLookupError
+
+    identity = MacosIdentity(ps, library=Library({}), euid=501)
+    identity.kill = kill
+    table = MacosProcessTable(ps, identity=identity)
     patch.setattr(host, "read", table.read)
     patch.setattr(host, "started", table.started)
     patch.setattr(host, "lives", getattr(table, "lives", None), raising=False)

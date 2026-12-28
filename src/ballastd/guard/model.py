@@ -8,7 +8,7 @@ ledger never uses it.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
 from typing import Literal, Protocol
 
@@ -90,6 +90,10 @@ class ProcessKey:
     pid: int
     started: int
     """In the unit of its :class:`ProcessTable`; only ever compared for equality or order."""
+    exact: bool | None = field(default=None, compare=False)
+    """macOS: whether ``started`` came from ``libproc``, to the microsecond, or from ``ps``,
+    which tells whole seconds. ``None`` if nobody wrote that down. The number does not tell:
+    an exact one can end in zeros too."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,7 +208,8 @@ class ProcessTable(Protocol):
         """Whether that very process still lives.
 
         Raises :class:`~ballastd.errors.ProbeError` if that cannot be told, also if the start
-        time can only be read less exactly than ``key`` has it and does not contradict it."""
+        time can only be read less exactly than ``key`` has it and does not contradict it, or
+        if nobody knows how exact that of ``key`` is and it depends on that."""
         ...
 
 
