@@ -63,3 +63,23 @@ jobs:
           sys.exit(int(failed))
           PY
           fi
+
+  history:
+    name: History and benchmark stamps
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Get every branch of origin
+        run: git fetch --no-tags --prune origin '+refs/heads/*:refs/remotes/origin/*'
+
+      - name: Check the history of every branch
+        run: python -I scripts/check_hygiene.py --history
+
+      - name: Benchmark claims name their commit
+        run: python -I scripts/check_benchmark_stamp.py
