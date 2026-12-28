@@ -592,6 +592,8 @@ def test_the_overview_shows_order_blocks_and_path(registry: Registry) -> None:
         runs = add(registry, "runs", state="running", tier="background")
         old = add(registry, "old", tier="background")
         root = add(registry, "root")
+        for entry in (old, root):
+            entry.update(since=time.time() - 10)
         leaf = add(
             registry,
             "leaf",
