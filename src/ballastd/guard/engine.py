@@ -569,7 +569,8 @@ class GuardEngine:
             raise InvalidTicketTarget("ballastd and what started it cannot be guarded")
 
     def _ended_for_sure(self, host: GuardHost, key: ProcessKey) -> bool:
-        """A list can miss a process; its record goes only if it is gone when asked for."""
+        """A list can miss a process; its record goes only if it is gone when asked for.
+        One that cannot be read then is not known to have ended."""
         try:
             return host.table.started(key.pid) != key.started
         except (ProbeError, ControlError, OSError):

@@ -176,10 +176,11 @@ class LinuxControl:
 
     def _prove(self, key: ProcessKey) -> None:
         _refuse(key, self._calls.getpid())
-        found = linux_stat(self._root, key.pid)
-        if found is None or found.ended or found.started != key.started:
-            raise _gone(key)
-        users = linux_status(self._root, key.pid)[0]
+        with _changing(key):
+            found = linux_stat(self._root, key.pid)
+            if found is None or found.ended or found.started != key.started:
+                raise _gone(key)
+            users = linux_status(self._root, key.pid)[0]
         own = self._calls.geteuid()
         if users is None:
             raise _gone(key)

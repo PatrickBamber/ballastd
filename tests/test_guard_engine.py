@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +19,11 @@ from ballastd.guard import holds
 from ballastd.guard.engine import GuardEngine, InvalidTicketTarget, UnknownTicket
 from ballastd.guard.log import GuardLog
 from ballastd.guard.model import Effect, ProcessKey, ProcessRow, Relief
+from ballastd.guard.processes import LinuxProcessTable
 from ballastd.guard.settings import GuardSettings
 from ballastd.guard.synthetic import SyntheticGuardHost
 from ballastd.guard.wire import LogEntry, TicketRenewal, TicketRequest
+from tests.test_guard_platform import damage, linux_process
 
 GIB = 2**30
 CONFIG = GuardSettings.model_validate({"unmanaged_action": "pause", "clear_s": 4.0})
@@ -408,6 +411,83 @@ def test_a_list_that_misses_a_paused_process_does_not_lose_it(
         run(engine, host, 2)
     engine.close()
     assert not host.paused()
+
+
+def missing(
+    host: SyntheticGuardHost, patch: pytest.MonkeyPatch, proc: Path, keys: Collection[ProcessKey]
+) -> None:
+    """Leaves ``keys`` out of the list; when asked for, a Linux table looks for them in
+    ``proc``."""
+    read, started = host.read, host.started
+    table = LinuxProcessTable(proc, euid=1000)
+    pids = {key.pid for key in keys}
+
+    def without(*, first: int | None = None) -> tuple[ProcessRow, ...]:
+        return tuple(row for row in read(first=first) if row.key not in keys)
+
+    def looked_up(pid: int) -> int | None:
+        return table.started(pid) if pid in pids else started(pid)
+
+    patch.setattr(host, "read", without)
+    patch.setattr(host, "started", looked_up)
+
+
+def unreadable(proc: Path, keys: Collection[ProcessKey], how: str) -> None:
+    for key in keys:
+        linux_process(proc, key.pid, started=key.started)
+        damage(proc, key.pid, "stat", how)
+
+
+@pytest.mark.parametrize("how", ["refused", "garbled"])
+def test_paused_processes_that_cannot_be_read_are_not_lost(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    assert host.paused() == set(new)
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    unreadable(tmp_path / "proc", new, how)
+    host.refused |= {("resume", key.pid) for key in new}
+    with monkeypatch.context() as patch:
+        missing(host, patch, tmp_path / "proc", new)
+        run(engine, host, 2)
+        assert host.paused() == set(new)
+        assert set(new) <= engine._holds.keys()
+        assert set(new) <= {each.key for each in journal.load()[0] if each.paused}
+    host.refused.clear()
+    engine.close()
+    assert not host.paused()
+    assert all(host.niceness(key) == 0 for key in new)
+    assert journal.load()[0] == ()
+
+
+@pytest.mark.parametrize("how", ["gone", "zombie", "reused"])
+def test_paused_processes_that_have_ended_are_forgotten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    host = _Forgetting(total=64 * GIB, base=15 * GIB)
+    host.forgotten = []
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    assert host.paused() == set(new)
+    for key in new:
+        host.exit(key)
+        if how == "zombie":
+            linux_process(tmp_path / "proc", key.pid, started=key.started, state="Z")
+        elif how == "reused":
+            linux_process(tmp_path / "proc", key.pid, started=key.started + 1)
+    with monkeypatch.context() as patch:
+        missing(host, patch, tmp_path / "proc", new)
+        run(engine, host, 2)
+    assert not engine._holds.keys() & set(new)
+    recorded = {each.key for each in holds.Journal(tmp_path / holds.FILE_NAME).load()[0]}
+    assert not recorded & set(new)
+    assert set(new) <= set(host.forgotten)
+    engine.close()
 
 
 def test_records_of_an_earlier_run_are_kept_until_they_can_be_released(
@@ -908,6 +988,34 @@ def test_who_is_left_alone_stays_so_after_a_crash_if_a_list_misses_one_above_it(
     with monkeypatch.context() as patch:
         patch.setattr(host, "read", without)
         run(engine, host, 4)
+    again = lowering(host, tmp_path, act_on=["node"])
+    again.recover()
+    assert [host.niceness(key) for key in (root, between, precious)] == [0, 0, 5]
+    again.close()
+
+
+@pytest.mark.parametrize("how", ["refused", "garbled"])
+@pytest.mark.parametrize("which", ["root", "between", "precious"])
+def test_who_is_left_alone_stays_so_after_a_crash_if_one_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str, how: str
+) -> None:
+    """The lowered process, one between that is not recorded, or the one left alone."""
+    host = pressed()
+    root = host.spawn("node", memory=40 * GIB)
+    engine = lowering(host, tmp_path, act_on=["node"], protected_names=["precious"])
+    run(engine, host, 4)
+    between = host.spawn("pytest", parent=root, memory=GIB)
+    precious = host.spawn("precious", parent=between, memory=GIB)
+    run(engine, host, 2)
+    assert precious in engine._apart
+    hidden = {"root": root, "between": between, "precious": precious}[which]
+    unreadable(tmp_path / "proc", [hidden], how)
+    host.refused.add(("restore", hidden.pid))
+    with monkeypatch.context() as patch:
+        missing(host, patch, tmp_path / "proc", [hidden])
+        run(engine, host, 4)
+    host.refused.clear()
+    assert precious in engine._apart
     again = lowering(host, tmp_path, act_on=["node"])
     again.recover()
     assert [host.niceness(key) for key in (root, between, precious)] == [0, 0, 5]

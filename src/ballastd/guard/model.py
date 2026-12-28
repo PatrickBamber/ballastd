@@ -191,13 +191,17 @@ class ProcessTable(Protocol):
         ...
 
     def started(self, pid: int) -> int | None:
-        """Start time of the live process ``pid``, as in :attr:`ProcessKey.started`."""
+        """Start time of the live process ``pid``, as in :attr:`ProcessKey.started`.
+
+        ``None`` only if there is none. Raises :class:`~ballastd.errors.ProbeError` if that
+        cannot be told; nobody may then take the process for ended."""
         ...
 
 
 class ProcessControl(Protocol):
     """Changes one process instance. Each call proves the start time again and raises
-    :class:`ProcessGone` if the PID is free or belongs to a later process."""
+    :class:`ProcessGone` if the PID is free or belongs to a later process. If that cannot be
+    told it raises a plain :class:`ControlError`, so that the record of the process stays."""
 
     outlives_daemon: bool
     """A pause stays after the daemon is gone, so a watchdog has to end it. False where the

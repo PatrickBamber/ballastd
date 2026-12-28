@@ -21,7 +21,7 @@ import pytest
 
 from ballastd import hostos
 from ballastd.errors import ProbeError
-from ballastd.guard import control, host, platforms, processes
+from ballastd.guard import control, holds, host, platforms, processes
 from ballastd.guard.model import ControlError, ProcessGone, ProcessKey, ProcessRow
 from ballastd.guard.windows import (
     BELOW_NORMAL_PRIORITY_CLASS,
@@ -231,6 +231,32 @@ def test_linux_table(tmp_path: Path) -> None:
     assert table.boot_id() == BOOT
 
 
+def damage(root: Path, pid: int, name: str, how: str) -> None:
+    """Leaves the process there, but what ``name`` says of it cannot be read any more."""
+    path = root / str(pid) / name
+    path.unlink()
+    if how == "refused":
+        path.mkdir()
+    else:
+        path.write_bytes(b"")
+
+
+@pytest.mark.parametrize("how", ["refused", "garbled"])
+def test_linux_a_process_that_cannot_be_read_is_not_taken_for_ended(
+    tmp_path: Path, how: str
+) -> None:
+    linux_process(tmp_path, 10)
+    linux_process(tmp_path, 11)
+    damage(tmp_path, 10, "stat", how)
+    table = processes.LinuxProcessTable(tmp_path, euid=1000)
+    with pytest.raises(ProbeError):
+        table.started(10)
+    assert [row.key.pid for row in table.read()] == [11]
+    damage(tmp_path, 11, "status", how)
+    assert table.started(11) == 500
+    assert table.read() == ()
+
+
 class FakeLinuxCalls(control.LinuxCalls):
     def __init__(self) -> None:
         super().__init__("x86_64")
@@ -323,6 +349,33 @@ def test_linux_control_refuses_without_touching(tmp_path: Path, call: str) -> No
     assert calls.io == {}
     assert calls.sched == {}
     assert calls.nice == {}
+
+
+@pytest.mark.parametrize("name", ["stat", "status"])
+@pytest.mark.parametrize("how", ["refused", "garbled"])
+def test_linux_a_record_stays_until_its_process_can_be_read_again(
+    tmp_path: Path, name: str, how: str
+) -> None:
+    linux_process(tmp_path, 10)
+    linux_process(tmp_path, 11, started=501)
+    linux_process(tmp_path, 12, state="Z")
+    calls = FakeLinuxCalls()
+    calls.sched = {10: 3}
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    held = holds.Hold(ProcessKey(10, 500), BOOT, True, True, {"sched": 0})
+    ended = [holds.Hold(ProcessKey(pid, 500), BOOT, True) for pid in (11, 12, 99)]
+    damage(tmp_path, 10, name, how)
+    left, problems = holds.release([held, *ended], guard, BOOT)
+    assert left == (held,)
+    assert len(problems) == 1
+    assert calls.sent == []
+    if how == "refused":
+        (tmp_path / "10" / name).rmdir()
+    linux_process(tmp_path, 10)
+    assert holds.release(left, guard, BOOT) == ((), ())
+    assert calls.sent == [(10, getattr(signal, "SIGCONT", 18))]
+    assert calls.sched == {10: 0}
+    assert calls.open == []
 
 
 class ReusedCalls(FakeLinuxCalls):
@@ -618,6 +671,35 @@ def test_windows_table() -> None:
     assert table.started(8) == 100
     assert table.started(99) is None
     assert table.boot_id() == BOOT
+
+
+def test_windows_a_process_that_may_not_be_opened_is_looked_up_in_the_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = FakeWindowsApi()
+    api.listed = [detail(8, 0, 100)]
+    table = processes.WindowsProcessTable(api, boot_id=lambda: BOOT)
+
+    def refused(*_: Any) -> Any:
+        raise OSError("access denied")
+
+    monkeypatch.setattr(api, "open_process", refused)
+    assert table.started(8) == 100
+    assert table.started(99) is None
+    monkeypatch.setattr(api, "process_details", refused)
+    with pytest.raises(ProbeError):
+        table.started(8)
+
+
+def test_macos_a_ps_that_was_killed_does_not_say_that_a_process_ended() -> None:
+    identity = processes.MacosIdentity(
+        lambda argv, **_: done(argv, "", -9), library=FakeLibproc({}), euid=501
+    )
+    with pytest.raises(ProbeError):
+        identity.look(100)
+    with pytest.raises(ControlError) as refused:
+        control.MacosControl(identity=identity).resume(ProcessKey(100, 1))
+    assert not isinstance(refused.value, ProcessGone)
 
 
 def test_windows_table_spends_a_bounded_time_on_new_processes() -> None:

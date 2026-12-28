@@ -65,23 +65,38 @@ class LinuxStat:
         return self.state in _ENDED
 
 
-def linux_stat(proc_root: Path, pid: int) -> LinuxStat | None:
-    """``None`` if there is no such process or what it says cannot be read."""
+def _linux_text(proc_root: Path, pid: int, name: str) -> str | None:
+    """``None`` only if there is no such process. Any other failure is an error."""
     try:
-        text = (proc_root / str(pid) / "stat").read_bytes().decode("utf-8", "replace")
-        head, _, tail = text.rpartition(")")
-        fields = tail.split()
-        return LinuxStat(head.partition("(")[2], fields[0], int(fields[1]), int(fields[19]))
-    except (OSError, ValueError, IndexError):
+        return (proc_root / str(pid) / name).read_bytes().decode("utf-8", "replace")
+    except (FileNotFoundError, ProcessLookupError):
         return None
 
 
+def linux_stat(proc_root: Path, pid: int) -> LinuxStat | None:
+    """``None`` only if there is no such process.
+
+    Raises :class:`ProbeError` if what it says cannot be read: it may well be alive."""
+    with reading(f"the state of process {pid}"):
+        text = _linux_text(proc_root, pid, "stat")
+        if text is None:
+            return None
+        head, _, tail = text.rpartition(")")
+        fields = tail.split()
+        return LinuxStat(head.partition("(")[2], fields[0], int(fields[1]), int(fields[19]))
+
+
 def linux_status(proc_root: Path, pid: int) -> tuple[tuple[int, int] | None, int]:
-    """``((real, effective) user, anonymous bytes)``; a kernel thread has no memory line."""
+    """``((real, effective) user, anonymous bytes)``; a kernel thread has no memory line.
+
+    The user is ``None`` only if there is no such process. Raises :class:`ProbeError` if
+    what it says cannot be read."""
     users: tuple[int, int] | None = None
     anonymous = 0
-    try:
-        text = (proc_root / str(pid) / "status").read_bytes().decode("utf-8", "replace")
+    with reading(f"the status of process {pid}"):
+        text = _linux_text(proc_root, pid, "status")
+        if text is None:
+            return None, 0
         for line in text.splitlines():
             name, _, value = line.partition(":")
             if name == "Uid":
@@ -89,13 +104,13 @@ def linux_status(proc_root: Path, pid: int) -> tuple[tuple[int, int] | None, int
                 users = (int(real), int(effective))
             elif name == "RssAnon":
                 anonymous = int(value.split()[0]) * 1024
-    except (OSError, ValueError, IndexError):
-        return None, 0
+        if users is None:
+            raise ValueError("no user")
     return users, anonymous
 
 
 class LinuxProcessTable:
-    """One pass over ``/proc``. A process that ends during it is left out."""
+    """One pass over ``/proc``. A process that ends during it or cannot be read is left out."""
 
     def __init__(self, proc_root: Path = Path("/proc"), *, euid: int | None = None) -> None:
         self._root = proc_root
@@ -124,11 +139,12 @@ class LinuxProcessTable:
         return tuple(row for row in rows if row is not None)
 
     def _row(self, pid: int) -> ProcessRow | None:
-        stat = linux_stat(self._root, pid)
-        if stat is None or stat.ended:
+        try:
+            stat = linux_stat(self._root, pid)
+            users, anonymous = linux_status(self._root, pid)
+        except ProbeError:
             return None
-        users, anonymous = linux_status(self._root, pid)
-        if users is None:
+        if stat is None or stat.ended or users is None:
             return None
         directory = self._root / str(pid)
         try:
@@ -214,6 +230,8 @@ class MacosIdentity:
         argv = [_PS, "-p", str(pid), "-o", "uid=", "-o", "ruid=", "-o", "stat="]
         argv += ["-o", "lstart="]
         done = run_tool(argv, self._runner)
+        if done.returncode < 0:
+            raise ProbeError("ps was ended by a signal")
         if done.returncode != 0 or not done.stdout.strip():
             return None
         with reading("ps"):
@@ -358,18 +376,19 @@ class WindowsProcessTable:
         return self._boot
 
     def started(self, pid: int) -> int | None:
+        """One that may not be looked into is still in the list of the system."""
         try:
             handle = self._api.open_process(pid)
+            if handle is None:
+                return None
+            try:
+                return self._api.created_at(handle) if self._api.running(handle) else None
+            finally:
+                self._api.discard(handle)
         except OSError:
-            return None
-        if handle is None:
-            return None
-        try:
-            return self._api.created_at(handle) if self._api.running(handle) else None
-        except OSError:
-            return None
-        finally:
-            self._api.discard(handle)
+            with reading("the process list"):
+                listed = self._api.process_details()
+            return next((each.created for each in listed if each.pid == pid), None)
 
     def read(self, *, first: int | None = None) -> tuple[ProcessRow, ...]:
         """``first`` is looked into before all others, whatever the budget."""
