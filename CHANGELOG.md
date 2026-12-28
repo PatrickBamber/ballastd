@@ -56,6 +56,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   after `probe_timeout_s`, and the daemon ends within `shutdown_timeout_s` (at most 10 s later, if a driver call never returns).
 - A reservation or an eviction could rest on old figures if a sweep failed while the memory pressure was checked. The request now fails.
 - `ballast run` and `ballast reserve` refuse an unknown option such as `--priority` on `run`, instead of treating it as the command.
+- **Guard for undeclared heavy work (`docs/reference/guard.md`, not in 0.6.4), found by its new property tests:**
+  - Time without readings of the host counted for `stop_after_s`, so `stop` could end a tree too early. After more than 15 s without
+    a reading the level now begins anew with the next one.
+  - While the processes could not be listed, a pause could last up to 15 s longer than `max_pause_s`.
+  - What a program in `protected_names` left running when it ended was no longer protected.
+  - A damaged `guard-held.lock` made every later daemon leave paused what an earlier one had paused.
 - `ballastd --version` names `ballastd`. Docs match 0.6.4: queue flags, `BALLAST_OWNER_COMMAND`, the macOS guard, and local MCP setup.
 
 ## [0.6.4] - 2026-12-27

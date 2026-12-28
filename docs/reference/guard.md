@@ -115,6 +115,7 @@ falls only after `clear_s` of readings that are better than the threshold by
 `clear_margin_percent`. After 15 s without a reading the level is unknown: nothing new is
 paused or lowered, everything paused resumes, and one guarded launch is admitted at a time.
 With the next reading the level begins anew, so that time does not count for `stop_after_s`.
+The usual time between two looks is no such gap, also if `interval_s` is longer than 15 s.
 
 ## What is done to a tree
 

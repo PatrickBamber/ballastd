@@ -74,6 +74,8 @@ class Pressure:
             if self._read_at is None or now - self._read_at > STALE_S * NS:
                 self.since = None
             return
+        if self._read_at is not None and now - self._read_at > STALE_S * NS:
+            self.since = self._better = None
         self._read_at = now
         if percent < self.below:
             self.since = now if self.since is None else self.since
@@ -359,6 +361,30 @@ def test_a_tree_is_not_ended_for_a_time_in_which_the_level_was_unknown(tmp_path:
     assert world.engine.status().level == "critical"
     assert world.alive(root)
     look(9)
+    assert world.alive(root)
+    look(1)
+    assert not world.alive(root)
+    world.engine.close()
+
+
+def test_a_tree_is_not_ended_for_a_gap_that_no_failed_reading_marked(tmp_path: Path) -> None:
+    """The last failed reading is 14 s after the last good one, the next good one 16 s after."""
+    world = Watched(tmp_path, _config(unmanaged_action="stop", stop_after_s=20.0))
+    root = world.start("pytest", GIB).root
+    world.base = 60 * GIB
+
+    def look(times: int) -> None:
+        for _ in range(times):
+            world.advance(2)
+            world.engine.step()
+
+    look(1)
+    world.fail_host = ProbeError("no figures")
+    look(7)
+    assert world.engine.status().level == "critical"
+    world.fail_host = None
+    look(10)
+    assert world.engine.status().level == "critical"
     assert world.alive(root)
     look(1)
     assert not world.alive(root)
@@ -1076,12 +1102,15 @@ class Counted(SyntheticGuardHost):
 
 
 async def _ledger(client: AsgiClient) -> list[object]:
-    """All that the daemon says about room: its pools, its reservations and a plan."""
+    """All that the daemon says about room: its pools, its reservations and a plan.
+
+    Two reservations of one clock tick are listed in the order of their random IDs, and a tick
+    of Windows takes 16 ms before Python 3.13. So they are compared by their owners."""
     status = (await client.request("GET", "/status", token=READ)).data
     plan = (await client.request("POST", "/plan", {"workload": "one"}, token=READ)).data
     headroom = (await client.request("GET", "/headroom", token=READ)).data
     held = (await client.request("GET", "/reservations", token=READ)).data
-    sizes = [each["bytes"] for each in held]
+    sizes = sorted((each["owner"], each["bytes"]) for each in held)
     headroom.pop("observed_age_s")
     return [status["pools"], plan, headroom, sizes]
 
@@ -1105,8 +1134,9 @@ def _admitted(
             found.append(reply.status)
             if reply.status == 201 and number % 2:
                 name = reply.data["reservation"]["reservation_id"]
-                path = f"/reservations/{name}?owner=job-{number}"
-                found.append((await client.request("DELETE", path, token=MUTATE)).status)
+                path, owner = f"/reservations/{name}", {"owner": f"job-{number}"}
+                released = await client.request("DELETE", path, owner, token=MUTATE)
+                assert released.status == 200
             found.append(await _ledger(client))
 
     with tempfile.TemporaryDirectory() as directory:
