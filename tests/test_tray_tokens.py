@@ -445,13 +445,25 @@ def test_a_daemon_that_runs_by_now_is_not_installed_again(
     assert (manager.ran, manager.started) == ([], [])
 
 
+@pytest.mark.usefixtures("manager")
 @pytest.mark.parametrize("new", [False, True])
+@pytest.mark.parametrize(
+    ("kind", "said"),
+    [
+        ("empty", r"ballastd\.env holds no control token"),
+        ("shared", r"Only you may be able to open ballastd\.env\. Another user can"),
+    ],
+)
 def test_a_refusal_over_a_bad_token_file_names_the_file(
-    new: bool, paths: service.ServicePaths, manager: Manager
+    kind: str,
+    said: str,
+    new: bool,
+    paths: service.ServicePaths,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def run(arguments: Sequence[str]) -> Refusal | None:
         if arguments[0] == "init":
-            paths.env_file.write_text("", "utf-8")
+            spoil(paths.env_file, kind, monkeypatch)
             return None
         return Refusal("service_failed", "no token")
 
@@ -459,9 +471,9 @@ def test_a_refusal_over_a_bad_token_file_names_the_file(
         paths.config.unlink()
         start = NewComputer(paths.config, run).start
     else:
-        paths.env_file.write_text("", "utf-8")
+        spoil(paths.env_file, kind, monkeypatch)
         start = LocalDaemon(session(), None, directory=paths.config.parent, run=run).install
-    with pytest.raises(ActionFailed, match=r"ballastd\.env holds no control token"):
+    with pytest.raises(ActionFailed, match=said):
         start()
 
 

@@ -252,6 +252,8 @@ MUTATING = [
     ("POST", "/sign-in/end", {}),
     ("POST", "/sign-in/x/approve", {"number": "000000"}),
     ("DELETE", "/sign-in/x", {}),
+    ("POST", "/phone-pairing", {"access": "read"}),
+    ("DELETE", "/phone-pairing/x", {}),
     ("POST", "/links/invitation", {"host": "127.0.0.1", "port": 1}),
     ("DELETE", "/links/invitation", {}),
     ("POST", "/links/targets", {"invitation": "x", "name": "x"}),
