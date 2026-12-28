@@ -706,6 +706,178 @@ def test_a_child_of_a_workload_that_no_list_ever_had_is_never_touched(
     engine.close()
 
 
+def _scoped(
+    tmp_path: Path, host: SyntheticGuardHost, scopes: Callable[[str], tuple[int, ...]]
+) -> tuple[GuardService, GuardEngine]:
+    """The guard of a daemon with one reservation for a cgroup, as the daemon wires it."""
+    service = _reserved(tmp_path, host, scopes)
+    engine = engine_for(
+        host,
+        tmp_path,
+        STOP,
+        workload_pids=service._workload_pids,
+        unmatched_pids=service.engine._unmatched_pids,
+    )
+    return service, engine
+
+
+@contextmanager
+def _unidentified(host: SyntheticGuardHost, key: ProcessKey, kind: str) -> Iterator[None]:
+    """The lists have ``key``, but the system answers for its PID as ``kind`` says."""
+    answer = _answers(kind)
+
+    def key_of(pid: int) -> ProcessKey | None:
+        if pid != key.pid:
+            return SyntheticGuardHost.key_of(host, pid)
+        found = answer(host, pid)
+        return None if found is None else ProcessKey(pid, found)
+
+    def started(pid: int) -> int | None:
+        hidden = pid == key.pid and kind == "always"
+        return None if hidden else SyntheticGuardHost.started(host, pid)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(host, "key_of", key_of)
+        patch.setattr(host, "started", started)
+        yield
+
+
+@pytest.mark.parametrize("answer", ["once", "always", "refused", "known"])
+@pytest.mark.parametrize("below", [False, True])
+@pytest.mark.parametrize("watched", [False, True])
+def test_a_listed_member_of_a_scope_is_never_touched_whatever_its_identity(
+    tmp_path: Path, watched: bool, below: bool, answer: str
+) -> None:
+    """``below``: the heavy one is a child of the member and not in the scope itself.
+    ``watched``: both were known to be nobody's before the scope was declared. Once identified
+    or listed under a PID of the scope, they stay protected after the reservation; if the
+    system refuses to answer, nobody was ever identified, so the scope stays."""
+    host = pressed()
+    member = host.spawn("python" if below else "pytest", memory=GIB)
+    heavy_one = host.spawn("pytest", parent=member, memory=GIB) if below else member
+    held: list[int] = []
+    _, engine = _scoped(tmp_path, host, lambda _: tuple(held))
+    if watched:
+        run(engine, host, 4)
+    held.append(member.pid)
+    host.set_memory(heavy_one, 46 * GIB)
+    with _unidentified(host, member, answer):
+        run(engine, host, 16)
+        assert not host.calls
+        if answer != "refused":
+            held.clear()
+        run(engine, host, 16)
+    assert not host.calls
+    assert host.alive(member)
+    assert host.alive(heavy_one)
+    engine.close()
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("deep", [False, True])
+def test_what_a_member_left_that_ended_before_it_was_identified_is_never_touched(
+    tmp_path: Path, deep: bool, scoped: bool
+) -> None:
+    """The scope still named the member, which then ended before its start time was read.
+    ``scoped``: what it left is in the scope too."""
+    host = pressed()
+    member = host.spawn("python", memory=GIB)
+    above = host.spawn("python", parent=member, memory=GIB) if deep else member
+    child = host.spawn("pytest", parent=above, memory=46 * GIB)
+    left = (child.pid,) if scoped else ()
+
+    def scopes(_: str) -> tuple[int, ...]:
+        if not host.alive(member):
+            return left
+        host.exit(member)
+        return (member.pid, *left)
+
+    service, engine = _scoped(tmp_path, host, scopes)
+    run(engine, host, 2)
+    assert service._unmatched == {member.pid}
+    late = host.spawn("pytest", parent=child, memory=GIB)
+    run(engine, host, 16)
+    assert not host.calls
+    assert host.alive(child)
+    assert host.alive(late)
+    assert not service._unmatched
+    assert not engine._unmatched
+    engine.close()
+
+
+def test_a_later_process_with_the_pid_of_an_ended_member_is_not_taken_for_it(
+    tmp_path: Path,
+) -> None:
+    """The member ended before it was identified; what it left stays protected."""
+    host = pressed()
+    member = host.spawn("python", memory=GIB)
+    child = host.spawn("pytest", parent=member, memory=GIB)
+
+    def scopes(_: str) -> tuple[int, ...]:
+        if not host.alive(member):
+            return ()
+        host.exit(member)
+        return (member.pid,)
+
+    service, engine = _scoped(tmp_path, host, scopes)
+    run(engine, host, 2)
+    assert service._unmatched == {member.pid}
+    host._next_pid = member.pid
+    later = host.spawn("pytest", memory=46 * GIB)
+    assert later.pid == member.pid
+    run(engine, host, 16)
+    assert not host.alive(later)
+    assert host.alive(child)
+    assert {call.key for call in host.calls} == {later}
+    assert member not in engine._ancestry.spared
+    engine.close()
+
+
+def test_a_list_newer_than_the_scopes_protects_an_unidentified_pid_only_meanwhile(
+    tmp_path: Path,
+) -> None:
+    """The guard lists again after a pause and does not walk the scopes for that. Whoever has
+    the PID by then may be the member that the list before missed, or a later process."""
+    host = pressed()
+    member = host.spawn("python", memory=GIB)
+
+    def scopes(_: str) -> tuple[int, ...]:
+        if not host.alive(member):
+            return ()
+        host.exit(member)
+        return (member.pid,)
+
+    _, engine = _scoped(tmp_path, host, scopes)
+    run(engine, host, 2)
+    host._next_pid = member.pid
+    later = host.spawn("pytest", memory=46 * GIB)
+    below = host.spawn("python", parent=later, memory=GIB)
+    assert engine._look_again(host.host)
+    assert {later.pid, below.pid} <= engine._ancestry.untouchable
+    run(engine, host, 16)
+    assert not host.alive(later)
+    engine.close()
+
+
+def test_what_was_nobodys_is_left_alone_once_its_hidden_parent_is_an_unidentified_member(
+    tmp_path: Path,
+) -> None:
+    host = pressed()
+    member = host.spawn("python", memory=GIB)
+    child = host.spawn("pytest", parent=member, memory=GIB)
+    held: list[int] = []
+    _, engine = _scoped(tmp_path, host, lambda _: tuple(held))
+    run(engine, host, 4)
+    held.append(member.pid)
+    host.set_memory(child, 46 * GIB)
+    with _asked(host, member, "always"):
+        run(engine, host, 16)
+    run(engine, host, 16)
+    assert not host.calls
+    assert host.alive(child)
+    engine.close()
+
+
 def test_a_child_of_an_unlisted_workload_stays_protected_after_its_lease(tmp_path: Path) -> None:
     host = pressed()
     workload = host.spawn("python", memory=GIB)

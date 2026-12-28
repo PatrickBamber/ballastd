@@ -90,7 +90,7 @@ class Ancestry:
         self._unmatched: frozenset[int] = frozenset()
         self._newest = 0
         """The latest start in the last list. If one that is not later is declared only now,
-        what was known to be nobody's may be below it."""
+        what was known to be nobody's may be below it. The same goes for a new unmatched PID."""
 
     def covers(self, key: ProcessKey) -> bool:
         return key in self.spared or key in self._unknown
@@ -105,11 +105,15 @@ class Ancestry:
     ) -> None:
         """Works out :attr:`untouchable` for a new list. ``ended`` tells whether a process that
         is missing from it has ended for sure; only then it is forgotten. ``unmatched`` are
-        PIDs of declared workloads whose start time is not known."""
+        PIDs of declared workloads whose start time is not known. A listed process with such
+        a PID that is not in ``declared`` is of unknown descent, and so is what is below it.
+        They count for this list only."""
         self._forget(rows, ended)
+        before = self._unmatched | {key.pid for key in self._declared}
         self._unmatched = frozenset(unmatched)
         now = frozenset(declared)
-        if any(key.started <= self._newest for key in now - self._declared):
+        appeared = self._unmatched - before - {key.pid for key in now}
+        if appeared or any(key.started <= self._newest for key in now - self._declared):
             self._others = frozenset()
         self._declared = now
         self._newest = max((row.key.started for row in rows), default=0)
@@ -169,6 +173,9 @@ class Ancestry:
             daemon = row.key.pid == self._daemon or classify.is_daemon(row)
             if above is _Descent.OURS or daemon or row.key in ours:
                 return _Descent.OURS
+            if row.key.pid in self._unmatched:
+                self._unknown[row.key] = claim or _Claim(row.parent, False, False)
+                return _Descent.UNKNOWN
             if row.key in others:
                 return _Descent.OTHER
             if claim is None or claim.parent == row.parent:

@@ -129,7 +129,8 @@ class GuardEngine:
     settings: GuardSettings
     state: PressureState
     _declared: tuple[ProcessKey, ...] = ()
-    """What the last look at the declared workloads found."""
+    """What the last look at the declared workloads found, with the listed processes that have
+    a PID of :attr:`_unmatched`."""
     _unmatched: tuple[int, ...] = ()
     """PIDs that it found and that the system did not know."""
     _found: tuple[holds.Hold, ...] = ()
@@ -805,9 +806,13 @@ class GuardEngine:
         unmatched: tuple[int, ...],
         now: int,
     ) -> None:
+        """``rows`` were read before ``unmatched`` was found. So a listed process with such a
+        PID is the member itself, or had ended by then: it is declared under the start time
+        that the list has. A later process with that PID has another one."""
         alive = {row.key for row in rows}
         gone = [key for key in self._holds if key not in alive and self._ended_for_sure(host, key)]
-        self._declared, self._unmatched = declared, unmatched
+        members = {row.key for row in rows if row.key.pid in unmatched}
+        self._declared, self._unmatched = (*declared, *members), unmatched
         self._trace(host, rows)
         launched = self._read_launches()
         self._fresh = self._listed = True
