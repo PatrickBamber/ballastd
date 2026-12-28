@@ -268,11 +268,12 @@ def test_what_is_recorded_as_apart_is_left_alone_with_all_below() -> None:
         holds.Hold(older, "synthetic"),
     )
     host.refused.add(("restore", parent.pid))
-    left, problems = holds.undo(records, host.host, "synthetic")
-    assert {each.key for each in left} == {parent, older}
+    left, own, problems = holds.undo(records, host.host, "synthetic")
+    assert ([each.key for each in left], set(own)) == ([parent], {older})
     assert problems
     host.refused.clear()
-    assert holds.undo(left, host.host, "synthetic") == ((), ())
+    left, own, problems = holds.undo(left, host.host, "synthetic", own)
+    assert (left, set(own), problems) == ((), {parent}, ())
     assert host.niceness(parent) == 0
     assert [host.niceness(key) for key in (older, below, system)] == [10, 10, 10]
 

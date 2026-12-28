@@ -780,3 +780,85 @@ def test_a_child_that_was_put_back_is_no_heir_of_a_parent_that_was_not(
     host.refused.clear()
     engine.close()
     assert (host.niceness(root), host.niceness(child)) == (0, 3)
+
+
+@pytest.mark.parametrize("steps", [1, 2])
+def test_who_is_left_alone_stays_so_when_an_earlier_record_is_taken_over(
+    tmp_path: Path, steps: int
+) -> None:
+    host = pressed()
+    root = host.spawn("node", memory=20 * GIB)
+    older = host.spawn("ollama", parent=root, memory=20 * GIB)
+    host.lower(older, nice=True)
+    run(lowering(host, tmp_path, act_on=["node"]), host, 4)
+    host.refused.add(("restore", root.pid))
+    engine = lowering(host, tmp_path, act_on=["node"])
+    engine.recover()
+    run(engine, host, 2 * steps)
+    assert root in engine._holds
+    host.refused.clear()
+    engine.close()
+    assert (host.niceness(root), host.niceness(older)) == (0, 10)
+
+
+def test_an_earlier_parent_that_is_released_leaves_a_child_taken_over_alone(
+    tmp_path: Path,
+) -> None:
+    host = pressed()
+    root = host.spawn("node", memory=20 * GIB)
+    child = host.spawn("ollama", parent=root, memory=20 * GIB)
+    host._find(child).nice = 3
+    both = ["node", "model_server"]
+    run(lowering(host, tmp_path, act_on=both), host, 4)
+    host.refused |= {("restore", root.pid), ("restore", child.pid)}
+    engine = lowering(host, tmp_path, act_on=["model_server"])
+    engine.recover()
+    run(engine, host, 2)
+    assert child in engine._holds
+    host.refused.clear()
+    run(engine, host, 2)
+    assert (host.niceness(root), host.niceness(child)) == (0, 5)
+    engine.close()
+    assert (host.niceness(root), host.niceness(child)) == (0, 3)
+
+
+def test_who_failed_to_be_lowered_and_was_paused_is_still_left_alone(tmp_path: Path) -> None:
+    host = pressed()
+    host.spawn("pytest", memory=GIB)
+    root = host.spawn("pytest", memory=20 * GIB)
+    child = host.spawn("python", parent=root, memory=20 * GIB)
+    host._find(child).nice = 3
+    host.refused.add(("lower", child.pid))
+    engine = engine_for(host, tmp_path, watchdog=Dog())
+    run(engine, host, 10)
+    assert host.paused() == {root, child}
+    assert child in engine._apart
+    engine.close()
+    assert (host.niceness(root), host.niceness(child)) == (0, 3)
+
+
+def test_only_what_is_near_a_lowered_process_is_recorded_as_left_alone(tmp_path: Path) -> None:
+    host = pressed()
+    host.spawn("cargo", memory=20 * GIB)
+    root = host.spawn("pytest", memory=20 * GIB)
+    for _ in range(5):
+        host.spawn("python", parent=root, memory=GIB)
+    engine = lowering(host, tmp_path)
+    run(engine, host, 4)
+    assert len(engine._holds) == 7
+    engine.configure(engine.settings.model_copy(update={"act_on": ("compiler",)}))
+    run(engine, host, 2)
+    assert (len(engine._holds), engine._apart) == (1, {})
+    engine.close()
+    assert holds.Journal(tmp_path / holds.FILE_NAME).load() == ((), None)
+
+
+def test_a_lowering_that_fails_leaves_no_record_behind(tmp_path: Path) -> None:
+    host = pressed()
+    root = host.spawn("pytest", memory=40 * GIB)
+    host.refused.add(("lower", root.pid))
+    engine = lowering(host, tmp_path)
+    run(engine, host, 2)
+    assert engine.status().problems
+    engine.close()
+    assert holds.Journal(tmp_path / holds.FILE_NAME).load() == ((), None)

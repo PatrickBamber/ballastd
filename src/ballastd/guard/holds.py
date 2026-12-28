@@ -206,13 +206,15 @@ def heirs(
                 yield row, source
 
 
-def born_of(records: Collection[Hold], rows: Collection[ProcessRow]) -> tuple[Hold, ...]:
+def born_of(
+    records: Collection[Hold], rows: Collection[ProcessRow], skip: Collection[ProcessKey] = ()
+) -> tuple[Hold, ...]:
     """Records for what lowered processes started and nothing was written down for.
 
     A child inherits the lowered priority of its parent. System programs, a daemon of ours
-    and this process are left alone, with what they started."""
+    and this process are left alone, as is what is in ``skip``, with what they started."""
     lowered = {each.key: each for each in records if each.lowered}
-    known = {each.key for each in records}
+    known = {each.key for each in records} | set(skip)
     known |= {row.key for row in rows if row.key.pid == os.getpid() or classify.is_system(row)}
     return tuple(
         Hold(row.key, lowered[source].boot_id, lowered=True, previous=previous)
@@ -250,28 +252,27 @@ def release(
 
 
 def undo(
-    records: Collection[Hold], host: GuardHost, boot_id: str
-) -> tuple[tuple[Hold, ...], tuple[str, ...]]:
-    """Releases ``records``, then what the lowered ones started and nobody recorded.
+    records: Collection[Hold],
+    host: GuardHost,
+    boot_id: str,
+    skip: Collection[ProcessKey] = (),
+) -> tuple[tuple[Hold, ...], frozenset[ProcessKey], tuple[str, ...]]:
+    """Releases ``records``, then what the lowered ones started and nobody recorded, but for
+    ``skip``.
 
     The list of processes is read only once all that is recorded was released, so that a
-    slow one holds up nothing. Gives back what :func:`release` does. For as long as something
-    is still lowered, what has its own priority (again) is recorded as left alone."""
+    slow one holds up nothing. Gives back the records that still have to be undone, what has
+    its own priority (again), and the problems."""
     left, problems = release(records, host.control, boot_id)
     current = [each for each in records if each.boot_id == boot_id]
     if any(each.lowered for each in current):
         try:
-            rows = host.table.read()
-            born = born_of(current, rows)
+            born = born_of(current, host.table.read(), skip)
         except (ProbeError, ControlError, OSError) as exc:
             problems = (*problems, f"the processes cannot be read: {exc}")
         else:
             more, failed = release(born, host.control, boot_id)
             left, problems = (*left, *more), (*problems, *failed)
-            alive = {row.key for row in rows}
-            current = [each for each in (*current, *born) if each.key in alive]
-    if any(each.lowered for each in left):
-        held = {each.key for each in left}
-        apart = dict.fromkeys(each.key for each in current if each.key not in held)
-        left = (*(Hold(key, boot_id) for key in apart), *left)
-    return left, problems
+            current += born
+    low = {each.key for each in left if each.lowered}
+    return left, frozenset(each.key for each in current if each.key not in low), problems

@@ -24,6 +24,7 @@ def test_the_group_of_a_workload_and_what_left_it_are_listed() -> None:
     began = "Tue Dec 22 09:05:01 2026"
     scope = "/ballast-pgrp/70-1"
     rows = [(70, 70, "S"), (71, 70, "S"), (72, 70, "Z"), (80, 80, "S"), (81, 81, "S")]
+    rows += [(pid, pid, "S") for pid in (90, 91, 92)]
 
     def ps(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         text = "".join(f"{pid} 1 {group} {state} 100 {began}\n" for pid, group, state in rows)
@@ -35,7 +36,9 @@ def test_the_group_of_a_workload_and_what_left_it_are_listed() -> None:
     assert read(scope) == (70, 71)
     started = parse_lstart(began)
     probe._known[scope, "escapees"] = frozenset({(80, started), (81, started - 5)})
-    assert read(scope) == (70, 71, 80)
+    probe._known[scope, "members"] = frozenset({(70, started), (90, started)})
+    probe._known[scope, "unsure"] = frozenset({(91, started + 1), (92, started - 1)})
+    assert read(scope) == (70, 71, 80, 90, 91)
 
 
 def test_the_job_of_a_workload_is_listed_through_its_bookkeeping() -> None:

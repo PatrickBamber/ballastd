@@ -215,7 +215,10 @@ class GuardEngine:
             records, problem = self._journal.load()
             if problem is not None:
                 self._problem(problem)
-            self._unrecovered = records
+            self._unrecovered = tuple(each for each in records if each.paused or each.lowered)
+            self._apart = {
+                each.key: each for each in records if not each.paused and not each.lowered
+            }
             self._release_earlier(self.host)
 
     def _release_earlier(self, host: GuardHost) -> None:
@@ -227,10 +230,15 @@ class GuardEngine:
         except (ProbeError, OSError) as exc:
             self._problem(f"the processes cannot be read: {exc}")
             return
-        left, problems = holds.undo(self._unrecovered, host, boot_id)
+        self._apart = {key: each for key, each in self._apart.items() if each.boot_id == boot_id}
+        skip = self._holds.keys() | self._apart.keys()
+        left, own, problems = holds.undo(self._unrecovered, host, boot_id, skip)
         for each in problems:
             self._problem(each)
         self._unrecovered = left
+        self._apart.update(self._alone(own - self._holds.keys(), boot_id))
+        if not self._lowered():
+            self._apart = {}
         self._save()
 
     def step(self) -> Relief | None:
@@ -585,7 +593,6 @@ class GuardEngine:
                     ticket.used_bytes = used.get(ticket.ticket_id, 0)
             for key in gone:
                 del self._holds[key]
-            self._apart = {key: each for key, each in self._apart.items() if key in alive}
             roots = {tree.root for tree in self._trees}
             roots |= {done.root for done in self._holds.values()}
             self._history = policy.forget(self._history, roots)
@@ -593,7 +600,7 @@ class GuardEngine:
         control = host.control
         for key in gone:
             control.forget(key)
-        if self._set_apart() or gone:
+        if self._prune() | self._set_apart() or gone:
             self._save()
         can_pause = control.pause_problem() is None
         decisions = policy.decide(state, trees, history, self.settings, now, can_pause=can_pause)
@@ -676,7 +683,7 @@ class GuardEngine:
                 self._apart = {
                     key: each
                     for key, each in {**apart, **self._alone(older, boot_id)}.items()
-                    if key not in new
+                    if key not in new or not new[key].hold.lowered
                 }
             if not self._save():
                 with self._lock:
@@ -688,6 +695,7 @@ class GuardEngine:
                 key for key, done in self._holds.items() if done.hold.lowered
             }
             self._apart.update(self._alone(failed, boot_id))
+            self._prune()
             self._save()
         now_held = [self._holds.get(row.key) for row in tree.members]
         return sum(
@@ -711,11 +719,7 @@ class GuardEngine:
         new: dict[ProcessKey, _Done] = {}
         by_pid = {key.pid: (key, done.hold) for key, done in self._holds.items()}
         heirs = {pid for pid, (_, hold) in by_pid.items() if hold.lowered}
-        earlier = {
-            each.key: each
-            for each in self._unrecovered
-            if each.boot_id == boot_id and (each.paused or each.lowered)
-        }
+        earlier = {each.key: each for each in self._unrecovered if each.boot_id == boot_id}
         taken: set[ProcessKey] = set()
         for row in tree.members:
             if not row.mine or row.key.pid == self._daemon:
@@ -769,10 +773,7 @@ class GuardEngine:
         it too; ``heirs`` are those this holds for. The same goes for an orphan in a held
         tree that needs no change."""
         own = host.control.peek(row.key, nice=self.settings.renice)
-        if row.key in self._apart or any(
-            row.key == each.key and not each.paused and not each.lowered
-            for each in self._unrecovered
-        ):
+        if row.key in self._apart:
             return own
         parent = by_pid.get(row.parent)
         source = None
@@ -780,10 +781,10 @@ class GuardEngine:
             if parent[0].started <= row.key.started:
                 source = parent[1]
         elif not own and row.key != tree.root:
-            top = self._holds.get(tree.root)
+            top = by_pid.get(tree.root.pid)
             orphan = all(row.parent != each.key.pid for each in tree.members)
-            if orphan and top is not None and top.hold.lowered:
-                source = top.hold
+            if orphan and top is not None and top[0] == tree.root and top[0].pid in heirs:
+                source = top[1]
         if source is None:
             return own
         heirs.add(row.key.pid)
@@ -799,17 +800,45 @@ class GuardEngine:
             or classify.is_protected(row, self.settings)
         )
 
+    def _lowered(self) -> dict[ProcessKey, holds.Hold]:
+        """All that is lowered now, also by an earlier run."""
+        found = {each.key: each for each in self._unrecovered if each.lowered}
+        found |= {key: done.hold for key, done in self._holds.items() if done.hold.lowered}
+        return found
+
+    def _prune(self) -> bool:
+        """Keeps of what is left alone only what could be taken for an heir: it is below a
+        lowered process, or in the tree of one. Whether anything went."""
+        if not self._apart:
+            return False
+        lowered = self._lowered()
+        near: set[ProcessKey] = set()
+        if lowered:
+            near = {row.key for row, _ in holds.heirs(lowered, self._rows)} | lowered.keys()
+            for tree in self._trees:
+                if tree.root in lowered:
+                    near |= {row.key for row in tree.members}
+        kept = {key: each for key, each in self._apart.items() if key in near}
+        changed, self._apart = kept.keys() != self._apart.keys(), kept
+        return changed
+
     def _set_apart(self) -> bool:
         """Records what lowered processes started and nobody may change, for a watchdog that
-        knows neither the settings nor the workloads. Whether there is anything new."""
-        lowered = {key: done.hold for key, done in self._holds.items() if done.hold.lowered}
+        knows neither the settings nor the workloads. What is below that needs no record.
+        Whether there is anything new."""
+        lowered = self._lowered()
         if not lowered:
-            changed, self._apart = bool(self._apart), {}
-            return changed
+            return False
+        found: dict[ProcessKey, holds.Hold] = {}
+        below: set[int] = set()
         skip = self._holds.keys() | self._apart.keys()
-        below = holds.heirs(lowered, self._rows, skip)
-        found = {row.key: lowered[source].boot_id for row, source in below if self._never(row)}
-        self._apart.update({key: holds.Hold(key, boot) for key, boot in found.items()})
+        for row, source in holds.heirs(lowered, self._rows, skip):
+            if row.parent in below:
+                below.add(row.key.pid)
+            elif self._never(row):
+                below.add(row.key.pid)
+                found[row.key] = holds.Hold(row.key, lowered[source].boot_id)
+        self._apart.update(found)
         return bool(found)
 
     def _change(self, host: GuardHost, key: ProcessKey, pause: bool, lower: bool) -> None:
@@ -861,6 +890,7 @@ class GuardEngine:
             self._fresh = True
             self._look_again(host)
         skip = self._holds.keys() | self._apart.keys()
+        skip |= {each.key for each in self._unrecovered}
         skip |= {row.key for row in self._rows if self._never(row)}
         born: dict[ProcessKey, _Done] = {}
 
@@ -910,11 +940,10 @@ class GuardEngine:
             for key, done in {**lowered, **born}.items():
                 if key not in after or not after[key].hold.lowered:
                     self._apart[key] = holds.Hold(key, done.hold.boot_id)
-        if after != self._holds:
-            with self._lock:
-                self._holds = after
-            if not any(done.hold.lowered for done in after.values()):
-                self._apart = {}
+        changed = after != self._holds
+        with self._lock:
+            self._holds = after
+        if self._prune() or changed:
             self._save()
 
     def _undo(
