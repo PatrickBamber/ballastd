@@ -370,3 +370,46 @@ def test_incompatible_flags(arguments: list[str]) -> None:
 def test_committed_baseline() -> None:
     baseline = hygiene.load_baseline(_ROOT / "scripts" / "hygiene_history_baseline.json")
     assert len(baseline) == 23
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be"])
+def test_secret_in_text_with_nul_bytes(
+    repo: Repo, capsys: pytest.CaptureFixture[str], encoding: str
+) -> None:
+    repo.commit({"leak.txt": f"key {_token()}\n".encode(encoding)})
+    code, out, err = _run(capsys, repo.root)
+    assert code == 1
+    assert "leak.txt:1: [github_token]" in err
+    assert _token() not in out + err
+
+
+def test_unknown_commit_header_is_scanned(repo: Repo, capsys: pytest.CaptureFixture[str]) -> None:
+    raw = hygiene._git_bytes(repo.root, "cat-file", "commit", "HEAD")
+    changed = raw.replace(b"\n\n", f"\nnote {_token()}\n\n".encode(), 1)
+    made = repo.git("hash-object", "-t", "commit", "-w", "--stdin", "--literally", stdin=changed)
+    repo.publish("odd", made)
+    code, out, err = _run(capsys, repo.root)
+    assert code == 1
+    assert f"commit {made}:" in err
+    assert _token() not in out + err
+
+
+def test_blocked_term_in_a_noreply_address(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "fixtureorg@users.noreply.github.com")
+    repo.commit({})
+    blocked = frozenset({hygiene.hash_term("fixtureorg")})
+    report = hygiene.scan_history(repo.root, blocked_hashes=blocked)
+    assert [found.rule for found in report.findings] == ["blocked_org_name"]
+
+
+def test_grafts_fail_closed(repo: Repo, capsys: pytest.CaptureFixture[str]) -> None:
+    head = repo.git("rev-parse", "HEAD")
+    (repo.root / ".git" / "info").mkdir(exist_ok=True)
+    (repo.root / ".git" / "info" / "grafts").write_text(head + "\n", encoding="utf-8")
+    code, _, err = _run(capsys, repo.root)
+    assert code == 2
+    assert "grafts" in err
+
+
+def test_source_too_complex_to_parse_is_no_crash() -> None:
+    assert hygiene.scan_text("a = '1.2'\n" + "-" * 200_000 + "1\n") == []

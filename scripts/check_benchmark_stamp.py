@@ -52,8 +52,9 @@ HEADING = re.compile(r"^ {0,3}#{1,6}\s+(.*?)\s*#*\s*$")
 ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
 NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)*")
 FIGURE = re.compile(
-    "\\d\\s?(?:%|\u00d7|x(?![\\w-])|(?:ms|\u00b5s|\u03bcs|s|seconds?|minutes?|times|[KMG]i?B|"
-    "tokens(?: per second)?|jobs(?:/min| per minute)?|calls|MB/s)(?![\\w-]))"
+    "\\d\\s?(?:%|\u00d7|x(?![\\w-])|(?:ns|ms|\u00b5s|\u03bcs|s|h|seconds?|minutes?|hours?|times|[KMG]i?B|"
+    "tok(?:ens)?(?:/s| per second)?|(?:req|requests|ops|jobs)(?:/s|/min| per second| per minute)|"
+    "jobs|calls|MB/s)(?![\\w-]))"
 )
 WORD = re.compile(
     r"\bmedians?\b|\bp9\d\b|\bpercentiles?\b|\bthroughput\b|\blatency\b[^.]*\b(?:fell|rose|dropped)\b|"
