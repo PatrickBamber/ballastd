@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -349,6 +350,133 @@ def test_the_watchdog_tries_again_to_read_the_journal(
     monkeypatch.setattr(hostos, "open_private", flaky)
     watchdog.watch(tmp_path / holds.FILE_NAME, host.host, io.BytesIO(b""))
     assert not host.paused()
+
+
+def _taken_over(
+    host: SyntheticGuardHost, journal: holds.Journal, before: ProcessKey | None
+) -> ProcessKey:
+    """A new daemon resumes what the one before left, and pauses and records another."""
+    if before is not None:
+        host.resume(before)
+    other = host.spawn("other")
+    host.pause(other)
+    journal.save([record(other)])
+    return other
+
+
+@pytest.mark.parametrize("error", [errno.EMFILE, errno.EIO])
+def test_a_journal_replaced_before_the_watchdog_could_read_it_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int
+) -> None:
+    host, path = _paused(tmp_path)
+    (key,) = host.paused()
+    opened = hostos.open_private
+    others: list[ProcessKey] = []
+    reads: list[int] = []
+
+    def flaky(name: Path, flags: int, feature: str) -> int:
+        if not flags & (os.O_WRONLY | os.O_RDWR):
+            reads.append(flags)
+            if len(reads) == 1:
+                raise OSError(error, "not now")
+        return opened(name, flags, feature)
+
+    def sleep(_: float) -> None:
+        if not others:
+            others.append(_taken_over(host, holds.Journal(path), key))
+
+    monkeypatch.setattr(hostos, "open_private", flaky)
+    monkeypatch.setattr(time, "sleep", sleep)
+    watchdog.watch(path, host.host, io.BytesIO(b""))
+    assert others
+    assert host.paused() == set(others)
+
+
+def test_a_journal_replaced_while_the_watchdog_reads_it_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, path = _paused(tmp_path)
+    (key,) = host.paused()
+    opened = hostos.open_private
+    others: list[ProcessKey] = []
+
+    def late(name: Path, flags: int, feature: str) -> int:
+        if not flags & (os.O_WRONLY | os.O_RDWR) and not others:
+            others.append(_taken_over(host, holds.Journal(path), key))
+        return opened(name, flags, feature)
+
+    monkeypatch.setattr(hostos, "open_private", late)
+    watchdog.watch(path, host.host, io.BytesIO(b""))
+    assert others
+    assert host.paused() == set(others)
+
+
+def test_a_journal_that_appears_after_the_daemon_was_lost_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = SyntheticGuardHost()
+    path = tmp_path / holds.FILE_NAME
+    opened = hostos.open_private
+    others: list[ProcessKey] = []
+
+    def refused(name: Path, flags: int, feature: str) -> int:
+        if not flags & (os.O_WRONLY | os.O_RDWR) and not others:
+            others.append(_taken_over(host, holds.Journal(path), None))
+            raise OSError(errno.EMFILE, "Too many open files")
+        return opened(name, flags, feature)
+
+    monkeypatch.setattr(hostos, "open_private", refused)
+    watchdog.watch(path, host.host, io.BytesIO(b""))
+    if not others:
+        others.append(_taken_over(host, holds.Journal(path), None))
+    assert host.paused() == set(others)
+
+
+def test_a_journal_nobody_could_look_at_is_released_only_if_it_is_from_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    looked = Path.stat
+    opened = hostos.open_private
+    blind = [True]
+
+    def stat(name: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if name.name == holds.FILE_NAME and blind[0]:
+            raise OSError(errno.EIO, "not now")
+        return looked(name, follow_symlinks=follow_symlinks)
+
+    def refused(name: Path, flags: int, feature: str) -> int:
+        if not flags & (os.O_WRONLY | os.O_RDWR) and blind[0]:
+            raise OSError(errno.EIO, "not now")
+        return opened(name, flags, feature)
+
+    def left_paused(replaced: bool) -> tuple[frozenset[ProcessKey], set[ProcessKey]]:
+        directory = tmp_path / str(replaced)
+        directory.mkdir()
+        host, path = _paused(directory)
+        (key,) = host.paused()
+        before = path.stat().st_mtime_ns
+        others: set[ProcessKey] = set()
+
+        def sleep(_: float) -> None:
+            if blind[0] and replaced:
+                others.add(_taken_over(host, holds.Journal(path), key))
+                later = before + 10**10
+                os.utime(path, ns=(later, later))
+            blind[0] = False
+
+        with monkeypatch.context() as patch:
+            blind[0] = True
+            patch.setattr(Path, "stat", stat)
+            patch.setattr(hostos, "open_private", refused)
+            patch.setattr(time, "sleep", sleep)
+            watchdog.watch(path, host.host, io.BytesIO(b""))
+        assert not blind[0]
+        return host.paused(), others
+
+    assert left_paused(False) == (frozenset(), set())
+    paused, others = left_paused(True)
+    assert others
+    assert paused == others
 
 
 def test_the_watchdog_tries_a_process_that_ended_meanwhile_no_more(tmp_path: Path) -> None:

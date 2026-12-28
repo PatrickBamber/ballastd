@@ -1291,3 +1291,38 @@ def test_a_journal_that_was_never_read_is_never_replaced(
     again.recover()
     assert not host.paused()
     again.close()
+
+
+@pytest.mark.parametrize("action", ["stop", "pause", "deprioritise"])
+def test_nothing_is_changed_or_asked_until_the_journal_was_read(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    journal.save([])
+    before = journal.path.read_bytes()
+    heavy(host, 24)
+    new = heavy(host, 22)
+    config = GuardSettings.model_validate(
+        {"unmanaged_action": action, "declared_action": "idle", "stop_after_s": 6.0}
+    )
+    dog = Dog()
+    engine = engine_for(host, tmp_path, config, watchdog=dog)
+    with monkeypatch.context() as patch:
+        _unreadable_journal(patch)
+        engine.recover()
+        asked = run(engine, host, 30)
+        assert not host.calls
+        assert all(host.alive(key) for key in new)
+        assert set(asked) == {None}
+        status = engine.status()
+        assert status.level == "critical"
+        assert status.trees
+        assert status.relief is None
+        assert not status.held
+        assert any("cannot be read" in each for each in status.problems)
+        assert not any(entry.kind in ("decision", "relief") for entry in engine.entries(100))
+    assert not dog.starts
+    assert journal.path.read_bytes() == before
+    assert "idle" in run(engine, host, 30)
+    assert host.calls
+    engine.close()

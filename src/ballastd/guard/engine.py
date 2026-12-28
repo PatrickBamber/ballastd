@@ -57,6 +57,7 @@ _NS: Final = 1_000_000_000
 _CALM_TABLE_S: Final = 10.0
 _SLEPT_S: Final = 30.0
 _BEAT_S: Final = 5.0
+_UNDOING: Final = (DecisionKind.RESUME, DecisionKind.RESTORE)
 _ROUNDS: Final = 3
 _LOG_TREES: Final = 10
 _STATUS_TREES: Final = 50
@@ -190,7 +191,7 @@ class GuardEngine:
         self._holds: dict[ProcessKey, _Done] = {}
         self._unread = False
         """Set by :meth:`recover` until the journal was read. While nobody knows what an earlier
-        run left in it, it is not replaced."""
+        run left in it, it is not replaced, and no process is changed but to undo a change."""
         self._unrecovered: tuple[holds.Hold, ...] = ()
         self._apart: dict[ProcessKey, holds.Hold] = {}
         """What is below a lowered process but has nothing to restore, see :class:`Hold`."""
@@ -327,7 +328,7 @@ class GuardEngine:
         elif not state.known:
             self._release_all()
         self._sample(now)
-        relief = policy.relief(state, settings, now)
+        relief = None if self._unread else policy.relief(state, settings, now)
         if relief != self._relief:
             self._note("relief", urgent=True, level=_level_name(state), reason=relief or "none")
         with self._lock:
@@ -365,7 +366,7 @@ class GuardEngine:
                 self._trees = self._group(self._rows, self._pids, launched)
                 trees, history, state = self._trees, self._history, self.state
             for decision in policy.decide(state, trees, history, settings, now):
-                if decision.kind in (DecisionKind.RESUME, DecisionKind.RESTORE):
+                if decision.kind in _UNDOING:
                     self._execute(self.host, decision, now)
 
     def request(self, request: TicketRequest) -> TicketAnswer:
@@ -624,6 +625,8 @@ class GuardEngine:
             self._save()
         can_pause = control.pause_problem() is None
         decisions = policy.decide(state, trees, history, self.settings, now, can_pause=can_pause)
+        if self._unread:
+            decisions = tuple(each for each in decisions if each.kind in _UNDOING)
         pausing = any(each.kind is DecisionKind.PAUSE for each in decisions)
         if pausing and control.outlives_daemon and not self._guardian():
             self._problem("the watchdog cannot be started, so nothing is paused")

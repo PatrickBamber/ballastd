@@ -91,10 +91,12 @@ def watch(
 
 
 def _version(path: Path) -> tuple[int, int] | None:
-    """Tells one saved file from the next; ``None`` if there is none or nobody can tell."""
+    """Tells one saved file from the next; ``None`` if there is none.
+
+    Raises :class:`OSError` if nobody can tell."""
     try:
         found = path.stat(follow_symlinks=False)
-    except OSError:
+    except FileNotFoundError:
         return None
     return found.st_ino, found.st_mtime_ns
 
@@ -102,18 +104,35 @@ def _version(path: Path) -> tuple[int, int] | None:
 def _release(path: Path, host: GuardHost) -> None:
     """Releases all that ``path`` lists, and tries again what fails for :data:`_RETRY_S`.
 
-    Each attempt proves anew which process it is; one that is gone is not tried again. A
-    daemon that saves the file meanwhile has taken over, and what it pauses is left alone."""
+    Each attempt proves anew which process it is; one that is gone is not tried again. Only
+    the file that was there when the daemon was lost counts. One that replaced it, or came
+    where none was, is of a daemon that has taken over, and what it pauses is left alone. If
+    the file could not be looked at then, one saved later is taken for such a one. While
+    nobody can tell which file is there, nothing is released."""
+    lost = time.time_ns()
     deadline = time.monotonic() + _RETRY_S
     wait = _FIRST_WAIT_S
     version: tuple[int, int] | None = None
+    with suppress(OSError):
+        version = _version(path)
+        if version is None:
+            return
     records: tuple[holds.Hold, ...] | None = None
     own: frozenset[ProcessKey] = frozenset()
     while True:
         try:
+            current = _version(path)
+            if version is None:
+                if current is None or current[1] > lost:
+                    return
+                version = current
+            elif current not in (None, version):
+                return
             if records is None:
-                version = _version(path)
-                records, _ = holds.Journal(path).load()
+                found, _ = holds.Journal(path).load()
+                if _version(path) not in (None, version):
+                    return
+                records = found
             records, released, _ = holds.undo(records, host, host.table.boot_id(), own)
             own |= released
         except (ProbeError, OSError):
@@ -125,9 +144,6 @@ def _release(path: Path, host: GuardHost) -> None:
             return
         time.sleep(min(wait, left))
         wait = min(2 * wait, _LONGEST_WAIT_S)
-        known = records is not None and version is not None
-        if known and _version(path) not in (None, version):
-            return
 
 
 def main(argv: list[str] | None = None) -> int:
