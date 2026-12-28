@@ -89,6 +89,11 @@ and opens no port. The wrapper counts other wrappers through private slot files.
   PID already when the start time was read. If it is a member itself, the next look finds it.
 - macOS has no handle that stays with one process, so a tiny window remains between the check
   and the signal.
+- Linux sets priorities by thread ID, and no handle keeps one from being given out again. So each
+  thread is proven to be one of the process right before a change. After lowering it is looked
+  up again, and what got the ID in between gets its priority back. Two things cannot be undone:
+  a niceness, which an ordinary user cannot lower again, and a priority given back to a later
+  process that was itself low and got the ID in the moment of the call.
 - Not verified on real macOS or Windows hardware beyond CI.
 
 ## Follow-ups

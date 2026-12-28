@@ -426,6 +426,147 @@ def test_linux_lower_and_restore_thread_by_thread(tmp_path: Path) -> None:
     assert calls.nice == {10: 10, 15: 10, 16: 10}
 
 
+class ReusedThreadCalls(FakeLinuxCalls):
+    """During the call ``at`` a thread ends, and its ID goes to a later process."""
+
+    def __init__(self, root: Path, at: tuple[str, int], *, tid: int = 15, late: bool = False):
+        super().__init__()
+        self.root = root
+        self.at: tuple[str, int] | None = at
+        self.tid = tid
+        self.late = late
+        self.own = (0, 0, 0)
+        """I/O class, scheduler and niceness of the later process."""
+
+    def _reuse(self, name: str, tid: int, *, late: bool = False) -> None:
+        if self.at != (name, tid) or self.late != late:
+            return
+        self.at = None
+        if self.tid != 10:
+            (self.root / f"10/task/{self.tid}").rmdir()
+        linux_process(self.root, self.tid, started=501)
+        self.io[self.tid], self.sched[self.tid], self.nice[self.tid] = self.own
+
+    def ioprio_get(self, tid: int) -> int:
+        self._reuse("ioprio_get", tid)
+        return super().ioprio_get(tid)
+
+    def ioprio_set(self, tid: int, value: int) -> None:
+        self._reuse("ioprio_set", tid)
+        super().ioprio_set(tid, value)
+        self._reuse("ioprio_set", tid, late=True)
+
+    def get_scheduler(self, tid: int) -> int:
+        self._reuse("get_scheduler", tid)
+        return super().get_scheduler(tid)
+
+    def set_scheduler(self, tid: int, policy: int) -> None:
+        self._reuse("set_scheduler", tid)
+        super().set_scheduler(tid, policy)
+        self._reuse("set_scheduler", tid, late=True)
+
+    def of(self, tid: int) -> tuple[int, int]:
+        return self.io.get(tid, 0), self.sched.get(tid, 0)
+
+
+@pytest.mark.parametrize("tid", [10, 15])
+@pytest.mark.parametrize(
+    ("name", "late"),
+    [
+        ("ioprio_get", False),
+        ("ioprio_set", False),
+        ("ioprio_set", True),
+        ("get_scheduler", False),
+        ("set_scheduler", False),
+        ("set_scheduler", True),
+    ],
+)
+def test_linux_a_reused_thread_id_is_not_left_lowered(
+    tmp_path: Path, name: str, late: bool, tid: int
+) -> None:
+    linux_process(tmp_path, 10, threads=(15, 16))
+    calls = ReusedThreadCalls(tmp_path, (name, tid), late=late)
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    key = ProcessKey(10, 500)
+    previous = guard.lower(key, nice=False)
+    assert calls.at is None
+    assert calls.of(15) == (0, 0)
+    assert calls.of(10) == calls.of(16) == (3 << 13, 3)
+    guard.restore(key, previous)
+    assert calls.of(10) == calls.of(15) == calls.of(16) == (0, 0)
+
+
+@pytest.mark.parametrize("at", [("ioprio_get", 10), ("ioprio_get", 15), ("ioprio_set", 10)])
+def test_linux_restore_leaves_a_reused_thread_id_alone(tmp_path: Path, at: tuple[str, int]) -> None:
+    linux_process(tmp_path, 10, threads=(15, 16))
+    calls = ReusedThreadCalls(tmp_path, at)
+    calls.own = (3 << 13, 3, 12)
+    pending, calls.at = calls.at, None
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    key = ProcessKey(10, 500)
+    previous = guard.lower(key, nice=False)
+    calls.at = pending
+    guard.restore(key, previous)
+    assert calls.at is None
+    assert calls.of(15) == (3 << 13, 3)
+    assert calls.of(10) == calls.of(16) == (0, 0)
+
+
+def test_linux_a_process_replaced_while_it_is_lowered_is_not_left_lowered(tmp_path: Path) -> None:
+    linux_process(tmp_path, 10)
+    calls = ReusedThreadCalls(tmp_path, ("ioprio_set", 10), tid=10)
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    assert guard.lower(ProcessKey(10, 500), nice=True) == {}
+    assert calls.at is None
+    assert calls.of(10) == (0, 0)
+    assert calls.nice == {10: 0}
+
+
+class UnreadableCalls(FakeLinuxCalls):
+    """The process cannot be read any more once a thread is lowered."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__()
+        self.root = root
+
+    def ioprio_set(self, tid: int, value: int) -> None:
+        super().ioprio_set(tid, value)
+        if value:
+            damage(self.root, 10, "stat", "garbled")
+
+
+def test_linux_a_thread_that_cannot_be_proven_after_lowering_gets_its_priority_back(
+    tmp_path: Path,
+) -> None:
+    linux_process(tmp_path, 10, threads=(15,))
+    calls = UnreadableCalls(tmp_path)
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    with pytest.raises(ControlError) as failed:
+        guard.lower(ProcessKey(10, 500), nice=False)
+    assert not isinstance(failed.value, ProcessGone)
+    assert calls.io == {10: 0}
+    assert calls.sched == {}
+
+
+class ForeignCalls(ReusedThreadCalls):
+    """The later process belongs to another user."""
+
+    def ioprio_set(self, tid: int, value: int) -> None:
+        super().ioprio_set(tid, value)
+        if self.at is None and tid == self.tid:
+            self.io[tid] = 0
+            raise PermissionError("not allowed")
+
+
+def test_linux_a_thread_id_reused_by_another_user_does_not_stop_the_others(tmp_path: Path) -> None:
+    linux_process(tmp_path, 10, threads=(15, 16))
+    calls = ForeignCalls(tmp_path, ("ioprio_set", 15))
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    assert guard.lower(ProcessKey(10, 500), nice=False) == {"io": 0, "sched": 0}
+    assert calls.of(15) == (0, 0)
+    assert calls.of(10) == calls.of(16) == (3 << 13, 3)
+
+
 class StubbornCalls(FakeLinuxCalls):
     """One thread whose scheduler cannot be set back."""
 

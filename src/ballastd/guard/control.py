@@ -161,7 +161,14 @@ def _pack(name: str, main: int, values: Mapping[int, int]) -> dict[str, int]:
 
 
 class LinuxControl:
-    """Signals through a pidfd; priorities thread by thread."""
+    """Signals through a pidfd; priorities thread by thread.
+
+    A priority can only be set by thread ID, and Linux has no handle that keeps one from
+    being given out again. So each change is made right after the thread was still one of the
+    process, and only if it still has the value that was read before that. Whether it is one
+    is looked up again after lowering it: what was lowered in place of a thread that ended in
+    between gets its priority back.
+    """
 
     outlives_daemon = True
 
@@ -210,14 +217,53 @@ class LinuxControl:
         entries = (self._root / str(key.pid) / "task").iterdir()
         return sorted((int(entry.name) for entry in entries), key=lambda tid: (tid != key.pid, tid))
 
-    def _read_each(self, threads: list[int], get: Callable[[int], int | None]) -> dict[int, int]:
-        found: dict[int, int] = {}
-        for tid in threads:
-            with suppress(ProcessLookupError):
-                value = get(tid)
-                if value is not None:
-                    found[tid] = value
-        return found
+    def _has(self, key: ProcessKey, tid: int) -> bool:
+        """Whether ``tid`` is a thread of the process, also of one whose main thread ended."""
+        try:
+            (self._root / str(key.pid) / "task" / str(tid)).stat()
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        found = linux_stat(self._root, key.pid)
+        return found is not None and found.started == key.started
+
+    def _read(self, key: ProcessKey, tid: int, get: Callable[[int], int | None]) -> int | None:
+        """``None`` also if ``tid`` was no longer a thread of the process after that."""
+        try:
+            value = get(tid)
+        except ProcessLookupError:
+            return None
+        return value if value is not None and self._has(key, tid) else None
+
+    def _put(self, key: ProcessKey, tid: int, step: _Attribute, now: int, new: int) -> bool:
+        """Changes ``now`` to ``new``, and nothing if another value is there by now."""
+        _, get, put, _ = step
+        try:
+            if get(tid) != now:
+                return False
+            put(tid, new)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            if self._has(key, tid):
+                raise
+            return False
+        return True
+
+    def _lower(self, key: ProcessKey, tid: int, step: _Attribute, old: int, new: int) -> bool:
+        """Whether a thread of the process was lowered. Anything else gets ``old`` back, but
+        an ordinary user cannot lower a niceness again."""
+        if not self._put(key, tid, step, old, new):
+            return False
+        kept = False
+        try:
+            kept = self._has(key, tid)
+        finally:
+            if not kept:
+                _, get, put, _ = step
+                with suppress(ProcessLookupError, PermissionError):
+                    if get(tid) == new:
+                        put(tid, old)
+        return kept
 
     def _attributes(self, nice: bool) -> list[_Attribute]:
         calls = self._calls
@@ -253,7 +299,9 @@ class LinuxControl:
             threads = self._threads(key)
             self._prove(key)
             for name, get, _, wanted in self._attributes(nice):
-                before = self._read_each(threads, get)
+                before = {
+                    tid: old for tid in threads if (old := self._read(key, tid, get)) is not None
+                }
                 if any(wanted(old) is not None for old in before.values()):
                     previous.update(_pack(name, key.pid, before))
         return previous
@@ -265,34 +313,37 @@ class LinuxControl:
         with _changing(key):
             threads = self._threads(key)
             self._prove(key)
-            for name, get, put, wanted in self._attributes(nice):
-                before = self._read_each(threads, get)
+            for step in self._attributes(nice):
+                name, get, _, wanted = step
+                before: dict[int, int] = {}
                 changed = False
-                for tid, old in before.items():
-                    new = wanted(old)
-                    if new is None:
+                for tid in threads:
+                    old = self._read(key, tid, get)
+                    if old is None:
                         continue
-                    with suppress(ProcessLookupError):
-                        put(tid, new)
+                    new = wanted(old)
+                    if new is not None:
+                        if not self._lower(key, tid, step, old, new):
+                            continue
                         changed = True
+                    before[tid] = old
                 if changed:
                     previous.update(_pack(name, key.pid, before))
         return previous
 
-    def _restore_io(self, tid: int, value: int) -> None:
-        now = self._calls.ioprio_get(tid)
-        if now is not None and now >> 13 == _IOPRIO_IDLE >> 13:
-            self._calls.ioprio_set(tid, value)
-
-    def _restore_scheduler(self, tid: int, value: int) -> None:
-        if self._calls.get_scheduler(tid) == _SCHED_BATCH:
-            self._calls.set_scheduler(tid, value)
-
-    def _restore_nice(self, tid: int, value: int) -> None:
-        now = self._calls.get_nice(tid)
-        if now is not None and now > value:
-            with suppress(PermissionError):
-                self._calls.set_nice(tid, value)
+    def _restore(self, key: ProcessKey, tid: int, step: _Attribute, value: int) -> None:
+        """Not looked up again after that: a later process with the priority of ``value`` may
+        well have had it from the start, and would be lowered."""
+        name, get, _, _ = step
+        now = self._read(key, tid, get)
+        if now is None:
+            return
+        if name == "nice":
+            if now > value:
+                with suppress(PermissionError):
+                    self._put(key, tid, step, now, value)
+        elif now == _SCHED_BATCH if name == "sched" else now >> 13 == _IOPRIO_IDLE >> 13:
+            self._put(key, tid, step, now, value)
 
     def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
         """What we lowered and is still so. An ordinary user cannot lower a niceness again.
@@ -301,28 +352,23 @@ class LinuxControl:
         if not previous:
             return
         self._prove(key)
-        steps = (
-            ("io", self._restore_io),
-            ("sched", self._restore_scheduler),
-            ("nice", self._restore_nice),
-        )
+        steps = self._attributes(nice=True)
         with _changing(key):
             threads = self._threads(key)
             self._prove(key)
-            failed: list[OSError] = []
+            failed: list[OSError | ProbeError] = []
             for tid in threads:
-                for name, put in steps:
+                for step in steps:
+                    name = step[0]
                     old = previous.get(f"{name}:{tid}", previous.get(name))
                     if old is None:
                         continue
                     try:
-                        put(tid, old)
-                    except ProcessLookupError:
-                        continue
-                    except OSError as exc:
+                        self._restore(key, tid, step, old)
+                    except (OSError, ProbeError) as exc:
                         failed.append(exc)
             if failed:
-                raise OSError(failed[0].errno, failed[0].strerror)
+                raise failed[0]
 
     def forget(self, key: ProcessKey) -> None:
         return None
