@@ -325,9 +325,9 @@ def test_after_the_pressure_they_go_on_in_order_and_only_as_far_as_they_fit(
         assert got == names[:2]
         gate.refuses = lambda: False
         await until(lambda: len(got) == 3)
-        for name in names[1:]:
-            await until(lambda wanted=name: wanted in held)  # type: ignore[misc]
-            orch.release_reservation(held[name], name)
+        for number in range(1, len(names)):
+            await until(lambda count=number: len(got) > count)  # type: ignore[misc]
+            orch.release_reservation(held[got[number]], got[number])
         await asyncio.wait_for(asyncio.gather(*tasks), 10)
         assert sorted(got) == names
         if policy == "fifo":
@@ -699,12 +699,13 @@ def test_requests_that_give_up_on_a_hung_sweep_leave_one_read_behind(
         gate = Gate()
         gate.refuses = lambda: False
         orch = orchestrator(store, gate)
-        real, let_go, begun = orch._sweeper.read, threading.Event(), []
+        real, let_go = orch._sweeper.read, threading.Event()
+        begun: list[None] = []
 
-        def read(*args: Any) -> Any:
+        def read(workloads: Any, holds: Any = None) -> Any:
             begun.append(None)
             let_go.wait(20)
-            return real(*args)
+            return real(workloads, holds)
 
         orch._sweeper.read = read  # type: ignore[method-assign]
         try:
