@@ -218,6 +218,41 @@ def test_the_id_token_exception_is_narrow(file: str, job: str, allowed: bool) ->
     assert (workflow_problems(file, text)[0] == []) is allowed
 
 
+@pytest.mark.parametrize(
+    ("text", "problem"),
+    [
+        (with_step(f"- Uses: a/b@{SHA} # v1.2.3"), "x.yml:6: key 'Uses' must be written 'uses'"),
+        (with_step(f"- {{'USES': a/b@{SHA}}} # v1.2.3"), "x.yml:6: key 'USES' must be"),
+        (f"{HEAD}    Uses: ./w.yml\n", "x.yml:5: key 'Uses' must be"),
+        (GOOD + "    Permissions:\n      contents: write\n", "x.yml:6: key 'Permissions' must be"),
+        (GOOD + '    "PERMISSIONS": {contents: read}\n', "x.yml:6: key 'PERMISSIONS' must be"),
+        (f"Permissions: write-all\n{GOOD}", "x.yml:1: key 'Permissions' must be"),
+        (GOOD + "Jobs:\n  b:\n    permissions: write-all\n", "x.yml:6: key 'Jobs' must be"),
+        (GOOD + "    Steps:\n      - run: x\n", "x.yml:6: key 'Steps' must be"),
+        (GOOD + "    permissions: {}\n    STEPS: []\n", "x.yml:7: key 'STEPS' must be"),
+        (GOOD + "    permissions:\n      Contents: read\n", "x.yml:7: job a: may not ask for"),
+        (GOOD.replace("contents", "Contents"), f"x.yml:1: {TOP_WRONG}"),
+    ],
+)
+def test_a_key_with_capitals_is_one_problem(text: str, problem: str) -> None:
+    (found,), notes = workflow_problems("x.yml", text)
+    assert found.startswith(problem)
+    assert notes == []
+
+
+def test_a_loose_action_behind_a_key_with_capitals_is_two_problems() -> None:
+    problems, _ = workflow_problems("x.yml", with_step("- Uses: actions/checkout@main"))
+    assert problems == [
+        "x.yml:6: key 'Uses' must be written 'uses'",
+        "x.yml:6: 'actions/checkout@main' is not pinned to a full commit SHA",
+    ]
+
+
+def test_a_variable_may_be_called_jobs_or_steps() -> None:
+    text = GOOD + "    env:\n      JOBS: 4\n      STEPS: 2\n"
+    assert workflow_problems("x.yml", text) == ([], [])
+
+
 def test_the_exact_tree() -> None:
     text = (
         "\ufeff--- # start\r\n"

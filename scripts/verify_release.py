@@ -496,14 +496,32 @@ def _action_findings(where: str, value: Node) -> tuple[list[str], list[str]]:
     return [f"{where}: {text!r} is not pinned to a full commit SHA"], []
 
 
+def _miswritten(key: str, *names: str) -> str | None:
+    """The one of ``names`` that ``key`` is but for its capitals, or None."""
+    folded = key.casefold()
+    return folded if folded in names and key != folded else None
+
+
+def _case_problems(name: str, mapping: Mapping[str, Node], *names: str) -> list[str]:
+    """Keys that no other rule would look at, because they are written with capitals."""
+    return [
+        f"{name}:{_line(key)}: key {str(key)!r} must be written {meant!r}"
+        for key in mapping
+        if (meant := _miswritten(key, *names)) is not None
+    ]
+
+
 def _actions(name: str, node: Node) -> tuple[list[str], list[str]]:
+    """Check every ``uses``, however deep, and how ``uses`` and ``permissions`` are written."""
     problems: list[str] = []
     notes: list[str] = []
     if isinstance(node, Scalar):
         return problems, notes
+    if isinstance(node, dict):
+        problems += _case_problems(name, node, "uses", "permissions")
     pairs = node.items() if isinstance(node, dict) else (("", item) for item in node)
     for key, value in pairs:
-        if key == "uses":
+        if key.casefold() == "uses":
             found, noted = _action_findings(f"{name}:{_line(key)}", value)
             problems += found
             notes += noted
@@ -530,14 +548,14 @@ def _job_problems(name: str, job: str, body: Node) -> list[str]:
     where = f"{name}:{_line(job)}: job {job}"
     if not isinstance(body, dict):
         return [f"{where} is not a mapping"]
+    problems = _case_problems(name, body, "steps")
     if "permissions" not in body:
-        return []
+        return problems
     granted = _texts(body["permissions"])
     if granted is None:
         line = _line_of(body, "permissions")
-        return [f"{name}:{line}: job {job}: permissions must be a mapping"]
+        return [*problems, f"{name}:{line}: job {job}: permissions must be a mapping"]
     file, excepted, permission, level = PUBLISH_EXCEPTION
-    problems = []
     for key, value in granted.items():
         reads = key == "contents" and value in ("read", "none")
         allowed = (name, job, key, value) == (file, excepted, permission, level)
@@ -551,6 +569,7 @@ def workflow_problems(name: str, text: str) -> tuple[list[str], list[str]]:
 
     Every action must be local or pinned to a full commit SHA. A missing ``# vX.Y.Z`` comment
     is only a note: the SHA is what fixes the code that runs, the comment is for people.
+    A key that a rule looks for is a problem if it is written with capitals.
     """
     try:
         tree = parse_yaml(text)
@@ -559,6 +578,7 @@ def workflow_problems(name: str, text: str) -> tuple[list[str], list[str]]:
     if not isinstance(tree, dict):
         return [f"{name}:1: the workflow is not a mapping"], []
     problems, notes = _actions(name, tree)
+    problems += _case_problems(name, tree, "jobs")
     if _texts(tree.get("permissions", [])) != {"contents": "read"}:
         line = _line_of(tree, "permissions")
         problems.append(f"{name}:{line}: top-level permissions must be exactly 'contents: read'")

@@ -331,16 +331,49 @@ def test_a_wrapper_without_uv_exits_127(name: str, tmp_path: Path) -> None:
     assert "uv is not installed" in done.output
 
 
-@pytest.mark.parametrize("name", ["verify-release.sh", "verify-release.ps1"])
-def test_a_wrapper_passes_arguments_and_the_exit_code(name: str, tmp_path: Path) -> None:
-    command = shell_command(name)
+def with_fake_uv(folder: Path, code: int) -> dict[str, str]:
+    """An environment whose ``uv`` prints its arguments and ends with ``code``."""
     if os.name == "nt":
-        (tmp_path / "uv.cmd").write_text("@echo off\necho %*\nexit /b 5\n", encoding="ascii")
+        text = f"@echo off\necho %*\nexit /b {code}\n"
+        (folder / "uv.cmd").write_text(text, encoding="ascii")
     else:
-        fake = tmp_path / "uv"
-        fake.write_text('#!/bin/sh\necho "$@"\nexit 5\n', encoding="ascii")
+        fake = folder / "uv"
+        fake.write_text(f'#!/bin/sh\necho "$@"\nexit {code}\n', encoding="ascii")
         fake.chmod(0o700)
-    env = {**os.environ, "PATH": os.pathsep.join([str(tmp_path), os.environ.get("PATH", "")])}
+    return first_on_path(folder)
+
+
+def first_on_path(folder: Path) -> dict[str, str]:
+    path = os.pathsep.join([str(folder), os.environ.get("PATH", "")])
+    return {**os.environ, "PATH": path}
+
+
+@pytest.mark.parametrize("code", [0, 2, 5])
+@pytest.mark.parametrize("name", ["verify-release.sh", "verify-release.ps1"])
+def test_a_wrapper_passes_arguments_and_the_exit_code(name: str, code: int, tmp_path: Path) -> None:
+    command = shell_command(name)
+    env = with_fake_uv(tmp_path, code)
     done = verify_release.execute([*command, "--strict-history"], tmp_path, env)
-    assert done.code == 5, done.output
+    assert done.code == code, done.output
     assert "scripts/verify_release.py --strict-history" in done.output
+
+
+def from_a_session(before: str) -> list[str]:
+    """Call the PowerShell wrapper from a session where the last program ended with 0."""
+    *shell, _, path = shell_command("verify-release.ps1")
+    script = f"$global:LASTEXITCODE = 0; {before}; & '{path}'; exit $LASTEXITCODE"
+    return [*shell, "-Command", script]
+
+
+def test_a_function_called_uv_does_not_stand_in_for_the_program(tmp_path: Path) -> None:
+    command = from_a_session("function global:uv { }")
+    done = verify_release.execute(command, tmp_path, with_fake_uv(tmp_path, 5))
+    assert done.code == 5, done.output
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a broken program of Windows")
+def test_a_uv_that_cannot_start_fails_whatever_ran_before(tmp_path: Path) -> None:
+    (tmp_path / "uv.exe").write_text("not a program", encoding="ascii")
+    done = verify_release.execute(from_a_session("$null"), tmp_path, first_on_path(tmp_path))
+    assert done.code == 1, done.output
+    assert "uv could not be run" in done.output
