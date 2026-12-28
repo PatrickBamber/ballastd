@@ -468,8 +468,8 @@ def _per_pool(values: Mapping[str, int | None]) -> str:
 
 
 LAST_LOOK_S = 1.0
-"""How long the guard may take for a request that it has not refused yet, if the wait of that
-request ends sooner. Once refused, a request gets nothing after its deadline."""
+"""How long the guard may take before the start of a workload that got its memory in time, but
+whose turn to start came after its wait. Nothing else is decided after a deadline."""
 GUARD_LIMIT_S = 30.0
 """How long a request without a wait stays for a guard that does not answer."""
 
@@ -1208,21 +1208,24 @@ class Orchestrator:
 
     @asynccontextmanager
     async def _admitting(
-        self, until: float | None, refusal: ThrashDetected | None = None
+        self,
+        until: float | None,
+        refusal: ThrashDetected | None = None,
+        *,
+        last_look: bool = False,
     ) -> AsyncIterator[None]:
         """Entered once the guard admits. The body must not await: what it decides then goes
         with that verdict.
 
         Requests do this one after the other, so each has a verdict from after the admission
         before it. Neither that turn nor the guard holds them for ever: without a verdict in
-        time they are refused. ``refusal``: what the guard said of this request before. It is
-        final at ``until``, whatever the guard says later.
+        time they are refused. A verdict that comes after ``until`` admits nobody. ``refusal``:
+        what the guard said of this request before, which is what it is told then.
+        ``last_look``: it has no deadline any more, see ``LAST_LOOK_S``.
         """
-        now = asyncio.get_running_loop().time()
-        if until is None:
-            latest = now + GUARD_LIMIT_S
-        elif refusal is None:
-            latest = max(until, now + LAST_LOOK_S)
+        if until is None or self._guard is None:
+            limit_s = LAST_LOOK_S if last_look else GUARD_LIMIT_S
+            latest = asyncio.get_running_loop().time() + limit_s
         else:
             latest = until
         self._require_in_time(until, refusal)
@@ -1235,23 +1238,25 @@ class Orchestrator:
         except TimeoutError:
             raise ThrashDetected(_NoVerdict()) from None
 
-    @staticmethod
-    def _require_in_time(until: float | None, refusal: ThrashDetected | None) -> None:
-        if refusal is not None and _left(until) <= 0:
-            raise refusal
+    def _too_late(self, until: float | None) -> bool:
+        """Whether the wait is over, so that no verdict of the guard can admit it any more."""
+        return self._guard is not None and until is not None and _left(until) <= 0
+
+    def _require_in_time(self, until: float | None, refusal: ThrashDetected | None) -> None:
+        if self._too_late(until):
+            raise refusal or ThrashDetected(_NoVerdict())
 
     async def _sweep_in_time(self, until: float | None, refusal: ThrashDetected | None) -> None:
-        """A sweep, which a request that the guard refused before awaits no longer than
-        ``until``."""
+        """A sweep, which is awaited no longer than ``until`` if there is a guard to ask next."""
         self._require_in_time(until, refusal)
-        limit = asyncio.timeout_at(None if refusal is None else until)
+        limit = asyncio.timeout_at(None if self._guard is None else until)
         try:
             async with limit:
                 await self.sweep()
         except TimeoutError:
-            if refusal is None or not limit.expired():
+            if not limit.expired():
                 raise
-            raise refusal from None
+            raise refusal or ThrashDetected(_NoVerdict()) from None
 
     async def _attempt(
         self,
@@ -1281,6 +1286,21 @@ class Orchestrator:
             since = since or time.perf_counter_ns()
             refusal = await self._wait_for_calm(request_id, until, refusal, queued=queued)
             self._require_open()
+
+    async def _attempt_in_turn(
+        self, request_id: str, until: float | None, reserve: Callable[[], _T | None]
+    ) -> tuple[bool, _T | None, int | None]:
+        """:meth:`_attempt`, if it is the turn of this request, which it also returns. After
+        ``until`` nothing is attempted: the caller then only says what was in the way."""
+        if self._too_late(until):
+            self._require_open()
+            return self._queue.is_turn(request_id), None, None
+
+        def in_turn() -> tuple[bool, _T | None]:
+            return (True, reserve()) if self._queue.is_turn(request_id) else (False, None)
+
+        (is_turn, made), since = await self._attempt(request_id, until, in_turn)
+        return is_turn, made, since
 
     async def _wait_for_calm(
         self, request_id: str, until: float, refusal: ThrashDetected, *, queued: bool
@@ -1377,17 +1397,14 @@ class Orchestrator:
         loop = asyncio.get_running_loop()
         deadline = max(loop.time() + self.config.admission_timeout_s, req.until or 0.0)
         while True:
-            (is_turn, lease), _ = await self._attempt(
-                wid,
-                req.until,
-                lambda: (
-                    (True, self._try_reserve(req)) if self._queue.is_turn(wid) else (False, None)
-                ),
+            is_turn, lease, _ = await self._attempt_in_turn(
+                wid, req.until, lambda: self._try_reserve(req)
             )
+            late = self._too_late(req.until)
             if lease is not None:
                 return lease, None, ()
             plan = self._plan_request(req)
-            if is_turn and plan.feasible and plan.needs_eviction:
+            if is_turn and plan.feasible and plan.needs_eviction and not late:
                 if req.approved_victims is not None:
                     unapproved = set(plan.victims) - req.approved_victims
                     if unapproved:
@@ -1404,6 +1421,8 @@ class Orchestrator:
                 if short:
                     raise InsufficientMemory(wid, plan)
                 raise self._queued_behind(wid)
+            if late:
+                raise ThrashDetected(_NoVerdict())
             if loop.time() >= deadline:
                 raise AdmissionTimeout(f"{wid}: admission still blocked: {plan.describe()}")
             await self._wait_change(self.config.poll_interval_s)
@@ -1724,15 +1743,10 @@ class Orchestrator:
             )
 
         while True:
-            (is_turn, reservation), pressed_since = await self._attempt(
-                rid,
-                until,
-                lambda: (
-                    (True, self._try_reserve_memory(build, claim))
-                    if self._queue.is_turn(rid)
-                    else (False, None)
-                ),
+            is_turn, reservation, pressed_since = await self._attempt_in_turn(
+                rid, until, lambda: self._try_reserve_memory(build, claim)
             )
+            late = self._too_late(until)
             waiting_since = waiting_since or pressed_since
             if reservation is not None:
                 return ReserveResult(reservation, None, queue_wait_ns=_since(waiting_since))
@@ -1740,7 +1754,7 @@ class Orchestrator:
             plan = plan_reservation(
                 self._ledger, pool, nbytes, candidates if evict else (), reservation_id=rid
             )
-            if is_turn and plan.feasible and plan.needs_eviction:
+            if is_turn and plan.feasible and plan.needs_eviction and not late:
                 self._queue.leave(rid)
                 waiting_since = waiting_since or time.perf_counter_ns()
                 result = await self._evict_then_reserve_memory(rid, plan, build, claim, until)
@@ -1770,6 +1784,8 @@ class Orchestrator:
                     retry_after_s=RESERVE_RETRY_AFTER_S,
                 )
                 raise InsufficientMemory(rid, plan, detail=detail, shortage=shortage)
+            if late:
+                raise ThrashDetected(_NoVerdict())
             if loop.time() >= deadline:
                 raise AdmissionTimeout(f"{rid}: reservation still blocked: {plan.describe()}")
             waiting_since = waiting_since or time.perf_counter_ns()
@@ -2255,22 +2271,29 @@ class Orchestrator:
         sweep failed since, a fresh one has to succeed before the start, or it fails.
         Whatever it waited for, a sweep too, makes the verdict of the thrash guard stale:
         the guard is then consulted again, last of all, and the start is one step with
-        that verdict. Until ``until`` it waits for memory pressure on the host to pass.
+        that verdict. Until ``until`` it waits for memory pressure on the host to pass. It
+        has its memory already, so a turn that comes later than that is no reason to fail: it
+        then starts if the guard says so at once. What the guard refused before gets nothing
+        after ``until``.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.config.admission_timeout_s
         recheck_guard = False
         waited = False
+        last_look = False
         refusal: ThrashDetected | None = None
         while True:
             self._require_open()
             self._require_unexpired(lease_id)
-            self._require_in_time(until, refusal)
+            if refusal is not None:
+                self._require_in_time(until, refusal)
+            elif self._too_late(until):
+                until, last_look = None, True
             decision = self._ledger.startup_gate(wid)
             is_turn = self._queue.is_turn(wid)
             if decision.allowed and is_turn:
                 if waited or self._last_sweep_error is not None:
-                    await self._sweep_in_time(until, refusal)
+                    await self._sweep_in_time(None if refusal is None else until, refusal)
                     waited = False
                     recheck_guard = self._guard is not None
                     continue
@@ -2278,7 +2301,7 @@ class Orchestrator:
                     self._begin_start(wid)
                     return
                 try:
-                    async with self._admitting(until, refusal):
+                    async with self._admitting(until, refusal, last_look=last_look):
                         self._require_unexpired(lease_id)
                         if (
                             self._last_sweep_error is None
@@ -2303,7 +2326,7 @@ class Orchestrator:
             waited = True
             commit_short = decision.commit is not None and not decision.commit.ok
             if decision.blocking or commit_short:
-                await self._sweep_in_time(until, refusal)
+                await self._sweep_in_time(None if refusal is None else until, refusal)
 
     def _begin_start(self, wid: str) -> None:
         now = self.now_ns()

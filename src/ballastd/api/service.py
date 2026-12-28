@@ -262,17 +262,17 @@ def _of_system(components: Components) -> GuardReading:
     return GuardReading(GuardState.REFUSING, factor, level == "critical", said)
 
 
-def _read_guard(components: Components | None) -> GuardReading:
-    """What the admission guard would say now, or without one the system itself. Blocks, and
-    leaves no trace in the guard."""
+async def _read_guard(components: Components | None) -> GuardReading:
+    """What the admission guard would say now, or without one the system itself. Leaves no
+    trace in the guard."""
     if components is None:
         return GuardReading(GuardState.UNREADABLE, detail="the daemon has not started")
     guard = components.guard
     if isinstance(guard, HostGuard):
-        return _of_host_guard(guard.check(details=False, peek=True))
+        return _of_host_guard(await guard.peek())
     if guard is not None:
-        return _of_thrash_guard(guard.check(peek=True))
-    return _of_system(components)
+        return _of_thrash_guard(await guard.peek())
+    return await asyncio.to_thread(_of_system, components)
 
 
 class BallastService:
@@ -559,8 +559,8 @@ class BallastService:
         if guard is None:
             return await self._system_pressure(components.pressure if components else None)
         if isinstance(guard, HostGuard):
-            return self._host_psi(await asyncio.to_thread(guard.check, details=False, peek=True))
-        verdict = await asyncio.to_thread(guard.check, peek=True)
+            return self._host_psi(await guard.peek())
+        verdict = await guard.peek()
         pressure = verdict.pressure
         return PsiView(
             enabled=True,
@@ -666,9 +666,7 @@ class BallastService:
         commit = orch.ledger.commit_headroom()
         commit_admissible = commit.admissible if commit and commit.enforced else None
         host = rt.host_guard
-        verdict = (
-            None if host is None else await asyncio.to_thread(host.check, details=False, peek=True)
-        )
+        verdict = None if host is None else await host.peek()
         psi = await self._psi() if verdict is None else self._host_psi(verdict)
         return StatusResponse(
             pressure_guard=None if verdict is None else self._guard_view(verdict),
@@ -803,7 +801,7 @@ class BallastService:
 
     async def headroom(self, request: HeadroomRequest) -> HeadroomResponse:
         """How many more workers are safe to start now. Advice: it reserves and measures nothing."""
-        guard = await asyncio.to_thread(_read_guard, self.runtime.components)
+        guard = await _read_guard(self.runtime.components)
         orch = self.runtime.orchestrator
         limits = self.runtime.advanced_settings.current.headroom(**request.model_dump())
         pools = orch.ledger.topology.pools

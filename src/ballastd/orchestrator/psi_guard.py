@@ -19,11 +19,14 @@ consult it, because they relieve pressure rather than add to it.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass, fields
+from typing import Generic, TypeVar
 
 from ballastd.errors import BallastError
 from ballastd.orchestrator.errors import ThrashDetected
@@ -35,6 +38,7 @@ from ballastd.probes.protocol import (
 )
 
 __all__ = [
+    "Peeks",
     "RefaultRates",
     "RefaultSample",
     "ThrashGuard",
@@ -46,6 +50,57 @@ __all__ = [
 ]
 
 _NS = 1_000_000_000
+_V = TypeVar("_V")
+
+PEEK_LIMIT_S = 5.0
+"""How long a status read stays for a guard that does not answer."""
+
+
+class Peeks(Generic[_V]):
+    """Looks at a guard for people, never more than one at a time. For one event loop.
+
+    A look cannot be interrupted, and it may wait for a lock that a hung admission holds. So it
+    runs on a daemon thread of its own, never on the default executor, which the sweeps need.
+    Whoever asks meanwhile shares it. After ``PEEK_LIMIT_S`` it has failed for all of them and,
+    until it returns, for everybody who asks later: its answer would be an old one.
+    """
+
+    def __init__(self, look: Callable[[], _V], unread: Callable[[], _V]) -> None:
+        self._look = look
+        self._unread = unread
+        """The verdict on a look that did not answer in time."""
+        self._running: Future[_V] | None = None
+        self._until = 0.0
+
+    async def ask(self) -> _V:
+        call = self._running
+        if call is None or call.done():
+            call = self._begin()
+        left = self._until - time.monotonic()
+        if left <= 0:
+            return self._unread()
+        answer = asyncio.wrap_future(call)
+        try:
+            await asyncio.wait({answer}, timeout=left)
+            return answer.result() if answer.done() else self._unread()
+        finally:
+            answer.cancel()
+
+    def _begin(self) -> Future[_V]:
+        call: Future[_V] = Future()
+        call.set_running_or_notify_cancel()
+
+        def work() -> None:
+            try:
+                found = self._look()
+            except BaseException as exc:  # noqa: BLE001
+                call.set_exception(exc)
+            else:
+                call.set_result(found)
+
+        threading.Thread(target=work, name="ballastd-guard-peek", daemon=True).start()
+        self._running, self._until = call, time.monotonic() + PEEK_LIMIT_S
+        return call
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +244,16 @@ class ThrashGuard:
         self._baseline: RefaultSample | None = None
         self._rates: RefaultRates | None = None
         self._lock = threading.Lock()
+        self._peeks = Peeks(lambda: self.check(peek=True), self._unread)
+
+    async def peek(self) -> ThrashVerdict:
+        """:meth:`check` with ``peek``, for status reads: a guard that hangs holds up nobody,
+        and is told as one that cannot be read."""
+        return await self._peeks.ask()
+
+    @staticmethod
+    def _unread() -> ThrashVerdict:
+        return ThrashVerdict((), None, None, ("pressure: could not be read in time",))
 
     def check(self, *, peek: bool = False) -> ThrashVerdict:
         """``peek``: what an admission would be told now, without a trace: the baseline stays, so

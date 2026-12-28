@@ -6,17 +6,21 @@ import asyncio
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
 from ballastd.api.runtime import Components, ServerSettings, build_components
 from ballastd.api.server import create_app
+from ballastd.api.service import BallastService, _read_guard
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.errors import ProbeError
+from ballastd.headroom import GuardState
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator import (
     Draining,
@@ -27,9 +31,10 @@ from ballastd.orchestrator import (
     ThrashDetected,
     ThrashGuard,
     engine,
+    psi_guard,
 )
 from ballastd.orchestrator.host_guard import AdmissionGuard, HostGuard
-from ballastd.probes.protocol import HostPressure
+from ballastd.probes.protocol import HostPressure, RefaultCounters
 from ballastd.queuepolicy import Rules
 from ballastd.store import StateStore
 from tests.asgi import AsgiClient, running
@@ -646,6 +651,240 @@ def test_what_was_refused_until_its_deadline_gets_nothing_after_it(
         assert store.list_leases() == ()
         assert store.list_reservations() == ()
         nothing_left(orch)
+
+    run(scenario())
+
+
+@both
+@pytest.mark.parametrize("late", ["the guard answers", "the sweep ends"])
+def test_a_first_look_that_ends_after_the_deadline_admits_nobody(
+    store: StateStore, how: str, late: str
+) -> None:
+    async def scenario() -> None:
+        gate = Gate()
+        orch = orchestrator(store, gate)
+        real, began = orch.sweep, time.monotonic()
+
+        def refuses() -> bool:
+            if late == "the guard answers":
+                time.sleep(0.35)
+            return time.monotonic() - began < 0.25
+
+        async def sweep(**more: Any) -> Any:
+            if late == "the sweep ends":
+                await asyncio.sleep(0.35)
+            return await real(**more)
+
+        gate.refuses = refuses
+        orch.sweep = sweep  # type: ignore[method-assign]
+        with pytest.raises(ThrashDetected) as refused:
+            await ask(orch, how, 0.1)
+        assert refused.value.code == "memory_thrashing"
+        assert time.monotonic() - began >= 0.09
+        await until(lambda: gate.together == 0)
+        assert store.list_leases() == ()
+        assert store.list_reservations() == ()
+        nothing_left(orch)
+
+    run(scenario())
+
+
+@both
+def test_a_slow_first_look_that_ends_in_time_admits(store: StateStore, how: str) -> None:
+    async def scenario() -> None:
+        gate = Gate()
+
+        def refuses() -> bool:
+            time.sleep(0.2)
+            return False
+
+        gate.refuses = refuses
+        orch = orchestrator(store, gate)
+        assert await ask(orch, how, LONG_S)
+        nothing_left(orch)
+
+    run(scenario())
+
+
+@both
+def test_an_eviction_that_ends_after_the_deadline_admits_nobody(
+    store: StateStore, how: str
+) -> None:
+    async def scenario() -> None:
+        gate = Gate()
+        gate.refuses = lambda: False
+        orch = orchestrator(store, gate)
+        await orch.acquire("a", "old")
+        real = orch.stop_workload
+
+        def stop(wid: str, final: WorkloadState) -> asyncio.Task[bool]:
+            async def later() -> bool:
+                await asyncio.sleep(1.2)
+                return await real(wid, final)
+
+            return asyncio.create_task(later())
+
+        orch.stop_workload = stop  # type: ignore[method-assign]
+        asked: Awaitable[Any] = (
+            orch.acquire("b", "me", wait_s=1.0)
+            if how == "acquire"
+            else orch.reserve(40 * GIB, "me", ttl_s=60.0, wait_s=1.0)
+        )
+        with pytest.raises(ThrashDetected):
+            await asked
+        assert store.list_leases() == ()
+        assert store.list_reservations() == ()
+        nothing_left(orch)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("calm", [True, False])
+def test_who_got_its_memory_in_time_may_start_after_its_wait(store: StateStore, calm: bool) -> None:
+    async def scenario() -> None:
+        gate, host = Gate(), SimHost(UMA)
+        gate.refuses = lambda: False
+        opened = host.launch_gate["first"] = threading.Event()
+        orch = orchestrator(store, gate, host)
+        first = asyncio.ensure_future(orch.acquire("small", "me", workload_id="first"))
+        await until(lambda: bool(orch.status().starting["unified"]))
+        began = time.monotonic()
+        second = asyncio.ensure_future(
+            orch.acquire("small", "me", workload_id="second", wait_s=1.0)
+        )
+        await until(lambda: store.get_lease_by_workload("second") is not None)
+        assert time.monotonic() - began < 1.0
+        await asyncio.sleep(1.1)
+        gate.refuses = lambda: not calm
+        opened.set()
+        await first
+        if calm:
+            made = await asyncio.wait_for(second, 10)
+            assert orch.ledger.entry(made.workload_id).state is WorkloadState.RUNNING
+        else:
+            with pytest.raises(ThrashDetected):
+                await asyncio.wait_for(second, 10)
+            assert [wid for wid, _, _ in host.fake.launched] == ["first"]
+        nothing_left(orch)
+
+    run(scenario())
+
+
+class HungPsi(Psi):
+    """Its refault counters answer only once a test lets go."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.let_go = threading.Event()
+        self.reading = threading.Event()
+        self.reads = 0
+        self.count = 0
+
+    def read_refaults(self) -> RefaultCounters:
+        self.reading.set()
+        self.let_go.wait(20)
+        self.reads += 1
+        return RefaultCounters(
+            workingset_refault_file=self.count, workingset_refault_anon=0, pgmajfault=0
+        )
+
+
+class HungMac(Mac):
+    def __init__(self) -> None:
+        super().__init__()
+        self.let_go = threading.Event()
+        self.reading = threading.Event()
+
+    def read_host_pressure(self, *, details: bool = True) -> HostPressure:
+        self.reading.set()
+        self.let_go.wait(20)
+        return super().read_host_pressure(details=details)
+
+
+def peek_threads() -> int:
+    return sum(t.name == "ballastd-guard-peek" for t in threading.enumerate())
+
+
+@systems
+def test_status_reads_behind_a_hung_guard_hold_up_no_sweep(
+    store: StateStore, kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(engine, "GUARD_LIMIT_S", 0.1)
+    monkeypatch.setattr(psi_guard, "PEEK_LIMIT_S", 1.0)
+
+    async def scenario() -> None:
+        workers = ThreadPoolExecutor(2)
+        asyncio.get_running_loop().set_default_executor(workers)
+        hung = HungPsi() if kind == "psi" else HungMac()
+        guard: ThrashGuard | HostGuard = (
+            ThrashGuard(hung, hung) if isinstance(hung, HungPsi) else HostGuard(hung, Programs())
+        )
+        orch = orchestrator(store, guard)
+        components = cast(Components, SimpleNamespace(guard=guard))
+        service = cast(
+            BallastService,
+            SimpleNamespace(
+                runtime=SimpleNamespace(components=components), _host_psi=BallastService._host_psi
+            ),
+        )
+        try:
+            with pytest.raises(ThrashDetected, match="could not be read in time"):
+                await ask(orch, "reserve", None)
+            assert hung.reading.is_set()
+            views = [asyncio.ensure_future(BallastService._psi(service)) for _ in range(8)]
+            advice = asyncio.ensure_future(_read_guard(components))
+            gone = asyncio.ensure_future(BallastService._psi(service))
+            await until(lambda: peek_threads() == 1)
+            gone.cancel()
+            await asyncio.wait_for(orch.sweep(), 0.9)
+            assert not hung.let_go.is_set()
+            assert not any(view.done() for view in views)
+            for view in await asyncio.wait_for(asyncio.gather(*views), 5):
+                assert view.enabled
+                assert view.thrashing is True
+                assert "could not be read in time" in view.errors[0]
+            assert (await advice).state is GuardState.UNREADABLE
+            began = time.monotonic()
+            assert (await BallastService._psi(service)).thrashing is True
+            assert time.monotonic() - began < 0.5, "an overdue look is not waited for again"
+            assert peek_threads() == 1
+            await asyncio.wait_for(orch.sweep(), 5)
+        finally:
+            hung.let_go.set()
+        await until(lambda: peek_threads() == 0)
+        assert (await BallastService._psi(service)).thrashing is False
+        nothing_left(orch)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("peeks", [False, True])
+def test_a_peek_moves_no_baseline_also_if_it_answers_late(
+    peeks: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(psi_guard, "PEEK_LIMIT_S", 0.05)
+
+    async def scenario() -> None:
+        probe, now = HungPsi(), 0
+        guard = ThrashGuard(probe, probe, clock=lambda: now)
+        probe.let_go.set()
+        guard.require_admission_safe()
+        now, probe.count = 10 * 10**9, 400_000
+        if peeks:
+            probe.let_go.clear()
+            assert (await guard.peek()).thrashing
+            probe.let_go.set()
+            await until(lambda: peek_threads() == 0)
+            assert probe.reads == 2
+            monkeypatch.setattr(psi_guard, "PEEK_LIMIT_S", 5.0)
+            seen = (await guard.peek()).rates
+            assert seen is not None
+            assert seen.file_per_s == pytest.approx(40_000)
+        now, probe.count = 11 * 10**9, 440_000
+        rates = guard.check().rates
+        assert rates is not None
+        assert rates.interval_s == 11.0
+        assert rates.file_per_s == pytest.approx(40_000)
 
     run(scenario())
 
