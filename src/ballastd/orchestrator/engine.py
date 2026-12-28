@@ -967,17 +967,34 @@ class Orchestrator:
         return sweep
 
     async def _sweep(self, verifying: tuple[str, ProcessIdentity] | None) -> ProbeSweep:
-        async with self._sweep_lock:
+        """Whoever gives up leaves the read to end by itself. Its result is thrown away, and no
+        other one begins before that, so it never takes more than one worker."""
+        await self._sweep_lock.acquire()
+        call: asyncio.Future[SweepReading] | None = None
+        try:
             observed_at = self.now_ns()
             wall = time.time()
             targets = self._sweep_targets()
             if verifying is not None:
                 targets[verifying[0]] = verifying[1]
-            reading = await asyncio.to_thread(self._sweeper.read, targets, self._attributed())
+            call = asyncio.ensure_future(
+                asyncio.to_thread(self._sweeper.read, targets, self._attributed())
+            )
+            reading = await asyncio.shield(call)
             sweep = self._apply_reading(reading, observed_at, targets.keys())
             self._last_sweep_at = wall
+        finally:
+            if call is None or call.done():
+                self._sweep_lock.release()
+            else:
+                call.add_done_callback(self._abandoned_read_ended)
         self.expire_reservations()
         return sweep
+
+    def _abandoned_read_ended(self, call: asyncio.Future[SweepReading]) -> None:
+        if not call.cancelled():
+            call.exception()
+        self._sweep_lock.release()
 
     async def glance(self, workload_ids: Collection[str]) -> None:
         """Measure only these workloads, between two sweeps, for their history alone. No

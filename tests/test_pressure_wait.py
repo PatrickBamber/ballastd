@@ -690,6 +690,41 @@ def test_a_first_look_that_ends_after_the_deadline_admits_nobody(
 
 
 @both
+def test_requests_that_give_up_on_a_hung_sweep_leave_one_read_behind(
+    store: StateStore, how: str
+) -> None:
+    async def scenario() -> None:
+        workers = ThreadPoolExecutor(2)
+        asyncio.get_running_loop().set_default_executor(workers)
+        gate = Gate()
+        gate.refuses = lambda: False
+        orch = orchestrator(store, gate)
+        real, let_go, begun = orch._sweeper.read, threading.Event(), []
+
+        def read(*args: Any) -> Any:
+            begun.append(None)
+            let_go.wait(20)
+            return real(*args)
+
+        orch._sweeper.read = read  # type: ignore[method-assign]
+        try:
+            for _ in range(3):
+                with pytest.raises(ThrashDetected):
+                    await asyncio.wait_for(ask(orch, how, 0.05), 5)
+            assert len(begun) == 1
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: 1), 2) == 1
+            assert orch.ledger.generation == 0
+        finally:
+            let_go.set()
+        await asyncio.wait_for(orch.sweep(), 5)
+        assert (len(begun), orch.ledger.generation) == (2, 1)
+        assert await ask(orch, how, LONG_S)
+        nothing_left(orch)
+
+    run(scenario())
+
+
+@both
 def test_a_slow_first_look_that_ends_in_time_admits(store: StateStore, how: str) -> None:
     async def scenario() -> None:
         gate = Gate()
