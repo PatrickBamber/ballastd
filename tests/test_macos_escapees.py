@@ -43,6 +43,7 @@ from tests.asgi import AsgiClient, running
 from tests.fake_mac import GIB, MAC_BOOT, FakeMac, calm_mac, done
 
 T0 = "Tue Dec 22 09:05:01 2026"
+NEXT_SECOND = "Tue Dec 22 09:05:02 2026"
 LATER = "Tue Dec 22 10:05:01 2026"
 START = parse_lstart(T0)
 LEADER, CHILD, GRANDCHILD, STRANGER = 4242, 4300, 4400, 4500
@@ -68,6 +69,8 @@ class Host:
     signals: list[tuple[str, int, int]] = field(default_factory=list)
     broken: str | None = None
     """Extra output of ``ps -A``, or ``"fail"`` to let it fail."""
+    now: float = START + 0.5
+    """The wall clock, which only a test moves."""
 
     def spawn(self, pid: int, parent: int, pgid: int, rss_kib: int = 100, **more: Any) -> None:
         self.processes[pid] = Process(parent, pgid, rss_kib, **more)
@@ -120,7 +123,7 @@ class Host:
         return self.processes[pid].pgid
 
     def mac(self) -> FakeMac:
-        return FakeMac(run=self.run)
+        return FakeMac(run=self.run, clock=lambda: self.now)
 
     def probe(self) -> ProcessGroupProbe:
         return self.mac().groups()
@@ -475,8 +478,32 @@ def test_a_process_that_was_unreadable_is_followed_once_it_is_readable(
     assert records(tmp_path) == []
 
 
+@pytest.mark.parametrize("restarted", [False, True])
+def test_an_unreadable_process_younger_than_every_readable_one_is_followed(
+    tmp_path: Path, host: Host, restarted: bool
+) -> None:
+    driver, process = launched(tmp_path, host)
+    host.now = START + 1.5
+    host.broken = f"{STRANGER} {LEADER} {STRANGER} S bad"
+    with pytest.raises(ProbeError, match="cannot be read"):
+        driver.probe.look(SCOPE)
+    host.broken = None
+    host.end(LEADER)
+    host.end(CHILD)
+    host.spawn(STRANGER, 1, STRANGER, started=NEXT_SECOND)
+    if restarted:
+        driver = restart(tmp_path, host)
+    assert not driver.is_drained(process)
+    assert driver.probe.escapees(SCOPE) == {(STRANGER, START + 1)}
+    host.end(STRANGER)
+    assert driver.is_drained(process)
+    driver.finalize(process)
+    assert records(tmp_path) == []
+
+
+@pytest.mark.parametrize("started", [NEXT_SECOND, LATER])
 def test_a_later_process_with_the_pid_of_an_unreadable_one_is_a_stranger(
-    tmp_path: Path, host: Host
+    tmp_path: Path, host: Host, started: str
 ) -> None:
     driver, process = launched(tmp_path, host)
     del host.processes[CHILD]
@@ -485,7 +512,7 @@ def test_a_later_process_with_the_pid_of_an_unreadable_one_is_a_stranger(
         driver.probe.look(SCOPE)
     host.broken = None
     host.end(LEADER)
-    host.spawn(STRANGER, 1, STRANGER, started=LATER)
+    host.spawn(STRANGER, 1, STRANGER, started=started)
     later = restart(tmp_path, host)
     assert later.is_drained(process)
     later.kill(process)
@@ -497,12 +524,24 @@ def test_an_unreadable_process_is_stored_once_with_its_last_look(
 ) -> None:
     driver, _ = launched(tmp_path, host)
     host.broken = f"{STRANGER} {LEADER} {STRANGER} S bad"
-    for started in (T0, LATER):
-        host.spawn(GRANDCHILD, 1, GRANDCHILD, started=started)
+    for now, stored_time in ((0.5, 0), (7.9, 7), (3.0, 7)):
+        host.now = START + now
         with pytest.raises(ProbeError, match="cannot be read"):
             driver.probe.look(SCOPE)
         stored = json.loads((tmp_path / "launches" / UNSURE).read_text())
-        assert stored["unsure"] == [[STRANGER, parse_lstart(started)]]
+        assert stored["unsure"] == [[STRANGER, START + stored_time]]
+
+
+def test_a_clock_that_was_set_back_does_not_make_a_look_older_than_what_it_lists(
+    tmp_path: Path, host: Host
+) -> None:
+    driver, _ = launched(tmp_path, host)
+    host.now = START - 60.0
+    host.broken = f"{STRANGER} {LEADER} {STRANGER} S bad"
+    with pytest.raises(ProbeError, match="cannot be read"):
+        driver.probe.look(SCOPE)
+    stored = json.loads((tmp_path / "launches" / UNSURE).read_text())
+    assert stored["unsure"] == [[STRANGER, START]]
 
 
 def test_the_only_member_of_a_held_group_is_followed_though_unreadable(
