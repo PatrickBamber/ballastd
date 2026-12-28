@@ -559,8 +559,8 @@ class BallastService:
         if guard is None:
             return await self._system_pressure(components.pressure if components else None)
         if isinstance(guard, HostGuard):
-            return self._host_psi(await asyncio.to_thread(guard.check, details=False))
-        verdict = await asyncio.to_thread(guard.check)
+            return self._host_psi(await asyncio.to_thread(guard.check, details=False, peek=True))
+        verdict = await asyncio.to_thread(guard.check, peek=True)
         pressure = verdict.pressure
         return PsiView(
             enabled=True,
@@ -666,7 +666,9 @@ class BallastService:
         commit = orch.ledger.commit_headroom()
         commit_admissible = commit.admissible if commit and commit.enforced else None
         host = rt.host_guard
-        verdict = None if host is None else await asyncio.to_thread(host.check, details=False)
+        verdict = (
+            None if host is None else await asyncio.to_thread(host.check, details=False, peek=True)
+        )
         psi = await self._psi() if verdict is None else self._host_psi(verdict)
         return StatusResponse(
             pressure_guard=None if verdict is None else self._guard_view(verdict),
