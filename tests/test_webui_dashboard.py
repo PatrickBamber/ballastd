@@ -7,7 +7,8 @@ requests sent, never classes or positions, so that they survive a change of look
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +93,12 @@ def controls(page: dict[str, Any]) -> list[dict[str, Any]]:
     return [e for e in elements(page) if "data-action" in e["attrs"]]
 
 
+def test_the_dashboard_script_never_names_the_token_file() -> None:
+    script = files("ballastd").joinpath("web", "app.js").read_text("utf-8")
+    assert "ballastd.env" not in script
+    assert '$("unlock-help").textContent = `${CONTROL_HELP} ' in script
+
+
 def busy_daemon(access: str) -> dict[str, Any]:
     lease = {
         "lease_id": "lease-db-1",
@@ -131,7 +138,10 @@ def test_a_read_only_token_disables_every_control_and_says_why(tmp_path: Path) -
     assert page["banner"]["hidden"] is False
     explanation = page["banner"]["text"]
     assert "read-only" in explanation
-    assert "control token" in explanation
+    assert "tray" in explanation
+    assert "Open dashboard" in explanation
+    assert "6-digit number" in explanation
+    assert "ballastd.env" not in explanation
     found = controls(page)
     assert {e["attrs"]["data-action"] for e in found} == ACTIONS
     for element in found:
@@ -807,7 +817,94 @@ def test_the_summary_leaves_out_what_is_not_measured(tmp_path: Path) -> None:
     assert "not measured" in text(headroom)
     assert "%" not in text(headroom)
     (health,) = keyed(page, "health", "summary")
-    assert "Little or unknown room" in text(health)
+    assert text(health).endswith("Unknown room: unified")
+
+
+HEALTH_SCRIPT = """
+const { pathToFileURL } = await import("node:url");
+const [script, name, given] = process.argv.slice(2);
+const element = () => ({
+  attributes: new Map(),
+  children: [],
+  setAttribute(name, value) { this.attributes.set(name, value); },
+  append(...added) { this.children.push(...added); },
+});
+globalThis.document = { createElement: element, createElementNS: element };
+const { summary } = await import(new URL(name, pathToFileURL(script)).href);
+const { pools, alerts } = JSON.parse(given);
+const status = { pools, workloads: [], endings: [], reservations: [], leases: [] };
+const cards = summary(status, [], null, "amber", alerts);
+const card = cards.find((each) => each.attributes.get("data-key") === "health");
+const line = card.children.find((each) => each.attributes?.get("class") === "summary-text");
+console.log(JSON.stringify({ text: line.children.join("") }));
+"""
+
+
+@pytest.fixture
+def health_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., str]:
+    """The text of the health card for several pools, which the scripted daemon does not have."""
+    harness = tmp_path / "health.mjs"
+    harness.write_text(HEALTH_SCRIPT, "utf-8")
+    monkeypatch.setattr("tests.test_webui.HARNESS", harness)
+
+    def read(pools: dict[str, dict[str, Any]], alerts: Sequence[str] = ()) -> str:
+        shown = [{"pool": name, **pool} for name, pool in pools.items()]
+        given = json.dumps({"pools": shown, "alerts": alerts})
+        return str(run_script(tmp_path, "visual.js", given)["text"])
+
+    return read
+
+
+LOW_POOL = {"headroom_bytes": 5 * GIB // 4, "capacity_bytes": 16 * GIB}
+UNKNOWN_POOL: dict[str, Any] = {"headroom_bytes": None, "capacity_bytes": 16 * GIB}
+ROOMY_POOL = {"headroom_bytes": 8 * GIB, "capacity_bytes": 16 * GIB}
+
+
+@pytest.mark.parametrize(
+    ("pools", "words"),
+    [
+        ({"vram": LOW_POOL}, "Low room: vram (1.2 GiB, 7.8%)"),
+        ({"vram": UNKNOWN_POOL}, "Unknown room: vram"),
+        ({"vram": UNKNOWN_POOL, "ram": UNKNOWN_POOL}, "Unknown room: vram, ram"),
+        (
+            {"vram": LOW_POOL, "ram": {"headroom_bytes": 0, "capacity_bytes": GIB}},
+            "Low room: vram (1.2 GiB, 7.8%), ram (0.0 GiB, 0.0%)",
+        ),
+        (
+            {"vram": UNKNOWN_POOL, "ram": LOW_POOL, "other": ROOMY_POOL},
+            "Low room: ram (1.2 GiB, 7.8%) \u00b7 Unknown room: vram",
+        ),
+        (
+            {"vram": {"headroom_bytes": -GIB, "capacity_bytes": 10 * GIB}},
+            "Low room: vram (\u22121.0 GiB, \u221210.0%)",
+        ),
+        (
+            {"vram": {"headroom_bytes": 999 * GIB // 100, "capacity_bytes": 100 * GIB}},
+            "Low room: vram (9.9 GiB, 9.9%)",
+        ),
+        ({"vram": {"headroom_bytes": 0, "capacity_bytes": 0}}, "Every pool has room"),
+        ({"vram": ROOMY_POOL}, "Every pool has room"),
+    ],
+)
+def test_the_summary_tells_low_room_from_unknown_room(
+    health_text: Callable[..., str], pools: dict[str, dict[str, Any]], words: str
+) -> None:
+    assert health_text(pools) == words
+
+
+@pytest.mark.parametrize(
+    "pools", [{"vram": LOW_POOL}, {"vram": UNKNOWN_POOL}, {"vram": LOW_POOL, "ram": UNKNOWN_POOL}]
+)
+def test_alerts_and_settling_come_before_the_room(
+    health_text: Callable[..., str], pools: dict[str, dict[str, Any]]
+) -> None:
+    assert health_text(pools, alerts=["Pool vram is overcommitted."]) == (
+        "Pool vram is overcommitted."
+    )
+    settling = {name: {**pool, "level": "settling"} for name, pool in pools.items()}
+    assert health_text(settling) == (
+        "The last reading was incomplete. The figures settle with the next one."
+    )
 
 
 def test_the_summary_counts_the_alerts(tmp_path: Path) -> None:

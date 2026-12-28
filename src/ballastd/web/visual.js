@@ -469,27 +469,39 @@ function workloadSummary({ workloads, endings }, profiles) {
   );
 }
 
+const flooredTenth = (value) => {
+  const tenths = Math.floor(value * 10);
+  return `${tenths < 0 ? "\u2212" : ""}${(Math.abs(tenths) / 10).toFixed(1)}`;
+};
+
+const lowRoom = ({ pool, headroom_bytes: room, capacity_bytes: capacity }) =>
+  `${pool} (${flooredTenth(room / 2 ** 30)} GiB, ${flooredTenth((room * 100) / capacity)}%)`;
+
 function healthSummary(colour, alerts, status) {
   const { pools } = status;
   const [name, tone] = HEALTH[colour];
+  const unknown = pools.filter((p) => p.headroom_bytes == null);
   const low = pools.filter(
-    (p) => p.headroom_bytes == null || p.headroom_bytes / p.capacity_bytes < 0.1,
+    (p) =>
+      p.headroom_bytes != null && p.capacity_bytes > 0 && p.headroom_bytes / p.capacity_bytes < 0.1,
   );
+  const room = [
+    low.length ? `Low room: ${low.map(lowRoom).join(", ")}` : null,
+    unknown.length ? `Unknown room: ${unknown.map((p) => p.pool).join(", ")}` : null,
+  ].filter(Boolean);
   const settling = pools.some((pool) => levelOf(pool, status) === "settling");
   const loading =
     colour === "amber" &&
     !alerts.length &&
     settling &&
-    low.every((pool) => levelOf(pool, status) === "settling");
+    [...low, ...unknown].every((pool) => levelOf(pool, status) === "settling");
   const text =
     alerts[0] ??
     (settling
       ? startingSoon(status)
         ? "A model is loading. The figures settle when it is ready."
         : "The last reading was incomplete. The figures settle with the next one."
-      : low.length
-        ? `Little or unknown room: ${low.map((p) => p.pool).join(", ")}`
-        : "Every pool has room");
+      : room.join(" \u00b7 ") || "Every pool has room");
   const pill = alerts.length
     ? `${alerts.length} ${alerts.length === 1 ? "alert" : "alerts"}`
     : null;
