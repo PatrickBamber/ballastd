@@ -374,10 +374,10 @@ class MacosControl:
     def _prove(self, key: ProcessKey) -> None:
         _refuse(key, self._calls.getpid())
         with _changing(key):
-            found = self._identity.look(key.pid)
-        if found is None or found[0] != key.started:
+            user = self._identity.user_of(key)
+        if user is None:
             raise _gone(key)
-        if found[1] != self._identity.euid:
+        if user != self._identity.euid:
             raise ControlError(f"process {key.pid} belongs to another user")
 
     def _send(self, key: ProcessKey, number: int) -> None:

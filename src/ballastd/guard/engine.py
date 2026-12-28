@@ -572,7 +572,7 @@ class GuardEngine:
         """A list can miss a process; its record goes only if it is gone when asked for.
         One that cannot be read then is not known to have ended."""
         try:
-            return host.table.started(key.pid) != key.started
+            return not host.table.lives(key)
         except (ProbeError, ControlError, OSError):
             return False
 
@@ -846,8 +846,8 @@ class GuardEngine:
         return changed
 
     def _cut_off(self, host: GuardHost, row: ProcessRow, by_pid: Mapping[int, ProcessRow]) -> bool:
-        """Whether a live process above ``row`` is missing from the list, so that nobody can
-        tell what else is above."""
+        """Whether a live process above ``row`` is missing from the list or was not read
+        exactly, so that nobody can tell what else is above."""
         seen: set[int] = set()
         while row.parent > 0 and row.parent not in seen:
             seen.add(row.parent)
@@ -858,6 +858,8 @@ class GuardEngine:
                 except (ProbeError, ControlError, OSError):
                     return True
                 return started is not None and started <= row.key.started
+            if parent.unsure:
+                return True
             if parent.key.started > row.key.started:
                 return False
             row = parent

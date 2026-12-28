@@ -105,6 +105,9 @@ class ProcessRow:
     mine: bool
     """It belongs to the user of the daemon. Anything else is never touched."""
     paused: bool = False
+    unsure: bool = False
+    """It may be ours, but its exact start time could not be read just now: ``mine`` is false,
+    and its key is not the one that it has in other lists."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +198,13 @@ class ProcessTable(Protocol):
 
         ``None`` only if there is none. Raises :class:`~ballastd.errors.ProbeError` if that
         cannot be told; nobody may then take the process for ended."""
+        ...
+
+    def lives(self, key: ProcessKey) -> bool:
+        """Whether that very process still lives.
+
+        Raises :class:`~ballastd.errors.ProbeError` if that cannot be told, also if the start
+        time can only be read less exactly than ``key`` has it and does not contradict it."""
         ...
 
 

@@ -130,6 +130,9 @@ class LinuxProcessTable:
         found = linux_stat(self._root, pid)
         return None if found is None or found.ended else found.started
 
+    def lives(self, key: ProcessKey) -> bool:
+        return self.started(key.pid) == key.started
+
     def read(self, *, first: int | None = None) -> tuple[ProcessRow, ...]:
         """``first`` is for Windows only."""
         with reading("the process list"):
@@ -224,9 +227,28 @@ class MacosIdentity:
     def look(self, pid: int) -> tuple[int, int] | None:
         """``(start, user)`` of a live process, or ``None`` if there is none. ``user`` is ours
         only if the effective and the real one are."""
-        own = self.own(pid)
-        if own is not None:
-            return own
+        return self.own(pid) or self._listed(pid)
+
+    def user_of(self, key: ProcessKey) -> int | None:
+        """Whose the live process ``key`` is, or ``None`` if it ended or its PID was given to
+        another one.
+
+        A key in whole seconds is taken for one that came from ``ps``: its second is all there
+        is to compare. For any other, ``ps`` can only tell that it is not that process. Raises
+        :class:`ProbeError` if the second is the same and ``libproc`` tells no more."""
+        own = self.own(key.pid)
+        found = own or self._listed(key.pid)
+        if found is None or found[0] // _US != key.started // _US:
+            return None
+        begun, user = found
+        if begun == key.started or key.started % _US == 0:
+            return user
+        if own is None:
+            raise ProbeError(f"the exact start time of process {key.pid} cannot be read")
+        return None
+
+    def _listed(self, pid: int) -> tuple[int, int] | None:
+        """What ``ps`` tells, see :meth:`look`."""
         argv = [_PS, "-p", str(pid), "-o", "uid=", "-o", "ruid=", "-o", "stat="]
         argv += ["-o", "lstart="]
         done = run_tool(argv, self._runner)
@@ -280,6 +302,9 @@ class MacosProcessTable:
         found = self._identity.look(pid)
         return None if found is None else found[0]
 
+    def lives(self, key: ProcessKey) -> bool:
+        return self._identity.user_of(key) is not None
+
     def _ps(self, columns: Iterable[str]) -> str:
         argv = [_PS, "-A", "-ww"]
         for column in columns:
@@ -313,10 +338,12 @@ class MacosProcessTable:
         if first is None:
             return None
         mine = user == real == self._identity.euid
+        unsure = False
         memory = rss * 1024
         if mine:
             exact = self._identity.own(pid)
             mine = exact is not None or self._identity.library is None
+            unsure = not mine
             if exact is not None:
                 begun = exact[0]
                 footprint = self._identity.footprint(pid)
@@ -329,6 +356,7 @@ class MacosProcessTable:
             memory=memory,
             mine=mine,
             paused=fields[4].startswith("T"),
+            unsure=unsure,
         )
 
 
@@ -389,6 +417,9 @@ class WindowsProcessTable:
             with reading("the process list"):
                 listed = self._api.process_details()
             return next((each.created for each in listed if each.pid == pid), None)
+
+    def lives(self, key: ProcessKey) -> bool:
+        return self.started(key.pid) == key.started
 
     def read(self, *, first: int | None = None) -> tuple[ProcessRow, ...]:
         """``first`` is looked into before all others, whatever the budget."""

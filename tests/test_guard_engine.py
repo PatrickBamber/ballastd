@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import threading
 import time
 from collections.abc import Collection
@@ -19,11 +20,11 @@ from ballastd.guard import holds
 from ballastd.guard.engine import GuardEngine, InvalidTicketTarget, UnknownTicket
 from ballastd.guard.log import GuardLog
 from ballastd.guard.model import Effect, ProcessKey, ProcessRow, Relief
-from ballastd.guard.processes import LinuxProcessTable
+from ballastd.guard.processes import LinuxProcessTable, MacosIdentity, MacosProcessTable
 from ballastd.guard.settings import GuardSettings
 from ballastd.guard.synthetic import SyntheticGuardHost
 from ballastd.guard.wire import LogEntry, TicketRenewal, TicketRequest
-from tests.test_guard_platform import damage, linux_process
+from tests.test_guard_platform import FakeLibproc, damage, linux_process, lstart
 
 GIB = 2**30
 CONFIG = GuardSettings.model_validate({"unmanaged_action": "pause", "clear_s": 4.0})
@@ -430,6 +431,98 @@ def missing(
 
     patch.setattr(host, "read", without)
     patch.setattr(host, "started", looked_up)
+
+
+def on_macos(
+    host: SyntheticGuardHost, patch: pytest.MonkeyPatch, silent: Collection[ProcessKey]
+) -> None:
+    """The processes of ``host`` as a macOS table gives them while ``libproc`` does not answer
+    for ``silent``. A start time of the host counts as microseconds."""
+
+    def ps(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        listed = [each for each in host._processes.values() if "-p" not in argv]
+        if "-p" in argv:
+            wanted = host._processes.get(int(argv[argv.index("-p") + 1]))
+            listed = [] if wanted is None else [wanted]
+        lines = []
+        for each in listed:
+            state = "T" if each.paused else "S"
+            begun = lstart(each.key.started // 1_000_000)
+            if "comm=" in argv:
+                lines.append(f"{each.key.pid} {each.name}")
+            elif "-p" in argv:
+                lines.append(f"501 501 {state} {begun}")
+            else:
+                size = int(each.memory) // 1024
+                head = f"{each.key.pid} {each.parent} 501 501 {state} {size}"
+                lines.append(f"{head} {begun} {' '.join(each.argv)}")
+        return subprocess.CompletedProcess(argv, 0 if lines else 1, "\n".join(lines), "")
+
+    class Library(FakeLibproc):
+        def proc_pidinfo(self, pid: int, a: int, b: int, ref: Any, size: int) -> int:
+            self.processes = {
+                each.key.pid: (501, each.key.started, int(each.memory))
+                for each in host._processes.values()
+                if each.key not in silent
+            }
+            return super().proc_pidinfo(pid, a, b, ref, size)
+
+    table = MacosProcessTable(ps, identity=MacosIdentity(ps, library=Library({}), euid=501))
+    patch.setattr(host, "read", table.read)
+    patch.setattr(host, "started", table.started)
+    patch.setattr(host, "lives", getattr(table, "lives", None), raising=False)
+
+
+def test_paused_processes_stay_recorded_while_libproc_does_not_answer(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.advance(5e-7)
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    with monkeypatch.context() as patch:
+        on_macos(host, patch, ())
+        run(engine, host, 10)
+    assert host.paused() == set(new)
+    host.refused |= {("resume", key.pid) for key in new}
+    with monkeypatch.context() as patch:
+        on_macos(host, patch, new)
+        run(engine, host, 2)
+        assert set(new) <= engine._holds.keys()
+        assert set(new) <= {each.key for each in journal.load()[0] if each.paused}
+    host.refused.clear()
+    engine.close()
+    assert not host.paused()
+    assert journal.load()[0] == ()
+
+
+@pytest.mark.parametrize("apart_s", [0, 2])
+@pytest.mark.parametrize("which", ["root", "between", "precious"])
+def test_who_is_left_alone_stays_so_while_libproc_does_not_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str, apart_s: int
+) -> None:
+    """The lowered process, one between that is not recorded, or the one left alone. They
+    began in the same second or not."""
+    host = pressed()
+    host.advance(5e-7)
+    root = host.spawn("node", memory=40 * GIB)
+    engine = lowering(host, tmp_path, act_on=["node"], protected_names=["precious"])
+    host.advance(apart_s)
+    between = host.spawn("pytest", parent=root, memory=GIB)
+    host.advance(apart_s)
+    precious = host.spawn("precious", parent=between, memory=GIB)
+    with monkeypatch.context() as patch:
+        on_macos(host, patch, ())
+        run(engine, host, 4)
+    assert precious in engine._apart
+    hidden = {"root": root, "between": between, "precious": precious}[which]
+    host.refused.add(("restore", hidden.pid))
+    with monkeypatch.context() as patch:
+        on_macos(host, patch, [hidden])
+        run(engine, host, 2)
+    assert root in engine._holds
+    assert precious in engine._apart
 
 
 def unreadable(proc: Path, keys: Collection[ProcessKey], how: str) -> None:

@@ -578,6 +578,84 @@ def test_macos_control() -> None:
     assert calls.signals == []
 
 
+EXACT = BEGUN * 1_000_000 + 42
+
+
+def stopped_mac() -> tuple[FakePs, processes.MacosIdentity]:
+    """PID 100 is stopped, and ``libproc`` does not answer for it."""
+    ps = FakePs()
+    ps.rows[0] = (*ps.rows[0][:3], "T", *ps.rows[0][4:])
+    identity = mac_identity(ps)
+    del identity.library.processes[100]
+    return ps, identity
+
+
+def test_macos_a_record_stays_while_libproc_does_not_answer() -> None:
+    ps, identity = stopped_mac()
+    calls = FakeMacCalls()
+    guard = control.MacosControl(ps, identity=identity, calls=calls)
+    held = holds.Hold(ProcessKey(100, EXACT), BOOT, True, True, {"background": 0})
+    left, problems = holds.release([held], guard, BOOT)
+    assert left == (held,)
+    assert len(problems) == 1
+    assert calls.signals == []
+    assert calls.priorities == []
+    identity.library.processes[100] = (501, EXACT, 5 * MIB)
+    assert holds.release(left, guard, BOOT) == ((), ())
+    assert calls.signals == [(100, getattr(signal, "SIGCONT", 19))]
+    assert calls.priorities == [(4, 100, 0)]
+
+
+def test_macos_the_table_does_not_take_a_whole_second_for_another_process() -> None:
+    ps, identity = stopped_mac()
+    table = processes.MacosProcessTable(ps, identity=identity)
+    key = ProcessKey(100, EXACT)
+    with pytest.raises(ProbeError):
+        table.lives(key)
+    rows = {row.key.pid: row for row in table.read()}
+    assert (rows[100].mine, rows[100].unsure) == (False, True)
+    assert (rows[102].mine, rows[102].unsure) == (False, False)
+    identity.library.processes[100] = (501, EXACT, 5 * MIB)
+    assert table.lives(key)
+    row = next(row for row in table.read() if row.key == key)
+    assert (row.mine, row.unsure) == (True, False)
+
+
+@pytest.mark.parametrize("how", ["ended", "zombie", "later second", "same second"])
+def test_macos_a_process_that_is_gone_is_forgotten(how: str) -> None:
+    ps, identity = stopped_mac()
+    key = ProcessKey(100, EXACT)
+    if how == "ended":
+        del ps.rows[0]
+    elif how == "zombie":
+        ps.rows[0] = (*ps.rows[0][:3], "Z", *ps.rows[0][4:])
+    elif how == "later second":
+        key = ProcessKey(100, EXACT - 1_000_000)
+    else:
+        identity.library.processes[100] = (501, EXACT + 1, 5 * MIB)
+    calls = FakeMacCalls()
+    guard = control.MacosControl(ps, identity=identity, calls=calls)
+    assert holds.release([holds.Hold(key, BOOT, True)], guard, BOOT) == ((), ())
+    assert calls.signals == []
+    assert not processes.MacosProcessTable(ps, identity=identity).lives(key)
+
+
+@pytest.mark.parametrize("answers", [False, True])
+def test_macos_a_record_in_whole_seconds_can_be_released(answers: bool) -> None:
+    """It was written while only ``ps`` told the start time."""
+    ps, identity = stopped_mac()
+    if answers:
+        identity.library.processes[100] = (501, EXACT, 5 * MIB)
+    calls = FakeMacCalls()
+    guard = control.MacosControl(ps, identity=identity, calls=calls)
+    key = ProcessKey(100, BEGUN * 1_000_000)
+    held = holds.Hold(key, BOOT, True, True, {"background": 0})
+    assert holds.release([held], guard, BOOT) == ((), ())
+    assert calls.signals == [(100, getattr(signal, "SIGCONT", 19))]
+    assert calls.priorities == [(4, 100, 0)]
+    assert processes.MacosProcessTable(ps, identity=identity).lives(key)
+
+
 class FakeWindowsApi:
     """Processes as ``{pid: (created, user, class)}``."""
 

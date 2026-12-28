@@ -281,6 +281,9 @@ class SyntheticGuardHost:
         found = self._processes.get(pid)
         return None if found is None else found.key.started
 
+    def lives(self, key: ProcessKey) -> bool:
+        return self.started(key.pid) == key.started
+
     def pause_problem(self) -> str | None:
         return self._pause_problem
 
