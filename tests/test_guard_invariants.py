@@ -461,7 +461,10 @@ def _run(world: World, script: list[tuple[str, int, int]]) -> None:
 NUMBERS = st.integers(min_value=0, max_value=59)
 
 
-@settings(max_examples=250, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+EXAMPLES = int(os.environ.get("BALLASTD_FUZZ_EXAMPLES", "250"))
+
+
+@settings(max_examples=EXAMPLES, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
     st.sampled_from(list(Effect)),
     st.sampled_from((0, 20, 40, 50, 60)),

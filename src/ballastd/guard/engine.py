@@ -545,6 +545,8 @@ class GuardEngine:
             self._act(host, seen.rows, seen.declared, seen.unmatched, now)
         elif not state.known:
             self._release_all()
+        else:
+            self._end_long_pauses(host, now)
         self._sample(now)
         may_ask = seen.members_known and not self._unread and not self._superseded
         relief = policy.relief(state, settings, now) if may_ask else None
@@ -556,6 +558,14 @@ class GuardEngine:
         if self._holds and host.control.outlives_daemon:
             self._watchdog.beat()
         return relief
+
+    def _end_long_pauses(self, host: GuardHost, now: int) -> None:
+        """No pause waits for a list of the processes to end in time."""
+        longest = self.settings.max_pause_s * _NS
+        for root, held in tuple(self._history.held.items()):
+            if held.paused_at_ns is not None and now - held.paused_at_ns >= longest:
+                why = "it was paused for as long as is allowed"
+                self._execute(host, Decision(DecisionKind.RESUME, root, why), now)
 
     def _switch_off(self) -> None:
         self._release_all()

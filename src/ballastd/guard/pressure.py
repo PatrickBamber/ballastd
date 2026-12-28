@@ -108,11 +108,15 @@ def _highest(found: tuple[Signal, ...]) -> Level:
 def advance(
     state: PressureState, reading: HostReading | None, settings: GuardSettings, now_ns: int
 ) -> PressureState:
-    """The state after one look at the host; ``reading`` is ``None`` if that failed."""
+    """The state after one look at the host; ``reading`` is ``None`` if that failed.
+
+    After a time in which it was not known a level begins anew: nobody can tell that it lasted."""
     if reading is None:
         last = state.read_at_ns
         known = state.known and last is not None and now_ns - last <= STALE_S * _NS
         return replace(state, better_since_ns=None, known=known)
+    if not state.known:
+        state = PressureState()
     found = signals(reading, settings)
     asked = _highest(found)
     seen = replace(state, read_at_ns=now_ns, known=True, signals=found)

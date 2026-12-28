@@ -400,8 +400,11 @@ class Journal:
 
 
 def _owner(fd: int) -> bytes:
+    """What the lock file names. A damaged one names nobody: no run has a token like that, so
+    none could ever take the journal over from it."""
     os.lseek(fd, 0, os.SEEK_SET)
-    return os.read(fd, 4 * _OWNER_BYTES)
+    found = os.read(fd, 4 * _OWNER_BYTES)
+    return found if all(0x20 <= each < 0x7F for each in found) else b""
 
 
 def _write_owner(fd: int, name: bytes) -> None:
