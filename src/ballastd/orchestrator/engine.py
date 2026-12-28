@@ -100,8 +100,8 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from typing import Literal, TypeVar
 
@@ -158,6 +158,7 @@ from ballastd.orchestrator.errors import (
     Shortage,
     ShuttingDown,
     StartFailed,
+    ThrashDetected,
     UnknownSpec,
     WorkloadBusy,
 )
@@ -345,7 +346,8 @@ class _Request:
     ttl_s: float | None
     idle_ttl_s: float | None
     approved_victims: frozenset[str] | None = None
-    wait_s: float = 0.0
+    until: float | None = None
+    """When it stops waiting (time of the loop). ``None``: it does not wait."""
 
 
 @dataclass(eq=False, slots=True)
@@ -354,6 +356,33 @@ class _DrainWait:
 
     deadline: float
     late: tuple[DrainFailure, ...] = ()
+
+
+@dataclass(eq=False, slots=True)
+class _PressureWait:
+    """What the requests share that wait for memory pressure on the host to pass."""
+
+    admission: asyncio.Lock = field(default_factory=asyncio.Lock)
+    """Held from the look of the guard to the end of the admission that rests on it."""
+    waiting: set[str] = field(default_factory=set)
+    look_again_at: float = 0.0
+    """Not before then is the guard asked for them again (time of the loop)."""
+
+
+@dataclass(frozen=True, slots=True)
+class _NoVerdict:
+    """The admission guard did not answer in time, which refuses like any failed look."""
+
+    reason: str = "the memory pressure of this host could not be read in time"
+
+
+def _until(wait_s: float | None) -> float | None:
+    """The one deadline of a request for all that it waits for (``None``: it does not wait)."""
+    return asyncio.get_running_loop().time() + wait_s if wait_s and wait_s > 0 else None
+
+
+def _left(until: float | None) -> float:
+    return 0.0 if until is None else until - asyncio.get_running_loop().time()
 
 
 def _retrieve(future: asyncio.Future[None]) -> None:
@@ -374,6 +403,9 @@ def _per_pool(values: Mapping[str, int | None]) -> str:
     """``pool:bytes,...`` for audit fields (``-`` for an unknown amount)."""
     return ",".join(f"{p}:{'-' if v is None else v}" for p, v in sorted(values.items())) or "-"
 
+
+LAST_LOOK_S = 1.0
+"""How long the guard may take for the last look of a request whose wait is over."""
 
 RESERVE_RETRY_AFTER_S = 1.0
 """After how long a client may ask again for a reservation that did not fit."""
@@ -549,7 +581,7 @@ class Orchestrator:
         self._swapped: dict[str, dict[DomainId, int]] = {}
         self._swap = SwapWatch()
         self._changed = asyncio.Event()
-        self._sweep_lock = asyncio.Lock()
+        self._sweep_lock, self._pressure = asyncio.Lock(), _PressureWait()
         self._in_critical = False
         self._inconsistent: str | None = None
         self._end_reasons: dict[str, tuple[str | None, bool]] = {}
@@ -1000,7 +1032,8 @@ class Orchestrator:
         room needs any other, :class:`EvictionNotApproved` is raised before anything
         is stopped. ``None`` leaves the choice to the eviction policy.
 
-        ``wait_s``: how long it may stay in the queue for room, instead of failing at once.
+        ``wait_s``: how long it may stay in the queue for room, and for memory pressure on
+        the host to pass, instead of failing at once.
         ``estimate_s``: how long the work will take, which only the queue policy looks at.
 
         Before launch, any failure or cancellation rolls the request back: its
@@ -1013,7 +1046,8 @@ class Orchestrator:
         is kept and the engine fails closed until recovery reconciles it.
         """
         spec = self.spec(spec_name)
-        await self._check_admission()
+        until = _until(wait_s)
+        await self._check_on_arrival(until)
         wid = workload_id or f"{spec.name[:48]}-{self._new_id()}"
         lid = lease_id or f"lease-{self._new_id()}"
         now = self.now_ns()
@@ -1042,7 +1076,7 @@ class Orchestrator:
             resolve_timer(ttl_s, spec.ttl_s),
             resolve_timer(idle_ttl_s, spec.idle_ttl_s),
             None if approved_victims is None else frozenset(approved_victims),
-            wait_s or 0.0,
+            until,
         )
         ticket = Ticket(
             id=wid,
@@ -1062,7 +1096,7 @@ class Orchestrator:
             lease, plan, evicted = await self._admit(request)
             self._queue.join(ticket)
             self._queue.starts(wid, lambda: self._ledger.startup_gate(wid).allowed)
-            await self._await_startup_gate(wid, lid)
+            await self._await_startup_gate(wid, lid, until)
             self._queue.leave(wid)
             # From launch on, cancellation of the caller must not orphan a process:
             # the launch phase runs to completion (RUNNING or fully rolled back).
@@ -1089,6 +1123,97 @@ class Orchestrator:
         if self._guard is not None:
             await asyncio.to_thread(self._guard.require_admission_safe)
             self._require_open()
+
+    async def _check_on_arrival(self, until: float | None) -> None:
+        """Pressure refuses at once only who does not wait; others take their place first."""
+        if until is None:
+            await self._check_admission()
+        else:
+            self._require_open()
+
+    @asynccontextmanager
+    async def _admitting(
+        self, until: float | None, *, last_look_s: float = LAST_LOOK_S
+    ) -> AsyncIterator[None]:
+        """Entered once the guard admits. The body must not await: what it decides then goes
+        with that verdict.
+
+        Requests that wait do this one after the other, so each has a verdict from after the
+        admission before it. Neither that turn nor the guard holds them past ``until``, but
+        for a last look of ``last_look_s``: without a verdict they are refused.
+        """
+        if until is None:
+            await self._check_admission()
+            yield
+            return
+        latest = max(until, asyncio.get_running_loop().time() + last_look_s)
+        try:
+            async with asyncio.timeout_at(latest), self._pressure.admission:
+                await self._check_admission()
+                yield
+        except TimeoutError:
+            raise ThrashDetected(_NoVerdict()) from None
+
+    async def _attempt(
+        self,
+        request_id: str,
+        until: float | None,
+        reserve: Callable[[], _T],
+        *,
+        queued: bool = True,
+    ) -> tuple[_T, int | None]:
+        """A fresh sweep, the guard, then ``reserve`` in one step with its verdict.
+
+        Under memory pressure it waits until ``until`` and then does all of that again. Also
+        returns since when it waited for that, if it did.
+        """
+        since: int | None = None
+        while True:
+            await self.sweep()
+            try:
+                async with self._admitting(until):
+                    self._require_figures()
+                    return reserve(), since
+            except ThrashDetected:
+                if until is None or _left(until) <= 0:
+                    raise
+            since = since or time.perf_counter_ns()
+            await self._wait_for_calm(request_id, until, queued=queued)
+
+    async def _wait_for_calm(self, request_id: str, until: float, *, queued: bool) -> None:
+        """Until the guard would admit it, admission closes, or the time is up. A refusal that
+        comes only then is final.
+
+        Only the guard is asked, once per ``poll_interval_s`` for all that wait, by whoever
+        came first among those whose turn it is. So they go on one by one, and nobody sweeps
+        meanwhile. A guard that cannot read its figures refuses, so that is waited out too.
+        ``queued``: it holds nothing yet, so it holds up nothing else in the daemon.
+        """
+        loop = asyncio.get_running_loop()
+        pause = self.config.poll_interval_s
+        if self._pressure.look_again_at <= loop.time():
+            self._pressure.look_again_at = loop.time() + pause
+        self._pressure.waiting.add(request_id)
+        if queued:
+            self._queue.asleep.add(request_id)
+        try:
+            while (left := until - loop.time()) > 0:
+                if self._closing or self._refusing or self._inconsistent is not None:
+                    return
+                due = self._pressure.look_again_at - loop.time()
+                if due <= 0 and self._queue.is_first(request_id, self._pressure.waiting):
+                    try:
+                        async with self._admitting(until, last_look_s=0.0):
+                            return
+                    except ThrashDetected:
+                        if _left(until) <= 0:
+                            raise
+                        self._pressure.look_again_at = loop.time() + pause
+                    continue
+                await self._wait_change(min(left, due if due > 0 else pause))
+        finally:
+            self._pressure.waiting.discard(request_id)
+            self._queue.asleep.discard(request_id)
 
     def _require_figures(self) -> None:
         """Another sweep may have failed while the guard looked: what is known is then old."""
@@ -1146,14 +1271,15 @@ class Orchestrator:
     async def _admit(self, req: _Request) -> tuple[Lease, EvictionPlan | None, tuple[str, ...]]:
         wid = req.workload_id
         loop = asyncio.get_running_loop()
-        began = loop.time()
-        deadline = began + max(self.config.admission_timeout_s, req.wait_s)
+        deadline = max(loop.time() + self.config.admission_timeout_s, req.until or 0.0)
         while True:
-            await self.sweep()
-            await self._check_admission()
-            self._require_figures()
-            is_turn = self._queue.is_turn(wid)
-            lease = self._try_reserve(req) if is_turn else None
+            (is_turn, lease), _ = await self._attempt(
+                wid,
+                req.until,
+                lambda: (
+                    (True, self._try_reserve(req)) if self._queue.is_turn(wid) else (False, None)
+                ),
+            )
             if lease is not None:
                 return lease, None, ()
             plan = self._plan_request(req)
@@ -1168,7 +1294,7 @@ class Orchestrator:
                 return await self._evict_then_reserve(req, plan)
             short = not plan.reasons and not plan.feasible and not self._relief_pending(wid, plan)
             if short or not is_turn:
-                if (left := began + req.wait_s - loop.time()) > 0:
+                if (left := _left(req.until)) > 0:
                     await self._wait_for_room(wid, lambda: self._could_admit(req), left)
                     continue
                 if short:
@@ -1258,10 +1384,7 @@ class Orchestrator:
             failed = sorted(v for v, ok in zip(plan.victims, results, strict=True) if not ok)
             raise EvictionFailed(f"{wid}: release of {', '.join(failed)} could not be verified")
         # EvictionDone: every victim verified released. Only now may the lease timer start.
-        await self.sweep()
-        await self._check_admission()
-        self._require_figures()
-        lease = self._try_reserve(req)
+        lease, _ = await self._attempt(wid, req.until, lambda: self._try_reserve(req), queued=False)
         if lease is None:
             raise GateClosed(self._ledger.admission_gate(wid))
         return lease, plan, plan.victims
@@ -1405,7 +1528,8 @@ class Orchestrator:
         reservation counts as priority 0, so only workloads of priority 0 or
         lower are stopped (pinned workloads, the safety floor and other
         reservations are never touched). Raises :class:`InsufficientMemory` when it cannot
-        fit, with ``wait_s`` only once that time has passed without room for it.
+        fit, with ``wait_s`` only once that time has passed without room for it. It waits as
+        long for memory pressure on the host to pass, else :class:`ThrashDetected`.
 
         ``cgroup`` or ``pid`` attributes it from the start (see
         :meth:`attribute_reservation`). Admission still needs room for all of
@@ -1414,6 +1538,7 @@ class Orchestrator:
         ``queue_priority`` and ``estimate_s`` are only for the order of the queue. For an
         eviction it stays priority 0.
         """
+        until = _until(wait_s)
         pool = self.resolve_pool(pool_id)
         rid = reservation_id or f"rsv-{self._new_id()}"
         self._ledger.check_reservation(rid, pool, nbytes)  # never-satisfiable sizes fail fast
@@ -1422,7 +1547,7 @@ class Orchestrator:
             claim = await self._resolve_target(
                 pool, cgroup=cgroup, pid=pid, boot_id=boot_id, pid_start=pid_start
             )
-        await self._check_admission()
+        await self._check_on_arrival(until)
         if rid in self._reserving:
             raise ReservationInvalid(f"reservation {rid} is already being admitted")
         self._reserving.add(rid)
@@ -1450,7 +1575,7 @@ class Orchestrator:
                 label=label,
                 evict=evict,
                 claim=claim,
-                wait_s=wait_s or 0.0,
+                until=until,
                 identity=identity,
             )
         except BaseException:
@@ -1471,12 +1596,12 @@ class Orchestrator:
         label: str | None,
         evict: bool,
         claim: Claim | None,
-        wait_s: float,
+        until: float | None,
         identity: OwnerIdentity | None,
     ) -> ReserveResult:
         loop = asyncio.get_running_loop()
         began = loop.time()
-        deadline = began + max(self.config.admission_timeout_s, wait_s)
+        deadline = max(began + self.config.admission_timeout_s, until or 0.0)
 
         waiting_since: int | None = None
 
@@ -1495,11 +1620,16 @@ class Orchestrator:
             )
 
         while True:
-            await self.sweep()
-            await self._check_admission()
-            self._require_figures()
-            is_turn = self._queue.is_turn(rid)
-            reservation = self._try_reserve_memory(build, claim) if is_turn else None
+            (is_turn, reservation), pressed_since = await self._attempt(
+                rid,
+                until,
+                lambda: (
+                    (True, self._try_reserve_memory(build, claim))
+                    if self._queue.is_turn(rid)
+                    else (False, None)
+                ),
+            )
+            waiting_since = waiting_since or pressed_since
             if reservation is not None:
                 return ReserveResult(reservation, None, queue_wait_ns=_since(waiting_since))
             candidates = self._victim_candidates()
@@ -1509,11 +1639,11 @@ class Orchestrator:
             if is_turn and plan.feasible and plan.needs_eviction:
                 self._queue.leave(rid)
                 waiting_since = waiting_since or time.perf_counter_ns()
-                result = await self._evict_then_reserve_memory(rid, plan, build, claim)
+                result = await self._evict_then_reserve_memory(rid, plan, build, claim, until)
                 return replace(result, queue_wait_ns=_since(waiting_since))
             short = not plan.reasons and not plan.feasible and not self._relief_pending(rid, plan)
             if short or not is_turn:
-                if (left := began + wait_s - loop.time()) > 0:
+                if (left := _left(until)) > 0:
                     waiting_since = waiting_since or time.perf_counter_ns()
                     await self._wait_for_room(
                         rid, lambda: self._could_reserve(rid, pool, nbytes, evict), left
@@ -1532,7 +1662,7 @@ class Orchestrator:
                     pool=pool,
                     requested_bytes=nbytes,
                     admissible_bytes=self._admissible(pool),
-                    waited_s=round(loop.time() - began, 3) if wait_s else 0.0,
+                    waited_s=0.0 if until is None else round(loop.time() - began, 3),
                     retry_after_s=RESERVE_RETRY_AFTER_S,
                 )
                 raise InsufficientMemory(rid, plan, detail=detail, shortage=shortage)
@@ -1629,6 +1759,7 @@ class Orchestrator:
         plan: EvictionPlan,
         build: Callable[[], Reservation],
         claim: Claim | None,
+        until: float | None,
     ) -> ReserveResult:
         pool = plan.pools[0].pool_id
         nbytes = plan.pools[0].required - self._ledger.topology.pool(pool).floor_bytes
@@ -1652,10 +1783,9 @@ class Orchestrator:
         if not all(results):
             failed = sorted(v for v, ok in zip(plan.victims, results, strict=True) if not ok)
             raise EvictionFailed(f"{rid}: release of {', '.join(failed)} could not be verified")
-        await self.sweep()
-        await self._check_admission()
-        self._require_figures()
-        reservation = self._try_reserve_memory(build, claim)
+        reservation, _ = await self._attempt(
+            rid, until, lambda: self._try_reserve_memory(build, claim), queued=False
+        )
         if reservation is None:
             raise GateClosed(self._ledger.reservation_gate(rid, pool, nbytes))
         return ReserveResult(reservation, plan, plan.victims)
@@ -2011,7 +2141,9 @@ class Orchestrator:
 
     # -- start ---------------------------------------------------------------------------
 
-    async def _await_startup_gate(self, wid: str, lease_id: str) -> None:
+    async def _await_startup_gate(
+        self, wid: str, lease_id: str, until: float | None = None
+    ) -> None:
         """Formal ``Start``: wait for OneStartup and headroom >= floor on every pool.
 
         The reservation's lease is armed, so it is re-checked on every pass: an
@@ -2019,7 +2151,8 @@ class Orchestrator:
         waited since the thrash guard last passed, the guard is consulted again
         right before starting (a verdict must not go stale behind a gate). The
         same goes for the figures: after a wait, or if a sweep failed since, a
-        fresh one has to succeed right before the start, or it fails.
+        fresh one has to succeed right before the start, or it fails. Until ``until`` it
+        waits for memory pressure on the host to pass.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.config.admission_timeout_s
@@ -2032,8 +2165,14 @@ class Orchestrator:
             is_turn = self._queue.is_turn(wid)
             if decision.allowed and is_turn:
                 if recheck_guard and self._guard is not None:
-                    await asyncio.to_thread(self._guard.require_admission_safe)
-                    recheck_guard = False
+                    try:
+                        async with self._admitting(until):
+                            recheck_guard = False
+                    except ThrashDetected:
+                        if until is None or _left(until) <= 0:
+                            raise
+                        await self._wait_for_calm(wid, until, queued=False)
+                        waited = True
                     continue  # the gate may have closed while the guard ran
                 if waited or self._last_sweep_error is not None:
                     await self.sweep()

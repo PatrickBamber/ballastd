@@ -170,7 +170,7 @@ signalled.
   stays held as well. In a container with process IDs of its own, nothing is attributed.
 - For a job that already runs, use `--cgroup PATH` (Linux) or `--pid PID` (on macOS with
   everything it started, elsewhere without its children; the daemon's user must be able to read it).
-- `--wait S` (`wait_s`, up to 60) waits for room instead of failing at once. Without it, a request that does
+- `--wait S` (`wait_s`, up to 60) waits for room, and for memory pressure on the host to pass, instead of failing at once. Without it, a request that does
   not fit fails with `insufficient_memory`. Its `details` name the `pool`, `requested_bytes`,
   `admissible_bytes` and `retry_after_s`. Do not poll `GET /status` first: others can take the room
   between the two calls. The daemon checks and reserves in one step.
@@ -641,6 +641,11 @@ A request with `wait_s` (`--wait`) stays in a queue until there is room. That go
 | `shortest` | The shortest estimated time | `estimate_s` (`--estimate`). Without one it goes last |
 | `fair_share` | The owner that holds the least memory, then the one that was served longest ago | The thread in `identity`, else `owner` |
 | `deadline` | Whoever gives up soonest | `wait_s`. Without one it goes last |
+
+`wait_s` is one deadline for everything: room, and an end of the memory pressure that the guard of the host (PSI on Linux,
+`pressure_guard` on macOS) sees. If that lasts longer, or the guard still cannot read its figures then, the request fails with
+`memory_thrashing` (503), as it does at once without `wait_s`. When the pressure ends, the requests that wait go on one by one,
+and each is checked again for pressure and room.
 
 Equals go by the time of arrival. Under every policy but `first_fit`:
 

@@ -187,7 +187,8 @@ All must pass with zero warnings before committing. Verification runbook:
   `first_fit`, holds nobody back. A request that only waits is in neither `inflight` nor `reserving`. A new policy is a row of `POLICIES`, nothing else.
 - `queuepolicy.py` is the same file in both packages (`tests/test_queuepolicy.py`). A job of bcoord that a live job started never queues behind others.
 - A reservation or a workload with `wait_s` waits on the ledger only (`_wait_for_room`), never by sweeps of its own; it sweeps
-  before it decides. A drain or shutdown ends the wait. Swap never enters the ledger; only `HostGuard` looks at it and at the pressure level of macOS.
+  before it decides. Under memory pressure it asks only the guard (`_wait_for_calm`), one request for all, until the same deadline; then
+  `memory_thrashing`. The verdict and the reservation are one step (`_admitting`). A drain or shutdown ends the wait. Swap never enters the ledger; only `HostGuard` looks at it and at the pressure level of macOS.
 - `HostGuard` (macOS) can only refuse an admission: it never stops, signals or evicts, and gates no release. A figure that an
   enabled check needs and that is missing refuses; only a key that this macOS does not have (`unsupported`) and the first sample of a rate do not.
   A swap figure that cannot be read fails the guard, never the sweep. No limit is a constant: each is a row of `[advanced]`, and 0 turns it off.

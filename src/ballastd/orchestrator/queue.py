@@ -8,7 +8,7 @@ lives on the event loop, and every answer is worked out in one synchronous step.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
@@ -120,6 +120,18 @@ class AdmissionQueue:
 
     def is_turn(self, ticket_id: str) -> bool:
         return not self.holds_back or ticket_id in self._answer()[2]
+
+    def is_first(self, ticket_id: str, among: Collection[str]) -> bool:
+        """Whether it came first of those ``among`` whose turn it is. One that left the queue
+        to evict waits for nobody."""
+        mine = self._tickets.get(ticket_id)
+        if mine is None:
+            return True
+        return self.is_turn(ticket_id) and all(
+            mine.since_ns <= other.since_ns
+            for each in among
+            if (other := self._tickets.get(each)) is not None and self.is_turn(each)
+        )
 
     def ahead(self, ticket_id: str) -> int:
         """How many are ahead of it that need something it needs too."""
