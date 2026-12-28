@@ -14,7 +14,7 @@ import verify_release
 from verify_release import Completed
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
-WORKFLOW = "permissions:\n  contents: read\njobs:\n  a:\n    runs-on: x\n"
+WORKFLOW = "permissions:\n  contents: read\njobs:\n  a:\n    steps: [{run: x}]\n"
 PROGRAMS = (
     "ruff check",
     "ruff format",
@@ -275,6 +275,12 @@ def test_the_full_suite_runs_last_and_whole(
         ("3 passed in 1.00s\n2 xfailed in 0.10s\n", False),
         ("3 passed in 1.00s\n2 xpassed in 0.10s\n", False),
         ("3 passed in 1.00s\nsomething else\n", False),
+        ("1 failed, 1 passed in 1.00s\n", False),
+        ("1 passed, 1 error in 1.00s\n", False),
+        ("1 passed, 1 errors in 1.00s\n", False),
+        ("== 1 failed, 12 passed, 3 skipped, 2 errors in 1.00s ==\n", False),
+        ("1 subtests failed, 1 passed in 1.00s\n", False),
+        ("1 failed, 1 passed in 1.00s\n3 passed in 1.00s\n", True),
         ("1 passed, 5 skipped in 0.10s\n", True),
         ("4 passed, 2 skipped, 1 xfailed in 3.21s\n\n", True),
         ("== 4 passed, 1 deselected, 1 xpassed, 2 warnings in 1.00s ==\n", True),
