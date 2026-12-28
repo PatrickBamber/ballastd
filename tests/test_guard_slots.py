@@ -6,7 +6,6 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -135,13 +134,19 @@ def test_only_records_of_held_slots_and_live_processes_count(alone: str, home: P
     assert slots.registered(home / "nowhere") == ()
 
 
-def test_a_command_is_queued_until_a_slot_is_free(alone: str, tmp_path: Path) -> None:
+def test_a_command_is_queued_until_a_slot_is_free(
+    alone: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     held = slots.acquire(1)
     assert held is not None
-    timer = threading.Timer(0.3, held.close)
-    timer.start()
+    waits = wrapper._Session._wait
+
+    def free_it(session: wrapper._Session, reason: str) -> None:
+        held.close()
+        waits(session, reason)
+
+    monkeypatch.setattr(wrapper._Session, "_wait", free_it)
     result = invoke("--url", alone, "--wait", "30", *command(tmp_path / "env.json"))
-    timer.join()
     assert result.exit_code == 0, result.output
     assert "waiting: 1 guarded launches are running" in result.stderr
 

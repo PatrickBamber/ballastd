@@ -93,6 +93,9 @@ class World(SyntheticGuardHost):
         self.engine = self.start()
 
     def start(self) -> GuardEngine:
+        """A new run. The system closes the files of one that crashed, so this does too."""
+        if hasattr(self, "engine"):
+            self.engine._log.close()
         engine = GuardEngine(
             self.host,
             self.config,
