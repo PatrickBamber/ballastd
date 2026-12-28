@@ -15,6 +15,7 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Protocol
 
@@ -57,6 +58,8 @@ _PASSES: Final = 32
 _REPLACING_S: Final = 0.05
 """How long a thread that replaces the program may have the ID of the main one before the memory
 of the old program is gone."""
+_ENDING_S: Final = 0.05
+"""How long a thread that is about to end may still be listed."""
 _CLASS_ORDER: Final = (IDLE_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, 0x20, 0x8000, 0x80, 0x100)
 
 
@@ -237,6 +240,22 @@ class _Program:
             self._fd = None
 
 
+@dataclass(slots=True)
+class _Restoration:
+    """How far :meth:`LinuxControl.restore` is. A thread is its ID and when it began."""
+
+    key: ProcessKey
+    previous: Mapping[str, int]
+    program: _Program
+    seen: set[tuple[int, int | None]] = field(default_factory=set)
+    """Restored, or found with a priority of its own."""
+    unsure: set[tuple[int, int | None]] = field(default_factory=set)
+    """Those of ``seen`` that may have chosen ``SCHED_BATCH``, or may be lowered."""
+    inherited: frozenset[int] = frozenset()
+    """Threads that were there before any was restored."""
+    failed: list[OSError | ProbeError] = field(default_factory=list)
+
+
 class LinuxControl:
     """Signals through a pidfd; priorities thread by thread.
 
@@ -295,8 +314,9 @@ class LinuxControl:
         entries = (self._root / str(key.pid) / "task").iterdir()
         return sorted((int(entry.name) for entry in entries), key=lambda tid: (tid != key.pid, tid))
 
-    def _listed(self, key: ProcessKey) -> tuple[list[int], bool]:
-        """The threads, and whether that is all there were at some moment since the call.
+    def _listed(self, key: ProcessKey) -> tuple[list[int], frozenset[int]]:
+        """The threads, and all there were at some moment since the call, empty if that cannot
+        be told.
 
         Linux can leave one out if another ends while it lists them. So a list is whole only
         if all that is on it is still there after that."""
@@ -306,7 +326,7 @@ class LinuxControl:
         except FileNotFoundError:
             self._prove(key)
             raise
-        return again, bool(first) and set(first) <= set(again)
+        return again, frozenset(first if set(first) <= set(again) else ())
 
     def _born(self, key: ProcessKey, tid: int) -> int | None:
         """When a thread began, which tells it from a later one of the process with its ID."""
@@ -488,7 +508,8 @@ class LinuxControl:
         lowered. One that ended meanwhile may have started such a one.
 
         The I/O class comes last: a thread that is not idle any more was restored as a whole,
-        see :meth:`_is_own`."""
+        see :meth:`_is_own` and :meth:`_may_have_chosen`. So one whose scheduler cannot be set
+        stays idle, unless its record tells what it had."""
         own = True
         for step in reversed(self._attributes(nice=True)):
             try:
@@ -497,7 +518,53 @@ class LinuxControl:
                     own = False
             except (OSError, ProbeError) as exc:
                 failed.append(exc)
+                if step[0] == "sched" and not self._is_recorded(key, tid, previous, later):
+                    break
         return self._has(key, tid) and own
+
+    def _is_recorded(
+        self, key: ProcessKey, tid: int, previous: Mapping[str, int], later: bool
+    ) -> bool:
+        """Whether the record names the scheduler of that very thread."""
+        return not later and (tid == key.pid or f"sched:{tid}" in previous)
+
+    def _may_have_chosen(
+        self, key: ProcessKey, tid: int, previous: Mapping[str, int], later: bool
+    ) -> bool:
+        """Whether a thread that is ``SCHED_BATCH`` may have chosen that itself, after the one
+        that started it was restored.
+
+        One that inherited it from a lowered thread is idle too, as the I/O class is restored
+        last. That tells nothing if the I/O class was not lowered or a thread was idle before.
+        One that is not idle can also have inherited both and then changed its I/O class."""
+        if "sched" not in previous or self._is_recorded(key, tid, previous, later):
+            return False
+        if self._read(key, tid, self._calls.get_scheduler) != _SCHED_BATCH:
+            return False
+        idle_before = "io" not in previous or any(
+            name.partition(":")[0] == "io" and _is_lowest("io", value)
+            for name, value in previous.items()
+        )
+        if idle_before:
+            return True
+        now = self._read(key, tid, self._calls.ioprio_get)
+        return now is not None and not _is_lowest("io", now)
+
+    def _is_untouched(self, key: ProcessKey, previous: Mapping[str, int]) -> bool:
+        """Whether no restoration has begun yet, also none that failed or was cut off: what is
+        restored first is still lowered. Every thread that is there then has its scheduler from
+        before, or from a lowered one."""
+        if previous.get("sched") == _SCHED_OTHER:
+            return self._read(key, key.pid, self._calls.get_scheduler) == _SCHED_BATCH
+        if "io" in previous and not _is_lowest("io", previous["io"]):
+            now = self._read(key, key.pid, self._calls.ioprio_get)
+            return now is not None and _is_lowest("io", now)
+        found = {
+            self._read(key, int(name.partition(":")[2]), self._calls.get_scheduler)
+            for name, value in previous.items()
+            if name.startswith("sched:") and value == _SCHED_OTHER
+        }
+        return found - {None} == {_SCHED_BATCH}
 
     def _is_own(self, key: ProcessKey, previous: Mapping[str, int], program: _Program) -> bool:
         """Whether the main thread, which was restored before, has the priority it wants: it is
@@ -532,54 +599,118 @@ class LinuxControl:
         restored again only if a lowered one may have replaced the program, which takes over its
         ID and start time.
 
+        A new one that may have chosen ``SCHED_BATCH`` itself is left alone. It is no problem if
+        all threads there were at some moment before it had been restored; else it is told.
+
         One that fails does not keep the others low; it is told at the end."""
         if not previous:
             return
         self._prove(key)
         with _changing(key):
-            failed: list[OSError | ProbeError] = []
-            program = _Program(self._root, key.pid)
+            run = _Restoration(key, previous, _Program(self._root, key.pid))
             try:
-                self._restore_all(key, previous, program, failed)
+                self._restore_all(run)
             finally:
-                program.close()
-            if failed:
-                raise failed[0]
+                run.program.close()
+            if run.failed:
+                raise run.failed[0]
 
-    def _restore_all(
-        self,
-        key: ProcessKey,
-        previous: Mapping[str, int],
-        program: _Program,
-        failed: list[OSError | ProbeError],
-    ) -> None:
-        seen: set[tuple[int, int | None]] = set()
-        for _ in range(_PASSES):
-            threads, done = self._listed(key)
+    def _restore_all(self, run: _Restoration) -> None:
+        key = run.key
+        untouched = self._begin(run)
+        for number in range(_PASSES):
+            threads, whole = self._listed(key)
             self._prove(key)
-            known = {tid for tid, _ in seen}
-            for tid in sorted(threads, key=lambda tid: tid in known):
-                try:
-                    born = self._born(key, tid)
-                    later = False
-                    if tid in known and (born is None or (tid, born) in seen):
-                        if tid != key.pid or self._is_own(key, previous, program):
-                            continue
-                        later = program.replaced() is True
-                    seen.add((tid, born))
-                    if later:
-                        program.renew()
-                    if not self._restore_thread(key, tid, previous, failed, later=later):
-                        done = False
-                except (OSError, ProbeError) as exc:
-                    failed.append(exc)
-            if done:
+            if untouched and not number:
+                run.inherited = frozenset(threads)
+            done = bool(whole)
+            if not self._all_restored(run, whole):
+                known = {tid for tid, _ in run.seen}
+                for tid in sorted(threads, key=lambda tid: tid in known):
+                    try:
+                        done &= self._visit(run, tid, tid in known)
+                    except (OSError, ProbeError) as exc:
+                        run.failed.append(exc)
+                run.inherited = frozenset()
+            if done and self._settled(run):
                 return
-        if not failed:
+        if not run.failed:
             raise ControlError(
                 f"process {key.pid} starts and ends threads too fast to tell whether "
                 "all have their priority back"
             )
+
+    def _begin(self, run: _Restoration) -> bool:
+        """Whether nothing was restored yet.
+
+        If the main thread was ``SCHED_BATCH`` before, it is restored before the first list: it
+        then is not idle any more, unlike a lowered one that takes over its ID."""
+        key, previous = run.key, run.previous
+        try:
+            untouched = self._is_untouched(key, previous)
+            if previous.get("sched") != _SCHED_BATCH:
+                return untouched
+            return self._visit(run, key.pid, False) and untouched
+        except (OSError, ProbeError) as exc:
+            run.failed.append(exc)
+            return False
+
+    def _visit(self, run: _Restoration, tid: int, known: bool) -> bool:
+        """Restores a thread that was not seen before. Whether it had its own priority, see
+        :meth:`_restore_thread`. With ``known`` one with its ID was seen."""
+        key, previous = run.key, run.previous
+        born = self._born(key, tid)
+        later = known
+        if known and (born is None or (tid, born) in run.seen):
+            if tid != key.pid or self._is_own(key, previous, run.program):
+                return True
+            later = False
+        if tid == key.pid:
+            later = run.program.replaced() is True
+        run.seen.add((tid, born))
+        if later and tid == key.pid:
+            run.program.renew()
+        elif tid not in run.inherited and self._may_have_chosen(key, tid, previous, later):
+            run.unsure.add((tid, born))
+            return True
+        return self._restore_thread(key, tid, previous, run.failed, later=later)
+
+    def _all_restored(self, run: _Restoration, whole: frozenset[int]) -> bool:
+        """Whether all threads there were at some moment had been restored before it. What
+        started since then has nothing from a lowered one."""
+        if not whole or not whole <= {tid for tid, _ in run.seen}:
+            return False
+        key = run.key
+        try:
+            return all((tid, self._born(key, tid)) in run.seen for tid in whole) and (
+                key.pid not in whole or self._is_own(key, run.previous, run.program)
+            )
+        except (OSError, ProbeError) as exc:
+            run.failed.append(exc)
+            return False
+
+    def _settled(self, run: _Restoration) -> bool:
+        """Whether nothing is left to look at. Tells of a thread that may have chosen
+        ``SCHED_BATCH`` itself, or may be lowered.
+
+        One that is about to end has no I/O class any more, but is listed for a moment. As it
+        may have started another, the threads are then listed again."""
+        if not run.unsure:
+            return True
+        time.sleep(_ENDING_S)
+        for tid, born in sorted(run.unsure, key=lambda each: each[0]):
+            try:
+                if self._born(run.key, tid) == born and self._may_have_chosen(
+                    run.key, tid, run.previous, later=True
+                ):
+                    run.failed.append(
+                        ProbeError(f"whether thread {tid} chose its scheduler cannot be told")
+                    )
+            except (OSError, ProbeError) as exc:
+                run.failed.append(exc)
+        run.seen -= run.unsure
+        run.unsure.clear()
+        return bool(run.failed)
 
     def forget(self, key: ProcessKey) -> None:
         return None

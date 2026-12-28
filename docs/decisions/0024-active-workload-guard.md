@@ -103,10 +103,18 @@ and opens no port. The wrapper counts other wrappers through private slot files.
   all threads that were there are recorded, and a later one gets what the lowered ones had. So one
   that the main thread started, and was right to be `SCHED_BATCH`, becomes `SCHED_OTHER`. If a
   record does not tell which threads were there, it stays and a problem is reported.
+- A thread that starts during the restoration can choose `SCHED_BATCH` itself. It keeps that if a
+  whole list shows that all threads before it had been restored. Else it is taken for a lowered one
+  only if it is idle too: the I/O class is restored last. If it is not, or if the I/O class tells
+  nothing because it was idle before, the thread is left alone, the record stays and a problem is
+  reported until the thread ends. A thread that chooses both, or only the idle class, in the moment
+  between the restoration and that list is still restored, and so is a child process.
 - A Linux thread that replaces the program takes the ID and the start time of the main one. If one
   that is still lowered does so during the restoration, it is noticed because the list of the old
   program's memory (`/proc/<pid>/maps`, kept open) becomes empty, and is restored. The old memory
-  goes a moment after the ID has changed; the guard waits 50 ms for that. If that file cannot be
+  goes a moment after the ID has changed; the guard waits 50 ms for that. A main thread that was
+  `SCHED_BATCH` before is restored before the first list, so that it is not idle any more and cannot
+  be mixed up with a lowered one that takes over its ID. If that file cannot be
   read, a main thread that is found both idle and `SCHED_BATCH` again is restored again. One that
   replaced the program before the restoration is taken for the main one.
 - The main thread of a Linux process can end before the others, and the process then looks like a

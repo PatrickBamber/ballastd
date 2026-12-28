@@ -569,10 +569,12 @@ def test_linux_a_thread_id_reused_by_another_user_does_not_stop_the_others(tmp_p
 
 
 class StubbornCalls(FakeLinuxCalls):
-    """One thread whose scheduler cannot be set back."""
+    """One thread whose scheduler cannot be set back while it is ``stubborn``."""
+
+    stubborn = True
 
     def set_scheduler(self, tid: int, policy: int) -> None:
-        if tid == 15 and policy == 0:
+        if self.stubborn and tid == 15 and policy == 0:
             raise PermissionError("not allowed")
         super().set_scheduler(tid, policy)
 
@@ -587,9 +589,12 @@ def test_linux_restore_tries_every_thread_and_then_tells(tmp_path: Path) -> None
     assert guard.lower(key, nice=True) == peeked
     with pytest.raises(ControlError):
         guard.restore(key, peeked)
-    assert calls.io == {10: 0, 15: 0, 16: 0}
+    assert calls.io == {10: 0, 15: 3 << 13, 16: 0}, "15 stays idle, which tells it is lowered"
     assert calls.sched == {10: 0, 15: 3, 16: 0}
     assert guard.peek(ProcessKey(10, 500), nice=False) != {}
+    calls.stubborn = False
+    guard.restore(key, peeked)
+    assert calls.io == calls.sched == {10: 0, 15: 0, 16: 0}
 
 
 class StartingCalls(FakeLinuxCalls):
@@ -920,6 +925,153 @@ def test_linux_a_record_that_does_not_tell_which_thread_was_lowered_stays(tmp_pa
     assert calls.sched == {10: 3, 15: 0, 16: 3}
     (tmp_path / "10/task/16").rmdir()
     assert holds.release(left, guard, BOOT) == ((), ())
+
+
+def test_linux_a_later_thread_keeps_the_batch_it_chose(tmp_path: Path) -> None:
+    """It starts after all others were restored, and is not on the first list after that."""
+    calls, guard, hold = lowered_process(tmp_path)
+
+    def choose() -> None:
+        calls.start(10)
+        assert calls.of(21) == (0, 0)
+        calls.sched[21] = 3
+
+    at_list(guard, 4, choose)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert calls.of(21) == (0, 3)
+    assert calls.of(10) == calls.of(15) == calls.of(16) == (0, 0)
+
+
+def test_linux_a_record_stays_if_a_later_thread_may_have_chosen_batch(tmp_path: Path) -> None:
+    """It is on the first list after the others were restored, so it may have started before
+    that. The next attempt does not take it for a lowered one either."""
+    calls, guard, hold = lowered_process(tmp_path)
+
+    def choose() -> None:
+        calls.start(10)
+        calls.sched[21] = 3
+
+    at_list(guard, 3, choose)
+    left: tuple[holds.Hold, ...] = (hold,)
+    for _ in range(2):
+        left, problems = holds.release(left, guard, BOOT)
+        assert left == (hold,)
+        assert "thread 21" in problems[0]
+        assert calls.of(21) == (0, 3)
+        assert calls.of(10) == calls.of(15) == calls.of(16) == (0, 0)
+    (tmp_path / "10/task/21").rmdir()
+    assert holds.release(left, guard, BOOT) == ((), ())
+
+
+def test_linux_a_later_thread_that_is_idle_and_batch_is_restored(tmp_path: Path) -> None:
+    """A lowered thread started it while others were restored already."""
+    calls, guard, hold = lowered_process(tmp_path)
+
+    def inherit() -> None:
+        calls.start(10)
+        calls.io[21], calls.sched[21] = 3 << 13, 3
+
+    at_list(guard, 3, inherit)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert calls.of(21) == (0, 0)
+
+
+def test_linux_a_thread_that_changed_its_io_class_while_lowered_is_restored(tmp_path: Path) -> None:
+    """Nothing was restored before it is seen, so it has ``SCHED_BATCH`` from a lowered one."""
+    calls, guard, hold = lowered_process(tmp_path)
+    calls.start(15)
+    calls.io[21] = 5
+    assert calls.of(21) == (5, 3)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert calls.of(21) == (5, 0)
+
+
+@pytest.mark.parametrize("at", [1, 3])
+def test_linux_a_later_batch_thread_of_a_process_that_was_idle_before(
+    tmp_path: Path, at: int
+) -> None:
+    """Its I/O class tells nothing. Only before the first restoration is it known to be lowered."""
+    linux_process(tmp_path, 10)
+    calls = StartingCalls(tmp_path)
+    calls.io = {10: 3 << 13}
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    key = ProcessKey(10, 500)
+    hold = holds.Hold(key, BOOT, False, True, guard.lower(key, nice=False))
+
+    def start() -> None:
+        calls.start(10)
+        calls.sched[21] = 3
+
+    at_list(guard, at, start)
+    left, problems = holds.release([hold], guard, BOOT)
+    if at == 1:
+        assert (left, problems) == ((), ())
+        assert calls.sched == {10: 0, 21: 0}
+    else:
+        assert left == (hold,)
+        assert "thread 21" in problems[0]
+        assert calls.sched == {10: 0, 21: 3}
+
+
+def test_linux_a_later_thread_that_is_about_to_end_is_no_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It has no I/O class any more. What it started before is still found."""
+    calls, guard, hold = lowered_process(tmp_path)
+
+    def start() -> None:
+        calls.start(10)
+        calls.sched[21] = 3
+
+    def end(_: float) -> None:
+        if (tmp_path / "10/task/21").exists():
+            calls.start(21)
+            calls.io[22] = 3 << 13
+            (tmp_path / "10/task/21").rmdir()
+
+    at_list(guard, 3, start)
+    monkeypatch.setattr(time, "sleep", end)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert calls.last == 22
+    assert calls.of(22) == (0, 0)
+
+
+@pytest.mark.parametrize("by_worker", [True, False])
+def test_linux_the_program_is_replaced_while_the_threads_are_first_listed(
+    tmp_path: Path, by_worker: bool
+) -> None:
+    """The main thread was ``SCHED_BATCH`` before and stays so if it did that itself."""
+    linux_process(tmp_path, 10, threads=(15,))
+    put(tmp_path, "10/maps", "the program")
+    calls = StartingCalls(tmp_path)
+    calls.sched = {10: 3}
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    key = ProcessKey(10, 500)
+    hold = holds.Hold(key, BOOT, False, True, guard.lower(key, nice=False))
+
+    def replace() -> None:
+        if by_worker:
+            calls.io[10], calls.sched[10] = calls.of(15)
+        (tmp_path / "10/task/15").rmdir()
+        put(tmp_path, "10/maps", "")
+
+    at_list(guard, 1, replace)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert calls.of(10) == (0, 0 if by_worker else 3)
+
+
+def test_linux_a_program_replaced_before_it_was_lowered_is_restored_as_it_was(
+    tmp_path: Path,
+) -> None:
+    linux_process(tmp_path, 10, threads=(15,))
+    put(tmp_path, "10/maps", "the new program")
+    calls = FakeLinuxCalls()
+    calls.sched = {10: 3}
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    key = ProcessKey(10, 500)
+    hold = holds.Hold(key, BOOT, False, True, guard.lower(key, nice=False))
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert calls.sched == {10: 3, 15: 0}
 
 
 def lstart(second: int) -> str:
@@ -1932,11 +2084,17 @@ def run(name):
     elif name == "thread":
         threading.Thread(target=follow, daemon=True).start()
         return
+    elif name == "batch thread":
+        threading.Thread(target=follow, args=("batch",), daemon=True).start()
+        return
     elif name == "exec":
         code = "import sys, time; print('done', flush=True); time.sleep(60)"
         os.execv(sys.executable, [sys.executable, "-c", code])
     print("done", threading.get_native_id(), flush=True)
-def follow():
+def follow(first=""):
+    if first:
+        run(first)
+        time.sleep(60)
     print("done", threading.get_native_id(), flush=True)
     for line in sys.stdin:
         run(line.strip())
@@ -2079,3 +2237,54 @@ def test_real_linux_a_lowered_worker_that_replaces_the_program_is_restored(
     assert taken == [lowered]
     assert processes.started(pid) == child.key.started
     assert child.of(pid) == before
+
+
+@pytest.mark.linux
+@real_linux
+def test_real_linux_a_worker_that_chooses_batch_after_the_main_thread_was_restored_keeps_it(
+    commanded: Callable[..., Commanded], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child, guard = commanded("other", worker=False), control.LinuxControl()
+    main = child.key.pid
+    before = child.of(main)
+    previous = guard.lower(child.key, nice=False)
+    lowered = child.of(main)
+    started: list[int] = []
+    whole = guard._threads
+
+    def listed(key: ProcessKey) -> list[int]:
+        threads = whole(key)
+        if not started and child.of(main) == before != lowered:
+            started.append(child.tell("batch thread"))
+            assert child.of(started[0]) == (before[0], 3)
+        return threads
+
+    monkeypatch.setattr(guard, "_threads", listed)
+    hold = holds.Hold(child.key, BOOT, False, True, previous)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert child.of(main) == before
+    assert child.of(started[0]) == (before[0], 3)
+
+
+@pytest.mark.linux
+@real_linux
+def test_real_linux_a_lowered_worker_that_replaces_the_program_at_the_first_list_is_restored(
+    commanded: Callable[..., Commanded],
+) -> None:
+    """The main thread was ``SCHED_BATCH`` before."""
+    child, guard = commanded("batch", worker=True), control.LinuxControl()
+    child.tell("other")
+    pid, before = child.key.pid, child.of(child.worker)
+    previous = guard.lower(child.key, nice=False)
+    lowered = child.of(child.worker)
+    descriptors = len(list(Path("/proc/self/fd").iterdir()))
+
+    def replace() -> None:
+        child.tell("exec")
+        assert child.of(pid) == lowered
+
+    at_list(guard, 1, replace)
+    hold = holds.Hold(child.key, BOOT, False, True, previous)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert child.of(pid) == before
+    assert len(list(Path("/proc/self/fd").iterdir())) == descriptors
