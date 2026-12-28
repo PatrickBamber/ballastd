@@ -42,7 +42,7 @@ Details behind the [README](../README.md). Step-by-step instructions are in
 
 - **CLI** `ballast` (also installed as `ballastd`): `serve`, `demo`, `status`, `plan`, `run`,
   `lease acquire|renew|release|list`, `reserve`, `reservations`, `headroom`, `queue`, `ownership`, `drain`, `optimise`,
-  `init --detect`, `doctor`, `calibrate`, `bench`, `tune`, `auto`, `advanced`, `config check`, `state check`,
+  `init --detect`, `doctor`, `calibrate`, `bench`, `tune`, `auto`, `advanced`, `config check`, `state check`, `state breaches`,
   `service install|uninstall|start|stop|status|print`, `link`, `tray`, `mcp`, `mcp config`.
   Most commands accept `--json`.
 - **HTTP API** on `127.0.0.1:7433`, with an optional Unix socket (not on Windows). Binding any
@@ -246,7 +246,10 @@ required = false                    # refuse a reservation without a thread, run
 `ballast drain [--close]` (`POST /drain`) releases all reservations and stops all leased
 workloads with verified release. It reports anything it could not release and exits 1.
 `--close` keeps refusing new work (and `/ready` says so) until restart, but only after a
-clean drain. Over HTTP, a daemon whose process ID is not the `expected_pid` in the body
+clean drain. Requests that were already being admitted or launched get `admission_timeout_s` to
+settle. If one has not by then, the drain fails with `workload_busy` or `reservation_busy` and ends
+nothing. That request can only fail from then on: it gets no reservation, and what it launched is
+stopped. Until it has ended, new work stays refused and `/ready` false; then drain again. Over HTTP, a daemon whose process ID is not the `expected_pid` in the body
 refuses, and `GET /health?pid=N` tells whether `N` is its process ID (`pid_matches`).
 
 ## Room for more workers
@@ -448,10 +451,16 @@ The daemon launches, measures and stops native workloads with `driver = "process
 from Linux:
 
 - **Containment** is a process group, not a cgroup. A stop sends SIGTERM, then SIGKILL after
-  the grace period, and is reported only once no member is left. A process that starts its own
-  session or group (`setsid`, `setpgid`) leaves the workload: it is neither measured nor
-  stopped.
-- **Usage** is the resident memory of the group's largest process, not the sum, because
+  the grace period, and is reported only once no member is left.
+- **A process that starts its own session or group** (`setsid`, `setpgid`) stays part of the workload.
+  Every look at the workload lists all processes and records the members of the group and the
+  descendants outside it, by PID and start time, next to the launch records, so also across a restart
+  of the daemon. A stop
+  signals them too, and the charge stays held while one of them runs. Two kinds are **not** tracked,
+  measured or stopped: one that no look found before it left the group and lost all its parents up to
+  the workload (also one started while the daemon was down), and one that `launchd` or another service
+  starts on the workload's behalf.
+- **Usage** is the resident memory of the workload's largest process, not the sum, because
   forked processes share pages. The rest of the charge stays held, as does Metal memory
   missing from resident memory. A workload of many processes is held close to its full
   charge.
@@ -507,9 +516,14 @@ against simulated Windows calls. Testing 0.6.3 on an RTX 3080 Laptop GPU exposed
 - Use such a Python for workloads too. A packaged program cannot be a workload itself. If a
   workload starts one, ballastd looks for it and puts it into the job. If Windows refuses, or
   the child or its parent ends before it can be identified, the daemon logs an error and
-  keeps the workload counted as running, with its memory charged, until ballastd restarts.
-  End what is left yourself before you restart. A child that starts a process and ends between
-  two sweeps is not noticed.
+  keeps the workload counted as running, with its memory charged. That is stored, so a restart of
+  ballastd changes nothing. After a restart of Windows ballastd releases it if it can prove the
+  restart: the boot identity is another one, and Windows has been up for a shorter time than when the
+  workload last changed. Otherwise only you can release it: end what is left
+  yourself, stop ballastd, run `ballast state breaches DB --acknowledge WORKLOAD_ID` and start it
+  again (`DB` is `ballastd.db` in `state_dir`; without `--acknowledge` it lists them). ballastd
+  cannot prove by itself that nothing is left. A child that starts a process and ends between
+  two sweeps is not noticed, nor one that escapes after the last sweep before the daemon ends.
 - **Workloads end when the daemon exits**, also when it crashes.
 - RAM comes from `GlobalMemoryStatusEx`. VRAM of AMD, NVIDIA and Intel cards comes from the
   registry and performance counters, in total and per process. For NVIDIA cards the driver's
@@ -521,6 +535,7 @@ against simulated Windows calls. Testing 0.6.3 on an RTX 3080 Laptop GPU exposed
   plus page file, and a program fails when that is used up, however much RAM is free. Work starts
   only if the limit also has room for its whole charge in all pools. `GET /status` and
   `ballast status` show it as `commit`. If work is refused for it, a larger page file helps.
+  While Windows does not tell the limit, new work is refused with `commit unobserved`.
   See [Advanced settings](#advanced-settings).
 - Ctrl+Break and Ctrl+C stop `ballast serve` cleanly.
 - Commands are argument lists, so `.bat` and `.cmd` files are refused. Name the real program.

@@ -710,6 +710,7 @@ class PoolHeadroomView(StrictModel):
         cache: int | None,
         swap: SwapView | None = None,
         commit_admissible: int | None = None,
+        commit_unobserved: bool = False,
     ) -> PoolHeadroomView:
         return cls(
             pool=ph.pool_id,
@@ -722,7 +723,9 @@ class PoolHeadroomView(StrictModel):
             debt_bytes=ph.debt,
             observed_headroom_bytes=ph.observed_headroom,
             headroom_bytes=ph.headroom,
-            admissible_bytes=ph.admissible
+            admissible_bytes=None
+            if commit_unobserved
+            else ph.admissible
             if ph.admissible is None or commit_admissible is None
             else min(ph.admissible, commit_admissible),
             reserved_bytes=ph.reserved,

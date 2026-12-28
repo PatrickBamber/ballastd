@@ -49,7 +49,9 @@ previous list, counts. But one that may be the child of whoever had the parent's
 before is not touched.
 
 A descendant that cannot be contained, or not be identified for sure, *breaches* the scope:
-it counts as populated until the daemon ends. That it ended proves nothing, because what
+it counts as populated until the daemon ends, and the engine records that in the store, so its
+charge stays held after a restart too, until an operator acknowledges it or Windows boots
+again. That it ended proves nothing, because what
 it started may be running. A failed call is no such evidence. It fails the look, and the
 next one first finishes judging the same list, so nothing seen is ever forgotten. Only one
 that seems to be a stranger may stay uninspected, if that fails twice. One that looks like it
@@ -101,8 +103,9 @@ What Windows does not reveal, and this cannot tell:
   the job, may be older than that. It is left alone, but breaches the scope. The stranger is
   taken for one of ours from its start, and that child with it, if one of those it descends
   from was never listed, and a process of the job had the same PID.
-* A breach is not stored. Closing the job ends only what is in it, so after a restart of
-  the daemon an escaped process is nobody's.
+* Closing the job ends only what is in it, so after a restart of the daemon an escaped process
+  is nobody's, and nothing can prove that it ended. If no look had found it by then, no breach
+  is stored either, and the scope counts as gone.
 """
 
 from __future__ import annotations
@@ -120,7 +123,12 @@ from typing import Final
 from ballastd.errors import ProbeError
 from ballastd.win32 import ERROR_ACCESS_DENIED, Kernel32, Mark, Notice, ProcessEntry, Win32Error
 
-__all__ = ["JobScope", "denied"]
+__all__ = ["BREACH_ADVICE", "JobScope", "denied"]
+
+BREACH_ADVICE: Final = (
+    "the workload counts as running until an operator acknowledges it "
+    "(`ballast state breaches`) or a restart of Windows is proven"
+)
 
 _ROUNDS: Final = 16
 _BUDGET: Final = 100_000
@@ -1113,5 +1121,5 @@ class JobScope:
     def _give_up(self, why: str) -> None:
         """Never call the scope empty again."""
         if self.breach is None:
-            self.breach = f"{why}; the workload counts as running until ballastd is restarted"
+            self.breach = f"{why}; {BREACH_ADVICE}"
             _log.error("%s", self.breach)

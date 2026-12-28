@@ -37,7 +37,8 @@ headroom(p) = observed_available(p)
 - Swap is never credited as free memory (`usage_with_swap` is telemetry for people only).
 - On Windows, when the commit guard is enabled (`[advanced] commit_guard = true`), every gate
   and plan also checks `commit_available - all_workload_debt - all_reservation_debt >= commit_floor_bytes + total_charge`
-  across all pools, with no release credit.
+  across all pools, with no release credit. Without a reading of the limit, a non-zero charge is
+  refused (`commit unobserved`) and nothing is evicted for it.
 
 ### 2. Synchronous critical sections on one event loop
 

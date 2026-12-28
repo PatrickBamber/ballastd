@@ -1137,6 +1137,7 @@ _TITLES: Final[dict[str, tuple[str, Tone]]] = {
     "workload.reserved": ("Memory was set aside for a workload", "info"),
     "workload.starting": ("A workload is starting", "info"),
     "workload.ready": ("A workload is ready", "info"),
+    "workload.breached": ("A process escaped its workload", "critical"),
     "workload.stopping": ("A workload is stopping", "info"),
     "workload.stopped": ("A workload stopped", "info"),
     "workload.failed": ("A workload failed", "critical"),

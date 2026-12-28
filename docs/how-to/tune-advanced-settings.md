@@ -128,9 +128,10 @@ curl -s -X POST http://127.0.0.1:7433/ownership \
 
 On Windows, VRAM allocations also consume system commit space (RAM + page files). When
 `commit_guard` is enabled, `ballastd` refuses admissions that would leave less than
-`commit_floor_bytes` of commit headroom across all pools. On Linux and macOS these two settings
-are stored and validated normally but have no effect at admission time. `[advanced]` also holds the
-order of waiting work, which counts on every system: see [QUEUE.md](../QUEUE.md).
+`commit_floor_bytes` of commit headroom across all pools. If Windows' limit cannot be read,
+new work is refused with `commit unobserved` until it can; switching the guard off lifts that.
+On Linux and macOS these two settings are stored and validated normally but have no effect at
+admission time. `[advanced]` also holds the order of waiting work, which counts on every system: see [QUEUE.md](../QUEUE.md).
 
 ### Via Web UI
 

@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from ballastd.drivers.protocol import Driver
 from ballastd.errors import BallastError
 from ballastd.lease import ProcessIdentity
-from ballastd.probes.protocol import CgroupProbe, ScopeState
+from ballastd.probes.protocol import BreachReporter, CgroupProbe, ScopeState
 
 __all__ = ["ReleaseCheck", "ReleaseVerifier"]
 
@@ -51,6 +51,11 @@ class ReleaseVerifier:
     def __init__(self, driver: Driver, cgroups: CgroupProbe) -> None:
         self._driver = driver
         self._cgroups = cgroups
+
+    def breached_scopes(self) -> frozenset[str]:
+        """Scopes that a process escaped from. Never waits."""
+        probe = self._cgroups
+        return probe.breached_scopes() if isinstance(probe, BreachReporter) else frozenset()
 
     def check(self, process: ProcessIdentity) -> ReleaseCheck:
         """Synchronous; call off the event loop."""

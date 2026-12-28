@@ -48,7 +48,7 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Self
@@ -74,9 +74,18 @@ from ballastd.errors import (
     UnknownWorkload,
 )
 from ballastd.launchfingerprint import LaunchFingerprint
-from ballastd.lease import Lease, ProcessIdentity, bind, check_release, renew
+from ballastd.lease import (
+    BootId,
+    CgroupPath,
+    Lease,
+    ProcessIdentity,
+    bind,
+    check_release,
+    renew,
+)
 from ballastd.lifecycle import (
     CHARGED_STATES,
+    LAUNCHED_STATES,
     TERMINAL_STATES,
     WorkloadState,
     check_transition,
@@ -109,6 +118,7 @@ __all__ = [
     "LAUNCHES_KEPT",
     "START_TIMES_KEPT",
     "CacheUse",
+    "ScopeBreach",
     "StateStore",
     "WorkloadRecord",
     "check_db_file",
@@ -208,6 +218,15 @@ class CacheUse(StrictModel):
     peak_bytes: _Count = 0
     watched_ns: _Count = 0
     busy_readings: _Count = 0
+
+
+class ScopeBreach(StrictModel):
+    """A process escaped the scope of this workload, so an empty or missing scope proves
+    nothing until a reboot is proven or an operator has acknowledged it."""
+
+    workload_id: Identifier
+    boot_id: BootId
+    scope: CgroupPath
 
 
 class WorkloadRecord(StrictModel):
@@ -654,7 +673,40 @@ class StateStore:
             check_transition(current.state, final_state)
             with _wrapped(f"dropping lease of {workload_id}"):
                 self._live().execute("DELETE FROM leases WHERE workload_id = ?", (workload_id,))
+                self._live().execute(
+                    "DELETE FROM scope_breaches WHERE workload_id = ?", (workload_id,)
+                )
             return self._set_state(current, final_state, now_ns)
+
+    def record_breach(self, breach: ScopeBreach) -> None:
+        """Remember a breach until the workload is finished or an operator acknowledges it."""
+        with self.transaction(), _wrapped(f"recording a breach of {breach.workload_id}"):
+            current = self._require_workload(breach.workload_id)
+            if current.state not in LAUNCHED_STATES:
+                raise StateStoreConflict(
+                    f"{breach.workload_id} is {current.state.value}; it has no scope"
+                )
+            self._live().execute(
+                "INSERT OR IGNORE INTO scope_breaches (workload_id, boot_id, scope)"
+                " VALUES (?, ?, ?)",
+                (breach.workload_id, breach.boot_id, breach.scope),
+            )
+
+    def get_breach(self, workload_id: str) -> ScopeBreach | None:
+        return next((b for b in self.list_breaches() if b.workload_id == workload_id), None)
+
+    def list_breaches(self) -> tuple[ScopeBreach, ...]:
+        with _wrapped("listing breaches"):
+            return _read_breaches(self._live())
+
+    def acknowledge_breach(self, workload_id: str) -> ScopeBreach:
+        """Operator only: whoever calls this has made sure that nothing of the workload runs."""
+        with self.transaction(), _wrapped(f"acknowledging the breach of {workload_id}"):
+            found = self.get_breach(workload_id)
+            if found is None:
+                raise StateStoreConflict(f"no breach of {workload_id} is recorded")
+            self._live().execute("DELETE FROM scope_breaches WHERE workload_id = ?", (workload_id,))
+            return found
 
     def add_start_time(self, spec_name: str, elapsed_ns: int) -> None:
         """Keep how long a successful start of a profile took, and only the last few."""
@@ -1005,6 +1057,35 @@ def validate_contents(conn: sqlite3.Connection, path: Path) -> None:
     _read_reservations(conn)  # every row must be a valid reservation
     _read_start_times(conn)
     _read_cache_use(conn)
+    _check_breaches(conn, workloads, leases)
+
+
+def _check_breaches(
+    conn: sqlite3.Connection,
+    workloads: Mapping[str, WorkloadRecord],
+    leases: Mapping[str, Lease],
+) -> None:
+    for breach in _read_breaches(conn):
+        wid = breach.workload_id
+        if wid not in workloads or workloads[wid].state not in LAUNCHED_STATES:
+            raise StateStoreCorrupt(f"a breach is recorded of {wid}, which has no scope")
+        process = leases[wid].process
+        if process is not None and (process.boot_id, process.cgroup_path) != (
+            breach.boot_id,
+            breach.scope,
+        ):
+            raise StateStoreCorrupt(f"the breach recorded of {wid} is about another scope")
+
+
+def _read_breaches(conn: sqlite3.Connection) -> tuple[ScopeBreach, ...]:
+    """Every row must be valid."""
+    rows = conn.execute(
+        "SELECT workload_id, boot_id, scope FROM scope_breaches ORDER BY workload_id"
+    ).fetchall()
+    try:
+        return tuple(ScopeBreach(workload_id=w, boot_id=b, scope=s) for w, b, s in rows)
+    except ValidationError as exc:
+        raise StateStoreCorrupt(f"invalid breach: {exc}") from exc
 
 
 def _read_cache_use(conn: sqlite3.Connection, spec_name: str | None = None) -> list[CacheUse]:
