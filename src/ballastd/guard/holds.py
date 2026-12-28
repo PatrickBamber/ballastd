@@ -2,15 +2,20 @@
 
 A record is written before its process is changed, and leaves the file only after the
 change was undone or the process was gone.
+
+Each run of the daemon has a token of its own, the owner. ``guard-held.lock`` names the one
+whose journal this is. It changes only under a lock on that file, and before the new owner
+pauses anything, so whoever holds the lock and is the owner knows that no other run has.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import secrets
 import time
-from collections.abc import Collection, Iterator, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -30,9 +35,11 @@ from ballastd.guard.windows import BELOW_NORMAL_PRIORITY_CLASS
 
 __all__ = [
     "FILE_NAME",
+    "LOCK_NAME",
     "MOST_HOLDS",
     "Hold",
     "Journal",
+    "TakenOver",
     "born_of",
     "heirs",
     "inherited",
@@ -43,11 +50,20 @@ __all__ = [
 
 FILE_NAME: Final = "guard-held.json"
 BAD_NAME: Final = "guard-held.bad"
+LOCK_NAME: Final = "guard-held.lock"
 MOST_HOLDS: Final = 4096
 _MOST_BYTES: Final = 2 * 2**20
 _MOST_PRIORITIES: Final = 8192
 """Linux records each thread whose priority differs from that of the main one."""
 _FEATURE: Final = "the guard's journal"
+_OWNER_BYTES: Final = 16
+_LOCK_WAIT_S: Final = 5.0
+"""How long a save waits for a watchdog, which has the lock for one process at a time."""
+_LOCK_POLL_S: Final = 0.01
+
+
+class TakenOver(Exception):
+    """The journal belongs to another run of the daemon, or to none."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,8 +116,79 @@ def _read(raw: object) -> Hold:
 
 
 class Journal:
+    """``owner`` names this run; the first save makes the journal its own."""
+
     def __init__(self, path: Path) -> None:
         self.path = path
+        self.owner = secrets.token_hex(_OWNER_BYTES)
+
+    @contextmanager
+    def _locked(self, flags: int, wait_s: float) -> Iterator[int]:
+        """Raises :class:`BlockingIOError` if another has the lock for longer than ``wait_s``,
+        and :class:`TakenOver` if nobody ever saved and ``flags`` do not create the lock."""
+        deadline = time.monotonic() + wait_s
+        try:
+            fd = hostos.open_private(self.path.with_name(LOCK_NAME), os.O_RDWR | flags, _FEATURE)
+        except FileNotFoundError as exc:
+            if flags & os.O_CREAT:
+                raise
+            raise TakenOver from exc
+        try:
+            while True:
+                try:
+                    hostos.flock_exclusive(fd, _FEATURE)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(_LOCK_POLL_S)
+            try:
+                yield fd
+            finally:
+                hostos.flock_release(fd)
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def owned(self, owner: str, wait_s: float) -> Iterator[None]:
+        """While this lasts, no run but ``owner`` can save, and so none can pause anything.
+
+        Raises :class:`TakenOver` if the journal is not of ``owner``, and :class:`OSError`
+        if that cannot be told."""
+        with self._locked(0, wait_s) as fd:
+            if _owner(fd) != owner.encode():
+                raise TakenOver
+            yield
+
+    def _claim(self, fd: int) -> None:
+        """Names this run as the owner. Until all of it is written nobody is."""
+        name = self.owner.encode()
+        if _owner(fd) != name:
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.write(fd, name) != len(name):
+                raise OSError("the owner of the journal could not be written")
+            os.ftruncate(fd, len(name))
+
+    def read(self) -> tuple[Hold, ...] | None:
+        """The records, or ``None`` if there is no file. Changes nothing.
+
+        Raises :class:`OSError` if the file cannot be read, :class:`ValueError` if it is
+        damaged."""
+        try:
+            fd = hostos.open_private(self.path, os.O_RDONLY, _FEATURE)
+            with os.fdopen(fd, "rb") as handle:
+                data = handle.read(_MOST_BYTES + 1)
+        except FileNotFoundError:
+            return None
+        if len(data) > _MOST_BYTES:
+            raise ValueError("too large")
+        try:
+            raw = json.loads(data)
+        except RecursionError as exc:
+            raise ValueError("too deep") from exc
+        if not isinstance(raw, list) or len(raw) > MOST_HOLDS:
+            raise ValueError("not a list")
+        return tuple(_read(each) for each in raw)
 
     def load(self) -> tuple[tuple[Hold, ...], str | None]:
         """The records and, if the file was damaged, what to tell; it is then moved aside.
@@ -109,25 +196,16 @@ class Journal:
         Raises :class:`OSError` if the file is there but cannot be read. Nobody knows then what
         it holds, so it must not be taken for empty, nor be replaced."""
         try:
-            fd = hostos.open_private(self.path, os.O_RDONLY, _FEATURE)
-            with os.fdopen(fd, "rb") as handle:
-                data = handle.read(_MOST_BYTES + 1)
-        except FileNotFoundError:
-            return (), None
-        try:
-            if len(data) > _MOST_BYTES:
-                raise ValueError("too large")
-            raw = json.loads(data)
-            if not isinstance(raw, list) or len(raw) > MOST_HOLDS:
-                raise ValueError("not a list")
-            return tuple(_read(each) for each in raw), None
-        except (ValueError, RecursionError):
+            return self.read() or (), None
+        except ValueError:
             with suppress(OSError):
                 self.path.replace(self.path.with_name(BAD_NAME))
             return (), f"the guard's journal was damaged and is now {BAD_NAME}"
 
     def save(self, holds: Collection[Hold]) -> None:
-        """Atomic and durable. Raises :class:`OSError` and leaves the old file if it cannot."""
+        """Atomic and durable. Raises :class:`OSError` and leaves the old file if it cannot.
+
+        The journal is this run's from then on. Nothing may be paused before that."""
         if len(holds) > MOST_HOLDS:
             raise OSError("too many processes to record")
         if any(len(each.previous) > _MOST_PRIORITIES for each in holds):
@@ -156,7 +234,9 @@ class Journal:
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
-            self._replace(temporary)
+            with self._locked(os.O_CREAT, _LOCK_WAIT_S) as lock:
+                self._claim(lock)
+                self._replace(temporary)
         finally:
             temporary.unlink(missing_ok=True)
         hostos.sync_directory(self.path.parent)
@@ -169,6 +249,11 @@ class Journal:
             except PermissionError:
                 time.sleep(0.02)
         temporary.replace(self.path)
+
+
+def _owner(fd: int) -> bytes:
+    os.lseek(fd, 0, os.SEEK_SET)
+    return os.read(fd, 4 * _OWNER_BYTES)
 
 
 def shared(previous: Mapping[str, int]) -> dict[str, int]:
@@ -228,12 +313,17 @@ def born_of(
     )
 
 
+Owned = Callable[[], AbstractContextManager[None]]
+"""Entered around each single release, for one who may only release while it is the owner."""
+
+
 def release(
-    holds: Collection[Hold], control: ProcessControl, boot_id: str
+    holds: Collection[Hold], control: ProcessControl, boot_id: str, *, owned: Owned = nullcontext
 ) -> tuple[tuple[Hold, ...], tuple[str, ...]]:
     """Resumes and restores, the last record first.
 
-    Gives back the records that still have to be undone, and why."""
+    Gives back the records that still have to be undone, and why. :class:`TakenOver` of
+    ``owned`` ends it."""
     left: list[Hold] = []
     problems: list[str] = []
     for hold in reversed(tuple(holds)):
@@ -242,10 +332,12 @@ def release(
         paused, lowered = hold.paused, hold.lowered
         try:
             if paused:
-                control.resume(hold.key)
+                with owned():
+                    control.resume(hold.key)
                 paused = False
             if lowered:
-                control.restore(hold.key, hold.previous)
+                with owned():
+                    control.restore(hold.key, hold.previous)
                 lowered = False
         except ProcessGone:
             control.forget(hold.key)
@@ -261,6 +353,8 @@ def undo(
     host: GuardHost,
     boot_id: str,
     skip: Collection[ProcessKey] = (),
+    *,
+    owned: Owned = nullcontext,
 ) -> tuple[tuple[Hold, ...], frozenset[ProcessKey], tuple[str, ...]]:
     """Releases ``records``, then what the lowered ones started and nobody recorded, but for
     ``skip``.
@@ -268,7 +362,7 @@ def undo(
     The list of processes is read only once all that is recorded was released, so that a
     slow one holds up nothing. Gives back the records that still have to be undone, what has
     its own priority (again), and the problems."""
-    left, problems = release(records, host.control, boot_id)
+    left, problems = release(records, host.control, boot_id, owned=owned)
     current = [each for each in records if each.boot_id == boot_id]
     if any(each.lowered for each in current):
         try:
@@ -276,7 +370,7 @@ def undo(
         except (ProbeError, ControlError, OSError) as exc:
             problems = (*problems, f"the processes cannot be read: {exc}")
         else:
-            more, failed = release(born, host.control, boot_id)
+            more, failed = release(born, host.control, boot_id, owned=owned)
             left, problems = (*left, *more), (*problems, *failed)
             current += born
     low = {each.key for each in left if each.lowered}

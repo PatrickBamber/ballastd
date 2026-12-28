@@ -28,7 +28,12 @@ from ballastd.probes.cgroup_v2 import CgroupV2Probe
 from ballastd.probes.linux_uma import LinuxUMAProbe, count, reading
 from ballastd.probes.macos_sysctl import SysctlReader
 from ballastd.probes.macos_uma import MacosUnifiedMemoryProbe, Runner, run_tool
-from ballastd.probes.process_group import ProcessGroupProbe, parse_group_scope, parse_lstart
+from ballastd.probes.process_group import (
+    ProcessGroupProbe,
+    _links,
+    parse_group_scope,
+    parse_lstart,
+)
 from ballastd.probes.windows_jobs import WindowsJobProbe, read_boot_id
 
 __all__ = [
@@ -48,6 +53,7 @@ _PS: Final = "/bin/ps"
 _PS_COLUMNS: Final = ("pid", "ppid", "uid", "ruid", "stat", "rss", "lstart", "command")
 _ENDED: Final = ("Z", "X", "x")
 _US: Final = 1_000_000
+_WALKS: Final = 3
 _SZOMB: Final = 5
 
 
@@ -522,27 +528,46 @@ class WindowsProcessTable:
 def scope_reader(probe: object) -> Callable[[str], tuple[int, ...]] | None:
     """Every PID of a workload's scope as ``probe`` knows it, or ``None`` if it has no scopes.
 
+    None at all only for a scope that is gone. Raises :class:`~ballastd.errors.ProbeError` or
+    :class:`OSError` for one that cannot be listed.
+
     It may be called from a worker thread, and stores nothing. On macOS nobody has to prove
     whose group it is, as too much is better left alone than too little; no sweep moves
     a process from one record to another while they are read. On Windows
     a process that left its job is named only once a sweep has found it.
     """
     if isinstance(probe, CgroupV2Probe):
-        return probe.scope_pids
+        cgroups = probe
+
+        def of_cgroup(scope: str) -> tuple[int, ...]:
+            """Again if a group below it was removed meanwhile, which fails the walk."""
+            for _ in range(_WALKS - 1):
+                with suppress(ProbeError):
+                    return cgroups.scope_pids(scope)
+                if cgroups.scope_removed(scope):
+                    return ()
+            return cgroups.scope_pids(scope)
+
+        return of_cgroup
     if isinstance(probe, ProcessGroupProbe):
         groups = probe
 
         def of_group(scope: str) -> tuple[int, ...]:
             pgid, _ = parse_group_scope(scope)
-            listed, _ = groups._every()
-            known: set[int] = set()
-            with suppress(ProbeError), groups._looking:
+            listed, unread = groups._every()
+            links = _links(unread)
+            if not listed or len(links) < len(unread):
+                raise ProbeError("ps does not tell the group of every process")
+            with groups._looking:
                 known = groups._running(scope, listed)
-            return tuple(
+                recorded = groups._recorded_pids(scope)
+            found = {
                 pid
                 for pid, (_, row) in listed.items()
                 if not row.zombie and (row.pgid == pgid or pid in known)
-            )
+            }
+            found |= {pid for pid, (_, group) in links.items() if group == pgid or pid in recorded}
+            return tuple(sorted(found))
 
         return of_group
     if isinstance(probe, WindowsJobProbe):

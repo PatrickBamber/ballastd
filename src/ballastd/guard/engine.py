@@ -177,7 +177,7 @@ class GuardEngine:
         self._wall = wall
         self._daemon = os.getpid() if daemon_pid is None else daemon_pid
         self._journal = holds.Journal(state_dir / holds.FILE_NAME)
-        self._watchdog = watchdog or Watchdog(self._journal.path)
+        self._watchdog = watchdog or Watchdog(self._journal.path, self._journal.owner)
         self._log = GuardLog(state_dir, settings.log_max_bytes)
         self._action = threading.RLock()
         self._lock = threading.RLock()

@@ -30,6 +30,10 @@ back. One tree always keeps running, and no pause lasts longer than `max_pause_s
 **Nothing is left held.** What is paused or lowered is written to a journal before it is done,
 a watchdog process resumes it if the daemon dies or hangs, and the next start recovers the
 journal. A process is named by PID and start time and proven right before each signal.
+Each run has a token of its own, kept in a lock file. Every save takes that lock before anything
+is paused, and the watchdog takes it for each single release and checks the token under it. So
+it never undoes what a daemon that took over has paused. The inode and the time of the journal
+cannot prove that: a daemon replaces its own file at each save, and a clock can be set back.
 
 **It works without a daemon.** `ballast-guard watch` runs the same engine in the foreground
 and opens no port. The wrapper counts other wrappers through private slot files.

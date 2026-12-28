@@ -128,6 +128,7 @@ lowered is put back when the level is normal again, and when the guard ends.
 | `guard.json` | Saved changes of the settings |
 | `guard-log.jsonl`, `guard-log.jsonl.1` | What it saw and decided, at most `log_max_bytes` together; also read by `GET /flight-recorder` |
 | `guard-held.json` | What is paused or lowered now, to put it back after a crash |
+| `guard-held.lock` | Which run of the guard that list belongs to. Do not delete it while the guard runs |
 
 ## Command `ballast-guard`
 
@@ -202,8 +203,13 @@ macOS and Windows are tested in CI only, not on real hardware.
   still watches, reports the problem, tries again at every step and never replaces the file,
   as that may be all that tells what an earlier run left paused.
 - **The watchdog gives up after a few seconds.** It tries again what it could not release. What
-  is left then stays in `guard-held.json` for the next start of the guard. It also leaves
-  alone what a new daemon has written to that file since.
+  is left then stays in `guard-held.json` for the next start of the guard. It releases
+  only what the run that started it holds. Once a new daemon has saved the file, all is left
+  to that one.
+- **While nobody can tell who belongs to a declared workload or a reservation, the guard
+  changes no process.** That is so while the ledger, or one of their cgroups, process groups
+  or Job Objects, cannot be read. It reports the problem and tries again at every step. If it
+  lasts, what is paused or lowered is put back. A scope that is gone for sure counts as empty.
 - **A process with thousands of threads of differing priority is not lowered**, as what is
   needed to put it back would not fit into the journal.
 - **`kill -INT` to the wrapper alone** is not passed on while the command shares the

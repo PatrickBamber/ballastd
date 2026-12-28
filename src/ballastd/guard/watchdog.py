@@ -1,10 +1,12 @@
 """Ends every pause if the daemon can no longer do it itself.
 
-``python -m ballastd.guard.watchdog <held file>`` reads a line from stdin for every sign of
-life. At the end of the input, on a signal or after :data:`TIMEOUT_S` without a line it
-resumes and restores all that the file lists, then ends. What fails is tried again for a few
-seconds. The file is only read, so what is left then is still there for the next start of the
-daemon. It is its own session, so that a signal to the daemon's group does not reach it.
+``python -m ballastd.guard.watchdog <held file> <owner>`` reads a line from stdin for every
+sign of life. At the end of the input, on a signal or after :data:`TIMEOUT_S` without a line
+it resumes and restores all that the file lists, then ends. What fails is tried again for a
+few seconds. The file is only read, so what is left then is still there for the next start of
+the daemon. ``owner`` names the run of the daemon that it guards (see
+:mod:`~ballastd.guard.holds`): what another run has paused is never released. It is its own
+session, so that a signal to the daemon's group does not reach it.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from pathlib import Path
 from typing import IO, Any, Final, Protocol
 
@@ -37,6 +39,8 @@ _RETRY_S: Final = 8.0
 """How long the watchdog tries again to release what is left; less than :data:`_END_S`."""
 _FIRST_WAIT_S: Final = 0.1
 _LONGEST_WAIT_S: Final = 1.0
+_LOCK_WAIT_S: Final = 0.5
+"""How long the watchdog waits for a daemon that saves, before it tries again later."""
 
 
 class Guardian(Protocol):
@@ -57,11 +61,13 @@ def watch(
     path: Path,
     host: GuardHost,
     stream: IO[bytes],
+    owner: str,
     *,
     timeout_s: float = TIMEOUT_S,
     stop: threading.Event | None = None,
 ) -> str:
-    """Waits until the daemon is lost, releases all that ``path`` lists and says why."""
+    """Waits until the daemon is lost, releases all that ``path`` lists for
+    ``owner`` and says why."""
     stop = stop or threading.Event()
     lines: queue.Queue[bool] = queue.Queue()
 
@@ -86,59 +92,43 @@ def watch(
             if silent >= timeout_s:
                 why = "no sign of life"
                 break
-    _release(path, host)
+    _release(path, host, owner)
     return why
 
 
-def _version(path: Path) -> tuple[int, int] | None:
-    """Tells one saved file from the next; ``None`` if there is none.
-
-    Raises :class:`OSError` if nobody can tell."""
-    try:
-        found = path.stat(follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    return found.st_ino, found.st_mtime_ns
-
-
-def _release(path: Path, host: GuardHost) -> None:
+def _release(path: Path, host: GuardHost, owner: str) -> None:
     """Releases all that ``path`` lists, and tries again what fails for :data:`_RETRY_S`.
 
-    Each attempt proves anew which process it is; one that is gone is not tried again. Only
-    the file that was there when the daemon was lost counts. One that replaced it, or came
-    where none was, is of a daemon that has taken over, and what it pauses is left alone. If
-    the file could not be looked at then, one saved later is taken for such a one. While
-    nobody can tell which file is there, nothing is released."""
-    lost = time.time_ns()
+    Each attempt proves anew which process it is; one that is gone is not tried again. Before
+    each single release it is proven, under the lock that every save takes, that the journal
+    is still of ``owner``. So a daemon that takes over has paused nothing yet when that
+    release is made, and once it has saved, all is left to it. A journal that ``owner`` saves
+    again meanwhile stays its own; if it then lists something else, that counts."""
+    journal = holds.Journal(path)
     deadline = time.monotonic() + _RETRY_S
     wait = _FIRST_WAIT_S
-    version: tuple[int, int] | None = None
-    with suppress(OSError):
-        version = _version(path)
-        if version is None:
-            return
-    records: tuple[holds.Hold, ...] | None = None
+
+    def owned() -> AbstractContextManager[None]:
+        return journal.owned(owner, max(0.0, min(_LOCK_WAIT_S, deadline - time.monotonic())))
+
+    listed: tuple[holds.Hold, ...] | None = None
+    records: tuple[holds.Hold, ...] = ()
     own: frozenset[ProcessKey] = frozenset()
     while True:
         try:
-            current = _version(path)
-            if version is None:
-                if current is None or current[1] > lost:
-                    return
-                version = current
-            elif current not in (None, version):
+            found = journal.read()
+            if found is not None and found != listed:
+                listed = records = found
+            if not records:
                 return
-            if records is None:
-                found, _ = holds.Journal(path).load()
-                if _version(path) not in (None, version):
-                    return
-                records = found
-            records, released, _ = holds.undo(records, host, host.table.boot_id(), own)
+            records, released, _ = holds.undo(records, host, host.table.boot_id(), own, owned=owned)
             own |= released
+            if not records:
+                return
+        except (holds.TakenOver, ValueError):
+            return
         except (ProbeError, OSError):
             pass
-        if records is not None and not records:
-            return
         left = deadline - time.monotonic()
         if left <= 0:
             return
@@ -148,7 +138,7 @@ def _release(path: Path, host: GuardHost) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 1:
+    if len(argv) != 2:
         return 2
     platforms: Any = importlib.import_module("ballastd.guard.platforms")
     host: GuardHost | None = platforms.host_for_this_system()
@@ -161,13 +151,13 @@ def main(argv: list[str] | None = None) -> int:
         if number is not None:
             signal.signal(number, lambda *_: stop.set())
     os.write(sys.stdout.fileno(), _READY)
-    watch(Path(argv[0]), host, sys.stdin.buffer, stop=stop)
+    watch(Path(argv[0]), host, sys.stdin.buffer, argv[1], stop=stop)
     return 0
 
 
-def _spawn(path: Path) -> subprocess.Popen[bytes]:
+def _spawn(path: Path, owner: str) -> subprocess.Popen[bytes]:
     return subprocess.Popen(
-        [sys.executable, "-m", "ballastd.guard.watchdog", str(path)],
+        [sys.executable, "-m", "ballastd.guard.watchdog", str(path), owner],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -176,16 +166,18 @@ def _spawn(path: Path) -> subprocess.Popen[bytes]:
 
 
 class Watchdog:
-    """The daemon's end of the watchdog process."""
+    """The daemon's end of the watchdog process, which guards what ``owner`` holds."""
 
     def __init__(
         self,
         path: Path,
+        owner: str,
         *,
-        spawn: Callable[[Path], subprocess.Popen[bytes]] = _spawn,
+        spawn: Callable[[Path, str], subprocess.Popen[bytes]] = _spawn,
         start_s: float = _START_S,
     ) -> None:
         self.path = path
+        self.owner = owner
         self._spawn = spawn
         self._start_s = start_s
         self._process: subprocess.Popen[bytes] | None = None
@@ -202,7 +194,7 @@ class Watchdog:
     def _start(self) -> bool:
         self.close()
         try:
-            process = self._spawn(self.path)
+            process = self._spawn(self.path, self.owner)
         except OSError:
             return False
         ready: list[bytes] = []

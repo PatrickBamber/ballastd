@@ -13,7 +13,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Protocol
 
-from ballastd.errors import BallastError, StateStoreError
+from ballastd.errors import BallastError, ProbeError, ScopeGone, StateStoreError
 from ballastd.guard.engine import GuardEngine
 from ballastd.guard.model import GuardHost, Relief
 from ballastd.guard.settings import SETTINGS, GuardBook, GuardSettings, SettingValue
@@ -40,7 +40,8 @@ log = logging.getLogger("ballastd")
 
 
 Scopes = Callable[[str], tuple[int, ...]]
-"""Every PID in a cgroup scope and below it."""
+"""Every PID in a cgroup scope and below it; none, or :class:`ScopeGone`, only if it is gone
+for sure. Any other error says that nobody knows who is in it."""
 
 
 class Reclaims(Protocol):
@@ -79,7 +80,8 @@ class GuardService:
         self._scopes = scopes
         self._recover = recover
         self._owed = 0
-        self._accounted: tuple[frozenset[int], frozenset[str]] = (frozenset(), frozenset())
+        self._accounted: tuple[frozenset[int], frozenset[str]] | None = (frozenset(), frozenset())
+        """``None`` while the ledger cannot be read."""
         self._asked: Relief | None = None
         self._stop = asyncio.Event()
         self._changing = asyncio.Lock()
@@ -94,16 +96,29 @@ class GuardService:
         )
 
     def _scope_pids(self, group: str) -> tuple[int, ...]:
-        """None for a scope that is gone or cannot be listed: its processes have ended."""
+        """None for a scope that is gone: its processes have ended.
+
+        Raises :class:`ProbeError` for one that cannot be listed. Any process may then be of
+        it, so the engine must not take the others for all there are."""
         if self._scopes is None:
             return ()
         try:
             return self._scopes(group)
-        except (BallastError, OSError, ValueError):
+        except ScopeGone:
             return ()
+        except (BallastError, OSError, ValueError) as exc:
+            raise ProbeError(
+                "who belongs to a declared workload or a reservation cannot be told "
+                f"({type(exc).__name__})"
+            ) from exc
 
     def _workload_pids(self) -> tuple[int, ...]:
-        """Walks the scopes, so it runs in the engine's thread, at each look anew."""
+        """Walks the scopes, so it runs in the engine's thread, at each look anew.
+
+        Raises :class:`ProbeError` if that is not known; the engine then changes nothing but
+        to undo a change."""
+        if self._accounted is None:
+            raise ProbeError("what the ledger accounts for cannot be read")
         pids, groups = self._accounted
         found = set(pids)
         for group in groups:
@@ -131,6 +146,7 @@ class GuardService:
             targets = [each.target for each in self._store.list_reservations()]
         except (BallastError, StateStoreError, ValueError) as exc:
             log.warning("guard: the ledger cannot be read (%s)", type(exc).__name__)
+            self._accounted = None
             return
         pids = {each.pid for each in processes}
         pids.update(each.pid for each in targets if isinstance(each, PidTarget))

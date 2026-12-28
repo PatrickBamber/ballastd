@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -31,7 +32,7 @@ def test_saved_and_loaded_and_private(tmp_path: Path) -> None:
     records = (record(ProcessKey(5, 6)), record(ProcessKey(7, 8)))
     journal.save(records)
     assert journal.load() == (records, None)
-    assert [each.name for each in tmp_path.iterdir()] == [holds.FILE_NAME]
+    assert sorted(each.name for each in tmp_path.iterdir()) == [holds.FILE_NAME, holds.LOCK_NAME]
 
 
 def test_a_damaged_journal_is_moved_aside(tmp_path: Path) -> None:
@@ -71,9 +72,24 @@ def _paused(tmp_path: Path) -> tuple[SyntheticGuardHost, Path]:
     return host, path
 
 
+def _watch(
+    path: Path,
+    host: SyntheticGuardHost,
+    stream: io.BytesIO | None = None,
+    *,
+    owner: str | None = None,
+    **more: Any,
+) -> str:
+    """The watchdog of ``owner``, or of whoever has the journal when it begins."""
+    if owner is None:
+        lock = path.with_name(holds.LOCK_NAME)
+        owner = lock.read_text(encoding="ascii") if lock.exists() else "nobody"
+    return watchdog.watch(path, host.host, stream or io.BytesIO(b""), owner, **more)
+
+
 def test_the_watchdog_resumes_at_the_end_of_input(tmp_path: Path) -> None:
     host, path = _paused(tmp_path)
-    assert watchdog.watch(path, host.host, io.BytesIO(b"\n\n")) == "end of input"
+    assert _watch(path, host, io.BytesIO(b"\n\n")) == "end of input"
     assert not host.paused()
 
 
@@ -90,11 +106,11 @@ class _Silent(io.BytesIO):
 def test_the_watchdog_resumes_after_silence_or_a_signal(tmp_path: Path) -> None:
     host, path = _paused(tmp_path)
     stream = _Silent()
-    assert watchdog.watch(path, host.host, stream, timeout_s=0.05) == "no sign of life"
+    assert _watch(path, host, stream, timeout_s=0.05) == "no sign of life"
     assert not host.paused()
     stop = threading.Event()
     stop.set()
-    assert watchdog.watch(path, host.host, stream, stop=stop) == "signal"
+    assert _watch(path, host, stream, stop=stop) == "signal"
     stream.done.set()
 
 
@@ -107,7 +123,7 @@ def _python(code: str) -> subprocess.Popen[bytes]:
 def test_the_daemon_side_of_the_watchdog(tmp_path: Path) -> None:
     code = "import sys; print('ready', flush=True); sys.stdin.read()"
 
-    guardian = watchdog.Watchdog(tmp_path / "held", spawn=lambda _: _python(code))
+    guardian = watchdog.Watchdog(tmp_path / "held", "owner", spawn=lambda *_: _python(code))
     assert not guardian.alive()
     assert guardian.ensure()
     guardian.beat()
@@ -117,7 +133,9 @@ def test_the_daemon_side_of_the_watchdog(tmp_path: Path) -> None:
 
 
 def test_a_watchdog_that_is_not_ready_counts_as_none(tmp_path: Path) -> None:
-    assert not watchdog.Watchdog(tmp_path / "held", spawn=lambda _: _python("pass")).ensure()
+    assert not watchdog.Watchdog(
+        tmp_path / "held", "owner", spawn=lambda *_: _python("pass")
+    ).ensure()
 
 
 def test_a_priority_of_many_threads_is_read_again(tmp_path: Path) -> None:
@@ -187,7 +205,7 @@ def test_the_watchdog_restores_what_was_started_after_the_record(tmp_path: Path)
     holds.Journal(path).save(
         [holds.Hold(parent, "synthetic", lowered=True, previous=dict(previous))]
     )
-    watchdog.watch(path, host.host, io.BytesIO(b""))
+    _watch(path, host)
     assert (host.niceness(child), host.background(child)) == (0, 0)
 
 
@@ -196,12 +214,12 @@ def test_a_close_while_the_watchdog_starts_leaves_none_behind(tmp_path: Path) ->
     spawned = threading.Event()
     children: list[subprocess.Popen[bytes]] = []
 
-    def spawn(_: Path) -> subprocess.Popen[bytes]:
+    def spawn(*_: object) -> subprocess.Popen[bytes]:
         children.append(_python(code))
         spawned.set()
         return children[-1]
 
-    guardian = watchdog.Watchdog(tmp_path / "held", spawn=spawn)
+    guardian = watchdog.Watchdog(tmp_path / "held", "owner", spawn=spawn)
     starting = threading.Thread(target=guardian.ensure)
     starting.start()
     assert spawned.wait(5)
@@ -214,7 +232,7 @@ def test_a_close_while_the_watchdog_starts_leaves_none_behind(tmp_path: Path) ->
 
 def test_a_beat_and_a_close_do_not_cross(tmp_path: Path) -> None:
     code = "import sys; print('ready', flush=True); sys.stdin.read()"
-    guardian = watchdog.Watchdog(tmp_path / "held", spawn=lambda _: _python(code))
+    guardian = watchdog.Watchdog(tmp_path / "held", "owner", spawn=lambda *_: _python(code))
     failed: list[Exception] = []
     stop = threading.Event()
 
@@ -241,7 +259,7 @@ def test_a_watchdog_that_does_not_read_blocks_neither_beat_nor_close(
     if sys.platform == "win32":
         pytest.skip("only a paused process that outlives the daemon needs a watchdog")
     code = "import time; print('ready', flush=True); time.sleep(60)"
-    guardian = watchdog.Watchdog(tmp_path / "held", spawn=lambda _: _python(code))
+    guardian = watchdog.Watchdog(tmp_path / "held", "owner", spawn=lambda *_: _python(code))
     assert guardian.ensure()
     process = guardian._process
     assert process is not None
@@ -329,7 +347,7 @@ def test_the_watchdog_tries_again_what_it_could_not_resume(tmp_path: Path) -> No
     host = _Flaky(failures=1)
     (key,) = _held(host, tmp_path)
     path = tmp_path / holds.FILE_NAME
-    assert watchdog.watch(path, host.host, io.BytesIO(b"")) == "end of input"
+    assert _watch(path, host) == "end of input"
     assert host.tried == [key, key]
     assert not host.paused()
 
@@ -348,7 +366,7 @@ def test_the_watchdog_tries_again_to_read_the_journal(
         return opened(path, flags, feature)
 
     monkeypatch.setattr(hostos, "open_private", flaky)
-    watchdog.watch(tmp_path / holds.FILE_NAME, host.host, io.BytesIO(b""))
+    _watch(tmp_path / holds.FILE_NAME, host)
     assert not host.paused()
 
 
@@ -387,7 +405,7 @@ def test_a_journal_replaced_before_the_watchdog_could_read_it_is_left_alone(
 
     monkeypatch.setattr(hostos, "open_private", flaky)
     monkeypatch.setattr(time, "sleep", sleep)
-    watchdog.watch(path, host.host, io.BytesIO(b""))
+    _watch(path, host)
     assert others
     assert host.paused() == set(others)
 
@@ -406,7 +424,7 @@ def test_a_journal_replaced_while_the_watchdog_reads_it_is_left_alone(
         return opened(name, flags, feature)
 
     monkeypatch.setattr(hostos, "open_private", late)
-    watchdog.watch(path, host.host, io.BytesIO(b""))
+    _watch(path, host)
     assert others
     assert host.paused() == set(others)
 
@@ -426,7 +444,7 @@ def test_a_journal_that_appears_after_the_daemon_was_lost_is_left_alone(
         return opened(name, flags, feature)
 
     monkeypatch.setattr(hostos, "open_private", refused)
-    watchdog.watch(path, host.host, io.BytesIO(b""))
+    _watch(path, host)
     if not others:
         others.append(_taken_over(host, holds.Journal(path), None))
     assert host.paused() == set(others)
@@ -469,7 +487,7 @@ def test_a_journal_nobody_could_look_at_is_released_only_if_it_is_from_before(
             patch.setattr(Path, "stat", stat)
             patch.setattr(hostos, "open_private", refused)
             patch.setattr(time, "sleep", sleep)
-            watchdog.watch(path, host.host, io.BytesIO(b""))
+            _watch(path, host)
         assert not blind[0]
         return host.paused(), others
 
@@ -483,7 +501,7 @@ def test_the_watchdog_tries_a_process_that_ended_meanwhile_no_more(tmp_path: Pat
     host = _Flaky(failures=2)
     first, second = _held(host, tmp_path, 2)
     host.during = lambda: host.exit(second) if len(host.tried) == 2 else None
-    watchdog.watch(tmp_path / holds.FILE_NAME, host.host, io.BytesIO(b""))
+    _watch(tmp_path / holds.FILE_NAME, host)
     assert host.tried == [second, first, first]
     assert not host.paused()
 
@@ -495,9 +513,7 @@ def test_the_watchdog_gives_up_in_time_and_leaves_the_records(
     host = _Flaky(failures=1000)
     (key,) = _held(host, tmp_path)
     path = tmp_path / holds.FILE_NAME
-    watching = threading.Thread(
-        target=watchdog.watch, args=(path, host.host, io.BytesIO(b"")), daemon=True
-    )
+    watching = threading.Thread(target=_watch, args=(path, host), daemon=True)
     watching.start()
     watching.join(10)
     assert not watching.is_alive()
@@ -506,12 +522,173 @@ def test_the_watchdog_gives_up_in_time_and_leaves_the_records(
     assert holds.Journal(path).load() == ((record(key),), None)
 
 
-def test_the_watchdog_leaves_the_rest_to_a_daemon_that_took_over(tmp_path: Path) -> None:
+class _Meanwhile:
+    """Another process that does ``work`` from the moment it is started. It has done it
+    before the watchdog tries again."""
+
+    def __init__(self, patch: pytest.MonkeyPatch, work: Callable[[], object]) -> None:
+        self.thread = threading.Thread(target=work, daemon=True)
+        sleep = time.sleep
+
+        def wait(seconds: float) -> None:
+            if threading.current_thread() is not self.thread and self.thread.ident is not None:
+                self.thread.join(10)
+            sleep(seconds)
+
+        patch.setattr(time, "sleep", wait)
+
+    def start(self) -> None:
+        self.thread.start()
+        self.thread.join(0.3)
+
+
+def test_the_watchdog_leaves_the_rest_to_a_daemon_that_took_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """What that one pauses again must not be resumed by a watchdog of the one before."""
     host = _Flaky(failures=2)
     (key,) = _held(host, tmp_path)
     journal = holds.Journal(tmp_path / holds.FILE_NAME)
-    host.during = lambda: journal.save([record(key)]) if len(host.tried) == 2 else None
-    watchdog.watch(journal.path, host.host, io.BytesIO(b""))
+    other = _Meanwhile(monkeypatch, lambda: journal.save([record(key)]))
+    host.during = lambda: other.start() if len(host.tried) == 2 else None
+    _watch(journal.path, host)
     assert host.tried == [key, key]
     assert host.paused() == {key}
+
+
+def test_a_daemon_that_took_over_before_the_watchdog_looked_keeps_its_pauses(
+    tmp_path: Path,
+) -> None:
+    host = SyntheticGuardHost()
+    key = host.spawn("a")
+    host.pause(key)
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    journal.save([record(key)])
+    other = _taken_over(host, holds.Journal(journal.path), key)
+    _watch(journal.path, host, owner=journal.owner)
+    assert host.paused() == {other}
+
+
+class _Overtaken(SyntheticGuardHost):
+    """Runs ``during`` once a resume was decided and before it is made."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.during: Callable[[], None] | None = None
+
+    def resume(self, key: ProcessKey) -> None:
+        during, self.during = self.during, None
+        if during is not None:
+            during()
+        super().resume(key)
+
+
+def test_a_daemon_that_takes_over_during_a_release_keeps_its_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It pauses the very process again that the watchdog is about to resume."""
+    host = _Overtaken()
+    key = host.spawn("a")
+    host.pause(key)
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    journal.save([record(key)])
+    later = holds.Journal(journal.path)
+
+    def take_over() -> None:
+        host.resume(key)
+        later.save([record(key)])
+        host.pause(key)
+
+    other = _Meanwhile(monkeypatch, take_over)
+    host.during = other.start
+    _watch(journal.path, host, owner=journal.owner)
+    other.thread.join(10)
+    assert not other.thread.is_alive()
+    assert host.paused() == {key}
+    assert later.load() == ((record(key),), None)
+
+
+def test_a_journal_its_own_daemon_saves_again_is_still_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _Flaky(failures=1)
+    key = host.spawn("a")
+    host.pause(key)
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    journal.save([record(key)])
+    before = journal.path.read_bytes()
+    again = _Meanwhile(monkeypatch, lambda: journal.save([record(key)]))
+    host.during = again.start
+    _watch(journal.path, host, owner=journal.owner)
+    assert host.tried == [key, key]
+    assert not host.paused()
+    assert journal.path.read_bytes() == before
+
+
+def test_what_its_own_daemon_saved_last_is_what_is_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _Flaky(failures=1)
+    first, second = host.spawn("a"), host.spawn("b")
+    host.pause(first)
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    journal.save([record(first)])
+
+    def more() -> None:
+        journal.save([record(first), record(second)])
+        host.pause(second)
+
+    host.during = _Meanwhile(monkeypatch, more).start
+    _watch(journal.path, host, owner=journal.owner)
+    assert not host.paused()
+
+
+def test_a_clock_set_back_and_a_failed_look_do_not_leave_anything_paused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _Flaky(failures=0)
+    (key,) = _held(host, tmp_path)
+    path = tmp_path / holds.FILE_NAME
+    saved = path.stat().st_mtime_ns
+    looked = Path.stat
+    failures = [errno.EIO]
+
+    def stat(name: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if name.name == holds.FILE_NAME and failures:
+            raise OSError(failures.pop(), "not now")
+        return looked(name, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(time, "time_ns", lambda: saved - 10 * 10**9)
+    _watch(path, host)
+    assert host.tried == [key]
+    assert not host.paused()
+
+
+def test_nothing_is_saved_while_a_release_is_under_way(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(holds, "_LOCK_WAIT_S", 0.05)
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    records = (record(ProcessKey(5, 6)),)
+    journal.save(records)
+    later = holds.Journal(journal.path)
+    with journal.owned(journal.owner, 0), pytest.raises(BlockingIOError):
+        later.save([])
+    assert journal.load() == (records, None)
+    later.save([])
+    with pytest.raises(holds.TakenOver), journal.owned(journal.owner, 0):
+        pass
+
+
+def test_a_journal_from_before_there_were_owners_is_taken_over(tmp_path: Path) -> None:
+    host, path = _paused(tmp_path)
+    path.with_name(holds.LOCK_NAME).unlink()
+    (key,) = host.paused()
+    journal = holds.Journal(path)
+    _watch(path, host, owner=journal.owner)
+    assert host.paused() == {key}
+    assert journal.load() == ((record(key),), None)
+    journal.save([record(key)])
+    _watch(path, host, owner=journal.owner)
+    assert not host.paused()

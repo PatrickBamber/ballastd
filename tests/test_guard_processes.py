@@ -5,10 +5,12 @@ from __future__ import annotations
 import ctypes
 import subprocess
 import threading
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from ballastd.errors import ProbeError
 from ballastd.guard import processes, windows
 from ballastd.probes.cgroup_v2 import CgroupV2Probe
 from ballastd.probes.process_group import Escapees, ProcessGroupProbe, group_scope, parse_lstart
@@ -90,10 +92,65 @@ def test_the_job_of_a_workload_is_listed_through_its_bookkeeping() -> None:
     assert read("/ballast/no-such") == ()
 
 
-def test_the_cgroup_reader_is_the_probes_own() -> None:
-    probe = CgroupV2Probe()
-    assert processes.scope_reader(probe) == probe.scope_pids
+def test_a_cgroup_is_empty_only_if_it_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "cgroup.controllers").write_text("memory")
+    scope = tmp_path / "a"
+    child = scope / "b"
+    child.mkdir(parents=True)
+    (scope / "cgroup.procs").write_text("11\n")
+    (child / "cgroup.procs").write_text("12\n")
+    probe = CgroupV2Probe(tmp_path)
+    read = processes.scope_reader(probe)
+    assert read is not None
+    assert read("/a") == (11, 12)
+    assert read("/gone") == ()
+    listed = probe.scope_pids
+    failures = [ProbeError("a group below it was removed meanwhile")]
+
+    def once(group: str) -> tuple[int, ...]:
+        if failures:
+            raise failures.pop()
+        return listed(group)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(probe, "scope_pids", once)
+        assert read("/a") == (11, 12)
+    (child / "cgroup.procs").write_text("damaged")
+    with pytest.raises(ProbeError):
+        read("/a")
+    (tmp_path / "cgroup.controllers").unlink()
+    with pytest.raises(ProbeError):
+        read("/gone")
     assert processes.scope_reader(object()) is None
+
+
+def test_a_group_whose_records_or_rows_cannot_be_read_is_not_taken_for_less(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    began = "Tue Dec 22 09:05:01 2026"
+    scope = "/ballast-pgrp/70-1"
+    rows = [f"70 1 70 S 100 {began}", "71 1 70 S 100 damaged", "72 1 72 S 100 damaged"]
+
+    def ps(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, "\n".join(rows) + "\n", "")
+
+    probe = ProcessGroupProbe(runner=ps)
+    read = processes.scope_reader(probe)
+    assert read is not None
+    assert read(scope) == (70, 71)
+    rows.append("damaged")
+    with pytest.raises(ProbeError):
+        read(scope)
+    rows.pop()
+
+    def unreadable(*_: object) -> Escapees:
+        raise ProbeError("the launch records cannot be read")
+
+    monkeypatch.setattr(probe, "_recorded", unreadable)
+    with pytest.raises(ProbeError):
+        read(scope)
 
 
 def test_a_windows_process_asked_for_is_read_first_and_outside_the_budget() -> None:

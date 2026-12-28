@@ -20,7 +20,7 @@ from ballastd.api.auth import AuthConfig
 from ballastd.api.runtime import Components, ServerSettings, build_components
 from ballastd.api.server import create_app
 from ballastd.config import DaemonConfig, DriverKind
-from ballastd.errors import ProbeError
+from ballastd.errors import ProbeError, ScopeGone, StateStoreError
 from ballastd.guard.model import GuardHost
 from ballastd.guard.service import GuardService
 from ballastd.guard.settings import GuardSettings
@@ -33,6 +33,7 @@ from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.store import StateStore
 from tests.asgi import AsgiClient, running
 from tests.test_dashboard_api import parse, workload
+from tests.test_guard_engine import engine_for, heavy, pressed, run
 from tests.test_optimise import MUTATE, READ
 
 GIB = 2**30
@@ -259,7 +260,7 @@ def test_workloads_and_reservation_targets_are_never_touched(tmp_path: Path) -> 
 
     def scopes(path: str) -> tuple[int, ...]:
         if path not in members:
-            raise ProbeError("gone")
+            raise ScopeGone("gone")
         return members[path]
 
     ledger = SimpleNamespace(topology=SimpleNamespace(pools=()), headroom=dict)
@@ -275,6 +276,88 @@ def test_workloads_and_reservation_targets_are_never_touched(tmp_path: Path) -> 
     assert guard._workload_pids() == (11, 12, 21, 31, 32)
     members["/a/held"] = (31, 33)
     assert guard._workload_pids() == (11, 12, 21, 31, 33)
+
+
+def _reserved(tmp_path: Path, scopes: Callable[[str], tuple[int, ...]]) -> GuardService:
+    """The guard of a daemon with one reservation for a cgroup."""
+    target = SimpleNamespace(target=CgroupTarget(cgroup_path="/a/held", cgroup_inode=1))
+    ledger = SimpleNamespace(topology=SimpleNamespace(pools=()), headroom=dict)
+    guard = GuardService(
+        GuardSettings(),
+        tmp_path / "service",
+        None,
+        cast(Orchestrator, SimpleNamespace(ledger=ledger)),
+        cast(StateStore, _Store([], cast(list[Reservation], [target]))),
+        scopes=scopes,
+    )
+    guard._snapshot()
+    return guard
+
+
+STOP = GuardSettings.model_validate({"unmanaged_action": "stop", "stop_after_s": 6.0})
+
+
+@pytest.mark.parametrize(
+    "error", [None, ProbeError("no"), PermissionError(13, "no"), ValueError("no")]
+)
+def test_a_reservation_whose_scope_cannot_be_listed_is_never_touched(
+    tmp_path: Path, error: Exception | None
+) -> None:
+    host = pressed()
+    heavy(host, 24)
+    held = heavy(host, 22)
+    failing = [error]
+
+    def scopes(_: str) -> tuple[int, ...]:
+        if failing[0] is not None:
+            raise failing[0]
+        return tuple(key.pid for key in held)
+
+    service = _reserved(tmp_path, scopes)
+    engine = engine_for(host, tmp_path, STOP, workload_pids=service._workload_pids)
+    run(engine, host, 30)
+    assert [key for key in held if not host.alive(key)] == []
+    assert not [call for call in host.calls if call.key in held]
+    if error is not None:
+        assert not host.calls
+        assert any("cannot be told" in each for each in engine.status().problems)
+        failing[0] = None
+        run(engine, host, 30)
+        assert not [call for call in host.calls if call.key in held]
+    assert host.calls
+    engine.close()
+
+
+def test_a_scope_that_is_gone_does_not_stop_the_guard(tmp_path: Path) -> None:
+    host = pressed()
+    heavy(host, 24)
+    heavy(host, 22)
+
+    def scopes(_: str) -> tuple[int, ...]:
+        raise ScopeGone("gone")
+
+    service = _reserved(tmp_path, scopes)
+    engine = engine_for(host, tmp_path, STOP, workload_pids=service._workload_pids)
+    run(engine, host, 30)
+    assert "terminate" in {call.action for call in host.calls}
+    engine.close()
+
+
+def test_a_ledger_that_cannot_be_read_is_not_an_empty_one(tmp_path: Path) -> None:
+    service = _reserved(tmp_path, lambda _: (31,))
+    assert service._workload_pids() == (31,)
+    listed = service._store.list_reservations
+
+    def broken() -> tuple[Reservation, ...]:
+        raise StateStoreError("no")
+
+    cast(Any, service._store).list_reservations = broken
+    service._snapshot()
+    with pytest.raises(ProbeError):
+        service._workload_pids()
+    cast(Any, service._store).list_reservations = listed
+    service._snapshot()
+    assert service._workload_pids() == (31,)
 
 
 def test_a_host_that_cannot_be_made_leaves_the_guard_unsupported(
