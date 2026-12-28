@@ -89,6 +89,8 @@ class _Observed:
     slept: bool
     rows: tuple[ProcessRow, ...] | None = None
     pids: tuple[int, ...] = ()
+    members_known: bool = True
+    """Whether it could be told who belongs to a declared workload or a reservation."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +195,9 @@ class GuardEngine:
         """Set by :meth:`recover` until the journal was read. While nobody knows what an earlier
         run left in it, it is not replaced, and no process is changed but to undo a change."""
         self._unrecovered: tuple[holds.Hold, ...] = ()
+        self._owns = False
+        """Whether this run has saved the journal. Until then it is left to the watchdog of the
+        run before."""
         self._apart: dict[ProcessKey, holds.Hold] = {}
         """What is below a lowered process but has nothing to restore, see :class:`Hold`."""
         self._lineage = classify.Lineage()
@@ -244,6 +249,7 @@ class GuardEngine:
             boot_id = host.table.boot_id()
         except (ProbeError, OSError) as exc:
             self._problem(f"the processes cannot be read: {exc}")
+            self._watch_earlier(host)
             return
         self._apart = {key: each for key, each in self._apart.items() if each.boot_id == boot_id}
         skip = self._holds.keys() | self._apart.keys()
@@ -254,7 +260,14 @@ class GuardEngine:
         self._apart.update(self._alone(own - self._holds.keys(), boot_id))
         if not self._lowered():
             self._apart = {}
+        self._watch_earlier(host)
         self._save()
+
+    def _watch_earlier(self, host: GuardHost) -> None:
+        """Has a watchdog of this run ready for what an earlier one left paused."""
+        paused = any(each.paused for each in self._unrecovered)
+        if paused and host.control.outlives_daemon and not self._guardian():
+            self._problem("the watchdog cannot be started for what an earlier run left paused")
 
     def step(self) -> Relief | None:
         """One look and what follows from it. What it asks of declared workloads."""
@@ -290,11 +303,20 @@ class GuardEngine:
         due = self._table_at is None or now - self._table_at >= _CALM_TABLE_S * _NS
         if calm and not due and not slept:
             return _Observed(state, reading, slept)
+        rows: tuple[ProcessRow, ...] | None = None
+        pids: tuple[int, ...] | None = None
         try:
-            return _Observed(state, reading, slept, host.table.read(), tuple(self._workload_pids()))
+            rows = host.table.read()
         except (ProbeError, ControlError, OSError) as exc:
             self._problem(f"the processes cannot be read: {exc}")
-            return _Observed(advance(base, None, settings, now), None, slept)
+        try:
+            pids = tuple(self._workload_pids())
+        except (ProbeError, ControlError, OSError) as exc:
+            self._problem(f"the processes cannot be read: {exc}")
+        if rows is None or pids is None:
+            blind = advance(base, None, settings, now)
+            return _Observed(blind, None, slept, members_known=pids is not None)
+        return _Observed(state, reading, slept, rows, pids)
 
     def _apply(
         self, host: GuardHost, settings: GuardSettings, seen: _Observed, now: int
@@ -328,7 +350,8 @@ class GuardEngine:
         elif not state.known:
             self._release_all()
         self._sample(now)
-        relief = None if self._unread else policy.relief(state, settings, now)
+        may_ask = seen.members_known and not self._unread
+        relief = policy.relief(state, settings, now) if may_ask else None
         if relief != self._relief:
             self._note("relief", urgent=True, level=_level_name(state), reason=relief or "none")
         with self._lock:
@@ -1090,16 +1113,28 @@ class GuardEngine:
                 return
 
     def _save(self) -> bool:
-        """Whether the records are on disk. Never replaces a journal that was not read yet."""
+        """Whether the records are on disk. Never replaces a journal that was not read yet.
+
+        The first save ends what the watchdog of an earlier run may release. So that one keeps
+        the journal while something is paused and no watchdog of this run is there for it."""
         if self._unread:
             return False
+        held = (done.hold for done in self._holds.values())
+        records = [*self._unrecovered, *self._apart.values(), *held]
+        if not self._owns and any(each.paused for each in records) and not self._watched():
+            return False
         try:
-            held = (done.hold for done in self._holds.values())
-            self._journal.save([*self._unrecovered, *self._apart.values(), *held])
+            self._journal.save(records)
         except OSError as exc:
             self._problem(f"the guard's journal cannot be written: {exc.strerror or exc}")
             return False
+        self._owns = True
         return True
+
+    def _watched(self) -> bool:
+        """Whether what is paused is resumed if this process ends now."""
+        host = self.host
+        return host is None or not host.control.outlives_daemon or self._watchdog.alive()
 
     def _guardian(self) -> bool:
         if not self._watchdog.ensure():

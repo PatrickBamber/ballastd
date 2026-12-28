@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import io
 import os
 import subprocess
 import threading
@@ -19,7 +20,7 @@ from ballastd import hostos
 from ballastd.errors import ProbeError
 from ballastd.flightlog import read_log
 from ballastd.guard import engine as engine_module
-from ballastd.guard import holds
+from ballastd.guard import holds, watchdog
 from ballastd.guard.engine import GuardEngine, InvalidTicketTarget, UnknownTicket
 from ballastd.guard.log import GuardLog
 from ballastd.guard.model import Effect, ProcessKey, ProcessRow, Relief
@@ -1325,4 +1326,142 @@ def test_nothing_is_changed_or_asked_until_the_journal_was_read(
     assert journal.path.read_bytes() == before
     assert "idle" in run(engine, host, 30)
     assert host.calls
+    engine.close()
+
+
+def _refused_recovery(
+    path: Path,
+) -> tuple[SyntheticGuardHost, ProcessKey, holds.Journal]:
+    """A run that ended with one process paused, which cannot be resumed for now."""
+    host = pressed(outlives_daemon=True)
+    key = host.spawn("pytest")
+    host.pause(key)
+    journal = holds.Journal(path / holds.FILE_NAME)
+    journal.save([holds.Hold(key, host.boot_id(), paused=True)])
+    host.refused.add(("resume", key.pid))
+    return host, key, journal
+
+
+def _owner(path: Path) -> str:
+    return (path / holds.LOCK_NAME).read_text(encoding="ascii")
+
+
+def _daemon_lost(host: SyntheticGuardHost, journal: holds.Journal, owner: str) -> None:
+    """What the watchdog of ``owner`` does then, once processes can be resumed again."""
+    host.refused.clear()
+    watchdog.watch(journal.path, host.host, io.BytesIO(b""), owner)
+
+
+def test_a_watchdog_guards_what_recovery_could_not_resume_before_the_journal_changes_hands(
+    tmp_path: Path,
+) -> None:
+    host, key, journal = _refused_recovery(tmp_path)
+    owners: list[str] = []
+
+    class Noting(Dog):
+        def ensure(self) -> bool:
+            owners.append(_owner(tmp_path))
+            return super().ensure()
+
+    dog = Noting()
+    engine = engine_for(host, tmp_path, watchdog=dog)
+    engine.recover()
+    assert host.paused() == {key}
+    assert dog.alive()
+    assert owners[0] == journal.owner
+    assert _owner(tmp_path) != journal.owner
+    _daemon_lost(host, journal, journal.owner)
+    assert host.paused() == {key}
+    _daemon_lost(host, journal, _owner(tmp_path))
+    assert not host.paused()
+
+
+@pytest.mark.parametrize("steps", [0, 5])
+def test_without_a_watchdog_the_journal_stays_with_the_one_of_the_run_before(
+    tmp_path: Path, steps: int
+) -> None:
+    """Also if the priority of the paused process is about to be lowered meanwhile."""
+    host, key, journal = _refused_recovery(tmp_path)
+    heavy(host, 24)
+    host.spawn("python", parent=key, memory=22 * GIB)
+    dog = Dog()
+    dog.works = False
+    engine = engine_for(host, tmp_path, watchdog=dog)
+    engine.recover()
+    run(engine, host, 2 * steps)
+    assert host.paused() == {key}
+    assert _owner(tmp_path) == journal.owner
+    assert any("watchdog cannot be started" in each for each in engine.status().problems)
+    _daemon_lost(host, journal, journal.owner)
+    assert not host.paused()
+
+
+def test_without_any_watchdog_what_an_earlier_run_paused_is_tried_again(tmp_path: Path) -> None:
+    host, _, journal = _refused_recovery(tmp_path)
+    dog = Dog()
+    dog.works = False
+    engine = engine_for(host, tmp_path, watchdog=dog)
+    engine.recover()
+    host.refused.clear()
+    run(engine, host, 2)
+    assert not host.paused()
+    assert journal.load() == ((), None)
+    assert _owner(tmp_path) != journal.owner
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("blind", [True, False])
+def test_a_watchdog_that_ended_is_replaced_while_an_earlier_pause_is_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool, blind: bool
+) -> None:
+    host, key, _ = _refused_recovery(tmp_path)
+    dog = Dog()
+    config = CONFIG.model_copy(update={"enabled": enabled})
+    engine = engine_for(host, tmp_path, config, watchdog=dog)
+    engine.recover()
+    dog.running = False
+
+    def broken() -> str:
+        raise ProbeError("not now")
+
+    with monkeypatch.context() as patch:
+        if blind:
+            patch.setattr(host, "boot_id", broken)
+        run(engine, host, 2)
+    assert host.paused() == {key}
+    assert dog.starts == 2
+    assert dog.alive()
+
+
+@pytest.mark.parametrize("processes_too", [False, True])
+def test_no_room_is_asked_for_while_it_is_unknown_who_belongs_to_a_workload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processes_too: bool
+) -> None:
+    host = pressed()
+    heavy(host, 24)
+    heavy(host, 22)
+    unknown = [False]
+
+    def members() -> tuple[int, ...]:
+        if unknown[0]:
+            raise ProbeError("a scope cannot be listed")
+        return ()
+
+    def broken(*_: object, **__: object) -> tuple[ProcessRow, ...]:
+        raise ProbeError("not now")
+
+    config = CONFIG.model_copy(update={"declared_action": "idle"})
+    engine = engine_for(host, tmp_path, config, workload_pids=members)
+    assert run(engine, host, 20)[-1] == "idle"
+    unknown[0] = True
+    with monkeypatch.context() as patch:
+        if processes_too:
+            patch.setattr(host, "read", broken)
+        host.advance(2)
+        assert engine.step() is None
+        assert engine.status().level == "critical"
+        assert engine.status().relief is None
+        assert set(run(engine, host, 20)) == {None}
+    unknown[0] = False
+    assert "idle" in run(engine, host, 30)
     engine.close()

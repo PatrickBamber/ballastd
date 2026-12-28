@@ -205,11 +205,14 @@ macOS and Windows are tested in CI only, not on real hardware.
 - **The watchdog gives up after a few seconds.** It tries again what it could not release. What
   is left then stays in `guard-held.json` for the next start of the guard. It releases
   only what the run that started it holds. Once a new daemon has saved the file, all is left
-  to that one.
+  to that one. A new daemon that cannot resume at once what an earlier run left paused starts its
+  own watchdog before it saves the file. If it cannot start one, it leaves the file to the
+  earlier watchdog, holds nothing new, and tries again at every step.
 - **While nobody can tell who belongs to a declared workload or a reservation, the guard
-  changes no process.** That is so while the ledger, or one of their cgroups, process groups
-  or Job Objects, cannot be read. It reports the problem and tries again at every step. If it
-  lasts, what is paused or lowered is put back. A scope that is gone for sure counts as empty.
+  changes no process** and does not ask declared workloads to make room. That is so while the
+  ledger, or one of their cgroups, process groups or Job Objects, cannot be read. It
+  reports the problem and tries again at every step. If it lasts, what is paused or lowered is
+  put back. A scope that is gone for sure counts as empty.
 - **A process with thousands of threads of differing priority is not lowered**, as what is
   needed to put it back would not fit into the journal.
 - **`kill -INT` to the wrapper alone** is not passed on while the command shares the
