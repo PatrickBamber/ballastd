@@ -180,6 +180,62 @@ def test_a_child_that_left_the_group_keeps_the_scope_populated(tmp_path: Path, h
     assert records(tmp_path) == []
 
 
+def seen_inside_then_left(host: Host, probe: ProcessGroupProbe) -> None:
+    """The child is seen in the group, leaves it, and loses its parent before the next look."""
+    host.processes[CHILD].pgid = LEADER
+    assert {row.pid for row in probe.look(SCOPE).group} == {LEADER, CHILD}
+    assert probe.escapees(SCOPE) == frozenset()
+    host.processes[CHILD].pgid = CHILD
+    host.end(LEADER)
+    assert host.processes[CHILD].parent == 1
+
+
+def test_a_member_seen_in_the_group_is_followed_out_of_it(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    seen_inside_then_left(host, driver.probe)
+    assert not driver.is_drained(process)
+    assert driver.probe.scope_state(SCOPE) is ScopeState.POPULATED
+    assert driver.probe.escapees(SCOPE) == {(CHILD, START)}
+    assert records(tmp_path) == [ESCAPEES, "job.json"]
+    host.processes[CHILD].stubborn = False
+    driver.kill(process)
+    assert ("process", CHILD, SIGKILL) in host.signals
+    assert driver.is_drained(process)
+
+
+def test_a_member_that_left_belongs_to_the_workload_before_the_next_look(
+    tmp_path: Path, host: Host
+) -> None:
+    driver, _ = launched(tmp_path, host)
+    seen_inside_then_left(host, driver.probe)
+    host.spawn(GRANDCHILD, CHILD, GRANDCHILD)
+    assert driver.probe.group_of_pid(CHILD) == SCOPE
+    assert driver.probe.group_of_pid(GRANDCHILD) == SCOPE
+    targets = {"r": PidTarget(pid=CHILD, start_time_ticks=START)}
+    assert driver.probe.read_trees(targets, (SCOPE,)) == {}
+
+
+def test_a_failed_look_does_not_forget_who_was_seen(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    seen_inside_then_left(host, driver.probe)
+    child = host.processes.pop(CHILD)
+    host.broken = f"{CHILD} 1 {CHILD} S - {T0}"
+    with pytest.raises(ProbeError):
+        driver.probe.look(SCOPE)
+    host.processes[CHILD] = child
+    host.broken = None
+    assert not driver.is_drained(process)
+
+
+def test_a_later_process_with_the_pid_of_a_member_is_a_stranger(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    seen_inside_then_left(host, driver.probe)
+    host.end(CHILD)
+    host.spawn(CHILD, 1, CHILD, started=LATER)
+    assert driver.probe.group_of_pid(CHILD) != SCOPE
+    assert driver.is_drained(process)
+
+
 def test_what_an_escapee_starts_later_is_followed(tmp_path: Path, host: Host) -> None:
     driver, process = launched(tmp_path, host)
     assert not driver.is_drained(process)

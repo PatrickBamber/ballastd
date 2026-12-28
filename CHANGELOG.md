@@ -29,7 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   become active once the drain had returned. The drain now fails and ends nothing, that request can only fail, and new work stays refused,
   with `/ready` false, until it is over.
 - **Windows: a restart of ballastd released the memory of a workload that a process had escaped from.** The escape is now stored, and the
-  charge stays held until Windows restarts or you run `ballast state breaches DB --acknowledge WORKLOAD_ID` while ballastd is stopped.
+  charge stays held until a restart of Windows is proven or you run `ballast state breaches DB --acknowledge WORKLOAD_ID` while ballastd is stopped.
   The state database has schema version 9. It is updated at the first start; an older ballastd then no longer opens it.
 - **Windows: work was admitted while the commit limit could not be read,** although `commit_guard` was on. It is now refused with
   `commit unobserved`.

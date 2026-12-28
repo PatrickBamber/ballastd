@@ -111,6 +111,67 @@ def test_a_launch_that_outlasts_a_drain_never_runs(store: StateStore, ending: st
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("kind", ["launch", "reservation"])
+def test_what_settles_after_the_deadline_is_too_late(store: StateStore, kind: str) -> None:
+    """The drain polls rarely, so its next look comes long after the deadline."""
+    config = dataclasses.replace(BRIEF, poll_interval_s=1.0)
+    host = SimHost(UMA)
+    gate = host.launch_gate["held"] = threading.Event()
+    guard = SlowGuard()
+    orch = Orchestrator(
+        store=store,
+        ledger=ChargeLedger(UMA),
+        driver=host,
+        sweeper=ProbeSweepSource(UMA, host.probe, host.probe, host.probe),
+        cgroups=host.probe,
+        specs=SPECS,
+        boot_id=host.boot_id,
+        guard=guard if kind == "reservation" else None,
+        config=config,
+        clock=ManualClock(),
+    )
+    states: list[WorkloadState] = []
+
+    async def scenario() -> None:
+        if kind == "launch":
+            held = asyncio.ensure_future(orch.acquire("held", "me", workload_id="held"))
+            await until(
+                lambda: (
+                    "held" in orch.status().inflight
+                    and orch.ledger.entry("held").state is WorkloadState.STARTING
+                )
+            )
+        else:
+            held = asyncio.ensure_future(
+                orch.reserve(GIB, "me", ttl_s=60.0, reservation_id="r")  # type: ignore[arg-type]
+            )
+            await until(guard.asked.is_set)
+        began = time.monotonic()
+        drain = asyncio.ensure_future(orch.drain_all(close=True))
+        await asyncio.sleep(0.4)
+        gate.set()
+        guard.go.set()
+        while not (held.done() and drain.done()):
+            record = store.get_workload("held")
+            if record is not None:
+                states.append(record.state)
+            await asyncio.sleep(0.001)
+        assert time.monotonic() - began < 10
+        report = drain.result()
+        assert not report.ok
+        assert [e.code for e in report.errors] == [
+            "workload_busy" if kind == "launch" else "reservation_busy"
+        ]
+        assert not orch.closing
+        assert WorkloadState.RUNNING not in states
+        assert isinstance(held.exception(), StartFailed if kind == "launch" else Draining)
+        assert store.list_leases() == ()
+        assert store.list_reservations() == ()
+        assert not orch.status().draining
+
+    asyncio.run(scenario())
+
+
 class SlowGuard:
     """Holds an admission that has begun: every look but the first, until it is let go."""
 

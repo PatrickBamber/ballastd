@@ -222,7 +222,7 @@ class CacheUse(StrictModel):
 
 class ScopeBreach(StrictModel):
     """A process escaped the scope of this workload, so an empty or missing scope proves
-    nothing until the host boots again or an operator has acknowledged it."""
+    nothing until a reboot is proven or an operator has acknowledged it."""
 
     workload_id: Identifier
     boot_id: BootId

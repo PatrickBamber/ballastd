@@ -10,6 +10,8 @@ import asyncio
 import dataclasses
 import logging
 import sqlite3
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -52,6 +54,7 @@ class Machine:
         self.host = FakeWindows()
         self.db = directory / DB_FILENAME
         self.boot_id = WIN_BOOT
+        self.booted_ns = 0
         self.driver_type: Callable[[WindowsProcessDriver], WindowsProcessDriver] = lambda d: d
         StateStore.create(self.db).close()
 
@@ -72,6 +75,7 @@ class Machine:
                 specs=SPECS,
                 boot_id=self.boot_id,
                 config=BRIEF,
+                clock=lambda: time.monotonic_ns() - self.booted_ns,
             )
             await scenario(orchestrator)
 
@@ -81,6 +85,11 @@ class Machine:
         finally:
             self.host.close_all()
             self.host.own = FakeProcess(self.host.own.pid + 1, self.host.own.created + 1)
+
+    def reboot(self) -> None:
+        self.host.processes.clear()
+        self.boot_id = NEXT_BOOT
+        self.booted_ns = time.monotonic_ns()
 
     def escape(self) -> FakeProcess:
         """The main process starts one that Windows allows in no job of ours."""
@@ -170,9 +179,60 @@ def test_a_breach_is_acknowledged_only_while_no_daemon_runs(pc: Machine) -> None
 
 def test_a_reboot_ends_what_escaped(pc: Machine) -> None:
     pc.breached()
-    pc.host.processes.clear()
-    pc.boot_id = NEXT_BOOT
+    pc.reboot()
     pc.daemon(released)
+    assert CliRunner().invoke(main, ["state", "breaches", str(pc.db)]).output == "no breaches\n"
+
+
+def test_another_boot_id_alone_is_no_reboot(pc: Machine) -> None:
+    """The registry or the wall clock changed; the clock since the start of Windows went on."""
+    escaped = pc.breached()
+    pc.boot_id = NEXT_BOOT
+    for _ in range(2):
+        pc.daemon(still_held)
+    pc.boot_id = WIN_BOOT
+    pc.daemon(still_held)
+    pc.boot_id = NEXT_BOOT
+    assert escaped.exit_code is None
+    pc.host.exit(escaped.pid)
+    assert pc.acknowledge().exit_code == 0
+    pc.daemon(released)
+
+
+def test_a_breach_found_by_a_stop_is_stored_at_once(pc: Machine) -> None:
+    """The daemon dies in the stop, before another sweep."""
+    asked = threading.Event()
+    go = threading.Event()
+
+    class Hangs(WindowsProcessDriver):
+        def request_stop(self, process: ProcessIdentity) -> None:
+            asked.set()
+            assert go.wait(10)
+
+    def hang(driver: WindowsProcessDriver) -> WindowsProcessDriver:
+        driver.__class__ = Hangs
+        return driver
+
+    async def dies(orch: Orchestrator) -> None:
+        await orch.acquire("hog", "me", workload_id="hog")
+        pc.escape()
+        pc.host.go_on(5_000)
+        await orch.sweep()
+        assert orch.store.list_breaches() == ()
+        pc.host.go_on(5_000)
+        orch.mark_stopping("hog", reason="test")
+        stop = asyncio.ensure_future(orch.stop_workload("hog", S.STOPPED))
+        while not asked.is_set():
+            await asyncio.sleep(0.001)
+        found = orch.store.list_breaches()
+        stop.cancel()
+        go.set()
+        assert [b.workload_id for b in found] == ["hog"]
+
+    pc.driver_type = hang
+    pc.daemon(dies)
+    pc.driver_type = lambda d: d
+    pc.daemon(still_held)
 
 
 def test_a_workload_without_an_escape_is_released_as_before(pc: Machine) -> None:
@@ -216,6 +276,7 @@ def test_a_breach_of_an_unrecorded_launch_is_held_too(pc: Machine) -> None:
     pc.daemon(fails)
     pc.driver_type = lambda d: d
     pc.daemon(held)
+    pc.boot_id = NEXT_BOOT
     pc.daemon(held)
     assert pc.acknowledge().exit_code == 0
     pc.daemon(released)

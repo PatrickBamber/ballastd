@@ -173,7 +173,7 @@ from ballastd.orchestrator.planner import (
 from ballastd.orchestrator.queue import AdmissionQueue, QueueState, Ticket
 from ballastd.orchestrator.swapwatch import SwapState, SwapWatch
 from ballastd.orchestrator.sweep import MemorySplit, SweepReading, SweepSource
-from ballastd.orchestrator.verify import ReleaseVerifier
+from ballastd.orchestrator.verify import ReleaseCheck, ReleaseVerifier
 from ballastd.ownership import CLAIMS, OwnerIdentity, share_key
 from ballastd.probes.protocol import CgroupProbe, ScopeState
 from ballastd.queuepolicy import Rules
@@ -1865,9 +1865,7 @@ class Orchestrator:
         self._notify()
         try:
             audit("drain.begin", close=close)
-            if unsettled := await self._settle_admissions():
-                self._cut_off |= unsettled
-                failures = tuple(self._unsettled(each) for each in sorted(unsettled))
+            if failures := await self._settle_admissions():
                 self._audit_drain_end((), (), (), failures, close=close)
                 return DrainReport((), (), (), failures)
             if approved is not None and (others := self._holders() - set(approved)):
@@ -1919,13 +1917,31 @@ class Orchestrator:
         holder = request_id if lease is None else lease.lease_id
         return DrainFailure("lease", holder, "workload_busy", "still starting", request_id)
 
-    async def _settle_admissions(self) -> set[str]:
-        """Wait for what is being admitted or launched; what is still under way in the end."""
+    async def _settle_admissions(self) -> tuple[DrainFailure, ...]:
+        """Wait for what is being admitted or launched, and cut off what still is at the deadline.
+
+        That is decided at the deadline itself, not when this task next looks: whatever
+        settles in between is too late.
+        """
+        late: list[DrainFailure] = []
+
+        def cut_off() -> None:
+            left = self._inflight | self._reserving
+            self._cut_off |= left
+            late.extend(self._unsettled(each) for each in sorted(left))
+            self._notify()
+
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.config.admission_timeout_s
-        while (left := self._inflight | self._reserving) and loop.time() < deadline:
-            await self._wait_change(self.config.poll_interval_s)
-        return left
+        timer = loop.call_at(deadline, cut_off)
+        try:
+            while (self._inflight or self._reserving) and not late:
+                await self._wait_change(self.config.poll_interval_s)
+                if loop.time() >= deadline and not late:
+                    cut_off()
+        finally:
+            timer.cancel()
+        return tuple(late)
 
     def _drain_reservations(self, errors: list[DrainFailure]) -> tuple[Reservation, ...]:
         released: list[Reservation] = []
@@ -2347,8 +2363,14 @@ class Orchestrator:
     def _breached(self, wid: str) -> bool:
         """Whether an empty or missing scope proves nothing about this workload."""
         self._record_breaches()
-        found = self._store.get_breach(wid)
-        return found is not None and found.boot_id == self._boot_id
+        return self._store.get_breach(wid) is not None
+
+    async def check_release(self, process: ProcessIdentity) -> ReleaseCheck:
+        """Look at the process and its scope, and store at once if that found a breach."""
+        try:
+            return await asyncio.to_thread(self._verifier.check, process)
+        finally:
+            self._record_breaches()
 
     async def _abort_unbound(self, wid: str, process: ProcessIdentity) -> None:
         with suppress(BallastError):
@@ -2594,7 +2616,7 @@ class Orchestrator:
         grace = spec.stop_grace_s if spec is not None else self.config.default_stop_grace_s
 
         if not await self._await_release(wid, process, 0.0):
-            check = await asyncio.to_thread(self._verifier.check, process)
+            check = await self.check_release(process)
             if check.verified and self._breached(wid):
                 self._unverified[wid] = _BREACHED
                 return False
@@ -2610,7 +2632,7 @@ class Orchestrator:
                 with suppress(BallastError):
                     await asyncio.to_thread(self._driver.kill, process)
                 if not await self._await_release(wid, process, self.config.kill_timeout_s):
-                    check = await asyncio.to_thread(self._verifier.check, process)
+                    check = await self.check_release(process)
                     self._unverified[wid] = (
                         _BREACHED if self._breached(wid) else f"release not verified: {check}"
                     )
@@ -2640,7 +2662,7 @@ class Orchestrator:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
         while True:
-            check = await asyncio.to_thread(self._verifier.check, process)
+            check = await self.check_release(process)
             if check.verified and not self._breached(wid):
                 await self.sweep(verifying=(wid, process))
                 usage = self._ledger.entry(wid).usage

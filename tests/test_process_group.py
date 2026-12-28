@@ -249,6 +249,7 @@ def test_evidence_ends_with_the_group(
     probe = mac.groups()
     probe.survivors(SCOPE)
     exists[:] = [False]
+    mac.ps = every(f"1 1 S 500 {LATER}\n")
     assert probe.is_drained(SCOPE)
     exists[:] = [True]
     mac.ps = orphan()

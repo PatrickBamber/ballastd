@@ -117,8 +117,9 @@ def read_boot_id(
 
     From the installation's ``MachineGuid`` (hashed, so it is not disclosed) and the
     boot counter Windows keeps in the registry, else the minute it booted. A clock
-    change can alter the latter. A restarted daemon then drops its reservations and the
-    breaches it had recorded: no other workload outlives the daemon here. Without a machine identity
+    change can alter the latter, as can a counter that is unreadable for once. A restarted
+    daemon then drops its reservations. Workloads end with the daemon here, but for what
+    escaped, and recorded breaches are kept until a reboot is proven. Without a machine identity
     there is no fallback, because two hosts must never share a boot id: a PID on one
     would be taken for a process of the other.
     """
