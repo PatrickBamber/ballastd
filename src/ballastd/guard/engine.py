@@ -93,6 +93,7 @@ class _Observed:
     slept: bool
     rows: tuple[ProcessRow, ...] | None = None
     declared: tuple[ProcessKey, ...] = ()
+    unmatched: tuple[int, ...] = ()
     members_known: bool = True
     """Whether it could be told who belongs to a declared workload or a reservation."""
 
@@ -129,6 +130,8 @@ class GuardEngine:
     state: PressureState
     _declared: tuple[ProcessKey, ...] = ()
     """What the last look at the declared workloads found."""
+    _unmatched: tuple[int, ...] = ()
+    """PIDs that it found and that the system did not know."""
     _found: tuple[holds.Hold, ...] = ()
     """What the run before left paused or lowered when its journal was read, until that is
     this run's. That one may be about to do what it recorded, see :meth:`_released`."""
@@ -140,6 +143,7 @@ class GuardEngine:
         state_dir: Path,
         *,
         workload_pids: Callable[[], Collection[ProcessKey]] = tuple,
+        unmatched_pids: Callable[[], Collection[int]] = tuple,
         owed: Callable[[], int] = zero,
         clock: Callable[[], int] = time.monotonic_ns,
         watchdog: Guardian | None = None,
@@ -149,11 +153,13 @@ class GuardEngine:
     ) -> None:
         """``workload_pids`` names the declared workloads and all that is known to be of them,
         each with its start time, so that a later process with the same PID is not taken for
-        it. It raises :class:`~ballastd.errors.ProbeError` if that cannot be told."""
+        it. It raises :class:`~ballastd.errors.ProbeError` if that cannot be told.
+        ``unmatched_pids`` is asked right after it: the PIDs of members that it had to leave
+        out, as the system knew no start time of them."""
         self.host = host
         self.settings = settings
         self.state = PressureState()
-        self._workload_pids = workload_pids
+        self._workload_pids, self._unmatched_pids = workload_pids, unmatched_pids
         self._owed = owed
         self._launches = launches
         self._launched: Mapping[ProcessKey, str] = {}
@@ -472,18 +478,20 @@ class GuardEngine:
             return _Observed(state, reading, slept)
         rows: tuple[ProcessRow, ...] | None = None
         declared: tuple[ProcessKey, ...] | None = None
+        unmatched: tuple[int, ...] = ()
         try:
             rows = host.table.read()
         except (ProbeError, ControlError, OSError) as exc:
             self._problem(f"the processes cannot be read: {exc}")
         try:
             declared = tuple(self._workload_pids())
+            unmatched = tuple(self._unmatched_pids())
         except (ProbeError, ControlError, OSError) as exc:
             self._problem(f"the processes cannot be read: {exc}")
         if rows is None or declared is None:
             blind = advance(base, None, settings, now)
             return _Observed(blind, None, slept, members_known=declared is not None)
-        return _Observed(state, reading, slept, rows, declared)
+        return _Observed(state, reading, slept, rows, declared, unmatched)
 
     def _apply(
         self, host: GuardHost, settings: GuardSettings, seen: _Observed, now: int
@@ -513,7 +521,7 @@ class GuardEngine:
         self._watch_the_watchdog()
         if seen.rows is not None:
             self._table_at = now
-            self._act(host, seen.rows, seen.declared, now)
+            self._act(host, seen.rows, seen.declared, seen.unmatched, now)
         elif not state.known:
             self._release_all()
         self._sample(now)
@@ -736,7 +744,8 @@ class GuardEngine:
     def _trace(self, host: GuardHost, rows: tuple[ProcessRow, ...]) -> None:
         """Works out who may not be touched. It may ask the system, so not under the short
         lock."""
-        self._ancestry.trace(host.table, rows, self._declared, partial(self._ended_for_sure, host))
+        ended = partial(self._ended_for_sure, host)
+        self._ancestry.trace(host.table, rows, self._declared, ended, self._unmatched)
 
     def _expire(self, now: int) -> None:
         for ticket in self._book.expire(now, self.settings):
@@ -793,11 +802,12 @@ class GuardEngine:
         host: GuardHost,
         rows: tuple[ProcessRow, ...],
         declared: tuple[ProcessKey, ...],
+        unmatched: tuple[int, ...],
         now: int,
     ) -> None:
         alive = {row.key for row in rows}
         gone = [key for key in self._holds if key not in alive and self._ended_for_sure(host, key)]
-        self._declared = declared
+        self._declared, self._unmatched = declared, unmatched
         self._trace(host, rows)
         launched = self._read_launches()
         self._fresh = self._listed = True

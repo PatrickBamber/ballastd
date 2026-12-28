@@ -635,6 +635,148 @@ def test_a_parent_that_this_user_may_not_see_protects_nobody_for_ever(tmp_path: 
     engine.close()
 
 
+Lookup = Callable[[SyntheticGuardHost, int], int | None]
+
+
+def _answers(kind: str) -> Lookup:
+    """How the system answers for a PID: ``once`` knows no such process the first time."""
+    asked: list[int] = []
+
+    def answer(host: SyntheticGuardHost, pid: int) -> int | None:
+        asked.append(pid)
+        if kind == "refused":
+            raise PermissionError(13, "no")
+        if kind == "always" or (kind == "once" and len(asked) == 1):
+            return None
+        return SyntheticGuardHost.started(host, pid)
+
+    return answer
+
+
+@contextmanager
+def _asked(host: SyntheticGuardHost, key: ProcessKey, kind: str) -> Iterator[None]:
+    """No list has ``key``, and the system answers for it as ``kind`` says."""
+    answer = _answers(kind)
+
+    def started(pid: int) -> int | None:
+        return answer(host, pid) if pid == key.pid else SyntheticGuardHost.started(host, pid)
+
+    def key_of(pid: int) -> ProcessKey | None:
+        found = started(pid)
+        return None if found is None else ProcessKey(pid, found)
+
+    with _missing(host, key), pytest.MonkeyPatch.context() as patch:
+        patch.setattr(host, "started", started)
+        patch.setattr(host, "key_of", key_of)
+        yield
+
+
+@pytest.mark.parametrize("answer", ["once", "always", "refused", "known"])
+@pytest.mark.parametrize("declared_by", ["lease", "reservation", "scope"])
+def test_a_child_of_a_workload_that_no_list_ever_had_is_never_touched(
+    tmp_path: Path, declared_by: str, answer: str
+) -> None:
+    """Whatever the system says of the workload when it is asked for its start time."""
+    host = pressed()
+    workload = host.spawn("python", memory=GIB)
+    leases = [_lease(workload)] if declared_by == "lease" else []
+    target = CgroupTarget(cgroup_path="/a/held", cgroup_inode=1)
+    reservations = {
+        "lease": [],
+        "reservation": [_reservation(_process(workload))],
+        "scope": [_reservation(target)],
+    }[declared_by]
+
+    def scopes(path: str) -> tuple[int, ...]:
+        return (workload.pid,) if path == "/a/held" else ()
+
+    service = _service(tmp_path / "service", host, leases, reservations, scopes)
+    more: dict[str, Any] = {}
+    if declared_by == "scope":
+        more["unmatched_pids"] = service.engine._unmatched_pids
+    engine = engine_for(host, tmp_path, STOP, workload_pids=service._workload_pids, **more)
+    child = host.spawn("pytest", parent=workload, memory=46 * GIB)
+    with _asked(host, workload, answer):
+        run(engine, host, 16)
+    assert not host.calls
+    assert host.alive(child)
+    run(engine, host, 16)
+    assert not host.calls
+    assert host.alive(workload)
+    engine.close()
+
+
+def test_a_child_of_an_unlisted_workload_stays_protected_after_its_lease(tmp_path: Path) -> None:
+    host = pressed()
+    workload = host.spawn("python", memory=GIB)
+    leases = [_lease(workload)]
+    service = _service(tmp_path / "service", host, leases, [])
+    engine = engine_for(host, tmp_path, STOP, workload_pids=service._workload_pids)
+    child = host.spawn("pytest", parent=workload, memory=46 * GIB)
+    with _asked(host, workload, "always"):
+        run(engine, host, 4)
+        leases.clear()
+        service._snapshot()
+        run(engine, host, 16)
+    assert host.alive(child)
+    assert not host.calls
+    engine.close()
+
+
+@pytest.mark.parametrize("answer", ["once", "always"])
+@pytest.mark.parametrize("orphan", [False, True])
+def test_a_new_child_of_a_protected_process_that_seems_to_have_ended_is_never_touched(
+    tmp_path: Path, answer: str, orphan: bool
+) -> None:
+    host, engine, workload, middle = _family(tmp_path)
+    parent = host.spawn("python", parent=middle, memory=GIB)
+    run(engine, host, 4)
+    if orphan:
+        host.exit(middle)
+        run(engine, host, 2)
+    child = host.spawn("pytest", parent=parent, memory=46 * GIB)
+    with _asked(host, parent, answer):
+        run(engine, host, 16)
+    run(engine, host, 16)
+    assert not host.calls
+    assert host.alive(child)
+    assert host.alive(workload)
+    engine.close()
+
+
+@pytest.mark.parametrize("hidden", ["workload", "parent"])
+def test_one_wrong_answer_for_a_parent_below_a_workload_costs_nobody(
+    tmp_path: Path, hidden: str
+) -> None:
+    """The parent was never listed. ``workload``: the workload above it is missing too, so
+    that the parent may be of it even if the system never knows it."""
+    host, engine, workload, middle = _family(tmp_path)
+    child = host.spawn("pytest", parent=middle, memory=46 * GIB)
+    if hidden == "workload":
+        with _missing(host, workload), _asked(host, middle, "always"):
+            assert not {workload, middle} & {row.key for row in host.read()}
+            run(engine, host, 16)
+    else:
+        with _asked(host, middle, "once"):
+            run(engine, host, 16)
+    run(engine, host, 16)
+    assert not host.calls
+    assert host.alive(child)
+    engine.close()
+
+
+def test_a_hidden_parent_protects_nobody_once_every_workload_is_listed(tmp_path: Path) -> None:
+    host, engine, workload, _ = _family(tmp_path)
+    heavy_one = host.spawn("pytest", parent=4242, memory=46 * GIB)
+    with _missing(host, workload):
+        run(engine, host, 16)
+        assert not host.calls
+    run(engine, host, 20)
+    assert not host.alive(heavy_one)
+    assert host.alive(workload)
+    engine.close()
+
+
 def test_what_ran_before_its_ancestor_was_declared_is_protected_from_then_on(
     tmp_path: Path,
 ) -> None:

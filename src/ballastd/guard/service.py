@@ -93,6 +93,9 @@ class GuardService:
         self._owed = 0
         self._accounted: _Accounted | None = _Accounted()
         """``None`` while the ledger cannot be read."""
+        self._unmatched: frozenset[int] = frozenset()
+        """Members of a scope that the system did not know at the last walk: they have ended
+        since, or this user may not see them."""
         self._asked: Relief | None = None
         self._stop = asyncio.Event()
         self._changing = asyncio.Lock()
@@ -103,6 +106,7 @@ class GuardService:
             self.book.current,
             state_dir,
             workload_pids=self._workload_pids,
+            unmatched_pids=lambda: self._unmatched,
             owed=lambda: self._owed,
         )
 
@@ -137,8 +141,10 @@ class GuardService:
             return ()
         table = self._host.table
         found = {table.recorded(*each) for each in self._accounted.processes}
-        for group in self._accounted.groups:
-            found.update(table.key_of(pid) for pid in self._scope_pids(group))
+        pids = {pid for group in self._accounted.groups for pid in self._scope_pids(group)}
+        members = {pid: table.key_of(pid) for pid in pids}
+        self._unmatched = frozenset(pid for pid, key in members.items() if key is None)
+        found.update(members.values())
         return tuple(sorted(each for each in found if each is not None))
 
     def _snapshot(self) -> None:

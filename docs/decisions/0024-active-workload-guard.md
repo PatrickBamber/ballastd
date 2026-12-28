@@ -80,6 +80,9 @@ and opens no port. The wrapper counts other wrappers through private slot files.
   the private working set on Windows.
 - A child that leaves its session stays in its tree by parent links. One whose parent ended
   before the guard saw it cannot be attributed.
+- A process whose parent this user may not see (`hidepid`) is left alone until every declared
+  process is in the list and the system twice knew no such parent. While a declared workload is
+  hidden too, all of them are left alone.
 - macOS has no handle that stays with one process, so a tiny window remains between the check
   and the signal.
 - Not verified on real macOS or Windows hardware beyond CI.
