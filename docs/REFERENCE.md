@@ -453,11 +453,12 @@ from Linux:
 - **Containment** is a process group, not a cgroup. A stop sends SIGTERM, then SIGKILL after
   the grace period, and is reported only once no member is left.
 - **A process that starts its own session or group** (`setsid`, `setpgid`) stays part of the workload.
-  Every look at the workload lists all processes and records the descendants outside the group, by
-  PID and start time, next to the launch records, so also across a restart of the daemon. A stop
+  Every look at the workload lists all processes and records the members of the group and the
+  descendants outside it, by PID and start time, next to the launch records, so also across a restart
+  of the daemon. A stop
   signals them too, and the charge stays held while one of them runs. Two kinds are **not** tracked,
   measured or stopped: one that no look found before it left the group and lost all its parents up to
-  the workload (or that did both while the daemon was down), and one that `launchd` or another service
+  the workload (also one started while the daemon was down), and one that `launchd` or another service
   starts on the workload's behalf.
 - **Usage** is the resident memory of the workload's largest process, not the sum, because
   forked processes share pages. The rest of the charge stays held, as does Metal memory

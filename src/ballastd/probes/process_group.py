@@ -25,14 +25,15 @@ wherever they are now, and from the escapees recorded before. Each descendant ou
 group is recorded as ``(pid, start time)``, in memory and, once
 :meth:`ProcessGroupProbe.keep_escapees` named a directory, in
 ``<pgid>-<leader start time>.escapees`` there, so the record survives a restart of the
-daemon. A scope is gone only when its group is gone and no recorded escapee runs.
+daemon. So are the members of a proven group, in ``.members``. That record only tells whom to
+look for: it never proves a group to a later daemon. A scope is gone only when its group is
+gone and no recorded escapee runs.
 
 What this does not cover:
 
 * a process that no look found in the group or below it, and that leaves the group while
   its parents up to the workload all end, is missed: it is neither measured nor stopped.
-  That includes a child forked just before the group is killed. Members are remembered
-  in memory only, so one that does so while the daemon is down is missed too;
+  That includes a child forked just before the group is killed, or while the daemon is down;
 * a process that launchd or another service starts for the workload is not its
   descendant and is never tracked.
 
@@ -93,10 +94,12 @@ _PS = "/bin/ps"
 _COLUMNS = ("-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "rss=", "-o", "lstart=")
 """One ``-o`` per column: in ``-o pid=,rss=`` BSD ps takes ``,rss=`` as the title of ``pid``."""
 _TREE_COLUMNS = ("-o", "pid=", "-o", "ppid=", *_COLUMNS[2:])
-_ESCAPEES = ".escapees"
+_ESCAPEES = "escapees"
+_MEMBERS = "members"
 
 Escapees = frozenset[tuple[int, int]]
-"""``(pid, start time)`` of each process of a workload that left its group."""
+"""``(pid, start time)`` of each process in a record of a scope: those that left its group
+(``escapees``), or the ``members`` last seen in it."""
 
 _SCOPE_RE = re.compile(re.escape(SCOPE_ROOT) + r"/([1-9][0-9]*)-([0-9]+)")
 _LSTART_RE = re.compile(
@@ -245,11 +248,11 @@ def _trackable(member: GroupMember) -> bool:
     )
 
 
-def _parse_escapees(text: str) -> tuple[str, Escapees]:
+def _parse_processes(text: str, kind: str) -> tuple[str, Escapees]:
     data = json.loads(text)
-    if not isinstance(data, dict) or set(data) != {"boot_id", "escapees"}:
+    if not isinstance(data, dict) or set(data) != {"boot_id", kind}:
         raise ValueError("unexpected fields")
-    boot_id, rows = data["boot_id"], data["escapees"]
+    boot_id, rows = data["boot_id"], data[kind]
     if not isinstance(boot_id, str) or not isinstance(rows, list):
         raise ValueError("unexpected types")
     found = set()
@@ -324,12 +327,12 @@ class ProcessGroupProbe:
         self._private = private
         self._lock = threading.Lock()
         self._anchored: set[str] = set()
-        self._seen: dict[str, frozenset[tuple[int, int | None]]] = {}
+        self._seen: dict[str, Escapees] = {}
         self._reported: set[str] = set()
         self._looking = threading.RLock()
         self._directory: Path | None = None
-        self._escaped: dict[str, Escapees] = {}
-        self._saved: dict[str, Escapees] = {}
+        self._known: dict[tuple[str, str], Escapees] = {}
+        self._saved: dict[tuple[str, str], Escapees] = {}
 
     def anchor(self, scope: str) -> None:
         """The caller holds the group's leader unreaped, so its id cannot be reused."""
@@ -365,58 +368,63 @@ class ProcessGroupProbe:
         return True
 
     def keep_escapees(self, directory: Path) -> None:
-        """Store the record of escapees in ``directory``, and load it from there."""
+        """Store the records of escapees and members in ``directory``, and load them from there."""
         with self._looking:
             self._directory = directory
 
     def escapees(self, scope: str) -> Escapees:
         """The recorded processes of this scope that left its group."""
+        return self._recorded(scope, _ESCAPEES)
+
+    def _recorded(self, scope: str, kind: str) -> Escapees:
         with self._looking:
-            known = self._escaped.get(scope)
+            known = self._known.get((scope, kind))
             if known is None:
-                known = self._escaped[scope] = self._saved[scope] = self._load(scope)
+                known = self._known[scope, kind] = self._saved[scope, kind] = self._load(
+                    scope, kind
+                )
             return known
 
     def _ours(self, scope: str) -> Escapees:
         """Who belongs to the scope wherever it is now: escapees and the members last seen."""
-        with self._lock:
-            seen = self._seen.get(scope, frozenset())
-        return self.escapees(scope) | {(pid, began) for pid, began in seen if began is not None}
+        return self.escapees(scope) | self._recorded(scope, _MEMBERS)
 
     def forget(self, scope: str) -> None:
-        """Drop the stored record of a released scope, and those of earlier boots."""
+        """Drop the stored records of a released scope, and those of earlier boots."""
         with self._looking:
-            if self._directory is None:
-                self._escaped.pop(scope, None)
-                return
-            path = self._path(self._directory, scope)
-            try:
-                path.unlink(missing_ok=True)
-                path.with_suffix(".partial").unlink(missing_ok=True)
-                boot_id = self.host.read_boot_id()
-                for other in self._directory.glob(f"*{_ESCAPEES}"):
-                    try:
-                        found = _parse_escapees(other.read_text(encoding="utf-8"))[0]
-                    except ValueError:
-                        continue
-                    if found != boot_id:
-                        other.unlink(missing_ok=True)
-            except OSError as exc:
-                raise ProbeError(f"cannot drop the record {path.name}: {exc}") from exc
-            self._escaped.pop(scope, None)
-            self._saved.pop(scope, None)
+            for kind in (_ESCAPEES, _MEMBERS):
+                if self._directory is not None:
+                    self._drop(self._directory, scope, kind)
+                self._known.pop((scope, kind), None)
+                self._saved.pop((scope, kind), None)
+
+    def _drop(self, directory: Path, scope: str, kind: str) -> None:
+        path = self._path(directory, scope, kind)
+        try:
+            path.unlink(missing_ok=True)
+            path.with_suffix(".partial").unlink(missing_ok=True)
+            boot_id = self.host.read_boot_id()
+            for other in directory.glob(f"*.{kind}"):
+                try:
+                    found = _parse_processes(other.read_text(encoding="utf-8"), kind)[0]
+                except ValueError:
+                    continue
+                if found != boot_id:
+                    other.unlink(missing_ok=True)
+        except OSError as exc:
+            raise ProbeError(f"cannot drop the record {path.name}: {exc}") from exc
 
     @staticmethod
-    def _path(directory: Path, scope: str) -> Path:
+    def _path(directory: Path, scope: str, kind: str) -> Path:
         pgid, started = parse_group_scope(scope)
-        return directory / f"{pgid}-{started}{_ESCAPEES}"
+        return directory / f"{pgid}-{started}.{kind}"
 
-    def _load(self, scope: str) -> Escapees:
+    def _load(self, scope: str, kind: str) -> Escapees:
         if self._directory is None:
             return frozenset()
-        path = self._path(self._directory, scope)
+        path = self._path(self._directory, scope, kind)
         try:
-            boot_id, found = _parse_escapees(path.read_text(encoding="utf-8"))
+            boot_id, found = _parse_processes(path.read_text(encoding="utf-8"), kind)
         except FileNotFoundError:
             return frozenset()
         except (OSError, ValueError) as exc:
@@ -426,12 +434,12 @@ class ProcessGroupProbe:
             ) from exc
         return found if boot_id == self.host.read_boot_id() else frozenset()
 
-    def _record(self, scope: str, found: Escapees) -> None:
+    def _record(self, scope: str, kind: str, found: Escapees) -> None:
         """Keep ``found``; a failed store is an error and is tried again at the next look."""
-        self._escaped[scope] = found
-        if self._directory is None or self._saved.get(scope, frozenset()) == found:
+        self._known[scope, kind] = found
+        if self._directory is None or self._saved.get((scope, kind), frozenset()) == found:
             return
-        path = self._path(self._directory, scope)
+        path = self._path(self._directory, scope, kind)
         try:
             if not found:
                 path.unlink(missing_ok=True)
@@ -439,13 +447,13 @@ class ProcessGroupProbe:
                 self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
                 partial = path.with_suffix(".partial")
                 with partial.open("w", encoding="utf-8") as out:
-                    json.dump({"boot_id": self.host.read_boot_id(), "escapees": sorted(found)}, out)
+                    json.dump({"boot_id": self.host.read_boot_id(), kind: sorted(found)}, out)
                     out.flush()
                     os.fsync(out.fileno())
                 partial.replace(path)
         except OSError as exc:
             raise ProbeError(f"cannot store the record {path.name}: {exc}") from exc
-        self._saved[scope] = found
+        self._saved[scope, kind] = found
 
     def _every(self) -> tuple[dict[int, tuple[int, GroupMember]], list[list[str]]]:
         """Every process with its parent, and the rows that cannot be read."""
@@ -468,7 +476,8 @@ class ProcessGroupProbe:
             known = self._ours(scope)
             exists = self.group_exists(pgid)
             if not exists and not known:
-                self._record(scope, frozenset())
+                self._record(scope, _ESCAPEES, frozenset())
+                self._record(scope, _MEMBERS, frozenset())
                 self._gone(scope)
                 return ScopeProcesses((), ())
             processes, unread = self._every()
@@ -498,27 +507,41 @@ class ProcessGroupProbe:
             escaped = tuple(
                 processes[pid][1]
                 for pid in sorted(tracked - members)
-                if pid in processes and _trackable(processes[pid][1])
+                if pid in processes
+                and _trackable(processes[pid][1])
+                and (problem is None or processes[pid][1].pgid != pgid)
             )
             record = frozenset((row.pid, row.started or 0) for row in escaped)
             pids = {pid for pid, _ in known}
-            recorded = self.escapees(scope)
             unclear = any(_concerns(row, pgid, pids, tracked) for row in unread)
-            identified = frozenset((row.pid, row.started) for row in group)
-            if identified:
-                with self._lock:
-                    self._seen[scope] = self._seen.get(scope, frozenset()) | identified
-            self._record(scope, record | recorded if unclear else record)
+            identified = frozenset((row.pid, row.started or 0) for row in group)
             if unclear:
-                raise ProbeError(f"ps lists a process of {scope} that cannot be read")
+                problem = ProbeError(f"ps lists a process of {scope} that cannot be read")
+                record |= self.escapees(scope)
+            self._remember(scope, record, identified, settled=problem is None)
             if problem is not None:
                 raise problem
-            if group:
-                with self._lock:
-                    self._seen[scope] = identified
-            else:
+            if not group:
                 self._gone(scope)
             return ScopeProcesses(group, escaped)
+
+    def _remember(self, scope: str, escaped: Escapees, members: Escapees, *, settled: bool) -> None:
+        """Keep what a look found. If it has not ``settled``, nobody seen earlier is dropped,
+        nor if the escapees cannot be stored: whoever is in no record would be lost."""
+        with self._lock:
+            seen = self._seen.get(scope, frozenset())
+            if members:
+                self._seen[scope] = seen | members
+        earlier = self._recorded(scope, _MEMBERS)
+        try:
+            self._record(scope, _ESCAPEES, escaped)
+        except ProbeError:
+            self._record(scope, _MEMBERS, earlier | members)
+            raise
+        self._record(scope, _MEMBERS, members if settled else earlier | members)
+        if settled and members:
+            with self._lock:
+                self._seen[scope] = members
 
     def survivors(self, scope: str) -> tuple[GroupMember, ...]:
         """Live members of this group instance and its escapees; see :meth:`look`."""
@@ -679,16 +702,21 @@ class ProcessGroupProbe:
         """Every scope this probe watched or has a stored record of."""
         with self._lock:
             found = self._anchored | set(self._seen)
-        found |= {scope for scope, escaped in self._escaped.items() if escaped}
+        found |= {scope for (scope, _), known in self._known.items() if known}
         if self._directory is None:
             return found
         try:
-            names = [path.stem for path in self._directory.glob(f"*{_ESCAPEES}")]
+            names = {
+                path.stem
+                for kind in (_ESCAPEES, _MEMBERS)
+                for path in self._directory.glob(f"*.{kind}")
+            }
         except OSError as exc:
             raise ProbeError(f"cannot list the launch records: {exc}") from exc
-        return found | {
+        stored = {
             f"{SCOPE_ROOT}/{name}" for name in names if _SCOPE_RE.fullmatch(f"{SCOPE_ROOT}/{name}")
         }
+        return found | {scope for scope in stored - found if self._ours(scope)}
 
     def _workload_of(self, row: GroupMember) -> str | None:
         """The scope of the workload that ``row`` left or descends from, if it did."""

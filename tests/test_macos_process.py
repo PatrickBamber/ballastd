@@ -203,10 +203,12 @@ def test_stop_kills_members_that_ignore_sigterm(
     assert driver._children[process].returncode is None
     with pytest.raises(DriverError):
         driver.finalize(process)
-    assert records(tmp_path) == ["job.json"]
+    members = f"{process.pid}-{process.start_time_ticks}.members"
+    assert records(tmp_path) == [members, "job.json"]
     driver.stop(process, grace=0.2)
     assert not ProcessGroupProbe.group_exists(process.pid)
     driver.finalize(process)
+    assert records(tmp_path) == []
 
 
 def test_stop_reports_a_group_that_survives(
