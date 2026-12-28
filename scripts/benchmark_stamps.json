@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "entries": [
+    {"file": "README.md", "anchor": "Measurements on two machines", "figures": "64d7468de97d5922", "waiver": "commit not recorded at the time of the run; the section names machines and tools, not the commit"},
+    {"file": "docs/benchmarks/2026-12-24-qwen4-lean-recovered.md", "anchor": "file", "figures": "5a82711c660416d0", "waiver": "commit not recorded at the time of the run; recovered run with ballastd 0.5.3; the log records the commit as not recorded"},
+    {"file": "docs/benchmarks/README.md", "anchor": "2026-12-24-qwen4-lean-recovered.md", "figures": "e1706d7cebd3d999", "waiver": "commit not recorded at the time of the run; the row itself says 0.5.3, commit not recorded"},
+    {"file": "docs/benchmarks/2026-12-25-spikes-and-swap.md", "anchor": "file", "figures": "24ee4c15abe89c15", "commit": "39f804d", "evidence": "row of this report in docs/benchmarks/README.md"},
+    {"file": "docs/benchmarks/2026-12-25-ballastd-0.6.0-fixes.md", "anchor": "file", "figures": "ff2db1d2bd95cfb4", "waiver": "commit not recorded at the time of the run; only the version is recorded (after 0.6.0)"},
+    {"file": "docs/benchmarks/README.md", "anchor": "2026-12-25-ballastd-0.6.0-fixes.md", "figures": "bd75bbf95222faab", "waiver": "commit not recorded at the time of the run; the row records only 0.6.0 with the fixes"},
+    {"file": "docs/benchmarks/2026-12-25-adaptive-trial.md", "anchor": "file", "figures": "c4a12a6ebb5b6989", "waiver": "commit not recorded at the time of the run; only the branch is recorded (settings under Advanced)"},
+    {"file": "docs/benchmarks/README.md", "anchor": "2026-12-25-adaptive-trial.md", "figures": "8fc58dda51b16a13", "waiver": "commit not recorded at the time of the run; the row records only the version with settings under Advanced"},
+    {"file": "docs/benchmarks/2026-12-25-adaptive-trial-2.md", "anchor": "file", "figures": "29efec53e9299401", "waiver": "commit not recorded at the time of the run; the report records no commit of this simulated run"},
+    {"file": "docs/benchmarks/README.md", "anchor": "2026-12-25-adaptive-trial-2.md", "figures": "cc5e155d63b11595", "waiver": "commit not recorded at the time of the run; the row records only the version with settings under Advanced"},
+    {"file": "docs/benchmarks/METHODOLOGY.md", "anchor": "The Qwen4 comparison", "figures": "9c8ef41461bc9374", "waiver": "commit not recorded at the time of the run; restates the recovered 0.5.3 claim"},
+    {"file": "docs/decisions/0001-tray-stack.md", "anchor": "Measurements", "figures": "8801e1988d5436bc", "waiver": "commit not recorded at the time of the run; trial figures of the decision, taken on candidate tray programs; library versions are named"},
+    {"file": "docs/decisions/0001-tray-stack.md", "anchor": "Decision", "figures": "8216d00a325ef7bd", "waiver": "commit not recorded at the time of the run; restates the trial figures of the decision"},
+    {"file": "docs/decisions/0004-optimise.md", "anchor": "Settings of the automatic mode", "figures": "fd6932a54d441ad7", "waiver": "not a benchmark claim: ranges of settings"},
+    {"file": "docs/decisions/0004-optimise.md", "anchor": "Proposed for 0.5: does the declared memory fit?", "figures": "a0310ebd692c1fbb", "waiver": "not a benchmark claim: proposed thresholds, not a benchmark result"},
+    {"file": "docs/decisions/0011-coord-add-on.md", "anchor": "What a trial showed", "figures": "8b1b5c59ce2bce80", "waiver": "commit not recorded at the time of the run; trial figures of the decision"},
+    {"file": "docs/decisions/0011-coord-add-on.md", "anchor": "Platforms", "figures": "407302e52d14c678", "waiver": "commit not recorded at the time of the run; trial figures of the decision"},
+    {"file": "docs/decisions/0011-coord-add-on.md", "anchor": "Jobs that outlive the shell (December 2026)", "figures": "9375e2d6a22e8dd2", "waiver": "commit not recorded at the time of the run; observed shell waits over two days of use, not a run of ballastd"},
+    {"file": "docs/decisions/0012-adaptive-auto-optimise.md", "anchor": "Outcome", "figures": "25aebffe86df86fb", "waiver": "commit not recorded at the time of the run; summary of the simulated trial reports, which record no commit"},
+    {"file": "docs/decisions/0017-bcoord-scheduling-and-coordination.md", "anchor": "Alternatives considered", "figures": "71e8c9009cb3b266", "waiver": "commit not recorded at the time of the run; restates the trial figures of decision 0011"},
+    {"file": "docs/decisions/0022-macos-kernel-figures-in-process.md", "anchor": "Context", "figures": "4e42874bbdd69185", "waiver": "commit not recorded at the time of the run; timings of the decision, stated for 0.6.4 without a commit"},
+    {"file": "docs/decisions/0022-macos-kernel-figures-in-process.md", "anchor": "Decision", "figures": "ed7a0b6c0116761d", "waiver": "commit not recorded at the time of the run; test figures of the decision, a property of macOS"},
+    {"file": "docs/REFERENCE.md", "anchor": "Reservations and headroom", "figures": "6b52860482cec599", "waiver": "not a benchmark claim: worked example of the accounting, not a measurement"},
+    {"file": "docs/how-to/integrate-any-agent-or-mcp-client.md", "anchor": "Over MCP", "figures": "c5fa42bcc7875e33", "waiver": "not a benchmark claim: time limits of the MCP server, not a measurement"}
+  ]
+}
