@@ -246,9 +246,8 @@ def create_env_file(path: Path) -> bool:
     ``False`` if there is something at ``path`` already, which stays as it is.
     """
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
-        fd = hostos.open_private(path, flags, "--create-tokens")
+        fd = hostos.create_private(path, "--create-tokens")
     except FileExistsError:
         return False
     lines = [f"{name}={secrets.token_hex(32)}\n" for name in sorted(TOKEN_ENV_DEFAULTS)]

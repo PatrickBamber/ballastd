@@ -385,7 +385,7 @@ export function machinesSection(links, access) {
         allowed.map(dashboardRow),
       ),
     own &&
-      h("div", { class: "own-key", "data-key": "own" }, keyView(own, "Key of this machine")),
+      h("div", { class: "own-key", "data-key": "own" }, keyView(own, "Machine fingerprint (public)")),
     CHOICES(links.introducible?.length ?? 0),
   ].filter(Boolean);
 }

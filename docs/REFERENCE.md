@@ -758,11 +758,16 @@ its tab is visible.
 - **Tokens.** Without tokens the page works at once. With them it asks for one and keeps it in
   `sessionStorage`, so it is forgotten when you close the tab or press **Clear Token**. A read
   token shows everything, with controls off. Click **Read only** or use **Settings > Unlock
-  full control** and paste one token from `BALLASTD_MUTATE_TOKEN`.
+  full control**: open the dashboard from the tray, or paste a control token there.
 - **Signing in from the tray.** "Open dashboard" opens the page with a one-time sign-in ID.
   The page shows a six-digit number and the tray shows the same one. Confirm in the tray. The
   browser then has the tray's rights for up to 12 hours, or until the daemon restarts. The ID
   is not a secret; no token goes into the address. It needs a tray that has a token.
+- **Pairing a phone.** **Settings > Pair phone** shows a QR code for two minutes. Scan it: the phone shows a six-digit number
+  and the tray of the computer that runs ballastd asks for it. Choose **View only** or **Full control** first; a read-only page
+  can only give the first. The phone is signed in for up to 12 hours. It needs a daemon that listens on an address of your Tailscale or home
+  network (`host` in `[api]`, with tokens); one on loopback says so and shows no code. `POST /phone-pairing` with
+  `{"access": "read"}` makes a code, at most 20 a minute.
 - **Start workload** plans first and lists what would have to stop. Only those can be stopped
   (`approved_victims`): if others are needed by then, the daemon refuses and the page asks
   again. The lease is held by `web-ui`.

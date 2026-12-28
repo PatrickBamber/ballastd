@@ -13,6 +13,7 @@ import { liveView, recordLive } from "./live.js";
 import { accessName, fleetActions, machinesSection, proposalCard, trouble } from "./machines.js";
 import { fleetView } from "./map.js";
 import { pairing } from "./pairing.js";
+import { phonePairing } from "./phone.js";
 import { recorderPanel } from "./recorder.js";
 import { suggestions } from "./suggestions.js";
 import { signIn, takeSignIn } from "./signin.js";
@@ -42,6 +43,7 @@ const POLL_MS = 3000;
 const STARTING_POLL_MS = 1000;
 const RECORDER_POLL_MS = 30000;
 const READ_TIMEOUT_MS = 10000;
+const SIGNED_MS = 1500;
 const GIB = 2 ** 30;
 
 const phone = matchMedia("(max-width: 40rem)");
@@ -56,6 +58,7 @@ const state = {
   inbound: [],
   links: null,
   signing: null,
+  phone: false,
   snapshots: new Map(),
   issued: 0,
   activityIssued: 0,
@@ -126,7 +129,8 @@ const CONTROL_HELP =
   "To unlock full control, click the ballastd tray icon on the computer that runs this ballastd, " +
   "choose Open dashboard, and confirm the 6-digit number shown there.";
 const TOKEN_HELP =
-  "Paste one token from BALLASTD_MUTATE_TOKEN, without the variable name or commas, from the daemon’s environment.";
+  "Paste one control token that you were given, without its name or any comma, or sign in from the tray.";
+const PAIR_AGAIN = "On your computer, open Settings and choose Pair phone for a new code.";
 const READ_ONLY = `Your token is read-only. ${CONTROL_HELP}`;
 
 const linked = () => state.environments.length > 1;
@@ -581,6 +585,7 @@ function render() {
   $("clear-token").hidden = sessionStorage.getItem(TOKEN_KEY) == null;
   $("access-level").hidden = !data;
   $("unlock-form").hidden = !readOnly();
+  $("phone-open").disabled = state.locked;
   $("machine").textContent = all ? "All machines" : linked() ? machine() : "";
   if (!data) {
     $("version").textContent = "";
@@ -1028,7 +1033,7 @@ const whichDaemon = () =>
     ? `${location.host} always means the computer you are using now. So this is the ballastd of this computer, and it has its own token, different from your other machines.`
     : `This is the ballastd at ${location.host}. It has its own token, different from your other machines.`;
 
-function endSession({ locked, message = "", selected = null }) {
+function endSession({ locked, message = "", selected = null, phone = false }) {
   state.selected = selected;
   fleet.reset();
   if (selected == null) {
@@ -1041,7 +1046,9 @@ function endSession({ locked, message = "", selected = null }) {
     state.links = null;
   }
   state.signing = null;
+  state.phone = phone;
   pair.close();
+  handset.close();
   tour.close();
   if ($("placement").open) $("placement").close();
   $("choices").replaceChildren();
@@ -1059,6 +1066,8 @@ function endSession({ locked, message = "", selected = null }) {
   $("token").value = "";
   $("login-error").textContent = message;
   $("login-where").textContent = whichDaemon();
+  $("login-where").hidden = phone;
+  $("login-way").hidden = phone;
   if ($("confirm").open) $("confirm").close();
   if ($("about").open) $("about").close();
   state.detail = null;
@@ -1067,17 +1076,27 @@ function endSession({ locked, message = "", selected = null }) {
   $("detail-notices").replaceChildren();
   $("about-notices").replaceChildren();
   render();
-  if (locked) $("token").focus();
+  if (locked) focusLogin();
 }
 
+function focusLogin() {
+  if (state.phone) $("login-title").focus();
+  else $($("login-advanced").open ? "token" : "login-summary").focus();
+}
+
+const ENDED = "Your sign-in has ended: it lasts 12 hours, or until ballastd restarts.";
+
 function rejectToken() {
-  const message =
-    sessionStorage.getItem(SIGNED_IN_KEY) != null
-      ? "Your sign-in has ended: it lasts 12 hours, or until ballastd restarts. Open the dashboard from the tray again."
+  const signed = sessionStorage.getItem(SIGNED_IN_KEY);
+  const phone = signed === "phone";
+  const message = phone
+    ? `${ENDED} ${PAIR_AGAIN}`
+    : signed != null
+      ? `${ENDED} Open the dashboard from the tray again.`
       : sessionStorage.getItem(TOKEN_KEY) != null
         ? "This ballastd did not accept the token. Each machine has its own."
         : "";
-  endSession({ locked: true, message });
+  endSession({ locked: true, message, phone });
 }
 
 async function refreshActivity(api) {
@@ -1726,7 +1745,18 @@ const tour = introduction(() => ({
 }));
 $("tour-open").addEventListener("click", tour.open);
 
-const DIALOGS = ["tour", "pairing", "about", "detail", "confirm", "placement", "sheet"];
+const handset = phonePairing({
+  begin: () => {
+    const api = openSession();
+    return (method, path, body) => api(method, path, body, { environment: "local" });
+  },
+  canControl: mayLink,
+});
+$("phone-open").addEventListener("click", () => {
+  if (!state.locked) handset.open();
+});
+
+const DIALOGS = ["tour", "pairing", "phone", "about", "detail", "confirm", "placement", "sheet"];
 const welcome = () => {
   if (!DIALOGS.some((id) => $(id).open)) tour.offer();
 };
@@ -1938,11 +1968,19 @@ for (const name of ["about", "detail"]) {
     if (event.target === $(name)) $(name).close();
   });
 }
-$("unlock-help").textContent = `${CONTROL_HELP} Or paste a control token here.`;
+$("unlock-help").textContent = CONTROL_HELP;
 $("access-level").addEventListener("click", () => {
   openSettings();
-  if (readOnly()) $("control-token").focus();
+  if (readOnly()) $($("unlock-advanced").open ? "control-token" : "unlock-summary").focus();
 });
+for (const [area, input] of [
+  ["login-advanced", "token"],
+  ["unlock-advanced", "control-token"],
+]) {
+  $(area).addEventListener("toggle", () => {
+    if ($(area).open) $(input).focus();
+  });
+}
 $("metrics-help").addEventListener("click", () => {
   $("confirm").close();
   openSettings();
@@ -2206,10 +2244,26 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && $("auto-refresh").checked && !state.locked) refresh();
 });
 
-async function startSigningIn(id) {
-  endSession({ locked: true });
+function signingView(phone, done) {
+  $("signing-wait").hidden = done;
+  $("signing-done").hidden = !done;
+  $("signing-tray").hidden = phone;
+  $("signing-phone").hidden = !phone;
+  $("signing-cancel").textContent = phone ? "Cancel" : "Use a token instead";
+}
+
+const sentence = (text) =>
+  `${text.charAt(0).toUpperCase()}${text.slice(1)}${/[.?!]$/.test(text) ? "" : "."}`;
+function phoneError({ status, message }) {
+  if (status === 409) return `This code has expired or was used already. ${PAIR_AGAIN}`;
+  return status === 429 ? sentence(message) : `${sentence(message)} ${PAIR_AGAIN}`;
+}
+
+async function startSigningIn({ id, phone }) {
+  endSession({ locked: true, phone });
   const { session } = state;
   state.signing = "";
+  signingView(phone, false);
   render();
   try {
     const token = await signIn(
@@ -2219,16 +2273,27 @@ async function startSigningIn(id) {
       () => session === state.session,
     );
     if (session !== state.session) return;
+    if (phone) {
+      signingView(phone, true);
+      await new Promise((resolve) => setTimeout(resolve, SIGNED_MS));
+      if (session !== state.session) return;
+    }
     endSession({ locked: false });
     sessionStorage.setItem(TOKEN_KEY, token);
-    sessionStorage.setItem(SIGNED_IN_KEY, "1");
+    sessionStorage.setItem(SIGNED_IN_KEY, phone ? "phone" : "1");
     refresh();
   } catch (error) {
-    if (session === state.session) endSession({ locked: true, message: error.message });
+    if (session !== state.session) return;
+    const message = phone ? phoneError(error) : error.message;
+    endSession({ locked: true, message, phone });
   }
 }
 
-$("signing-cancel").addEventListener("click", () => endSession({ locked: true }));
+$("signing-cancel").addEventListener("click", () => {
+  const { phone } = state;
+  if (!phone) $("login-advanced").open = true;
+  endSession({ locked: true, message: phone ? PAIR_AGAIN : "", phone });
+});
 
 const requested = takeSignIn();
 if (requested) startSigningIn(requested);

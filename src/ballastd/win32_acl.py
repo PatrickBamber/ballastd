@@ -10,6 +10,7 @@ does not fully understand counts as access for others.
 from __future__ import annotations
 
 import ctypes
+import errno
 import re
 from collections.abc import Callable
 from typing import Any, Final
@@ -28,7 +29,12 @@ _TOKEN_USER: Final = 1
 _SE_FILE_OBJECT: Final = 1
 _OWNER_AND_DACL: Final = 0x1 | 0x4
 _SDDL_REVISION_1: Final = 1
+_GENERIC_WRITE: Final = 0x40000000
+_READ_ATTRIBUTES: Final = 0x80
+_CREATE_NEW: Final = 1
+_NORMAL_NOT_THROUGH_A_LINK: Final = 0x80 | 0x00200000
 
+_EXISTS: Final = frozenset({80, 183})
 _ALWAYS_TRUSTED: Final = frozenset({"SY", "BA", "S-1-5-18", "S-1-5-32-544"})
 _SID: Final = r"(?:S-1-[0-9A-Fa-fxX-]+|[A-Z]{2})"
 _DESCRIPTOR: Final = re.compile(rf"O:({_SID})D:(?:P|AR|AI)*((?:\([^()]*\))+)")
@@ -56,6 +62,10 @@ def problem(sddl: str, user: str) -> str | None:
         if entry[1] == "A" and entry[2] not in trusted | {"OW", "S-1-3-4"}:
             return f"is accessible to {entry[2]}"
     return None
+
+
+class _SecurityAttributes(ctypes.Structure):
+    _fields_ = (("length", _DWORD), ("descriptor", _PVOID), ("inherit", _BOOL))
 
 
 class FileAccess:
@@ -144,6 +154,46 @@ class FileAccess:
         finally:
             self._kernel32.LocalFree(descriptor)
         return self._take_text(text)
+
+    def create(self, path: str) -> int:
+        """The handle of a new file that is private from its first moment, for writing.
+
+        Rights of the folder do not pass on to it. ``FileExistsError`` if anything is at
+        ``path``, a broken link too.
+        """
+        convert = self._advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+        convert.restype = _BOOL
+        convert.argtypes = (ctypes.c_wchar_p, _DWORD, _PVOID, _PVOID)
+        create = self._kernel32.CreateFileW
+        create.restype = _HANDLE
+        create.argtypes = (ctypes.c_wchar_p, _DWORD, _DWORD, _PVOID, _DWORD, _DWORD, _HANDLE)
+        user = self.user()
+        sddl = f"O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)"
+        descriptor = ctypes.c_void_p()
+        self._check(
+            convert(sddl, _SDDL_REVISION_1, ctypes.byref(descriptor), None),
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+        )
+        try:
+            size = ctypes.sizeof(_SecurityAttributes)
+            attributes = _SecurityAttributes(size, descriptor, 0)
+            handle = create(
+                path,
+                _GENERIC_WRITE | _READ_ATTRIBUTES,
+                0,
+                ctypes.byref(attributes),
+                _CREATE_NEW,
+                _NORMAL_NOT_THROUGH_A_LINK,
+                None,
+            )
+            code = self._error()
+        finally:
+            self._kernel32.LocalFree(descriptor)
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            if code in _EXISTS:
+                raise FileExistsError(errno.EEXIST, "is there already", path)
+            raise Win32Error("CreateFileW", code)
+        return int(handle)
 
     def problem(self, target: int | str) -> str | None:
         return problem(self.sddl(target), self.user())

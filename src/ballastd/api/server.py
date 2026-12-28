@@ -67,6 +67,7 @@ from ballastd.api.environments import Environments
 from ballastd.api.fleet import register_fleet
 from ballastd.api.guardviews import register_guard_views
 from ballastd.api.machines import register_machines
+from ballastd.api.phone import PhoneUnreachable, register_phone_pairing
 from ballastd.api.placement import register_placement
 from ballastd.api.queueview import register_fleet_queue
 from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings, build_components
@@ -93,7 +94,14 @@ from ballastd.api.schemas import (
     TunePlanRequest,
 )
 from ballastd.api.service import BallastService
-from ballastd.api.signin import OPEN_SIGN_IN_PATHS, SignInRefused, SignIns, register_sign_in
+from ballastd.api.signin import (
+    OPEN_SIGN_IN_PATHS,
+    SignInForbidden,
+    SignInRefused,
+    SignIns,
+    TooManyAttempts,
+    register_sign_in,
+)
 from ballastd.api.webui import UI_PATHS, install_ui
 from ballastd.autosettings import AutoSettingsChange
 from ballastd.config import DaemonConfig, DriverKind
@@ -222,6 +230,9 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (DriverError, 502),
     (ConfigError, 400),
     (SignInRefused, 409),
+    (SignInForbidden, 403),
+    (TooManyAttempts, 429),
+    (PhoneUnreachable, 409),
     (LeaseError, 409),
     (ReservationError, 409),
     (LedgerError, 409),
@@ -756,6 +767,9 @@ def create_app(
         guarded=auth.enabled,
     )
     register_sign_in(app, auth, signins)
+    register_phone_pairing(
+        app, auth, signins, host=settings.host if settings.tcp else None, port=settings.port
+    )
     register_guard_views(
         app,
         driver=settings.driver,
