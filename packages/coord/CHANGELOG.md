@@ -34,6 +34,17 @@ First version, 0.1.0, not released yet.
 - Windows: a `batch` job runs below normal priority, and `--mem` also respects the commit limit. `--cpus` is not possible there.
 - `queue.policy` says who goes first when several jobs of a class wait for memory, with `queue.ageing_s` and `queue.backfill`. `auto`, the default, is what
   ballastd says; without one it is `first_fit`, no order. `--priority` and `--estimate` are for the policies `priority` and `shortest`.
+- Jobs have a tier and can wait for each other: `--tier critical|high|normal|background`, `--depends-on ID`, `--blocks ID` and
+  `--allow-failed-dependencies` of `run` and `submit`, and the same fields of `submit_job` over MCP. A job never starts before its
+  dependencies succeeded. If one did not, it ends with exit code 76 and nothing is started; a submitted one is then
+  `dependency_failed`. Unknown IDs, more than 32 of them and circles are refused.
+- As soon as a job uses one of these, waiting jobs and benchmarks go by the critical path: the tier, then the longest chain of jobs that wait
+  for each other. A job that waited for longer than `queue.ageing_s` rises by `queue.ageing_boost` (100) points for each second.
+  `queue.critical_path = false` turns the order off, and `queue.default_tier` (`normal`) is the tier of a job without one. Without
+  tiers and dependencies nothing changes, and `--priority` means what it did.
+- `bcoord queue [--json]` shows what runs, what is next, what waits for another job, and the critical path. `bcoord status --json`
+  has the same as `schedule`. The queue is in the order in which jobs start, so benchmarks are by arrival unless the critical path is in force.
+- `ended.json` and `links.json` in the state directory hold how the last 512 jobs of `bcoord run` ended, and which jobs block others.
 - With a ballastd that enforces the commit limit, `--mem` waits until the job fits under it too.
 - A submitted job that was recorded as `lost` before its supervisor was ready is never started, and stays `lost`. So a
   submission that is repeated with the same `--key` runs the command once.
