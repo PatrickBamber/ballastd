@@ -94,6 +94,11 @@ and opens no port. The wrapper counts other wrappers through private slot files.
   up again, and what got the ID in between gets its priority back. Two things cannot be undone:
   a niceness, which an ordinary user cannot lower again, and a priority given back to a later
   process that was itself low and got the ID in the moment of the call.
+- A Linux thread inherits its priority from the one that starts it, so a lowered one can start
+  another while the process is restored. Its threads are listed again until none is found lowered.
+  If that does not come about in 32 passes, the record stays and a problem is reported. A thread
+  that started after the process was lowered gets what the main one had: Linux does not tell
+  which one started it. If the main one was itself at the lowest priority, it stays there.
 - The main thread of a Linux process can end before the others, and the process then looks like a
   zombie. It counts as alive while any thread of it lives. If that cannot be told, its record
   stays and a problem is reported.

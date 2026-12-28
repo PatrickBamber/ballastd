@@ -50,6 +50,8 @@ _IOPRIO_SYSCALLS: Final = {"x86_64": (251, 252), "amd64": (251, 252), "aarch64":
 _SCHED_OTHER: Final = 0
 _SCHED_BATCH: Final = 3
 _PRIO_PROCESS: Final = 0
+_PASSES: Final = 32
+"""How often the threads of a process are listed to restore them all before giving up."""
 _CLASS_ORDER: Final = (IDLE_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, 0x20, 0x8000, 0x80, 0x100)
 
 
@@ -218,6 +220,24 @@ class LinuxControl:
         entries = (self._root / str(key.pid) / "task").iterdir()
         return sorted((int(entry.name) for entry in entries), key=lambda tid: (tid != key.pid, tid))
 
+    def _listed(self, key: ProcessKey) -> tuple[list[int], bool]:
+        """The threads, and whether that is all there were at some moment since the call.
+
+        Linux can leave one out if another ends while it lists them. So a list is whole only
+        if all that is on it is still there after that."""
+        try:
+            first = self._threads(key)
+            again = self._threads(key)
+        except FileNotFoundError:
+            self._prove(key)
+            raise
+        return again, bool(first) and set(first) <= set(again)
+
+    def _born(self, key: ProcessKey, tid: int) -> int | None:
+        """When a thread began, which tells it from a later one of the process with its ID."""
+        found = linux_stat(self._root / str(key.pid) / "task", tid)
+        return None if found is None else found.started
+
     def _has(self, key: ProcessKey, tid: int) -> bool:
         """Whether ``tid`` is a thread of the process, also of one whose main thread ended."""
         try:
@@ -332,42 +352,95 @@ class LinuxControl:
                     previous.update(_pack(name, key.pid, before))
         return previous
 
-    def _restore(self, key: ProcessKey, tid: int, step: _Attribute, value: int) -> None:
-        """Not looked up again after that: a later process with the priority of ``value`` may
+    def _restore(self, key: ProcessKey, tid: int, step: _Attribute, value: int) -> bool:
+        """Whether it was lowered and no longer is.
+
+        Not looked up again after that: a later process with the priority of ``value`` may
         well have had it from the start, and would be lowered."""
         name, get, _, _ = step
         now = self._read(key, tid, get)
-        if now is None:
-            return
+        if now is None or now == value:
+            return False
         if name == "nice":
             if now > value:
                 with suppress(PermissionError):
-                    self._put(key, tid, step, now, value)
+                    return self._put(key, tid, step, now, value)
         elif now == _SCHED_BATCH if name == "sched" else now >> 13 == _IOPRIO_IDLE >> 13:
-            self._put(key, tid, step, now, value)
+            return self._put(key, tid, step, now, value)
+        return False
+
+    def _restore_thread(
+        self,
+        key: ProcessKey,
+        tid: int,
+        previous: Mapping[str, int],
+        failed: list[OSError | ProbeError],
+    ) -> bool:
+        """Whether it had its own priority already, so that no thread it started since can be
+        lowered. One that ended meanwhile may have started such a one.
+
+        A thread without a figure of its own gets that of the main one. But only
+        ``SCHED_OTHER`` is ever lowered to ``SCHED_BATCH``: if the main one had neither, a
+        thread with the latter inherited it from one that we lowered."""
+        own = True
+        for step in self._attributes(nice=True):
+            name = step[0]
+            old = previous.get(f"{name}:{tid}")
+            if old is None:
+                old = previous.get(name)
+                if old is None:
+                    continue
+                if name == "sched" and tid != key.pid and old != _SCHED_BATCH:
+                    old = _SCHED_OTHER
+            try:
+                if self._restore(key, tid, step, old):
+                    own = False
+            except (OSError, ProbeError) as exc:
+                failed.append(exc)
+        return self._has(key, tid) and own
 
     def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
         """What we lowered and is still so. An ordinary user cannot lower a niceness again.
+
+        A thread inherits the priority of the one that starts it, so one that is still lowered
+        can start another behind the list of them. They are listed again until a whole list
+        has only threads with their own priority: what those start has it too. Raises
+        :class:`ControlError` if that does not come about.
+
+        New ones come first, as they may end soon. Each thread is restored once, as it may
+        lower itself after that; one that ended since then needs no other look. Only the main
+        one is looked at every time: one that replaces the program takes its ID and start time.
 
         One that fails does not keep the others low; it is told at the end."""
         if not previous:
             return
         self._prove(key)
-        steps = self._attributes(nice=True)
         with _changing(key):
-            threads = self._threads(key)
-            self._prove(key)
             failed: list[OSError | ProbeError] = []
-            for tid in threads:
-                for step in steps:
-                    name = step[0]
-                    old = previous.get(f"{name}:{tid}", previous.get(name))
-                    if old is None:
-                        continue
+            seen: set[tuple[int, int | None]] = set()
+            for _ in range(_PASSES):
+                threads, done = self._listed(key)
+                self._prove(key)
+                known = {tid for tid, _ in seen}
+                for tid in sorted(threads, key=lambda tid: tid in known):
                     try:
-                        self._restore(key, tid, step, old)
+                        born = self._born(key, tid)
+                        ended = born is None and tid in known
+                        if tid != key.pid and (ended or (tid, born) in seen):
+                            continue
+                        seen.add((tid, born))
+                        if not self._restore_thread(key, tid, previous, failed):
+                            done = False
                     except (OSError, ProbeError) as exc:
                         failed.append(exc)
+                if done:
+                    break
+            else:
+                if not failed:
+                    raise ControlError(
+                        f"process {key.pid} starts and ends threads too fast to tell whether "
+                        "all have their priority back"
+                    )
             if failed:
                 raise failed[0]
 

@@ -592,6 +592,223 @@ def test_linux_restore_tries_every_thread_and_then_tells(tmp_path: Path) -> None
     assert guard.peek(ProcessKey(10, 500), nice=False) != {}
 
 
+class StartingCalls(FakeLinuxCalls):
+    """Right after the call ``at`` that thread starts another, which inherits what it has.
+
+    With ``ends`` it ends after that; with ``endless`` each new one does the same."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__()
+        self.root = root
+        self.at: tuple[str, int] | None = None
+        self.ends = False
+        self.endless = False
+        self.last = 20
+
+    def start(self, creator: int) -> None:
+        self.last += 1
+        (self.root / f"10/task/{self.last}").mkdir()
+        for values in (self.io, self.sched, self.nice):
+            values[self.last] = values.get(creator, 0)
+        if self.ends:
+            (self.root / f"10/task/{creator}").rmdir()
+
+    def _called(self, name: str, tid: int) -> None:
+        if self.at == (name, tid):
+            self.at = None
+            self.start(tid)
+            if self.endless:
+                self.at = name, self.last
+
+    def ioprio_get(self, tid: int) -> int:
+        value = super().ioprio_get(tid)
+        self._called("ioprio_get", tid)
+        return value
+
+    def ioprio_set(self, tid: int, value: int) -> None:
+        super().ioprio_set(tid, value)
+        self._called("ioprio_set", tid)
+
+    def set_scheduler(self, tid: int, policy: int) -> None:
+        super().set_scheduler(tid, policy)
+        self._called("set_scheduler", tid)
+
+    def of(self, tid: int) -> tuple[int, int]:
+        return self.io.get(tid, 0), self.sched.get(tid, 0)
+
+
+def lowered_process(root: Path) -> tuple[StartingCalls, control.LinuxControl, holds.Hold]:
+    linux_process(root, 10, threads=(15, 16))
+    calls = StartingCalls(root)
+    guard = control.LinuxControl(root, calls=calls)
+    key = ProcessKey(10, 500)
+    return calls, guard, holds.Hold(key, BOOT, False, True, guard.lower(key, nice=False))
+
+
+@pytest.mark.parametrize("ends", [False, True])
+@pytest.mark.parametrize("name", ["ioprio_get", "ioprio_set"])
+@pytest.mark.parametrize("creator", [15, 16])
+def test_linux_a_thread_started_while_its_process_is_restored_is_restored_too(
+    tmp_path: Path, creator: int, name: str, ends: bool
+) -> None:
+    calls, guard, hold = lowered_process(tmp_path)
+    calls.at, calls.ends = (name, creator), ends
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert calls.last == 21
+    assert calls.of(21) == (0, 0)
+    assert calls.of(10) == calls.of(31 - creator) == (0, 0)
+
+
+@pytest.mark.parametrize("name", ["ioprio_set", "set_scheduler"])
+@pytest.mark.parametrize("creator", [10, 15])
+def test_linux_a_thread_started_while_its_process_is_lowered_is_restored_later(
+    tmp_path: Path, creator: int, name: str
+) -> None:
+    linux_process(tmp_path, 10, threads=(15, 16))
+    calls = StartingCalls(tmp_path)
+    calls.at = name, creator
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    key = ProcessKey(10, 500)
+    previous = guard.lower(key, nice=False)
+    assert calls.last == 21
+    assert calls.of(21) != (0, 0)
+    assert holds.release([holds.Hold(key, BOOT, False, True, previous)], guard, BOOT) == ((), ())
+    assert all(calls.of(tid) == (0, 0) for tid in (10, 15, 16, 21))
+
+
+def test_linux_a_record_stays_while_lowered_threads_keep_starting_others(tmp_path: Path) -> None:
+    calls, guard, hold = lowered_process(tmp_path)
+    calls.at, calls.ends, calls.endless = ("ioprio_get", 15), True, True
+    left, problems = holds.release([hold], guard, BOOT)
+    assert left == (hold,)
+    assert len(problems) == 1
+    assert "threads" in problems[0]
+    calls.at = None
+    assert holds.release(left, guard, BOOT) == ((), ())
+    assert calls.of(10) == calls.of(16) == calls.of(calls.last) == (0, 0)
+
+
+def test_linux_threads_that_end_after_they_were_restored_do_not_keep_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In each pass another starts, and each one ends before it is looked at a second time."""
+    calls, guard, hold = lowered_process(tmp_path)
+    for tid in (10, 15, 16):
+        put(tmp_path, f"10/task/{tid}/stat", (tmp_path / "10/stat").read_text())
+    born, looks = guard._born, dict.fromkeys((10, 15, 16), 0)
+
+    def looked(key: ProcessKey, tid: int) -> int | None:
+        task = tmp_path / "10/task"
+        looks[tid] = looks.get(tid, 0) + 1
+        if tid == 10:
+            put(task, f"{100 + looks[tid]}/stat", (tmp_path / "10/stat").read_text())
+        elif looks[tid] == 2:
+            (task / f"{tid}/stat").unlink()
+            (task / f"{tid}").rmdir()
+        return born(key, tid)
+
+    monkeypatch.setattr(guard, "_born", looked)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert looks[15] == looks[16] == 2
+    assert all(calls.of(tid) == (0, 0) for tid in (10, 15, 16))
+
+
+def test_linux_a_thread_missing_from_a_list_is_restored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Linux leaves 16 out because 15 ends while it is listed."""
+    calls, guard, hold = lowered_process(tmp_path)
+    whole = guard._threads
+    lists = [[10, 15], [10]]
+    (tmp_path / "10/task/15").rmdir()
+    monkeypatch.setattr(guard, "_threads", lambda key: lists.pop(0) if lists else whole(key))
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert calls.of(10) == calls.of(16) == (0, 0)
+
+
+def test_linux_a_thread_that_lowers_itself_after_it_was_restored_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls, guard, hold = lowered_process(tmp_path)
+    whole, lists = guard._threads, 0
+
+    def listed(key: ProcessKey) -> list[int]:
+        nonlocal lists
+        lists += 1
+        if lists == 3:
+            assert calls.of(15) == (0, 0)
+            calls.sched[15] = 3
+        return whole(key)
+
+    monkeypatch.setattr(guard, "_threads", listed)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert lists > 3
+    assert calls.of(15) == (0, 3)
+    assert calls.of(10) == calls.of(16) == (0, 0)
+
+
+def test_linux_a_lowered_thread_that_becomes_the_main_one_is_restored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It replaced the program: all others end, and it takes the ID of the process."""
+    calls, guard, hold = lowered_process(tmp_path)
+    read = guard._read
+
+    def replaced(key: ProcessKey, tid: int, get: Callable[[int], int | None]) -> int | None:
+        if tid == 15 and (tmp_path / "10/task/15").exists():
+            assert calls.of(10) == (0, 0)
+            calls.io[10], calls.sched[10] = calls.of(15)
+            for other in (15, 16):
+                (tmp_path / f"10/task/{other}").rmdir()
+        return read(key, tid, get)
+
+    monkeypatch.setattr(guard, "_read", replaced)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert calls.of(10) == (0, 0)
+
+
+@pytest.mark.parametrize("started", [None, 501])
+def test_linux_a_process_that_ends_while_it_is_restored_is_forgotten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: int | None
+) -> None:
+    """With ``started`` a later process gets its PID, and is not touched."""
+    calls, guard, hold = lowered_process(tmp_path)
+    whole, lists = guard._threads, 0
+
+    def listed(key: ProcessKey) -> list[int]:
+        nonlocal lists
+        lists += 1
+        if lists == 3:
+            (tmp_path / "10").rename(tmp_path / "ended")
+            if started is not None:
+                linux_process(tmp_path, 10, started=started, threads=(17,))
+                calls.io[10] = calls.io[17] = 3 << 13
+        return whole(key)
+
+    monkeypatch.setattr(guard, "_threads", listed)
+    assert holds.release([hold], guard, BOOT) == ((), ())
+    assert lists >= 3
+    if started is not None:
+        assert calls.io[10] == calls.io[17] == 3 << 13
+
+
+@pytest.mark.parametrize("policy", [1, 5])
+def test_linux_a_new_thread_does_not_get_a_policy_that_nobody_lowered(
+    tmp_path: Path, policy: int
+) -> None:
+    """The main thread is real-time or idle; a worker that was lowered starts another."""
+    linux_process(tmp_path, 10, threads=(15,))
+    calls = StartingCalls(tmp_path)
+    calls.sched = {10: policy}
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    key = ProcessKey(10, 500)
+    previous = guard.lower(key, nice=False)
+    calls.start(15)
+    assert calls.of(21) == (3 << 13, 3)
+    assert holds.release([holds.Hold(key, BOOT, False, True, previous)], guard, BOOT) == ((), ())
+    assert calls.sched == {10: policy, 15: 0, 21: 0}
+
+
 def lstart(second: int) -> str:
     return time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(second))
 
@@ -1527,3 +1744,66 @@ def test_real_linux_a_lowered_worker_is_restored_after_the_main_thread_ended(
     guard.terminate(key)
     leaving.launcher.wait(10)
     assert processes.started(pid) is None
+
+
+STARTS_THREAD = """
+import sys, threading, time
+def work():
+    with open(sys.argv[1], "ab", buffering=0) as out:
+        for _ in range(3000):
+            out.write(b".")
+            time.sleep(0.02)
+sys.stdin.readline()
+threading.Thread(target=work, daemon=True).start()
+sys.stdin.readline()
+"""
+
+
+@pytest.mark.linux
+@pytest.mark.skipif(sys.platform != "linux", reason="needs pidfd and /proc")
+def test_real_linux_a_thread_started_during_the_restoration_is_restored_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It starts right after the threads were listed for the first time."""
+    guard, calls = control.LinuxControl(), control.LinuxCalls()
+    path = tmp_path / "ticks"
+    with subprocess.Popen(
+        [sys.executable, "-c", STARTS_THREAD, str(path)], stdin=subprocess.PIPE, text=True
+    ) as started:
+        try:
+            began = processes.started(started.pid)
+            assert began is not None
+            key = ProcessKey(started.pid, began)
+
+            def state(tid: int) -> tuple[int, int | None]:
+                return calls.get_scheduler(tid), calls.ioprio_get(tid)
+
+            before = state(key.pid)
+            previous = guard.lower(key, nice=False)
+            lowered = state(key.pid)
+            assert lowered != before
+            whole = guard._threads
+            inherited: list[tuple[int, int | None]] = []
+
+            def listed(key: ProcessKey) -> list[int]:
+                threads = whole(key)
+                if not inherited:
+                    assert started.stdin is not None
+                    started.stdin.write("\n")
+                    started.stdin.flush()
+                    deadline = time.monotonic() + 10
+                    while not path.exists():
+                        assert time.monotonic() < deadline
+                        time.sleep(0.02)
+                    inherited.extend(state(tid) for tid in whole(key) if tid != key.pid)
+                return threads
+
+            monkeypatch.setattr(guard, "_threads", listed)
+            hold = holds.Hold(key, BOOT, False, True, previous)
+            assert holds.release([hold], guard, BOOT) == ((), ())
+            assert inherited == [lowered]
+            tids = whole(key)
+            assert len(tids) == 2
+            assert [state(tid) for tid in tids] == [before, before]
+        finally:
+            started.kill()
