@@ -1,0 +1,416 @@
+"""A process that leaves its workload's process group still belongs to the workload.
+
+The host is a table of made-up processes behind ``ps``, ``kill`` and ``killpg``, so these
+run on every system. ``tests/test_macos_process.py`` has the same with real processes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import os
+import signal
+import subprocess
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ballastd import hostos
+from ballastd.api.runtime import Components, ServerSettings, macos_components
+from ballastd.api.server import create_app
+from ballastd.config import DaemonConfig, DriverKind
+from ballastd.drivers import DispatchDriver
+from ballastd.drivers.macos_process import MacosProcessDriver
+from ballastd.errors import DriverError, ProbeError
+from ballastd.lease import ProcessIdentity
+from ballastd.orchestrator import OrchestratorConfig, ProbeSweepSource
+from ballastd.orchestrator.attribution import AttributedHold, HostAttributor
+from ballastd.probes import ProcessGroupProbe
+from ballastd.probes.process_group import group_scope, parse_lstart
+from ballastd.probes.protocol import ScopeState
+from ballastd.reservation import PidTarget
+from ballastd.topology import Topology
+from ballastd.workload import LaunchSpec
+from tests.asgi import AsgiClient, running
+from tests.fake_mac import GIB, MAC_BOOT, FakeMac, calm_mac, done
+
+T0 = "Tue Dec 22 09:05:01 2026"
+LATER = "Tue Dec 22 10:05:01 2026"
+START = parse_lstart(T0)
+LEADER, CHILD, GRANDCHILD = 4242, 4300, 4400
+SCOPE = group_scope(LEADER, START)
+DAEMON_GROUP = 999_999
+SIGKILL = 9
+
+
+@dataclass
+class Process:
+    parent: int
+    pgid: int
+    rss_kib: int
+    started: str = T0
+    stubborn: bool = False
+
+
+@dataclass
+class Host:
+    """Processes by PID. An ended one disappears and its children go to PID 1."""
+
+    processes: dict[int, Process] = field(default_factory=lambda: {1: Process(0, 1, 1)})
+    signals: list[tuple[str, int, int]] = field(default_factory=list)
+    broken: str | None = None
+    """Extra output of ``ps -A``, or ``"fail"`` to let it fail."""
+
+    def spawn(self, pid: int, parent: int, pgid: int, rss_kib: int = 100, **more: Any) -> None:
+        self.processes[pid] = Process(parent, pgid, rss_kib, **more)
+
+    def end(self, pid: int) -> None:
+        del self.processes[pid]
+        for process in self.processes.values():
+            if process.parent == pid:
+                process.parent = 1
+
+    def run(self, argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        every = "-A" in argv
+        if every and self.broken == "fail":
+            return done(rc=2)
+        rows = []
+        for pid, p in sorted(self.processes.items()):
+            if "-g" in argv and p.pgid != int(argv[-1]):
+                continue
+            if "-p" in argv and pid != int(argv[-1]):
+                continue
+            parent = f" {p.parent}" if every else ""
+            rows.append(f"{pid}{parent} {p.pgid} S {p.rss_kib} {p.started}\n")
+        if every and self.broken:
+            rows.append(self.broken + "\n")
+        return done("".join(rows), rc=0 if rows else 1)
+
+    def killpg(self, pgid: int, signum: int) -> None:
+        members = [pid for pid, p in self.processes.items() if p.pgid == pgid]
+        if not members:
+            raise ProcessLookupError
+        if signum:
+            self.signals.append(("group", pgid, signum))
+            for pid in members:
+                self._hit(pid)
+
+    def kill(self, pid: int, signum: int) -> None:
+        if pid not in self.processes:
+            raise ProcessLookupError
+        if signum:
+            self.signals.append(("process", pid, signum))
+            self._hit(pid)
+
+    def _hit(self, pid: int) -> None:
+        if pid in self.processes and not self.processes[pid].stubborn:
+            self.end(pid)
+
+    def getsid(self, pid: int) -> int:
+        if pid not in self.processes:
+            raise ProcessLookupError
+        return self.processes[pid].pgid
+
+    def mac(self) -> FakeMac:
+        return FakeMac(run=self.run)
+
+    def probe(self) -> ProcessGroupProbe:
+        return self.mac().groups()
+
+
+class Launched(MacosProcessDriver):
+    """The real driver but for the launch: the workload is a leader in the table."""
+
+    def __init__(self, records: Path, host: Host, probe: ProcessGroupProbe) -> None:
+        super().__init__(records, probe=probe, timeout=0.2)
+        self.host = host
+
+    def launch(self, workload_id: str, spec: LaunchSpec) -> ProcessIdentity:
+        self.host.spawn(LEADER, 1, LEADER, 1000)
+        self.host.spawn(CHILD, LEADER, CHILD, 500, stubborn=True)
+        process = self.probe.identity(LEADER)
+        self._records.mkdir(parents=True, exist_ok=True)
+        self._write_record(self._record(workload_id), process)
+        return process
+
+
+@pytest.fixture
+def host(monkeypatch: pytest.MonkeyPatch) -> Host:
+    made = Host()
+    monkeypatch.setattr(os, "killpg", made.killpg, raising=False)
+    monkeypatch.setattr(os, "kill", made.kill)
+    monkeypatch.setattr(os, "getsid", made.getsid, raising=False)
+    monkeypatch.setattr(os, "getpgrp", lambda: DAEMON_GROUP, raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", SIGKILL, raising=False)
+    monkeypatch.setattr(hostos, "require_posix", lambda _: None)
+    return made
+
+
+def launched(tmp_path: Path, host: Host) -> tuple[Launched, ProcessIdentity]:
+    driver = Launched(tmp_path / "launches", host, host.probe())
+    return driver, driver.launch("job", LaunchSpec(argv=("server",)))
+
+
+def records(tmp_path: Path) -> list[str]:
+    return sorted(p.name for p in (tmp_path / "launches").iterdir())
+
+
+ESCAPEES = f"{LEADER}-{START}.escapees"
+
+
+def test_a_child_that_left_the_group_keeps_the_scope_populated(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    assert not driver.is_drained(process)
+    host.end(LEADER)
+    assert not driver.is_drained(process)
+    assert driver.probe.scope_state(SCOPE) is ScopeState.POPULATED
+    assert driver.probe.read_workload_usage("job", SCOPE).usage == {"host": 500 * 1024}
+    with pytest.raises(DriverError):
+        driver.finalize(process)
+    host.end(CHILD)
+    assert driver.is_drained(process)
+    assert driver.probe.scope_state(SCOPE) is ScopeState.REMOVED
+    driver.finalize(process)
+    assert records(tmp_path) == []
+
+
+def test_what_an_escapee_starts_later_is_followed(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    assert not driver.is_drained(process)
+    host.end(LEADER)
+    host.spawn(GRANDCHILD, CHILD, GRANDCHILD)
+    assert not driver.is_drained(process)
+    host.end(CHILD)
+    assert not driver.is_drained(process)
+    host.end(GRANDCHILD)
+    assert driver.is_drained(process)
+
+
+def test_only_pids_and_start_times_are_stored(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    driver.is_drained(process)
+    assert records(tmp_path) == [ESCAPEES, "job.json"]
+    stored = json.loads((tmp_path / "launches" / ESCAPEES).read_text())
+    assert stored == {"boot_id": MAC_BOOT.lower(), "escapees": [[CHILD, START]]}
+
+
+def test_a_reused_pid_neither_holds_the_scope_nor_is_signalled(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    driver.is_drained(process)
+    host.end(LEADER)
+    host.end(CHILD)
+    host.spawn(CHILD, 1, CHILD, started=LATER)
+    assert driver.is_drained(process)
+    driver.kill(process)
+    driver.stop(process, grace=0)
+    assert host.signals == []
+    assert CHILD in host.processes
+
+
+@pytest.mark.parametrize("broken", ["fail", f"{CHILD} 1 {CHILD} S - {T0}", "junk"])
+def test_an_unreadable_list_never_empties_the_scope(
+    tmp_path: Path, host: Host, broken: str
+) -> None:
+    driver, process = launched(tmp_path, host)
+    driver.is_drained(process)
+    host.end(LEADER)
+    child = host.processes.pop(CHILD)
+    host.broken = broken
+    with pytest.raises(ProbeError):
+        driver.probe.is_drained(SCOPE)
+    host.processes[CHILD] = child
+    host.broken = None
+    assert not driver.is_drained(process)
+
+
+def test_stop_ends_an_escapee_by_its_pid(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    host.processes[CHILD].stubborn = False
+    host.spawn(1234, 1, 1234)
+    driver.stop(process, grace=0.1)
+    assert host.signals == [("group", LEADER, signal.SIGTERM), ("process", CHILD, signal.SIGTERM)]
+    assert list(host.processes) == [1, 1234]
+    assert records(tmp_path) == []
+
+
+def test_stop_does_not_report_release_while_an_escapee_lives(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    with pytest.raises(DriverError):
+        driver.stop(process, grace=0)
+    assert ("process", CHILD, SIGKILL) in host.signals
+    assert not driver.is_drained(process)
+
+
+def test_a_reused_group_id_is_not_signalled_while_an_escapee_lives(
+    tmp_path: Path, host: Host
+) -> None:
+    driver, process = launched(tmp_path, host)
+    driver.is_drained(process)
+    host.end(LEADER)
+    host.spawn(LEADER, 1, LEADER, started=LATER)
+    driver.kill(process)
+    assert host.signals == [("process", CHILD, SIGKILL)]
+    assert LEADER in host.processes
+
+
+def test_the_record_survives_a_restart(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    driver.is_drained(process)
+    host.end(LEADER)
+    restarted = Launched(tmp_path / "launches", host, host.probe())
+    assert not restarted.is_drained(process)
+    assert not restarted.reclaim_scope("job")
+    assert ("process", CHILD, SIGKILL) in host.signals
+    host.end(CHILD)
+    assert restarted.reclaim_scope("job")
+    assert records(tmp_path) == []
+
+
+@pytest.mark.parametrize("damage", ["{", "[]", '{"boot_id": 1, "escapees": []}'])
+def test_a_damaged_record_is_unknown(tmp_path: Path, host: Host, damage: str) -> None:
+    driver, process = launched(tmp_path, host)
+    driver.is_drained(process)
+    host.end(LEADER)
+    host.end(CHILD)
+    (tmp_path / "launches" / ESCAPEES).write_text(damage)
+    restarted = Launched(tmp_path / "launches", host, host.probe())
+    with pytest.raises(DriverError):
+        restarted.is_drained(process)
+    with pytest.raises(DriverError):
+        restarted.reclaim_scope("job")
+
+
+def test_the_record_of_another_boot_is_void_and_dropped(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    driver.is_drained(process)
+    host.end(LEADER)
+    old = {"boot_id": "6f1c2c1e-0000-4000-8000-0000000000ff", "escapees": [[CHILD, START]]}
+    for name in (ESCAPEES, "77-5.escapees"):
+        (tmp_path / "launches" / name).write_text(json.dumps(old))
+    restarted = Launched(tmp_path / "launches", host, host.probe())
+    assert restarted.is_drained(process)
+    restarted.finalize(process)
+    assert records(tmp_path) == []
+    assert host.signals == []
+
+
+def test_an_escapee_cannot_be_reserved_a_second_time(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    driver.is_drained(process)
+    host.spawn(GRANDCHILD, CHILD, GRANDCHILD, 900)
+    probe = driver.probe
+    assert probe.group_of_pid(CHILD) == SCOPE
+    assert probe.group_of_pid(GRANDCHILD) == SCOPE, "not looked at since it started"
+    targets = {"r": PidTarget(pid=CHILD, start_time_ticks=START)}
+    assert probe.read_trees(targets, (SCOPE,)) == {}
+    host.end(LEADER)
+    assert probe.group_of_pid(CHILD) == SCOPE
+    assert probe.read_trees(targets, (SCOPE,)) == {}
+    attributor = HostAttributor(probe)
+    assert attributor.group_of(targets["r"]) == SCOPE
+    mac = host.mac()
+    source = ProbeSweepSource(
+        Topology.unified(capacity_bytes=32 * GIB, floor_bytes=0),
+        mac.memory(),
+        probe,
+        targets=probe,
+        trees=probe,
+    )
+    holds = {"r": AttributedHold("unified", targets["r"])}
+    assert source.read({"job": process}, holds).held == {}
+
+
+def make_config(tmp_path: Path) -> DaemonConfig:
+    return DaemonConfig.model_validate(
+        {
+            "state_dir": str(tmp_path / "state"),
+            "daemon": {
+                "driver": "process",
+                "sweep_interval_s": 0.1,
+                "reap_interval_s": 0.1,
+            },
+            "topology": {
+                "pools": [
+                    {
+                        "id": "unified",
+                        "kind": "unified",
+                        "capacity_bytes": "32GiB",
+                        "floor_bytes": "1GiB",
+                    }
+                ],
+                "domains": [{"id": "host", "kind": "host", "pool": "unified"}],
+            },
+            "workloads": [
+                {
+                    "name": "hog",
+                    "charges": {"host": "1GiB"},
+                    "stop_grace_s": 0.1,
+                    "launch": {"argv": ["server"]},
+                }
+            ],
+        }
+    )
+
+
+async def until(check: Callable[[], Awaitable[bool]], timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not await check():
+        assert time.monotonic() < deadline, "timed out"
+        await asyncio.sleep(0.05)
+
+
+@pytest.mark.parametrize("how", ["release", "drain"])
+def test_the_daemon_holds_the_charge_while_an_escapee_lives(
+    tmp_path: Path, host: Host, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    monkeypatch.setattr(
+        "ballastd.api.runtime.OrchestratorConfig",
+        partial(OrchestratorConfig, kill_timeout_s=0.2, poll_interval_s=0.02),
+    )
+    config = make_config(tmp_path)
+
+    def components(config: DaemonConfig, _driver: DriverKind) -> Components:
+        probe = host.probe()
+        made = macos_components(config, probe, calm_mac().pressure())
+        driver = Launched(Path(config.state_dir) / "launches", host, probe)
+        return dataclasses.replace(made, driver=DispatchDriver(driver, None))
+
+    async def scenario(c: AsgiClient) -> None:
+        async def debt() -> int:
+            (pool,) = (await c.request("GET", "/status")).data["pools"]
+            return int(pool["debt_bytes"])
+
+        got = await c.request("POST", "/leases", {"workload": "hog", "owner": "me"})
+        assert got.status in (200, 201), got.data
+        path = f"/leases/{got.data['lease']['lease_id']}"
+        if how == "release":
+            await c.request("DELETE", path, {"owner": "me"})
+        else:
+            drained = (await c.request("POST", "/drain", {"close": True})).data
+            assert drained["ok"] is False
+            assert [e["code"] for e in drained["errors"]] == ["release_unverified"]
+        assert LEADER not in host.processes
+        assert CHILD in host.processes
+        assert await debt() == GIB - 500 * 1024
+        (row,) = (await c.request("GET", "/workloads")).data
+        assert row["state"] == "stopping"
+
+        host.end(CHILD)
+
+        async def released() -> bool:
+            return await debt() == 0
+
+        await until(released)
+
+    async def serve() -> None:
+        settings = ServerSettings(config=config, driver="process")
+        async with running(create_app(settings, components_factory=components)) as client:
+            await scenario(client)
+
+    asyncio.run(serve())
