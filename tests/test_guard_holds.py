@@ -793,6 +793,25 @@ def test_a_journal_is_taken_over_only_from_the_run_it_was_read_of(tmp_path: Path
     assert sorted(each.name for each in tmp_path.iterdir()) == [holds.FILE_NAME, holds.LOCK_NAME]
 
 
+def test_a_journal_that_was_lost_to_another_run_is_never_taken_back(tmp_path: Path) -> None:
+    _, path = _paused(tmp_path)
+    first, second = holds.Journal(path), holds.Journal(path)
+    before = first.named()
+    assert before is not None
+    first.claim(before)
+    records = first.load()[0]
+    second.save(records)
+    for earlier in (None, "", before, second.owner):
+        with pytest.raises(holds.TakenOver):
+            first.claim(earlier)
+        with pytest.raises(holds.TakenOver):
+            first.save([], earlier)
+        with pytest.raises(holds.TakenOver), first.kept(earlier, 0):
+            pass
+    assert second.named() == second.owner
+    assert second.load()[0] == records
+
+
 def test_a_claim_changes_the_owner_and_no_record(tmp_path: Path) -> None:
     host, path = _paused(tmp_path)
     before = path.read_bytes()

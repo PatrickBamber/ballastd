@@ -41,6 +41,13 @@ watchdog may also release for the run whose journal the daemon has read. The dae
 before it reads the records and tells the watchdog, which never looks for itself: by then the
 lock file may name a later daemon. A token that cannot be written completely is replaced by the
 one before. If a later daemon has taken over, the pauses are left to that one.
+The daemon too takes the lock for each single change of a process, also in recovery, and checks
+the token under it. Without that, one that was replaced could resume what its successor had paused
+between the check and the signal. A run that has lost the journal never takes it back. What it
+holds and the journal does not list, it still releases: a process is listed before it is paused,
+so its successor has not paused that. Where the lock file cannot be written it is locked as it is.
+If there is none and none can be created, there is nothing to lock, and that is checked right
+before the signal instead.
 
 **It works without a daemon.** `ballast-guard watch` runs the same engine in the foreground
 and opens no port. The wrapper counts other wrappers through private slot files.

@@ -12,7 +12,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -64,6 +64,8 @@ _STATUS_TREES: Final = 50
 _PROBLEMS: Final = 8
 _PROBLEM_S: Final = 300.0
 _JOIN_S: Final = 2.0
+_LOCK_WAIT_S: Final = 5.0
+"""How long all releases or changes of one kind together wait for others with the journal."""
 
 _Kind = Literal["start", "stop", "sample", "level", "decision", "ticket", "relief", "problem"]
 
@@ -97,6 +99,10 @@ class _Observed:
 class _Done:
     hold: holds.Hold
     root: ProcessKey
+
+
+def _why(exc: Exception) -> str:
+    return str(getattr(exc, "strerror", None) or exc)
 
 
 def _level_name(state: PressureState) -> LevelName:
@@ -180,18 +186,24 @@ class GuardEngine:
         self._daemon = os.getpid() if daemon_pid is None else daemon_pid
         self._journal = holds.Journal(state_dir / holds.FILE_NAME)
         self._earlier: str | None = None
-        """The run whose records :attr:`_unrecovered` are, empty if the journal named none or
-        is this run's by now. ``None`` without such records, or if it could not be told."""
+        """The run that the journal was of when it was read, the only one it may be taken over
+        from. Empty if it named none or is this run's by now, ``None`` until it was read."""
+        self._inherits = False
+        """Whether that run left something paused or lowered that is still to be undone."""
+        self._superseded = False
+        """Whether another daemon has taken the journal over. That is final: this one changes
+        no process any more but to undo what the other knows nothing of, and saves nothing."""
         self._watchdog = watchdog or Watchdog(
-            self._journal.path, self._journal.owner, earlier=lambda: self._earlier or None
+            self._journal.path,
+            self._journal.owner,
+            earlier=lambda: (self._earlier if self._inherits else None) or None,
         )
         self._log = GuardLog(state_dir, settings.log_max_bytes)
         self._action = threading.RLock()
         self._lock = threading.RLock()
         self._writing = threading.Lock()
         self._pending: deque[tuple[LogEntry, bool]] = deque()
-        self._fresh = False
-        self._listed = False
+        self._fresh = self._listed = False
         self._book = TicketBook()
         self._history = policy.History()
         self._reasons: dict[ProcessKey, str] = {}
@@ -216,8 +228,7 @@ class GuardEngine:
         self._sampled_at: int | None = None
         self._relief: Relief | None = None
         self._problems: dict[str, int] = {}
-        self._started = False
-        self._closed = False
+        self._started = self._closed = False
         self._beating: threading.Thread | None = None
         self._stop_beating = threading.Event()
 
@@ -234,13 +245,15 @@ class GuardEngine:
         """Takes over the records of an earlier run, once; whether nothing is left to read.
 
         Whose they are is looked up before they are read. If a later daemon takes the journal
-        over in between, its records do not count as those of the run before."""
+        over in between, its records do not count as those of the run before. While that cannot
+        be told, they count as not read, as nobody knows who may release them."""
         if not self._unread:
             return True
         try:
             earlier = self._journal.named() or ""
-        except OSError:
-            earlier = None
+        except OSError as exc:
+            self._problem(f"the owner of the guard's journal cannot be read: {_why(exc)}")
+            return False
         try:
             records, problem = self._journal.load()
         except OSError as exc:
@@ -250,18 +263,17 @@ class GuardEngine:
             self._problem(problem)
         self._unrecovered = tuple(each for each in records if each.paused or each.lowered)
         self._apart = {each.key: each for each in records if not each.paused and not each.lowered}
-        self._earlier = earlier if self._unrecovered else None
+        self._earlier = earlier
+        self._inherits = bool(self._unrecovered)
         self._unread = False
         return True
 
     def _release_earlier(self, host: GuardHost) -> None:
         """Kept, and tried again at the next step, while they cannot be read or released."""
-        if not self._read_journal():
+        if self._left_to_a_later_run(host) or not self._read_journal():
             return
         if not self._unrecovered:
-            self._earlier = None
-            return
-        if self._left_to_a_later_run():
+            self._inherits = False
             return
         try:
             boot_id = host.table.boot_id()
@@ -271,7 +283,13 @@ class GuardEngine:
             return
         self._apart = {key: each for key, each in self._apart.items() if each.boot_id == boot_id}
         skip = self._holds.keys() | self._apart.keys()
-        left, own, problems = holds.undo(self._unrecovered, host, boot_id, skip)
+        try:
+            left, own, problems = holds.undo(
+                self._unrecovered, host, boot_id, skip, owned=self._kept()
+            )
+        except holds.TakenOver:
+            self._give_way(host)
+            return
         for each in problems:
             self._problem(each)
         self._unrecovered = left
@@ -280,35 +298,80 @@ class GuardEngine:
             self._apart = {}
         self._watch_earlier(host)
         self._save()
-        if not self._unrecovered:
-            self._earlier = None
+        if self._superseded:
+            self._give_way(host)
+        elif not self._unrecovered:
+            self._inherits = False
 
-    def _left_to_a_later_run(self) -> bool:
+    def _kept(self) -> holds.Owned:
+        """For the changes of processes that follow: each is made while no other daemon can
+        take the journal over, and raises :class:`~holds.TakenOver` if one has."""
+        deadline = time.monotonic() + _LOCK_WAIT_S
+        return lambda: self._journal.kept(self._earlier, max(0.0, deadline - time.monotonic()))
+
+    def _left_to_a_later_run(self, host: GuardHost) -> bool:
         """Whether another daemon has taken the journal over since it was read, or since it was
-        this run's. That one has read the same records, and may have paused the same processes
-        again, so they are no longer for this run to undo or to guard."""
-        if self._earlier is None:
-            return False
-        try:
-            if self._journal.left_by(self._earlier):
-                return False
-        except OSError:
-            return False
-        self._problem("another guard has taken over what an earlier run left paused or lowered")
-        self._unrecovered = ()
-        self._earlier = None
-        self._owns = False
-        if not self._lowered():
+        this run's. If that cannot be told, each single change still proves it."""
+        if not self._superseded and self._earlier is not None:
+            with suppress(OSError):
+                self._superseded = not self._journal.left_by(self._earlier)
+        if self._superseded:
+            self._give_way(host)
+        return self._superseded
+
+    def _give_way(self, host: GuardHost) -> None:
+        """Leaves to the daemon that has the journal now all that it lists as paused or lowered:
+        it has read the same records, and may have paused the same processes again.
+
+        What it does not list, it has not changed either, and nobody but this run knows of it.
+        So that is released, and tried again at the next step if it cannot be."""
+        self._superseded = True
+        self._problem("another guard has taken over, so this one changes nothing any more")
+        with self._lock:
+            self._history = policy.History()
+            self._reasons = {}
+            self._unrecovered = ()
             self._apart = {}
-        return True
+            self._inherits = self._owns = False
+        if not self._holds:
+            return
+        try:
+            with self._journal.listed(_LOCK_WAIT_S) as records:
+                left = self._release_unlisted(host, {each.key: each for each in records})
+        except (OSError, ValueError) as exc:
+            self._problem(f"what the other guard holds cannot be read: {_why(exc)}")
+            return
+        with self._lock:
+            self._holds = left
+
+    def _release_unlisted(
+        self, host: GuardHost, listed: Mapping[ProcessKey, holds.Hold]
+    ) -> dict[ProcessKey, _Done]:
+        """The records of what could not be released, in their order."""
+        left: dict[ProcessKey, _Done] = {}
+        for key, done in reversed(tuple(self._holds.items())):
+            hold, other = done.hold, listed.get(key)
+            if other is not None and other.boot_id == hold.boot_id:
+                hold = replace(
+                    hold,
+                    paused=hold.paused and not other.paused,
+                    lowered=hold.lowered and not other.lowered,
+                )
+            failed, problems = holds.release((hold,), host.control, hold.boot_id)
+            for each in problems:
+                self._problem(each)
+            if failed:
+                left[key] = _Done(failed[0], done.root)
+            else:
+                host.control.forget(key)
+        return dict(reversed(left.items()))
 
     def _own(self) -> None:
         """The journal is this run's now, and the watchdog releases for no other."""
         if self._owns:
             return
         self._owns = True
-        if self._earlier is not None or self._unrecovered:
-            self._earlier = ""
+        self._earlier = ""
         self._watchdog.beat()
 
     def _watch_earlier(self, host: GuardHost) -> None:
@@ -325,6 +388,7 @@ class GuardEngine:
         try:
             self._journal.claim(self._earlier)
         except holds.TakenOver:
+            self._superseded = True
             return
         except OSError as exc:
             self._problem(f"the guard's journal cannot be taken over: {exc.strerror or exc}")
@@ -412,7 +476,7 @@ class GuardEngine:
         elif not state.known:
             self._release_all()
         self._sample(now)
-        may_ask = seen.members_known and not self._unread
+        may_ask = seen.members_known and not self._unread and not self._superseded
         relief = policy.relief(state, settings, now) if may_ask else None
         if relief != self._relief:
             self._note("relief", urgent=True, level=_level_name(state), reason=relief or "none")
@@ -710,7 +774,7 @@ class GuardEngine:
             self._save()
         can_pause = control.pause_problem() is None
         decisions = policy.decide(state, trees, history, self.settings, now, can_pause=can_pause)
-        if self._unread:
+        if self._unread or self._superseded:
             decisions = tuple(each for each in decisions if each.kind in _UNDOING)
         pausing = any(each.kind is DecisionKind.PAUSE for each in decisions)
         if pausing and control.outlives_daemon and not self._guardian():
@@ -798,8 +862,13 @@ class GuardEngine:
                 with self._lock:
                     self._holds, self._unrecovered, self._apart = before, unrecovered, apart
                 return 0
-            for row, stop_it, lower_it in todo:
-                self._change(host, row.key, stop_it, lower_it)
+            owned = self._kept()
+            try:
+                for row, stop_it, lower_it in todo:
+                    self._change(host, row.key, stop_it, lower_it, owned)
+            except holds.TakenOver:
+                self._give_way(host)
+                return 0
             failed = {row.key for row, _, lower_it in todo if lower_it} - {
                 key for key, done in self._holds.items() if done.hold.lowered
             }
@@ -986,12 +1055,15 @@ class GuardEngine:
         self._apart.update(found)
         return bool(found)
 
-    def _change(self, host: GuardHost, key: ProcessKey, pause: bool, lower: bool) -> None:
+    def _change(
+        self, host: GuardHost, key: ProcessKey, pause: bool, lower: bool, owned: holds.Owned
+    ) -> None:
         done = self._holds[key]
         hold = done.hold
         try:
             if lower:
-                found = host.control.lower(key, nice=self.settings.renice)
+                with owned():
+                    found = host.control.lower(key, nice=self.settings.renice)
                 hold = replace(hold, previous={**found, **hold.previous})
         except ProcessGone:
             self._drop(host, key)
@@ -999,7 +1071,8 @@ class GuardEngine:
         except (ControlError, OSError) as exc:
             self._problem(f"process {key.pid} could not be lowered: {exc}")
             try:
-                host.control.restore(key, hold.previous)
+                with owned():
+                    host.control.restore(key, hold.previous)
                 hold = replace(hold, lowered=False, previous={})
             except ProcessGone:
                 self._drop(host, key)
@@ -1008,7 +1081,8 @@ class GuardEngine:
                 self._problem(f"process {key.pid} could not be released: {failed}")
         try:
             if pause:
-                host.control.pause(key)
+                with owned():
+                    host.control.pause(key)
         except ProcessGone:
             self._drop(host, key)
             return
@@ -1063,13 +1137,22 @@ class GuardEngine:
         return born
 
     def _settle(self) -> None:
-        """Undoes all that the history no longer holds, the last change first.
+        """Undoes all that the history no longer holds, the last change first, or gives way to
+        a daemon that has taken over.
 
         Nothing that is recorded waits for a list of the processes. What the lowered ones
         started is looked for after that; until then their records stay in the journal."""
         host = self.host
         if host is None:
             return
+        try:
+            self._release_ended(host)
+        except holds.TakenOver:
+            self._superseded = True
+        if self._superseded:
+            self._give_way(host)
+
+    def _release_ended(self, host: GuardHost) -> None:
         held = self._history.held
         lowered = {
             key: done
@@ -1096,6 +1179,7 @@ class GuardEngine:
     ) -> dict[ProcessKey, _Done]:
         """Releases what the history no longer holds; the records that stay, in their order."""
         left = dict(records)
+        owned = self._kept()
         for key, done in reversed(tuple(records.items())):
             wanted = self._history.held.get(done.root, policy.Held())
             resume = done.hold.paused and not wanted.paused
@@ -1105,10 +1189,12 @@ class GuardEngine:
             hold = done.hold
             try:
                 if resume:
-                    host.control.resume(key)
+                    with owned():
+                        host.control.resume(key)
                     hold = replace(hold, paused=False)
                 if restore:
-                    host.control.restore(key, hold.previous)
+                    with owned():
+                        host.control.restore(key, hold.previous)
                     hold = replace(hold, lowered=False, previous={})
             except ProcessGone:
                 host.control.forget(key)
@@ -1129,6 +1215,8 @@ class GuardEngine:
 
     def _terminate(self, host: GuardHost, tree: Tree) -> bool:
         ended = False
+        if self._superseded:
+            return ended
         for row in tree.members:
             if not row.mine or row.key.pid == self._daemon:
                 continue
@@ -1175,11 +1263,12 @@ class GuardEngine:
                 return
 
     def _save(self) -> bool:
-        """Whether the records are on disk. Never replaces a journal that was not read yet.
+        """Whether the records are on disk. Never replaces a journal that was not read yet, or
+        that another daemon has taken over.
 
         Taking over ends what the watchdog of an earlier run may release. So that one keeps
         the journal while something is paused and no watchdog of this run is there for it."""
-        if self._unread:
+        if self._unread or self._superseded:
             return False
         held = (done.hold for done in self._holds.values())
         records = [*self._unrecovered, *self._apart.values(), *held]
@@ -1188,6 +1277,7 @@ class GuardEngine:
         try:
             self._journal.save(records, self._earlier)
         except holds.TakenOver:
+            self._superseded = True
             return False
         except OSError as exc:
             self._problem(f"the guard's journal cannot be written: {exc.strerror or exc}")

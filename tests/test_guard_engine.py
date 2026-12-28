@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Collection, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -1636,9 +1637,299 @@ def test_a_daemon_with_pauses_of_its_own_does_not_take_the_journal_back_when_it_
     later.save(records)
     host.refused.clear()
     engine.close()
-    assert host.paused() == {key}
+    assert host.paused() == {key, *new}
     assert _owner(tmp_path) == later.owner
     assert later.load()[0] == records
+
+
+def _bytes(path: Path) -> bytes:
+    return (path / holds.FILE_NAME).read_bytes()
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+@pytest.mark.parametrize("steps", [0, 5])
+def test_a_superseded_daemon_takes_nothing_back(
+    host: SyntheticGuardHost, tmp_path: Path, inherited: bool, steps: int
+) -> None:
+    """Also one that started with an empty journal, or has undone all that it inherited."""
+    if inherited:
+        new, _ = _left_paused(host, tmp_path)
+    else:
+        heavy(host)
+        new = set(heavy(host, 22))
+    first = engine_for(host, tmp_path)
+    first.recover()
+    assert not host.paused()
+    run(first, host, 10)
+    assert host.paused() == new
+    second = engine_for(host, tmp_path)
+    second.recover()
+    assert not host.paused()
+    run(second, host, 10)
+    assert host.paused() == new
+    owner, listed = _owner(tmp_path), _bytes(tmp_path)
+    assert owner == second._journal.owner
+    host.calls.clear()
+    assert set(run(first, host, 2 * steps)) <= {None}
+    first.close()
+    assert not host.calls
+    assert host.paused() == new
+    assert _owner(tmp_path) == owner
+    assert _bytes(tmp_path) == listed
+    second.close()
+    assert not host.paused()
+
+
+@pytest.mark.parametrize("action", ["stop", "pause", "deprioritise"])
+def test_a_daemon_that_never_held_anything_changes_nothing_once_another_took_over(
+    host: SyntheticGuardHost, tmp_path: Path, action: str
+) -> None:
+    config = GuardSettings.model_validate(
+        {"unmanaged_action": action, "declared_action": "idle", "stop_after_s": 6.0}
+    )
+    engine = engine_for(host, tmp_path, config)
+    engine.recover()
+    later = holds.Journal(tmp_path / holds.FILE_NAME)
+    later.save([])
+    heavy(host, 24)
+    heavy(host, 22)
+    assert set(run(engine, host, 30)) == {None}
+    assert not host.calls
+    assert any("another guard has taken over" in each for each in engine.status().problems)
+    engine.close()
+    assert _owner(tmp_path) == later.owner
+
+
+def test_a_daemon_that_drops_what_it_inherited_does_not_take_the_journal_in_the_same_step(
+    tmp_path: Path,
+) -> None:
+    host, key, journal = _refused_recovery(tmp_path)
+    dog = Dog()
+    dog.works = False
+    engine = engine_for(host, tmp_path, watchdog=dog)
+    engine.recover()
+    later = holds.Journal(journal.path)
+    later.save(journal.load()[0])
+    listed = _bytes(tmp_path)
+    heavy(host, 24)
+    heavy(host, 22)
+    dog.works = True
+    host.refused.clear()
+    run(engine, host, 10)
+    engine.close()
+    assert host.paused() == {key}
+    assert _owner(tmp_path) == later.owner
+    assert _bytes(tmp_path) == listed
+
+
+@pytest.mark.parametrize("ending", ["step", "close"])
+def test_a_superseded_daemon_releases_what_the_later_one_knows_nothing_of(
+    host: SyntheticGuardHost, tmp_path: Path, ending: str
+) -> None:
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    assert host.paused() == set(new)
+    later = holds.Journal(tmp_path / holds.FILE_NAME)
+    records = {each.key: each for each in later.load()[0]}
+    later.save([records[new[0]], replace(records[new[1]], paused=False)])
+    listed = _bytes(tmp_path)
+    if ending == "step":
+        run(engine, host, 2)
+    else:
+        engine.close()
+    assert host.paused() == {new[0]}
+    assert host.niceness(new[2]) == 0
+    assert _owner(tmp_path) == later.owner
+    assert _bytes(tmp_path) == listed
+
+
+def test_a_superseded_daemon_waits_until_it_can_tell_what_the_later_one_holds(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    holds.Journal(tmp_path / holds.FILE_NAME).save([])
+    with monkeypatch.context() as patch:
+        _unreadable_journal(patch)
+        run(engine, host, 4)
+        assert host.paused() == set(new)
+    host.refused.add(("resume", new[1].pid))
+    run(engine, host, 2)
+    assert host.paused() == {new[1]}
+    host.refused.clear()
+    run(engine, host, 2)
+    assert not host.paused()
+
+
+@pytest.mark.parametrize("change", ["inherited", "pause", "resume"])
+def test_no_daemon_can_take_over_while_a_process_is_changed(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    if change == "inherited":
+        _left_paused(host, tmp_path)
+    else:
+        heavy(host)
+        heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    if change == "resume":
+        run(engine, host, 10)
+    monkeypatch.setattr(holds, "_LOCK_WAIT_S", 0.0)
+    tried: list[str] = []
+    act = host._act
+
+    def meanwhile(action: str, key: ProcessKey) -> Any:
+        if action in ("pause", "resume"):
+            tried.append(action)
+            with pytest.raises(BlockingIOError):
+                holds.Journal(tmp_path / holds.FILE_NAME).claim()
+        return act(action, key)
+
+    monkeypatch.setattr(host, "_act", meanwhile)
+    if change == "inherited":
+        engine.recover()
+    elif change == "pause":
+        run(engine, host, 10)
+    else:
+        engine.close()
+    assert tried == ["pause" if change == "pause" else "resume"] * 3
+
+
+def test_a_daemon_that_is_overtaken_between_two_pauses_stops_and_releases_the_first(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    later = holds.Journal(tmp_path / holds.FILE_NAME)
+    change = engine._change
+
+    def overtaken(on: GuardHost, key: ProcessKey, pause: bool, *more: Any) -> None:
+        change(on, key, pause, *more)
+        if pause and later.named() != later.owner:
+            later.save([])
+
+    monkeypatch.setattr(engine, "_change", overtaken)
+    run(engine, host, 10)
+    turns = [each for each in host.calls if each.action in ("pause", "resume")]
+    assert [each.key for each in turns if each.action == "pause"] == new[:1]
+    assert not host.paused()
+    assert _owner(tmp_path) == later.owner
+    assert later.load() == ((), None)
+
+
+@pytest.mark.parametrize("lowered", [False, True])
+def test_recovery_leaves_alone_what_a_later_daemon_paused_meanwhile(
+    left: _Stopped, monkeypatch: pytest.MonkeyPatch, lowered: bool
+) -> None:
+    if lowered:
+        left.records = [replace(left.records[0], lowered=True, previous={"nice": 0})]
+        left.first.save(left.records)
+    left.refuse(False)
+    boot_id = left.second.table.boot_id
+    later: list[holds.Journal] = []
+
+    def slow() -> str:
+        if not later:
+            later.append(left.later_daemon())
+        return boot_id()
+
+    monkeypatch.setattr(left.second.table, "boot_id", slow)
+    before = _bytes(left.path.parent)
+    left.engine.recover()
+    assert len(later) == 1
+    assert left.stopped()
+    left.engine.close()
+    assert left.stopped()
+    assert left.first.named() == later[0].owner
+    assert _bytes(left.path.parent) == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs the modes of a directory")
+@pytest.mark.parametrize("locked", [True, False])
+def test_recovery_resumes_in_a_directory_that_is_read_only(tmp_path: Path, locked: bool) -> None:
+    if hostos.geteuid("a test") == 0:
+        pytest.skip("root may write anyway")
+    host, _, journal = _refused_recovery(tmp_path)
+    host.refused.clear()
+    lock = tmp_path / holds.LOCK_NAME
+    if locked:
+        lock.chmod(0o400)
+    else:
+        lock.unlink()
+    engine = engine_for(host, tmp_path, watchdog=Dog())
+    tmp_path.chmod(0o500)
+    try:
+        engine.recover()
+        assert not host.paused()
+        assert lock.exists() == locked
+        assert len(journal.load()[0]) == 1
+    finally:
+        tmp_path.chmod(0o700)
+
+
+def _unknown_owner(patch: pytest.MonkeyPatch) -> None:
+    opened = hostos.open_private
+
+    def refused(path: Path, flags: int, feature: str) -> int:
+        if path.name == holds.LOCK_NAME and not flags & (os.O_WRONLY | os.O_RDWR):
+            raise OSError(errno.EMFILE, "Too many open files")
+        return opened(path, flags, feature)
+
+    patch.setattr(hostos, "open_private", refused)
+
+
+def test_a_failed_look_at_the_owner_does_not_let_a_daemon_take_over_from_a_later_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, key, journal = _refused_recovery(tmp_path)
+    dog = Dog()
+    engine = engine_for(host, tmp_path, watchdog=dog)
+    later = holds.Journal(journal.path)
+    ensure = dog.ensure
+
+    def overtaken() -> bool:
+        later.save(journal.load()[0])
+        return ensure()
+
+    monkeypatch.setattr(dog, "ensure", overtaken)
+    with monkeypatch.context() as patch:
+        _unknown_owner(patch)
+        engine.recover()
+        run(engine, host, 4)
+        assert _owner(tmp_path) == journal.owner
+        assert any("owner" in each for each in engine.status().problems)
+    run(engine, host, 4)
+    host.refused.clear()
+    engine.close()
+    assert _owner(tmp_path) == later.owner
+    assert host.paused() == {key}
+
+
+@pytest.mark.parametrize("lost", [True, False])
+def test_a_failed_look_at_the_owner_leaves_no_pause_that_nobody_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost: bool
+) -> None:
+    """The watchdog of the run before still may, and this run does once it can look."""
+    host, key, journal = _refused_recovery(tmp_path)
+    dog = Dog()
+    engine = engine_for(host, tmp_path, watchdog=dog)
+    with monkeypatch.context() as patch:
+        _unknown_owner(patch)
+        engine.recover()
+    assert host.paused() == {key}
+    if lost:
+        _daemon_lost(host, journal, journal.owner)
+    else:
+        run(engine, host, 2)
+        assert dog.alive()
+        assert _owner(tmp_path) == engine._journal.owner
+        host.refused.clear()
+        run(engine, host, 2)
+    assert not host.paused()
 
 
 @pytest.mark.parametrize("when", ["before", "after"])

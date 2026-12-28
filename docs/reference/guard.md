@@ -211,6 +211,13 @@ macOS and Windows are tested in CI only, not on real hardware.
   leaves the file to the earlier watchdog, holds nothing new, and tries again at every step.
   If yet another daemon has taken the file over meanwhile, it leaves what it had not released to
   that one, also when it ends.
+- **A guard whose file another one took over is off until it is restarted.** It never takes
+  `guard-held.json` back, also if the other one has ended, reports the problem, and changes no
+  process any more. It only releases what it had paused or lowered and the other one does not
+  list, as nobody else knows of that.
+- **While it cannot be told whose file it is, that counts as a file that cannot be read.** What
+  an earlier run left paused waits until `guard-held.lock` can be read again. In a directory
+  that is read-only, it is still resumed at the start.
 - **While nobody can tell who belongs to a declared workload or a reservation, the guard
   changes no process** and does not ask declared workloads to make room. That is so while the
   ledger, or one of their cgroups, process groups or Job Objects, cannot be read. It

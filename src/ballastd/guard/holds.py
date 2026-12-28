@@ -116,23 +116,35 @@ def _read(raw: object) -> Hold:
 
 
 class Journal:
-    """``owner`` names this run; its first claim or save makes the journal its own."""
+    """``owner`` names this run; its first claim or save makes the journal its own.
+
+    It can lose the journal to another run after that, but never takes it back."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.owner = secrets.token_hex(_OWNER_BYTES)
+        self._was_own = False
 
     @contextmanager
     def _locked(self, flags: int, wait_s: float) -> Iterator[int]:
         """Raises :class:`BlockingIOError` if another has the lock for longer than ``wait_s``,
         and :class:`TakenOver` if nobody ever saved and ``flags`` do not create the lock."""
-        deadline = time.monotonic() + wait_s
         try:
-            fd = hostos.open_private(self.path.with_name(LOCK_NAME), os.O_RDWR | flags, _FEATURE)
+            fd = self._open_lock(os.O_RDWR | flags)
         except FileNotFoundError as exc:
             if flags & os.O_CREAT:
                 raise
             raise TakenOver from exc
+        with self._holding(fd, wait_s):
+            yield fd
+
+    def _open_lock(self, flags: int) -> int:
+        return hostos.open_private(self.path.with_name(LOCK_NAME), flags, _FEATURE)
+
+    @contextmanager
+    def _holding(self, fd: int, wait_s: float) -> Iterator[None]:
+        """Locks ``fd`` meanwhile, and closes it in any case."""
+        deadline = time.monotonic() + wait_s
         try:
             while True:
                 try:
@@ -143,7 +155,7 @@ class Journal:
                         raise
                     time.sleep(_LOCK_POLL_S)
             try:
-                yield fd
+                yield
             finally:
                 hostos.flock_release(fd)
         finally:
@@ -160,6 +172,51 @@ class Journal:
             if not _is_of(_owner(fd), owner, earlier):
                 raise TakenOver
             yield
+
+    @contextmanager
+    def _steady(self, wait_s: float) -> Iterator[bytes]:
+        """The owner, which stays the same while this lasts.
+
+        A lock file that cannot be written is locked all the same, so this also works in a
+        directory that is read-only. If there is none and none can be created, there is nothing
+        to lock: no run is the owner, and none can become it before that file can be created.
+
+        Raises :class:`OSError` if the owner cannot be told."""
+        fd: int | None
+        try:
+            fd = self._open_lock(os.O_RDWR | os.O_CREAT)
+        except OSError:
+            try:
+                fd = self._open_lock(os.O_RDONLY)
+            except FileNotFoundError:
+                fd = None
+        if fd is None:
+            yield b""
+            return
+        with self._holding(fd, wait_s):
+            yield _owner(fd)
+
+    @contextmanager
+    def kept(self, earlier: str | None, wait_s: float) -> Iterator[None]:
+        """Like :meth:`owned` for this run itself, to which a journal of none is as good as its
+        own. ``earlier`` no longer counts once the journal was this run's."""
+        with self._steady(wait_s) as found:
+            if not self._is_free(found, earlier):
+                raise TakenOver
+            yield
+
+    @contextmanager
+    def listed(self, wait_s: float) -> Iterator[tuple[Hold, ...]]:
+        """The records, whoever they are of. While this lasts, no run can add any, and so
+        none can pause or lower what is not among them.
+
+        Raises :class:`OSError` or :class:`ValueError` if they cannot be told."""
+        with self._steady(wait_s):
+            yield self.read() or ()
+
+    def _is_free(self, found: bytes, earlier: str | None) -> bool:
+        """Whether the journal, which is of ``found``, is this run's or may become it."""
+        return not found or _is_of(found, self.owner, "" if self._was_own else earlier)
 
     def named(self) -> str | None:
         """The run whose journal this is, or ``None`` if there is none. Changes nothing.
@@ -179,15 +236,15 @@ class Journal:
         which is empty if it was of none. Changes nothing.
 
         Raises :class:`OSError` if that cannot be told."""
-        name = self.named()
-        return name is None or _is_of(name.encode(), self.owner, earlier)
+        return self._is_free((self.named() or "").encode(), earlier)
 
     def claim(self, earlier: str | None = None) -> None:
         """Makes the journal this run's and leaves its records as they are, so that it needs
         no room on the disk for a new file. Raises :class:`OSError` if it cannot.
 
         With ``earlier`` it is taken over from that run only, or if it is of none; raises
-        :class:`TakenOver` if another was faster."""
+        :class:`TakenOver` if another was faster. Without, it is taken over from any run, but
+        only once: if another has it after it was this run's, that is final."""
         with self._locked(os.O_CREAT, _LOCK_WAIT_S) as lock:
             self._claim(lock, earlier)
 
@@ -196,8 +253,9 @@ class Journal:
         name = self.owner.encode()
         before = _owner(fd)
         if before == name:
+            self._was_own = True
             return
-        if earlier is not None and before and not _is_of(before, self.owner, earlier):
+        if (self._was_own or earlier is not None) and not self._is_free(before, earlier):
             raise TakenOver
         try:
             _write_owner(fd, name)
@@ -205,6 +263,7 @@ class Journal:
             with suppress(OSError):
                 _write_owner(fd, before)
             raise
+        self._was_own = True
 
     def read(self) -> tuple[Hold, ...] | None:
         """The records, or ``None`` if there is no file. Changes nothing.
