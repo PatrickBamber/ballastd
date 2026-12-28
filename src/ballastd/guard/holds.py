@@ -60,6 +60,7 @@ _MOST_PRIORITIES: Final = 8192
 """Linux records each thread whose priority differs from that of the main one."""
 _FEATURE: Final = "the guard's journal"
 _OWNER_BYTES: Final = 16
+_HEX_DIGITS: Final = frozenset("0123456789abcdef")
 _LOCK_WAIT_S: Final = 5.0
 """How long a save waits for a watchdog, which has the lock for one process at a time."""
 _LOCK_POLL_S: Final = 0.01
@@ -187,10 +188,12 @@ class Journal:
         """While this lasts, no run can take the journal over, and so none but its owner can
         pause anything.
 
-        Raises :class:`TakenOver` if the journal is neither of ``owner`` nor of ``earlier``,
+        Raises :class:`TakenOver` if the journal is neither of ``owner`` nor of ``earlier``, as
+        when the lock file is damaged: it may be what is left of the name of a later run,
         and :class:`OSError` if that cannot be told."""
         with self._locked(0, wait_s) as fd:
-            if not _is_of(_owner(fd), owner, earlier):
+            found = _owner(fd)
+            if not (is_token(_name(found)) and _is_of(found, owner, earlier)):
                 raise TakenOver
             yield
 
@@ -437,18 +440,23 @@ def _bytes(name: str) -> bytes:
 
 
 def is_token(name: str) -> bool:
-    """Whether a run may have that name. What a damaged lock file holds may not even be fit
-    for a command line."""
-    return name.isascii() and name.isalnum()
+    """Whether a run may have that name, as :class:`Journal` gives it: all of it and nothing
+    else. What a damaged lock file holds may not even be fit for a command line."""
+    return len(name) == 2 * _OWNER_BYTES and set(name) <= _HEX_DIGITS
 
 
 def _is_of(found: bytes, owner: str, earlier: str | None) -> bool:
-    """Whether the lock file names ``owner`` or ``earlier``.
+    """Whether the lock file names ``owner`` or ``earlier``, which may be what a damaged one
+    held when it was read.
 
     So does one that is part this and part that: ``owner`` began to take over from ``earlier``
-    and could neither finish nor undo it. Tokens are random, so no third one looks like that."""
+    and could neither finish nor undo it. Tokens are random, so no third one looks like that.
+    But the first few characters of a third one may, so a lock file that was cut short since
+    names neither."""
     names = _bytes(owner), _bytes(earlier or "")
-    return bool(found) and all(
+    if not found or found == names[1]:
+        return bool(found)
+    return len(found) == max(map(len, names)) and all(
         found[at : at + 1] in {name[at : at + 1] for name in names} for at in range(len(found))
     )
 

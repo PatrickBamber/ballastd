@@ -218,8 +218,9 @@ macOS and Windows are tested in CI only, not on real hardware.
   process any more. It only releases what it had paused or lowered and the other one does not
   list, as nobody else knows of that.
 - **A guard whose `guard-held.lock` is damaged, emptied or deleted while it runs is off too**, as
-  it cannot tell whether another one took over. What it had paused or lowered stays so until the
-  guard is started again, which takes over and releases it.
+  it cannot tell whether another one took over. Its watchdog then releases nothing either. What
+  it had paused or lowered stays so until the guard is started again, which takes over and
+  releases it.
 - **A guard that starts while another one still runs** takes the file over only as it has read
   it. If the other one has saved since, it reads the file again at the next step and first
   releases what is new in it. Right before the file becomes its own, it releases once more what

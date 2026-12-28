@@ -63,7 +63,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - What a program in `protected_names` left running when it ended was no longer protected.
   - A damaged `guard-held.lock` made every later daemon leave paused what an earlier one had paused.
     The next start now takes over from it. A daemon that had the journal before changes nothing
-    once that file is damaged, emptied or deleted, as another one may have taken over since.
+    once that file is damaged, cut short, emptied or deleted, and neither does its watchdog, as another one may have taken over since.
 - `ballastd --version` names `ballastd`. Docs match 0.6.4: queue flags, `BALLAST_OWNER_COMMAND`, the macOS guard, and local MCP setup.
 
 ## [0.6.4] - 2026-12-27

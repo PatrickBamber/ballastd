@@ -1714,6 +1714,24 @@ def test_a_real_watchdog_starts_for_what_a_damaged_lock_left_paused(tmp_path: Pa
     engine.close()
 
 
+@pytest.mark.parametrize("how", DAMAGES)
+def test_the_watchdog_is_never_told_the_name_in_a_damaged_lock(tmp_path: Path, how: str) -> None:
+    host, _, _ = _refused_recovery(tmp_path)
+    _damage(tmp_path, how)
+    told: list[str | None] = []
+
+    class Told(Dog):
+        def ensure(self) -> bool:
+            told.append(engine._watched_for())
+            return super().ensure()
+
+    engine = engine_for(host, tmp_path, watchdog=Told())
+    engine.recover()
+    assert told
+    assert not any(told)
+    engine.close()
+
+
 class _Stopped:
     """A real process that a run of the daemon left stopped, and the next daemon, which
     cannot resume it for now."""
