@@ -645,7 +645,8 @@ A request with `wait_s` (`--wait`) stays in a queue until there is room. That go
 `wait_s` is one deadline for everything: room, and an end of the memory pressure that the guard of the host (PSI on Linux,
 `pressure_guard` on macOS) sees. If that lasts longer, or the guard still cannot read its figures then, the request fails with
 `memory_thrashing` (503), as it does at once without `wait_s`. When the pressure ends, the requests that wait go on one by one,
-and each is checked again for pressure and room.
+and each is checked again for pressure and room. Pressure that passes only after the deadline is too late. If the guard does not
+answer at all, a request without `wait_s` fails the same way after 30 seconds.
 
 Equals go by the time of arrival. Under every policy but `first_fit`:
 

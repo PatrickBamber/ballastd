@@ -23,8 +23,10 @@ from ballastd.orchestrator import (
     InsufficientMemory,
     Orchestrator,
     QueuedBehind,
+    ShuttingDown,
     ThrashDetected,
     ThrashGuard,
+    engine,
 )
 from ballastd.orchestrator.host_guard import AdmissionGuard, HostGuard
 from ballastd.probes.protocol import HostPressure
@@ -489,6 +491,160 @@ def test_a_workload_that_waits_for_its_start_waits_for_the_pressure_too(
             with pytest.raises(ThrashDetected):
                 await second
             assert [wid for wid, _, _ in host.fake.launched] == ["first"]
+        nothing_left(orch)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("then", ["it passes", "it stays", "the sweep takes too long"])
+def test_pressure_that_returns_in_the_last_sweep_before_a_start_prevents_it(
+    store: StateStore, then: str
+) -> None:
+    async def scenario() -> None:
+        gate, host = Gate(), SimHost(UMA)
+        gate.refuses = lambda: False
+        opened = host.launch_gate["first"] = threading.Event()
+        orch = orchestrator(store, gate, host)
+        first = asyncio.ensure_future(orch.acquire("small", "me", workload_id="first"))
+        await until(lambda: bool(orch.status().starting["unified"]))
+        wait_s = LONG_S if then == "it passes" else 1.0
+        second = asyncio.ensure_future(
+            orch.acquire("small", "me", workload_id="second", wait_s=wait_s)
+        )
+        await until(lambda: store.get_lease_by_workload("second") is not None)
+        gate.refuses = lambda: True
+        opened.set()
+        await first
+        await until(waits(orch, 1))
+        real, returned = orch.sweep, False
+
+        async def sweep(**more: Any) -> Any:
+            nonlocal returned
+            if asyncio.current_task() is second and not returned:
+                returned = True
+                if then == "the sweep takes too long":
+                    await asyncio.sleep(5)
+                else:
+                    gate.refuses = lambda: True
+            return await real(**more)
+
+        orch.sweep = sweep  # type: ignore[method-assign]
+        gate.refuses = lambda: False
+        await until(lambda: returned and (second.done() or waits(orch, 1)()))
+        assert [wid for wid, _, _ in host.fake.launched] == ["first"]
+        if then == "it passes":
+            gate.refuses = lambda: False
+            made = await asyncio.wait_for(second, 10)
+            assert orch.ledger.entry(made.workload_id).state is WorkloadState.RUNNING
+        else:
+            with pytest.raises(ThrashDetected):
+                await asyncio.wait_for(second, 3)
+            assert [wid for wid, _, _ in host.fake.launched] == ["first"]
+        nothing_left(orch)
+
+    run(scenario())
+
+
+@both
+def test_a_guard_that_hangs_is_asked_once_however_many_give_up(
+    store: StateStore, how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(engine, "LAST_LOOK_S", 0.1)
+    monkeypatch.setattr(engine, "GUARD_LIMIT_S", 0.1)
+
+    async def scenario() -> None:
+        gate = Gate()
+        gate.hangs = True
+        gate.refuses = lambda: False
+        orch = orchestrator(store, gate)
+        try:
+            for wait_s in (0.05, 0.05, None, 0.2):
+                with pytest.raises(ThrashDetected, match="could not be read in time"):
+                    await asyncio.wait_for(ask(orch, how, wait_s), 5)
+                assert (gate.together, gate.asked) == (1, 1)
+                assert not orch._pressure.admission.locked()
+            found = await asyncio.gather(
+                *(ask(orch, how, wait_s) for wait_s in (0.05, 0.3, None, None)),
+                return_exceptions=True,
+            )
+            assert all(isinstance(each, ThrashDetected) for each in found)
+            assert (gate.together, gate.asked) == (1, 1)
+            nothing_left(orch)
+            monkeypatch.setattr(engine, "LAST_LOOK_S", 5.0)
+            waiting = asyncio.ensure_future(ask(orch, how, 5.0))
+            await until(orch._pressure.admission.locked)
+            assert (gate.together, gate.asked) == (1, 1)
+            gate.hangs = False
+        finally:
+            gate.let_go.set()
+        await asyncio.wait_for(waiting, 5)
+        assert gate.asked >= 2, "a verdict from before the request is no verdict for it"
+        assert gate.most_together == 1
+        nothing_left(orch)
+
+    run(scenario())
+
+
+@both
+@pytest.mark.parametrize(
+    ("end", "wait_s"), [("shutdown", None), ("shutdown", LONG_S), ("drain", LONG_S)]
+)
+def test_a_guard_that_hangs_holds_up_no_end(
+    store: StateStore, how: str, end: str, wait_s: float | None
+) -> None:
+    async def scenario() -> None:
+        gate = Gate()
+        gate.hangs = True
+        orch = orchestrator(store, gate)
+        waiting = asyncio.ensure_future(ask(orch, how, wait_s))
+        try:
+            await until(lambda: gate.together == 1)
+            if end == "shutdown":
+                orch.begin_shutdown()
+                await asyncio.wait_for(orch.drain(), 1)
+            else:
+                assert (await asyncio.wait_for(orch.drain_all(), 1)).errors == ()
+            with pytest.raises(ShuttingDown if end == "shutdown" else Draining):
+                await asyncio.wait_for(waiting, 1)
+            assert gate.together == 1
+        finally:
+            gate.let_go.set()
+        nothing_left(orch)
+
+    run(scenario())
+
+
+@both
+@pytest.mark.parametrize("late", ["the pressure passes", "the guard answers", "the sweep ends"])
+def test_what_was_refused_until_its_deadline_gets_nothing_after_it(
+    store: StateStore, how: str, late: str
+) -> None:
+    async def scenario() -> None:
+        gate = Gate()
+        pause = 5.0 if late == "the pressure passes" else 0.01
+        orch = orchestrator(store, gate, config=replace(FAST, poll_interval_s=pause))
+        real, began = orch.sweep, time.monotonic()
+
+        def refuses() -> bool:
+            if late == "the pressure passes":
+                return time.monotonic() - began < 0.3
+            if late == "the guard answers" and gate.asked > 1:
+                time.sleep(0.6)
+            return gate.asked == 1
+
+        async def sweep(**more: Any) -> Any:
+            if late == "the sweep ends" and gate.asked:
+                await asyncio.sleep(0.6)
+            return await real(**more)
+
+        gate.refuses = refuses
+        orch.sweep = sweep  # type: ignore[method-assign]
+        with pytest.raises(ThrashDetected):
+            await ask(orch, how, 0.3)
+        assert 0.28 <= time.monotonic() - began < 0.3 + engine.LAST_LOOK_S
+        await until(lambda: gate.together == 0)
+        assert store.list_leases() == ()
+        assert store.list_reservations() == ()
         nothing_left(orch)
 
     run(scenario())

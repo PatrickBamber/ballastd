@@ -19,7 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`--wait` and `wait_s` also wait for memory pressure to pass.** Until now the guard (PSI on Linux, `pressure_guard` on macOS)
   refused such a request at once. It now fails with `memory_thrashing` (503) only if the pressure outlasts the wait, or if the guard
-  still cannot read its figures then. Without `wait_s` nothing changed.
+  still cannot read its figures then. Without `wait_s` pressure still refuses at once. A guard that hangs is no longer asked again
+  until it has answered, and a request without `wait_s` then fails with `memory_thrashing` after 30 seconds instead of never.
 - **A lease that names no end now has one.** If neither the request nor the profile has `ttl_s` or `idle_ttl_s`, the daemon sets
   `idle_ttl_s` to `lease_idle_ttl_s` plus the longest time that the start may take. So a client that was killed no longer keeps its workload in
   memory for ever. `ballast run` renews by itself. **HTTP and MCP clients that neither renew nor name a timer** have to pass `"never"`
