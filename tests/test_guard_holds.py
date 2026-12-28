@@ -817,6 +817,53 @@ def test_a_journal_that_was_lost_to_another_run_is_never_taken_back(tmp_path: Pa
     assert second.load()[0] == records
 
 
+DAMAGED = [b"\x80", b"\0" * 32, b"\xff" * 70, b"~" * 32, b""]
+
+
+@pytest.mark.parametrize("damaged", DAMAGED)
+def test_a_journal_lost_to_another_run_is_not_free_once_its_lock_is_damaged(
+    tmp_path: Path, damaged: bytes
+) -> None:
+    first, second = (holds.Journal(tmp_path / holds.FILE_NAME) for _ in range(2))
+    lock = tmp_path / holds.LOCK_NAME
+    first.save(())
+    second.claim(first.owner)
+    lock.write_bytes(damaged)
+    for earlier in ("", first.named() or "", second.owner):
+        assert not first.left_by(earlier)
+        with pytest.raises(holds.TakenOver), first.kept(earlier, 0):
+            pass
+        with pytest.raises(holds.TakenOver):
+            first.claim(earlier)
+        with pytest.raises(holds.TakenOver):
+            first.save((), earlier)
+    assert lock.read_bytes() == damaged
+
+
+@pytest.mark.parametrize("damaged", DAMAGED)
+def test_a_damaged_lock_is_taken_over_only_as_it_was_found(tmp_path: Path, damaged: bytes) -> None:
+    first, second, third = (holds.Journal(tmp_path / holds.FILE_NAME) for _ in range(3))
+    lock = tmp_path / holds.LOCK_NAME
+    first.save(())
+    lock.write_bytes(damaged)
+    found = second.named() or ""
+    assert second.left_by(found)
+    with second.kept(found, 0):
+        pass
+    third.claim(found)
+    lock.write_bytes(third.owner[:9].encode() + b"\xfe" + third.owner[10:].encode())
+    assert not second.left_by(found)
+    with pytest.raises(holds.TakenOver), second.kept(found, 0):
+        pass
+    with pytest.raises(holds.TakenOver):
+        second.claim(found)
+    lock.write_bytes(damaged)
+    second.claim(found)
+    assert lock.read_bytes() == second.owner.encode()
+    with second.kept(found, 0):
+        pass
+
+
 @pytest.mark.parametrize("same", [False, True])
 @pytest.mark.parametrize("how", ["save", "claim"])
 def test_a_journal_is_not_taken_over_if_the_run_before_saved_after_it_was_read(

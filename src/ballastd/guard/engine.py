@@ -200,7 +200,7 @@ class GuardEngine:
         self._watchdog = watchdog or Watchdog(
             self._journal.path,
             self._journal.owner,
-            earlier=lambda: (self._earlier if self._inherits else None) or None,
+            earlier=self._watched_for,
         )
         self._log = GuardLog(state_dir, settings.log_max_bytes)
         self._action = threading.RLock()
@@ -1403,6 +1403,12 @@ class GuardEngine:
             return False
         self._own()
         return True
+
+    def _watched_for(self) -> str | None:
+        """The run before, while the watchdog of this one may still release what it left. One
+        that only a damaged lock file names is none: that is left to this run alone."""
+        earlier = self._earlier if self._inherits else None
+        return earlier if earlier and holds.is_token(earlier) else None
 
     def _watched(self) -> bool:
         """Whether what is paused is resumed if this process ends now."""

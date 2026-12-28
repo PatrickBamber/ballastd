@@ -45,6 +45,7 @@ __all__ = [
     "born_of",
     "heirs",
     "inherited",
+    "is_token",
     "release",
     "shared",
     "undo",
@@ -219,7 +220,7 @@ class Journal:
     @contextmanager
     def kept(self, earlier: str | None, wait_s: float) -> Iterator[None]:
         """Like :meth:`owned` for this run itself, to which a journal of none is as good as its
-        own. ``earlier`` no longer counts once the journal was this run's."""
+        own. Neither that nor ``earlier`` counts any more once the journal was this run's."""
         with self._steady(wait_s) as found:
             if not self._is_free(found, earlier):
                 raise TakenOver
@@ -235,11 +236,19 @@ class Journal:
             yield self.read() or ()
 
     def _is_free(self, found: bytes, earlier: str | None) -> bool:
-        """Whether the journal, which is of ``found``, is this run's or may become it."""
-        return not found or _is_of(found, self.owner, "" if self._was_own else earlier)
+        """Whether the journal, which is of ``found``, is this run's or may become it.
+
+        Once it was this run's, only its whole name counts. Anything else, also nothing, may be
+        what is left of the name of a run that has taken it over since."""
+        if self._was_own:
+            return found == self.owner.encode()
+        return not found or _is_of(found, self.owner, earlier)
 
     def named(self) -> str | None:
         """The run whose journal this is, or ``None`` if there is none. Changes nothing.
+
+        If the lock file is damaged, this is what it holds, which names no run but can be
+        given as ``earlier`` all the same.
 
         Raises :class:`OSError` if that cannot be told."""
         try:
@@ -247,7 +256,7 @@ class Journal:
         except FileNotFoundError:
             return None
         try:
-            return _owner(fd).decode("ascii", "replace") or None
+            return _name(_owner(fd)) or None
         finally:
             os.close(fd)
 
@@ -256,7 +265,7 @@ class Journal:
         which is empty if it was of none. Changes nothing.
 
         Raises :class:`OSError` if that cannot be told."""
-        return self._is_free((self.named() or "").encode(), earlier)
+        return self._is_free(_bytes(self.named() or ""), earlier)
 
     def claim(self, earlier: str | None = None, last: Callable[[], bool] | None = None) -> bool:
         """Makes the journal this run's and leaves its records as they are, so that it needs
@@ -400,11 +409,8 @@ class Journal:
 
 
 def _owner(fd: int) -> bytes:
-    """What the lock file names. A damaged one names nobody: no run has a token like that, so
-    none could ever take the journal over from it."""
     os.lseek(fd, 0, os.SEEK_SET)
-    found = os.read(fd, 4 * _OWNER_BYTES)
-    return found if all(0x20 <= each < 0x7F for each in found) else b""
+    return os.read(fd, 4 * _OWNER_BYTES)
 
 
 def _write_owner(fd: int, name: bytes) -> None:
@@ -418,12 +424,30 @@ def _write_owner(fd: int, name: bytes) -> None:
     os.ftruncate(fd, len(name))
 
 
+def _name(found: bytes) -> str:
+    """What is in the lock file as a name, whatever it is: :func:`_bytes` gives back the same.
+
+    So what a damaged one holds is the name of a run like any other. One that finds it there
+    can take the journal over from it, and one that had the journal before is not that run."""
+    return found.decode("ascii", "surrogateescape")
+
+
+def _bytes(name: str) -> bytes:
+    return name.encode("ascii", "surrogateescape")
+
+
+def is_token(name: str) -> bool:
+    """Whether a run may have that name. What a damaged lock file holds may not even be fit
+    for a command line."""
+    return name.isascii() and name.isalnum()
+
+
 def _is_of(found: bytes, owner: str, earlier: str | None) -> bool:
     """Whether the lock file names ``owner`` or ``earlier``.
 
     So does one that is part this and part that: ``owner`` began to take over from ``earlier``
     and could neither finish nor undo it. Tokens are random, so no third one looks like that."""
-    names = owner.encode(), (earlier or "").encode()
+    names = _bytes(owner), _bytes(earlier or "")
     return bool(found) and all(
         found[at : at + 1] in {name[at : at + 1] for name in names} for at in range(len(found))
     )

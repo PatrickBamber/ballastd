@@ -459,7 +459,7 @@ class Leash(Dog):
     def _told(self) -> str | None:
         engine = self.engine
         assert engine is not None
-        return (engine._earlier if engine._inherits else None) or None
+        return engine._watched_for()
 
     def ensure(self) -> bool:
         fresh = not self.running
