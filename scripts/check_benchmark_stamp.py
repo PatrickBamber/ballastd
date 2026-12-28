@@ -10,9 +10,9 @@ b. Each data row of the table with a ``Report`` column in docs/benchmarks/README
 c. In every other file each heading section (to the next heading of any level; the text
    before the first one is ``(top)``) is a claim if, outside fenced code, one block holds
    both a performance figure and a word of measurement. A block is a paragraph, a list item
-   with its continuation lines, or a whole table. A paragraph that ends in a colon is read
-   together with the block that follows, or with each item
-   of the list that follows. Words inside backticks do not count.
+   with its continuation lines, or a whole table, with or without outer
+   pipes. A paragraph that ends in a colon is read together with the block that follows, or
+   with each item of the list that follows. Words inside backticks do not count.
 
 A repeated anchor in one file gets ``#2``, ``#3`` and so on.
 
@@ -50,6 +50,8 @@ GUIDES = {LOG_INDEX, LOG + "METHODOLOGY.md"}
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 HEADING = re.compile(r"^ {0,3}#{1,6}\s+(.*?)\s*#*\s*$")
 ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
+PIPE = re.compile(r"(?<!\\)\|")
+RULE = re.compile(r":?-+:?")
 NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)*")
 FIGURE = re.compile(
     "\\d\\s?(?:%|\u00d7|x(?![\\w-])|(?:ns|ms|\u00b5s|\u03bcs|s|h|seconds?|minutes?|hours?|times|[KMG]i?B|"
@@ -150,13 +152,60 @@ def _sections(lines: Sequence[Line]) -> Iterator[tuple[str, list[Line]]]:
     yield anchor, body
 
 
+def _cells(row: str) -> list[str]:
+    cells = [cell.strip() for cell in PIPE.split(row.strip())]
+    if len(cells) > 1 and not cells[0]:
+        cells = cells[1:]
+    if len(cells) > 1 and not cells[-1]:
+        cells = cells[:-1]
+    return cells
+
+
+def _is_rule(cells: Sequence[str]) -> bool:
+    return all(RULE.fullmatch(cell) for cell in cells)
+
+
+def _tables(lines: Sequence[Line]) -> list[int]:
+    """For each line the number of its table, or 0 outside of one.
+
+    As on GitHub, a line opens a table if the next one is a delimiter row with as many cells.
+    Every line after that is a row, with or without pipes, until a blank line or another kind
+    of block. Lines that start with a pipe count as a table without a delimiter row too.
+    """
+    numbers: list[int] = []
+    count = 0
+    state = ""
+    for index, line in enumerate(lines):
+        text = "" if line.fenced or HEADING.match(line.text) else line.text.strip()
+        after = lines[index + 1] if index + 1 < len(lines) else None
+        rule = after.text.strip() if after and not after.fenced else ""
+        if state == "ruled" and text and not ITEM.match(line.text) and not text.startswith(">"):
+            pass
+        elif (
+            text
+            and ("|" in rule or ":" in rule)
+            and not ITEM.match(rule)
+            and _is_rule(_cells(rule))
+            and len(_cells(rule)) == len(_cells(text))
+        ):
+            state = "ruled"
+            count += 1
+        elif text.startswith("|"):
+            count += state != "loose"
+            state = "loose"
+        else:
+            state = ""
+        numbers.append(count if state else 0)
+    return numbers
+
+
 def _blocks(lines: Sequence[Line]) -> Iterator[str]:
     block: list[str] = []
-    table = False
-    for line in lines:
+    table = 0
+    for line, row in zip(lines, _tables(lines), strict=True):
         text = "" if line.fenced or HEADING.match(line.text) else line.text.strip()
-        row = text.startswith("|")
-        if block and (not text or row != table or ITEM.match(line.text)):
+        new = row != table and (table or text.startswith("|"))
+        if block and (not text or new or ITEM.match(line.text)):
             yield " ".join(block)
             block = []
         if text:
@@ -179,20 +228,19 @@ def _measures(lines: Sequence[Line]) -> bool:
     return False
 
 
-def _cells(row: str) -> list[str]:
-    return [cell.strip() for cell in row.strip().strip("|").split("|")]
-
-
 def _rows(lines: Sequence[Line]) -> Iterator[tuple[str, list[Line]]]:
     report: int | None = None
-    for line in lines:
-        if line.fenced or not line.text.lstrip().startswith("|"):
+    table = 0
+    for line, row in zip(lines, _tables(lines), strict=True):
+        if row != table:
             report = None
+        table = row
+        if not row:
             continue
         cells = _cells(line.text)
         if report is None:
             report = cells.index("Report") if "Report" in cells else None
-        elif not all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+        elif not _is_rule(cells):
             cell = cells[report] if report < len(cells) else ""
             link = re.search(r"\]\(([^)#]+\.md)", cell)
             yield link[1].rsplit("/", 1)[-1] if link else " | ".join(cells), [line]
