@@ -48,9 +48,15 @@ PS = f"""\
 """
 
 
+def every(rows: str) -> subprocess.CompletedProcess[str]:
+    """``ps -A`` output: ``rows`` with a parent column, all children of PID 1."""
+    fields = (line.split(maxsplit=1) for line in rows.splitlines())
+    return done("".join(f"{pid} 1 {rest}\n" for pid, rest in fields))
+
+
 @pytest.fixture
 def mac() -> FakeMac:
-    return FakeMac(ps=done(PS))
+    return FakeMac(ps=every(PS))
 
 
 @pytest.fixture
@@ -131,14 +137,14 @@ def test_usage_is_the_largest_member_of_the_group_only(mac: FakeMac, exists: lis
     usage = probe.read_workload_usage("job", SCOPE)
     assert usage.usage == {"host": 10240 * 1024}
     assert usage.populated
-    assert mac.calls[-1][-2:] == ["-g", str(PGID)]
+    assert "-A" in mac.calls[-1]
     assert probe.scope_state(SCOPE) is ScopeState.POPULATED
 
 
 def test_ps_is_asked_for_one_column_per_option(mac: FakeMac, exists: list[bool]) -> None:
     mac.groups().survivors(SCOPE)
     columns = [b for a, b in zip(mac.calls[-1], mac.calls[-1][1:], strict=False) if a == "-o"]
-    assert columns == ["pid=", "pgid=", "stat=", "rss=", "lstart="]
+    assert columns == ["pid=", "ppid=", "pgid=", "stat=", "rss=", "lstart="]
 
 
 def test_absent_group_is_gone_without_asking_ps(mac: FakeMac, exists: list[bool]) -> None:
@@ -151,12 +157,12 @@ def test_absent_group_is_gone_without_asking_ps(mac: FakeMac, exists: list[bool]
 
 
 def test_group_of_zombies_is_drained(mac: FakeMac, exists: list[bool]) -> None:
-    mac.ps = done("4242 4242 Z 0 -\n")
+    mac.ps = every("4242 4242 Z 0 -\n")
     assert mac.groups().is_drained(SCOPE)
 
 
 def test_reused_group_id_is_not_the_workload(mac: FakeMac, exists: list[bool]) -> None:
-    mac.ps = done(f"4242 4242 S 500 {LATER}\n")
+    mac.ps = every(f"4242 4242 S 500 {LATER}\n")
     assert mac.groups().is_drained(SCOPE)
 
 
@@ -165,7 +171,7 @@ def test_processes_sharing_pages_do_not_pay_off_the_charge_twice(
 ) -> None:
     """Two processes sharing 4 GiB: ps says 8 GiB, but 4 GiB of an 8 GiB charge is owed."""
     kib = 4 * GIB // 1024
-    mac.ps = done(f"4242 4242 S {kib} {T0}\n4243 4242 S {kib} {T0}\n")
+    mac.ps = every(f"4242 4242 S {kib} {T0}\n4243 4242 S {kib} {T0}\n")
     topology = Topology.unified(capacity_bytes=32 * GIB, floor_bytes=0)
     source = ProbeSweepSource(topology, mac.memory(), mac.groups())
     process = ProcessIdentity(
@@ -177,7 +183,7 @@ def test_processes_sharing_pages_do_not_pay_off_the_charge_twice(
 
 
 def orphan(pid: int = 4243, started: str = LATER) -> subprocess.CompletedProcess[str]:
-    return done(f"{pid} 4242 S 500 {started}\n")
+    return every(f"{pid} 4242 S 500 {started}\n")
 
 
 @pytest.fixture
@@ -228,7 +234,7 @@ def test_known_member_proves_a_group_after_its_leader_exited(
 ) -> None:
     probe = mac.groups()
     assert [m.pid for m in probe.survivors(SCOPE)] == [4242, 4243]
-    mac.ps = done(f"4243 4242 S 500 {LATER}\n4250 4242 S 500 {LATER}\n")
+    mac.ps = every(f"4243 4242 S 500 {LATER}\n4250 4242 S 500 {LATER}\n")
     assert probe.is_populated(SCOPE)
     mac.ps = orphan(4250)
     assert probe.is_populated(SCOPE), "seen while 4243 proved the group"
@@ -253,7 +259,7 @@ def test_evidence_ends_with_the_group(
 def test_unreaped_leader_anchors_the_group(
     mac: FakeMac, exists: list[bool], sessions: dict[int, int]
 ) -> None:
-    mac.ps = done(f"4242 4242 Z 0 -\n4243 4242 S 500 {LATER}\n")
+    mac.ps = every(f"4242 4242 Z 0 -\n4243 4242 S 500 {LATER}\n")
     probe = mac.groups()
     with pytest.raises(GroupUnproven):
         probe.is_populated(SCOPE)
@@ -286,16 +292,23 @@ def test_only_the_largest_process_target_is_credited(mac: FakeMac) -> None:
     assert source.read({}, {"r100": holds["r100"]}).held == {"r100": 3 * 1024}
 
 
-@pytest.mark.parametrize("rc", [0, 1])
-def test_existing_group_ps_does_not_list_is_unknown(
-    mac: FakeMac, exists: list[bool], rc: int
-) -> None:
-    mac.ps = done(rc=rc)
+def test_existing_group_ps_does_not_list_is_unknown(mac: FakeMac, exists: list[bool]) -> None:
+    mac.ps = every(f"5000 5000 S 1 {T0}\n")
     with pytest.raises(ProbeError, match="lists no member") as info:
         mac.groups().scope_state(SCOPE)
     assert not isinstance(info.value, ScopeGone)
     exists[:] = [True, False]
     assert mac.groups().is_drained(SCOPE)
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+def test_an_empty_list_of_processes_is_never_an_empty_group(
+    mac: FakeMac, exists: list[bool], rc: int
+) -> None:
+    mac.ps = done(rc=rc)
+    exists[:] = [True, False]
+    with pytest.raises(ProbeError, match="lists no process"):
+        mac.groups().is_drained(SCOPE)
 
 
 @pytest.mark.parametrize("bad", [done(rc=2), done(rc=1, stderr="ps: denied"), done("junk")])
