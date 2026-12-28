@@ -83,6 +83,7 @@ _PYTEST_SUMMARY = re.compile(
     rf"(?:no tests ran|{_PYTEST_COUNT}(?:, {_PYTEST_COUNT})*)"
     r" in \d+\.\d+s(?: \((?:\d+ days?, )?\d+:\d\d:\d\d\))?"
 )
+_PYTEST_FAILURES = re.compile(r"(?:^|, )(\d+) (?:subtests )?(?:failed|errors?)\b")
 
 
 class YamlError(ValueError):
@@ -552,18 +553,26 @@ def _line_of(mapping: Mapping[str, Node], name: str) -> int:
 
 
 def _step_problems(name: str, job: str, body: Mapping[str, Node]) -> list[str]:
-    """Steps that are there but are not a list of mappings. A job may also have none."""
+    """Steps that are no list of mappings, or that do nothing.
+
+    Only a job that calls a reusable workflow may have no steps. ``steps`` and ``uses`` count here
+    however they are written, as capitals are a problem of their own.
+    """
     if "steps" not in body:
-        return []
+        if {"steps", "uses"} & {key.casefold() for key in body}:
+            return []
+        return [f"{name}:{_line(job)}: job {job}: has neither steps nor uses"]
     where = f"{name}:{_line_of(body, 'steps')}: job {job}"
     steps = body["steps"]
     if not isinstance(steps, list) or not steps:
         return [f"{where}: steps must be a list with at least one step"]
-    return [
-        f"{where}: step {number} is not a mapping"
-        for number, step in enumerate(steps, 1)
-        if not isinstance(step, dict)
-    ]
+    problems: list[str] = []
+    for number, step in enumerate(steps, 1):
+        if not isinstance(step, dict):
+            problems.append(f"{where}: step {number} is not a mapping")
+        elif "run" not in step and "uses" not in {key.casefold() for key in step}:
+            problems.append(f"{where}: step {number} has neither uses nor run")
+    return problems
 
 
 def _job_problems(name: str, job: str, body: Node) -> list[str]:
@@ -724,15 +733,21 @@ def pytest_counts(output: str) -> tuple[int, str]:
     return int(passed[1]) if passed else 0, last
 
 
+def pytest_failures(summary: str) -> int:
+    """How many failures and errors a closing line of pytest counts, also those of subtests."""
+    return sum(int(count) for count in _PYTEST_FAILURES.findall(summary))
+
+
 def pytest_step(root: Path, run: Runner, args: Sequence[str]) -> list[Result]:
     """Run pytest without ``PYTEST_ADDOPTS``, which could narrow what is meant to run.
 
-    At least one test has to pass: a run where all were skipped proves nothing.
+    At least one test has to pass: a run where all were skipped proves nothing. A summary that
+    counts a failure or an error fails the step, whatever the exit code says.
     """
     env = {name: value for name, value in os.environ.items() if name != "PYTEST_ADDOPTS"}
     done = run([sys.executable, "-m", "pytest", "-q", *args], root, env)
     passed, counts = pytest_counts(done.output)
-    ok = done.code == 0 and passed > 0
+    ok = done.code == 0 and passed > 0 and pytest_failures(counts) == 0
     return [Result(ok, f"exit code {done.code}: {counts}", done.output)]
 
 

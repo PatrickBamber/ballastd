@@ -133,7 +133,7 @@ def test_a_missing_version_comment_is_only_a_note(comment: str) -> None:
     assert notes == [f"x.yml:6: a/b@{SHA} has no '# vX.Y.Z' comment"]
 
 
-JOB = "    runs-on: x\n"
+JOB = "    steps: [{run: x}]\n"
 GOOD = HEAD + JOB
 TOP = f"jobs:\n  a:\n{JOB}"
 
@@ -155,7 +155,7 @@ TOP = f"jobs:\n  a:\n{JOB}"
         GOOD + "    permissions:\n      contents: write\n",
         GOOD + "    permissions:\n\n      id-token: write\n",
         GOOD + '    "permissions": {issues: none}\n',
-        GOOD + "  b: {permissions: write-all}\n",
+        GOOD + "  b: {steps: [{run: x}], permissions: write-all}\n",
         GOOD + "  b:\n",
         "permissions:\n  contents: read\n",
         "permissions:\n  contents: read\njobs: {}\n",
@@ -249,6 +249,7 @@ def test_a_loose_action_behind_a_key_with_capitals_is_two_problems() -> None:
 
 
 NO_STEPS = "steps must be a list with at least one step"
+NOTHING_TO_DO = "step 1 has neither uses nor run"
 
 
 @pytest.mark.parametrize("permissions", ["", "    permissions: {contents: read}\n"])
@@ -264,6 +265,10 @@ NO_STEPS = "steps must be a list with at least one step"
         ("steps:\n      - run: x\n      -", "step 2 is not a mapping"),
         ("steps:\n      - - run: x", "step 1 is not a mapping"),
         ("uses: ./w.yml\n    steps: bad", NO_STEPS),
+        ("steps: [{}]", NOTHING_TO_DO),
+        ("steps: [{name: x}]", NOTHING_TO_DO),
+        ("steps: [{Run: x}]", NOTHING_TO_DO),
+        ("steps: [{run: x}, {}]", "step 2 has neither uses nor run"),
     ],
 )
 def test_steps_that_are_no_list_of_mappings_are_found(
@@ -272,6 +277,13 @@ def test_steps_that_are_no_list_of_mappings_are_found(
     text = f"{HEAD}{permissions}    {steps}\n"
     line = text[: text.index("steps:")].count("\n") + 1
     assert workflow_problems("x.yml", text) == ([f"x.yml:{line}: job a: {problem}"], [])
+
+
+@pytest.mark.parametrize("body", ["{}", "{runs-on: x}", "{env: {uses: x, steps: y}}"])
+def test_a_job_without_steps_or_a_workflow_is_found(body: str) -> None:
+    text = f"permissions:\n  contents: read\njobs:\n  a: {body}\n"
+    problems, _ = workflow_problems("x.yml", text)
+    assert "x.yml:4: job a: has neither steps nor uses" in problems
 
 
 @pytest.mark.parametrize("body", ["uses: ./w.yml", "steps: [{run: x}]", "steps:\n    - run: x"])
