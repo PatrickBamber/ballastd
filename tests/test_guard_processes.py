@@ -11,7 +11,7 @@ import pytest
 
 from ballastd.guard import processes, windows
 from ballastd.probes.cgroup_v2 import CgroupV2Probe
-from ballastd.probes.process_group import ProcessGroupProbe
+from ballastd.probes.process_group import ProcessGroupProbe, parse_lstart
 from ballastd.probes.windows_jobs import WindowsJobProbe, job_name
 from tests.test_guard_platform import BOOT, FakeLibproc, FakeWindowsApi, detail
 from tests.windows_fakes import FakeWindows
@@ -20,16 +20,22 @@ SCOPE = "/ballast/workload"
 US = 1_000_000
 
 
-def test_the_group_of_a_workload_is_listed() -> None:
+def test_the_group_of_a_workload_and_what_left_it_are_listed() -> None:
+    began = "Tue Dec 22 09:05:01 2026"
+    scope = "/ballast-pgrp/70-1"
+    rows = [(70, 70, "S"), (71, 70, "S"), (72, 70, "Z"), (80, 80, "S"), (81, 81, "S")]
+
     def ps(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
-        began = "Tue Dec 22 09:05:01 2026"
-        rows = [(70, "S"), (71, "S"), (72, "Z")]
-        text = "".join(f"{pid} 70 {state} 100 {began}\n" for pid, state in rows)
+        text = "".join(f"{pid} 1 {group} {state} 100 {began}\n" for pid, group, state in rows)
         return subprocess.CompletedProcess(argv, 0, text, "")
 
-    read = processes.scope_reader(ProcessGroupProbe(runner=ps))
+    probe = ProcessGroupProbe(runner=ps)
+    read = processes.scope_reader(probe)
     assert read is not None
-    assert read("/ballast-pgrp/70-1") == (70, 71)
+    assert read(scope) == (70, 71)
+    started = parse_lstart(began)
+    probe._known[scope, "escapees"] = frozenset({(80, started), (81, started - 5)})
+    assert read(scope) == (70, 71, 80)
 
 
 def test_the_job_of_a_workload_is_listed_through_its_bookkeeping() -> None:

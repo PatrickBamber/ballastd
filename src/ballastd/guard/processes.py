@@ -449,8 +449,9 @@ class WindowsProcessTable:
 def scope_reader(probe: object) -> Callable[[str], tuple[int, ...]] | None:
     """Every PID of a workload's scope as ``probe`` knows it, or ``None`` if it has no scopes.
 
-    It may be called from a worker thread. On Windows a process that left its job is named
-    only once a sweep has found it.
+    It may be called from a worker thread, and records nothing. On macOS nobody has to prove
+    whose group it is, as too much is better left alone than too little. On Windows
+    a process that left its job is named only once a sweep has found it.
     """
     if isinstance(probe, CgroupV2Probe):
         return probe.scope_pids
@@ -459,7 +460,15 @@ def scope_reader(probe: object) -> Callable[[str], tuple[int, ...]] | None:
 
         def of_group(scope: str) -> tuple[int, ...]:
             pgid, _ = parse_group_scope(scope)
-            return tuple(row.pid for row in groups.members(pgid) if not row.zombie)
+            escaped: frozenset[tuple[int, int]] = frozenset()
+            with suppress(ProbeError):
+                escaped = groups.escapees(scope)
+            listed, _ = groups._every()
+            return tuple(
+                pid
+                for pid, (_, row) in listed.items()
+                if not row.zombie and (row.pgid == pgid or (pid, row.started) in escaped)
+            )
 
         return of_group
     if isinstance(probe, WindowsJobProbe):
