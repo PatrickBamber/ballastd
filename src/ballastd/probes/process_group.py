@@ -64,8 +64,10 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from pydantic import TypeAdapter
+
 from ballastd.errors import ProbeError, ScopeGone
-from ballastd.lease import ProcessIdentity
+from ballastd.lease import BootId, ProcessIdentity
 from ballastd.probes.linux_uma import count, reading
 from ballastd.probes.macos_private import PrivateMemoryReader
 from ballastd.probes.macos_uma import MacosUnifiedMemoryProbe, Runner, run_tool
@@ -249,12 +251,16 @@ def _trackable(member: GroupMember) -> bool:
 
 
 def _parse_processes(text: str, kind: str) -> tuple[str, Escapees]:
+    """Boot id and processes of a record; :class:`ValueError` if no daemon wrote it like that.
+
+    A record without a process is damaged too, as an empty one is deleted, never stored.
+    """
     data = json.loads(text)
     if not isinstance(data, dict) or set(data) != {"boot_id", kind}:
         raise ValueError("unexpected fields")
-    boot_id, rows = data["boot_id"], data[kind]
-    if not isinstance(boot_id, str) or not isinstance(rows, list):
-        raise ValueError("unexpected types")
+    boot_id, rows = TypeAdapter(BootId).validate_python(data["boot_id"]), data[kind]
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("no list of processes")
     found = set()
     for row in rows:
         if not isinstance(row, list) or [type(value) for value in row] != [int, int]:
@@ -517,6 +523,7 @@ class ProcessGroupProbe:
             identified = frozenset((row.pid, row.started or 0) for row in group)
             if unclear:
                 problem = ProbeError(f"ps lists a process of {scope} that cannot be read")
+            if problem is not None:
                 record |= self.escapees(scope)
             self._remember(scope, record, identified, settled=problem is None)
             if problem is not None:
@@ -526,19 +533,24 @@ class ProcessGroupProbe:
             return ScopeProcesses(group, escaped)
 
     def _remember(self, scope: str, escaped: Escapees, members: Escapees, *, settled: bool) -> None:
-        """Keep what a look found. If it has not ``settled``, nobody seen earlier is dropped,
-        nor if the escapees cannot be stored: whoever is in no record would be lost."""
+        """Keep what a look found. If it has not ``settled``, nobody seen earlier is dropped.
+
+        Whoever moves from one record to the other is stored in the new one before the old one
+        lets go of them. So a write that fails, or a crash, leaves them in both, never in none.
+        """
         with self._lock:
             seen = self._seen.get(scope, frozenset())
             if members:
                 self._seen[scope] = seen | members
         earlier = self._recorded(scope, _MEMBERS)
+        kept = members if settled else earlier | members
         try:
-            self._record(scope, _ESCAPEES, escaped)
+            self._record(scope, _MEMBERS, kept | (earlier & escaped))
         except ProbeError:
-            self._record(scope, _MEMBERS, earlier | members)
+            self._record(scope, _ESCAPEES, self.escapees(scope) | escaped)
             raise
-        self._record(scope, _MEMBERS, members if settled else earlier | members)
+        self._record(scope, _ESCAPEES, escaped)
+        self._record(scope, _MEMBERS, kept)
         if settled and members:
             with self._lock:
                 self._seen[scope] = members
