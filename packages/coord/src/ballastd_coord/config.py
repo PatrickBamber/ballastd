@@ -7,11 +7,12 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Final
 
+from ballastd_coord.critical import DEFAULT_TIER, TIERS
 from ballastd_coord.queuepolicy import POLICIES
 
 __all__ = [
@@ -59,6 +60,13 @@ longest_s = 900
 policy = "auto"
 # Whoever has waited this long goes ahead of all that waited less, in seconds. 0 turns it off.
 ageing_s = 300
+# In the critical-path order, the score rises by this for each second after ageing_s instead.
+ageing_boost = 100
+# The tier of a job without --tier: "critical", "high", "normal" or "background".
+default_tier = "normal"
+# Whether jobs that others wait for, and those of a higher tier, go first as soon as any job uses
+# --tier, --depends-on or --blocks. Dependencies count in any case.
+critical_path = true
 # Whether a job that fits may pass one that is ahead of it and does not fit.
 backfill = false
 
@@ -135,6 +143,9 @@ class QueueSettings:
     policy: str = AUTO
     ageing_s: float = 300.0
     backfill: bool = False
+    ageing_boost: float = 100.0
+    default_tier: str = DEFAULT_TIER
+    critical_path: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,7 +289,7 @@ def _jobs(data: Mapping[str, object]) -> JobSettings:
 
 def _queue(data: Mapping[str, object]) -> QueueSettings:
     default = QueueSettings()
-    table = _table(data, "queue", frozenset({"policy", "ageing_s", "backfill"}))
+    table = _table(data, "queue", frozenset(each.name for each in fields(default)))
     policy = table.get("policy", default.policy)
     ageing = table.get("ageing_s", default.ageing_s)
     backfill = table.get("backfill", default.backfill)
@@ -291,7 +302,16 @@ def _queue(data: Mapping[str, object]) -> QueueSettings:
         raise wrong
     if not isinstance(backfill, bool):
         raise ConfigError("[queue] backfill has to be true or false")
-    return QueueSettings(policy, float(ageing), backfill)
+    boost = table.get("ageing_boost", default.ageing_boost)
+    if isinstance(boost, bool) or not isinstance(boost, int | float) or not 0.01 <= boost <= 1e6:
+        raise ConfigError("[queue] ageing_boost has to be a number, from 0.01 to 1000000")
+    tier = table.get("default_tier", default.default_tier)
+    if not isinstance(tier, str) or tier not in TIERS:
+        raise ConfigError(f"[queue] default_tier has to be one of {', '.join(TIERS)}")
+    critical = table.get("critical_path", default.critical_path)
+    if not isinstance(critical, bool):
+        raise ConfigError("[queue] critical_path has to be true or false")
+    return QueueSettings(policy, float(ageing), backfill, float(boost), tier, critical)
 
 
 def read(path: Path | None = None) -> str | None:

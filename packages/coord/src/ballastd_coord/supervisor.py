@@ -29,6 +29,7 @@ from typing import Any, Final
 
 from ballastd_coord import jobs, platforms
 from ballastd_coord.config import Config
+from ballastd_coord.dependencies import DependencyError, Graph
 from ballastd_coord.jobs import Jobs, Output, Record, UnknownJob
 from ballastd_coord.notify import Notifier, Plan
 from ballastd_coord.registry import Registry
@@ -41,6 +42,7 @@ _STARTS_WITHIN_S: Final = 30.0
 _DRAINS_WITHIN_S: Final = 1.0
 _FORCES_WITHIN_S: Final = 5.0
 _GAVE_UP: Final = 75
+_DEPENDENCY_FAILED: Final = 76
 
 
 class Refused(Exception):
@@ -92,16 +94,32 @@ def submit(asked: Submission, config: Config, registry: Registry) -> tuple[Recor
         active = sum(not each.finished for each in records)
         if active >= limits.active:
             raise Refused(f"{active} jobs are not done yet, and jobs.active allows {limits.active}")
+        graph = Graph(registry, limits.grace_s)
+        try:
+            depends_on, blocks = graph.check(asked.record.depends_on, asked.record.blocks)
+        except DependencyError as exc:
+            raise Refused(str(exc)) from None
         salt = os.urandom(16).hex()
         record = replace(
             asked.record,
             key=key,
             salt=salt,
             request=_request(salt, asked),
+            depends_on=depends_on,
+            blocks=blocks,
         )
         record, lock = store.create(record)
+        try:
+            if blocks:
+                graph.link(record.id, blocks)
+        except BaseException:
+            os.close(lock)
+            raise
     try:
         problem = _launch(store, record, asked, config)
+        if problem is not None and blocks:
+            with registry.locked(), suppress(OSError):
+                Graph(registry, limits.grace_s).unlink(record.id)
     finally:
         os.close(lock)
     if problem is not None:
@@ -409,6 +427,8 @@ class _Supervisor:
             state = "cancelled"
         elif code == _GAVE_UP and self.record.started_at is None:
             state, reason = "gave_up", "it waited too long for its turn or its memory"
+        elif code == _DEPENDENCY_FAILED and self.record.started_at is None:
+            state, reason = "dependency_failed", self._why_not()
         self._save(
             state=state,
             reason=reason,
@@ -417,6 +437,14 @@ class _Supervisor:
             output_bytes=kept.total,
             output_dropped=kept.dropped,
         )
+
+    def _why_not(self) -> str:
+        """In the words of ``bcoord run``, which wrote them down as it ended."""
+        registry = Registry(self._store.root.parent)
+        with registry.locked():
+            ended = registry.ended().values()
+        said = (each["why"] for each in ended if each["submitted"] == self.record.id)
+        return next(said, "") or "a job that it depends on did not succeed"
 
 
 def wait_for_word() -> None:
