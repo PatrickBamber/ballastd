@@ -157,7 +157,7 @@ class Journal:
         Raises :class:`TakenOver` if the journal is neither of ``owner`` nor of ``earlier``,
         and :class:`OSError` if that cannot be told."""
         with self._locked(0, wait_s) as fd:
-            if _owner(fd) not in {each.encode() for each in (owner, earlier) if each}:
+            if not _is_of(_owner(fd), owner, earlier):
                 raise TakenOver
             yield
 
@@ -174,20 +174,37 @@ class Journal:
         finally:
             os.close(fd)
 
-    def claim(self) -> None:
-        """Makes the journal this run's and leaves its records as they are, so that it needs
-        no room on the disk for a new file. Raises :class:`OSError` if it cannot."""
-        with self._locked(os.O_CREAT, _LOCK_WAIT_S) as lock:
-            self._claim(lock)
+    def left_by(self, earlier: str) -> bool:
+        """Whether no run but this one has taken the journal over since it was of ``earlier``,
+        which is empty if it was of none. Changes nothing.
 
-    def _claim(self, fd: int) -> None:
-        """Names this run as the owner. Until all of it is written nobody is."""
+        Raises :class:`OSError` if that cannot be told."""
+        name = self.named()
+        return name is None or _is_of(name.encode(), self.owner, earlier)
+
+    def claim(self, earlier: str | None = None) -> None:
+        """Makes the journal this run's and leaves its records as they are, so that it needs
+        no room on the disk for a new file. Raises :class:`OSError` if it cannot.
+
+        With ``earlier`` it is taken over from that run only, or if it is of none; raises
+        :class:`TakenOver` if another was faster."""
+        with self._locked(os.O_CREAT, _LOCK_WAIT_S) as lock:
+            self._claim(lock, earlier)
+
+    def _claim(self, fd: int, earlier: str | None) -> None:
+        """Names this run as the owner. If that cannot be written, the one before stays it."""
         name = self.owner.encode()
-        if _owner(fd) != name:
-            os.lseek(fd, 0, os.SEEK_SET)
-            if os.write(fd, name) != len(name):
-                raise OSError("the owner of the journal could not be written")
-            os.ftruncate(fd, len(name))
+        before = _owner(fd)
+        if before == name:
+            return
+        if earlier is not None and before and not _is_of(before, self.owner, earlier):
+            raise TakenOver
+        try:
+            _write_owner(fd, name)
+        except OSError:
+            with suppress(OSError):
+                _write_owner(fd, before)
+            raise
 
     def read(self) -> tuple[Hold, ...] | None:
         """The records, or ``None`` if there is no file. Changes nothing.
@@ -222,10 +239,11 @@ class Journal:
                 self.path.replace(self.path.with_name(BAD_NAME))
             return (), f"the guard's journal was damaged and is now {BAD_NAME}"
 
-    def save(self, holds: Collection[Hold]) -> None:
+    def save(self, holds: Collection[Hold], earlier: str | None = None) -> None:
         """Atomic and durable. Raises :class:`OSError` and leaves the old file if it cannot.
 
-        The journal is this run's from then on. Nothing may be paused before that."""
+        The journal is this run's from then on. Nothing may be paused before that. For
+        ``earlier`` see :meth:`claim`."""
         if len(holds) > MOST_HOLDS:
             raise OSError("too many processes to record")
         if any(len(each.previous) > _MOST_PRIORITIES for each in holds):
@@ -255,7 +273,7 @@ class Journal:
                 handle.flush()
                 os.fsync(handle.fileno())
             with self._locked(os.O_CREAT, _LOCK_WAIT_S) as lock:
-                self._claim(lock)
+                self._claim(lock, earlier)
                 self._replace(temporary)
         finally:
             temporary.unlink(missing_ok=True)
@@ -274,6 +292,28 @@ class Journal:
 def _owner(fd: int) -> bytes:
     os.lseek(fd, 0, os.SEEK_SET)
     return os.read(fd, 4 * _OWNER_BYTES)
+
+
+def _write_owner(fd: int, name: bytes) -> None:
+    os.lseek(fd, 0, os.SEEK_SET)
+    left = name
+    while left:
+        written = os.write(fd, left)
+        if not written:
+            raise OSError("the owner of the journal could not be written")
+        left = left[written:]
+    os.ftruncate(fd, len(name))
+
+
+def _is_of(found: bytes, owner: str, earlier: str | None) -> bool:
+    """Whether the lock file names ``owner`` or ``earlier``.
+
+    So does one that is part this and part that: ``owner`` began to take over from ``earlier``
+    and could neither finish nor undo it. Tokens are random, so no third one looks like that."""
+    names = owner.encode(), (earlier or "").encode()
+    return bool(found) and all(
+        found[at : at + 1] in {name[at : at + 1] for name in names} for at in range(len(found))
+    )
 
 
 def shared(previous: Mapping[str, int]) -> dict[str, int]:

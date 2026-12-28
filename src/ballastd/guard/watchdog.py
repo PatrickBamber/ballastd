@@ -1,12 +1,13 @@
 """Ends every pause if the daemon can no longer do it itself.
 
-``python -m ballastd.guard.watchdog <held file> <owner>`` reads a line from stdin for every
-sign of life. At the end of the input, on a signal or after :data:`TIMEOUT_S` without a line
-it resumes and restores all that the file lists, then ends. What fails is tried again for a
-few seconds. The file is only read, so what is left then is still there for the next start of
-the daemon. ``owner`` names the run of the daemon that it guards (see
-:mod:`~ballastd.guard.holds`). Until that run has taken the journal over, what the run before
-left in it is released too: the one that the journal names when the watchdog starts. What any
+``python -m ballastd.guard.watchdog <held file> <owner> [<earlier>]`` reads a line from
+stdin for every sign of life. At the end of the input, on a signal or after :data:`TIMEOUT_S`
+without a line it resumes and restores all that the file lists, then ends. What fails is tried
+again for a few seconds. The file is only read, so what is left then is still there for the next
+start of the daemon. ``owner`` names the run of the daemon that it guards (see
+:mod:`~ballastd.guard.holds`). ``earlier`` names the run whose journal the daemon has read and
+not taken over yet; what that one left is released too, until a line says ``own``. The watchdog
+never looks up by itself whose journal it is, as that may be a later daemon by then. What any
 other run has paused is never released. It is its own session, so that a signal to the
 daemon's group does not reach it.
 """
@@ -34,6 +35,9 @@ __all__ = ["TIMEOUT_S", "Guardian", "Watchdog", "main", "watch"]
 
 TIMEOUT_S: Final = 60.0
 _READY: Final = b"ready\n"
+_ALIVE: Final = b"\n"
+_OWN: Final = b"own\n"
+"""Also a sign of life: there is no earlier run (any more) whose pauses may be released."""
 _START_S: Final = 10.0
 _END_S: Final = 10.0
 """How long the daemon waits for the end of its watchdog before it kills it."""
@@ -72,11 +76,14 @@ def watch(
     """Waits until the daemon is lost, releases all that ``path`` lists for ``owner``, or
     still for ``earlier``, and says why."""
     stop = stop or threading.Event()
+    own = threading.Event()
     lines: queue.Queue[bool] = queue.Queue()
 
     def read() -> None:
         with suppress(OSError, ValueError):
-            while stream.readline():
+            while line := stream.readline():
+                if line == _OWN:
+                    own.set()
                 lines.put(True)
         lines.put(False)
 
@@ -95,7 +102,7 @@ def watch(
             if silent >= timeout_s:
                 why = "no sign of life"
                 break
-    _release(path, host, owner, earlier)
+    _release(path, host, owner, None if own.is_set() else earlier)
     return why
 
 
@@ -143,31 +150,28 @@ def _release(path: Path, host: GuardHost, owner: str, earlier: str | None) -> No
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 2:
+    if len(argv) not in (2, 3):
         return 2
     platforms: Any = importlib.import_module("ballastd.guard.platforms")
     host: GuardHost | None = platforms.host_for_this_system()
     if host is None:
         return 2
     host.table.boot_id()
-    path = Path(argv[0])
-    try:
-        earlier = holds.Journal(path).named()
-    except OSError:
-        return 2
+    earlier = argv[2] if len(argv) == 3 else None
     stop = threading.Event()
     for name in ("SIGTERM", "SIGHUP", "SIGINT"):
         number = getattr(signal, name, None)
         if number is not None:
             signal.signal(number, lambda *_: stop.set())
     os.write(sys.stdout.fileno(), _READY)
-    watch(path, host, sys.stdin.buffer, argv[1], earlier=earlier, stop=stop)
+    watch(Path(argv[0]), host, sys.stdin.buffer, argv[1], earlier=earlier, stop=stop)
     return 0
 
 
-def _spawn(path: Path, owner: str) -> subprocess.Popen[bytes]:
+def _spawn(path: Path, owner: str, earlier: str | None) -> subprocess.Popen[bytes]:
+    names = [owner] if earlier is None else [owner, earlier]
     return subprocess.Popen(
-        [sys.executable, "-m", "ballastd.guard.watchdog", str(path), owner],
+        [sys.executable, "-m", "ballastd.guard.watchdog", str(path), *names],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -176,18 +180,23 @@ def _spawn(path: Path, owner: str) -> subprocess.Popen[bytes]:
 
 
 class Watchdog:
-    """The daemon's end of the watchdog process, which guards what ``owner`` holds."""
+    """The daemon's end of the watchdog process, which guards what ``owner`` holds.
+
+    ``earlier`` says for which run before it may still release, if any. It is asked at each
+    start and each sign of life, and once it is none, that is final for the running process."""
 
     def __init__(
         self,
         path: Path,
         owner: str,
         *,
-        spawn: Callable[[Path, str], subprocess.Popen[bytes]] = _spawn,
+        earlier: Callable[[], str | None] = lambda: None,
+        spawn: Callable[[Path, str, str | None], subprocess.Popen[bytes]] = _spawn,
         start_s: float = _START_S,
     ) -> None:
         self.path = path
         self.owner = owner
+        self._earlier = earlier
         self._spawn = spawn
         self._start_s = start_s
         self._process: subprocess.Popen[bytes] | None = None
@@ -204,7 +213,7 @@ class Watchdog:
     def _start(self) -> bool:
         self.close()
         try:
-            process = self._spawn(self.path, self.owner)
+            process = self._spawn(self.path, self.owner, self._earlier())
         except OSError:
             return False
         ready: list[bytes] = []
@@ -228,7 +237,7 @@ class Watchdog:
             process = self._process
             if process is not None and process.stdin is not None:
                 with suppress(OSError, ValueError):
-                    os.write(process.stdin.fileno(), b"\n")
+                    os.write(process.stdin.fileno(), _ALIVE if self._earlier() else _OWN)
 
     def close(self) -> None:
         with self._lock:

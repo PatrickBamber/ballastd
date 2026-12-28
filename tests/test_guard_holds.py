@@ -697,7 +697,7 @@ def test_a_journal_from_before_there_were_owners_is_taken_over(tmp_path: Path) -
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the state from /proc")
 @pytest.mark.parametrize("later", [False, True])
-def test_a_real_watchdog_releases_for_the_run_the_journal_named_when_it_started(
+def test_a_real_watchdog_releases_for_the_earlier_run_it_was_told_and_no_later_one(
     tmp_path: Path, later: bool
 ) -> None:
     host = host_for_this_system()
@@ -718,10 +718,11 @@ def test_a_real_watchdog_releases_for_the_run_the_journal_named_when_it_started(
     try:
         key = next(row.key for row in host.table.read() if row.key.pid == child.pid)
         records = [holds.Hold(key, host.table.boot_id(), paused=True)]
-        holds.Journal(path).save(records)
+        before = holds.Journal(path)
+        before.save(records)
         host.control.pause(key)
         assert wait_for(True)
-        guardian = watchdog.Watchdog(path, holds.Journal(path).owner)
+        guardian = watchdog.Watchdog(path, holds.Journal(path).owner, earlier=lambda: before.owner)
         assert guardian.ensure()
         if later:
             holds.Journal(path).save(records)
@@ -731,6 +732,65 @@ def test_a_real_watchdog_releases_for_the_run_the_journal_named_when_it_started(
         child.kill()
         child.communicate()
         host.control.close()
+
+
+def test_the_run_before_no_longer_counts_once_this_one_said_the_journal_is_its_own(
+    tmp_path: Path,
+) -> None:
+    host, path = _paused(tmp_path)
+    before = holds.Journal(path).named()
+    assert before is not None
+    _watch(path, host, io.BytesIO(b"\nown\n\n"), owner="nobody", earlier=before)
+    assert host.paused()
+    _watch(path, host, io.BytesIO(b"\n\n"), owner="nobody", earlier=before)
+    assert not host.paused()
+
+
+def test_the_daemon_tells_its_watchdog_when_the_run_before_no_longer_counts(
+    tmp_path: Path,
+) -> None:
+    code = (
+        "import sys; print('ready', flush=True); "
+        "print([line.strip() for line in sys.stdin], flush=True)"
+    )
+    earlier: list[str | None] = ["before"]
+    told: list[tuple[object, ...]] = []
+
+    def spawn(*names: object) -> subprocess.Popen[bytes]:
+        told.append(names)
+        return _python(code)
+
+    path = tmp_path / "held"
+    guardian = watchdog.Watchdog(path, "owner", earlier=lambda: earlier[0], spawn=spawn)
+    assert guardian.ensure()
+    assert told == [(path, "owner", "before")]
+    process = guardian._process
+    assert process is not None
+    assert process.stdin is not None
+    assert process.stdout is not None
+    guardian.beat()
+    earlier[0] = None
+    guardian.beat()
+    process.stdin.close()
+    assert process.stdout.readline().strip() == b"['', 'own']"
+    guardian.close()
+
+
+def test_a_journal_is_taken_over_only_from_the_run_it_was_read_of(tmp_path: Path) -> None:
+    _, path = _paused(tmp_path)
+    second, third = holds.Journal(path), holds.Journal(path)
+    before = second.named()
+    assert before is not None
+    third.claim(before)
+    with pytest.raises(holds.TakenOver):
+        second.claim(before)
+    with pytest.raises(holds.TakenOver):
+        second.save([], before)
+    assert second.named() == third.owner
+    assert len(second.load()[0]) == 1
+    assert not second.left_by(before)
+    assert third.left_by(before)
+    assert sorted(each.name for each in tmp_path.iterdir()) == [holds.FILE_NAME, holds.LOCK_NAME]
 
 
 def test_a_claim_changes_the_owner_and_no_record(tmp_path: Path) -> None:

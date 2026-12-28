@@ -37,7 +37,10 @@ cannot prove that: a daemon replaces its own file at each save, and a clock can 
 A daemon that takes over while something is still paused has its own watchdog running first, or
 leaves the journal alone. It then writes its token at once and keeps the old records, so a full
 disk or a failed look at the processes does not delay that. Until the token is written, its
-watchdog may also release for the run that the lock file named when the watchdog started.
+watchdog may also release for the run whose journal the daemon has read. The daemon looks that up
+before it reads the records and tells the watchdog, which never looks for itself: by then the
+lock file may name a later daemon. A token that cannot be written completely is replaced by the
+one before. If a later daemon has taken over, the pauses are left to that one.
 
 **It works without a daemon.** `ballast-guard watch` runs the same engine in the foreground
 and opens no port. The wrapper counts other wrappers through private slot files.

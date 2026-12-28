@@ -179,7 +179,12 @@ class GuardEngine:
         self._wall = wall
         self._daemon = os.getpid() if daemon_pid is None else daemon_pid
         self._journal = holds.Journal(state_dir / holds.FILE_NAME)
-        self._watchdog = watchdog or Watchdog(self._journal.path, self._journal.owner)
+        self._earlier: str | None = None
+        """The run whose records :attr:`_unrecovered` are, empty if the journal named none or
+        is this run's by now. ``None`` without such records, or if it could not be told."""
+        self._watchdog = watchdog or Watchdog(
+            self._journal.path, self._journal.owner, earlier=lambda: self._earlier or None
+        )
         self._log = GuardLog(state_dir, settings.log_max_bytes)
         self._action = threading.RLock()
         self._lock = threading.RLock()
@@ -226,9 +231,16 @@ class GuardEngine:
             self._release_earlier(self.host)
 
     def _read_journal(self) -> bool:
-        """Takes over the records of an earlier run, once; whether nothing is left to read."""
+        """Takes over the records of an earlier run, once; whether nothing is left to read.
+
+        Whose they are is looked up before they are read. If a later daemon takes the journal
+        over in between, its records do not count as those of the run before."""
         if not self._unread:
             return True
+        try:
+            earlier = self._journal.named() or ""
+        except OSError:
+            earlier = None
         try:
             records, problem = self._journal.load()
         except OSError as exc:
@@ -238,12 +250,18 @@ class GuardEngine:
             self._problem(problem)
         self._unrecovered = tuple(each for each in records if each.paused or each.lowered)
         self._apart = {each.key: each for each in records if not each.paused and not each.lowered}
+        self._earlier = earlier if self._unrecovered else None
         self._unread = False
         return True
 
     def _release_earlier(self, host: GuardHost) -> None:
         """Kept, and tried again at the next step, while they cannot be read or released."""
-        if not self._read_journal() or not self._unrecovered:
+        if not self._read_journal():
+            return
+        if not self._unrecovered:
+            self._earlier = None
+            return
+        if self._left_to_a_later_run():
             return
         try:
             boot_id = host.table.boot_id()
@@ -262,6 +280,36 @@ class GuardEngine:
             self._apart = {}
         self._watch_earlier(host)
         self._save()
+        if not self._unrecovered:
+            self._earlier = None
+
+    def _left_to_a_later_run(self) -> bool:
+        """Whether another daemon has taken the journal over since it was read, or since it was
+        this run's. That one has read the same records, and may have paused the same processes
+        again, so they are no longer for this run to undo or to guard."""
+        if self._earlier is None:
+            return False
+        try:
+            if self._journal.left_by(self._earlier):
+                return False
+        except OSError:
+            return False
+        self._problem("another guard has taken over what an earlier run left paused or lowered")
+        self._unrecovered = ()
+        self._earlier = None
+        self._owns = False
+        if not self._lowered():
+            self._apart = {}
+        return True
+
+    def _own(self) -> None:
+        """The journal is this run's now, and the watchdog releases for no other."""
+        if self._owns:
+            return
+        self._owns = True
+        if self._earlier is not None or self._unrecovered:
+            self._earlier = ""
+        self._watchdog.beat()
 
     def _watch_earlier(self, host: GuardHost) -> None:
         """Has a watchdog of this run ready for what an earlier one left paused, and then
@@ -275,11 +323,13 @@ class GuardEngine:
         if self._owns:
             return
         try:
-            self._journal.claim()
+            self._journal.claim(self._earlier)
+        except holds.TakenOver:
+            return
         except OSError as exc:
             self._problem(f"the guard's journal cannot be taken over: {exc.strerror or exc}")
             return
-        self._owns = True
+        self._own()
 
     def step(self) -> Relief | None:
         """One look and what follows from it. What it asks of declared workloads."""
@@ -1136,11 +1186,13 @@ class GuardEngine:
         if not self._owns and any(each.paused for each in records) and not self._watched():
             return False
         try:
-            self._journal.save(records)
+            self._journal.save(records, self._earlier)
+        except holds.TakenOver:
+            return False
         except OSError as exc:
             self._problem(f"the guard's journal cannot be written: {exc.strerror or exc}")
             return False
-        self._owns = True
+        self._own()
         return True
 
     def _watched(self) -> bool:

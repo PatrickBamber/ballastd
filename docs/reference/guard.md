@@ -209,6 +209,8 @@ macOS and Windows are tested in CI only, not on real hardware.
   that cannot resume at once what an earlier run left paused starts its own watchdog before it
   takes over, and takes over even if it cannot save new records. If it cannot start one, it
   leaves the file to the earlier watchdog, holds nothing new, and tries again at every step.
+  If yet another daemon has taken the file over meanwhile, it leaves what it had not released to
+  that one, also when it ends.
 - **While nobody can tell who belongs to a declared workload or a reservation, the guard
   changes no process** and does not ask declared workloads to make room. That is so while the
   ledger, or one of their cgroups, process groups or Job Objects, cannot be read. It

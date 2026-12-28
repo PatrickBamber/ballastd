@@ -425,12 +425,14 @@ def _check_state(world: World, stepped: bool) -> None:
 def _run(world: World, script: list[tuple[str, int, int]]) -> None:
     save = holds.Journal.save
 
-    def guarded_save(journal: holds.Journal, records: Collection[holds.Hold]) -> None:
+    def guarded_save(
+        journal: holds.Journal, records: Collection[holds.Hold], earlier: str | None = None
+    ) -> None:
         if world.full or world.saves_left == 0:
             raise OSError(28, "No space left on device")
         if world.saves_left is not None:
             world.saves_left -= 1
-        save(journal, records)
+        save(journal, records, earlier)
 
     with pytest.MonkeyPatch.context() as patched:
         patched.setattr(holds.Journal, "save", guarded_save)
@@ -507,11 +509,13 @@ def test_a_journal_that_fails_after_the_first_save_loses_nothing(
     save = holds.Journal.save
     left = [saves]
 
-    def limited(journal: holds.Journal, records: Collection[holds.Hold]) -> None:
+    def limited(
+        journal: holds.Journal, records: Collection[holds.Hold], earlier: str | None = None
+    ) -> None:
         if not left[0]:
             raise OSError(28, "No space left on device")
         left[0] -= 1
-        save(journal, records)
+        save(journal, records, earlier)
 
     with pytest.MonkeyPatch.context() as patched:
         patched.setattr(holds.Journal, "save", limited)

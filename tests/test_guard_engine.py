@@ -6,9 +6,10 @@ import errno
 import io
 import os
 import subprocess
+import sys
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,15 @@ from ballastd.guard import engine as engine_module
 from ballastd.guard import holds, watchdog
 from ballastd.guard.engine import GuardEngine, InvalidTicketTarget, UnknownTicket
 from ballastd.guard.log import GuardLog
-from ballastd.guard.model import Effect, ProcessKey, ProcessRow, Relief
+from ballastd.guard.model import (
+    ControlError,
+    Effect,
+    GuardHost,
+    ProcessKey,
+    ProcessRow,
+    Relief,
+)
+from ballastd.guard.platforms import host_for_this_system
 from ballastd.guard.processes import LinuxProcessTable, MacosIdentity, MacosProcessTable
 from ballastd.guard.settings import GuardSettings
 from ballastd.guard.synthetic import SyntheticGuardHost
@@ -1446,6 +1455,230 @@ def test_a_watchdog_that_may_release_for_the_run_before_leaves_a_later_run_alone
     third.save([holds.Hold(key, host.boot_id(), paused=True)])
     _daemon_lost(host, journal, second.owner, journal.owner)
     assert host.paused() == {key}
+
+
+@pytest.mark.parametrize("fault", ["once", "rest", "undo"])
+def test_a_short_write_of_the_owner_leaves_no_pause_that_no_watchdog_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """The rest can be written, or only the owner before can be put back, or not even that."""
+    host, key, journal = _refused_recovery(tmp_path)
+    dog = Dog()
+    engine = engine_for(host, tmp_path, watchdog=dog)
+    own = engine._journal.owner
+    write = os.write
+    cut: list[int] = []
+
+    def short(fd: int, data: bytes) -> int:
+        if data == own.encode() and not (cut and fault == "once"):
+            cut.append(fd)
+            return write(fd, data[:10])
+        failing = fault == "undo" or (fault == "rest" and own.encode().endswith(data))
+        if cut and data and failing:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write(fd, data)
+
+    with monkeypatch.context() as patch:
+        _full(patch)
+        patch.setattr(os, "write", short)
+        engine.recover()
+    assert cut
+    assert host.paused() == {key}
+    assert dog.alive()
+    if fault != "undo":
+        assert _owner(tmp_path) == (own if fault == "once" else journal.owner)
+    _daemon_lost(host, journal, own, journal.owner)
+    assert not host.paused()
+
+
+def test_a_claim_that_was_cut_short_is_finished_at_the_next_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, key, journal = _refused_recovery(tmp_path)
+    engine = engine_for(host, tmp_path, watchdog=Dog())
+    own = engine._journal.owner
+    write = os.write
+    cut: list[int] = []
+
+    def short(fd: int, data: bytes) -> int:
+        if data == own.encode():
+            cut.append(fd)
+            return write(fd, data[:10])
+        if cut:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write(fd, data)
+
+    with monkeypatch.context() as patch:
+        _full(patch)
+        patch.setattr(os, "write", short)
+        engine.recover()
+    assert _owner(tmp_path) == own[:10] + journal.owner[10:]
+    run(engine, host, 2)
+    assert host.paused() == {key}
+    assert _owner(tmp_path) == own
+
+
+class _Stopped:
+    """A real process that a run of the daemon left stopped, and the next daemon, which
+    cannot resume it for now."""
+
+    def __init__(self, path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.path = path / holds.FILE_NAME
+        self.patch = monkeypatch
+        self.hosts: list[GuardHost] = []
+        self.child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        first = self.host()
+        self.key = next(row.key for row in first.table.read() if row.key.pid == self.child.pid)
+        self.records = [holds.Hold(self.key, first.table.boot_id(), paused=True)]
+        self.first = holds.Journal(self.path)
+        self.first.save(self.records)
+        first.control.pause(self.key)
+        assert self.waits_for(stopped=True)
+        self.second = self.host()
+        self.refuse(True)
+        self.engine = GuardEngine(self.second, CONFIG, path)
+
+    def host(self) -> GuardHost:
+        found = host_for_this_system()
+        assert found is not None
+        self.hosts.append(found)
+        return found
+
+    def refuse(self, refused: bool) -> None:
+        resume = self.hosts[0].control.resume
+
+        def refusing(key: ProcessKey) -> None:
+            if refused:
+                raise ControlError("not now")
+            resume(key)
+
+        self.patch.setattr(self.second.control, "resume", refusing)
+
+    def blind(self) -> None:
+        def broken() -> str:
+            raise ProbeError("not now")
+
+        self.patch.setattr(self.second.table, "boot_id", broken)
+
+    def later_daemon(self) -> holds.Journal:
+        """It resumes the process, takes the journal over and stops the process again."""
+        later, control = holds.Journal(self.path), self.hosts[0].control
+        control.resume(self.key)
+        assert self.waits_for(stopped=False)
+        later.save(self.records)
+        control.pause(self.key)
+        assert self.waits_for(stopped=True)
+        return later
+
+    def stopped(self) -> bool:
+        stat = Path(f"/proc/{self.child.pid}/stat").read_text(encoding="utf-8")
+        return stat.rpartition(")")[2].split()[0] == "T"
+
+    def waits_for(self, *, stopped: bool) -> bool:
+        deadline = time.monotonic() + 5
+        while self.stopped() != stopped and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return self.stopped() == stopped
+
+    def end(self) -> None:
+        self.child.kill()
+        self.child.wait()
+        self.engine.close()
+        for each in self.hosts:
+            each.control.close()
+
+
+@pytest.fixture
+def left(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Stopped]:
+    if not sys.platform.startswith("linux"):
+        pytest.skip("reads the state from /proc")
+    found = _Stopped(tmp_path, monkeypatch)
+    yield found
+    found.end()
+
+
+@pytest.mark.parametrize("blind", [True, False])
+@pytest.mark.parametrize("watched", [True, False])
+def test_a_daemon_that_ends_leaves_the_pause_of_a_later_one_alone(
+    left: _Stopped, blind: bool, watched: bool
+) -> None:
+    left.engine.recover()
+    assert left.first.named() == left.engine._journal.owner
+    dog = left.engine._watchdog
+    assert isinstance(dog, watchdog.Watchdog)
+    assert dog.alive()
+    if not watched:
+        process = dog._process
+        assert process is not None
+        process.kill()
+        process.wait()
+    later = left.later_daemon()
+    left.refuse(False)
+    if blind:
+        left.blind()
+    left.engine.close()
+    assert left.stopped()
+    assert left.first.named() == later.owner
+
+
+def test_a_daemon_with_pauses_of_its_own_does_not_take_the_journal_back_when_it_ends(
+    tmp_path: Path,
+) -> None:
+    host, key, journal = _refused_recovery(tmp_path)
+    heavy(host, 24)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path, watchdog=Dog())
+    engine.recover()
+    run(engine, host, 10)
+    assert host.paused() == {key, *new}
+    later = holds.Journal(journal.path)
+    records = later.load()[0]
+    later.save(records)
+    host.refused.clear()
+    engine.close()
+    assert host.paused() == {key}
+    assert _owner(tmp_path) == later.owner
+    assert later.load()[0] == records
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_daemon_that_takes_over_while_the_watchdog_starts_keeps_its_pause(
+    left: _Stopped, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    spawn: Callable[..., subprocess.Popen[bytes]] = watchdog._spawn
+    later: list[holds.Journal] = []
+
+    def overtaken(*names: Any) -> subprocess.Popen[bytes]:
+        if when == "before":
+            later.append(left.later_daemon())
+        process = spawn(*names)
+        if when == "after":
+            later.append(left.later_daemon())
+        return process
+
+    monkeypatch.setattr(left.engine._watchdog, "_spawn", overtaken)
+    left.blind()
+    left.engine.recover()
+    assert len(later) == 1
+    assert left.first.named() == later[0].owner
+    left.engine.close()
+    assert left.stopped()
+    assert left.first.named() == later[0].owner
+
+
+@pytest.mark.parametrize("claimed", [True, False])
+def test_a_real_watchdog_ends_an_inherited_pause_though_the_new_daemon_saved_nothing(
+    left: _Stopped, monkeypatch: pytest.MonkeyPatch, claimed: bool
+) -> None:
+    left.blind()
+    with monkeypatch.context() as patch:
+        _full(patch, lock_too=not claimed)
+        left.engine.recover()
+        owner = left.engine._journal.owner if claimed else left.first.owner
+        assert left.first.named() == owner
+        assert left.stopped()
+        left.engine.close()
+    assert left.waits_for(stopped=False)
 
 
 @pytest.mark.parametrize("steps", [0, 5])
