@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import os
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from ballastd import hostos
 from ballastd.guard import holds, watchdog
 from ballastd.guard.model import ProcessKey
 from ballastd.guard.synthetic import SyntheticGuardHost
@@ -293,3 +296,94 @@ def test_what_a_child_gets_back(
     above: dict[str, int], own: dict[str, int], found: dict[str, int]
 ) -> None:
     assert holds.inherited(above, own) == found
+
+
+class _Flaky(SyntheticGuardHost):
+    """Its first ``failures`` resumes fail; ``during`` runs in each of them."""
+
+    def __init__(self, failures: int, during: Callable[[], None] = lambda: None) -> None:
+        super().__init__()
+        self.failures = failures
+        self.during = during
+        self.tried: list[ProcessKey] = []
+
+    def resume(self, key: ProcessKey) -> None:
+        self._find(key)
+        self.tried.append(key)
+        if len(self.tried) <= self.failures:
+            self.during()
+            raise OSError(errno.EAGAIN, "try again")
+        super().resume(key)
+
+
+def _held(host: SyntheticGuardHost, tmp_path: Path, count: int = 1) -> list[ProcessKey]:
+    keys = [host.spawn("a") for _ in range(count)]
+    for key in keys:
+        host.pause(key)
+    holds.Journal(tmp_path / holds.FILE_NAME).save([record(key) for key in keys])
+    return keys
+
+
+def test_the_watchdog_tries_again_what_it_could_not_resume(tmp_path: Path) -> None:
+    host = _Flaky(failures=1)
+    (key,) = _held(host, tmp_path)
+    path = tmp_path / holds.FILE_NAME
+    assert watchdog.watch(path, host.host, io.BytesIO(b"")) == "end of input"
+    assert host.tried == [key, key]
+    assert not host.paused()
+
+
+def test_the_watchdog_tries_again_to_read_the_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _Flaky(failures=0)
+    _held(host, tmp_path)
+    opened = hostos.open_private
+    refused = [errno.EMFILE, errno.EIO]
+
+    def flaky(path: Path, flags: int, feature: str) -> int:
+        if refused:
+            raise OSError(refused.pop(), "not now")
+        return opened(path, flags, feature)
+
+    monkeypatch.setattr(hostos, "open_private", flaky)
+    watchdog.watch(tmp_path / holds.FILE_NAME, host.host, io.BytesIO(b""))
+    assert not host.paused()
+
+
+def test_the_watchdog_tries_a_process_that_ended_meanwhile_no_more(tmp_path: Path) -> None:
+    host = _Flaky(failures=2)
+    first, second = _held(host, tmp_path, 2)
+    host.during = lambda: host.exit(second) if len(host.tried) == 2 else None
+    watchdog.watch(tmp_path / holds.FILE_NAME, host.host, io.BytesIO(b""))
+    assert host.tried == [second, first, first]
+    assert not host.paused()
+
+
+def test_the_watchdog_gives_up_in_time_and_leaves_the_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(watchdog, "_RETRY_S", 0.5, raising=False)
+    host = _Flaky(failures=1000)
+    (key,) = _held(host, tmp_path)
+    path = tmp_path / holds.FILE_NAME
+    watching = threading.Thread(
+        target=watchdog.watch, args=(path, host.host, io.BytesIO(b"")), daemon=True
+    )
+    watching.start()
+    watching.join(10)
+    assert not watching.is_alive()
+    assert 1 < len(host.tried) < 10
+    assert host.paused() == {key}
+    assert holds.Journal(path).load() == ((record(key),), None)
+
+
+def test_the_watchdog_leaves_the_rest_to_a_daemon_that_took_over(tmp_path: Path) -> None:
+    """What that one pauses again must not be resumed by a watchdog of the one before."""
+    host = _Flaky(failures=2)
+    (key,) = _held(host, tmp_path)
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    host.during = lambda: journal.save([record(key)]) if len(host.tried) == 2 else None
+    watchdog.watch(journal.path, host.host, io.BytesIO(b""))
+    assert host.tried == [key, key]
+    assert host.paused() == {key}

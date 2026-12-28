@@ -2,8 +2,9 @@
 
 ``python -m ballastd.guard.watchdog <held file>`` reads a line from stdin for every sign of
 life. At the end of the input, on a signal or after :data:`TIMEOUT_S` without a line it
-resumes and restores all that the file lists, then ends. It is its own session, so that a
-signal to the daemon's group does not reach it.
+resumes and restores all that the file lists, then ends. What fails is tried again for a few
+seconds. The file is only read, so what is left then is still there for the next start of the
+daemon. It is its own session, so that a signal to the daemon's group does not reach it.
 """
 
 from __future__ import annotations
@@ -15,19 +16,27 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import IO, Any, Final, Protocol
 
+from ballastd.errors import ProbeError
 from ballastd.guard import holds
-from ballastd.guard.model import GuardHost
+from ballastd.guard.model import GuardHost, ProcessKey
 
 __all__ = ["TIMEOUT_S", "Guardian", "Watchdog", "main", "watch"]
 
 TIMEOUT_S: Final = 60.0
 _READY: Final = b"ready\n"
 _START_S: Final = 10.0
+_END_S: Final = 10.0
+"""How long the daemon waits for the end of its watchdog before it kills it."""
+_RETRY_S: Final = 8.0
+"""How long the watchdog tries again to release what is left; less than :data:`_END_S`."""
+_FIRST_WAIT_S: Final = 0.1
+_LONGEST_WAIT_S: Final = 1.0
 
 
 class Guardian(Protocol):
@@ -77,10 +86,48 @@ def watch(
             if silent >= timeout_s:
                 why = "no sign of life"
                 break
-    journal = holds.Journal(path)
-    records, _ = journal.load()
-    holds.undo(records, host, host.table.boot_id())
+    _release(path, host)
     return why
+
+
+def _version(path: Path) -> tuple[int, int] | None:
+    """Tells one saved file from the next; ``None`` if there is none or nobody can tell."""
+    try:
+        found = path.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    return found.st_ino, found.st_mtime_ns
+
+
+def _release(path: Path, host: GuardHost) -> None:
+    """Releases all that ``path`` lists, and tries again what fails for :data:`_RETRY_S`.
+
+    Each attempt proves anew which process it is; one that is gone is not tried again. A
+    daemon that saves the file meanwhile has taken over, and what it pauses is left alone."""
+    deadline = time.monotonic() + _RETRY_S
+    wait = _FIRST_WAIT_S
+    version: tuple[int, int] | None = None
+    records: tuple[holds.Hold, ...] | None = None
+    own: frozenset[ProcessKey] = frozenset()
+    while True:
+        try:
+            if records is None:
+                version = _version(path)
+                records, _ = holds.Journal(path).load()
+            records, released, _ = holds.undo(records, host, host.table.boot_id(), own)
+            own |= released
+        except (ProbeError, OSError):
+            pass
+        if records is not None and not records:
+            return
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(wait, left))
+        wait = min(2 * wait, _LONGEST_WAIT_S)
+        known = records is not None and version is not None
+        if known and _version(path) not in (None, version):
+            return
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -176,7 +223,7 @@ class Watchdog:
             with suppress(OSError):
                 process.stdin.close()
         try:
-            process.wait(timeout=10)
+            process.wait(timeout=_END_S)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()

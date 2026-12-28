@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import os
 import subprocess
 import threading
 import time
@@ -13,6 +15,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from ballastd import hostos
 from ballastd.errors import ProbeError
 from ballastd.flightlog import read_log
 from ballastd.guard import engine as engine_module
@@ -1214,3 +1217,77 @@ def test_a_lowering_that_fails_leaves_no_record_behind(tmp_path: Path) -> None:
     assert engine.status().problems
     engine.close()
     assert holds.Journal(tmp_path / holds.FILE_NAME).load() == ((), None)
+
+
+def _left_paused(host: SyntheticGuardHost, path: Path) -> tuple[set[ProcessKey], holds.Journal]:
+    """A run that ended without a close, with a tree of three paused."""
+    heavy(host)
+    new = heavy(host, 22)
+    run(engine_for(host, path), host, 10)
+    journal = holds.Journal(path / holds.FILE_NAME)
+    assert host.paused() == set(new)
+    assert len(journal.load()[0]) == 6
+    return set(new), journal
+
+
+def _unreadable_journal(patch: pytest.MonkeyPatch) -> None:
+    opened = hostos.open_private
+
+    def refused(path: Path, flags: int, feature: str) -> int:
+        if path.name == holds.FILE_NAME and not flags & (os.O_WRONLY | os.O_RDWR):
+            raise OSError(errno.EMFILE, "Too many open files")
+        return opened(path, flags, feature)
+
+    patch.setattr(hostos, "open_private", refused)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_journal_that_could_not_be_read_at_the_start_is_read_later(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    _, journal = _left_paused(host, tmp_path)
+    engine = lowering(host, tmp_path, enabled=enabled)
+    with monkeypatch.context() as patch:
+        _unreadable_journal(patch)
+        engine.recover()
+    assert len(journal.load()[0]) == 6
+    run(engine, host, 10)
+    assert not host.paused()
+    engine.close()
+    assert not host.paused()
+    assert journal.load() == ((), None)
+
+
+def test_a_close_reads_a_journal_that_could_not_be_read_at_the_start(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, journal = _left_paused(host, tmp_path)
+    engine = lowering(host, tmp_path)
+    with monkeypatch.context() as patch:
+        _unreadable_journal(patch)
+        engine.recover()
+    engine.close()
+    assert not host.paused()
+    assert journal.load() == ((), None)
+
+
+def test_a_journal_that_was_never_read_is_never_replaced(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new, journal = _left_paused(host, tmp_path)
+    before = journal.path.read_bytes()
+    engine = lowering(host, tmp_path)
+    host.calls.clear()
+    with monkeypatch.context() as patch:
+        _unreadable_journal(patch)
+        engine.recover()
+        run(engine, host, 10)
+        assert any("cannot be read" in each for each in engine.status().problems)
+        engine.close()
+    assert journal.path.read_bytes() == before
+    assert not host.calls
+    assert host.paused() == new
+    again = lowering(host, tmp_path)
+    again.recover()
+    assert not host.paused()
+    again.close()

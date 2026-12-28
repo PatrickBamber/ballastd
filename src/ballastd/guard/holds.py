@@ -104,15 +104,16 @@ class Journal:
         self.path = path
 
     def load(self) -> tuple[tuple[Hold, ...], str | None]:
-        """The records and, if the file was damaged, what to tell; it is then moved aside."""
+        """The records and, if the file was damaged, what to tell; it is then moved aside.
+
+        Raises :class:`OSError` if the file is there but cannot be read. Nobody knows then what
+        it holds, so it must not be taken for empty, nor be replaced."""
         try:
             fd = hostos.open_private(self.path, os.O_RDONLY, _FEATURE)
             with os.fdopen(fd, "rb") as handle:
                 data = handle.read(_MOST_BYTES + 1)
         except FileNotFoundError:
             return (), None
-        except OSError as exc:
-            return (), f"the guard's journal cannot be read: {exc.strerror}"
         try:
             if len(data) > _MOST_BYTES:
                 raise ValueError("too large")

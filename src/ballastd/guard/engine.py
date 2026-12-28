@@ -188,6 +188,9 @@ class GuardEngine:
         self._history = policy.History()
         self._reasons: dict[ProcessKey, str] = {}
         self._holds: dict[ProcessKey, _Done] = {}
+        self._unread = False
+        """Set by :meth:`recover` until the journal was read. While nobody knows what an earlier
+        run left in it, it is not replaced."""
         self._unrecovered: tuple[holds.Hold, ...] = ()
         self._apart: dict[ProcessKey, holds.Hold] = {}
         """What is below a lowered process but has nothing to restore, see :class:`Hold`."""
@@ -213,18 +216,28 @@ class GuardEngine:
             return
         with self._action:
             self._outdate()
-            records, problem = self._journal.load()
-            if problem is not None:
-                self._problem(problem)
-            self._unrecovered = tuple(each for each in records if each.paused or each.lowered)
-            self._apart = {
-                each.key: each for each in records if not each.paused and not each.lowered
-            }
+            self._unread = True
             self._release_earlier(self.host)
 
+    def _read_journal(self) -> bool:
+        """Takes over the records of an earlier run, once; whether nothing is left to read."""
+        if not self._unread:
+            return True
+        try:
+            records, problem = self._journal.load()
+        except OSError as exc:
+            self._problem(f"the guard's journal cannot be read: {exc.strerror or exc}")
+            return False
+        if problem is not None:
+            self._problem(problem)
+        self._unrecovered = tuple(each for each in records if each.paused or each.lowered)
+        self._apart = {each.key: each for each in records if not each.paused and not each.lowered}
+        self._unread = False
+        return True
+
     def _release_earlier(self, host: GuardHost) -> None:
-        """Kept, and tried again at the next step, while they cannot be released."""
-        if not self._unrecovered:
+        """Kept, and tried again at the next step, while they cannot be read or released."""
+        if not self._read_journal() or not self._unrecovered:
             return
         try:
             boot_id = host.table.boot_id()
@@ -253,6 +266,7 @@ class GuardEngine:
             with self._action:
                 self._outdate()
                 self._switch_off()
+                self._release_earlier(host)
                 with self._locked():
                     self._expire(now)
             return None
@@ -1073,6 +1087,9 @@ class GuardEngine:
                 return
 
     def _save(self) -> bool:
+        """Whether the records are on disk. Never replaces a journal that was not read yet."""
+        if self._unread:
+            return False
         try:
             held = (done.hold for done in self._holds.values())
             self._journal.save([*self._unrecovered, *self._apart.values(), *held])

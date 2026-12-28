@@ -197,6 +197,11 @@ macOS and Windows are tested in CI only, not on real hardware.
 - **A full disk and a crash together** can leave an old journal behind. The next start may
   then set a niceness that a new child of a process in it chose for itself back to that of
   its parent (only with `renice`).
+- **While `guard-held.json` is there but cannot be read, the guard changes nothing.** It reports
+  the problem, tries again at every step and never replaces the file, as that may be all that
+  tells what an earlier run left paused.
+- **The watchdog gives up after a few seconds.** It tries again what it could not release. What
+  is left then stays in `guard-held.json` for the next start of the guard.
 - **A process with thousands of threads of differing priority is not lowered**, as what is
   needed to put it back would not fit into the journal.
 - **`kill -INT` to the wrapper alone** is not passed on while the command shares the
