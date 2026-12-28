@@ -817,6 +817,130 @@ def test_a_journal_that_was_lost_to_another_run_is_never_taken_back(tmp_path: Pa
     assert second.load()[0] == records
 
 
+DAMAGED = [b"\x80", b"\0" * 32, b"\xff" * 70, b"~" * 32, b""]
+
+
+@pytest.mark.parametrize("damaged", DAMAGED)
+def test_a_journal_lost_to_another_run_is_not_free_once_its_lock_is_damaged(
+    tmp_path: Path, damaged: bytes
+) -> None:
+    first, second = (holds.Journal(tmp_path / holds.FILE_NAME) for _ in range(2))
+    lock = tmp_path / holds.LOCK_NAME
+    first.save(())
+    second.claim(first.owner)
+    lock.write_bytes(damaged)
+    for earlier in ("", first.named() or "", second.owner):
+        assert not first.left_by(earlier)
+        with pytest.raises(holds.TakenOver), first.kept(earlier, 0):
+            pass
+        with pytest.raises(holds.TakenOver):
+            first.claim(earlier)
+        with pytest.raises(holds.TakenOver):
+            first.save((), earlier)
+    assert lock.read_bytes() == damaged
+
+
+@pytest.mark.parametrize("damaged", DAMAGED)
+def test_a_damaged_lock_is_taken_over_only_as_it_was_found(tmp_path: Path, damaged: bytes) -> None:
+    first, second, third = (holds.Journal(tmp_path / holds.FILE_NAME) for _ in range(3))
+    lock = tmp_path / holds.LOCK_NAME
+    first.save(())
+    lock.write_bytes(damaged)
+    found = second.named() or ""
+    assert second.left_by(found)
+    with second.kept(found, 0):
+        pass
+    third.claim(found)
+    lock.write_bytes(third.owner[:9].encode() + b"\xfe" + third.owner[10:].encode())
+    assert not second.left_by(found)
+    with pytest.raises(holds.TakenOver), second.kept(found, 0):
+        pass
+    with pytest.raises(holds.TakenOver):
+        second.claim(found)
+    lock.write_bytes(damaged)
+    second.claim(found)
+    assert lock.read_bytes() == second.owner.encode()
+    with second.kept(found, 0):
+        pass
+
+
+FORMER, SUCCESSOR, OTHER = "a" * 31 + "1", "a" * 31 + "2", "c" * 32
+"""The first two differ only at the end, so whatever is cut off one is a part of the other."""
+
+
+def _succeeded(tmp_path: Path) -> tuple[SyntheticGuardHost, ProcessKey, Path]:
+    """What the successor of a run has paused, whose name looks much like that of the former."""
+    host = SyntheticGuardHost()
+    key = host.spawn("a")
+    former, successor = (holds.Journal(tmp_path / holds.FILE_NAME) for _ in range(2))
+    former.owner, successor.owner = FORMER, SUCCESSOR
+    former.save(())
+    successor.claim(FORMER)
+    successor.save([record(key)])
+    host.pause(key)
+    return host, key, tmp_path / holds.LOCK_NAME
+
+
+@pytest.mark.parametrize("length", [1, 2, 7, 16, 31])
+@pytest.mark.parametrize("told", ["owner", "earlier", "cut earlier"])
+def test_a_watchdog_leaves_a_successors_pause_alone_once_the_lock_is_cut_short(
+    tmp_path: Path, told: str, length: int
+) -> None:
+    host, key, lock = _succeeded(tmp_path)
+    lock.write_bytes(SUCCESSOR[:length].encode())
+    owner, earlier = {
+        "owner": (FORMER, None),
+        "earlier": (OTHER, FORMER),
+        "cut earlier": (OTHER, FORMER[:length]),
+    }[told]
+    _watch(tmp_path / holds.FILE_NAME, host, owner=owner, earlier=earlier)
+    assert host.paused() == {key}
+
+
+@pytest.mark.parametrize("length", [1, 2, 7, 16, 31])
+def test_a_daemon_told_of_the_former_run_leaves_a_lock_cut_short_since_alone(
+    tmp_path: Path, length: int
+) -> None:
+    """One that finds it so takes over from it all the same."""
+    _, _, lock = _succeeded(tmp_path)
+    cut = SUCCESSOR[:length]
+    lock.write_bytes(cut.encode())
+    late, new = (holds.Journal(tmp_path / holds.FILE_NAME) for _ in range(2))
+    assert not late.left_by(FORMER)
+    with pytest.raises(holds.TakenOver), late.kept(FORMER, 0):
+        pass
+    with pytest.raises(holds.TakenOver):
+        late.claim(FORMER)
+    assert new.named() == cut
+    with new.kept(cut, 0):
+        pass
+    assert new.claim(cut)
+    assert lock.read_bytes() == new.owner.encode()
+
+
+@pytest.mark.parametrize("written", [1, 10, 31])
+def test_a_watchdog_releases_after_a_takeover_that_was_cut_off(
+    tmp_path: Path, written: int
+) -> None:
+    host, key, lock = _succeeded(tmp_path)
+    lock.write_bytes((OTHER[:written] + SUCCESSOR[written:]).encode())
+    path = tmp_path / holds.FILE_NAME
+    _watch(path, host, owner=OTHER)
+    _watch(path, host, owner=SUCCESSOR)
+    assert host.paused() == {key}
+    _watch(path, host, owner=OTHER, earlier=SUCCESSOR)
+    assert not host.paused()
+
+
+def test_only_a_whole_name_is_that_of_a_run(tmp_path: Path) -> None:
+    token = holds.Journal(tmp_path / holds.FILE_NAME).owner
+    assert holds.is_token(token)
+    for other in ("", token[:1], token[:-1], token + "0", token[:-1] + "\n", token + "\n"):
+        assert not holds.is_token(other)
+    for each in ("A", "g", "~", "\0", "\udcff", "\u0661"):
+        assert not holds.is_token(each + token[1:])
+
+
 @pytest.mark.parametrize("same", [False, True])
 @pytest.mark.parametrize("how", ["save", "claim"])
 def test_a_journal_is_not_taken_over_if_the_run_before_saved_after_it_was_read(

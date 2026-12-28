@@ -1588,6 +1588,150 @@ def test_a_claim_that_was_cut_short_is_finished_at_the_next_step(
     assert _owner(tmp_path) == own
 
 
+def _damage(path: Path, how: str) -> bytes:
+    """What the lock file holds once it was damaged ``how``."""
+    lock = path / holds.LOCK_NAME
+    token = lock.read_bytes()
+    found = {
+        "one byte": token[:7] + b"\xff" + token[8:],
+        "printable": token[:7] + b"~" + token[8:],
+        "zeros": bytes(len(token)),
+        "too long": b"\xff" * 70,
+        "cut short": token[:7],
+        "empty": b"",
+    }[how]
+    lock.write_bytes(found)
+    return found
+
+
+DAMAGES = ("one byte", "printable", "zeros", "too long", "cut short", "empty")
+
+
+@pytest.mark.parametrize("ending", ["release", "step", "close"])
+@pytest.mark.parametrize("how", DAMAGES)
+def test_a_daemon_that_was_overtaken_changes_nothing_once_the_lock_is_damaged(
+    host: SyntheticGuardHost, tmp_path: Path, how: str, ending: str
+) -> None:
+    """It has not noticed the takeover before the token of the later one was damaged."""
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    assert host.paused() == set(new)
+    later = holds.Journal(tmp_path / holds.FILE_NAME)
+    later.save(later.load()[0])
+    damaged = _damage(tmp_path, how)
+    listed = _bytes(tmp_path)
+    host.calls.clear()
+    if ending == "release":
+        engine._release_all()
+    elif ending == "step":
+        run(engine, host, 200)
+    engine.close()
+    assert host.paused() == set(new)
+    assert not host.calls
+    assert _bytes(tmp_path) == listed
+    assert (tmp_path / holds.LOCK_NAME).read_bytes() == damaged
+
+
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.parametrize("how", DAMAGES)
+def test_a_new_daemon_takes_over_from_a_damaged_lock_and_leaves_nothing_paused(
+    tmp_path: Path, how: str, refused: bool
+) -> None:
+    """Also if the process cannot be resumed until the journal was taken over."""
+    host, key, journal = _refused_recovery(tmp_path)
+    _damage(tmp_path, how)
+    if not refused:
+        host.refused.clear()
+    engine = engine_for(host, tmp_path, watchdog=Dog())
+    engine.recover()
+    assert _owner(tmp_path) == engine._journal.owner
+    assert host.paused() == ({key} if refused else set())
+    host.refused.clear()
+    run(engine, host, 2)
+    assert not host.paused()
+    assert journal.load() == ((), None)
+    assert not engine.status().problems or refused
+    engine.close()
+
+
+@pytest.mark.parametrize("how", DAMAGES)
+def test_a_daemon_that_took_over_from_a_damaged_lock_pauses_and_resumes(
+    host: SyntheticGuardHost, tmp_path: Path, how: str
+) -> None:
+    holds.Journal(tmp_path / holds.FILE_NAME).save([])
+    _damage(tmp_path, how)
+    old, new = heavy(host), heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    engine.recover()
+    run(engine, host, 10)
+    assert host.paused() == set(new)
+    assert _owner(tmp_path) == engine._journal.owner
+    for key in old:
+        host.exit(key)
+    run(engine, host, 40)
+    assert not host.paused()
+    assert _owner(tmp_path) == engine._journal.owner
+    engine.close()
+
+
+@pytest.mark.parametrize("how", [*DAMAGES, "gone"])
+def test_what_a_daemon_with_a_damaged_lock_left_paused_is_resumed_by_the_next(
+    host: SyntheticGuardHost, tmp_path: Path, how: str
+) -> None:
+    """Nobody overtook it, but it cannot tell, so it leaves all as it is."""
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    if how == "gone":
+        (tmp_path / holds.LOCK_NAME).unlink()
+    else:
+        _damage(tmp_path, how)
+    run(engine, host, 4)
+    engine.close()
+    assert host.paused() == set(new)
+    following = engine_for(host, tmp_path)
+    following.recover()
+    assert not host.paused()
+    assert _owner(tmp_path) == following._journal.owner
+    following.close()
+
+
+def test_a_real_watchdog_starts_for_what_a_damaged_lock_left_paused(tmp_path: Path) -> None:
+    """The name of what is in a damaged lock need not be one that a command line can hold."""
+    host, key, _ = _refused_recovery(tmp_path)
+    _damage(tmp_path, "zeros")
+    engine = engine_for(host, tmp_path)
+    engine.recover()
+    assert engine._watchdog.alive()
+    assert _owner(tmp_path) == engine._journal.owner
+    assert host.paused() == {key}
+    host.refused.clear()
+    run(engine, host, 2)
+    assert not host.paused()
+    engine.close()
+
+
+@pytest.mark.parametrize("how", DAMAGES)
+def test_the_watchdog_is_never_told_the_name_in_a_damaged_lock(tmp_path: Path, how: str) -> None:
+    host, _, _ = _refused_recovery(tmp_path)
+    _damage(tmp_path, how)
+    told: list[str | None] = []
+
+    class Told(Dog):
+        def ensure(self) -> bool:
+            told.append(engine._watched_for())
+            return super().ensure()
+
+    engine = engine_for(host, tmp_path, watchdog=Told())
+    engine.recover()
+    assert told
+    assert not any(told)
+    engine.close()
+
+
 class _Stopped:
     """A real process that a run of the daemon left stopped, and the next daemon, which
     cannot resume it for now."""

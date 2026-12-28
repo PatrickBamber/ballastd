@@ -19,14 +19,15 @@ TARGETS: dict[str, tuple[str, ...]] = {
     "cli": ("tests/test_fuzz_cli.py",),
     "mcp": ("tests/test_fuzz_mcp_ipc.py",),
     "scheduler": ("tests/test_ledger_properties.py",),
+    "guard": (
+        "tests/test_guard_invariants.py",
+        "tests/test_guard_invariant_properties.py",
+        "tests/test_guard_policy.py",
+        "tests/test_guard_pressure.py",
+    ),
 }
 
-ALL_TARGETS: tuple[str, ...] = (
-    "tests/test_fuzz_config.py",
-    "tests/test_fuzz_cli.py",
-    "tests/test_fuzz_mcp_ipc.py",
-    "tests/test_ledger_properties.py",
-)
+ALL_TARGETS: tuple[str, ...] = tuple(path for paths in TARGETS.values() for path in paths)
 
 PROFILES: tuple[str, ...] = ("default", "ci")
 

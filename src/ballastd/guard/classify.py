@@ -237,6 +237,8 @@ class _Seen:
     root: ProcessKey
     kind: TreeKind
     name: str
+    names: tuple[str, ...] = ()
+    """All that the first process matched by, which still counts after it has ended."""
 
 
 @dataclass(slots=True)
@@ -315,12 +317,13 @@ def group(
         stays = above is not None and (
             above.root in tickets or above.kind in _KEEPS or match in (None, above.kind)
         )
+        names = tuple(name for name, _ in own[pid])
         if row.key in tickets:
-            of[pid] = _Seen(row.key, match or TreeKind.OTHER, shown(row.name))
+            of[pid] = _Seen(row.key, match or TreeKind.OTHER, shown(row.name), names)
         elif above is not None and stays:
             of[pid] = above
         elif match is not None:
-            of[pid] = _Seen(row.key, match, shown(row.name))
+            of[pid] = _Seen(row.key, match, shown(row.name), names)
     lineage.seen = {by_pid[pid].key: seen for pid, seen in of.items()}
     members: dict[ProcessKey, list[ProcessRow]] = {}
     heads: dict[ProcessKey, _Seen] = {}
@@ -337,14 +340,14 @@ def group(
                 name=heads[root].name,
                 members=tuple(rows_of),
                 ticket_id=tickets.get(root),
-                protected=_protected(root, rows_of, own, settings, kept),
+                protected=_protected(heads[root], rows_of, own, settings, kept),
             )
         )
     return tuple(trees)
 
 
 def _protected(
-    root: ProcessKey,
+    head: _Seen,
     members: list[ProcessRow],
     names: Mapping[int, tuple[tuple[str, bool], ...]],
     settings: GuardSettings,
@@ -356,8 +359,10 @@ def _protected(
         return "ballastd or a declared workload"
     for row in members:
         name = program(row.name)
-        if name in SYSTEM_NAMES or (row.key == root and name in _OWN_NAMES):
+        if name in SYSTEM_NAMES or (row.key == head.root and name in _OWN_NAMES):
             return "a system program"
         if any(_fits(settings.protected_names, each) for each, _ in names[row.key.pid]):
             return "a protected program"
+    if any(_fits(settings.protected_names, each) for each in head.names):
+        return "a protected program"
     return None
