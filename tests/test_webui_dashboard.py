@@ -822,7 +822,9 @@ def test_the_summary_leaves_out_what_is_not_measured(tmp_path: Path) -> None:
 
 HEALTH_SCRIPT = """
 const { pathToFileURL } = await import("node:url");
-const [script, name, given] = process.argv.slice(2);
+const { readFileSync } = await import("node:fs");
+const [script, name] = process.argv.slice(2);
+const given = readFileSync(0, "utf-8");
 const element = () => ({
   attributes: new Map(),
   children: [],
