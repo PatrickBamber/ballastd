@@ -1,0 +1,165 @@
+"""What the guard has paused or lowered, on disk, so that it can always be undone.
+
+A record is written before its process is changed, and leaves the file only after the
+change was undone or the process was gone.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections.abc import Collection, Mapping
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Final
+
+from ballastd import hostos
+from ballastd.guard.model import ControlError, ProcessControl, ProcessGone, ProcessKey
+
+__all__ = ["FILE_NAME", "MOST_HOLDS", "Hold", "Journal", "release"]
+
+FILE_NAME: Final = "guard-held.json"
+BAD_NAME: Final = "guard-held.bad"
+MOST_HOLDS: Final = 4096
+_MOST_BYTES: Final = 2 * 2**20
+_MOST_PRIORITIES: Final = 8192
+"""Linux records each thread whose priority differs from that of the main one."""
+_FEATURE: Final = "the guard's journal"
+
+
+@dataclass(frozen=True, slots=True)
+class Hold:
+    key: ProcessKey
+    boot_id: str
+    paused: bool = False
+    lowered: bool = False
+    previous: Mapping[str, int] = field(default_factory=dict)
+    """What restores the priority."""
+
+
+def _number(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not -(2**63) <= value < 2**63:
+        raise ValueError("not a number")
+    return value
+
+
+def _read(raw: object) -> Hold:
+    if not isinstance(raw, dict) or set(raw) != {
+        "pid",
+        "started",
+        "boot_id",
+        "paused",
+        "lowered",
+        "previous",
+    }:
+        raise ValueError("not a record")
+    previous = raw["previous"]
+    boot_id, paused, lowered = raw["boot_id"], raw["paused"], raw["lowered"]
+    if not isinstance(previous, dict) or len(previous) > _MOST_PRIORITIES:
+        raise ValueError("no priority")
+    if not isinstance(boot_id, str) or not isinstance(paused, bool):
+        raise ValueError("not a record")
+    if not isinstance(lowered, bool) or _number(raw["pid"]) <= 1:
+        raise ValueError("not a record")
+    return Hold(
+        ProcessKey(_number(raw["pid"]), _number(raw["started"])),
+        boot_id,
+        paused,
+        lowered,
+        {str(name): _number(value) for name, value in previous.items()},
+    )
+
+
+class Journal:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def load(self) -> tuple[tuple[Hold, ...], str | None]:
+        """The records and, if the file was damaged, what to tell; it is then moved aside."""
+        try:
+            fd = hostos.open_private(self.path, os.O_RDONLY, _FEATURE)
+            with os.fdopen(fd, "rb") as handle:
+                data = handle.read(_MOST_BYTES + 1)
+        except FileNotFoundError:
+            return (), None
+        except OSError as exc:
+            return (), f"the guard's journal cannot be read: {exc.strerror}"
+        try:
+            if len(data) > _MOST_BYTES:
+                raise ValueError("too large")
+            raw = json.loads(data)
+            if not isinstance(raw, list) or len(raw) > MOST_HOLDS:
+                raise ValueError("not a list")
+            return tuple(_read(each) for each in raw), None
+        except (ValueError, RecursionError):
+            with suppress(OSError):
+                self.path.replace(self.path.with_name(BAD_NAME))
+            return (), f"the guard's journal was damaged and is now {BAD_NAME}"
+
+    def save(self, holds: Collection[Hold]) -> None:
+        """Atomic and durable. Raises :class:`OSError` and leaves the old file if it cannot."""
+        if len(holds) > MOST_HOLDS:
+            raise OSError("too many processes to record")
+        data = json.dumps(
+            [
+                {
+                    "pid": each.key.pid,
+                    "started": each.key.started,
+                    "boot_id": each.boot_id,
+                    "paused": each.paused,
+                    "lowered": each.lowered,
+                    "previous": dict(each.previous),
+                }
+                for each in holds
+            ]
+        ).encode()
+        temporary = self.path.with_name(f".guard-held-{os.getpid()}.tmp")
+        temporary.unlink(missing_ok=True)
+        fd = hostos.open_private(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _FEATURE)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            self._replace(temporary)
+        finally:
+            temporary.unlink(missing_ok=True)
+        hostos.sync_directory(self.path.parent)
+
+    def _replace(self, temporary: Path) -> None:
+        for _ in range(5):
+            try:
+                temporary.replace(self.path)
+                return
+            except PermissionError:
+                time.sleep(0.02)
+        temporary.replace(self.path)
+
+
+def release(
+    holds: Collection[Hold], control: ProcessControl, boot_id: str
+) -> tuple[tuple[Hold, ...], tuple[str, ...]]:
+    """Resumes and restores, the last record first.
+
+    Gives back the records that still have to be undone, and why."""
+    left: list[Hold] = []
+    problems: list[str] = []
+    for hold in reversed(tuple(holds)):
+        if hold.boot_id != boot_id:
+            continue
+        paused, lowered = hold.paused, hold.lowered
+        try:
+            if paused:
+                control.resume(hold.key)
+                paused = False
+            if lowered:
+                control.restore(hold.key, hold.previous)
+                lowered = False
+        except ProcessGone:
+            continue
+        except (ControlError, OSError) as exc:
+            problems.append(f"process {hold.key.pid} could not be released: {exc}")
+            left.append(Hold(hold.key, boot_id, paused, lowered, hold.previous))
+    return tuple(reversed(left)), tuple(problems)

@@ -1,0 +1,494 @@
+"""Changing one process: priority, pause, resume and end. Never a hard kill on POSIX.
+
+Every call proves the start time of the process first. None of them touches the first
+processes of the system, this process, or a process of another user.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import errno
+import os
+import platform
+import signal
+import subprocess
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from typing import Any, Final, Protocol
+
+from ballastd import hostos
+from ballastd.errors import PlatformUnsupportedError, ProbeError
+from ballastd.guard.model import ControlError, ProcessControl, ProcessGone, ProcessKey
+from ballastd.guard.processes import MacosIdentity, linux_stat, linux_status
+from ballastd.probes.macos_uma import Runner
+from ballastd.win32 import (
+    BELOW_NORMAL_PRIORITY_CLASS,
+    IDLE_PRIORITY_CLASS,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION,
+    PROCESS_SUSPEND_RESUME,
+    PROCESS_TERMINATE,
+    SYNCHRONIZE,
+    Kernel32,
+)
+
+__all__ = [
+    "LinuxCalls",
+    "LinuxControl",
+    "MacosCalls",
+    "MacosControl",
+    "WindowsControl",
+    "for_this_system",
+]
+
+_NICE_STEP: Final = 10
+_PRIO_DARWIN_PROCESS: Final = 4
+_PRIO_DARWIN_BG: Final = 0x1000
+_IOPRIO_WHO_PROCESS: Final = 1
+_IOPRIO_IDLE: Final = 3 << 13
+_IOPRIO_SYSCALLS: Final = {"x86_64": (251, 252), "amd64": (251, 252), "aarch64": (30, 31)}
+"""``(ioprio_set, ioprio_get)``; other machines keep their I/O class."""
+_SCHED_OTHER: Final = 0
+_SCHED_BATCH: Final = 3
+_PRIO_PROCESS: Final = 0
+_CLASS_ORDER: Final = (IDLE_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, 0x20, 0x8000, 0x80, 0x100)
+
+
+def _signal(name: str, fallback: int) -> int:
+    return int(getattr(signal, name, fallback))
+
+
+def _refuse(key: ProcessKey, own: int, lowest: int = 1) -> None:
+    if key.pid <= lowest or key.pid == own:
+        raise ControlError(f"process {key.pid} is never changed")
+
+
+def _gone(key: ProcessKey) -> ProcessGone:
+    return ProcessGone(f"process {key.pid} is no longer the one that was seen")
+
+
+@contextmanager
+def _changing(key: ProcessKey) -> Iterator[None]:
+    try:
+        yield
+    except ProcessLookupError as exc:
+        raise _gone(key) from exc
+    except (OSError, ProbeError) as exc:
+        raise ControlError(f"cannot change process {key.pid}: {exc}") from exc
+
+
+class LinuxCalls:
+    """The system calls of :class:`LinuxControl`, so that tests can stand in for them."""
+
+    def __init__(self, machine: str | None = None) -> None:
+        self._ioprio = _IOPRIO_SYSCALLS.get((machine or platform.machine()).lower())
+        if ctypes.sizeof(ctypes.c_void_p) != 8:
+            self._ioprio = None
+
+    def getpid(self) -> int:
+        return os.getpid()
+
+    def geteuid(self) -> int:
+        return hostos.geteuid("the memory guard")
+
+    def pidfd_open(self, pid: int) -> int:
+        call: Callable[[int], int] | None = getattr(os, "pidfd_open", None)
+        if call is None:
+            raise OSError(errno.ENOSYS, "this system has no pidfd_open")
+        return call(pid)
+
+    def pidfd_send_signal(self, pidfd: int, number: int) -> None:
+        call: Callable[[int, int], None] | None = getattr(signal, "pidfd_send_signal", None)
+        if call is None:
+            raise OSError(errno.ENOSYS, "this system has no pidfd_send_signal")
+        call(pidfd, number)
+
+    def can_signal(self) -> bool:
+        return hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+
+    def close(self, fd: int) -> None:
+        os.close(fd)
+
+    def _syscall(self, number: int, *arguments: int) -> int:
+        library = ctypes.CDLL(None, use_errno=True)
+        library.syscall.restype = ctypes.c_long
+        result = int(library.syscall(ctypes.c_long(number), *map(ctypes.c_int, arguments)))
+        if result < 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+        return result
+
+    def ioprio_get(self, tid: int) -> int | None:
+        if self._ioprio is None:
+            return None
+        return self._syscall(self._ioprio[1], _IOPRIO_WHO_PROCESS, tid)
+
+    def ioprio_set(self, tid: int, value: int) -> None:
+        if self._ioprio is not None:
+            self._syscall(self._ioprio[0], _IOPRIO_WHO_PROCESS, tid, value)
+
+    def get_scheduler(self, tid: int) -> int:
+        posix: Any = os
+        return int(posix.sched_getscheduler(tid))
+
+    def set_scheduler(self, tid: int, policy: int) -> None:
+        posix: Any = os
+        posix.sched_setscheduler(tid, policy, posix.sched_param(0))
+
+    def get_nice(self, tid: int) -> int:
+        posix: Any = os
+        return int(posix.getpriority(_PRIO_PROCESS, tid))
+
+    def set_nice(self, tid: int, value: int) -> None:
+        posix: Any = os
+        posix.setpriority(_PRIO_PROCESS, tid, value)
+
+
+def _pack(name: str, main: int, values: Mapping[int, int]) -> dict[str, int]:
+    """The value of the main thread, and of each thread that had another one."""
+    first = values.get(main, next(iter(values.values())))
+    found = {name: first}
+    found.update({f"{name}:{tid}": value for tid, value in values.items() if value != first})
+    return found
+
+
+class LinuxControl:
+    """Signals through a pidfd; priorities thread by thread."""
+
+    outlives_daemon = True
+
+    def __init__(self, proc_root: Path = Path("/proc"), *, calls: LinuxCalls | None = None):
+        self._root = proc_root
+        self._calls = calls or LinuxCalls()
+
+    def pause_problem(self) -> str | None:
+        if not self._calls.can_signal():
+            return "pausing needs pidfd, which this Linux or Python does not have"
+        return None
+
+    def _prove(self, key: ProcessKey) -> None:
+        _refuse(key, self._calls.getpid())
+        found = linux_stat(self._root, key.pid)
+        if found is None or found.ended or found.started != key.started:
+            raise _gone(key)
+        users = linux_status(self._root, key.pid)[0]
+        own = self._calls.geteuid()
+        if users is None:
+            raise _gone(key)
+        if users != (own, own):
+            raise ControlError(f"process {key.pid} belongs to another user")
+
+    def _send(self, key: ProcessKey, number: int) -> None:
+        _refuse(key, self._calls.getpid())
+        with _changing(key):
+            handle = self._calls.pidfd_open(key.pid)
+            try:
+                self._prove(key)
+                self._calls.pidfd_send_signal(handle, number)
+            finally:
+                self._calls.close(handle)
+
+    def pause(self, key: ProcessKey) -> None:
+        self._send(key, _signal("SIGSTOP", 19))
+
+    def resume(self, key: ProcessKey) -> None:
+        self._send(key, _signal("SIGCONT", 18))
+
+    def terminate(self, key: ProcessKey) -> None:
+        self._send(key, _signal("SIGTERM", 15))
+
+    def _threads(self, key: ProcessKey) -> list[int]:
+        entries = (self._root / str(key.pid) / "task").iterdir()
+        return sorted((int(entry.name) for entry in entries), key=lambda tid: (tid != key.pid, tid))
+
+    def _read_each(self, threads: list[int], get: Callable[[int], int | None]) -> dict[int, int]:
+        found: dict[int, int] = {}
+        for tid in threads:
+            with suppress(ProcessLookupError):
+                value = get(tid)
+                if value is not None:
+                    found[tid] = value
+        return found
+
+    def lower(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
+        """I/O class idle and ``SCHED_BATCH``; ``nice`` also adds 10 to a niceness below 10."""
+        self._prove(key)
+        calls = self._calls
+        previous: dict[str, int] = {}
+        with _changing(key):
+            threads = self._threads(key)
+            changes: list[
+                tuple[str, Callable[[int], int | None], Callable[[int, int], None], Any]
+            ] = [
+                (
+                    "io",
+                    calls.ioprio_get,
+                    calls.ioprio_set,
+                    lambda old: _IOPRIO_IDLE if old >> 13 != _IOPRIO_IDLE >> 13 else None,
+                ),
+                (
+                    "sched",
+                    calls.get_scheduler,
+                    calls.set_scheduler,
+                    lambda old: _SCHED_BATCH if old == _SCHED_OTHER else None,
+                ),
+            ]
+            if nice:
+                changes.append(
+                    (
+                        "nice",
+                        calls.get_nice,
+                        calls.set_nice,
+                        lambda old: min(19, old + _NICE_STEP) if old < _NICE_STEP else None,
+                    )
+                )
+            for name, get, put, wanted in changes:
+                before = self._read_each(threads, get)
+                changed = False
+                for tid, old in before.items():
+                    new = wanted(old)
+                    if new is None:
+                        continue
+                    with suppress(ProcessLookupError):
+                        put(tid, new)
+                        changed = True
+                if changed:
+                    previous.update(_pack(name, key.pid, before))
+        return previous
+
+    def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
+        """What we lowered and is still so. An ordinary user cannot lower a niceness again."""
+        if not previous:
+            return
+        self._prove(key)
+        calls = self._calls
+        with _changing(key):
+            for tid in self._threads(key):
+
+                def old(name: str, tid: int = tid) -> int | None:
+                    return previous.get(f"{name}:{tid}", previous.get(name))
+
+                with suppress(ProcessLookupError):
+                    io = old("io")
+                    now = None if io is None else calls.ioprio_get(tid)
+                    if io is not None and now is not None and now >> 13 == _IOPRIO_IDLE >> 13:
+                        calls.ioprio_set(tid, io)
+                    policy = old("sched")
+                    if policy is not None and calls.get_scheduler(tid) == _SCHED_BATCH:
+                        calls.set_scheduler(tid, policy)
+                    niceness = old("nice")
+                    if niceness is not None:
+                        with suppress(PermissionError):
+                            calls.set_nice(tid, niceness)
+
+    def close(self) -> None:
+        return None
+
+
+class MacosCalls:
+    def getpid(self) -> int:
+        return os.getpid()
+
+    def kill(self, pid: int, number: int) -> None:
+        os.kill(pid, number)
+
+    def get_priority(self, which: int, who: int) -> int:
+        posix: Any = os
+        return int(posix.getpriority(which, who))
+
+    def set_priority(self, which: int, who: int, value: int) -> None:
+        posix: Any = os
+        posix.setpriority(which, who, value)
+
+
+class MacosControl:
+    """Signals and the background band.
+
+    macOS has no handle that stays with one process instance. The start time is read right
+    before each call; a process that ends and whose PID is given out again between the two
+    would be hit. PIDs are handed out in turn, so that needs all others to be used up in
+    that moment.
+    """
+
+    outlives_daemon = True
+
+    def __init__(
+        self,
+        runner: Runner = subprocess.run,
+        *,
+        identity: MacosIdentity | None = None,
+        calls: MacosCalls | None = None,
+    ) -> None:
+        self._identity = identity or MacosIdentity(runner)
+        self._calls = calls or MacosCalls()
+
+    def pause_problem(self) -> str | None:
+        return None
+
+    def _prove(self, key: ProcessKey) -> None:
+        _refuse(key, self._calls.getpid())
+        with _changing(key):
+            found = self._identity.look(key.pid)
+        if found is None or found[0] != key.started:
+            raise _gone(key)
+        if found[1] != self._identity.euid:
+            raise ControlError(f"process {key.pid} belongs to another user")
+
+    def _send(self, key: ProcessKey, number: int) -> None:
+        self._prove(key)
+        with _changing(key):
+            self._calls.kill(key.pid, number)
+
+    def pause(self, key: ProcessKey) -> None:
+        self._send(key, _signal("SIGSTOP", 17))
+
+    def resume(self, key: ProcessKey) -> None:
+        self._send(key, _signal("SIGCONT", 19))
+
+    def terminate(self, key: ProcessKey) -> None:
+        self._send(key, _signal("SIGTERM", 15))
+
+    def lower(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
+        """The background band (CPU, disk and network); ``nice`` also adds 10 once."""
+        self._prove(key)
+        previous = {"background": 0}
+        with _changing(key):
+            self._calls.set_priority(_PRIO_DARWIN_PROCESS, key.pid, _PRIO_DARWIN_BG)
+            if nice:
+                niceness = self._calls.get_priority(_PRIO_PROCESS, key.pid)
+                if niceness < _NICE_STEP:
+                    self._calls.set_priority(_PRIO_PROCESS, key.pid, niceness + _NICE_STEP)
+                    previous["nice"] = niceness
+        return previous
+
+    def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
+        """Ends the background state. macOS does not tell that of another process, so one
+        that somebody else had set from outside ends too."""
+        if not previous:
+            return
+        self._prove(key)
+        with _changing(key):
+            if "background" in previous:
+                self._calls.set_priority(_PRIO_DARWIN_PROCESS, key.pid, previous["background"])
+            if "nice" in previous:
+                with suppress(PermissionError):
+                    self._calls.set_priority(_PRIO_PROCESS, key.pid, previous["nice"])
+
+    def close(self) -> None:
+        return None
+
+
+class _Api(Protocol):
+    def open_with(self, pid: int, access: int) -> int | None: ...
+    def current_process(self) -> int: ...
+    def created_at(self, process: int) -> int: ...
+    def running(self, process: int) -> bool: ...
+    def user_sid(self, process: int) -> bytes: ...
+    def priority_class(self, process: int) -> int: ...
+    def set_priority_class(self, process: int, priority: int) -> None: ...
+    def terminate_process(self, process: int, exit_code: int = 1) -> None: ...
+    def can_change_process_state(self) -> bool: ...
+    def suspend_process(self, process: int) -> int: ...
+    def resume_process(self, state: int, process: int) -> None: ...
+    def close(self, handle: int) -> None: ...
+    def discard(self, handle: int) -> None: ...
+
+
+class WindowsControl:
+    """Suspension that ends with this process, priority classes and ``TerminateProcess``."""
+
+    outlives_daemon = False
+
+    def __init__(self, api: _Api | None = None, *, pid: int | None = None) -> None:
+        self._api: _Api = api if api is not None else Kernel32()
+        self._pid = os.getpid() if pid is None else pid
+        self._paused: dict[ProcessKey, int] = {}
+
+    def pause_problem(self) -> str | None:
+        if not self._api.can_change_process_state():
+            return "pausing is not possible on this Windows: ntdll has no process state change"
+        return None
+
+    @contextmanager
+    def _proven(self, key: ProcessKey, access: int) -> Iterator[int]:
+        """A handle to that very process, which also keeps its PID from being reused."""
+        _refuse(key, self._pid, lowest=4)
+        api = self._api
+        with _changing(key):
+            handle = api.open_with(
+                key.pid, access | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+            )
+            if handle is None:
+                raise _gone(key)
+            try:
+                if api.created_at(handle) != key.started or not api.running(handle):
+                    raise _gone(key)
+                if api.user_sid(handle) != api.user_sid(api.current_process()):
+                    raise ControlError(f"process {key.pid} belongs to another user")
+                yield handle
+            finally:
+                api.discard(handle)
+
+    def pause(self, key: ProcessKey) -> None:
+        problem = self.pause_problem()
+        if problem is not None:
+            raise ControlError(problem)
+        with self._proven(key, PROCESS_SUSPEND_RESUME | PROCESS_SET_INFORMATION) as handle:
+            if key not in self._paused:
+                self._paused[key] = self._api.suspend_process(handle)
+
+    def resume(self, key: ProcessKey) -> None:
+        try:
+            with self._proven(key, PROCESS_SUSPEND_RESUME) as handle:
+                state = self._paused.get(key)
+                if state is not None:
+                    self._api.resume_process(state, handle)
+                    self._release(key)
+        except ProcessGone:
+            self._release(key)
+            raise
+
+    def _release(self, key: ProcessKey) -> None:
+        state = self._paused.pop(key, None)
+        if state is not None:
+            self._api.discard(state)
+
+    def lower(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
+        """Below normal, or idle with ``nice``; a class that is lower already stays."""
+        wanted = IDLE_PRIORITY_CLASS if nice else BELOW_NORMAL_PRIORITY_CLASS
+        with self._proven(key, PROCESS_SET_INFORMATION) as handle:
+            current = self._api.priority_class(handle)
+            if current not in _CLASS_ORDER or _CLASS_ORDER.index(current) <= _CLASS_ORDER.index(
+                wanted
+            ):
+                return {}
+            self._api.set_priority_class(handle, wanted)
+            return {"priority_class": current}
+
+    def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
+        if "priority_class" not in previous:
+            return
+        with self._proven(key, PROCESS_SET_INFORMATION) as handle:
+            self._api.set_priority_class(handle, previous["priority_class"])
+
+    def terminate(self, key: ProcessKey) -> None:
+        with self._proven(key, PROCESS_TERMINATE) as handle:
+            self._api.terminate_process(handle, 1)
+
+    def close(self) -> None:
+        """Lets every paused process run again."""
+        for key in tuple(self._paused):
+            with suppress(ControlError):
+                self.resume(key)
+            self._release(key)
+
+
+def for_this_system() -> ProcessControl:
+    if hostos.is_linux():
+        return LinuxControl()
+    if hostos.is_macos():
+        return MacosControl()
+    if hostos.is_windows():
+        return WindowsControl()
+    raise PlatformUnsupportedError("the memory guard needs Linux, macOS or Windows")

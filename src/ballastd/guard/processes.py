@@ -1,0 +1,434 @@
+"""Every process of the host from one list, on Linux, macOS and Windows.
+
+``memory`` is for ranking and for people only. On Linux it is anonymous memory, in which
+forks may count the pages they share more than once.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import subprocess
+import time
+from collections.abc import Callable, Iterable
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from pathlib import Path, PurePosixPath
+from typing import Any, Final, Protocol
+
+from ballastd import hostos
+from ballastd.errors import PlatformUnsupportedError, ProbeError
+from ballastd.guard.model import ProcessKey, ProcessRow, ProcessTable
+from ballastd.probes import macos_private
+from ballastd.probes.linux_uma import LinuxUMAProbe, count, reading
+from ballastd.probes.macos_uma import MacosUnifiedMemoryProbe, Runner, run_tool
+from ballastd.probes.process_group import parse_lstart
+from ballastd.probes.windows_jobs import read_boot_id
+from ballastd.win32 import Kernel32, ProcessDetail
+
+__all__ = [
+    "LinuxProcessTable",
+    "LinuxStat",
+    "MacosIdentity",
+    "MacosProcessTable",
+    "WindowsProcessTable",
+    "for_this_system",
+    "linux_stat",
+    "linux_status",
+    "started",
+]
+
+_PS: Final = "/bin/ps"
+_PS_COLUMNS: Final = ("pid", "ppid", "uid", "stat", "rss", "lstart", "command")
+_ENDED: Final = ("Z", "X", "x")
+_US: Final = 1_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class LinuxStat:
+    """What ``/proc/<pid>/stat`` says of a process."""
+
+    comm: str
+    state: str
+    parent: int
+    started: int
+    """Clock ticks after boot."""
+
+    @property
+    def ended(self) -> bool:
+        return self.state in _ENDED
+
+
+def linux_stat(proc_root: Path, pid: int) -> LinuxStat | None:
+    """``None`` if there is no such process or what it says cannot be read."""
+    try:
+        text = (proc_root / str(pid) / "stat").read_bytes().decode("utf-8", "replace")
+        head, _, tail = text.rpartition(")")
+        fields = tail.split()
+        return LinuxStat(head.partition("(")[2], fields[0], int(fields[1]), int(fields[19]))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def linux_status(proc_root: Path, pid: int) -> tuple[tuple[int, int] | None, int]:
+    """``((real, effective) user, anonymous bytes)``; a kernel thread has no memory line."""
+    users: tuple[int, int] | None = None
+    anonymous = 0
+    try:
+        text = (proc_root / str(pid) / "status").read_bytes().decode("utf-8", "replace")
+        for line in text.splitlines():
+            name, _, value = line.partition(":")
+            if name == "Uid":
+                real, effective = value.split()[:2]
+                users = (int(real), int(effective))
+            elif name == "RssAnon":
+                anonymous = int(value.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None, 0
+    return users, anonymous
+
+
+class LinuxProcessTable:
+    """One pass over ``/proc``. A process that ends during it is left out."""
+
+    def __init__(self, proc_root: Path = Path("/proc"), *, euid: int | None = None) -> None:
+        self._root = proc_root
+        self._probe = LinuxUMAProbe(proc_root)
+        self._euid = euid
+
+    @property
+    def euid(self) -> int:
+        if self._euid is None:
+            self._euid = hostos.geteuid("the memory guard")
+        return self._euid
+
+    def boot_id(self) -> str:
+        return self._probe.read_boot_id()
+
+    def started(self, pid: int) -> int | None:
+        found = linux_stat(self._root, pid)
+        return None if found is None or found.ended else found.started
+
+    def read(self) -> tuple[ProcessRow, ...]:
+        with reading("the process list"):
+            names = (entry.name for entry in self._root.iterdir())
+            pids = sorted(int(name) for name in names if name.isdecimal())
+        rows = (self._row(pid) for pid in pids)
+        return tuple(row for row in rows if row is not None)
+
+    def _row(self, pid: int) -> ProcessRow | None:
+        stat = linux_stat(self._root, pid)
+        if stat is None or stat.ended:
+            return None
+        users, anonymous = linux_status(self._root, pid)
+        if users is None:
+            return None
+        directory = self._root / str(pid)
+        try:
+            raw = (directory / "cmdline").read_bytes()
+        except OSError:
+            return None
+        argv = tuple(raw.decode("utf-8", "replace").removesuffix("\0").split("\0")) if raw else ()
+        return ProcessRow(
+            key=ProcessKey(pid, stat.started),
+            parent=stat.parent,
+            name=self._name(directory, stat.comm, argv),
+            argv=argv,
+            memory=anonymous,
+            mine=users == (self.euid, self.euid),
+            paused=stat.state == "T",
+        )
+
+    @staticmethod
+    def _name(directory: Path, comm: str, argv: tuple[str, ...]) -> str:
+        """The file name of the executable; ``comm`` is cut to 15 characters."""
+        try:
+            target = str((directory / "exe").readlink())
+        except OSError:
+            first = PurePosixPath(argv[0]).name if argv else ""
+            return first if len(comm) >= 15 and first.startswith(comm) else comm
+        return PurePosixPath(target.removesuffix(" (deleted)")).name
+
+
+class MacosIdentity:
+    """When a macOS process started, in microseconds, and whose it is.
+
+    ``libproc`` tells microseconds, and is asked for processes of our own user. Any other
+    gets the whole seconds of ``ps``.
+    """
+
+    def __init__(
+        self,
+        runner: Runner = subprocess.run,
+        *,
+        library: Any = None,
+        euid: int | None = None,
+    ) -> None:
+        self._runner = runner
+        self.library = macos_private._load() if library is None else library
+        self._euid = euid
+
+    @property
+    def euid(self) -> int:
+        if self._euid is None:
+            self._euid = hostos.geteuid("the memory guard")
+        return self._euid
+
+    def own(self, pid: int) -> tuple[int, int] | None:
+        """``(start, user)`` from ``libproc``, only for a process of our own user."""
+        if self.library is None:
+            return None
+        info = macos_private._BsdInfo()
+        size = ctypes.sizeof(info)
+        if self.library.proc_pidinfo(pid, macos_private._BSD_INFO, 0, ctypes.byref(info), size) != (
+            size
+        ):
+            return None
+        user = int(info.numbers[5])
+        if user != self.euid:
+            return None
+        return int(info.start_s) * _US + int(info.start_us), user
+
+    def footprint(self, pid: int) -> int | None:
+        if self.library is None:
+            return None
+        usage = macos_private._Usage()
+        if self.library.proc_pid_rusage(pid, macos_private._RUSAGE_V0, ctypes.byref(usage)):
+            return None
+        return int(usage.footprint)
+
+    def look(self, pid: int) -> tuple[int, int] | None:
+        """``(start, user)`` of a live process, or ``None`` if there is none."""
+        own = self.own(pid)
+        if own is not None:
+            return own
+        argv = [_PS, "-p", str(pid), "-o", "uid=", "-o", "stat=", "-o", "lstart="]
+        done = run_tool(argv, self._runner)
+        if done.returncode != 0 or not done.stdout.strip():
+            return None
+        with reading("ps"):
+            user, state, begun = done.stdout.strip().split(maxsplit=2)
+            if state.startswith("Z"):
+                return None
+            return parse_lstart(begun) * _US, count(user)
+
+
+def _parse_ps_names(text: str) -> dict[int, str]:
+    """``{pid: argv[0]}`` of ``ps -o pid= -o comm=``; the name may hold spaces."""
+    names: dict[int, str] = {}
+    for line in text.splitlines():
+        pid, _, name = line.strip().partition(" ")
+        if pid.isdecimal():
+            names[int(pid)] = name.strip()
+    return names
+
+
+def _split_command(command: str, first: str) -> tuple[str, ...]:
+    """``ps`` joins arguments with spaces; only the first is known to be one piece."""
+    if first and (command == first or command.startswith(first + " ")):
+        return (first, *command[len(first) :].split())
+    return tuple(command.split())
+
+
+class MacosProcessTable:
+    """Two ``ps`` calls: one for the figures and arguments, one for the program names."""
+
+    def __init__(
+        self, runner: Runner = subprocess.run, *, identity: MacosIdentity | None = None
+    ) -> None:
+        self._runner = runner
+        self._identity = identity or MacosIdentity(runner)
+        self._probe = MacosUnifiedMemoryProbe(runner)
+
+    def boot_id(self) -> str:
+        return self._probe.read_boot_id()
+
+    def started(self, pid: int) -> int | None:
+        found = self._identity.look(pid)
+        return None if found is None else found[0]
+
+    def _ps(self, columns: Iterable[str]) -> str:
+        argv = [_PS, "-A", "-ww"]
+        for column in columns:
+            argv += ["-o", f"{column}="]
+        done = run_tool(argv, self._runner)
+        if done.returncode != 0 or not done.stdout.strip():
+            raise ProbeError("ps listed no process")
+        return done.stdout
+
+    def read(self) -> tuple[ProcessRow, ...]:
+        figures = self._ps(_PS_COLUMNS)
+        names = _parse_ps_names(self._ps(("pid", "comm")))
+        rows: list[ProcessRow] = []
+        for line in figures.splitlines():
+            row = self._row(line, names)
+            if row is not None:
+                rows.append(row)
+        return tuple(rows)
+
+    def _row(self, line: str, names: dict[int, str]) -> ProcessRow | None:
+        fields = line.split(maxsplit=10)
+        if len(fields) < 10 or fields[3].startswith("Z"):
+            return None
+        try:
+            pid, parent, user, rss = (count(fields[index]) for index in (0, 1, 2, 4))
+            begun = parse_lstart(" ".join(fields[5:10])) * _US
+        except (ValueError, ProbeError):
+            return None
+        first = names.get(pid)
+        if first is None:
+            return None
+        mine = user == self._identity.euid
+        memory = rss * 1024
+        if mine:
+            exact = self._identity.own(pid)
+            if exact is not None:
+                begun = exact[0]
+                footprint = self._identity.footprint(pid)
+                memory = memory if footprint is None else footprint
+        return ProcessRow(
+            key=ProcessKey(pid, begun),
+            parent=parent,
+            name=PurePosixPath(first).name.removeprefix("-"),
+            argv=_split_command(fields[10] if len(fields) > 10 else "", first),
+            memory=memory,
+            mine=mine,
+            paused=fields[3].startswith("T"),
+        )
+
+
+class _Api(Protocol):
+    def process_details(self) -> tuple[ProcessDetail, ...]: ...
+    def open_process(self, pid: int) -> int | None: ...
+    def current_process(self) -> int: ...
+    def created_at(self, process: int) -> int: ...
+    def running(self, process: int) -> bool: ...
+    def user_sid(self, process: int) -> bytes: ...
+    def command_line(self, process: int) -> str: ...
+    def split_command_line(self, text: str) -> tuple[str, ...]: ...
+    def discard(self, handle: int) -> None: ...
+
+
+class WindowsProcessTable:
+    """One system process list. Arguments are read for our own processes, once each.
+
+    Looking into a process can take tens of milliseconds on a host that is short of
+    memory. One read spends at most ``budget_s`` on new ones, the largest first. The rest
+    are reported as not ours, so nothing touches them, and are looked at by later reads.
+    """
+
+    def __init__(
+        self,
+        api: _Api | None = None,
+        *,
+        boot_id: Callable[[], str] | None = None,
+        budget_s: float = 2.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._budget_s = budget_s
+        self._clock = clock
+        kernel = Kernel32()
+        self._api: _Api = kernel if api is None else api
+        self._read_boot = boot_id or (lambda: read_boot_id(kernel))
+        self._boot: str | None = None
+        self._user: bytes | None = None
+        self._known: dict[ProcessKey, tuple[bool, tuple[str, ...]]] = {}
+
+    def boot_id(self) -> str:
+        if self._boot is None:
+            self._boot = self._read_boot()
+        return self._boot
+
+    def started(self, pid: int) -> int | None:
+        try:
+            handle = self._api.open_process(pid)
+        except OSError:
+            return None
+        if handle is None:
+            return None
+        try:
+            return self._api.created_at(handle) if self._api.running(handle) else None
+        except OSError:
+            return None
+        finally:
+            self._api.discard(handle)
+
+    def read(self) -> tuple[ProcessRow, ...]:
+        try:
+            listed = self._api.process_details()
+        except OSError as exc:
+            raise ProbeError(f"cannot list processes: {exc}") from exc
+        created = {each.pid: each.created for each in listed}
+        known: dict[ProcessKey, tuple[bool, tuple[str, ...]]] = {}
+        rows: list[ProcessRow] = []
+        self._look_into(listed, known)
+        for each in listed:
+            if not each.pid:
+                continue
+            key = ProcessKey(each.pid, each.created)
+            mine, argv = known.get(key, (False, ()))
+            older = created.get(each.parent)
+            row = ProcessRow(
+                key=key,
+                parent=each.parent,
+                name=each.name[:-4] if each.name.lower().endswith(".exe") else each.name,
+                argv=argv,
+                memory=max(0, each.private_working_set),
+                mine=mine,
+                paused=each.suspended,
+            )
+            rows.append(replace(row, parent=0) if older is None or older > each.created else row)
+        self._known = known
+        return tuple(rows)
+
+    def _look_into(
+        self,
+        listed: tuple[ProcessDetail, ...],
+        known: dict[ProcessKey, tuple[bool, tuple[str, ...]]],
+    ) -> None:
+        new: list[tuple[int, ProcessKey]] = []
+        for each in listed:
+            key = ProcessKey(each.pid, each.created)
+            found = self._known.get(key)
+            if found is not None:
+                known[key] = found
+            elif each.pid:
+                new.append((each.private_working_set, key))
+        deadline = self._clock() + self._budget_s
+        for _, key in sorted(new, reverse=True):
+            known[key] = self._inspect(key)
+            if self._clock() >= deadline:
+                break
+
+    def _inspect(self, key: ProcessKey) -> tuple[bool, tuple[str, ...]]:
+        """``(mine, argv)``; what cannot be read is not ours."""
+        api = self._api
+        mine = False
+        argv: tuple[str, ...] = ()
+        with suppress(OSError):
+            handle = api.open_process(key.pid)
+            if handle is None:
+                return mine, argv
+            try:
+                if self._user is None:
+                    self._user = api.user_sid(api.current_process())
+                if api.created_at(handle) == key.started and api.user_sid(handle) == self._user:
+                    mine = True
+                    argv = api.split_command_line(api.command_line(handle))
+            finally:
+                api.discard(handle)
+        return mine, argv
+
+
+def for_this_system() -> ProcessTable:
+    if hostos.is_linux():
+        return LinuxProcessTable()
+    if hostos.is_macos():
+        return MacosProcessTable()
+    if hostos.is_windows():
+        return WindowsProcessTable()
+    raise PlatformUnsupportedError("the memory guard needs Linux, macOS or Windows")
+
+
+def started(pid: int) -> int | None:
+    """Start time of the live process ``pid``, as the daemon on this system counts it."""
+    return for_this_system().started(pid)

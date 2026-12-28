@@ -1,0 +1,876 @@
+"""The guard at work: it looks, decides with :mod:`~ballastd.guard.policy` and carries out.
+
+Two locks, always taken in this order: one around all that changes a process, and a short
+one around what is read for an answer, so that a status never waits for a slow signal.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Final, Literal
+
+from ballastd.errors import BallastError, ProbeError
+from ballastd.guard import classify, holds, policy
+from ballastd.guard.log import GuardLog
+from ballastd.guard.model import (
+    ControlError,
+    Decision,
+    DecisionKind,
+    GuardHost,
+    HostReading,
+    Level,
+    ProcessGone,
+    ProcessKey,
+    ProcessRow,
+    Relief,
+    Tree,
+)
+from ballastd.guard.pressure import PressureState, advance
+from ballastd.guard.settings import GuardSettings
+from ballastd.guard.tickets import Ticket, TicketBook
+from ballastd.guard.watchdog import Guardian, Watchdog
+from ballastd.guard.wire import (
+    GuardStatus,
+    HeldView,
+    LevelName,
+    LogEntry,
+    ReadingView,
+    SignalView,
+    TicketAnswer,
+    TicketRenewal,
+    TicketRequest,
+    TicketView,
+    TreeView,
+)
+
+__all__ = ["GuardEngine", "InvalidTicketTarget", "UnknownTicket", "zero"]
+
+_NS: Final = 1_000_000_000
+_CALM_TABLE_S: Final = 10.0
+_SLEPT_S: Final = 30.0
+_BEAT_S: Final = 5.0
+_ROUNDS: Final = 3
+_LOG_TREES: Final = 10
+_STATUS_TREES: Final = 50
+_PROBLEMS: Final = 8
+_PROBLEM_S: Final = 300.0
+
+_Kind = Literal["start", "stop", "sample", "level", "decision", "ticket", "relief", "problem"]
+
+_logger = logging.getLogger("ballastd")
+
+
+class UnknownTicket(BallastError):
+    code = "unknown_ticket"
+
+
+class InvalidTicketTarget(BallastError):
+    code = "invalid_ticket_target"
+
+
+def zero() -> int:
+    return 0
+
+
+@dataclass(frozen=True, slots=True)
+class _Observed:
+    state: PressureState
+    reading: HostReading | None
+    slept: bool
+    rows: tuple[ProcessRow, ...] | None = None
+    pids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Done:
+    hold: holds.Hold
+    root: ProcessKey
+
+
+def _level_name(state: PressureState) -> LevelName:
+    if not state.known:
+        return "unknown"
+    names: Mapping[Level, LevelName] = {
+        Level.NORMAL: "normal",
+        Level.WARNING: "warning",
+        Level.CRITICAL: "critical",
+    }
+    return names[state.level]
+
+
+def _ancestors(by_pid: Mapping[int, ProcessRow], pid: int) -> set[int]:
+    found: set[int] = set()
+    row = by_pid.get(pid)
+    while row is not None and row.parent not in found and row.parent != row.key.pid:
+        parent = by_pid.get(row.parent)
+        if parent is None or parent.key.started > row.key.started:
+            break
+        found.add(parent.key.pid)
+        row = parent
+    return found
+
+
+def _untouchable(rows: Collection[ProcessRow], daemon: int, workloads: Collection[int]) -> set[int]:
+    """The daemon, what is above it, its other children and the declared workloads."""
+    by_pid = {row.key.pid: row for row in rows}
+    children: dict[int, list[int]] = {}
+    for row in rows:
+        parent = by_pid.get(row.parent)
+        if parent is not None and parent.key.started <= row.key.started:
+            children.setdefault(row.parent, []).append(row.key.pid)
+    found: set[int] = set()
+    queue = [*children.get(daemon, ()), *workloads]
+    while queue:
+        pid = queue.pop()
+        if pid not in found:
+            found.add(pid)
+            queue.extend(children.get(pid, ()))
+    return found | {daemon} | _ancestors(by_pid, daemon)
+
+
+class GuardEngine:
+    """All methods are safe to call from any thread."""
+
+    settings: GuardSettings
+    state: PressureState
+
+    def __init__(
+        self,
+        host: GuardHost | None,
+        settings: GuardSettings,
+        state_dir: Path,
+        *,
+        workload_pids: Callable[[], Collection[int]] = tuple,
+        owed: Callable[[], int] = zero,
+        clock: Callable[[], int] = time.monotonic_ns,
+        watchdog: Guardian | None = None,
+        wall: Callable[[], float] = time.time,
+        daemon_pid: int | None = None,
+    ) -> None:
+        self.host = host
+        self.settings = settings
+        self.state = PressureState()
+        self._workload_pids = workload_pids
+        self._owed = owed
+        self._clock = clock
+        self._wall = wall
+        self._daemon = os.getpid() if daemon_pid is None else daemon_pid
+        self._journal = holds.Journal(state_dir / holds.FILE_NAME)
+        self._watchdog = watchdog or Watchdog(self._journal.path)
+        self._log = GuardLog(state_dir, settings.log_max_bytes)
+        self._action = threading.RLock()
+        self._lock = threading.RLock()
+        self._book = TicketBook()
+        self._history = policy.History()
+        self._reasons: dict[ProcessKey, str] = {}
+        self._holds: dict[ProcessKey, _Done] = {}
+        self._unrecovered: tuple[holds.Hold, ...] = ()
+        self._lineage = classify.Lineage()
+        self._trees: tuple[Tree, ...] = ()
+        self._rows: tuple[ProcessRow, ...] = ()
+        self._pids: tuple[int, ...] = ()
+        self._reading: HostReading | None = None
+        self._read_at: int | None = None
+        self._table_at: int | None = None
+        self._stepped_at: int | None = None
+        self._sampled_at: int | None = None
+        self._relief: Relief | None = None
+        self._problems: dict[str, int] = {}
+        self._started = False
+        self._closed = False
+        self._beating: threading.Thread | None = None
+        self._stop_beating = threading.Event()
+
+    def recover(self) -> None:
+        """Undo what an earlier run left paused or lowered."""
+        if self.host is None:
+            return
+        with self._action:
+            records, problem = self._journal.load()
+            if problem is not None:
+                self._problem(problem)
+            self._unrecovered = records
+            self._release_earlier(self.host)
+
+    def _release_earlier(self, host: GuardHost) -> None:
+        """Kept, and tried again at the next step, while they cannot be released."""
+        if not self._unrecovered:
+            return
+        try:
+            boot_id = host.table.boot_id()
+        except (ProbeError, OSError) as exc:
+            self._problem(f"the processes cannot be read: {exc}")
+            return
+        left, problems = holds.release(self._unrecovered, host.control, boot_id)
+        for each in problems:
+            self._problem(each)
+        self._unrecovered = left
+        self._save()
+
+    def step(self) -> Relief | None:
+        """One look and what follows from it. What it asks of declared workloads."""
+        host = self.host
+        if host is None or self._closed:
+            return None
+        settings = self.settings
+        now = self._clock()
+        if not settings.enabled:
+            with self._action:
+                self._switch_off()
+                with self._lock:
+                    self._expire(now)
+            return None
+        seen = self._observe(host, settings, now)
+        with self._action:
+            if self._closed or settings is not self.settings:
+                return None
+            return self._apply(host, settings, seen, now)
+
+    def _observe(self, host: GuardHost, settings: GuardSettings, now: int) -> _Observed:
+        """Reads the host and, unless all is calm and it did so lately, the processes."""
+        slept = self._stepped_at is not None and now - self._stepped_at > self._gap_ns()
+        with self._lock:
+            base = PressureState() if slept else self.state
+            calm = not self._book.tickets and not self._holds
+        reading = self._look(host)
+        state = advance(base, reading, settings, now)
+        calm = calm and state.level is Level.NORMAL and state.level <= base.level
+        due = self._table_at is None or now - self._table_at >= _CALM_TABLE_S * _NS
+        if calm and not due and not slept:
+            return _Observed(state, reading, slept)
+        try:
+            return _Observed(state, reading, slept, host.table.read(), tuple(self._workload_pids()))
+        except (ProbeError, ControlError, OSError) as exc:
+            self._problem(f"the processes cannot be read: {exc}")
+            return _Observed(advance(base, None, settings, now), None, slept)
+
+    def _apply(
+        self, host: GuardHost, settings: GuardSettings, seen: _Observed, now: int
+    ) -> Relief | None:
+        state = seen.state
+        if not self._started:
+            self._started = True
+            self._note("start", urgent=True)
+        with self._lock:
+            previous = self.state
+            self.state = state
+            if seen.reading is not None:
+                self._reading, self._read_at = seen.reading, now
+            if seen.slept:
+                self._history = policy.History()
+                self._book.touch(now)
+        if seen.slept:
+            self._settle()
+        if state.level is not previous.level:
+            self._note(
+                "level",
+                urgent=True,
+                level=_level_name(state),
+                reason=", ".join(each.metric for each in state.signals) or None,
+            )
+        self._release_earlier(host)
+        self._watch_the_watchdog()
+        if seen.rows is not None:
+            self._table_at = now
+            self._act(host, seen.rows, seen.pids, now)
+        elif not state.known:
+            self._release_all()
+        self._sample(now)
+        relief = policy.relief(state, settings, now)
+        if relief != self._relief:
+            self._note("relief", urgent=True, level=_level_name(state), reason=relief or "none")
+        with self._lock:
+            self._relief = relief
+        self._stepped_at = now
+        if self._holds and host.control.outlives_daemon:
+            self._watchdog.beat()
+        return relief
+
+    def _switch_off(self) -> None:
+        self._release_all()
+        with self._lock:
+            self.state = PressureState()
+            self._trees = ()
+            self._relief = None
+
+    def configure(self, settings: GuardSettings) -> None:
+        with self._action:
+            with self._lock:
+                old, self.settings = self.settings, settings
+                self._log.max_bytes = settings.log_max_bytes
+                if any(old.names(kind) != settings.names(kind) for kind in classify.ORDER):
+                    self._lineage.clear()
+            if self.host is None or self._closed:
+                return
+            if not settings.enabled:
+                self._switch_off()
+                return
+            now = self._clock()
+            with self._lock:
+                self._trees = self._group(self._rows, self._pids)
+                trees, history, state = self._trees, self._history, self.state
+            for decision in policy.decide(state, trees, history, settings, now):
+                if decision.kind in (DecisionKind.RESUME, DecisionKind.RESTORE):
+                    self._execute(self.host, decision, now)
+
+    def request(self, request: TicketRequest) -> TicketAnswer:
+        settings = self.settings
+        now = self._clock()
+        owed = self._owed()
+        stale = self._read_at is None or now - self._read_at > 2 * settings.interval_s * _NS
+        if self.host is not None and settings.enabled and stale:
+            reading = self._look(self.host)
+            with self._lock:
+                self.state = advance(self.state, reading, settings, now)
+                if reading is not None:
+                    self._reading, self._read_at = reading, now
+        with self._lock:
+            if self._closed:
+                return TicketAnswer(
+                    admitted=False, reason="ballastd is stopping", ttl_s=settings.ticket_ttl_s
+                )
+            self._expire(now)
+            known = self.state.known and self._reading is not None
+            verdict = self._book.request(
+                request,
+                now_ns=now,
+                settings=self.settings,
+                level=self.state.level if known else None,
+                reading=self._reading if known else None,
+                owed=owed,
+            )
+            if verdict.event is not None:
+                ticket = verdict.ticket
+                self._note(
+                    "ticket",
+                    urgent=verdict.event != "ticket_waiting",
+                    event=verdict.event,
+                    program=request.program,
+                    tree_kind=request.kind,
+                    ticket_id=None if ticket is None else ticket.ticket_id,
+                    workers=None if ticket is None else ticket.workers,
+                    reason=verdict.answer.reason,
+                )
+            return verdict.answer
+
+    def renew(self, ticket_id: str, renewal: TicketRenewal) -> TicketView:
+        target = None
+        if renewal.pid is not None or renewal.pid_start is not None:
+            if renewal.pid is None or renewal.pid_start is None:
+                raise InvalidTicketTarget("pid and pid_start are needed together")
+            target = ProcessKey(renewal.pid, renewal.pid_start)
+        with self._lock:
+            ticket = self._ticket(ticket_id)
+            fresh = target is not None and ticket.target != target
+            if fresh and ticket.target is not None:
+                raise InvalidTicketTarget("the ticket already has its process")
+        if target is not None and fresh and self.host is not None:
+            self._check_target(self.host, target)
+        with self._lock:
+            ticket = self._ticket(ticket_id)
+            if target is not None and self.host is not None and ticket.target != target:
+                if ticket.target is not None or target in self._book.targets():
+                    raise InvalidTicketTarget("the process already has a ticket")
+                ticket.target = target
+            now = self._clock()
+            ticket.seen_ns = now
+            return self._book.view(ticket, now, paused=self._paused(ticket))
+
+    def end(self, ticket_id: str) -> None:
+        with self._lock:
+            ticket = self._book.end(ticket_id)
+            if ticket is None:
+                raise UnknownTicket("there is no such ticket")
+            self._ended(ticket, "it was given back")
+
+    def status(self) -> GuardStatus:
+        with self._lock:
+            now = self._clock()
+            settings, state, history = self.settings, self.state, self._history
+            trees = sorted(self._trees, key=lambda tree: -tree.memory)[:_STATUS_TREES]
+            reading = self._reading
+            names = {tree.root: tree.name for tree in self._trees}
+            held = tuple(
+                HeldView(
+                    pid=root.pid,
+                    name=names.get(root, "unknown"),
+                    effect="paused" if done.paused else "lowered",
+                    for_s=max(0.0, (now - (done.paused_at_ns or done.lowered_at_ns or now)) / _NS),
+                    reason=self._reasons.get(root, ""),
+                )
+                for root, done in history.held.items()
+            )
+            return GuardStatus(
+                enabled=settings.enabled,
+                supported=self.host is not None,
+                pause_problem=None if self.host is None else self.host.control.pause_problem(),
+                level=_level_name(state),
+                level_for_s=max(0.0, (now - state.since_ns) / _NS) if state.since_ns else 0.0,
+                signals=tuple(
+                    SignalView(
+                        metric=each.metric,
+                        value=each.value,
+                        threshold=each.threshold,
+                        level=_level_name(PressureState(level=each.level, known=True)),
+                    )
+                    for each in state.signals
+                ),
+                reading=None if reading is None else self._reading_view(reading, now),
+                trees=tuple(self._tree_view(tree) for tree in trees),
+                tickets=tuple(
+                    self._book.view(each, now, paused=self._paused(each))
+                    for each in self._book.tickets.values()
+                ),
+                waiting=self._book.waiting,
+                held=held,
+                relief=self._relief,
+                problems=tuple(self._current_problems(now)),
+            )
+
+    def entries(self, limit: int) -> tuple[LogEntry, ...]:
+        return self._log.entries(limit)
+
+    def close(self) -> None:
+        """Resume and restore everything, and stop."""
+        with self._action:
+            if self._closed:
+                return
+            self._closed = True
+            self._release_all()
+            if self.host is not None:
+                self._release_earlier(self.host)
+            self._stop_beating.set()
+            self._watchdog.close()
+            if self.host is not None:
+                self.host.control.close()
+            if self._started:
+                self._note("stop", urgent=True)
+            self._log.close()
+
+    def _gap_ns(self) -> float:
+        return max(_SLEPT_S, 3 * self.settings.interval_s) * _NS
+
+    def _look(self, host: GuardHost) -> HostReading | None:
+        try:
+            return host.sampler.read_host()
+        except (ProbeError, OSError) as exc:
+            self._problem(f"the host cannot be read: {exc}")
+            return None
+
+    def _group(self, rows: tuple[ProcessRow, ...], pids: tuple[int, ...]) -> tuple[Tree, ...]:
+        return classify.group(
+            rows,
+            self.settings,
+            tickets=self._book.targets(),
+            untouchable=_untouchable(rows, self._daemon, pids),
+            lineage=self._lineage,
+        )
+
+    def _expire(self, now: int) -> None:
+        for ticket in self._book.expire(now, self.settings):
+            self._ended(ticket, "it was not renewed")
+
+    def _ended(self, ticket: Ticket, reason: str) -> None:
+        self._note(
+            "ticket",
+            urgent=True,
+            event="ticket_ended",
+            ticket_id=ticket.ticket_id,
+            program=ticket.program,
+            tree_kind=ticket.kind,
+            reason=reason,
+        )
+
+    def _ticket(self, ticket_id: str) -> Ticket:
+        self._expire(self._clock())
+        ticket = self._book.tickets.get(ticket_id)
+        if ticket is None:
+            raise UnknownTicket("there is no such ticket")
+        return ticket
+
+    def _check_target(self, host: GuardHost, target: ProcessKey) -> None:
+        try:
+            rows = host.table.read()
+        except (ProbeError, ControlError, OSError) as exc:
+            raise InvalidTicketTarget(f"the processes cannot be read: {exc}") from None
+        by_pid = {row.key.pid: row for row in rows}
+        row = by_pid.get(target.pid)
+        if row is None or row.key != target:
+            raise InvalidTicketTarget("there is no live process with that start time")
+        if not row.mine:
+            raise InvalidTicketTarget("the process belongs to another user")
+        if target.pid == self._daemon or target.pid in _ancestors(by_pid, self._daemon):
+            raise InvalidTicketTarget("ballastd and what started it cannot be guarded")
+
+    def _ended_for_sure(self, host: GuardHost, key: ProcessKey) -> bool:
+        """A list can miss a process; its record goes only if it is gone when asked for."""
+        try:
+            return host.table.started(key.pid) != key.started
+        except (ProbeError, ControlError, OSError):
+            return False
+
+    def _paused(self, ticket: Ticket) -> bool:
+        if ticket.target is None:
+            return False
+        held = self._history.held.get(ticket.target)
+        return held is not None and held.paused
+
+    def _act(
+        self, host: GuardHost, rows: tuple[ProcessRow, ...], pids: tuple[int, ...], now: int
+    ) -> None:
+        alive = {row.key for row in rows}
+        gone = [key for key in self._holds if key not in alive and self._ended_for_sure(host, key)]
+        with self._lock:
+            self._expire(now)
+            self._rows, self._pids = rows, pids
+            self._trees = self._group(rows, pids)
+            used = {tree.ticket_id: tree.memory for tree in self._trees if tree.ticket_id}
+            for ticket in self._book.tickets.values():
+                if ticket.target is not None:
+                    ticket.used_bytes = used.get(ticket.ticket_id, 0)
+            for key in gone:
+                del self._holds[key]
+            roots = {tree.root for tree in self._trees}
+            roots |= {done.root for done in self._holds.values()}
+            self._history = policy.forget(self._history, roots)
+            trees, history, state = self._trees, self._history, self.state
+        if gone:
+            self._save()
+        control = host.control
+        can_pause = control.pause_problem() is None
+        decisions = policy.decide(state, trees, history, self.settings, now, can_pause=can_pause)
+        pausing = any(each.kind is DecisionKind.PAUSE for each in decisions)
+        if pausing and control.outlives_daemon and not self._guardian():
+            self._problem("the watchdog cannot be started, so nothing is paused")
+            decisions = policy.decide(state, trees, history, self.settings, now, can_pause=False)
+            pausing = False
+        for decision in decisions:
+            self._execute(host, decision, now)
+        self._settle()
+        self._enforce(host, pausing)
+
+    def _execute(self, host: GuardHost, decision: Decision, now: int) -> None:
+        root = decision.root
+        with self._lock:
+            tree = next((each for each in self._trees if each.root == root), None)
+            before = self._history.held.get(root, policy.Held())
+        done = True
+        forced = False
+        match decision.kind:
+            case DecisionKind.PAUSE:
+                done = tree is not None and self._extend(host, tree, pause=True) > 0
+            case DecisionKind.DEPRIORITISE:
+                done = tree is not None and self._extend(host, tree, lower=True) > 0
+            case DecisionKind.RESUME:
+                forced = before.paused_at_ns is not None and (
+                    now - before.paused_at_ns >= self.settings.max_pause_s * _NS
+                )
+        with self._lock:
+            self._history = policy.apply(self._history, decision, now, done=done, forced=forced)
+            if done:
+                self._reasons[root] = decision.reason
+            self._reasons = {k: v for k, v in self._reasons.items() if k in self._history.held}
+        if decision.kind in (DecisionKind.RESUME, DecisionKind.RESTORE, DecisionKind.STOP):
+            self._settle()
+        if decision.kind is DecisionKind.STOP and tree is not None:
+            done = self._terminate(host, tree)
+        name = None if tree is None else tree.name
+        self._note(
+            "decision",
+            urgent=True,
+            level=_level_name(self.state),
+            event=decision.kind,
+            pid=root.pid,
+            program=name,
+            tree_kind=None if tree is None else tree.kind,
+            ticket_id=None if tree is None else tree.ticket_id,
+            ok=done,
+            reason=decision.reason,
+        )
+        if decision.kind in (DecisionKind.PAUSE, DecisionKind.STOP, DecisionKind.RESUME):
+            _logger.warning(
+                "guard: %s %s (pid %d): %s",
+                decision.kind.value,
+                name or "a process",
+                root.pid,
+                decision.reason,
+            )
+
+    def _extend(
+        self, host: GuardHost, tree: Tree, *, pause: bool = False, lower: bool = False
+    ) -> int:
+        """Pauses or lowers the members that are not yet; how many of the tree are now."""
+        todo: list[tuple[ProcessRow, bool, bool]] = []
+        try:
+            boot_id = host.table.boot_id()
+        except (ProbeError, OSError) as exc:
+            self._problem(f"the processes cannot be read: {exc}")
+            return 0
+        new: dict[ProcessKey, _Done] = {}
+        for row in tree.members:
+            if not row.mine or row.key.pid == self._daemon:
+                continue
+            found = self._holds.get(row.key)
+            hold = found.hold if found else holds.Hold(row.key, boot_id)
+            stop_it = pause and not hold.paused and not row.paused
+            lower_it = lower and not hold.lowered
+            if not stop_it and not lower_it:
+                continue
+            previous = hold.previous
+            above = next((each for key, each in self._holds.items() if key.pid == row.parent), None)
+            if lower_it and above is not None and above.hold.lowered:
+                previous = above.hold.previous
+            new[row.key] = _Done(
+                replace(
+                    hold,
+                    paused=hold.paused or stop_it,
+                    lowered=hold.lowered or lower_it,
+                    previous=previous,
+                ),
+                tree.root,
+            )
+            todo.append((row, stop_it, lower_it))
+        if todo:
+            with self._lock:
+                before = dict(self._holds)
+                self._holds.update(new)
+            if not self._save():
+                with self._lock:
+                    self._holds = before
+                return 0
+            for row, stop_it, lower_it in todo:
+                self._change(host, row.key, stop_it, lower_it)
+            self._save()
+        members = [self._holds.get(row.key) for row in tree.members]
+        return sum(
+            1
+            for each in members
+            if each is not None and (each.hold.paused if pause else each.hold.lowered)
+        )
+
+    def _change(self, host: GuardHost, key: ProcessKey, pause: bool, lower: bool) -> None:
+        done = self._holds[key]
+        hold = done.hold
+        try:
+            if lower:
+                found = host.control.lower(key, nice=self.settings.renice)
+                if not hold.previous:
+                    hold = replace(hold, previous=dict(found))
+        except ProcessGone:
+            with self._lock:
+                del self._holds[key]
+            return
+        except (ControlError, OSError) as exc:
+            self._problem(f"process {key.pid} could not be lowered: {exc}")
+            hold = replace(hold, lowered=False)
+        try:
+            if pause:
+                host.control.pause(key)
+        except ProcessGone:
+            with self._lock:
+                del self._holds[key]
+            return
+        except (ControlError, OSError) as exc:
+            self._problem(f"process {key.pid} could not be paused: {exc}")
+            hold = replace(hold, paused=False)
+        with self._lock:
+            if hold.paused or hold.lowered:
+                self._holds[key] = _Done(hold, done.root)
+            else:
+                del self._holds[key]
+
+    def _settle(self) -> None:
+        """Undoes all that the history no longer holds, the last change first."""
+        host = self.host
+        if host is None:
+            return
+        changed = False
+        for key, done in reversed(tuple(self._holds.items())):
+            wanted = self._history.held.get(done.root, policy.Held())
+            resume = done.hold.paused and not wanted.paused
+            restore = done.hold.lowered and not wanted.lowered
+            if not resume and not restore:
+                continue
+            hold = done.hold
+            try:
+                if resume:
+                    host.control.resume(key)
+                    hold = replace(hold, paused=False)
+                if restore:
+                    host.control.restore(key, hold.previous)
+                    hold = replace(hold, lowered=False)
+            except ProcessGone:
+                hold = replace(hold, paused=False, lowered=False)
+            except (ControlError, OSError) as exc:
+                self._problem(f"process {key.pid} could not be released: {exc}")
+            changed = True
+            with self._lock:
+                if hold.paused or hold.lowered:
+                    self._holds[key] = _Done(hold, done.root)
+                else:
+                    del self._holds[key]
+        if changed:
+            self._save()
+
+    def _release_all(self) -> None:
+        with self._lock:
+            self._history = policy.History()
+            self._reasons = {}
+        self._settle()
+
+    def _terminate(self, host: GuardHost, tree: Tree) -> bool:
+        ended = False
+        for row in tree.members:
+            if not row.mine or row.key.pid == self._daemon:
+                continue
+            try:
+                host.control.terminate(row.key)
+                ended = True
+            except ProcessGone:
+                continue
+            except (ControlError, OSError) as exc:
+                self._problem(f"process {row.key.pid} could not be ended: {exc}")
+        return ended
+
+    def _enforce(self, host: GuardHost, relist: bool) -> None:
+        """Children that appeared in a held tree get the same; after a pause the list is read
+        again until no new one is found."""
+        for round_ in range(_ROUNDS):
+            before = len(self._holds)
+            for tree in self._trees:
+                held = self._history.held.get(tree.root)
+                if held is not None and tree.protected is None:
+                    if held.lowered:
+                        self._extend(host, tree, lower=True)
+                    if held.paused:
+                        self._extend(host, tree, pause=True)
+            if not relist or round_ + 1 == _ROUNDS or (round_ and len(self._holds) == before):
+                return
+            try:
+                rows = host.table.read()
+            except (ProbeError, ControlError, OSError) as exc:
+                self._problem(f"the processes cannot be read: {exc}")
+                return
+            with self._lock:
+                self._rows = rows
+                self._trees = self._group(rows, self._pids)
+
+    def _save(self) -> bool:
+        try:
+            self._journal.save([*self._unrecovered, *(done.hold for done in self._holds.values())])
+        except OSError as exc:
+            self._problem(f"the guard's journal cannot be written: {exc.strerror or exc}")
+            return False
+        return True
+
+    def _guardian(self) -> bool:
+        if not self._watchdog.ensure():
+            return False
+        if self._beating is None:
+            self._beating = threading.Thread(target=self._beat, daemon=True, name="guard-beat")
+            self._beating.start()
+        self._watchdog.beat()
+        return True
+
+    def _beat(self) -> None:
+        """A long interval must not look like a daemon that hangs."""
+        while not self._stop_beating.wait(_BEAT_S):
+            stepped = self._stepped_at
+            if stepped is not None and self._clock() - stepped <= self._gap_ns():
+                self._watchdog.beat()
+
+    def _watch_the_watchdog(self) -> None:
+        if self.host is None or not self.host.control.outlives_daemon:
+            return
+        if any(done.hold.paused for done in self._holds.values()) and not self._watchdog.alive():
+            self._problem("the watchdog ended, so everything was resumed")
+            self._release_all()
+            self._guardian()
+
+    def _problem(self, text: str) -> None:
+        now = self._clock()
+        with self._lock:
+            new = text not in self._current_problems(now)
+            self._problems.pop(text, None)
+            self._problems[text] = now
+            while len(self._problems) > _PROBLEMS:
+                del self._problems[next(iter(self._problems))]
+        if new:
+            _logger.warning("guard: %s", text)
+            self._note("problem", urgent=True, reason=text)
+
+    def _current_problems(self, now: int) -> list[str]:
+        found = [text for text, at in self._problems.items() if now - at <= _PROBLEM_S * _NS]
+        if self._log.problem is not None:
+            found.append(self._log.problem)
+        return found
+
+    def _note(self, kind: _Kind, *, urgent: bool, **fields: Any) -> None:
+        if fields.get("program") is not None:
+            fields["program"] = classify.shown(fields["program"])
+        self._log.write(LogEntry(at=self._wall(), kind=kind, **fields), urgent=urgent)
+
+    def _sample(self, now: int) -> None:
+        state, reading = self.state, self._reading
+        every = self.settings.log_every_s * _NS
+        calm = state.known and state.level is Level.NORMAL
+        if calm and self._sampled_at is not None and now - self._sampled_at < every:
+            return
+        self._sampled_at = now
+        figures: dict[str, Any] = {}
+        if reading is not None and state.known:
+            figures = {
+                "available_bytes": reading.available,
+                "total_bytes": reading.total,
+                "swap_used_bytes": reading.swap_used,
+                "swap_disk_free_bytes": reading.swap_disk_free,
+                "compressor_percent": reading.compressor_percent,
+                "commit_available_bytes": reading.commit_available,
+                "psi_some_percent": reading.psi_some,
+                "psi_full_percent": reading.psi_full,
+            }
+        largest = sorted(self._trees, key=lambda tree: -tree.memory)[:_LOG_TREES]
+        self._note(
+            "sample",
+            urgent=False,
+            level=_level_name(state),
+            trees=tuple(self._tree_view(tree) for tree in largest),
+            **figures,
+        )
+
+    def _tree_view(self, tree: Tree) -> TreeView:
+        held = self._history.held.get(tree.root, policy.Held())
+        return TreeView(
+            pid=tree.root.pid,
+            name=tree.name,
+            kind=tree.kind,
+            processes=len(tree.members),
+            memory_bytes=tree.memory,
+            guarded=tree.guarded,
+            lowered=held.lowered,
+            paused=held.paused,
+            protected=tree.protected,
+        )
+
+    def _reading_view(self, reading: HostReading, now: int) -> ReadingView:
+        return ReadingView(
+            age_s=max(0.0, (now - (self._read_at or now)) / _NS),
+            total_bytes=reading.total,
+            available_bytes=reading.available,
+            swap_used_bytes=reading.swap_used,
+            swap_disk_free_bytes=reading.swap_disk_free,
+            compressor_percent=reading.compressor_percent,
+            commit_limit_bytes=reading.commit_limit,
+            commit_available_bytes=reading.commit_available,
+            commit_of_process=reading.commit_of_process,
+            psi_some_percent=reading.psi_some,
+            psi_full_percent=reading.psi_full,
+            kernel_level=reading.kernel_level,
+            problems=reading.problems,
+        )

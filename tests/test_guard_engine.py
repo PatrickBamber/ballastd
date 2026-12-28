@@ -1,0 +1,428 @@
+"""The guard at work on a scripted host."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from ballastd.errors import ProbeError
+from ballastd.guard import holds
+from ballastd.guard.engine import GuardEngine, InvalidTicketTarget, UnknownTicket
+from ballastd.guard.model import ProcessKey, ProcessRow, Relief
+from ballastd.guard.settings import GuardSettings
+from ballastd.guard.synthetic import SyntheticGuardHost
+from ballastd.guard.wire import TicketRenewal, TicketRequest
+
+GIB = 2**30
+CONFIG = GuardSettings.model_validate({"unmanaged_action": "pause", "clear_s": 4.0})
+
+
+class Dog:
+    def __init__(self) -> None:
+        self.running = False
+        self.starts = 0
+        self.works = True
+        self.beats = 0
+
+    def ensure(self) -> bool:
+        if not self.running and self.works:
+            self.running = True
+            self.starts += 1
+        return self.running
+
+    def beat(self) -> None:
+        self.beats += 1
+
+    def alive(self) -> bool:
+        return self.running
+
+    def close(self) -> None:
+        self.running = False
+
+
+def engine_for(
+    host: SyntheticGuardHost, path: Path, config: GuardSettings = CONFIG, **more: Any
+) -> GuardEngine:
+    return GuardEngine(host.host, config, path, clock=host.clock, **more)
+
+
+def run(engine: GuardEngine, host: SyntheticGuardHost, seconds: float) -> list[Relief | None]:
+    found = []
+    for _ in range(int(seconds / 2)):
+        host.advance(2)
+        found.append(engine.step())
+    return found
+
+
+def heavy(host: SyntheticGuardHost, gib: int = 20) -> list[ProcessKey]:
+    """A test run with two workers, together ``gib``."""
+    root = host.spawn("pytest", memory=GIB)
+    return [
+        root,
+        *(host.spawn("python", parent=root, memory=(gib - 1) * GIB // 2) for _ in range(2)),
+    ]
+
+
+def pressed(**more: Any) -> SyntheticGuardHost:
+    return SyntheticGuardHost(total=64 * GIB, base=15 * GIB, **more)
+
+
+@pytest.fixture
+def host() -> SyntheticGuardHost:
+    return pressed()
+
+
+def test_pauses_the_newest_tree_and_resumes_when_it_is_over(
+    host: SyntheticGuardHost, tmp_path: Path
+) -> None:
+    old, new = heavy(host), heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    assert host.paused() == set(new)
+    assert [hold.key for hold in holds.Journal(tmp_path / holds.FILE_NAME).load()[0]]
+    status = engine.status()
+    assert status.level == "warning"
+    assert [each.effect for each in status.held if each.pid == new[0].pid] == ["paused"]
+    assert [call.key for call in host.calls if call.action == "pause"] == new
+    for key in old:
+        host.exit(key)
+    run(engine, host, 40)
+    assert not host.paused()
+    assert all(host.niceness(key) == 0 for key in new)
+    assert [call.key for call in host.calls if call.action == "resume"] == new[::-1]
+    assert holds.Journal(tmp_path / holds.FILE_NAME).load()[0] == ()
+    kinds = {entry.event for entry in engine.entries(1000) if entry.kind == "decision"}
+    assert {"deprioritise", "pause", "resume", "restore"} <= {str(each) for each in kinds}
+    engine.close()
+
+
+def test_new_children_of_a_paused_tree_are_paused_and_orphans_stay(
+    host: SyntheticGuardHost, tmp_path: Path
+) -> None:
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    child = host.spawn("cc", parent=new[1], memory=GIB)
+    host.exit(new[0])
+    run(engine, host, 2)
+    assert child in host.paused()
+    assert set(new[1:]) <= host.paused()
+    engine.close()
+    assert not host.paused()
+
+
+def test_a_process_someone_else_suspended_is_not_woken(
+    host: SyntheticGuardHost, tmp_path: Path
+) -> None:
+    heavy(host)
+    new = heavy(host, 22)
+    host.pause(new[1])
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    engine.close()
+    assert host.paused() == {new[1]}
+
+
+def test_stop_and_relief_when_critical_lasts(tmp_path: Path) -> None:
+    host = pressed()
+    heavy(host, 24)
+    new = heavy(host, 22)
+    config = GuardSettings.model_validate(
+        {"unmanaged_action": "stop", "declared_action": "stop", "stop_after_s": 6.0}
+    )
+    engine = engine_for(host, tmp_path, config)
+    relief = run(engine, host, 30)
+    assert "idle" in relief
+    assert not any(host.alive(key) for key in new)
+    assert not host.paused()
+    engine.close()
+
+
+def test_without_a_watchdog_nothing_is_paused_and_a_dead_one_resumes_all(
+    tmp_path: Path,
+) -> None:
+    host = pressed(outlives_daemon=True)
+    heavy(host)
+    new = heavy(host, 22)
+    dog = Dog()
+    dog.works = False
+    engine = engine_for(host, tmp_path, watchdog=dog)
+    run(engine, host, 10)
+    assert not host.paused()
+    dog.works = True
+    run(engine, host, 10)
+    assert host.paused() == set(new)
+    assert dog.beats
+    dog.running = False
+    host.calls.clear()
+    run(engine, host, 2)
+    turns = [call.action for call in host.calls if call.action in ("pause", "resume")]
+    assert turns[:3] == ["resume"] * 3
+    assert dog.starts == 2
+    engine.close()
+    assert not host.paused()
+    assert not dog.running
+
+
+def test_a_journal_that_cannot_be_written_stops_pauses_but_never_resumes(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+
+    def full(*_: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(holds.Journal, "save", full)
+        run(engine, host, 10)
+        assert not host.paused()
+        assert not host.calls
+    run(engine, host, 10)
+    assert host.paused() == set(new)
+    monkeypatch.setattr(holds.Journal, "save", full)
+    engine.close()
+    assert not host.paused()
+
+
+def test_a_failed_member_does_not_stop_the_others_and_is_retried(
+    host: SyntheticGuardHost, tmp_path: Path
+) -> None:
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    host.refused.add(("resume", new[1].pid))
+    engine.configure(CONFIG.model_copy(update={"enabled": False}))
+    assert host.paused() == {new[1]}
+    host.refused.clear()
+    run(engine, host, 2)
+    assert not host.paused()
+
+
+def test_unknown_pressure_resumes_everything(host: SyntheticGuardHost, tmp_path: Path) -> None:
+    heavy(host)
+    heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    assert host.paused()
+    host.fail_table = ProbeError("no list")
+    run(engine, host, 20)
+    assert not host.paused()
+    assert engine.status().level == "unknown"
+    assert engine.status().problems
+
+
+def test_after_a_sleep_it_begins_anew(host: SyntheticGuardHost, tmp_path: Path) -> None:
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    assert host.paused()
+    host.advance(600)
+    host.calls.clear()
+    engine.step()
+    assert next(call.action for call in host.calls if call.key == new[0]) == "resume"
+    assert not any(call.action == "terminate" for call in host.calls)
+
+
+def test_a_long_interval_is_no_sleep(host: SyntheticGuardHost, tmp_path: Path) -> None:
+    heavy(host)
+    heavy(host, 22)
+    engine = engine_for(host, tmp_path, CONFIG.model_copy(update={"interval_s": 60.0}))
+    for _ in range(2):
+        host.advance(60)
+        engine.step()
+    assert not any(call.action == "resume" for call in host.calls)
+
+
+def test_recover_undoes_what_an_earlier_run_left(tmp_path: Path) -> None:
+    host = pressed()
+    key = host.spawn("pytest")
+    host.pause(key)
+    holds.Journal(tmp_path / holds.FILE_NAME).save(
+        [holds.Hold(key, host.boot_id(), paused=True, lowered=True, previous={"nice": 0})]
+    )
+    engine = engine_for(host, tmp_path)
+    engine.recover()
+    assert not host.paused()
+    assert holds.Journal(tmp_path / holds.FILE_NAME).load() == ((), None)
+
+
+def test_the_daemon_and_its_children_are_never_touched(tmp_path: Path) -> None:
+    host = SyntheticGuardHost(total=64 * GIB)
+    above = host.spawn("make", memory=10 * GIB)
+    daemon = host.spawn("python", parent=above, memory=GIB)
+    child = host.spawn("vllm", parent=daemon, memory=20 * GIB)
+    engine = engine_for(host, tmp_path, daemon_pid=daemon.pid)
+    engine.step()
+    ticket = engine.request(TicketRequest(waiter="a" * 16)).ticket
+    assert ticket is not None
+    with pytest.raises(InvalidTicketTarget):
+        engine.renew(ticket.ticket_id, TicketRenewal(pid=above.pid, pid_start=above.started))
+    engine.end(ticket.ticket_id)
+    host.set_memory(child, 45 * GIB)
+    run(engine, host, 20)
+    assert not host.calls
+    assert host.alive(child)
+    assert all(tree.protected for tree in engine.status().trees)
+
+
+def test_a_guarded_launch_from_request_to_end(tmp_path: Path) -> None:
+    host = pressed()
+    engine = engine_for(host, tmp_path, GuardSettings(clear_s=4.0))
+    engine.step()
+    answer = engine.request(TicketRequest(waiter="a" * 16, program="make", workers=2))
+    assert answer.ticket is not None
+    ticket_id = answer.ticket.ticket_id
+    command = host.spawn("sh", memory=GIB)
+    host.spawn("tool", parent=command, memory=GIB)
+    with pytest.raises(InvalidTicketTarget):
+        engine.renew(ticket_id, TicketRenewal(pid=command.pid, pid_start=1))
+    view = engine.renew(ticket_id, TicketRenewal(pid=command.pid, pid_start=command.started))
+    assert view.pid == command.pid
+    run(engine, host, 4)
+    (seen,) = engine.status().tickets
+    assert seen.used_bytes == 2 * GIB
+    assert engine.status().trees[0].guarded
+    engine.end(ticket_id)
+    with pytest.raises(UnknownTicket):
+        engine.end(ticket_id)
+    with pytest.raises(UnknownTicket):
+        engine.renew(ticket_id, TicketRenewal())
+    events = [entry.event for entry in engine.entries(100) if entry.kind == "ticket"]
+    assert [str(each) for each in events] == ["ticket_granted", "ticket_ended"]
+
+
+def test_calm_reads_the_processes_only_now_and_then(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = SyntheticGuardHost()
+    reads: list[int] = []
+    read = host.read
+
+    def counted() -> tuple[ProcessRow, ...]:
+        reads.append(1)
+        return read()
+
+    monkeypatch.setattr(host, "read", counted)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 40)
+    assert len(reads) <= 5
+
+
+def test_no_host_and_closed(tmp_path: Path) -> None:
+    engine = GuardEngine(None, CONFIG, tmp_path)
+    assert engine.step() is None
+    assert not engine.status().supported
+    assert engine.request(TicketRequest(waiter="a" * 16)).admitted
+    engine.close()
+    assert not engine.request(TicketRequest(waiter="b" * 16)).admitted
+
+
+def test_close_while_a_step_has_read_the_processes(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    heavy(host)
+    heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    reading, closed = threading.Event(), threading.Event()
+    read = host.read
+
+    def slow() -> Any:
+        found = read()
+        reading.set()
+        closed.wait(1)
+        return found
+
+    monkeypatch.setattr(host, "read", slow)
+    step = threading.Thread(target=engine.step)
+    host.advance(2)
+    step.start()
+    assert reading.wait(1)
+    engine.close()
+    closed.set()
+    step.join()
+    assert not host.paused()
+    assert not host.calls
+
+
+ACTIONS = st.sampled_from(["grow", "shrink", "spawn", "exit", "off", "on", "blind", "see"])
+
+
+@settings(max_examples=25, deadline=None)
+@given(st.lists(st.tuples(ACTIONS, st.integers(min_value=1, max_value=8)), max_size=30))
+def test_after_close_nothing_is_paused(
+    tmp_path_factory: pytest.TempPathFactory, script: list[tuple[str, int]]
+) -> None:
+    host = pressed()
+    keys = heavy(host) + heavy(host, 22)
+    engine = engine_for(host, tmp_path_factory.mktemp("guard"))
+    for action, number in script:
+        key = keys[number % len(keys)]
+        match action:
+            case "grow" | "shrink" if host.alive(key):
+                host.set_memory(key, (number if action == "grow" else 1) * 3 * GIB)
+            case "spawn" if host.alive(key):
+                keys.append(host.spawn("gcc", parent=key, memory=GIB))
+            case "exit":
+                host.exit(key)
+            case "off" | "on":
+                engine.configure(CONFIG.model_copy(update={"enabled": action == "on"}))
+            case "blind":
+                host.fail_table = ProbeError("no list")
+            case "see":
+                host.fail_table = None
+        run(engine, host, 2 * number)
+    engine.close()
+    assert not host.paused()
+
+
+@pytest.fixture(autouse=True)
+def quiet(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(100, logger="ballastd")
+
+
+def test_a_list_that_misses_a_paused_process_does_not_lose_it(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    assert new[1] in host.paused()
+    read = host.read
+    with monkeypatch.context() as patched:
+        patched.setattr(host, "read", lambda: tuple(r for r in read() if r.key != new[1]))
+        run(engine, host, 2)
+    engine.close()
+    assert not host.paused()
+
+
+def test_records_of_an_earlier_run_are_kept_until_they_can_be_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = pressed()
+    key = host.spawn("pytest")
+    host.pause(key)
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    journal.save([holds.Hold(key, host.boot_id(), paused=True)])
+    engine = engine_for(host, tmp_path)
+
+    def broken() -> str:
+        raise ProbeError("not now")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(host, "boot_id", broken)
+        engine.recover()
+    assert [each.key for each in journal.load()[0]] == [key]
+    run(engine, host, 2)
+    assert not host.paused()
+    assert journal.load()[0] == ()

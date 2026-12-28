@@ -1,0 +1,235 @@
+"""What the guard knows, decides and does. Types only; every part of the guard speaks these.
+
+A process is named by :class:`ProcessKey`, never by a bare PID: whoever acts on one proves
+its start time again right before. Memory of a tree is for ranking and for people; the
+ledger never uses it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import IntEnum, StrEnum
+from typing import Literal, Protocol
+
+from ballastd.errors import BallastError
+from ballastd.probes.protocol import PressureLevel
+
+__all__ = [
+    "ControlError",
+    "Decision",
+    "DecisionKind",
+    "Effect",
+    "GuardHost",
+    "HostReading",
+    "HostSampler",
+    "Level",
+    "ProcessControl",
+    "ProcessGone",
+    "ProcessKey",
+    "ProcessRow",
+    "ProcessTable",
+    "Relief",
+    "Signal",
+    "Tree",
+    "TreeKind",
+]
+
+
+class ControlError(BallastError):
+    """A process could not be changed. It is as it was, or its record stays in the journal."""
+
+    code = "guard_control_failed"
+
+
+class ProcessGone(ControlError):
+    """There is no such process instance any more; its PID may belong to a later one."""
+
+    code = "guard_process_gone"
+
+
+class Level(IntEnum):
+    NORMAL = 0
+    WARNING = 1
+    CRITICAL = 2
+
+
+class TreeKind(StrEnum):
+    TEST_RUNNER = "test_runner"
+    MODEL_SERVER = "model_server"
+    VM = "vm"
+    NODE = "node"
+    COMPILER = "compiler"
+    OTHER = "other"
+    """Only a guarded launch that matches nothing else."""
+
+
+class Effect(StrEnum):
+    """What is done to a tree, from the least to the most disruptive."""
+
+    OBSERVE = "observe"
+    DEPRIORITISE = "deprioritise"
+    PAUSE = "pause"
+    STOP = "stop"
+
+    @property
+    def rank(self) -> int:
+        return tuple(Effect).index(self)
+
+    def allows(self, other: Effect) -> bool:
+        """Whether a policy that goes as far as this one may do ``other``."""
+        return other.rank <= self.rank
+
+
+Relief = Literal["idle"]
+"""What the guard asks of declared workloads: stop one that is proven idle."""
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class ProcessKey:
+    pid: int
+    started: int
+    """In the unit of its :class:`ProcessTable`; only ever compared for equality or order."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessRow:
+    key: ProcessKey
+    parent: int
+    name: str
+    """The program's file name, without a path."""
+    argv: tuple[str, ...]
+    """For classification only: never logged, stored or part of an answer. May be empty."""
+    memory: int
+    """macOS: physical footprint, Windows: private working set, Linux: anonymous memory."""
+    mine: bool
+    """It belongs to the user of the daemon. Anything else is never touched."""
+    paused: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class HostReading:
+    """One look at the host. ``None`` is not known, never zero."""
+
+    at_ns: int
+    total: int
+    available: int
+    swap_used: int | None = None
+    swap_disk_free: int | None = None
+    """Free space where swap files grow on demand (macOS)."""
+    compressor_percent: float | None = None
+    """Use of the compressor's segments, of their limit (macOS)."""
+    commit_limit: int | None = None
+    commit_available: int | None = None
+    commit_of_process: bool = False
+    """The commit figures may be those of a job limit on this process, not the system's."""
+    psi_some: float | None = None
+    psi_full: float | None = None
+    kernel_level: PressureLevel | None = None
+    problems: tuple[str, ...] = ()
+    """What could not be read, for people."""
+
+
+@dataclass(frozen=True, slots=True)
+class Signal:
+    metric: str
+    value: float
+    threshold: float
+    level: Level
+
+
+@dataclass(frozen=True, slots=True)
+class Tree:
+    """A matched process with its descendants. Each process is in one tree at most."""
+
+    root: ProcessKey
+    kind: TreeKind
+    name: str
+    members: tuple[ProcessRow, ...]
+    """The root first, parents before their children."""
+    ticket_id: str | None = None
+    """It was started with ``ballast guard``."""
+    protected: str | None = None
+    """Why nothing is ever done to it, if so."""
+
+    @property
+    def memory(self) -> int:
+        return sum(row.memory for row in self.members)
+
+    @property
+    def guarded(self) -> bool:
+        return self.ticket_id is not None
+
+
+class DecisionKind(StrEnum):
+    DEPRIORITISE = "deprioritise"
+    PAUSE = "pause"
+    STOP = "stop"
+    RESUME = "resume"
+    RESTORE = "restore"
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    kind: DecisionKind
+    root: ProcessKey
+    reason: str
+
+
+class HostSampler(Protocol):
+    def read_host(self) -> HostReading:
+        """Raises :class:`~ballastd.errors.ProbeError` if RAM cannot be read."""
+        ...
+
+
+class ProcessTable(Protocol):
+    def boot_id(self) -> str: ...
+
+    def read(self) -> tuple[ProcessRow, ...]:
+        """Every process of the host, from one list."""
+        ...
+
+    def started(self, pid: int) -> int | None:
+        """Start time of the live process ``pid``, as in :attr:`ProcessKey.started`."""
+        ...
+
+
+class ProcessControl(Protocol):
+    """Changes one process instance. Each call proves the start time again and raises
+    :class:`ProcessGone` if the PID is free or belongs to a later process."""
+
+    outlives_daemon: bool
+    """A pause stays after the daemon is gone, so a watchdog has to end it. False where the
+    system itself resumes the process (Windows)."""
+
+    def pause_problem(self) -> str | None:
+        """Why this host cannot pause safely, if it cannot."""
+        ...
+
+    def lower(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
+        """Lower its priority. What :meth:`restore` needs to undo that; ``nice`` also raises
+        the niceness, which an ordinary user cannot undo on Linux and macOS."""
+        ...
+
+    def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None: ...
+
+    def pause(self, key: ProcessKey) -> None: ...
+
+    def resume(self, key: ProcessKey) -> None:
+        """Harmless for one that is not paused."""
+        ...
+
+    def terminate(self, key: ProcessKey) -> None:
+        """Ask it to end (SIGTERM). Windows can only end it."""
+        ...
+
+    def close(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class GuardHost:
+    """The host as the guard sees and changes it."""
+
+    sampler: HostSampler
+    table: ProcessTable
+    control: ProcessControl

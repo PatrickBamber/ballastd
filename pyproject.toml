@@ -78,6 +78,7 @@ Issues = "https://github.com/PatrickBamber/ballastd/issues"
 [project.scripts]
 ballast = "ballastd.cli:main"
 ballastd = "ballastd.cli:main"
+ballast-guard = "ballastd.guard.cli:main"
 
 [tool.hatch.version]
 path = "src/ballastd/__init__.py"
@@ -144,6 +145,11 @@ ignore = [
 "tests/test_windows_process.py" = ["S603"]
 # Click commands receive one positional parameter per CLI option.
 "src/ballastd/cli.py" = ["PLR0917"]
+"src/ballastd/guard/cli.py" = ["PLR0911", "PLR0917"]
+"src/ballastd/guard/wrapper.py" = ["PLC0415", "S603"]
+"src/ballastd/guard/watchdog.py" = ["S603"]
+"src/ballastd/guard/slots.py" = ["PLC0415"]
+"src/ballastd/guard/service.py" = ["PLR0917"]
 "src/ballastd/winproactor.py" = ["S101"]
 "scripts/check_release_package.py" = ["S603"]
 "scripts/run_e2e_suite.py" = ["S108", "S603", "S607"]
@@ -155,6 +161,8 @@ ignore = [
 "tests/test_webui_guard_panels.py" = ["S603"]
 "tests/test_webui_guard_viewport.py" = ["S603"]
 "tests/test_webui_phone.py" = ["S603"]
+"tests/test_guard_*.py" = ["S603"]
+"scripts/guard_*.py" = ["S603"]
 "packages/coord/src/ballastd_coord/supervisor.py" = ["S101", "S603"]
 "packages/coord/src/ballastd_coord/notify.py" = ["BLE001", "S603"]
 "packages/coord/src/ballastd_coord/mcp.py" = ["BLE001", "S603"]
