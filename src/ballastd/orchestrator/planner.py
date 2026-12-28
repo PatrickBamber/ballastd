@@ -36,7 +36,8 @@ of its own and counts as priority 0, the default.
 
 An enforced commit limit (see :mod:`ballastd.ledger`) is one more deficit that victims
 have to cover: a victim's gain for it is its release gain over all pools. Victims still
-have to share a pool with the incoming work.
+have to share a pool with the incoming work. A commit limit that had to be observed and was
+not is a blocker like an unobserved pool: no eviction is planned, as none would make it known.
 """
 
 from __future__ import annotations
@@ -44,7 +45,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-from ballastd.ledger import ChargeLedger, CommitHeadroom, LedgerEntry
+from ballastd.ledger import COMMIT_UNOBSERVED, ChargeLedger, CommitHeadroom, LedgerEntry
 from ballastd.lifecycle import WorkloadState
 from ballastd.topology import DomainId, PoolId, Topology
 
@@ -137,7 +138,7 @@ class EvictionPlan:
     victims: tuple[str, ...]
     pools: tuple[PoolPlan, ...]
     reasons: tuple[str, ...] = ()
-    """Non-capacity blockers (unobserved or switch-locked pools)."""
+    """Non-capacity blockers (unobserved or switch-locked pools, unobserved commit limit)."""
     priority: int = 0
     outranked: tuple[str, ...] = ()
     commit: CommitPlan | None = None
@@ -273,6 +274,8 @@ def _plan(
         f"{p}: locked by eviction switch of {locks[p]}" for p in sorted(required) if p in locks
     )
     reasons.extend(f"{p}: unobserved" for p in sorted(required) if headroom[p] is None)
+    if ledger.commit_unobserved(charge):
+        reasons.append(COMMIT_UNOBSERVED)
 
     deficit: dict[PoolId | None, int] = {
         p: required[p] - h for p, h in headroom.items() if h is not None and h < required[p]

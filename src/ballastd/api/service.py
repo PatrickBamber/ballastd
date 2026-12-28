@@ -718,6 +718,7 @@ class BallastService:
                     cache=p.cache,
                     swap=self._swap(p.headroom.pool_id),
                     commit_admissible=commit_admissible,
+                    commit_unobserved=orch.ledger.commit_unobserved(1),
                 )
                 for p in self._pools()
             ),
@@ -766,6 +767,8 @@ class BallastService:
             return "the last look at the memory failed"
         if age is None or age > rt.sweep_max_age_s:
             return "no recent successful sweep"
+        if orch.ledger.commit_unobserved(1):
+            return "the commit limit cannot be read"
         return None
 
     def _headroom_snapshot(

@@ -9,10 +9,16 @@ from pathlib import Path
 
 import pytest
 
+from ballastd.advancedsettings import AdvancedSettingsChange
+from ballastd.api import runtime as runtime_module
+from ballastd.api.runtime import Components, DaemonRuntime, ServerSettings
+from ballastd.api.server import create_app
+from ballastd.drivers.fake import FakeDriver
+from ballastd.errors import GateClosed
 from ballastd.ledger import ChargeLedger, CommitGuard, CommitReading, ProbeSweep
 from ballastd.lifecycle import WorkloadState
 from ballastd.orchestrator import Orchestrator
-from ballastd.orchestrator.errors import InsufficientMemory
+from ballastd.orchestrator.errors import AdmissionTimeout, InsufficientMemory
 from ballastd.orchestrator.planner import VictimInfo, plan_eviction, plan_reservation
 from ballastd.orchestrator.sweep import ProbeSweepSource
 from ballastd.probes.fake import FakeProbe
@@ -21,7 +27,10 @@ from ballastd.probes.windows_memory import WindowsMemoryProbe, parse_physical_me
 from ballastd.topology import Topology
 from ballastd.win32 import PhysicalMemory
 from ballastd.workload import WorkloadSpec
+from tests.asgi import running
+from tests.test_api import make_config
 from tests.test_orchestrator_harness import (
+    BOOT,
     GIB,
     SPLIT,
     UMA,
@@ -39,9 +48,15 @@ class CommitHost(SimHost):
 
     commit_limit: int = 100 * GIB
     committed_elsewhere: int = 0
+    commit_lost: bool = False
 
     def refresh(self) -> None:
         super().refresh()
+        if self.commit_lost:
+            self.probe.meminfo = self.probe.meminfo.model_copy(
+                update={"commit_limit": None, "commit_available": None}
+            )
+            return
         used = sum(sum(u.values()) for u in self.probe.workload_usage.values())
         self.probe.meminfo = self.probe.meminfo.model_copy(
             update={
@@ -88,14 +103,90 @@ def test_plenty_of_ram_but_no_commit_is_refused() -> None:
     assert decision.commit.shortfall == 4 * GIB
 
 
-def test_without_a_commit_reading_nothing_changes() -> None:
+def test_a_host_without_a_commit_limit_needs_no_reading() -> None:
     ledger = ChargeLedger(UMA)
-    sweep(ledger, CommitReading(80 * GIB, 0))
     sweep(ledger, None)
     ledger.admit("a", {"host": 8 * GIB})
     assert ledger.commit_headroom() is None
     assert ledger.admission_gate("a").commit is None
     assert ledger.admission_gate("a").allowed
+    assert ledger.reservation_gate("r", "unified", 8 * GIB).allowed
+    ledger.reserve("a")
+    assert ledger.startup_gate("a").allowed
+    plan = plan_eviction(ledger, {"host": 8 * GIB}, [])
+    assert plan.feasible
+    assert "commit unobserved" not in plan.describe()
+
+
+def _refused_in_every_gate(ledger: ChargeLedger) -> None:
+    ledger.admit("new", {"host": 8 * GIB})
+    for decision in (
+        ledger.admission_gate("new"),
+        ledger.reservation_gate("r", "unified", 1),
+        ledger.startup_gate("reserved"),
+    ):
+        assert not decision.allowed
+        assert "commit unobserved" in decision.reasons
+        assert decision.commit is None
+        assert "commit unobserved" in str(GateClosed(decision))
+
+
+def _with_a_reserved_workload() -> ChargeLedger:
+    ledger = ChargeLedger(UMA)
+    sweep(ledger, CommitReading(80 * GIB, 60 * GIB))
+    ledger.admit("reserved", {"host": GIB})
+    ledger.reserve("reserved")
+    return ledger
+
+
+def test_an_enforced_guard_without_a_reading_refuses_every_gate() -> None:
+    ledger = _with_a_reserved_workload()
+    sweep(ledger, None)
+    ledger.set_commit_guard(CommitGuard(True, GIB))
+    _refused_in_every_gate(ledger)
+    ledger.set_commit_guard(CommitGuard(False, GIB))
+    assert ledger.admission_gate("new").allowed
+    assert ledger.reservation_gate("r", "unified", 1).allowed
+    assert ledger.startup_gate("reserved").allowed
+
+
+def test_a_guard_refuses_on_a_ledger_that_never_saw_a_reading() -> None:
+    ledger = ChargeLedger(UMA)
+    ledger.set_commit_guard(CommitGuard(True, GIB))
+    sweep(ledger, None)
+    ledger.admit("a", {"host": 8 * GIB})
+    assert not ledger.admission_gate("a").allowed
+    assert not ledger.reservation_gate("r", "unified", 1).allowed
+    with pytest.raises(GateClosed, match="commit unobserved"):
+        ledger.reserve("a")
+
+
+def test_a_reading_that_was_lost_is_missed_without_a_guard_being_set() -> None:
+    ledger = _with_a_reserved_workload()
+    sweep(ledger, None)
+    _refused_in_every_gate(ledger)
+
+
+def test_an_unobserved_commit_limit_evicts_nothing() -> None:
+    ledger = ChargeLedger(UMA)
+    ledger.restore("old", WorkloadState.RUNNING, {"host": 40 * GIB})
+    sweep(ledger, CommitReading(80 * GIB, 60 * GIB), old={"host": 40 * GIB})
+    sweep(ledger, None, old={"host": 40 * GIB})
+    victims = [VictimInfo("old")]
+    for plan in (
+        plan_eviction(ledger, {"host": 40 * GIB}, victims),
+        plan_reservation(ledger, "unified", 40 * GIB, victims),
+    ):
+        assert not plan.feasible
+        assert plan.victims == ()
+        assert plan.commit is None
+        assert "commit unobserved" in plan.reasons
+    ledger.admit("new", {"host": 40 * GIB})
+    with pytest.raises(GateClosed):
+        ledger.begin_eviction("new", ["old"])
+    with pytest.raises(GateClosed):
+        ledger.begin_reservation_eviction("r", "unified", 40 * GIB, ["old"])
+    assert ledger.entry("old").state is WorkloadState.RUNNING
 
 
 def test_debts_of_ram_and_vram_add_up_and_measured_usage_is_not_owed_twice() -> None:
@@ -224,6 +315,101 @@ def test_a_reservation_waits_for_commit_and_the_switch_wakes_it(tmp_path: Path) 
         await asyncio.wait_for(waiting, 2)
 
     run(tmp_path, host, [], scenario)
+
+
+def test_without_a_reading_nothing_is_started_or_evicted(tmp_path: Path) -> None:
+    host = CommitHost(UMA, commit_limit=64 * GIB)
+
+    async def scenario(orch: Orchestrator) -> None:
+        first = await orch.acquire("old", "me")
+        host.commit_lost = True
+        host.refresh()
+        orch.set_commit_guard(CommitGuard(True, GIB))
+        with pytest.raises(AdmissionTimeout, match="commit unobserved"):
+            await orch.acquire("new", "me")
+        with pytest.raises(AdmissionTimeout, match="commit unobserved"):
+            await orch.reserve(GIB, "me", ttl_s=60)
+        assert orch.ledger.entry(first.workload_id).state is WorkloadState.RUNNING
+        assert orch.ledger.reservations() == ()
+        assert orch._admissible("unified") is None
+
+    specs = [spec("old", {"host": 40 * GIB}), spec("new", {"host": 40 * GIB})]
+    run(tmp_path, host, specs, scenario)
+
+
+@pytest.mark.parametrize("limited", [True, False])
+def test_an_unobserved_commit_limit_is_unknown_room(tmp_path: Path, limited: bool) -> None:
+    host = SimHost(make_config(tmp_path).topology)
+    components = Components(
+        FakeDriver(boot_id=BOOT),
+        ProbeSweepSource(host.topology, host.probe, host.probe, host.probe),
+        host.probe,
+        BOOT,
+        commit_limited=limited,
+    )
+    settings = ServerSettings(config=make_config(tmp_path), driver="fake")
+
+    async def go() -> None:
+        app = create_app(settings, components_factory=lambda *_: components)
+        async with running(app) as client:
+            await app.state.service.runtime.orchestrator.sweep()
+            (pool,) = (await client.request("GET", "/status")).data["pools"]
+            assert (pool["admissible_bytes"] is None) is limited
+            advice = (await client.request("GET", "/headroom")).data
+            assert (advice["limiting_factor"] == "telemetry_unavailable") is limited
+            assert ("the commit limit cannot be read" in advice["reason"]) is limited
+            assert (advice["scale_action"] == "scale_up") is not limited
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("limited", [True, False])
+def test_the_daemon_takes_the_limit_from_the_platform(tmp_path: Path, limited: bool) -> None:
+    host = SimHost(make_config(tmp_path).topology)
+    components = Components(
+        FakeDriver(boot_id=BOOT),
+        ProbeSweepSource(host.topology, host.probe, host.probe, host.probe),
+        host.probe,
+        BOOT,
+        commit_limited=limited,
+    )
+    settings = ServerSettings(config=make_config(tmp_path), driver="fake")
+
+    async def go() -> None:
+        runtime = DaemonRuntime(settings, lambda *_: components)
+        await runtime.start()
+        try:
+            ledger = runtime.orchestrator.ledger
+            assert ledger.commit_guard.host_limited is limited
+            assert ledger.commit_unobserved(1) is limited
+            runtime.change_advanced_settings(AdvancedSettingsChange(commit_guard=False))
+            assert not ledger.commit_unobserved(1)
+            runtime.change_advanced_settings(AdvancedSettingsChange(commit_guard=True))
+            assert ledger.commit_guard.host_limited is limited
+            assert ledger.commit_unobserved(1) is limited
+        finally:
+            await runtime.stop()
+
+    asyncio.run(go())
+
+
+def test_only_windows_wiring_says_the_host_has_a_commit_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    assert not runtime_module.build_components(config, "fake").commit_limited
+
+    class Jobs:
+        boot_id = BOOT
+
+        def group_of_pid(self, pid: int) -> None:
+            return None
+
+    monkeypatch.setattr(runtime_module, "WindowsJobProbe", Jobs)
+    monkeypatch.setattr(runtime_module, "WindowsMemoryProbe", lambda: None)
+    monkeypatch.setattr(runtime_module, "WindowsProcessDriver", lambda jobs, parent: None)
+    monkeypatch.setattr(runtime_module, "concrete_cgroup_parent", lambda daemon: "/ballast")
+    assert runtime_module._windows_components(config).commit_limited
 
 
 def test_perf_info_is_scaled_by_the_page_size() -> None:

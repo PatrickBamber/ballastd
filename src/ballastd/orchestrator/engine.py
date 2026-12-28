@@ -180,7 +180,7 @@ from ballastd.queuepolicy import Rules
 from ballastd.readiness import ProbeOutcome, run_probe
 from ballastd.reservation import CgroupTarget, PidTarget, Reservation
 from ballastd.reservation import is_expired as reservation_expired
-from ballastd.store.sqlite import StateStore, WorkloadRecord
+from ballastd.store.sqlite import ScopeBreach, StateStore, WorkloadRecord
 from ballastd.topology import DomainId, DomainKind, PoolId, Topology
 from ballastd.workload import WorkloadSpec
 
@@ -198,6 +198,11 @@ __all__ = [
 _S = WorkloadState
 _T = TypeVar("_T")
 log = logging.getLogger("ballastd")
+
+_BREACHED = (
+    "release not verified: a process escaped its scope. End what is left of it, stop ballastd "
+    "and run `ballast state breaches --acknowledge`"
+)
 
 #: ``(workload_id, process) -> ready``; synchronous, always called off the event loop.
 ReadinessCheck = Callable[[str, ProcessIdentity], bool]
@@ -521,7 +526,7 @@ class Orchestrator:
         #: id. Every stored process target has an entry once a request resolved its
         #: own target, so :meth:`_check_claim` can run without any I/O.
         self._held = ReservationNotes()
-        self._draining = 0
+        self._draining, self._cut_off = 0, set[str]()
         self._stops: dict[str, asyncio.Task[bool]] = {}
         self._launches: set[asyncio.Task[None]] = set()
         self._closing = False
@@ -681,7 +686,7 @@ class Orchestrator:
             unverified=dict(self._unverified),
             unattributed={w: b for w, b in self._unattributed.items() if b},
             reserving=frozenset(self._reserving - self._queue.asleep),
-            draining=self._draining > 0,
+            draining=self._refusing,
             readiness=dict(self._probing),
         )
 
@@ -847,6 +852,8 @@ class Orchestrator:
         except Exception as exc:
             self._last_sweep_error = f"{type(exc).__name__}: {exc}"
             raise
+        finally:
+            self._record_breaches()
         self._last_sweep_error = None
         return sweep
 
@@ -1062,8 +1069,7 @@ class Orchestrator:
         finally:
             self._queue.leave(wid)
             if not handed_over:
-                self._inflight.discard(wid)
-                self._notify()
+                self._settled(wid)
         current = self._store.get_lease(lid)
         assert current is not None  # noqa: S101 - RUNNING implies a lease
         return StartResult(wid, current, plan, evicted)
@@ -1079,12 +1085,24 @@ class Orchestrator:
         if self._last_sweep_error is not None:
             raise ProbeError(f"the last look at the memory failed: {self._last_sweep_error}")
 
+    @property
+    def _refusing(self) -> bool:
+        """A drain runs, or one failed and what outlasted it (``_cut_off``) is still under way."""
+        return self._draining > 0 or bool(self._cut_off)
+
     def _require_open(self) -> None:
         self._require_consistent()
         if self._closing:
             raise ShuttingDown("the daemon is shutting down; no new workloads are admitted")
-        if self._draining:
+        if self._refusing:
             raise Draining("a drain is in progress; no new leases or reservations are admitted")
+
+    def _settled(self, request_id: str) -> None:
+        """The admission or launch of this request is over, however it ended."""
+        self._inflight.discard(request_id)
+        self._reserving.discard(request_id)
+        self._cut_off.discard(request_id)
+        self._notify()
 
     def _require_unexpired(self, lease_id: str) -> None:
         lease = self._store.get_lease(lease_id)
@@ -1429,8 +1447,7 @@ class Orchestrator:
             raise
         finally:
             self._queue.leave(rid)
-            self._reserving.discard(rid)
-            self._notify()
+            self._settled(rid)
 
     async def _admit_reservation(
         self,
@@ -1514,7 +1531,9 @@ class Orchestrator:
             await self._wait_change(self.config.poll_interval_s)
 
     def _admissible(self, pool: str) -> int | None:
-        """The largest reservation of ``pool`` that fits without an eviction."""
+        """The largest reservation of ``pool`` that fits without an eviction (``None``: unknown)."""
+        if self._ledger.commit_unobserved(1):
+            return None
         found = self._ledger.pool_headroom(pool).admissible
         commit = self._ledger.commit_headroom()
         if found is None or commit is None or not commit.enforced:
@@ -1551,7 +1570,7 @@ class Orchestrator:
         self._queue.asleep.add(request_id)
         try:
             while (left := until - loop.time()) > 0:
-                if self._closing or self._draining or self._inconsistent is not None:
+                if self._closing or self._refusing or self._inconsistent is not None:
                     return
                 if self._queue.is_turn(request_id) and ready():
                     return
@@ -1829,10 +1848,14 @@ class Orchestrator:
         a *clean* drain (no errors) also keeps refusing them until the daemon
         restarts; a failed drain does not, so a daemon whose teardown was
         aborted (e.g. ``service uninstall --drain`` failing closed) keeps
-        serving. Requests already being admitted are given
-        ``admission_timeout_s`` to settle. Every stop goes through the
+        serving. Every stop goes through the
         verified-release path; anything that could not be released is
         reported in :attr:`DrainReport.errors` (and keeps its charge).
+
+        Requests already being admitted are given ``admission_timeout_s`` to settle. If
+        one has not by then, the drain fails and ends nothing. That request can only fail
+        from then on: it gets no reservation, and what it launched is stopped. Until it
+        has settled, admission stays refused.
 
         ``approved``: the lease and reservation ids that may end. If anything else is held
         once no more can be admitted, nothing ends (:class:`DrainNotApproved`).
@@ -1842,7 +1865,11 @@ class Orchestrator:
         self._notify()
         try:
             audit("drain.begin", close=close)
-            await self._settle_admissions()
+            if unsettled := await self._settle_admissions():
+                self._cut_off |= unsettled
+                failures = tuple(self._unsettled(each) for each in sorted(unsettled))
+                self._audit_drain_end((), (), (), failures, close=close)
+                return DrainReport((), (), (), failures)
             if approved is not None and (others := self._holders() - set(approved)):
                 audit("drain.end", ok=False, close=close, closed=self._closing, errors=1)
                 raise DrainNotApproved(others)
@@ -1851,39 +1878,57 @@ class Orchestrator:
             leases, stopped = await self._drain_leases(errors)
             if close and not errors:
                 self.begin_shutdown()
-            audit(
-                "drain.end",
-                ok=not errors,
-                close=close,
-                closed=self._closing,
-                released_leases=len(leases),
-                released_reservations=len(reservations),
-                stopped=",".join(stopped) or None,
-                errors=len(errors),
-                failed=",".join(f"{e.kind}:{e.id}:{e.code}" for e in errors) or None,
-            )
+            self._audit_drain_end(leases, reservations, stopped, errors, close=close)
             return DrainReport(leases, reservations, stopped, tuple(errors))
         finally:
             self._draining -= 1
             self._notify()
+
+    def _audit_drain_end(
+        self,
+        leases: Collection[Lease],
+        reservations: Collection[Reservation],
+        stopped: Collection[str],
+        errors: Collection[DrainFailure],
+        *,
+        close: bool,
+    ) -> None:
+        audit(
+            "drain.end",
+            ok=not errors,
+            close=close,
+            closed=self._closing,
+            released_leases=len(leases),
+            released_reservations=len(reservations),
+            stopped=",".join(stopped) or None,
+            errors=len(errors),
+            failed=",".join(f"{e.kind}:{e.id}:{e.code}" for e in errors) or None,
+        )
 
     def _holders(self) -> set[str]:
         """The id of everything that a drain ends."""
         leases = {lease.lease_id for lease in self._store.list_leases()}
         return leases | {r.reservation_id for r in self._store.list_reservations()}
 
-    async def _settle_admissions(self) -> None:
+    def _unsettled(self, request_id: str) -> DrainFailure:
+        if request_id in self._reserving:
+            return DrainFailure(
+                "reservation", request_id, "reservation_busy", "still being admitted"
+            )
+        lease = self._store.get_lease_by_workload(request_id)
+        holder = request_id if lease is None else lease.lease_id
+        return DrainFailure("lease", holder, "workload_busy", "still starting", request_id)
+
+    async def _settle_admissions(self) -> set[str]:
+        """Wait for what is being admitted or launched; what is still under way in the end."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.config.admission_timeout_s
-        while (self._inflight or self._reserving) and loop.time() < deadline:
+        while (left := self._inflight | self._reserving) and loop.time() < deadline:
             await self._wait_change(self.config.poll_interval_s)
+        return left
 
     def _drain_reservations(self, errors: list[DrainFailure]) -> tuple[Reservation, ...]:
         released: list[Reservation] = []
-        for rid in sorted(self._reserving):
-            errors.append(
-                DrainFailure("reservation", rid, "reservation_busy", "still being admitted")
-            )
         for reservation in self._store.list_reservations():
             rid = reservation.reservation_id
             try:
@@ -1899,11 +1944,6 @@ class Orchestrator:
         stopping: list[tuple[Lease, asyncio.Task[bool]]] = []
         for lease in self._store.list_leases():
             wid = lease.workload_id
-            if wid in self._inflight:
-                errors.append(
-                    DrainFailure("lease", lease.lease_id, "workload_busy", "still starting", wid)
-                )
-                continue
             try:
                 state = self._ledger.entry(wid).state
                 if state is _S.RESERVED:
@@ -2031,12 +2071,17 @@ class Orchestrator:
                 self._audit_workload("workload.start_failed", wid, reason=why, pid=process.pid)
                 await self._abort_unbound(wid, process)
                 raise StartFailed(f"{wid}: {why}") from exc
+            if wid in self._cut_off:
+                why = "a drain ended before the launch did"
+                self._audit_workload("workload.start_failed", wid, reason=why, pid=process.pid)
+                self.mark_stopping(wid, reason="drain")
+                await self.stop_workload(wid, _S.FAILED)
+                raise StartFailed(f"{wid}: {why}")
             await self._ready_phase(
                 wid, lease.lease_id, process, spec.startup_timeout_s, warning=warning
             )
         finally:
-            self._inflight.discard(wid)
-            self._notify()
+            self._settled(wid)
 
     async def _ready_phase(
         self,
@@ -2209,9 +2254,11 @@ class Orchestrator:
             try:
                 if await asyncio.to_thread(self._scopes.reclaim_scope, wid):
                     await self.sweep()
-                    return True
+                    return not self._breached(wid)
             except (BallastError, OSError):
                 pass
+            if self._breached(wid):
+                return False
             if loop.time() >= deadline:
                 return False
             await asyncio.sleep(self.config.poll_interval_s)
@@ -2266,6 +2313,42 @@ class Orchestrator:
     def endings(self) -> Mapping[str, Ending]:
         """The last :class:`Ending` of each profile that had one since the daemon started."""
         return dict(self._endings)
+
+    def _scope_of(self, wid: str) -> str | None:
+        lease = self._store.get_lease_by_workload(wid)
+        if lease is not None and lease.process is not None:
+            return lease.process.cgroup_path
+        return None if self._scopes is None else self._scopes.scope_for(wid)
+
+    def _record_breaches(self) -> None:
+        """Store whose scope a process escaped from: the probe forgets it with the daemon.
+
+        If the store fails, the probe still holds the scope, and the next sweep tries again.
+        """
+        breached = self._verifier.breached_scopes()
+        if not breached:
+            return
+        for entry in self._ledger.entries():
+            wid = entry.workload_id
+            if entry.state not in LAUNCHED_STATES:
+                continue
+            try:
+                scope = self._scope_of(wid)
+                if scope not in breached or self._store.get_breach(wid) is not None:
+                    continue
+                self._store.record_breach(
+                    ScopeBreach(workload_id=wid, boot_id=self._boot_id, scope=scope)
+                )
+            except StateStoreError as exc:
+                log.error("the breach of %s could not be stored: %s", wid, exc)
+                continue
+            self._audit_workload("workload.breached", wid)
+
+    def _breached(self, wid: str) -> bool:
+        """Whether an empty or missing scope proves nothing about this workload."""
+        self._record_breaches()
+        found = self._store.get_breach(wid)
+        return found is not None and found.boot_id == self._boot_id
 
     async def _abort_unbound(self, wid: str, process: ProcessIdentity) -> None:
         with suppress(BallastError):
@@ -2512,6 +2595,9 @@ class Orchestrator:
 
         if not await self._await_release(wid, process, 0.0):
             check = await asyncio.to_thread(self._verifier.check, process)
+            if check.verified and self._breached(wid):
+                self._unverified[wid] = _BREACHED
+                return False
             if check.alive is False and check.drained is True and check.scope is ScopeState.PINNED:
                 # No process is left to signal: a grace period and kill would only
                 # stall recovery, the reaper and shutdown. Keep the charge (fail
@@ -2525,7 +2611,9 @@ class Orchestrator:
                     await asyncio.to_thread(self._driver.kill, process)
                 if not await self._await_release(wid, process, self.config.kill_timeout_s):
                     check = await asyncio.to_thread(self._verifier.check, process)
-                    self._unverified[wid] = f"release not verified: {check}"
+                    self._unverified[wid] = (
+                        _BREACHED if self._breached(wid) else f"release not verified: {check}"
+                    )
                     return False
         self._finalize(wid, final)
         self._unverified.pop(wid, None)
@@ -2536,7 +2624,9 @@ class Orchestrator:
         """End a start without a process on record, once its scope is proven empty."""
         if not await self._reclaim_scope(wid):
             self._unverified[wid] = (
-                "release not verified: the scope of a launch without a recorded process "
+                _BREACHED
+                if self._breached(wid)
+                else "release not verified: the scope of a launch without a recorded process "
                 "could not be proven empty"
             )
             return False
@@ -2545,12 +2635,13 @@ class Orchestrator:
         return True
 
     async def _await_release(self, wid: str, process: ProcessIdentity, timeout_s: float) -> bool:
-        """Driver + cgroup say drained *and* a fresh sweep attributes zero usage."""
+        """Driver + cgroup say drained *and* a fresh sweep attributes zero usage. Never true
+        of a workload whose scope was breached."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
         while True:
             check = await asyncio.to_thread(self._verifier.check, process)
-            if check.verified:
+            if check.verified and not self._breached(wid):
                 await self.sweep(verifying=(wid, process))
                 usage = self._ledger.entry(wid).usage
                 if not any(usage.values()) and not self._unattributed.get(wid):
@@ -2561,6 +2652,8 @@ class Orchestrator:
 
     def _finalize(self, wid: str, final: WorkloadState) -> None:
         """Formal ``Verify``: credit the release and drop the lease, atomically."""
+        if self._breached(wid):
+            raise LedgerError(f"{wid}: {_BREACHED}")
         now = self.now_ns()
         previous = self._ledger.entry(wid).state
         pools = self._ledger.pools_of(wid)

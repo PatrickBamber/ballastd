@@ -62,6 +62,7 @@ AuditEvent = Literal[
     "workload.reserved",
     "workload.starting",
     "workload.ready",
+    "workload.breached",
     "workload.stopping",
     "workload.stopped",
     "workload.failed",

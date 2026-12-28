@@ -18,6 +18,9 @@ STARTING, unbound           launch unconfirmed. With a scope-owning driver the
                             closed: an unrecorded process would hold memory
                             nobody accounts for). With only ``expected_cgroup``
                             a populated cgroup blocks recovery.
+launched, breach recorded   a process escaped the scope during this boot (Windows): the
+                            charge stays held, whatever is left of the scope, until
+                            an operator acknowledges it (``ballast state breaches``).
 any bound, other boot       reaped (FAILED; STOPPING -> STOPPED): the process
                             cannot have survived a reboot.
 RUNNING, alive              adopted.
@@ -254,6 +257,9 @@ async def recover(
             actions.append(RecoveryAction(wid, state, RecoveryOutcome.CANCELLED, _S.FAILED))
             continue
         process = lease.process
+        if process is None and _breached(store, wid, boot_id):
+            survivors.append((record, lease))
+            continue
         if process is None:  # STARTING: crashed between launch and bind
             detail = await _settle_unrecorded(driver, cgroups, expected_cgroup, wid, settings)
             unbound.append(wid)
@@ -298,7 +304,12 @@ async def recover(
     for wid in unbound:
         store.finish_workload(wid, _S.FAILED, now_ns=now())
 
-    results = await asyncio.gather(*(_reconcile(orchestrator, r, lease) for r, lease in survivors))
+    results = await asyncio.gather(
+        *(
+            _keep(r) if lease.process is None else _reconcile(orchestrator, r, lease)
+            for r, lease in survivors
+        )
+    )
     unknown = sorted(
         a.workload_id
         for a in results
@@ -321,6 +332,12 @@ async def recover(
         restored_reservations=tuple(r.reservation_id for r in reservations),
         dropped_reservations=tuple(dropped),
     )
+
+
+def _breached(store: StateStore, wid: str, boot_id: str) -> bool:
+    """A process of this boot escaped its scope: that this is gone proves nothing."""
+    breach = store.get_breach(wid)
+    return breach is not None and breach.boot_id == boot_id
 
 
 async def _settle_unrecorded(
@@ -369,13 +386,20 @@ async def _reclaim_unrecorded(driver: ScopeOwner, wid: str, config: Orchestrator
         await asyncio.sleep(config.poll_interval_s)
 
 
+async def _keep(record: WorkloadRecord) -> RecoveryAction:
+    """An unbound start whose scope was breached: held until an operator acknowledges it."""
+    why = "a process escaped its scope"
+    wid, state = record.workload_id, record.state
+    return RecoveryAction(wid, state, RecoveryOutcome.STOP_UNVERIFIED, state, why)
+
+
 async def _reconcile(
     orchestrator: Orchestrator, record: WorkloadRecord, lease: Lease
 ) -> RecoveryAction:
     wid = record.workload_id
     state = record.state
     process = lease.process
-    assert process is not None  # noqa: S101 - survivors are bound
+    assert process is not None  # noqa: S101
     assert state in LAUNCHED_STATES  # noqa: S101
     check = await asyncio.to_thread(orchestrator.verifier.check, process)
     if state is not _S.STOPPING and check.alive is None:
