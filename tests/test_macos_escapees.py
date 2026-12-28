@@ -32,6 +32,7 @@ from ballastd.errors import DriverError, ProbeError
 from ballastd.lease import ProcessIdentity
 from ballastd.orchestrator import OrchestratorConfig, ProbeSweepSource
 from ballastd.orchestrator.attribution import AttributedHold, HostAttributor
+from ballastd.orchestrator.verify import ReleaseVerifier
 from ballastd.probes import ProcessGroupProbe
 from ballastd.probes.process_group import GroupUnproven, group_scope, parse_lstart
 from ballastd.probes.protocol import ScopeState
@@ -44,7 +45,7 @@ from tests.fake_mac import GIB, MAC_BOOT, FakeMac, calm_mac, done
 T0 = "Tue Dec 22 09:05:01 2026"
 LATER = "Tue Dec 22 10:05:01 2026"
 START = parse_lstart(T0)
-LEADER, CHILD, GRANDCHILD = 4242, 4300, 4400
+LEADER, CHILD, GRANDCHILD, STRANGER = 4242, 4300, 4400, 4500
 SCOPE = group_scope(LEADER, START)
 DAEMON_GROUP = 999_999
 SIGKILL = 9
@@ -164,6 +165,7 @@ def records(tmp_path: Path) -> list[str]:
 
 ESCAPEES = f"{LEADER}-{START}.escapees"
 MEMBERS = f"{LEADER}-{START}.members"
+UNSURE = f"{LEADER}-{START}.unsure"
 OTHER_BOOT = "6f1c2c1e-0000-4000-8000-0000000000ff"
 
 
@@ -366,6 +368,177 @@ def test_an_escapee_that_rejoined_an_unproven_group_is_not_forgotten(
     with pytest.raises(GroupUnproven):
         restart(tmp_path, host).probe.look(SCOPE)
     host.processes[CHILD].pgid = CHILD
+    assert not restart(tmp_path, host).is_drained(process)
+
+
+def test_a_descendant_seen_in_an_unproven_group_is_followed_out_of_it(
+    tmp_path: Path, host: Host
+) -> None:
+    """It is known by its parent, a recorded member, and proves nothing about the group."""
+    driver, process = launched(tmp_path, host)
+    host.processes[CHILD].pgid = LEADER
+    driver.probe.look(SCOPE)
+    host.end(LEADER)
+    host.spawn(GRANDCHILD, CHILD, LEADER)
+    host.spawn(STRANGER, 1, LEADER)
+    later = restart(tmp_path, host)
+    for _ in range(2):
+        with pytest.raises(GroupUnproven):
+            later.probe.look(SCOPE)
+    with pytest.raises(DriverError):
+        later.kill(process)
+    assert host.signals == []
+    host.end(CHILD)
+    with pytest.raises(GroupUnproven):
+        restart(tmp_path, host).probe.look(SCOPE)
+    host.processes[GRANDCHILD].pgid = GRANDCHILD
+    host.processes[STRANGER].pgid = STRANGER
+    last = restart(tmp_path, host)
+    verifier = ReleaseVerifier(last, last.probe)
+    assert not verifier.check(process).verified
+    assert last.probe.escapees(SCOPE) == {(GRANDCHILD, START)}
+    host.end(GRANDCHILD)
+    assert verifier.check(process).verified, "the stranger never was the workload's"
+
+
+def test_a_descendant_seen_in_an_unproven_group_does_not_claim_a_later_group(
+    tmp_path: Path, host: Host
+) -> None:
+    driver, process = launched(tmp_path, host)
+    host.processes[CHILD].pgid = LEADER
+    driver.probe.look(SCOPE)
+    host.end(LEADER)
+    host.spawn(GRANDCHILD, CHILD, LEADER)
+    with pytest.raises(GroupUnproven):
+        restart(tmp_path, host).probe.look(SCOPE)
+    host.end(GRANDCHILD)
+    host.end(CHILD)
+    host.spawn(LEADER, 1, LEADER, started=LATER)
+    host.spawn(GRANDCHILD, LEADER, LEADER, started=LATER)
+    later = restart(tmp_path, host)
+    assert later.is_drained(process)
+    later.kill(process)
+    assert host.signals == []
+
+
+@pytest.mark.parametrize("proven", [True, False])
+@pytest.mark.parametrize("pgid", [LEADER, STRANGER])
+def test_who_descends_from_an_unreadable_process_is_followed(
+    tmp_path: Path, host: Host, proven: bool, pgid: int
+) -> None:
+    """Both the unreadable process and its child are known by their parents."""
+    driver, process = launched(tmp_path, host)
+    host.processes[CHILD].pgid = LEADER
+    driver.probe.look(SCOPE)
+    if not proven:
+        host.end(LEADER)
+        driver = restart(tmp_path, host)
+    host.broken = f"{STRANGER} {CHILD} {pgid} S bad"
+    host.spawn(GRANDCHILD, STRANGER, pgid)
+    with pytest.raises(ProbeError, match="cannot be read"):
+        driver.probe.look(SCOPE)
+    host.broken = None
+    for pid in {LEADER, CHILD} & set(host.processes):
+        host.end(pid)
+    host.processes[GRANDCHILD].parent = 1
+    host.processes[GRANDCHILD].pgid = GRANDCHILD
+    assert not restart(tmp_path, host).is_drained(process)
+
+
+@pytest.mark.parametrize("proven", [True, False])
+@pytest.mark.parametrize("pgid", [LEADER, STRANGER])
+def test_a_process_that_was_unreadable_is_followed_once_it_is_readable(
+    tmp_path: Path, host: Host, proven: bool, pgid: int
+) -> None:
+    driver, process = launched(tmp_path, host)
+    host.processes[CHILD].pgid = LEADER
+    driver.probe.look(SCOPE)
+    if not proven:
+        host.end(LEADER)
+        driver = restart(tmp_path, host)
+    host.broken = f"{STRANGER} {CHILD} {pgid} S bad"
+    with pytest.raises(ProbeError, match="cannot be read"):
+        driver.probe.look(SCOPE)
+    for pid in {LEADER, CHILD} & set(host.processes):
+        host.end(pid)
+    host.broken = f"{STRANGER} 1 {STRANGER} S bad"
+    with pytest.raises(DriverError):
+        restart(tmp_path, host).is_drained(process)
+    host.broken = None
+    host.spawn(STRANGER, 1, STRANGER)
+    last = restart(tmp_path, host)
+    assert not last.is_drained(process)
+    assert last.probe.escapees(SCOPE) == {(STRANGER, START)}
+    host.end(STRANGER)
+    assert last.is_drained(process)
+    last.finalize(process)
+    assert records(tmp_path) == []
+
+
+def test_a_later_process_with_the_pid_of_an_unreadable_one_is_a_stranger(
+    tmp_path: Path, host: Host
+) -> None:
+    driver, process = launched(tmp_path, host)
+    del host.processes[CHILD]
+    host.broken = f"{STRANGER} {LEADER} {STRANGER} S bad"
+    with pytest.raises(ProbeError, match="cannot be read"):
+        driver.probe.look(SCOPE)
+    host.broken = None
+    host.end(LEADER)
+    host.spawn(STRANGER, 1, STRANGER, started=LATER)
+    later = restart(tmp_path, host)
+    assert later.is_drained(process)
+    later.kill(process)
+    assert host.signals == []
+
+
+def test_an_unreadable_process_is_stored_once_with_its_last_look(
+    tmp_path: Path, host: Host
+) -> None:
+    driver, _ = launched(tmp_path, host)
+    host.broken = f"{STRANGER} {LEADER} {STRANGER} S bad"
+    for started in (T0, LATER):
+        host.spawn(GRANDCHILD, 1, GRANDCHILD, started=started)
+        with pytest.raises(ProbeError, match="cannot be read"):
+            driver.probe.look(SCOPE)
+        stored = json.loads((tmp_path / "launches" / UNSURE).read_text())
+        assert stored["unsure"] == [[STRANGER, parse_lstart(started)]]
+
+
+def test_the_only_member_of_a_held_group_is_followed_though_unreadable(
+    tmp_path: Path, host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The unreaped leader proves the group, so whoever is in it belongs to the workload."""
+    driver, process = launched(tmp_path, host)
+    driver.probe.anchor(SCOPE)
+    host.end(LEADER)
+    host.end(CHILD)
+    host.broken = f"{STRANGER} 1 {LEADER} S bad"
+    with monkeypatch.context() as held:
+        held.setattr(ProcessGroupProbe, "group_exists", staticmethod(lambda _: True))
+        with pytest.raises(ProbeError, match="cannot be read"):
+            driver.probe.look(SCOPE)
+    host.broken = None
+    host.spawn(STRANGER, 1, STRANGER)
+    later = restart(tmp_path, host)
+    assert later.probe.group_of_pid(STRANGER) == SCOPE
+    targets = {"r": PidTarget(pid=STRANGER, start_time_ticks=START)}
+    assert later.probe.read_trees(targets, (SCOPE,)) == {}
+    assert not later.is_drained(process)
+
+
+def test_an_escapee_is_followed_from_a_look_that_lists_no_member(
+    tmp_path: Path, host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, process = launched(tmp_path, host)
+    driver.probe.look(SCOPE)
+    host.end(LEADER)
+    host.spawn(GRANDCHILD, CHILD, GRANDCHILD)
+    with monkeypatch.context() as odd:
+        odd.setattr(ProcessGroupProbe, "group_exists", staticmethod(lambda _: True))
+        with pytest.raises(ProbeError, match="lists no member"):
+            driver.probe.look(SCOPE)
+    host.end(CHILD)
     assert not restart(tmp_path, host).is_drained(process)
 
 
