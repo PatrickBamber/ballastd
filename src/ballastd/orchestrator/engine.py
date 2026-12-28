@@ -348,6 +348,14 @@ class _Request:
     wait_s: float = 0.0
 
 
+@dataclass(eq=False, slots=True)
+class _DrainWait:
+    """A drain that waits for the requests under way until ``deadline`` (time of the loop)."""
+
+    deadline: float
+    late: tuple[DrainFailure, ...] = ()
+
+
 def _retrieve(future: asyncio.Future[None]) -> None:
     """Mark a detached task's outcome as retrieved (its caller may have been cancelled)."""
     if not future.cancelled():
@@ -475,6 +483,8 @@ def _since(began_ns: int | None) -> int:
 
 class Orchestrator:
     """Coordinates ledger, durable store, driver and probes for one host."""
+
+    _drain_waits: tuple[_DrainWait, ...] = ()
 
     def __init__(
         self,
@@ -1099,6 +1109,7 @@ class Orchestrator:
 
     def _settled(self, request_id: str) -> None:
         """The admission or launch of this request is over, however it ended."""
+        self._cut_off_late()
         self._inflight.discard(request_id)
         self._reserving.discard(request_id)
         self._cut_off.discard(request_id)
@@ -1913,35 +1924,38 @@ class Orchestrator:
             return DrainFailure(
                 "reservation", request_id, "reservation_busy", "still being admitted"
             )
-        lease = self._store.get_lease_by_workload(request_id)
+        lease = None
+        with suppress(StateStoreError):
+            lease = self._store.get_lease_by_workload(request_id)
         holder = request_id if lease is None else lease.lease_id
         return DrainFailure("lease", holder, "workload_busy", "still starting", request_id)
 
-    async def _settle_admissions(self) -> tuple[DrainFailure, ...]:
-        """Wait for what is being admitted or launched, and cut off what still is at the deadline.
+    def _cut_off_late(self) -> None:
+        """Cut off what is still under way although the deadline of a drain has passed.
 
-        That is decided at the deadline itself, not when this task next looks: whatever
-        settles in between is too late.
+        Asked whenever a request settles or a launch completes, before that counts, and by
+        the drain itself. So the time decides, and not who gets to run first after the event
+        loop was blocked.
         """
-        late: list[DrainFailure] = []
+        for wait in self._drain_waits:
+            if not wait.late and asyncio.get_running_loop().time() >= wait.deadline:
+                left = self._inflight | self._reserving
+                self._cut_off |= left
+                wait.late = tuple(self._unsettled(each) for each in sorted(left))
 
-        def cut_off() -> None:
-            left = self._inflight | self._reserving
-            self._cut_off |= left
-            late.extend(self._unsettled(each) for each in sorted(left))
-            self._notify()
-
+    async def _settle_admissions(self) -> tuple[DrainFailure, ...]:
+        """Wait for what is being admitted or launched; what had not settled by the deadline."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.config.admission_timeout_s
-        timer = loop.call_at(deadline, cut_off)
+        wait = _DrainWait(loop.time() + self.config.admission_timeout_s)
+        self._drain_waits = (*self._drain_waits, wait)
         try:
-            while (self._inflight or self._reserving) and not late:
-                await self._wait_change(self.config.poll_interval_s)
-                if loop.time() >= deadline and not late:
-                    cut_off()
+            while (self._inflight or self._reserving) and not wait.late:
+                left = max(0.0, wait.deadline - loop.time())
+                await self._wait_change(min(self.config.poll_interval_s, left))
+                self._cut_off_late()
         finally:
-            timer.cancel()
-        return tuple(late)
+            self._drain_waits = tuple(each for each in self._drain_waits if each is not wait)
+        return wait.late
 
     def _drain_reservations(self, errors: list[DrainFailure]) -> tuple[Reservation, ...]:
         released: list[Reservation] = []
@@ -2087,6 +2101,7 @@ class Orchestrator:
                 self._audit_workload("workload.start_failed", wid, reason=why, pid=process.pid)
                 await self._abort_unbound(wid, process)
                 raise StartFailed(f"{wid}: {why}") from exc
+            self._cut_off_late()
             if wid in self._cut_off:
                 why = "a drain ended before the launch did"
                 self._audit_workload("workload.start_failed", wid, reason=why, pid=process.pid)

@@ -172,6 +172,85 @@ def test_what_settles_after_the_deadline_is_too_late(store: StateStore, kind: st
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("late", [True, False])
+@pytest.mark.parametrize("kind", ["launch", "reservation"])
+def test_a_blocked_event_loop_does_not_change_what_was_in_time(
+    store: StateStore, monkeypatch: pytest.MonkeyPatch, kind: str, late: bool
+) -> None:
+    """The loop hangs over the deadline: while the request settles, or right after it did."""
+    config = dataclasses.replace(BRIEF, admission_timeout_s=0.3)
+    host = SimHost(UMA)
+    gate = host.launch_gate["held"] = threading.Event()
+    guard = SlowGuard()
+    orch = Orchestrator(
+        store=store,
+        ledger=ChargeLedger(UMA),
+        driver=host,
+        sweeper=ProbeSweepSource(UMA, host.probe, host.probe, host.probe),
+        cgroups=host.probe,
+        specs=SPECS,
+        boot_id=host.boot_id,
+        guard=guard if kind == "reservation" else None,
+        config=config,
+        clock=ManualClock(),
+    )
+    blocked: list[float] = []
+
+    def block() -> None:
+        blocked.append(time.monotonic())
+        time.sleep(0.5)
+
+    def hang() -> None:
+        if late:
+            block()
+        else:
+            asyncio.get_running_loop().call_soon(block)
+
+    async def scenario() -> None:
+        if kind == "launch":
+            held = asyncio.ensure_future(orch.acquire("held", "me", workload_id="held"))
+            await until(
+                lambda: (
+                    "held" in orch.status().inflight
+                    and orch.ledger.entry("held").state is WorkloadState.STARTING
+                )
+            )
+            bind = store.bind_lease
+
+            def slow_bind(lease_id: str, *, owner: str, process: ProcessIdentity) -> object:
+                hang()
+                return bind(lease_id, owner=owner, process=process)
+
+            monkeypatch.setattr(store, "bind_lease", slow_bind)
+        else:
+            held = asyncio.ensure_future(
+                orch.reserve(GIB, "me", ttl_s=60.0, reservation_id="r")  # type: ignore[arg-type]
+            )
+            await until(guard.asked.is_set)
+            monkeypatch.setattr(orch._queue, "leave", lambda _: hang())
+        began = time.monotonic()
+        drain = asyncio.ensure_future(orch.drain_all(close=True))
+        await asyncio.sleep(0.01)
+        gate.set()
+        guard.go.set()
+        report = await drain
+        await asyncio.wait([held])
+        assert blocked[0] - began < 0.3 < time.monotonic() - began
+        codes = [e.code for e in report.errors]
+        if late:
+            assert codes == ["workload_busy" if kind == "launch" else "reservation_busy"]
+            assert (report.released_leases, orch.closing) == ((), False)
+            assert isinstance(held.exception(), StartFailed if kind == "launch" else Draining)
+        else:
+            assert (codes, orch.closing) == ([], True)
+            assert len(report.released_leases) == (1 if kind == "launch" else 0)
+        assert store.list_leases() == ()
+        assert store.list_reservations() == ()
+        assert not orch._cut_off
+
+    asyncio.run(scenario())
+
+
 class SlowGuard:
     """Holds an admission that has begun: every look but the first, until it is let go."""
 
