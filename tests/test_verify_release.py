@@ -263,13 +263,41 @@ def test_the_full_suite_runs_last_and_whole(
 
 @pytest.mark.parametrize(
     ("output", "ok"),
-    [("", False), ("== 5 skipped in 0.10s ==\n", False), ("1 passed, 5 skipped in 0.10s\n", True)],
+    [
+        ("", False),
+        ("== 5 skipped in 0.10s ==\n", False),
+        ("0 passed, 5 skipped in 0.10s\n", False),
+        ("2 deselected in 0.10s\n", False),
+        ("2 subtests passed in 0.10s\n", False),
+        ("diagnostic: 1 passed in 0.1s\n", False),
+        ("diagnostic: 1 passed in 0.1s\nno tests ran in 0.01s\n", False),
+        ("3 passed in 1.00s\n== no tests ran in 0.01s ==\n", False),
+        ("3 passed in 1.00s\n2 xfailed in 0.10s\n", False),
+        ("3 passed in 1.00s\n2 xpassed in 0.10s\n", False),
+        ("3 passed in 1.00s\nsomething else\n", False),
+        ("1 passed, 5 skipped in 0.10s\n", True),
+        ("4 passed, 2 skipped, 1 xfailed in 3.21s\n\n", True),
+        ("== 4 passed, 1 deselected, 1 xpassed, 2 warnings in 1.00s ==\n", True),
+        ("4 passed, 1 warning, 2 subtests passed in 1.00s\n", True),
+        ("2 xfailed in 0.10s\n1700 passed, 90 skipped in 372.55s (0:06:12)\n", True),
+    ],
 )
 def test_a_pytest_step_needs_a_test_that_passed(output: str, ok: bool, tmp_path: Path) -> None:
     def run(argv: Sequence[str], cwd: Path, env: Mapping[str, str] | None = None) -> Completed:
         return Completed(0, output)
 
-    assert verify_release.pytest_step(tmp_path, run, [])[0].ok is ok
+    (result,) = verify_release.pytest_step(tmp_path, run, [])
+    assert result.ok is ok
+    assert result.detail.endswith((output.strip().splitlines() or ["no summary"])[-1].strip("= "))
+
+
+def test_a_pytest_step_needs_exit_code_0(tmp_path: Path) -> None:
+    def run(argv: Sequence[str], cwd: Path, env: Mapping[str, str] | None = None) -> Completed:
+        return Completed(1, "3 passed, 1 error in 1.00s\n")
+
+    (result,) = verify_release.pytest_step(tmp_path, run, [])
+    assert not result.ok
+    assert result.detail == "exit code 1: 3 passed, 1 error in 1.00s"
 
 
 def test_the_drift_tests_exist() -> None:

@@ -248,6 +248,37 @@ def test_a_loose_action_behind_a_key_with_capitals_is_two_problems() -> None:
     ]
 
 
+NO_STEPS = "steps must be a list with at least one step"
+
+
+@pytest.mark.parametrize("permissions", ["", "    permissions: {contents: read}\n"])
+@pytest.mark.parametrize(
+    ("steps", "problem"),
+    [
+        ("steps: bad", NO_STEPS),
+        ("steps:", NO_STEPS),
+        ("steps: []", NO_STEPS),
+        ("steps: {run: x}", NO_STEPS),
+        ("steps: [run]", "step 1 is not a mapping"),
+        ("steps: [{run: x}, y]", "step 2 is not a mapping"),
+        ("steps:\n      - run: x\n      -", "step 2 is not a mapping"),
+        ("steps:\n      - - run: x", "step 1 is not a mapping"),
+        ("uses: ./w.yml\n    steps: bad", NO_STEPS),
+    ],
+)
+def test_steps_that_are_no_list_of_mappings_are_found(
+    steps: str, problem: str, permissions: str
+) -> None:
+    text = f"{HEAD}{permissions}    {steps}\n"
+    line = text[: text.index("steps:")].count("\n") + 1
+    assert workflow_problems("x.yml", text) == ([f"x.yml:{line}: job a: {problem}"], [])
+
+
+@pytest.mark.parametrize("body", ["uses: ./w.yml", "steps: [{run: x}]", "steps:\n    - run: x"])
+def test_a_job_with_steps_or_a_workflow_is_accepted(body: str) -> None:
+    assert workflow_problems("x.yml", f"{HEAD}    {body}\n") == ([], [])
+
+
 def test_a_variable_may_be_called_jobs_or_steps() -> None:
     text = GOOD + "    env:\n      JOBS: 4\n      STEPS: 2\n"
     assert workflow_problems("x.yml", text) == ([], [])
