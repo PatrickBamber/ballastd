@@ -32,7 +32,7 @@ from ballastd.lease import ProcessIdentity
 from ballastd.orchestrator import OrchestratorConfig, ProbeSweepSource
 from ballastd.orchestrator.attribution import AttributedHold, HostAttributor
 from ballastd.probes import ProcessGroupProbe
-from ballastd.probes.process_group import group_scope, parse_lstart
+from ballastd.probes.process_group import GroupUnproven, group_scope, parse_lstart
 from ballastd.probes.protocol import ScopeState
 from ballastd.reservation import PidTarget
 from ballastd.topology import Topology
@@ -225,6 +225,54 @@ def test_a_failed_look_does_not_forget_who_was_seen(tmp_path: Path, host: Host) 
     host.processes[CHILD] = child
     host.broken = None
     assert not driver.is_drained(process)
+
+
+def test_a_look_that_fails_remembers_whom_it_identified(tmp_path: Path, host: Host) -> None:
+    driver, process = launched(tmp_path, host)
+    del host.processes[CHILD]
+    assert [row.pid for row in driver.probe.look(SCOPE).group] == [LEADER]
+    host.spawn(CHILD, LEADER, LEADER)
+    host.broken = f"4500 {LEADER} {LEADER} S bad"
+    for _ in range(2):
+        with pytest.raises(ProbeError, match="cannot be read"):
+            driver.probe.look(SCOPE)
+    host.broken = None
+    host.processes[CHILD].pgid = CHILD
+    host.end(LEADER)
+    assert not driver.is_drained(process)
+    assert driver.probe.escapees(SCOPE) == {(CHILD, START)}
+    host.end(CHILD)
+    assert driver.is_drained(process)
+
+
+def test_a_look_that_cannot_store_its_record_remembers_whom_it_identified(
+    tmp_path: Path, host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, process = launched(tmp_path, host)
+    host.spawn(GRANDCHILD, LEADER, LEADER)
+
+    def full(*_: object) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(os, "fsync", full)
+        with pytest.raises(ProbeError, match="cannot store"):
+            driver.probe.look(SCOPE)
+    host.end(CHILD)
+    host.processes[GRANDCHILD].pgid = GRANDCHILD
+    host.end(LEADER)
+    assert not driver.is_drained(process)
+
+
+def test_a_look_that_fails_proves_nothing_about_an_unproven_group(host: Host) -> None:
+    probe = host.probe()
+    host.spawn(CHILD, 1, LEADER)
+    host.broken = f"4500 {LEADER} {LEADER} S bad"
+    with pytest.raises(ProbeError):
+        probe.look(SCOPE)
+    host.broken = None
+    with pytest.raises(GroupUnproven):
+        probe.look(SCOPE)
 
 
 def test_a_later_process_with_the_pid_of_a_member_is_a_stranger(tmp_path: Path, host: Host) -> None:

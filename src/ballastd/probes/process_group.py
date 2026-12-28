@@ -460,7 +460,8 @@ class ProcessGroupProbe:
         raises :class:`ProbeError` instead of counting as empty. So does a group
         that cannot be told from a later one with the same id
         (:class:`GroupUnproven`), and a row that cannot be read and may be a
-        process of the scope. Escapees are recorded before any of these is raised.
+        process of the scope. Escapees are recorded, and members of a proven group
+        remembered, before any of these is raised.
         """
         pgid, started = parse_group_scope(scope)
         with self._looking:
@@ -503,6 +504,10 @@ class ProcessGroupProbe:
             pids = {pid for pid, _ in known}
             recorded = self.escapees(scope)
             unclear = any(_concerns(row, pgid, pids, tracked) for row in unread)
+            identified = frozenset((row.pid, row.started) for row in group)
+            if identified:
+                with self._lock:
+                    self._seen[scope] = self._seen.get(scope, frozenset()) | identified
             self._record(scope, record | recorded if unclear else record)
             if unclear:
                 raise ProbeError(f"ps lists a process of {scope} that cannot be read")
@@ -510,7 +515,7 @@ class ProcessGroupProbe:
                 raise problem
             if group:
                 with self._lock:
-                    self._seen[scope] = frozenset((row.pid, row.started) for row in group)
+                    self._seen[scope] = identified
             else:
                 self._gone(scope)
             return ScopeProcesses(group, escaped)
