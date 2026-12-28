@@ -113,7 +113,9 @@ class World(SyntheticGuardHost):
             clock=self.clock,
             watchdog=self.dog,
             daemon_pid=self.daemon.pid,
-            workload_pids=lambda: tuple(self.workloads),
+            workload_pids=lambda: tuple(
+                row.key for row in self.rows() if row.key.pid in self.workloads
+            ),
             launches=lambda: dict(self.launched),
         )
         engine.recover()

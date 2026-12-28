@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
-from typing import Literal, Protocol
+from typing import Final, Literal, Protocol
 
 from ballastd.errors import BallastError
 from ballastd.probes.protocol import PressureLevel
@@ -34,6 +34,10 @@ __all__ = [
     "Tree",
     "TreeKind",
 ]
+
+
+_SECOND: Final = 1_000_000
+"""Of a start time on macOS, the only system where one can be known to the second only."""
 
 
 class ControlError(BallastError):
@@ -94,6 +98,21 @@ class ProcessKey:
     """macOS: whether ``started`` came from ``libproc``, to the microsecond, or from ``ps``,
     which tells whole seconds. ``None`` if nobody wrote that down. The number does not tell:
     an exact one can end in zeros too."""
+
+    def _in_the_second_of(self, other: ProcessKey) -> bool:
+        """Whether one of them is only known to the second, and the other started in it."""
+        rough = self.exact is False or other.exact is False
+        return rough and self.started // _SECOND == other.started // _SECOND
+
+    def may_be(self, other: ProcessKey) -> bool:
+        """Whether both name the same process, as far as their start times tell."""
+        return self.pid == other.pid and (
+            self.started == other.started or self._in_the_second_of(other)
+        )
+
+    def may_precede(self, child: ProcessKey) -> bool:
+        """Whether this one can have started ``child``: a parent is never the younger one."""
+        return self.started <= child.started or self._in_the_second_of(child)
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +221,18 @@ class ProcessTable(Protocol):
 
         ``None`` only if there is none. Raises :class:`~ballastd.errors.ProbeError` if that
         cannot be told; nobody may then take the process for ended."""
+        ...
+
+    def key_of(self, pid: int) -> ProcessKey | None:
+        """The live process ``pid``. ``None`` and errors as for :meth:`started`."""
+        ...
+
+    def recorded(self, pid: int, start_time_ticks: int, boot_id: str) -> ProcessKey | None:
+        """The process that the ledger names so, in the unit of this table, alive or not.
+
+        ``None`` if it was of an earlier boot. That is only asked where start times count from
+        the boot; where they are dates, they tell a later process anyway. Raises
+        :class:`~ballastd.errors.ProbeError` if the boot cannot be told."""
         ...
 
     def lives(self, key: ProcessKey) -> bool:

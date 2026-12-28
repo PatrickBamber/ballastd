@@ -22,6 +22,7 @@ import pytest
 from ballastd import hostos
 from ballastd.errors import ProbeError
 from ballastd.guard import control, holds, host, platforms, processes
+from ballastd.guard.ancestry import Ancestry
 from ballastd.guard.model import ControlError, ProcessGone, ProcessKey, ProcessRow
 from ballastd.guard.windows import (
     BELOW_NORMAL_PRIORITY_CLASS,
@@ -229,6 +230,10 @@ def test_linux_table(tmp_path: Path) -> None:
     assert table.started(12) is None
     assert table.started(99) is None
     assert table.boot_id() == BOOT
+    assert table.key_of(10) == ProcessKey(10, 500)
+    assert table.key_of(99) is None
+    assert table.recorded(10, 400, BOOT) == ProcessKey(10, 400)
+    assert table.recorded(10, 500, "another") is None, "ticks count from the boot"
 
 
 def damage(root: Path, pid: int, name: str, how: str) -> None:
@@ -621,6 +626,51 @@ def test_macos_a_record_stays_while_libproc_does_not_answer() -> None:
     assert calls.priorities == [(4, 100, 0)]
 
 
+def test_macos_the_ledger_knows_only_the_second_of_a_start() -> None:
+    ps = FakePs()
+    table = processes.MacosProcessTable(ps, identity=mac_identity(ps))
+    recorded = table.recorded(100, BEGUN, "another")
+    assert recorded is not None
+    rows = {row.key.pid: row.key for row in table.read()}
+    assert rows[100].exact
+    assert recorded.may_be(rows[100])
+    assert not recorded.may_be(rows[101])
+    assert not recorded.may_be(ProcessKey(100, EXACT + 1_000_000, exact=True))
+    assert not ProcessKey(100, EXACT + 1).may_be(ProcessKey(100, EXACT))
+    assert table.key_of(100) == rows[100]
+    other = table.key_of(101)
+    assert other is not None
+    assert (other.started, other.exact) == (BEGUN * 1_000_000, False)
+    assert table.key_of(4242) is None
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_macos_a_workloads_child_that_was_read_to_the_second_stays_untouchable(
+    exact: bool,
+) -> None:
+    """``libproc`` did not answer for it in one of two lists, and its parent then ended."""
+    ps = FakePs()
+    identity = mac_identity(ps)
+    table = processes.MacosProcessTable(ps, identity=identity)
+    declared = [ProcessKey(100, BEGUN * 1_000_000, exact=False)]
+    known = identity.library.processes
+    answer = (501, EXACT + 5, MIB)
+    if exact:
+        known[101] = answer
+    ancestry = Ancestry(1)
+    ancestry.trace(table, table.read(), declared, lambda _: False)
+    assert {100, 101} <= ancestry.untouchable
+    del known[100]
+    if exact:
+        del known[101]
+    else:
+        known[101] = answer
+    pid, _, *rest = ps.rows[1]
+    ps.rows = [(pid, 1, *rest)]
+    ancestry.trace(table, table.read(), (), lambda key: key.pid == 100)
+    assert 101 in ancestry.untouchable
+
+
 def test_macos_the_table_does_not_take_a_whole_second_for_another_process() -> None:
     ps, identity = stopped_mac()
     table = processes.MacosProcessTable(ps, identity=identity)
@@ -858,6 +908,8 @@ def test_windows_table() -> None:
     table = processes.WindowsProcessTable(api, boot_id=lambda: BOOT)
     rows = {row.key.pid: row for row in table.read()}
     assert set(rows) == {8, 12, 16}
+    assert table.recorded(8, 100, "another") == rows[8].key, "a creation time is a date"
+    assert table.key_of(8) == rows[8].key
     assert rows[8].parent == 0, "the parent is younger than the child, so its PID was reused"
     assert rows[12].parent == 8
     assert rows[8].name == "Python"

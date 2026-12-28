@@ -229,7 +229,14 @@ macOS and Windows are tested in CI only, not on real hardware.
   put back. A scope that is gone for sure counts as empty.
 - **What was once known as part of a declared workload stays untouchable while it lives**, also
   if what started it has ended, or if a list of the processes misses it. It counts as ended
-  only if the system says so, or if its PID belongs to a later process.
+  only if the system says so, or if its PID belongs to a later process. What it starts later is
+  untouchable too, also once it is an orphan.
+- **A process whose parent is missing from the list is left alone**, as nobody can tell whether it
+  belongs to a declared workload. The guard may act on it once that parent was listed and belongs to none,
+  or if the system says twice in a row that there is no such process, as with `hidepid`. If the parent
+  ends before that, the process is left alone for as long as it lives.
+- **A lease or a reservation for a PID protects only the process with the start time that the ledger
+  recorded**, on Linux also only in the same boot. A later process with that PID is like any other.
 - **A process with thousands of threads of differing priority is not lowered**, as what is
   needed to put it back would not fit into the journal.
 - **`kill -INT` to the wrapper alone** is not passed on while the command shares the

@@ -20,6 +20,7 @@ from typing import Any, Final, Literal
 
 from ballastd.errors import BallastError, ProbeError
 from ballastd.guard import classify, holds, policy
+from ballastd.guard.ancestry import Ancestry, ancestors
 from ballastd.guard.log import GuardLog, scrub
 from ballastd.guard.model import (
     ControlError,
@@ -91,7 +92,7 @@ class _Observed:
     reading: HostReading | None
     slept: bool
     rows: tuple[ProcessRow, ...] | None = None
-    pids: tuple[int, ...] = ()
+    declared: tuple[ProcessKey, ...] = ()
     members_known: bool = True
     """Whether it could be told who belongs to a declared workload or a reservation."""
 
@@ -117,39 +118,6 @@ def _level_name(state: PressureState) -> LevelName:
     return names[state.level]
 
 
-def _ancestors(by_pid: Mapping[int, ProcessRow], pid: int) -> set[int]:
-    found: set[int] = set()
-    row = by_pid.get(pid)
-    while row is not None and row.parent not in found and row.parent != row.key.pid:
-        parent = by_pid.get(row.parent)
-        if parent is None or parent.key.started > row.key.started:
-            break
-        found.add(parent.key.pid)
-        row = parent
-    return found
-
-
-def _untouchable(rows: Collection[ProcessRow], daemon: int, workloads: Collection[int]) -> set[int]:
-    """The daemon, what is above it, its other children and the declared workloads.
-
-    The same goes for any other ballastd on this host and all that it started."""
-    by_pid = {row.key.pid: row for row in rows}
-    children: dict[int, list[int]] = {}
-    for row in rows:
-        parent = by_pid.get(row.parent)
-        if parent is not None and parent.key.started <= row.key.started:
-            children.setdefault(row.parent, []).append(row.key.pid)
-    found: set[int] = set()
-    others = [row.key.pid for row in rows if classify.is_daemon(row)]
-    queue = [*children.get(daemon, ()), *workloads, *others]
-    while queue:
-        pid = queue.pop()
-        if pid not in found:
-            found.add(pid)
-            queue.extend(children.get(pid, ()))
-    return found | {daemon} | _ancestors(by_pid, daemon)
-
-
 def _no_launches() -> Mapping[ProcessKey, str]:
     return {}
 
@@ -159,6 +127,8 @@ class GuardEngine:
 
     settings: GuardSettings
     state: PressureState
+    _declared: tuple[ProcessKey, ...] = ()
+    """What the last look at the declared workloads found."""
     _found: tuple[holds.Hold, ...] = ()
     """What the run before left paused or lowered when its journal was read, until that is
     this run's. That one may be about to do what it recorded, see :meth:`_released`."""
@@ -169,7 +139,7 @@ class GuardEngine:
         settings: GuardSettings,
         state_dir: Path,
         *,
-        workload_pids: Callable[[], Collection[int]] = tuple,
+        workload_pids: Callable[[], Collection[ProcessKey]] = tuple,
         owed: Callable[[], int] = zero,
         clock: Callable[[], int] = time.monotonic_ns,
         watchdog: Guardian | None = None,
@@ -177,6 +147,9 @@ class GuardEngine:
         daemon_pid: int | None = None,
         launches: Callable[[], Mapping[ProcessKey, str]] = _no_launches,
     ) -> None:
+        """``workload_pids`` names the declared workloads and all that is known to be of them,
+        each with its start time, so that a later process with the same PID is not taken for
+        it. It raises :class:`~ballastd.errors.ProbeError` if that cannot be told."""
         self.host = host
         self.settings = settings
         self.state = PressureState()
@@ -184,10 +157,10 @@ class GuardEngine:
         self._owed = owed
         self._launches = launches
         self._launched: Mapping[ProcessKey, str] = {}
-        self._spared: frozenset[ProcessKey] = frozenset()
         self._clock = clock
         self._wall = wall
         self._daemon = os.getpid() if daemon_pid is None else daemon_pid
+        self._ancestry = Ancestry(self._daemon)
         self._journal = holds.Journal(state_dir / holds.FILE_NAME)
         self._earlier: str | None = None
         """The run that the journal was of when it was read, the only one it may be taken over
@@ -225,7 +198,6 @@ class GuardEngine:
         self._lineage = classify.Lineage()
         self._trees: tuple[Tree, ...] = ()
         self._rows: tuple[ProcessRow, ...] = ()
-        self._pids: tuple[int, ...] = ()
         self._reading: HostReading | None = None
         self._read_at: int | None = None
         self._table_at: int | None = None
@@ -499,19 +471,19 @@ class GuardEngine:
         if calm and not due and not slept:
             return _Observed(state, reading, slept)
         rows: tuple[ProcessRow, ...] | None = None
-        pids: tuple[int, ...] | None = None
+        declared: tuple[ProcessKey, ...] | None = None
         try:
             rows = host.table.read()
         except (ProbeError, ControlError, OSError) as exc:
             self._problem(f"the processes cannot be read: {exc}")
         try:
-            pids = tuple(self._workload_pids())
+            declared = tuple(self._workload_pids())
         except (ProbeError, ControlError, OSError) as exc:
             self._problem(f"the processes cannot be read: {exc}")
-        if rows is None or pids is None:
+        if rows is None or declared is None:
             blind = advance(base, None, settings, now)
-            return _Observed(blind, None, slept, members_known=pids is not None)
-        return _Observed(state, reading, slept, rows, pids)
+            return _Observed(blind, None, slept, members_known=declared is not None)
+        return _Observed(state, reading, slept, rows, declared)
 
     def _apply(
         self, host: GuardHost, settings: GuardSettings, seen: _Observed, now: int
@@ -541,7 +513,7 @@ class GuardEngine:
         self._watch_the_watchdog()
         if seen.rows is not None:
             self._table_at = now
-            self._act(host, seen.rows, seen.pids, now)
+            self._act(host, seen.rows, seen.declared, now)
         elif not state.known:
             self._release_all()
         self._sample(now)
@@ -581,7 +553,7 @@ class GuardEngine:
             now = self._clock()
             launched = self._read_launches()
             with self._lock:
-                self._trees = self._group(self._rows, self._pids, launched)
+                self._trees = self._group(self._rows, launched)
                 trees, history, state = self._trees, self._history, self.state
             for decision in policy.decide(state, trees, history, settings, now):
                 if decision.kind in _UNDOING:
@@ -750,27 +722,21 @@ class GuardEngine:
     def _group(
         self,
         rows: tuple[ProcessRow, ...],
-        pids: tuple[int, ...],
         launched: Mapping[ProcessKey, str],
     ) -> tuple[Tree, ...]:
-        """What was once untouchable stays so while it lives, also after its parent has gone.
-
-        ``rows`` can miss some, so nobody loses that here, see :meth:`_forget_spared`."""
-        untouchable = _untouchable(rows, self._daemon, pids)
-        untouchable |= {row.key.pid for row in rows if row.key in self._spared}
-        self._spared |= {row.key for row in rows if row.key.pid in untouchable}
+        """``rows`` are those that :meth:`_trace` had last."""
         return classify.group(
             rows,
             self.settings,
             tickets={**launched, **self._book.targets()},
-            untouchable=untouchable,
+            untouchable=self._ancestry.untouchable,
             lineage=self._lineage,
         )
 
-    def _forget_spared(self, host: GuardHost, rows: Collection[ProcessRow]) -> None:
-        """Only who has ended for sure, or whose PID a later process has, may be touched again."""
-        missing = self._spared - {row.key for row in rows}
-        self._spared -= {key for key in missing if self._ended_for_sure(host, key)}
+    def _trace(self, host: GuardHost, rows: tuple[ProcessRow, ...]) -> None:
+        """Works out who may not be touched. It may ask the system, so not under the short
+        lock."""
+        self._ancestry.trace(host.table, rows, self._declared, partial(self._ended_for_sure, host))
 
     def _expire(self, now: int) -> None:
         for ticket in self._book.expire(now, self.settings):
@@ -805,7 +771,7 @@ class GuardEngine:
             raise InvalidTicketTarget("there is no live process with that start time")
         if not row.mine:
             raise InvalidTicketTarget("the process belongs to another user")
-        if target.pid == self._daemon or target.pid in _ancestors(by_pid, self._daemon):
+        if target.pid == self._daemon or target.pid in ancestors(by_pid, self._daemon):
             raise InvalidTicketTarget("ballastd and what started it cannot be guarded")
 
     def _ended_for_sure(self, host: GuardHost, key: ProcessKey) -> bool:
@@ -823,17 +789,22 @@ class GuardEngine:
         return held is not None and held.paused
 
     def _act(
-        self, host: GuardHost, rows: tuple[ProcessRow, ...], pids: tuple[int, ...], now: int
+        self,
+        host: GuardHost,
+        rows: tuple[ProcessRow, ...],
+        declared: tuple[ProcessKey, ...],
+        now: int,
     ) -> None:
         alive = {row.key for row in rows}
         gone = [key for key in self._holds if key not in alive and self._ended_for_sure(host, key)]
-        self._forget_spared(host, rows)
+        self._declared = declared
+        self._trace(host, rows)
         launched = self._read_launches()
         self._fresh = self._listed = True
         with self._locked():
             self._expire(now)
-            self._rows, self._pids = rows, pids
-            self._trees = self._group(rows, pids, launched)
+            self._rows = rows
+            self._trees = self._group(rows, launched)
             used = {tree.ticket_id: tree.memory for tree in self._trees if tree.ticket_id}
             for ticket in self._book.tickets.values():
                 if ticket.target is not None:
@@ -1057,7 +1028,7 @@ class GuardEngine:
     def _never(self, row: ProcessRow) -> bool:
         return (
             row.key.pid == self._daemon
-            or row.key in self._spared
+            or self._ancestry.covers(row.key)
             or classify.is_protected(row, self.settings)
         )
 
@@ -1330,11 +1301,11 @@ class GuardEngine:
             self._problem(f"the processes cannot be read: {exc}")
             return False
         self._listed = True
-        self._forget_spared(host, rows)
+        self._trace(host, rows)
         launched = self._read_launches()
         with self._lock:
             self._rows = rows
-            self._trees = self._group(rows, self._pids, launched)
+            self._trees = self._group(rows, launched)
         return True
 
     def _enforce(self, host: GuardHost, relist: bool) -> None:

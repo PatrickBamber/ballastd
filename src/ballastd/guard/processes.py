@@ -137,6 +137,13 @@ class LinuxProcessTable:
         found = linux_stat(self._root, pid)
         return None if found is None or found.ended else found.started
 
+    def key_of(self, pid: int) -> ProcessKey | None:
+        started = self.started(pid)
+        return None if started is None else ProcessKey(pid, started)
+
+    def recorded(self, pid: int, start_time_ticks: int, boot_id: str) -> ProcessKey | None:
+        return ProcessKey(pid, start_time_ticks) if boot_id == self.boot_id() else None
+
     def lives(self, key: ProcessKey) -> bool:
         return self.started(key.pid) == key.started
 
@@ -331,6 +338,16 @@ class MacosProcessTable:
         found = self._identity.look(pid)
         return None if found is None else found[0]
 
+    def key_of(self, pid: int) -> ProcessKey | None:
+        own = self._identity.own(pid)
+        found = own or self._identity.look(pid)
+        return None if found is None else ProcessKey(pid, found[0], exact=own is not None)
+
+    def recorded(self, pid: int, start_time_ticks: int, boot_id: str) -> ProcessKey | None:
+        """The ledger has the whole seconds of ``ps``. They are a date, so that the boot does
+        not matter."""
+        return ProcessKey(pid, start_time_ticks * _US, exact=False)
+
     def lives(self, key: ProcessKey) -> bool:
         return self._identity.user_of(key) is not None
 
@@ -446,6 +463,15 @@ class WindowsProcessTable:
             with reading("the process list"):
                 listed = self._api.process_details()
             return next((each.created for each in listed if each.pid == pid), None)
+
+    def key_of(self, pid: int) -> ProcessKey | None:
+        started = self.started(pid)
+        return None if started is None else ProcessKey(pid, started)
+
+    def recorded(self, pid: int, start_time_ticks: int, boot_id: str) -> ProcessKey | None:
+        """The boot does not matter: a creation time is a date, and what stands for the boot
+        can change without one, see :func:`~ballastd.probes.windows_jobs.read_boot_id`."""
+        return ProcessKey(pid, start_time_ticks)
 
     def lives(self, key: ProcessKey) -> bool:
         return self.started(key.pid) == key.started

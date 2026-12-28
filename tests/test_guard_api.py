@@ -6,7 +6,8 @@ import asyncio
 import json
 import logging
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -21,7 +22,8 @@ from ballastd.api.runtime import Components, ServerSettings, build_components
 from ballastd.api.server import create_app
 from ballastd.config import DaemonConfig, DriverKind
 from ballastd.errors import ProbeError, ScopeGone, StateStoreError
-from ballastd.guard.model import GuardHost
+from ballastd.guard.engine import GuardEngine
+from ballastd.guard.model import GuardHost, ProcessKey, ProcessRow
 from ballastd.guard.service import GuardService
 from ballastd.guard.settings import GuardSettings
 from ballastd.guard.synthetic import SyntheticGuardHost
@@ -251,47 +253,77 @@ class _Store:
         self.list_reservations = lambda: tuple(reservations)
 
 
+def _lease(key: ProcessKey, scope: str = "/a/none", boot_id: str = "synthetic") -> Lease:
+    process = SimpleNamespace(
+        pid=key.pid, start_time_ticks=key.started, boot_id=boot_id, cgroup_path=scope
+    )
+    return cast(Lease, SimpleNamespace(process=process))
+
+
+def _process(key: ProcessKey) -> PidTarget:
+    """Not validated, as the PIDs of the scripted host are above every real one."""
+    return PidTarget.model_construct(pid=key.pid, start_time_ticks=key.started)
+
+
+def _reservation(
+    target: PidTarget | CgroupTarget | None, boot_id: str = "synthetic"
+) -> Reservation:
+    return cast(Reservation, SimpleNamespace(target=target, boot_id=boot_id))
+
+
+def _service(
+    tmp_path: Path,
+    host: SyntheticGuardHost,
+    leases: list[Lease],
+    reservations: list[Reservation],
+    scopes: Callable[[str], tuple[int, ...]] | None = None,
+) -> GuardService:
+    """The guard's service with this ledger, which it has read once."""
+    ledger = SimpleNamespace(topology=SimpleNamespace(pools=()), headroom=dict)
+    guard = GuardService(
+        GuardSettings(),
+        tmp_path,
+        host.host,
+        cast(Orchestrator, SimpleNamespace(ledger=ledger)),
+        cast(StateStore, _Store(leases, reservations)),
+        scopes=scopes,
+    )
+    guard._snapshot()
+    return guard
+
+
 def test_workloads_and_reservation_targets_are_never_touched(tmp_path: Path) -> None:
-    lease = SimpleNamespace(process=SimpleNamespace(pid=11, cgroup_path="/a/lease"))
-    pid = SimpleNamespace(target=PidTarget(pid=21, start_time_ticks=1))
-    group = SimpleNamespace(target=CgroupTarget(cgroup_path="/a/held", cgroup_inode=1))
-    gone = SimpleNamespace(target=CgroupTarget(cgroup_path="/a/gone", cgroup_inode=2))
-    members = {"/a/lease": (11, 12), "/a/held": (31, 32)}
+    host = SyntheticGuardHost()
+    keys = [host.spawn("python") for _ in range(6)]
+    first, second, alone, *held, late = keys
+    lease = _lease(first, "/a/lease")
+    pid = _reservation(_process(alone))
+    group = _reservation(CgroupTarget(cgroup_path="/a/held", cgroup_inode=1))
+    gone = _reservation(CgroupTarget(cgroup_path="/a/gone", cgroup_inode=2))
+    members = {
+        "/a/lease": (first.pid, second.pid),
+        "/a/held": tuple(each.pid for each in held),
+    }
 
     def scopes(path: str) -> tuple[int, ...]:
         if path not in members:
             raise ScopeGone("gone")
         return members[path]
 
-    ledger = SimpleNamespace(topology=SimpleNamespace(pools=()), headroom=dict)
-    guard = GuardService(
-        GuardSettings(),
-        tmp_path,
-        None,
-        cast(Orchestrator, SimpleNamespace(ledger=ledger)),
-        cast(StateStore, _Store([cast(Lease, lease)], cast(list[Reservation], [pid, group, gone]))),
-        scopes=scopes,
-    )
-    guard._snapshot()
-    assert guard._workload_pids() == (11, 12, 21, 31, 32)
-    members["/a/held"] = (31, 33)
-    assert guard._workload_pids() == (11, 12, 21, 31, 33)
+    guard = _service(tmp_path, host, [lease], [pid, group, gone], scopes)
+    assert guard._workload_pids() == (first, second, alone, *held)
+    host.exit(held[1])
+    assert guard._workload_pids() == (first, second, alone, held[0])
+    members["/a/held"] = (held[0].pid, late.pid)
+    assert guard._workload_pids() == (first, second, alone, held[0], late)
 
 
-def _reserved(tmp_path: Path, scopes: Callable[[str], tuple[int, ...]]) -> GuardService:
+def _reserved(
+    tmp_path: Path, host: SyntheticGuardHost, scopes: Callable[[str], tuple[int, ...]]
+) -> GuardService:
     """The guard of a daemon with one reservation for a cgroup."""
-    target = SimpleNamespace(target=CgroupTarget(cgroup_path="/a/held", cgroup_inode=1))
-    ledger = SimpleNamespace(topology=SimpleNamespace(pools=()), headroom=dict)
-    guard = GuardService(
-        GuardSettings(),
-        tmp_path / "service",
-        None,
-        cast(Orchestrator, SimpleNamespace(ledger=ledger)),
-        cast(StateStore, _Store([], cast(list[Reservation], [target]))),
-        scopes=scopes,
-    )
-    guard._snapshot()
-    return guard
+    target = _reservation(CgroupTarget(cgroup_path="/a/held", cgroup_inode=1))
+    return _service(tmp_path / "service", host, [], [target], scopes)
 
 
 STOP = GuardSettings.model_validate({"unmanaged_action": "stop", "stop_after_s": 6.0})
@@ -313,7 +345,7 @@ def test_a_reservation_whose_scope_cannot_be_listed_is_never_touched(
             raise failing[0]
         return tuple(key.pid for key in held)
 
-    service = _reserved(tmp_path, scopes)
+    service = _reserved(tmp_path, host, scopes)
     engine = engine_for(host, tmp_path, STOP, workload_pids=service._workload_pids)
     run(engine, host, 30)
     assert [key for key in held if not host.alive(key)] == []
@@ -336,7 +368,7 @@ def test_a_scope_that_is_gone_does_not_stop_the_guard(tmp_path: Path) -> None:
     def scopes(_: str) -> tuple[int, ...]:
         raise ScopeGone("gone")
 
-    service = _reserved(tmp_path, scopes)
+    service = _reserved(tmp_path, host, scopes)
     engine = engine_for(host, tmp_path, STOP, workload_pids=service._workload_pids)
     run(engine, host, 30)
     assert "terminate" in {call.action for call in host.calls}
@@ -344,8 +376,10 @@ def test_a_scope_that_is_gone_does_not_stop_the_guard(tmp_path: Path) -> None:
 
 
 def test_a_ledger_that_cannot_be_read_is_not_an_empty_one(tmp_path: Path) -> None:
-    service = _reserved(tmp_path, lambda _: (31,))
-    assert service._workload_pids() == (31,)
+    host = SyntheticGuardHost()
+    member = host.spawn("python")
+    service = _reserved(tmp_path, host, lambda _: (member.pid,))
+    assert service._workload_pids() == (member,)
     listed = service._store.list_reservations
 
     def broken() -> tuple[Reservation, ...]:
@@ -357,7 +391,7 @@ def test_a_ledger_that_cannot_be_read_is_not_an_empty_one(tmp_path: Path) -> Non
         service._workload_pids()
     cast(Any, service._store).list_reservations = listed
     service._snapshot()
-    assert service._workload_pids() == (31,)
+    assert service._workload_pids() == (member,)
 
 
 def test_a_host_that_cannot_be_made_leaves_the_guard_unsupported(
@@ -482,9 +516,9 @@ def test_scopes_are_walked_away_from_the_event_loop(tmp_path: Path) -> None:
         walked.append(threading.get_ident())
         return (12,)
 
-    lease = SimpleNamespace(process=SimpleNamespace(pid=11, cgroup_path="/a/lease"))
     ledger = SimpleNamespace(topology=SimpleNamespace(pools=()), headroom=dict)
     host = SyntheticGuardHost()
+    lease = _lease(host.spawn("python"), "/a/lease")
 
     async def run() -> None:
         guard = GuardService(
@@ -492,7 +526,7 @@ def test_scopes_are_walked_away_from_the_event_loop(tmp_path: Path) -> None:
             tmp_path,
             host.host,
             cast(Orchestrator, SimpleNamespace(ledger=ledger)),
-            cast(StateStore, _Store([cast(Lease, lease)], [])),
+            cast(StateStore, _Store([lease], [])),
             scopes=scopes,
             recover=False,
         )
@@ -504,3 +538,179 @@ def test_scopes_are_walked_away_from_the_event_loop(tmp_path: Path) -> None:
         assert threading.get_ident() not in walked
 
     asyncio.run(run())
+
+
+@contextmanager
+def _missing(host: SyntheticGuardHost, *keys: ProcessKey) -> Iterator[None]:
+    """The lists leave these out meanwhile, though they live."""
+    read = host.read
+
+    def without(*, first: int | None = None) -> tuple[ProcessRow, ...]:
+        return tuple(row for row in read(first=first) if row.key not in keys)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(host, "read", without)
+        yield
+
+
+def _family(
+    tmp_path: Path,
+) -> tuple[SyntheticGuardHost, GuardEngine, ProcessKey, ProcessKey]:
+    """A declared workload with a child, and the guard that watches both."""
+    host = pressed()
+    workload = host.spawn("python", memory=GIB)
+    middle = host.spawn("python", parent=workload, memory=GIB)
+    service = _service(tmp_path / "service", host, [_lease(workload)], [])
+    engine = engine_for(host, tmp_path, STOP, workload_pids=service._workload_pids)
+    return host, engine, workload, middle
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_what_a_protected_orphan_starts_is_never_touched(tmp_path: Path, missing: bool) -> None:
+    """Also if the orphan is not in the first list that has its child, and then ends."""
+    host, engine, workload, middle = _family(tmp_path)
+    orphan = host.spawn("python", parent=middle, memory=GIB)
+    run(engine, host, 4)
+    host.exit(middle)
+    run(engine, host, 2)
+    late = host.spawn("pytest", parent=orphan, memory=46 * GIB)
+    if missing:
+        with _missing(host, orphan):
+            run(engine, host, 2)
+        host.exit(orphan)
+    run(engine, host, 16)
+    assert host.alive(late)
+    assert host.alive(workload)
+    assert not host.calls
+    engine.close()
+
+
+@pytest.mark.parametrize("seen", [True, False])
+@pytest.mark.parametrize("adopted", [True, False])
+def test_what_starts_while_its_protected_parent_is_not_listed_is_never_touched(
+    tmp_path: Path, seen: bool, adopted: bool
+) -> None:
+    """Also if no list ever had that parent, and if a listed process takes the orphan in."""
+    host, engine, workload, middle = _family(tmp_path)
+    reaper = host.spawn("systemd", memory=0)
+    if seen:
+        run(engine, host, 4)
+    late = host.spawn("pytest", parent=middle, memory=46 * GIB)
+    below = host.spawn("pytest", parent=late, memory=GIB)
+    with _missing(host, middle):
+        run(engine, host, 2)
+    host.exit(middle)
+    if adopted:
+        host._find(late).parent = reaper.pid
+    run(engine, host, 8)
+    host.exit(late)
+    host.set_memory(below, 46 * GIB)
+    run(engine, host, 16)
+    assert host.alive(below)
+    assert host.alive(workload)
+    assert not host.calls
+    engine.close()
+
+
+def test_what_is_nobodys_is_touched_once_its_parent_was_listed(tmp_path: Path) -> None:
+    host, engine, workload, _ = _family(tmp_path)
+    shell = host.spawn("bash")
+    heavy_one = host.spawn("pytest", parent=shell, memory=46 * GIB)
+    with _missing(host, shell):
+        run(engine, host, 16)
+        assert not host.calls
+    run(engine, host, 16)
+    assert not host.alive(heavy_one)
+    assert host.alive(workload)
+    engine.close()
+
+
+def test_a_parent_that_this_user_may_not_see_protects_nobody_for_ever(tmp_path: Path) -> None:
+    """As with ``hidepid``: no list ever has it, and the system says that there is none."""
+    host, engine, workload, _ = _family(tmp_path)
+    heavy_one = host.spawn("pytest", parent=4242, memory=46 * GIB)
+    run(engine, host, 20)
+    assert not host.alive(heavy_one)
+    assert host.alive(workload)
+    engine.close()
+
+
+def test_what_ran_before_its_ancestor_was_declared_is_protected_from_then_on(
+    tmp_path: Path,
+) -> None:
+    host = pressed()
+    workload = host.spawn("python", memory=GIB)
+    middle = host.spawn("python", parent=workload, memory=GIB)
+    worker = host.spawn("pytest", parent=middle, memory=GIB)
+    leases: list[Lease] = []
+    service = _service(tmp_path / "service", host, leases, [])
+    engine = engine_for(host, tmp_path, STOP, workload_pids=service._workload_pids)
+    host.advance(2)
+    host.spawn("sleep")
+    run(engine, host, 4)
+    leases.append(_lease(workload))
+    service._snapshot()
+    host.set_memory(worker, 46 * GIB)
+    with _missing(host, middle):
+        run(engine, host, 2)
+    host.exit(middle)
+    run(engine, host, 16)
+    assert host.alive(worker)
+    assert not host.calls
+    engine.close()
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+@pytest.mark.parametrize("watched", [False, True])
+def test_a_later_process_with_the_pid_of_a_workload_is_not_taken_for_it(
+    tmp_path: Path, reserved: bool, watched: bool
+) -> None:
+    """The ledger still names the one that has ended when the later one is first seen."""
+    host = pressed()
+    workload = host.spawn("python", memory=GIB)
+    target = _process(workload)
+    leases = [] if reserved else [_lease(workload)]
+    reservations = [_reservation(target)] if reserved else []
+    service = _service(tmp_path / "service", host, leases, reservations)
+    engine = engine_for(host, tmp_path, STOP, workload_pids=service._workload_pids)
+    if watched:
+        run(engine, host, 4)
+    host.exit(workload)
+    host.advance(1)
+    host._next_pid = workload.pid
+    later = host.spawn("pytest", memory=46 * GIB)
+    assert later.pid == workload.pid
+    run(engine, host, 2)
+    leases.clear()
+    reservations.clear()
+    service._snapshot()
+    run(engine, host, 16)
+    assert not host.alive(later)
+    engine.close()
+
+
+def test_a_workload_of_an_earlier_boot_protects_nobody(tmp_path: Path) -> None:
+    host = pressed()
+    key = host.spawn("pytest", memory=46 * GIB)
+    target = _process(key)
+    service = _service(
+        tmp_path, host, [_lease(key, boot_id="before")], [_reservation(target, "before")]
+    )
+    assert service._workload_pids() == ()
+
+
+def test_while_the_boot_cannot_be_told_nobody_knows_who_is_a_workload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = pressed()
+    service = _service(tmp_path, host, [_lease(host.spawn("python"))], [])
+
+    def unknown(*_: object) -> ProcessKey | None:
+        raise ProbeError("not now")
+
+    monkeypatch.setattr(host, "recorded", unknown)
+    engine = engine_for(host, tmp_path / "engine", STOP, workload_pids=service._workload_pids)
+    host.spawn("pytest", memory=46 * GIB)
+    run(engine, host, 16)
+    assert not host.calls
+    engine.close()

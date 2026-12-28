@@ -10,12 +10,13 @@ import asyncio
 import logging
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from ballastd.errors import BallastError, ProbeError, ScopeGone, StateStoreError
 from ballastd.guard.engine import GuardEngine
-from ballastd.guard.model import GuardHost, Relief
+from ballastd.guard.model import GuardHost, ProcessKey, Relief
 from ballastd.guard.settings import SETTINGS, GuardBook, GuardSettings, SettingValue
 from ballastd.guard.wire import (
     GuardLogResponse,
@@ -42,6 +43,15 @@ log = logging.getLogger("ballastd")
 Scopes = Callable[[str], tuple[int, ...]]
 """Every PID in a cgroup scope and below it; none, or :class:`ScopeGone`, only if it is gone
 for sure. Any other error says that nobody knows who is in it."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Accounted:
+    """What the ledger accounts for in processes."""
+
+    processes: frozenset[tuple[int, int, str]] = frozenset()
+    """PID, start time and boot, as it recorded them."""
+    groups: frozenset[str] = frozenset()
 
 
 class Reclaims(Protocol):
@@ -75,12 +85,13 @@ class GuardService:
         self.book = GuardBook(configured, state_dir)
         if self.book.problem is not None:
             log.warning("guard: %s; the configuration is used instead", self.book.problem)
+        self._host = host
         self._orchestrator = orchestrator
         self._store = store
         self._scopes = scopes
         self._recover = recover
         self._owed = 0
-        self._accounted: tuple[frozenset[int], frozenset[str]] | None = (frozenset(), frozenset())
+        self._accounted: _Accounted | None = _Accounted()
         """``None`` while the ledger cannot be read."""
         self._asked: Relief | None = None
         self._stop = asyncio.Event()
@@ -112,21 +123,26 @@ class GuardService:
                 f"({type(exc).__name__})"
             ) from exc
 
-    def _workload_pids(self) -> tuple[int, ...]:
+    def _workload_pids(self) -> tuple[ProcessKey, ...]:
         """Walks the scopes, so it runs in the engine's thread, at each look anew.
+
+        The ledger names a process with its start time, and only that one counts: its PID may
+        belong to a later process by now. A scope names whoever is in it at this moment.
 
         Raises :class:`ProbeError` if that is not known; the engine then changes nothing but
         to undo a change."""
         if self._accounted is None:
             raise ProbeError("what the ledger accounts for cannot be read")
-        pids, groups = self._accounted
-        found = set(pids)
-        for group in groups:
-            found.update(self._scope_pids(group))
-        return tuple(sorted(found))
+        if self._host is None:
+            return ()
+        table = self._host.table
+        found = {table.recorded(*each) for each in self._accounted.processes}
+        for group in self._accounted.groups:
+            found.update(table.key_of(pid) for pid in self._scope_pids(group))
+        return tuple(sorted(each for each in found if each is not None))
 
     def _snapshot(self) -> None:
-        """What the ledger still owes in host memory, and what it accounts for: PIDs and
+        """What the ledger still owes in host memory, and what it accounts for: processes and
         scopes. Only what has to be read on the event loop is read here.
 
         Those are the workloads of the leases and the targets of reservations: the guard
@@ -140,19 +156,23 @@ class GuardService:
                 for pool, found in self._orchestrator.ledger.headroom().items()
                 if pool in host_pools
             )
-            processes = [
+            leased = [
                 each.process for each in self._store.list_leases() if each.process is not None
             ]
-            targets = [each.target for each in self._store.list_reservations()]
+            reservations = self._store.list_reservations()
         except (BallastError, StateStoreError, ValueError) as exc:
             log.warning("guard: the ledger cannot be read (%s)", type(exc).__name__)
             self._accounted = None
             return
-        pids = {each.pid for each in processes}
-        pids.update(each.pid for each in targets if isinstance(each, PidTarget))
-        groups = {each.cgroup_path for each in processes}
-        groups.update(each.cgroup_path for each in targets if isinstance(each, CgroupTarget))
-        self._accounted = (frozenset(pids), frozenset(groups))
+        processes = {(each.pid, each.start_time_ticks, each.boot_id) for each in leased}
+        groups = {each.cgroup_path for each in leased}
+        for each in reservations:
+            match each.target:
+                case PidTarget(pid=pid, start_time_ticks=ticks):
+                    processes.add((pid, ticks, each.boot_id))
+                case CgroupTarget(cgroup_path=path):
+                    groups.add(path)
+        self._accounted = _Accounted(frozenset(processes), frozenset(groups))
 
     def start(self, optimiser: Reclaims) -> None:
         """Watch in the background, after undoing what an earlier daemon left held."""

@@ -661,7 +661,7 @@ def test_an_orphan_of_a_declared_workload_stays_untouchable(tmp_path: Path) -> N
     workload = host.spawn("python", memory=GIB)
     middle = host.spawn("python", parent=workload, memory=GIB)
     worker = host.spawn("pytest", parent=middle, memory=24 * GIB)
-    engine = engine_for(host, tmp_path, workload_pids=lambda: (workload.pid,))
+    engine = engine_for(host, tmp_path, workload_pids=lambda: (workload,))
     run(engine, host, 12)
     host.exit(middle)
     run(engine, host, 12)
@@ -680,7 +680,7 @@ def test_an_orphan_that_one_list_missed_stays_untouchable(
     middle = host.spawn("python", parent=workload, memory=GIB)
     worker = host.spawn("pytest", parent=middle, memory=46 * GIB)
     config = GuardSettings.model_validate({"unmanaged_action": "stop", "stop_after_s": 6.0})
-    engine = engine_for(host, tmp_path, config, workload_pids=lambda: (workload.pid,))
+    engine = engine_for(host, tmp_path, config, workload_pids=lambda: (workload,))
     run(engine, host, 4)
     read = host.read
 
@@ -712,9 +712,9 @@ def test_one_that_was_untouchable_is_forgotten_once_it_has_ended(
     workload = host.spawn("python", memory=GIB)
     worker = host.spawn("pytest", parent=workload, memory=GIB)
     config = GuardSettings.model_validate({"unmanaged_action": "stop", "stop_after_s": 6.0})
-    engine = engine_for(host, tmp_path, config, workload_pids=lambda: (workload.pid,))
+    engine = engine_for(host, tmp_path, config, workload_pids=lambda: (workload,))
     run(engine, host, 4)
-    assert worker in engine._spared
+    assert worker in engine._ancestry.spared
     host.exit(worker)
     host.advance(1)
     if reused:
@@ -722,8 +722,8 @@ def test_one_that_was_untouchable_is_forgotten_once_it_has_ended(
     later = host.spawn("pytest", memory=46 * GIB)
     assert (later.pid == worker.pid) is reused
     run(engine, host, 2)
-    assert worker not in engine._spared
-    assert later not in engine._spared
+    assert worker not in engine._ancestry.spared
+    assert later not in engine._ancestry.spared
     run(engine, host, 16)
     assert not host.alive(later)
     assert host.alive(workload)
@@ -1417,6 +1417,14 @@ def _owner(path: Path) -> str:
     return (path / holds.LOCK_NAME).read_text(encoding="ascii")
 
 
+def _owner_after_the_lock(path: Path) -> str:
+    """All but its first byte. The lock is on that one, and on Windows nobody but its holder
+    can read what is locked, not even the same process through another handle."""
+    with (path / holds.LOCK_NAME).open("rb", buffering=0) as handle:
+        handle.seek(1)
+        return handle.read().decode("ascii")
+
+
 def _daemon_lost(
     host: SyntheticGuardHost, journal: holds.Journal, owner: str, earlier: str | None = None
 ) -> None:
@@ -1938,7 +1946,7 @@ def test_no_daemon_can_take_over_while_a_process_is_ended(
 
     def meanwhile(action: str, key: ProcessKey) -> Any:
         if action == "terminate":
-            assert _owner(tmp_path) == engine._journal.owner
+            assert _owner_after_the_lock(tmp_path) == engine._journal.owner[1:]
             with pytest.raises(BlockingIOError):
                 holds.Journal(tmp_path / holds.FILE_NAME).claim()
         return act(action, key)
@@ -2391,7 +2399,7 @@ def test_no_room_is_asked_for_while_it_is_unknown_who_belongs_to_a_workload(
     heavy(host, 22)
     unknown = [False]
 
-    def members() -> tuple[int, ...]:
+    def members() -> tuple[ProcessKey, ...]:
         if unknown[0]:
             raise ProbeError("a scope cannot be listed")
         return ()
