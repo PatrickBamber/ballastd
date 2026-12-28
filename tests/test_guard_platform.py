@@ -665,8 +665,7 @@ def test_macos_a_workloads_child_that_was_read_to_the_second_stays_untouchable(
         del known[101]
     else:
         known[101] = answer
-    pid, _, *rest = ps.rows[1]
-    ps.rows = [(pid, 1, *rest)]
+    ps.rows = [(ps.rows[1][0], 1, *ps.rows[1][2:])]
     ancestry.trace(table, table.read(), (), lambda key: key.pid == 100)
     assert 101 in ancestry.untouchable
 
