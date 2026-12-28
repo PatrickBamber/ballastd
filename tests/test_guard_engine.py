@@ -869,6 +869,51 @@ def test_who_is_left_alone_stays_so_if_a_list_misses_it_until_it_ends(
     engine.close()
 
 
+def test_who_is_left_alone_stays_so_if_a_list_misses_its_lowered_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = pressed()
+    engine, root, older = unrecovered(host, tmp_path)
+    read = host.read
+
+    def without(*, first: int | None = None) -> tuple[ProcessRow, ...]:
+        return tuple(row for row in read(first=first) if row.key != root)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host, "read", without)
+        run(engine, host, 4)
+    host.refused.clear()
+    engine.close()
+    assert (host.niceness(root), host.niceness(older)) == (0, 10)
+
+
+def test_who_is_left_alone_stays_so_after_a_crash_if_a_list_misses_one_above_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The one that is missing is neither lowered by us nor recorded."""
+    host = pressed()
+    root = host.spawn("node", memory=40 * GIB)
+    engine = lowering(host, tmp_path, act_on=["node"], protected_names=["precious"])
+    run(engine, host, 4)
+    between = host.spawn("pytest", parent=root, memory=GIB)
+    precious = host.spawn("precious", parent=between, memory=GIB)
+    run(engine, host, 2)
+    assert precious in engine._apart
+    assert between not in engine._apart.keys() | engine._holds.keys()
+    read = host.read
+
+    def without(*, first: int | None = None) -> tuple[ProcessRow, ...]:
+        return tuple(row for row in read(first=first) if row.key != between)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host, "read", without)
+        run(engine, host, 4)
+    again = lowering(host, tmp_path, act_on=["node"])
+    again.recover()
+    assert [host.niceness(key) for key in (root, between, precious)] == [0, 0, 5]
+    again.close()
+
+
 def test_what_an_unrecovered_process_started_is_not_left_alone_below_a_new_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

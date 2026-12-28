@@ -816,8 +816,9 @@ class GuardEngine:
         """Keeps of what is left alone only what could be taken for an heir: it is below a
         lowered process, or in the tree of one. Whether anything went.
 
-        While something is lowered, only a new list of the processes can tell that. Who is
-        missing from it stays, unless it has ended for sure."""
+        While something is lowered, only a new list of the processes can tell that, and a
+        list can miss some. Who is missing from it stays, unless it has ended for sure. All
+        others stay too while a lowered process is missing, or one above them that lives."""
         if not self._apart:
             return False
         lowered = self._lowered()
@@ -829,14 +830,37 @@ class GuardEngine:
             for tree in self._trees:
                 if tree.root in lowered:
                     near |= {row.key for row in tree.members}
-            alive = {row.key for row in self._rows}
-            kept = {
-                key: each
-                for key, each in self._apart.items()
-                if key in near or (key not in alive and not self._ended_for_sure(host, key))
-            }
+            listed = {row.key: row for row in self._rows}
+            by_pid = {row.key.pid: row for row in self._rows}
+            partial = not lowered.keys() <= listed.keys()
+            for key, each in self._apart.items():
+                row = listed.get(key)
+                if row is None:
+                    keep = not self._ended_for_sure(host, key)
+                else:
+                    keep = key in near or partial or self._cut_off(host, row, by_pid)
+                if keep:
+                    kept[key] = each
         changed, self._apart = kept.keys() != self._apart.keys(), kept
         return changed
+
+    def _cut_off(self, host: GuardHost, row: ProcessRow, by_pid: Mapping[int, ProcessRow]) -> bool:
+        """Whether a live process above ``row`` is missing from the list, so that nobody can
+        tell what else is above."""
+        seen: set[int] = set()
+        while row.parent > 0 and row.parent not in seen:
+            seen.add(row.parent)
+            parent = by_pid.get(row.parent)
+            if parent is None:
+                try:
+                    started = host.table.started(row.parent)
+                except (ProbeError, ControlError, OSError):
+                    return True
+                return started is not None and started <= row.key.started
+            if parent.key.started > row.key.started:
+                return False
+            row = parent
+        return False
 
     def _set_apart(self) -> bool:
         """Records what lowered processes started and nobody may change, for a watchdog that
