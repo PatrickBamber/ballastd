@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Scan git-tracked files for personal paths, private/CGNAT IPs, secrets, and blocked terms.
 
+With ``--history`` it scans the commits and blobs that are reachable from the branches of
+``origin`` and from ``HEAD`` instead of the files of the work tree.
+
 Stdlib only. Exits 0 if clean, 1 if any finding is detected, 2 on usage/git errors.
 """
 
@@ -10,12 +13,17 @@ import argparse
 import ast
 import hashlib
 import ipaddress
+import json
+import os
 import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+import warnings
+from collections.abc import Iterable, Iterator, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -206,6 +214,27 @@ def _literal_ips(text: str, path: str) -> list[Finding]:
     return findings
 
 
+def _line_hits(
+    line: str,
+    blocked_hashes: frozenset[str],
+    substring_lengths: Sequence[int],
+) -> tuple[tuple[str, str], ...]:
+    """The rules that one line breaks, as (rule, detail). They depend on the line only."""
+    hits: list[tuple[str, str]] = []
+    for rule, pattern in _PATH_PATTERNS:
+        if pattern.search(line):
+            hits.append((rule, "disallowed local user path"))
+    hits.extend((found.rule, found.detail) for found in _ip_findings(line, "", 0))
+    for rule, pattern in _SECRET_PATTERNS:
+        if pattern.search(line):
+            hits.append((rule, "potential secret or credential"))
+    hits.extend(
+        (found.rule, found.detail)
+        for found in _check_blocked_terms(line, "", 0, blocked_hashes, substring_lengths)
+    )
+    return tuple(hits)
+
+
 def scan_text(
     text: str,
     path: str = "<memory>",
@@ -216,14 +245,10 @@ def scan_text(
     """Scan UTF-8 text line by line and return all hygiene findings."""
     findings: list[Finding] = []
     for lineno, line in enumerate(text.splitlines(), 1):
-        for rule, pattern in _PATH_PATTERNS:
-            if pattern.search(line):
-                findings.append(Finding(path, lineno, rule, "disallowed local user path"))
-        findings.extend(_ip_findings(line, path, lineno))
-        for rule, pattern in _SECRET_PATTERNS:
-            if pattern.search(line):
-                findings.append(Finding(path, lineno, rule, "potential secret or credential"))
-        findings.extend(_check_blocked_terms(line, path, lineno, blocked_hashes, substring_lengths))
+        findings.extend(
+            Finding(path, lineno, rule, detail)
+            for rule, detail in _line_hits(line, blocked_hashes, substring_lengths)
+        )
     findings.extend(_literal_ips(text, path))
     return list(dict.fromkeys(findings))
 
@@ -252,6 +277,10 @@ def scan_paths(
 
 
 def _git(repo_root: Path, *args: str) -> str:
+    return _git_bytes(repo_root, *args).decode("utf-8", errors="surrogateescape")
+
+
+def _git_bytes(repo_root: Path, *args: str, stdin: bytes | None = None) -> bytes:
     git = shutil.which("git")
     if git is None:
         raise RuntimeError("git executable not found on PATH")
@@ -260,8 +289,9 @@ def _git(repo_root: Path, *args: str) -> str:
         cwd=repo_root,
         check=True,
         capture_output=True,
+        input=stdin,
     )
-    return proc.stdout.decode("utf-8", errors="surrogateescape")
+    return proc.stdout
 
 
 def git_tracked_files(repo_root: Path) -> list[Path]:
@@ -307,6 +337,399 @@ def check_commits(root: Path, base: str | None) -> list[Finding]:
     return findings
 
 
+_BASELINE = Path("scripts") / "hygiene_history_baseline.json"
+_BASELINE_RULES = frozenset(
+    ("url_credentials", "private_ipv6", "windows_user_path", "personal_home_path")
+)
+_OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_RAW_DATA_SUFFIXES = (".csv", ".tsv", ".jsonl", ".ndjson", ".parquet")
+_PERSONAL_EMAIL = re.compile(
+    r"(?i)[a-z0-9._%+-]+@(?:gmail|googlemail)\.com(?![a-z0-9-]|\.[a-z0-9])"
+)
+_RAW_CHANGE = re.compile(
+    rb":[0-7]{6} ([0-7]{6}) [0-9a-f]{40,64} ([0-9a-f]{40,64}) [A-Z]",
+)
+_IDENTITY = re.compile(rb"([^<>]*)<([^<>]*)> -?[0-9]+ [+-][0-9]+")
+_GITLINK = b"160000"
+_CHUNK_BYTES = 16 * 1024 * 1024
+_POOL_BYTES = 4 * 1024 * 1024
+_MAX_WORKERS = 4
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryReport:
+    findings: list[Finding]
+    commits: int
+    blobs: int
+    refs: int
+    reviewed: int
+    binary: int
+    stale: list[str]
+
+    def scope(self) -> str:
+        return f"{self.commits} commit(s) and {self.blobs} blob(s), {self.refs} ref(s)"
+
+
+@dataclass(slots=True)
+class _History:
+    """What one history scan has seen. Each line and path is judged once."""
+
+    blocked_hashes: frozenset[str]
+    paths: dict[str, set[str]]
+    baseline: dict[tuple[str, str], str]
+    findings: list[Finding] = field(default_factory=list)
+    lines: dict[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
+    path_hits: dict[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
+    used: set[tuple[str, str]] = field(default_factory=set)
+    reviewed: int = 0
+    binary: int = 0
+
+    def line_findings(self, text: str, label: str) -> list[Finding]:
+        found: list[Finding] = []
+        for lineno, line in enumerate(text.splitlines(), 1):
+            hits = self.lines.get(line)
+            if hits is None:
+                hits = _line_hits(line, self.blocked_hashes, _BLOCKED_SUBSTRING_LENGTHS)
+                self.lines[line] = hits
+            found.extend(Finding(label, lineno, rule, detail) for rule, detail in hits)
+        return found
+
+    def hits_of_path(self, path: str) -> tuple[tuple[str, str], ...]:
+        hits = self.path_hits.get(path)
+        if hits is None:
+            found = scan_text(path, blocked_hashes=self.blocked_hashes)
+            hits = tuple(dict.fromkeys((item.rule, item.detail) for item in found))
+            self.path_hits[path] = hits
+        return hits
+
+    def shown(self, path: str) -> str:
+        return "<path withheld>" if self.hits_of_path(path) else _printable(path)
+
+    def label(self, object_id: str) -> str:
+        paths = sorted(self.paths.get(object_id, ()))
+        if not paths:
+            return f"{object_id} <unknown path>"
+        more = f" (+{len(paths) - 1} more paths)" if len(paths) > 1 else ""
+        return f"{object_id} {self.shown(paths[0])}{more}"
+
+    def check_paths(self) -> None:
+        for object_id, paths in sorted(self.paths.items()):
+            for path in sorted(paths):
+                label = f"{object_id} {self.shown(path)}"
+                self.findings.extend(
+                    Finding(label, 1, rule, "in the path name")
+                    for rule, _ in self.hits_of_path(path)
+                )
+
+    def check_raw_data(self, blob: str) -> None:
+        for path in sorted(self.paths.get(blob, ())):
+            if path.lower().endswith(_RAW_DATA_SUFFIXES):
+                label = f"{blob} {self.shown(path)}"
+                self.findings.append(Finding(label, 1, "raw_data_file", "raw data file"))
+
+    def check_blob(self, blob: str, text: str, literal: list[tuple[int, str, str]]) -> None:
+        label = self.label(blob)
+        found = self.line_findings(text, label)
+        found.extend(Finding(label, *hit) for hit in literal)
+        for finding in dict.fromkeys(found):
+            key = (blob, finding.rule)
+            if self.baseline.get(key) in self.paths.get(blob, ()):
+                self.used.add(key)
+                self.reviewed += 1
+            else:
+                self.findings.append(finding)
+
+    def check_message(self, text: str, label: str) -> None:
+        found = self.line_findings(text, label)
+        found.extend(Finding(label, *hit) for hit in _literal_hits(text))
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if _PERSONAL_EMAIL.search(line):
+                found.append(Finding(label, lineno, "personal_email", "personal mail address"))
+        self.findings.extend(dict.fromkeys(found))
+
+    def check_commit(self, commit: str, raw: bytes) -> None:
+        label = f"commit {commit}"
+        head, separator, message = raw.partition(b"\n\n")
+        headers: list[list[bytes]] = []
+        for line in head.removesuffix(b"\n").split(b"\n"):
+            if line.startswith(b" ") and headers:
+                headers[-1][1] += b"\n" + line[1:]
+                continue
+            key, space, value = line.partition(b" ")
+            if not key or not space:
+                raise RuntimeError(f"malformed header in {label}")
+            headers.append([key, value])
+        for role in ("author", "committer"):
+            values = [value for key, value in headers if key == role.encode()]
+            match = _IDENTITY.fullmatch(values[0]) if len(values) == 1 else None
+            if match is None:
+                raise RuntimeError(f"malformed {role} header in {label}")
+            name, email = (part.decode("utf-8", errors="replace") for part in match.groups())
+            if not _NOREPLY.fullmatch(email):
+                self.findings.append(Finding(label, 1, f"{role}_email", "expected GitHub noreply"))
+            self.check_message(name.strip(), label)
+        for key, value in headers:
+            if key == b"mergetag":
+                self.check_message(value.decode("utf-8", errors="replace"), label)
+        if separator:
+            self.check_message(message.decode("utf-8", errors="replace"), label)
+
+
+def _printable(text: str) -> str:
+    """ASCII on one line, with nothing that a CI log could read as a command."""
+    escaped = text.encode("unicode_escape").decode("ascii")
+    return escaped.replace("::", ":\\x3a").replace("##[", "#\\x23[")
+
+
+def _literal_hits(text: str) -> list[tuple[int, str, str]]:
+    """``_literal_ips`` without the warnings that old source gives, in plain tuples."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return [(found.line, found.rule, found.detail) for found in _literal_ips(text, "")]
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate JSON key")
+    return dict(pairs)
+
+
+def load_baseline(path: Path) -> dict[tuple[str, str], str]:
+    """Reviewed findings as ``{(blob, rule): path}``. Anything unexpected is an error."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError) as exc:
+        raise RuntimeError(f"baseline is not valid JSON: {_printable(str(exc))}") from exc
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"version", "entries"}
+        or type(data["version"]) is not int
+        or data["version"] != 1
+        or not isinstance(data["entries"], list)
+    ):
+        raise RuntimeError('baseline must be {"version": 1, "entries": [...]}')
+    baseline: dict[tuple[str, str], str] = {}
+    for number, entry in enumerate(data["entries"], 1):
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"blob", "rule", "path", "reason"}
+            or not all(isinstance(value, str) and value.strip() for value in entry.values())
+            or not _OBJECT_ID.fullmatch(entry["blob"])
+        ):
+            raise RuntimeError(f"baseline entry {number} is malformed")
+        if entry["rule"] not in _BASELINE_RULES:
+            raise RuntimeError(f"baseline entry {number}: this rule can never be baselined")
+        key = (entry["blob"], entry["rule"])
+        if key in baseline:
+            raise RuntimeError(f"baseline entry {number} is a duplicate")
+        baseline[key] = entry["path"]
+    return baseline
+
+
+def _history_git(root: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    return _git_bytes(root, "--no-replace-objects", *args, stdin=stdin)
+
+
+def _object_index(root: Path) -> dict[str, tuple[str, int]]:
+    """Type and size of each object of the history.
+
+    ``HEAD`` is included because a pull request from a fork is not under ``origin/*``.
+    """
+    listed = _history_git(
+        root, "rev-list", "--objects", "--no-object-names", "--remotes=origin", "HEAD", "--"
+    )
+    asked = listed.decode("ascii", errors="replace").split()
+    if not asked or not all(_OBJECT_ID.fullmatch(item) for item in asked):
+        raise RuntimeError("unexpected output of git rev-list")
+    reply = _history_git(root, "cat-file", "--batch-check", stdin=_id_lines(asked))
+    rows = reply.split(b"\n")
+    if rows.pop() != b"" or len(rows) != len(asked):
+        raise RuntimeError("unexpected output of git cat-file --batch-check")
+    index = {}
+    for object_id, row in zip(asked, rows, strict=True):
+        parts = row.decode("ascii", errors="replace").split(" ")
+        if (
+            len(parts) != 3
+            or parts[0] != object_id
+            or parts[1] not in ("blob", "tree", "commit", "tag")
+            or not parts[2].isdigit()
+        ):
+            raise RuntimeError(f"object {object_id} is missing or unreadable")
+        index[object_id] = (parts[1], int(parts[2]))
+    return index
+
+
+def _id_lines(ids: Sequence[str]) -> bytes:
+    return "".join(f"{item}\n" for item in ids).encode("ascii")
+
+
+def _chunks(index: dict[str, tuple[str, int]]) -> Iterator[list[str]]:
+    chunk: list[str] = []
+    total = 0
+    for object_id, (kind, size) in index.items():
+        if kind == "tree":
+            continue
+        if chunk and total + size > _CHUNK_BYTES:
+            yield chunk
+            chunk, total = [], 0
+        chunk.append(object_id)
+        total += size
+    if chunk:
+        yield chunk
+
+
+def _contents(
+    root: Path, index: dict[str, tuple[str, int]], chunk: Sequence[str]
+) -> Iterator[tuple[str, str, bytes]]:
+    reply = _history_git(root, "cat-file", "--batch", stdin=_id_lines(chunk))
+    offset = 0
+    for object_id in chunk:
+        kind, size = index[object_id]
+        header = f"{object_id} {kind} {size}\n".encode("ascii")
+        start = offset + len(header)
+        end = start + size
+        if reply[offset:start] != header or reply[end : end + 1] != b"\n":
+            raise RuntimeError(f"unexpected output of git cat-file for object {object_id}")
+        yield object_id, kind, reply[start:end]
+        offset = end + 1
+    if offset != len(reply):
+        raise RuntimeError("output of git cat-file left over")
+
+
+def _blob_paths(root: Path, index: dict[str, tuple[str, int]]) -> dict[str, set[str]]:
+    """Each path that each blob or gitlink of the history ever had."""
+    commits = _history_git(root, "rev-list", "--remotes=origin", "HEAD", "--")
+    reply = _history_git(
+        root,
+        "diff-tree",
+        "--stdin",
+        "-r",
+        "-m",
+        "--root",
+        "--no-renames",
+        "--no-commit-id",
+        "--ignore-submodules=none",
+        "-z",
+        "--raw",
+        "--no-abbrev",
+        stdin=commits,
+    )
+    fields = reply.split(b"\0")
+    if fields.pop() != b"" or len(fields) % 2:
+        raise RuntimeError("unexpected output of git diff-tree")
+    paths: dict[str, set[str]] = {}
+    for header, name in zip(fields[::2], fields[1::2], strict=True):
+        match = _RAW_CHANGE.fullmatch(header)
+        if match is None or not name:
+            raise RuntimeError("unexpected output of git diff-tree")
+        mode, object_id = match[1], match[2].decode("ascii")
+        if not object_id.strip("0"):
+            continue
+        if mode != _GITLINK and index.get(object_id, ("",))[0] != "blob":
+            raise RuntimeError(f"object {object_id} of a tree is not a listed blob")
+        paths.setdefault(object_id, set()).add(name.decode("utf-8", errors="surrogateescape"))
+    return paths
+
+
+def _scan_objects(root: Path, index: dict[str, tuple[str, int]], history: _History) -> None:
+    """Parsing as Python takes most of the time, so a large history does it in processes."""
+    workers = min(_MAX_WORKERS, os.cpu_count() or 1)
+    large = sum(size for kind, size in index.values() if kind == "blob") > _POOL_BYTES
+    with ExitStack() as stack:
+        pool = None
+        if large and workers > 1:
+            pool = stack.enter_context(ProcessPoolExecutor(max_workers=workers))
+        for chunk in _chunks(index):
+            blobs: list[tuple[str, str]] = []
+            for object_id, kind, raw in _contents(root, index, chunk):
+                if kind == "commit":
+                    history.check_commit(object_id, raw)
+                elif kind == "tag":
+                    text = raw.decode("utf-8", errors="replace")
+                    history.check_message(text, f"tag {object_id}")
+                else:
+                    history.check_raw_data(object_id)
+                    if _is_binary(raw):
+                        history.binary += 1
+                    else:
+                        blobs.append((object_id, raw.decode("utf-8", errors="replace")))
+            texts = [text for _, text in blobs]
+            literal = (
+                map(_literal_hits, texts)
+                if pool is None
+                else pool.map(_literal_hits, texts, chunksize=16)
+            )
+            for (object_id, text), hits in zip(blobs, literal, strict=True):
+                history.check_blob(object_id, text, hits)
+
+
+def scan_history(
+    root: Path,
+    *,
+    allow_shallow: bool = False,
+    blocked_hashes: frozenset[str] = BLOCKED_TERM_HASHES,
+) -> HistoryReport:
+    """Scan all that is reachable from ``refs/remotes/origin/*`` and ``HEAD``."""
+    if _history_git(root, "rev-parse", "--is-shallow-repository").strip() != b"false":
+        if not allow_shallow:
+            raise RuntimeError("shallow clone: fetch the full history or use --allow-shallow")
+        print("hygiene check warning: shallow clone, the scan is partial", file=sys.stderr)
+    listed = _history_git(root, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/")
+    refs = [ref for ref in listed.split() if ref != b"refs/remotes/origin/HEAD"]
+    if not refs:
+        raise RuntimeError("no refs under refs/remotes/origin/: fetch the branches first")
+    index = _object_index(root)
+    history = _History(blocked_hashes, _blob_paths(root, index), load_baseline(root / _BASELINE))
+    history.check_paths()
+    _scan_objects(root, index, history)
+    stale = []
+    for blob, rule in sorted(set(history.baseline) - history.used):
+        path = history.shown(history.baseline[blob, rule])
+        stale.append(f"{blob} {path}: [{rule}]")
+    kinds = [kind for kind, _ in index.values()]
+    return HistoryReport(
+        findings=history.findings,
+        commits=kinds.count("commit"),
+        blobs=kinds.count("blob"),
+        refs=len(refs),
+        reviewed=history.reviewed,
+        binary=history.binary,
+        stale=stale,
+    )
+
+
+def _report_history(report: HistoryReport) -> int:
+    for entry in report.stale:
+        print(f"hygiene note: baseline entry suppresses nothing: {entry}")
+    if report.findings:
+        for finding in report.findings:
+            print(finding.format(), file=sys.stderr)
+        print(
+            f"history check failed: {len(report.findings)} finding(s) across {report.scope()}",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        f"history check ok: 0 findings across {report.scope()}; "
+        f"{report.reviewed} reviewed finding(s) in the baseline, "
+        f"{report.binary} binary blob(s) checked by path only"
+    )
+    return 0
+
+
+def _report_error(exc: Exception) -> int:
+    message = str(exc)
+    if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+        message += " " + _printable(exc.stderr.decode("utf-8", errors="replace").strip())
+    print(f"hygiene check error: {message}", file=sys.stderr)
+    return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Check git-tracked files for OSS hygiene violations."
@@ -319,11 +742,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--base", help="Check base..HEAD identities (default: all history)")
     parser.add_argument("--root", type=Path, help="Git checkout to inspect")
+    parser.add_argument(
+        "--history",
+        action="store_true",
+        help="Scan the history of origin's branches and HEAD instead of the files",
+    )
+    parser.add_argument(
+        "--allow-shallow",
+        action="store_true",
+        help="With --history: scan a shallow clone, though that is partial",
+    )
     args = parser.parse_args(argv)
+    if args.history and (args.paths or args.base):
+        parser.error("--history cannot be combined with paths or --base")
+    if args.allow_shallow and not args.history:
+        parser.error("--allow-shallow requires --history")
     if args.paths and args.base:
         parser.error("--base requires a repository scan")
     repo_root = args.root.resolve() if args.root else Path(__file__).resolve().parent.parent
     try:
+        if args.history:
+            return _report_history(scan_history(repo_root, allow_shallow=args.allow_shallow))
         if args.paths:
             findings = scan_paths(args.paths)
             count = len(args.paths)
@@ -334,8 +773,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             findings.extend(check_commits(repo_root, args.base))
             count = len(tracked)
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
-        print(f"hygiene check error: {exc}", file=sys.stderr)
-        return 2
+        return _report_error(exc)
     if findings:
         for finding in findings:
             print(finding.format(), file=sys.stderr)

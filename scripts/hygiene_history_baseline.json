@@ -1,0 +1,143 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "blob": "2a8fa31fa8c088e1cb74961f2351da2d22da64cf",
+      "rule": "private_ipv6",
+      "path": "src/ballastd/link_store.py",
+      "reason": "Public ULA prefix that Tailscale documents: a protocol constant, no machine's address."
+    },
+    {
+      "blob": "b8c3cdb3b08243bbb63a867f8d18479573c7afb7",
+      "rule": "private_ipv6",
+      "path": "src/ballastd/link_store.py",
+      "reason": "Public ULA prefix that Tailscale documents: a protocol constant, no machine's address."
+    },
+    {
+      "blob": "c9206602f357da91eda52a39a430dfe4b6aa4a82",
+      "rule": "private_ipv6",
+      "path": "src/ballastd/link_store.py",
+      "reason": "Public ULA prefix that Tailscale documents: a protocol constant, no machine's address."
+    },
+    {
+      "blob": "33d90fba5d991fcb7a2038ebf46ed3868e3900df",
+      "rule": "private_ipv6",
+      "path": "tests/test_benchmarks.py",
+      "reason": "Made-up address the privacy check must catch."
+    },
+    {
+      "blob": "ba8ced547a1c0401cd1c091181062550e79ef478",
+      "rule": "private_ipv6",
+      "path": "tests/test_benchmarks.py",
+      "reason": "Made-up address the privacy check must catch."
+    },
+    {
+      "blob": "777fc3da9ec1630e1fe9a46d4946eabcede5e381",
+      "rule": "private_ipv6",
+      "path": "tests/test_benchmarks.py",
+      "reason": "Made-up address the privacy check must catch."
+    },
+    {
+      "blob": "abb989efb2db837829717c89e1ad78176886c59a",
+      "rule": "private_ipv6",
+      "path": "tests/test_benchmarks.py",
+      "reason": "Made-up address the privacy check must catch."
+    },
+    {
+      "blob": "3745f8eb82777ac3335da33df0e16cbb34b7ecba",
+      "rule": "private_ipv6",
+      "path": "tests/test_benchmarks.py",
+      "reason": "Made-up address the privacy check must catch."
+    },
+    {
+      "blob": "20aa4ceeb7e43af7f56267ec9475e8dad6c580b4",
+      "rule": "private_ipv6",
+      "path": "tests/test_benchmarks.py",
+      "reason": "Made-up address the privacy check must catch."
+    },
+    {
+      "blob": "5ce822fe9414764e499920bdac25221a6c0e2ec0",
+      "rule": "private_ipv6",
+      "path": "tests/test_benchmarks.py",
+      "reason": "Made-up address the privacy check must catch."
+    },
+    {
+      "blob": "33968e0cbc794524543f354ed1f9f0ae91d4b498",
+      "rule": "private_ipv6",
+      "path": "tests/test_benchmarks.py",
+      "reason": "Made-up address the privacy check must catch."
+    },
+    {
+      "blob": "6c48d894c741ddd8e72429d383563ebc0956894f",
+      "rule": "private_ipv6",
+      "path": "tests/test_benchmarks.py",
+      "reason": "Made-up address the privacy check must catch."
+    },
+    {
+      "blob": "77c0f9f6c1404e8938fd54eaa673afab58d81371",
+      "rule": "personal_home_path",
+      "path": "tests/test_flightlog.py",
+      "reason": "Made-up user \"somebody\" in the masking test."
+    },
+    {
+      "blob": "77c0f9f6c1404e8938fd54eaa673afab58d81371",
+      "rule": "windows_user_path",
+      "path": "tests/test_flightlog.py",
+      "reason": "Made-up user \"somebody\" in the masking test."
+    },
+    {
+      "blob": "c53a98d728eb6f7a43962d235ff8fd9eb63ace2c",
+      "rule": "url_credentials",
+      "path": "tests/test_guard_caps.py",
+      "reason": "Made-up user and token at a reserved .example host, in command lines the classifier is tested with (branch of PR #74)."
+    },
+    {
+      "blob": "f3acdd5cd6aa9ef93a4e7188b5a1299e095a6908",
+      "rule": "personal_home_path",
+      "path": "tests/test_host_live.py",
+      "reason": "Made-up user \"somebody\" in the masking test."
+    },
+    {
+      "blob": "440b72186dfed03360db14dea4e27f149a8b6aff",
+      "rule": "private_ipv6",
+      "path": "tests/test_links_two_way.py",
+      "reason": "Made-up addresses ending in 1, for the address classifier."
+    },
+    {
+      "blob": "83c8b63a96b82691f20ea1c4153f9f5fa5b48be6",
+      "rule": "private_ipv6",
+      "path": "tests/test_links_two_way.py",
+      "reason": "Made-up addresses ending in 1, for the address classifier."
+    },
+    {
+      "blob": "f895716ea94518252a05ccf5ab7d91a50696ed0b",
+      "rule": "private_ipv6",
+      "path": "tests/test_links_two_way.py",
+      "reason": "Made-up addresses ending in 1, for the address classifier."
+    },
+    {
+      "blob": "263fa146b3acb9fdb9c7032f91c5cdf8dbef2218",
+      "rule": "private_ipv6",
+      "path": "tests/test_oss_gate.py",
+      "reason": "Made-up addresses the gate must catch."
+    },
+    {
+      "blob": "b9b023337ef5bb2f39313dd7a150d1046fa59c63",
+      "rule": "private_ipv6",
+      "path": "tests/test_oss_gate.py",
+      "reason": "Made-up addresses the gate must catch."
+    },
+    {
+      "blob": "051776b49956f2e6ea170c5487fa7fabdf4b8063",
+      "rule": "windows_user_path",
+      "path": "tests/test_windows_task.py",
+      "reason": "Made-up user with a space, for the quoting test."
+    },
+    {
+      "blob": "cf02dc8edf042224045cf829bab9d361b8c9f945",
+      "rule": "windows_user_path",
+      "path": "tests/test_windows_task.py",
+      "reason": "Made-up user with a space, for the quoting test."
+    }
+  ]
+}
