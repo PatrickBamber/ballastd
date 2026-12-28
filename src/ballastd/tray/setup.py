@@ -7,16 +7,14 @@ The tray then offers to do what ``ballast init --detect`` and ``ballast service 
 from __future__ import annotations
 
 import os
-import re
-import subprocess
-import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ballastd import hostos
 from ballastd.client import ApiError, DaemonUnreachable
-from ballastd.clientconf import CONFIG_FILENAME
+from ballastd.clientconf import CONFIG_FILENAME, ENV_FILENAME
+from ballastd.tray.command import Refusal, Run
+from ballastd.tray.command import run_ballast as _run
 from ballastd.tray.local import (
     FOREIGN_SERVICE,
     LocalDaemon,
@@ -27,61 +25,24 @@ from ballastd.tray.local import (
 )
 from ballastd.tray.model import Local
 from ballastd.tray.session import ActionFailed, Session
+from ballastd.tray.tokens import token_file
 from ballastd.tray.view import AnswerLink
 
 __all__ = ["Blocked", "NewComputer", "Refusal", "find_blocked", "find_here", "find_new"]
 
 _TIMEOUT_S = 5.0
-_STEP_TIMEOUT_S = 180.0
-_CREATE_NO_WINDOW = 0x08000000
-_NO_CONFIG = "The configuration could not be made. `ballast init --detect` says why"
+_NO_CONFIG = "The configuration could not be made, and nothing else was changed"
 _NO_MEMORY = "The memory of this computer could not be read: {}"
-_NO_SERVICE = (
-    "The configuration is there, but ballastd did not start. "
-    "`ballast service install --create-tokens` says why"
-)
+_NO_SERVICE = "The configuration is there, but ballastd did not start. {}"
+_BAD_ENV_FILE = "The token file ballastd.env cannot be used"
+_SEE_LOG = "Its log may say why"
 _NOT_NEW = "ballastd is set up here already, so nothing was changed"
 _NEW_SERVICE = (
     "A service of ballastd was added meanwhile. It was left alone, and nothing was started"
 )
 _BROKEN_LINK = "Its ballastd.toml is a link to a file that is not there"
 _NO_FILE = "Its ballastd.toml is not a file that can be read"
-_ELSEWHERE = "Its service is there, but not ballastd.toml. See: ballast service status"
-
-_REFUSAL = re.compile(r"([a-z][a-z_]*): (.+)")
-
-
-@dataclass(frozen=True, slots=True)
-class Refusal:
-    """Why a command failed, as far as it said so in the form of the command line."""
-
-    code: str = ""
-    message: str = ""
-
-
-Run = Callable[[Sequence[str]], Refusal | None]
-
-
-def _run(arguments: Sequence[str]) -> Refusal | None:
-    """Run ``ballast`` of this installation. ``None`` if it did what it was asked."""
-    try:
-        done = subprocess.run(  # noqa: S603
-            [sys.executable, "-P", "-m", "ballastd", *arguments],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=_STEP_TIMEOUT_S,
-            creationflags=_CREATE_NO_WINDOW if hostos.is_windows() else 0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return Refusal()
-    if done.returncode == 0:
-        return None
-    found = _REFUSAL.fullmatch((done.stderr.strip().splitlines() or [""])[-1])
-    return Refusal() if found is None else Refusal(found[1], found[2])
+_ELSEWHERE = "Its service is there, but not ballastd.toml, so the tray leaves it alone"
 
 
 def _answers(watched: Session | None) -> bool:
@@ -122,9 +83,18 @@ class NewComputer:
         if service_is_there():
             raise ActionFailed(_NEW_SERVICE)
         install = ("service", "install", "--create-tokens", "--config", config)
-        if self.run(install) is not None:
-            raise ActionFailed(_NO_SERVICE)
+        if (refusal := self.run(install)) is not None:
+            why = token_file(self.config.parent / ENV_FILENAME).problem
+            if why is None:
+                why = _BAD_ENV_FILE if refusal.code == "env_file_invalid" else _SEE_LOG
+            raise ActionFailed(_NO_SERVICE.format(why))
         return "ballastd is set up and starting. Open the dashboard from this menu"
+
+    def install(self) -> str:
+        raise ActionFailed(_NOT_NEW)
+
+    def protect(self) -> str:
+        raise ActionFailed(_NOT_NEW)
 
     def answer(self, action: AnswerLink) -> str:
         raise ActionFailed(f"{action.label} cannot be answered before ballastd is set up")
@@ -143,6 +113,12 @@ class Blocked:
         return Local(running=False, startable=False, problem=self.problem)
 
     def start(self) -> str:
+        raise ActionFailed(self.problem)
+
+    def install(self) -> str:
+        raise ActionFailed(self.problem)
+
+    def protect(self) -> str:
         raise ActionFailed(self.problem)
 
     def answer(self, action: AnswerLink) -> str:

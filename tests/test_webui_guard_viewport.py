@@ -330,6 +330,7 @@ def open_page(
     page.on("pageerror", lambda error: errors.append(f"pageerror: {error}"))
     page.on("console", console)
     page.goto(f"{daemon.url}/ui")
+    page.locator("#login-summary").click()
     page.locator("#token").fill(token)
     page.locator("#login-form button").click()
     page.locator("#main").wait_for()

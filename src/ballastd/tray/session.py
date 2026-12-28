@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -14,11 +14,21 @@ from ballastd.clientconf import Connection, resolve_connection
 from ballastd.tray.model import Offline, Profile, Readiness, Snapshot, Status
 from ballastd.tray.view import Destructive, Drain, Evict, Stop
 
-__all__ = ["ActionFailed", "Session", "SignIn", "connect", "dashboard_url", "session_for"]
+__all__ = [
+    "ActionFailed",
+    "Phone",
+    "Phones",
+    "Session",
+    "SignIn",
+    "connect",
+    "dashboard_url",
+    "session_for",
+]
 
 READ_TIMEOUT_S = 10.0
 _DENIED = frozenset({401, 403})
 _GONE = 404
+_NO_PHONES = frozenset({401, 403, 404, 405})
 _UNCLEAR = 500
 _NOT_UNDERSTOOD = 422
 _TOO_OLD = "Nothing was drained: ballastd is older than this tray. Update it first"
@@ -68,6 +78,37 @@ class SignIn:
 
     def refuse(self) -> None:
         self.client.call("DELETE", f"/sign-in/{self.key}")
+
+
+class _Waiting(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    id: str = Field(pattern="^[A-Za-z0-9_-]{16,64}$")
+    number: str = Field(pattern="^[0-9]{6}$")
+    access: Literal["read", "control"]
+
+
+class _Pairing(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    waiting: list[_Waiting]
+    pending: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Phone:
+    """A phone that shows ``number`` and waits for the user to agree."""
+
+    sign_in: SignIn
+    number: str
+    access: Literal["read", "control"]
+
+
+@dataclass(frozen=True, slots=True)
+class Phones:
+    waiting: tuple[Phone, ...] = ()
+    pending: bool = False
+    """A code is out, so one may turn up any moment."""
 
 
 class ActionFailed(Exception):
@@ -132,6 +173,29 @@ class Session:
         except (ApiError, DaemonUnreachable, ValidationError):
             return None
         return SignIn(client, begun.id)
+
+    def phones(self) -> Phones:
+        """Nothing without a token, or from a daemon that pairs no phones.
+
+        :class:`~ballastd.client.DaemonUnreachable` or
+        :class:`~ballastd.client.ApiError` if it could not be asked just now.
+        """
+        if not any(connection.token for connection in self.connections):
+            return Phones()
+        client = self.actor if self.connections[1].token is not None else self.reader
+        try:
+            reply = client.call("GET", "/phone-pairing", timeout=self.read_timeout)
+            found = _Pairing.model_validate(reply)
+        except ValidationError:
+            return Phones()
+        except ApiError as exc:
+            if exc.status in _NO_PHONES:
+                return Phones()
+            raise
+        return Phones(
+            tuple(Phone(SignIn(client, w.id), w.number, w.access) for w in found.waiting),
+            found.pending,
+        )
 
     def perform(self, action: Destructive) -> str:
         """Do what the user confirmed and say how it ended, or raise :class:`ActionFailed`."""

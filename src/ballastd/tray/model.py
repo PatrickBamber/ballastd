@@ -171,6 +171,12 @@ class Local:
     """Nothing is set up here yet, and the tray can do it."""
     problem: str | None = None
     """Why the tray can neither set up nor start it. For the menu, so never with a token."""
+    installable: bool = False
+    """There is a configuration but no service, and the tray can make one."""
+    protectable: bool = False
+    """Our service runs without tokens, and the tray can give it some."""
+    token_problem: str | None = None
+    """Why the tray may not change anything. For the menu, so never with a token."""
 
 
 @dataclass(frozen=True, slots=True)

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from ballastd.hostos import is_windows
 
-__all__ = ["own_addresses", "ranked"]
+__all__ = ["is_tailscale", "own_addresses", "ranked"]
 
 _ROUTES = Path("/proc/net/route")
 _IFF_UP = 0x1
@@ -25,6 +25,7 @@ _IFF_LOOPBACK = 0x8
 _RTF_UP = 0x1
 _SHARED = ipaddress.ip_network((0x64400000, 10))
 """Where Tailscale gives out addresses."""
+_SHARED_V6 = ipaddress.ip_network((0xFD7A115CA1E0 << 80, 48))
 _LOCAL_ONLY_RE = re.compile(r"(?:docker|br-|veth|virbr|vmnet|vnic|cni|flannel|podman|lxc|bridge)")
 """Networks of containers and virtual machines on this host."""
 
@@ -39,6 +40,11 @@ _Interface._fields_ = [
     ("flags", ctypes.c_uint),
     ("address", ctypes.c_void_p),
 ]
+
+
+def is_tailscale(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    return ip in _SHARED or ip in _SHARED_V6
 
 
 def _family(raw: bytes) -> int:

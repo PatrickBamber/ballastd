@@ -246,7 +246,14 @@ confirm. If they differ, or the page shows none, cancel and open it again from t
 Nothing secret goes into the address. The browser gets the same rights as the tray, for up to
 12 hours or until the daemon restarts. You have two minutes to confirm.
 
-You can also paste a token by hand. In a read-only page, use **Settings > Unlock full control**.
+You can also paste a token by hand, under **Advanced: use a token**. In a read-only page it is in **Settings**.
+
+### Pair your phone
+
+The daemon has to listen on an address that the phone reaches: see `host` under `[api]`. Tailscale is best, as the page
+itself is not encrypted. Then open **Settings** in the dashboard, choose **Pair phone** and scan the code. The phone shows a
+six-digit number, and the tray of the computer that runs ballastd asks for it. Confirm if both match. The code works
+once, for two minutes.
 
 ### From another machine, through a tunnel
 
@@ -400,8 +407,10 @@ ballast service start
 leaves workloads running and the next start takes them over. On Windows they end with the
 daemon.
 
-If the daemon is down, the tray offers **Start ballastd on this computer**. Without a service it
-says to run `ballast service install`.
+If the daemon is down, the tray offers **Start ballastd on this computer**. Without a service it asks first, and then
+installs one. If there is no token file, it makes a private one with random tokens. For a daemon that runs without
+tokens the menu has **Protect ballastd with a token**, which restarts it; on Windows this ends its workloads. A token file that
+is there is never replaced.
 
 More in the [reference](REFERENCE.md#running-as-a-service).
 
