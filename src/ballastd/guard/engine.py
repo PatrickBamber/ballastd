@@ -14,6 +14,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -158,6 +159,9 @@ class GuardEngine:
 
     settings: GuardSettings
     state: PressureState
+    _found: tuple[holds.Hold, ...] = ()
+    """What the run before left paused or lowered when its journal was read, until that is
+    this run's. That one may be about to do what it recorded, see :meth:`_released`."""
 
     def __init__(
         self,
@@ -268,6 +272,7 @@ class GuardEngine:
         if problem is not None:
             self._problem(problem)
         self._unrecovered = tuple(each for each in records if each.paused or each.lowered)
+        self._found = () if self._owns else self._unrecovered
         self._apart = {each.key: each for each in records if not each.paused and not each.lowered}
         self._earlier = earlier
         self._inherits = bool(self._unrecovered)
@@ -278,7 +283,7 @@ class GuardEngine:
         """Kept, and tried again at the next step, while they cannot be read or released."""
         if self._left_to_a_later_run(host) or not self._read_journal():
             return
-        if not self._unrecovered:
+        if not self._unrecovered and not self._released():
             self._inherits = False
             return
         try:
@@ -306,8 +311,48 @@ class GuardEngine:
         self._save()
         if self._superseded:
             self._give_way(host)
-        elif not self._unrecovered:
+        elif not self._unrecovered and not self._released():
             self._inherits = False
+
+    def _released(self) -> tuple[holds.Hold, ...]:
+        """What this run has undone of the records of the run before while the journal was not
+        its own yet. That one records a change before it makes it, so it may have made it only
+        after that. Until the takeover, nobody can tell."""
+        now = {each.key: each for each in self._unrecovered}
+        now |= {key: done.hold for key, done in self._holds.items()}
+        found: list[holds.Hold] = []
+        for each in self._found:
+            still = now.get(each.key, holds.Hold(each.key, each.boot_id))
+            paused = each.paused and not still.paused
+            lowered = each.lowered and not still.lowered
+            if paused or lowered:
+                found.append(replace(each, paused=paused, lowered=lowered))
+        return tuple(found)
+
+    def _release_again(self, host: GuardHost) -> bool:
+        """Undoes :meth:`_released` once more, under the lock of the takeover: the run before
+        can change nothing meanwhile, nor after it. Whether the takeover may go on: not if
+        something is paused after all and no watchdog of this run is there for it."""
+        try:
+            boot_id = host.table.boot_id()
+        except (ProbeError, OSError) as exc:
+            self._problem(f"the processes cannot be read: {exc}")
+            return False
+        skip = self._holds.keys() | self._apart.keys()
+        left, own, problems = holds.undo(self._released(), host, boot_id, skip)
+        for problem in problems:
+            self._problem(problem)
+        kept = {each.key: each for each in self._unrecovered}
+        for each in left:
+            other = kept.get(each.key, each)
+            kept[each.key] = replace(
+                each,
+                paused=each.paused or other.paused,
+                lowered=each.lowered or other.lowered,
+            )
+        self._unrecovered = tuple(kept.values())
+        self._apart.update(self._alone(own - self._holds.keys() - kept.keys(), boot_id))
+        return self._watched() or not any(each.paused for each in self._unrecovered)
 
     def _kept(self) -> holds.Owned:
         """For the changes of processes that follow: each is made while no other daemon can
@@ -336,7 +381,7 @@ class GuardEngine:
         with self._lock:
             self._history = policy.History()
             self._reasons = {}
-            self._unrecovered = ()
+            self._unrecovered = self._found = ()
             self._apart = {}
             self._inherits = self._owns = False
         if not self._holds:
@@ -377,6 +422,7 @@ class GuardEngine:
         if self._owns:
             return
         self._owns = True
+        self._found = ()
         self._earlier = ""
         self._watchdog.beat()
 
@@ -392,14 +438,17 @@ class GuardEngine:
         self._take_over()
 
     def _take_over(self) -> bool:
-        """Whether the journal is this run's now. Its records stay as they are."""
+        """Whether the journal is this run's now. Its records stay as they are, but what was
+        released of them is released once more first, see :meth:`_release_again`."""
         if self._owns:
             return not self._superseded
         paused = any(each.paused for each in self._unrecovered)
         if self._unread or self._superseded or (paused and not self._watched()):
             return False
+        host = self.host
+        last = partial(self._release_again, host) if host and self._released() else None
         try:
-            self._journal.claim(self._earlier)
+            claimed = self._journal.claim(self._earlier, last)
         except holds.TakenOver:
             self._superseded = True
             return False
@@ -409,8 +458,11 @@ class GuardEngine:
         except OSError as exc:
             self._problem(f"the guard's journal cannot be taken over: {exc.strerror or exc}")
             return False
-        self._own()
-        return True
+        if claimed:
+            self._own()
+            if not self._lowered():
+                self._apart = {}
+        return claimed
 
     def step(self) -> Relief | None:
         """One look and what follows from it. What it asks of declared workloads."""
@@ -859,7 +911,10 @@ class GuardEngine:
         """Pauses or lowers the members that are not yet; how many of the tree are now.
 
         A record of an earlier run that could not be undone yet is taken over, so that what
-        it says of the priority before stays the only truth."""
+        it says of the priority before stays the only truth. One that was undone may be
+        in effect again until the journal is this run's, so nothing is read before that."""
+        if self._released() and not self._take_over():
+            return 0
         try:
             boot_id = host.table.boot_id()
         except (ProbeError, OSError) as exc:
@@ -999,8 +1054,9 @@ class GuardEngine:
         )
 
     def _lowered(self) -> dict[ProcessKey, holds.Hold]:
-        """All that is lowered now, also by an earlier run."""
-        found = {each.key: each for each in self._unrecovered if each.lowered}
+        """All that is lowered now or may be, also by an earlier run."""
+        found = {each.key: each for each in self._released() if each.lowered}
+        found |= {each.key: each for each in self._unrecovered if each.lowered}
         found |= {key: done.hold for key, done in self._holds.items() if done.hold.lowered}
         return found
 
@@ -1296,7 +1352,7 @@ class GuardEngine:
 
         Taking over ends what the watchdog of an earlier run may release. So that one keeps
         the journal while something is paused and no watchdog of this run is there for it."""
-        if self._unread or self._superseded:
+        if self._unread or self._superseded or (self._released() and not self._take_over()):
             return False
         held = (done.hold for done in self._holds.values())
         records = [*self._unrecovered, *self._apart.values(), *held]

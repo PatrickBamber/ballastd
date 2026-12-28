@@ -1796,7 +1796,8 @@ def test_no_daemon_can_take_over_while_a_process_is_changed(
         run(engine, host, 10)
     else:
         engine.close()
-    assert tried == ["pause" if change == "pause" else "resume"] * 3
+    times = 6 if change == "inherited" else 3
+    assert tried == ["pause" if change == "pause" else "resume"] * times
 
 
 def test_a_daemon_that_is_overtaken_between_two_pauses_stops_and_releases_the_first(
@@ -1966,6 +1967,151 @@ def test_a_real_process_paused_after_the_journal_was_read_runs_again(left: _Stop
     assert left.first.load() == (tuple(left.records), None)
     watchdog.watch(left.path, left.host(), io.BytesIO(b""), left.first.owner)
     assert left.waits_for(stopped=False)
+
+
+def _before_the_takeover(patch: pytest.MonkeyPatch, act: Callable[[], None]) -> None:
+    """Has ``act`` done right before the journal is asked for the first time to change hands."""
+    original = holds.Journal._locked
+    done: list[bool] = []
+
+    @contextmanager
+    def locked(journal: holds.Journal, flags: int, wait_s: float) -> Iterator[int]:
+        if flags & os.O_CREAT and not done:
+            done.append(True)
+            act()
+        with original(journal, flags, wait_s) as fd:
+            yield fd
+
+    patch.setattr(holds.Journal, "_locked", locked)
+
+
+def test_a_real_process_paused_after_its_record_was_released_runs_again(
+    left: _Stopped, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run before has saved the record, and pauses only once the next one released it."""
+    control = left.hosts[0].control
+    control.resume(left.key)
+    assert left.waits_for(stopped=False)
+    left.refuse(False)
+    paused: list[bool] = []
+
+    def pause() -> None:
+        with left.first.kept("", 1.0):
+            control.pause(left.key)
+        paused.append(left.waits_for(stopped=True))
+
+    _before_the_takeover(monkeypatch, pause)
+    left.engine.recover()
+    assert paused == [True]
+    assert left.first.named() == left.engine._journal.owner
+    assert left.waits_for(stopped=False)
+    assert left.first.load() == ((), None)
+
+
+def _changed_after_the_release(
+    patch: pytest.MonkeyPatch, path: Path, **more: Any
+) -> tuple[SyntheticGuardHost, ProcessKey, holds.Journal]:
+    """A run that changes what it has recorded only once the next one has undone that."""
+    host = pressed(outlives_daemon=True)
+    key = host.spawn("pytest")
+    earlier = holds.Journal(path / holds.FILE_NAME)
+    hold = holds.Hold(key, host.boot_id(), **more)
+    earlier.save([hold])
+
+    def change() -> None:
+        with earlier.kept("", 1.0):
+            if hold.paused:
+                host.pause(key)
+            if hold.lowered:
+                host.lower(key, nice=True)
+
+    _before_the_takeover(patch, change)
+    return host, key, earlier
+
+
+def test_a_process_lowered_after_its_record_was_released_gets_its_priority_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    previous = {"background": 0, "nice": 0}
+    host, key, earlier = _changed_after_the_release(
+        monkeypatch, tmp_path, lowered=True, previous=previous
+    )
+    engine = engine_for(host, tmp_path, watchdog=Dog())
+    engine.recover()
+    assert "lower" in [each.action for each in host.calls]
+    assert (host.background(key), host.niceness(key)) == (0, 0)
+    assert earlier.load() == ((), None)
+    engine.close()
+
+
+@pytest.mark.parametrize("ending", ["lost", "step"])
+def test_a_late_pause_that_cannot_be_ended_stays_with_the_run_before_until_it_is_watched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    host, key, earlier = _changed_after_the_release(monkeypatch, tmp_path, paused=True)
+    pause = host.pause
+
+    def for_good(each: ProcessKey) -> None:
+        pause(each)
+        host.refused.add(("resume", each.pid))
+
+    monkeypatch.setattr(host, "pause", for_good)
+    dog = Dog()
+    listed = _bytes(tmp_path)
+    engine = engine_for(host, tmp_path, watchdog=dog)
+    engine.recover()
+    assert host.paused() == {key}
+    assert _owner(tmp_path) == earlier.owner
+    assert _bytes(tmp_path) == listed
+    if ending == "lost":
+        _daemon_lost(host, earlier, earlier.owner)
+        assert not host.paused()
+        return
+    run(engine, host, 2)
+    assert dog.alive()
+    assert _owner(tmp_path) == engine._journal.owner
+    assert [each.key for each in earlier.load()[0]] == [key]
+    host.refused.clear()
+    run(engine, host, 2)
+    assert not host.paused()
+    assert earlier.load() == ((), None)
+    engine.close()
+
+
+def test_what_was_released_before_a_takeover_that_failed_is_released_again_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = pressed(outlives_daemon=True)
+    key = host.spawn("pytest")
+    earlier = holds.Journal(tmp_path / holds.FILE_NAME)
+    earlier.save([holds.Hold(key, host.boot_id(), paused=True)])
+    engine = engine_for(host, tmp_path, watchdog=Dog())
+    with monkeypatch.context() as patch:
+        _full(patch, lock_too=True)
+        engine.recover()
+    assert _owner(tmp_path) == earlier.owner
+    host.pause(key)
+    run(engine, host, 2)
+    assert not host.paused()
+    assert _owner(tmp_path) == engine._journal.owner
+    assert earlier.load() == ((), None)
+    engine.close()
+
+
+def test_a_late_pause_of_a_later_daemon_is_not_ended_by_the_takeover(
+    left: _Stopped, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It took the journal over from the same run, so this one may not release once more."""
+    left.refuse(False)
+    later: list[holds.Journal] = []
+    _before_the_takeover(monkeypatch, lambda: later.append(left.later_daemon()))
+    left.engine.recover()
+    assert len(later) == 1
+    assert left.stopped()
+    left.engine.close()
+    assert left.stopped()
+    assert left.first.named() == later[0].owner
+    assert left.first.load() == (tuple(left.records), None)
 
 
 @pytest.mark.parametrize("lowered", [False, True])

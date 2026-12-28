@@ -52,6 +52,11 @@ The run before may still be alive and pause more after the new one has read the 
 takeover also proves, under the lock, that the file is still the one that was read: the same inode,
 time and content. If not, nothing is replaced, the journal stays with the run before and its
 watchdog, and the new run reads it again. It still takes over from that run only.
+The run before may also have saved a record and pause the process only after the new one has
+released it. The file is then still the one that was read. So the new run releases those records
+once more as part of the takeover, under the same lock and before its token is written: the run
+before can pause nothing meanwhile, nor after it. If one cannot be released then and no watchdog
+of the new run is ready, the journal stays with the run before.
 Ending a process is recorded nowhere, so the journal is taken over before the first one is ended,
 and each one is ended under the lock.
 

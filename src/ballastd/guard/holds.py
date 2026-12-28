@@ -257,7 +257,7 @@ class Journal:
         Raises :class:`OSError` if that cannot be told."""
         return self._is_free((self.named() or "").encode(), earlier)
 
-    def claim(self, earlier: str | None = None) -> None:
+    def claim(self, earlier: str | None = None, last: Callable[[], bool] | None = None) -> bool:
         """Makes the journal this run's and leaves its records as they are, so that it needs
         no room on the disk for a new file. Raises :class:`OSError` if it cannot.
 
@@ -265,21 +265,27 @@ class Journal:
         :class:`TakenOver` if another was faster, and :class:`Changed` if that run has saved
         since :meth:`load`: until then it may pause more, and nobody else would know of it.
         Without, it is taken over from any run, but only once: if another has it after it was
-        this run's, that is final."""
-        with self._locked(os.O_CREAT, _LOCK_WAIT_S) as lock:
-            self._claim(lock, earlier)
+        this run's, that is final.
 
-    def _claim(self, fd: int, earlier: str | None) -> None:
+        ``last`` is called right before the owner changes, under the lock and with all of that
+        proven: no run can change a process between it and the takeover. If it gives back
+        ``False``, the journal stays as it is. Whether it is this run's now."""
+        with self._locked(os.O_CREAT, _LOCK_WAIT_S) as lock:
+            return self._claim(lock, earlier, last)
+
+    def _claim(self, fd: int, earlier: str | None, last: Callable[[], bool] | None = None) -> bool:
         """Names this run as the owner. If that cannot be written, the one before stays it."""
         name = self.owner.encode()
         before = _owner(fd)
         if before == name:
             self._was_own = True
-            return
+            return True
         if (self._was_own or earlier is not None) and not self._is_free(before, earlier):
             raise TakenOver
         if self._loaded and earlier is not None and self._raw() != self._seen:
             raise Changed
+        if last is not None and not last():
+            return False
         try:
             _write_owner(fd, name)
         except OSError:
@@ -287,6 +293,7 @@ class Journal:
                 _write_owner(fd, before)
             raise
         self._was_own = True
+        return True
 
     def read(self) -> tuple[Hold, ...] | None:
         """The records, or ``None`` if there is no file. Changes nothing.

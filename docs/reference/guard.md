@@ -217,7 +217,8 @@ macOS and Windows are tested in CI only, not on real hardware.
   list, as nobody else knows of that.
 - **A guard that starts while another one still runs** takes the file over only as it has read
   it. If the other one has saved since, it reads the file again at the next step and first
-  releases what is new in it. It ends no process before the file is its own.
+  releases what is new in it. Right before the file becomes its own, it releases once more what
+  it lists, as the other one may have paused that only now. It ends no process before that.
 - **While it cannot be told whose file it is, that counts as a file that cannot be read.** What
   an earlier run left paused waits until `guard-held.lock` can be read again. In a directory
   that is read-only, it is still resumed at the start.
