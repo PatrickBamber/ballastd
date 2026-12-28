@@ -256,7 +256,7 @@ export function pairing({ begin, open, notify, changed, links: current }) {
           h(
             "p",
             { class: "soft" },
-            "Needs a token here first: run ballast service install --create-tokens.",
+            "Needs a token here first: choose Protect ballastd with a token… in the tray menu.",
           ),
         detail,
       ),
@@ -505,9 +505,8 @@ export function pairing({ begin, open, notify, changed, links: current }) {
       h(
         "p",
         null,
-        "This ballastd has no token, so any program on this computer could let others in. Run this here once. It makes two tokens, keeps them in a private file and restarts ballastd:",
+        "This ballastd has no token, so any program on this computer could let others in. On this computer, choose Protect ballastd with a token… in the tray menu. It makes the tokens and restarts ballastd after you confirm.",
       ),
-      h("pre", null, "ballast service install --create-tokens"),
       h(
         "p",
         { class: "soft" },

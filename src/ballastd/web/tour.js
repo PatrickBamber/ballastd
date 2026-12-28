@@ -2,7 +2,6 @@ import { icon } from "./charts.js";
 import { h, svg } from "./dom.js";
 
 const SEEN_KEY = "ballastd.introduced";
-const TOKEN_FILE = "~/.config/ballastd/ballastd.env";
 
 const $ = (id) => document.getElementById(id);
 
@@ -204,18 +203,14 @@ const STEPS = [
     body: ({ open }) => [
       open
         ? text(
-            "No token is set: programs on this computer can use ballastd, other computers cannot. ",
-            h("code", null, "ballast service install --create-tokens"),
-            " makes one, kept in ",
-            h("code", null, TOKEN_FILE),
-            ".",
+            "No token is set: programs on this computer can use ballastd, other computers cannot. Choose ",
+            strong("Protect ballastd with a token…"),
+            " in the tray menu to add one.",
           )
         : text(
-            "Choose ",
+            "Click the tray icon, choose ",
             strong("Open dashboard"),
-            " in the tray, and there is no token to copy. Each computer has its own, in ",
-            h("code", null, TOKEN_FILE),
-            ".",
+            " and confirm the 6-digit number. There is no token to copy.",
           ),
       h("p", { class: "soft" }, "You find this introduction again under Settings."),
     ],

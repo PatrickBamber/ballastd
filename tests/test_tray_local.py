@@ -146,7 +146,7 @@ def test_without_a_token_a_request_can_only_be_refused() -> None:
     (entry,) = [e for e in menu(found) if "asks to link" in e.text]
     answers = [a for a in actions(entry.children) if isinstance(a, AnswerLink)]
     assert [a.access for a in answers] == [None]
-    assert any("--create-tokens" in e.text for e in entry.children)
+    assert any("has to run with a token" in e.text for e in entry.children)
 
 
 @pytest.mark.parametrize("links", [None, {"enabled": "yes"}, {"dashboards": 1}])
@@ -211,7 +211,7 @@ def test_a_start_that_fails_quotes_nothing(
     with pytest.raises(ActionFailed) as failed:
         local_daemon(NOWHERE).start()
     assert MUTATE not in str(failed.value)
-    assert "service status" in str(failed.value)
+    assert "system log" in str(failed.value)
 
 
 def test_nothing_is_started_if_nothing_is_installed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -263,7 +263,7 @@ def test_the_menu_of_a_stopped_daemon_offers_to_start_it() -> None:
     assert StartLocal() not in actions(menu(DOWN, busy=True))
     absent = menu(Local(running=False, startable=False))
     assert StartLocal() not in actions(absent)
-    assert any("service install" in e.text for e in absent)
+    assert any("not running" in e.text for e in absent)
     assert StartLocal() not in actions(menu(Local(running=True, startable=False)))
 
 

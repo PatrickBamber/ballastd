@@ -71,6 +71,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `api/environments.py`, `api/placement.py`, `web/environments.js` | `/environments`: this and the linked machines, one hop; `POST /placement`: compares dry runs, starts nothing; the tabs, the overview and the choice |
 | `api/machines.py` | `/links`: pairing, approval and revocation for the dashboard, over `links.py` |
 | `api/signin.py` | `/sign-in`: a browser gets a session from the tray. Why: `docs/decisions/0009-supervision-and-sign-in.md` |
+| `api/phone.py`, `web/phone.js`, `web/qr.js` | `/phone-pairing`: a signed-in dashboard shows a QR code, the tray confirms the number of the phone; where a phone reaches this daemon; the QR encoder. Why: `docs/decisions/0023-phone-pairing.md` |
 | `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
 | `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
 | `usage.py`, `idlepolicy.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure); which idle ones are offered (pure, replaceable `OptimisePolicy`); and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
@@ -89,7 +90,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `probes/libnvml.py` | ctypes binding of `libnvidia-ml.so.1` and, on Windows, `nvml.dll`, loaded once and kept; without it `probes/nvml.py` asks `nvidia-smi` |
 | `failedoutput.py` | What a container printed before a failed start: `<state_dir>/failed-starts/<profile>.log`, private, never in a log or an answer |
 | `buildinfo.py` | Commit of an installation from git (PEP 610), for `GET /about` |
-| `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `local` this computer's own daemon, `app` control, `desktop` pystray + dialogs, `autostart` login entry, `shortcut` entry in the menu of programs, `setup` first run without a configuration, `single` one tray per daemon, `alert` a reason without a terminal. Stack: `docs/decisions/0001-tray-stack.md` |
+| `tray/` | `ballast tray`, optional extra: `model`/`view` pure, `session` HTTP, `local` this computer's own daemon, `tokens` whether its token file can be used, `command` runs `ballast`, `app` control, `desktop` pystray + dialogs, `autostart` login entry, `shortcut` entry in the menu of programs, `setup` first run without a configuration, `single` one tray per daemon, `alert` a reason without a terminal. Stack: `docs/decisions/0001-tray-stack.md` |
 | `demo.py`, `demo.toml`, `demo_machines.toml` | `ballast demo`: `fake` driver with made-up measurements (`DemoHost`), linked to two more daemons in the same process if the extra `links` is there; loopback, temporary state directory, no tokens or configuration; shows no path, user or host name |
 | `mcp/` | JSON-RPC 2.0 MCP server (stdio + streamable HTTP) |
 | `cli.py`, `client.py` | `ballast` CLI and blocking HTTP/UDS client |
@@ -274,7 +275,14 @@ All must pass with zero warnings before committing. Verification runbook:
   comes only after a client with a configured token approved that very number, with no more scopes than that token. A session
   is no configured token: it cannot begin, look at or approve a sign-in (`AuthConfig.configured_scopes`), and neither can a
   token with fewer scopes than the sign-in. IDs, numbers and session tokens are never logged; sessions are kept as hashes, in
-  memory. The two open routes read at most 1 KiB and are still subject to `BrowserGate`.
+  memory. The two open routes read at most 1 KiB, are still subject to `BrowserGate`, and refuse an address (of the peer, never
+  of a header) for a minute after 30 failures.
+- A code for a phone (`api/phone.py`) holds an address and an ID of 2 minutes, never a secret. A session may make one, for no more
+  scopes than its own, but only a configured token sees its number (`GET /phone-pairing`) or approves it. Its address comes from what
+  the daemon is bound to and `own_addresses`, never from `Host`; on loopback there is no code, and nothing opens a port. Who made a
+  code is told how far it is, never the number. Codes have places of their own, so that a session never uses up those of the tray.
+- The tray makes a token file only on a click (**Start**, **Set up**, **Protect**), through `service install --create-tokens`, never
+  while it polls. One that is there is never replaced, whatever is wrong with it, and none is made for a daemon that runs with another token.
 - `POST /placement` compares dry runs and never acquires; a start needs the user's choice and confirmation and goes to
   that daemon with `approved_victims` and `placement_group`. A lost answer is unknown, never a reason to try again or elsewhere.
 - The tray is a client only: existing endpoints, tokens from `resolve_connection`, no listener. Only
@@ -449,7 +457,7 @@ All must pass with zero warnings before committing. Verification runbook:
 `GET /host/live` · `GET /flight-recorder` · `GET /environments` · `GET /fleet/suggestions` · `GET /fleet/queue` · `GET|POST|DELETE /environments/{fingerprint}/{operation}` · `GET /links` · `POST|DELETE /links/invitation` ·
 `POST /links/targets` · `DELETE /links/targets/{fingerprint}` · `POST /links/dashboards/{fingerprint}/approve`, `/refuse` · `DELETE /links/dashboards/{fingerprint}` · `POST /links/targets/{fingerprint}/share-back` · `DELETE /links/machines/{fingerprint}` ·
 `POST /links/preferences` · `POST /links/introductions` · `POST /links/proposals/{id}/approve`, `/refuse` ·
-`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET|POST /ownership` · `GET|POST /optimise/settings` · `GET|POST /settings/advanced` · `POST /bench` · `POST /tune/plan` · `POST /tune/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp` · `POST /mcp/session` · `POST /mcp/reservations`.
+`POST /sign-in`, `/sign-in/end` · `POST /sign-in/claim`, `/sign-in/redeem` (open) · `GET|DELETE /sign-in/{id}` · `POST /sign-in/{id}/approve` · `GET|POST /phone-pairing` · `GET|DELETE /phone-pairing/{id}` · `POST /placement` · `POST /optimise/plan` · `POST /optimise/apply` · `POST /optimise/auto` · `GET|POST /ownership` · `GET|POST /optimise/settings` · `GET|POST /settings/advanced` · `POST /bench` · `POST /tune/plan` · `POST /tune/apply` · `POST /reservations/{id}/attribution` · `POST /reservations/{id}/renew` · `DELETE /reservations/{id}` · `POST /drain` · `POST /mcp` · `POST /mcp/session` · `POST /mcp/reservations`.
 Errors: `{"error": {"code", "message", "details"}}`.
 
 ## MCP tools

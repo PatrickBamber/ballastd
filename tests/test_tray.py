@@ -39,7 +39,7 @@ from ballastd.tray import app as app_module
 from ballastd.tray import desktop as desktop_module
 from ballastd.tray.app import TrayApp
 from ballastd.tray.model import Health, Offline, Pool, Readiness, Snapshot, Status, Workload
-from ballastd.tray.session import ActionFailed, Session, connect, dashboard_url
+from ballastd.tray.session import ActionFailed, Phones, Session, connect, dashboard_url
 from ballastd.tray.view import (
     SEPARATOR,
     Action,
@@ -830,6 +830,9 @@ class FakeSession(Session):
 
     def snapshot(self) -> Snapshot:
         return healthy(held())
+
+    def phones(self) -> Phones:
+        return Phones()
 
     def perform(self, action: Stop | Evict | Drain) -> str:
         self.performed.append(action)

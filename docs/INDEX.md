@@ -75,3 +75,4 @@ Documentation for **ballastd** and **bcoord** (`ballastd-coord`) is organised us
 | [0020](decisions/0020-harness-adapters.md) | No agent harness is assumed: adapters, polling as the fallback, and `bcoord mcp` |
 | [0021](decisions/0021-macos-pressure-guard-and-crash-log.md) | The admission guard of macOS, its limits, and the crash log |
 | [0022](decisions/0022-macos-kernel-figures-in-process.md) | Why the macOS guard reads the kernel in the daemon, fresh each time, and which call it must not use |
+| [0023](decisions/0023-phone-pairing.md) | Pairing a phone with a QR code, and tokens without a terminal |

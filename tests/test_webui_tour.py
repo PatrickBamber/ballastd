@@ -31,7 +31,7 @@ def test_a_new_browser_is_shown_around_once(tmp_path: Path) -> None:
     assert len(set(titles(result)[:5])) == 5
     told = " ".join(words(page, "tour-body") for page in pages[:5])
     for subject in ("starts something only if it fits", "workload", "reservation", "Optimise",
-                    "recommends where to start", "ballastd.env"):  # fmt: skip
+                    "recommends where to start", "Open dashboard"):  # fmt: skip
         assert subject in told
     for page in pages[:5]:
         (picture,) = [e for e in elements(page, "tour-body") if "data-scene" in e["attrs"]]
