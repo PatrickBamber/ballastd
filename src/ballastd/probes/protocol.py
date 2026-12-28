@@ -48,6 +48,7 @@ from ballastd.strict import ByteCount, FrozenMap, Identifier, SafeText, StrictMo
 from ballastd.topology import normalize_device
 
 __all__ = [
+    "BreachReporter",
     "CgroupProbe",
     "GpuMemory",
     "GpuMemoryProbe",
@@ -442,6 +443,15 @@ class ScopeState(StrEnum):
     @property
     def released(self) -> bool:
         return self in (ScopeState.RELEASED, ScopeState.REMOVED)
+
+
+@runtime_checkable
+class BreachReporter(Protocol):
+    """A probe whose scopes a process can escape from for good."""
+
+    def breached_scopes(self) -> frozenset[str]:
+        """The scopes this happened to since the daemon started. Never waits."""
+        ...
 
 
 @runtime_checkable

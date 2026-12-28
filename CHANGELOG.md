@@ -25,6 +25,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A drain that timed out could let a start through.** A request still being admitted or launched after `admission_timeout_s` could
+  become active once the drain had returned. The drain now fails and ends nothing, that request can only fail, and new work stays refused,
+  with `/ready` false, until it is over.
+- **Windows: a restart of ballastd released the memory of a workload that a process had escaped from.** The escape is now stored, and the
+  charge stays held until a restart of Windows is proven or you run `ballast state breaches DB --acknowledge WORKLOAD_ID` while ballastd is stopped.
+  The state database has schema version 9. It is updated at the first start; an older ballastd then no longer opens it.
+- **Windows: work was admitted while the commit limit could not be read,** although `commit_guard` was on. It is now refused with
+  `commit unobserved`.
+- **macOS: a process that left its process group (`setsid`) was neither measured nor stopped,** and its memory counted as released. It is
+  now tracked, also over a restart, stopped with the workload, and keeps the charge until it has ended. The macOS section of the reference has the limits.
+- A reservation for a process whose start time could not be read was credited as if it overlapped no workload. It now stays held in full.
 - **A reservation of `ballast mcp` over stdio ends with it,** also if the proxy is killed or its `reserve_memory` still waits. The
   daemon releases what this proxy reserved as soon as its connection closes. After stdin ends, calls under way get 10 seconds.
 - The reply to `reserve_memory` and `POST /reservations` has `waited` and `wait_ms`, which include the time of an eviction, and

@@ -71,7 +71,8 @@ Two details prevent double-counting and overbooking:
 
 On Windows, VRAM allocations also consume the OS commit limit (RAM + page files). When
 `[advanced] commit_guard` is enabled (the default), every gate and eviction plan adds a
-host-wide commit-space check across all pools with no release credit.
+host-wide commit-space check across all pools with no release credit. While that limit cannot
+be read, new charges are refused (`commit unobserved`) and no eviction is planned.
 
 ### Synchronous critical sections and durable state
 

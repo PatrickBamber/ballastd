@@ -65,9 +65,11 @@ every victim's release is verified.
 Commit limit (Windows only; ``None`` elsewhere): every allocation, VRAM too, is charged
 against RAM plus page files. Where a sweep reports it, all gates also need
 ``available - Σ debt - Σ hold >= floor + charge``, with debts and holds of every pool and
-no release credit (freed commit counts from the next sweep). This can only refuse more, so
-the invariants of the formal model still hold; the model itself leaves it out. It is not a
-pool: it has no id and no charges of its own.
+no release credit (freed commit counts from the next sweep). Where the guard is on, the host
+has such a limit and a sweep does not report it, every non-zero charge is refused as
+:data:`COMMIT_UNOBSERVED`, like a charge on a pool that was not observed. This can only refuse
+more, so the invariants of the formal model still hold; the model itself leaves it out. It is
+not a pool: it has no id and no charges of its own.
 
 ``headroom`` is never clamped: a negative value is a visible overcommit.
 This module has no I/O and no clock: every time value is passed in.
@@ -104,6 +106,7 @@ from ballastd.strict import MAX_BYTES, FrozenDict, freeze_mapping
 from ballastd.topology import DomainId, PoolId, Topology
 
 __all__ = [
+    "COMMIT_UNOBSERVED",
     "ChargeLedger",
     "CommitCheck",
     "CommitGuard",
@@ -119,6 +122,8 @@ __all__ = [
     "ReleaseCredit",
     "ReservationEntry",
 ]
+
+COMMIT_UNOBSERVED = "commit unobserved"
 
 _S = WorkloadState
 _GATED_SOURCES = frozenset({_S.PENDING, _S.EVICTING})
@@ -200,6 +205,9 @@ class CommitGuard:
 
     enforced: bool = True
     floor_bytes: int = 2**30
+    host_limited: bool = True
+    """This host has a commit limit, so a sweep without a reading refuses every new charge.
+    A ledger that once saw a reading takes the host to have one, whatever this says."""
 
     def __post_init__(self) -> None:
         _check_bytes("commit floor", self.floor_bytes)
@@ -253,7 +261,7 @@ class ProbeSweep:
     evidence: a reservation missing from it stays held in full, and one
     released meanwhile is ignored.
 
-    ``commit`` is ``None`` where the system has no commit limit.
+    ``commit`` is ``None`` where the system has no commit limit or it could not be read.
     """
 
     generation: int
@@ -408,7 +416,8 @@ class GateDecision:
     reasons: tuple[str, ...] = ()
     """Non-capacity blockers: switch locks, unverified victims, concurrent startups."""
     commit: CommitCheck | None = None
-    """``None``: the commit limit is not observed or not enforced."""
+    """``None``: the commit limit is not observed or not enforced. If it had to be observed,
+    ``reasons`` has :data:`COMMIT_UNOBSERVED`."""
 
     @property
     def allowed(self) -> bool:
@@ -433,7 +442,8 @@ class ChargeLedger:
         self._observed_at_ns = 0
         self._credits: tuple[ReleaseCredit, ...] = ()
         self._commit_reading: CommitReading | None = None
-        self._commit_guard = CommitGuard()
+        self._commit_seen = False
+        self._commit_guard = CommitGuard(host_limited=False)
 
     # -- read side ------------------------------------------------------------------
 
@@ -508,6 +518,16 @@ class ChargeLedger:
     def set_commit_guard(self, guard: CommitGuard) -> None:
         self._commit_guard = guard
 
+    def commit_unobserved(self, charge: int) -> bool:
+        """Must ``charge`` wait for a reading of the commit limit?"""
+        guard = self._commit_guard
+        return (
+            charge > 0
+            and guard.enforced
+            and self._commit_reading is None
+            and (guard.host_limited or self._commit_seen)
+        )
+
     def commit_headroom(self) -> CommitHeadroom | None:
         """``None`` if this system has no commit limit, or none was observed."""
         reading = self._commit_reading
@@ -578,6 +598,8 @@ class ChargeLedger:
             pending = sorted(v for v in prior.victims if v not in self._finished)
             if pending:
                 reasons.append(f"victims not verified released: {', '.join(pending)}")
+        if self.commit_unobserved(nbytes):
+            reasons.append(COMMIT_UNOBSERVED)
         ph = self.pool_headroom(pool_id)
         check = PoolCheck(pool_id, (), ph.floor + nbytes, ph.headroom)
         return GateDecision(
@@ -612,13 +634,16 @@ class ChargeLedger:
         pending = sorted(v for v in entry.victims if v not in self._finished)
         if pending:
             reasons.append(f"victims not verified released: {', '.join(pending)}")
+        charge = sum(entry.charges.values())
+        if self.commit_unobserved(charge):
+            reasons.append(COMMIT_UNOBSERVED)
         checks = self._checks(entry, include_charge=True)
         return GateDecision(
             workload_id,
             GateKind.ADMISSION,
             checks,
             tuple(reasons),
-            self._commit_check(sum(entry.charges.values())),
+            self._commit_check(charge),
         )
 
     def startup_gate(self, workload_id: str) -> GateDecision:
@@ -633,6 +658,8 @@ class ChargeLedger:
             for pool_id in sorted(self.pools_of(workload_id))
             if (others := self.starting_in(pool_id))
         ]
+        if self.commit_unobserved(sum(entry.charges.values())):
+            reasons.append(COMMIT_UNOBSERVED)
         checks = self._checks(entry, include_charge=False)
         return GateDecision(
             workload_id, GateKind.STARTUP, checks, tuple(reasons), self._commit_check(0)
@@ -714,6 +741,8 @@ class ChargeLedger:
         decision = self.admission_gate(workload_id)
         if decision.allowed:
             raise InvalidTransition(f"{workload_id} can be admitted without eviction")
+        if self.commit_unobserved(sum(entry.charges.values())):
+            raise GateClosed(decision)
         self._claim_victims(workload_id, mine, targets)
         return self._replace(entry, state=_S.EVICTING, victims=targets)
 
@@ -854,6 +883,8 @@ class ChargeLedger:
         decision = self.reservation_gate(reservation_id, pool_id, nbytes)
         if decision.allowed:
             raise InvalidTransition(f"{reservation_id} can be reserved without eviction")
+        if self.commit_unobserved(nbytes):
+            raise GateClosed(decision)
         self._claim_victims(reservation_id, frozenset({pool_id}), targets)
         entry = ReservationEntry(reservation_id, pool_id, nbytes, active=False, victims=targets)
         self._reservations[reservation_id] = entry
@@ -922,6 +953,7 @@ class ChargeLedger:
         }
         self._credits = ()
         self._commit_reading = sweep.commit
+        self._commit_seen = self._commit_seen or sweep.commit is not None
 
     @property
     def observed_at_ns(self) -> int | None:
