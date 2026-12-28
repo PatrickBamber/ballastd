@@ -283,3 +283,113 @@
     forced-color-adjust: none;
   }
 }
+
+#phone {
+  width: min(30rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+}
+
+.phone-body {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.phone-body p {
+  margin: 0;
+}
+
+.phone-body .segmented,
+.phone-body .chips {
+  justify-self: center;
+}
+
+.phone-body button,
+#phone-close,
+#phone-open,
+.signing button,
+.token-way button,
+.token-way input {
+  min-height: var(--hit);
+}
+
+.qr-box {
+  justify-self: center;
+  width: min(18rem, 100%);
+}
+
+.qr {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: var(--round-m);
+  forced-color-adjust: none;
+}
+
+.qr-paper {
+  fill: var(--qr-paper);
+}
+
+.qr-ink {
+  fill: var(--qr-ink);
+}
+
+.signing-done {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-xl);
+  text-align: center;
+}
+
+.done-tick {
+  width: 4rem;
+  height: 4rem;
+  fill: none;
+  stroke: var(--good-ink);
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  animation: pop 0.5s ease;
+}
+
+.token-way summary {
+  display: list-item;
+  min-height: var(--hit);
+  padding: var(--space-3) 0;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.token-way[open] {
+  display: grid;
+  gap: var(--space-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .done-tick {
+    animation: none;
+  }
+}
+
+.phone-body .centre {
+  text-align: center;
+}
+
+.login h2[tabindex]:focus {
+  outline: none;
+}
+
+#signing-wait,
+#signing-tray {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.phone-body .ways li::before {
+  content: counter(step);
+}
+
+.phone-body .waiting-line {
+  justify-content: center;
+}

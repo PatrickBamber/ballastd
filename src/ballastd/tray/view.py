@@ -14,7 +14,9 @@ __all__ = [
     "Drain",
     "Entry",
     "Evict",
+    "InstallLocal",
     "OpenDashboard",
+    "ProtectLocal",
     "Quit",
     "SetUpLocal",
     "StartLocal",
@@ -22,6 +24,7 @@ __all__ = [
     "build_menu",
     "confirmation",
     "gib",
+    "phone_question",
     "sign_in_question",
 ]
 
@@ -73,6 +76,16 @@ class SetUpLocal:
 
 
 @dataclass(frozen=True, slots=True)
+class InstallLocal:
+    """Install the service for the configuration that is there, with a token file."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProtectLocal:
+    """Make a token file and restart the daemon of this computer with it."""
+
+
+@dataclass(frozen=True, slots=True)
 class AnswerLink:
     """Let a dashboard see or control this computer, or refuse it (``access`` is ``None``)."""
 
@@ -87,7 +100,7 @@ class Quit:
 
 
 Destructive = Stop | Evict | Drain
-Confirmed = Destructive | AnswerLink | SetUpLocal
+Confirmed = Destructive | AnswerLink | SetUpLocal | InstallLocal | ProtectLocal
 Action = Confirmed | OpenDashboard | StartLocal | Quit
 
 
@@ -196,10 +209,12 @@ def _readable(fingerprint: str) -> list[str]:
     return [" ".join(groups[i : i + 4]) for i in range(0, len(groups), 4)]
 
 
-_LOCKED = "To allow it, set a token: ballast service install --create-tokens"
+_PROTECT = "Protect ballastd with a token\u2026"
+_LOCKED = "To allow it, ballastd has to run with a token"
+_UNLOCK = f"To allow it, choose {_PROTECT} in this menu"
 
 
-def _request(request: LinkRequest) -> Entry:
+def _request(request: LinkRequest, locked: str) -> Entry:
     label = request.name or f"Dashboard {request.fingerprint[:8]}"
     answers = (
         ("Allow viewing\u2026", "read"),
@@ -212,7 +227,7 @@ def _request(request: LinkRequest) -> Entry:
             Entry("Key of the dashboard:"),
             *map(Entry, _readable(request.fingerprint)),
             SEPARATOR,
-            *(() if request.allowable else (Entry(_LOCKED),)),
+            *(() if request.allowable else (Entry(locked),)),
             *(
                 Entry(text, AnswerLink(request.fingerprint, label, access))  # type: ignore[arg-type]
                 for text, access in answers
@@ -224,8 +239,14 @@ def _request(request: LinkRequest) -> Entry:
 
 def _here(local: Local, *, busy: bool) -> list[Entry]:
     """What only this computer can settle, whichever daemon the tray shows."""
+    said = [] if local.token_problem is None else [Entry(local.token_problem)]
     if local.running:
-        return [] if busy or not local.requests else [*map(_request, local.requests), SEPARATOR]
+        if local.protectable and not busy:
+            said.append(Entry(_PROTECT, ProtectLocal()))
+        if not busy:
+            locked = _UNLOCK if local.protectable else _LOCKED
+            said += [_request(request, locked) for request in local.requests]
+        return [*said, SEPARATOR] if said else []
     if local.new:
         welcome = Entry("Welcome! ballastd is not set up on this computer yet")
         offer = () if busy else (Entry("Set up this computer\u2026", SetUpLocal()),)
@@ -233,10 +254,11 @@ def _here(local: Local, *, busy: bool) -> list[Entry]:
     entries = [Entry("\u25cb ballastd is not running on this computer")]
     if local.problem is not None:
         return [*entries, Entry(local.problem), SEPARATOR]
+    entries += said
     if local.startable and not busy:
         entries.append(Entry("Start ballastd on this computer", StartLocal()))
-    elif not local.startable:
-        entries.append(Entry("Set it up with: ballast service install"))
+    elif local.installable and not busy:
+        entries.append(Entry("Start ballastd on this computer\u2026", InstallLocal()))
     return [*entries, SEPARATOR]
 
 
@@ -291,7 +313,22 @@ def sign_in_question(number: str) -> Confirmation:
     )
 
 
-def confirmation(action: Confirmed) -> Confirmation:
+def phone_question(number: str, access: Literal["read", "control"], machine: str) -> Confirmation:
+    may = (
+        "see the figures and also start and stop workloads"
+        if access == "control"
+        else "see the figures, but change nothing"
+    )
+    return Confirmation(
+        "Sign this phone in?",
+        f"A phone asks to sign in to ballastd on {machine}. It has to show the number "
+        f"{number[:3]} {number[3:]}. Compare it with the phone. It could then {may}. "
+        "Choose Cancel if the number differs, or if you did not scan a code just now.",
+        "Sign in",
+    )
+
+
+def _set_up_question(action: SetUpLocal | InstallLocal | ProtectLocal) -> Confirmation:
     match action:
         case SetUpLocal():
             return Confirmation(
@@ -302,6 +339,29 @@ def confirmation(action: Confirmed) -> Confirmation:
                 "every login. It starts and stops no model.",
                 "Set up",
             )
+        case InstallLocal():
+            return Confirmation(
+                "Start ballastd on this computer?",
+                "ballastd starts now and at every login. A private token file is made in your "
+                "own folder, unless there is one. It starts and stops no model.",
+                "Start",
+            )
+        case ProtectLocal():
+            return Confirmation(
+                "Protect ballastd with a token?",
+                "This makes a private token file in your own folder, unless there is one, and "
+                "restarts ballastd. On "
+                "Windows this stops the models it runs. A token is needed to pair a phone or to "
+                "link machines. Programs that use ballastd without the token file have to be "
+                "given access.",
+                "Protect",
+            )
+
+
+def confirmation(action: Confirmed) -> Confirmation:
+    match action:
+        case SetUpLocal() | InstallLocal() | ProtectLocal():
+            return _set_up_question(action)
         case AnswerLink():
             may = (
                 "see its figures and also start, stop and drain workloads"

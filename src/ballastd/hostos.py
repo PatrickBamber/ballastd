@@ -39,6 +39,7 @@ __all__ = [
     "PACKAGED_PYTHON_PROBLEM",
     "SERVICE_PLATFORMS",
     "at_keyboard",
+    "create_private",
     "flock_exclusive",
     "flock_release",
     "geteuid",
@@ -281,6 +282,19 @@ def open_private(path: Path, flags: int, feature: str) -> int:
         os.close(fd)
         raise
     return fd
+
+
+def create_private(path: Path, feature: str) -> int:
+    """A new file for secrets, open for writing and private before anything is in it.
+
+    ``FileExistsError`` if there is something at ``path``.
+    """
+    if not is_windows():
+        return open_private(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, feature)
+    require_daemon_host(feature)
+    acl: Any = importlib.import_module("ballastd.win32_acl")
+    flags = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+    return int(_msvcrt(feature).open_osfhandle(acl.FileAccess().create(str(path)), flags))
 
 
 def windows_access_problem(target: int | Path, feature: str) -> str | None:

@@ -96,7 +96,7 @@ def controls(page: dict[str, Any]) -> list[dict[str, Any]]:
 def test_the_dashboard_script_never_names_the_token_file() -> None:
     script = files("ballastd").joinpath("web", "app.js").read_text("utf-8")
     assert "ballastd.env" not in script
-    assert '$("unlock-help").textContent = `${CONTROL_HELP} ' in script
+    assert '$("unlock-help").textContent = CONTROL_HELP;' in script
 
 
 def busy_daemon(access: str) -> dict[str, Any]:
@@ -822,7 +822,9 @@ def test_the_summary_leaves_out_what_is_not_measured(tmp_path: Path) -> None:
 
 HEALTH_SCRIPT = """
 const { pathToFileURL } = await import("node:url");
-const [script, name, given] = process.argv.slice(2);
+const { readFileSync } = await import("node:fs");
+const [script, name] = process.argv.slice(2);
+const given = readFileSync(0, "utf-8");
 const element = () => ({
   attributes: new Map(),
   children: [],
@@ -945,7 +947,7 @@ def test_header_and_verified_unlock(tmp_path: Path) -> None:
         assert page["drain"]["disabled"]
         assert not page["replaced"]
     for page in pages[1:4]:
-        assert "BALLASTD_MUTATE_TOKEN" in page["unlockError"]
+        assert "control token" in page["unlockError"]
     assert pages[-1]["access"] == "Full control"
     assert pages[-1]["replaced"]
     assert not pages[-1]["drain"]["disabled"]

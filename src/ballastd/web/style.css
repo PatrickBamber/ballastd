@@ -1,6 +1,8 @@
 :root {
   color-scheme: dark;
   --brand: #1fa7a0;
+  --qr-paper: #fff;
+  --qr-ink: #0b0e15;
   --brand-bright: #2dd4bf;
   --page: #0b0e15;
   --surface: #10151e;
