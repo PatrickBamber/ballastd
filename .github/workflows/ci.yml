@@ -118,6 +118,7 @@ jobs:
         run: uv sync --extra dev --extra tray --extra links
 
       - name: Tests of the Windows code, with those that need the real system
+        shell: bash
         run: >-
           uv run pytest -q tests/test_ctrl_break.py tests/test_commit_limit.py
           tests/test_advanced_settings.py tests/test_windows_gpu.py
@@ -128,6 +129,7 @@ jobs:
           tests/test_tray_shortcut.py tests/test_tray_first_run.py
           tests/test_tray_autostart.py tests/test_settings_parity.py
           tests/test_winloop.py tests/test_links_two_way.py
+          tests/test_guard_*.py
 
       - name: Desktop part and first run, installed as a person would
         if: success() || failure()
