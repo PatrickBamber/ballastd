@@ -7,6 +7,7 @@ run on every system. ``tests/test_macos_process.py`` has the same with real proc
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import os
@@ -306,6 +307,68 @@ def test_a_member_is_stored_even_if_the_record_of_escapees_is_not(
     assert not restart(tmp_path, host).is_drained(process)
 
 
+@pytest.mark.parametrize("full", [ESCAPEES, MEMBERS])
+@pytest.mark.parametrize("move", ["rejoins", "leaves"])
+def test_a_failed_write_never_loses_who_moves_between_the_records(
+    tmp_path: Path, host: Host, monkeypatch: pytest.MonkeyPatch, move: str, full: str
+) -> None:
+    """Whichever record cannot be written, each process is in one of them after every write."""
+    driver, process = launched(tmp_path, host)
+    before, after = (CHILD, LEADER) if move == "rejoins" else (LEADER, CHILD)
+    host.processes[CHILD].pgid = before
+    driver.probe.look(SCOPE)
+    host.processes[CHILD].pgid = after
+    replace, unlink = Path.replace, Path.unlink
+    stored: list[set[int]] = []
+
+    def note() -> None:
+        pids = set()
+        for name in {ESCAPEES, MEMBERS} & set(records(tmp_path)):
+            (rows,) = [
+                value
+                for value in json.loads((tmp_path / "launches" / name).read_text()).values()
+                if isinstance(value, list)
+            ]
+            pids |= {pid for pid, _ in rows}
+        stored.append(pids)
+
+    def limited(self: Path, target: Path) -> Path:
+        if target.name == full:
+            raise OSError("disk full")
+        done = replace(self, target)
+        note()
+        return done
+
+    def noted(self: Path, missing_ok: bool = False) -> None:
+        unlink(self, missing_ok=missing_ok)
+        note()
+
+    with monkeypatch.context() as broken:
+        broken.setattr(Path, "replace", limited)
+        broken.setattr(Path, "unlink", noted)
+        for _ in range(2):
+            with contextlib.suppress(ProbeError):
+                driver.probe.look(SCOPE)
+            note()
+    assert all(pids == {LEADER, CHILD} for pids in stored)
+    host.processes[CHILD].pgid = CHILD
+    host.end(LEADER)
+    assert not restart(tmp_path, host).is_drained(process)
+
+
+def test_an_escapee_that_rejoined_an_unproven_group_is_not_forgotten(
+    tmp_path: Path, host: Host
+) -> None:
+    driver, process = launched(tmp_path, host)
+    driver.probe.look(SCOPE)
+    host.processes[CHILD].pgid = LEADER
+    host.end(LEADER)
+    with pytest.raises(GroupUnproven):
+        restart(tmp_path, host).probe.look(SCOPE)
+    host.processes[CHILD].pgid = CHILD
+    assert not restart(tmp_path, host).is_drained(process)
+
+
 def test_a_member_that_left_belongs_to_the_workload_before_the_next_look(
     tmp_path: Path, host: Host
 ) -> None:
@@ -493,6 +556,31 @@ def test_a_damaged_record_is_unknown(tmp_path: Path, host: Host, damage: str, na
         restarted.is_drained(process)
     with pytest.raises(DriverError):
         restarted.reclaim_scope("job")
+
+
+@pytest.mark.parametrize("name", [ESCAPEES, MEMBERS])
+@pytest.mark.parametrize(
+    ("boot_id", "rows"),
+    [
+        ("", [[CHILD, START]]),
+        ("junk", [[CHILD, START]]),
+        (MAC_BOOT, [[CHILD, START]]),
+        (MAC_BOOT.lower(), []),
+        (OTHER_BOOT, []),
+    ],
+)
+def test_a_record_that_no_daemon_writes_is_unknown(
+    tmp_path: Path, host: Host, boot_id: str, rows: list[list[int]], name: str
+) -> None:
+    driver, process = launched(tmp_path, host)
+    host.end(LEADER)
+    record = {"boot_id": boot_id, name.rpartition(".")[2]: rows}
+    (tmp_path / "launches" / name).write_text(json.dumps(record))
+    with pytest.raises(DriverError):
+        driver.is_drained(process)
+    with pytest.raises(DriverError):
+        driver.finalize(process)
+    assert name in records(tmp_path)
 
 
 def test_the_record_of_another_boot_is_void_and_dropped(tmp_path: Path, host: Host) -> None:

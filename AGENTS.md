@@ -356,7 +356,7 @@ All must pass with zero warnings before committing. Verification runbook:
   target only and never one of a workload's group. Its figure is a sum of private pages
   (`probes/macos_private.py`), which are in one process at most; where they cannot be read, only the largest of those holds is credited, by RSS. A group is gone only if `killpg(pgid, 0)` says `ESRCH`, only
   zombies are left, its leader is a later process, or a member is in another session. Descendants outside the group are escapees: recorded as
-  PID and start time (`<pgid>-<start>.escapees`), signalled by PID after that was confirmed, and part of the scope until they have ended. Members of the last look stay candidates wherever they are now, also those that a failed look identified and over a restart (`<pgid>-<start>.members`, which never proves a group). `ps` failing
+  PID and start time (`<pgid>-<start>.escapees`), signalled by PID after that was confirmed, and part of the scope until they have ended. Members of the last look stay candidates wherever they are now, also those that a failed look identified and over a restart (`<pgid>-<start>.members`, which never proves a group). Who moves between the two records is stored in the new one first (`_remember`), and a record that no daemon writes (no boot id, no process) is unknown, never empty. `ps` failing
   or listing nothing for an existing group is an error, never "empty".
 - A macOS group is signalled only while proven to be the workload's: unreaped leader (`anchor`),
   leader start time, or a member seen earlier. Otherwise `GroupUnproven`: no signal, no usage,
