@@ -227,6 +227,9 @@ macOS and Windows are tested in CI only, not on real hardware.
   ledger, or one of their cgroups, process groups or Job Objects, cannot be read. It
   reports the problem and tries again at every step. If it lasts, what is paused or lowered is
   put back. A scope that is gone for sure counts as empty.
+- **What was once known as part of a declared workload stays untouchable while it lives**, also
+  if what started it has ended, or if a list of the processes misses it. It counts as ended
+  only if the system says so, or if its PID belongs to a later process.
 - **A process with thousands of threads of differing priority is not lowered**, as what is
   needed to put it back would not fit into the journal.
 - **`kill -INT` to the wrapper alone** is not passed on while the command shares the

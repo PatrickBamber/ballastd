@@ -753,10 +753,12 @@ class GuardEngine:
         pids: tuple[int, ...],
         launched: Mapping[ProcessKey, str],
     ) -> tuple[Tree, ...]:
-        """What was once untouchable stays so while it lives, also after its parent has gone."""
+        """What was once untouchable stays so while it lives, also after its parent has gone.
+
+        ``rows`` can miss some, so nobody loses that here, see :meth:`_forget_spared`."""
         untouchable = _untouchable(rows, self._daemon, pids)
         untouchable |= {row.key.pid for row in rows if row.key in self._spared}
-        self._spared = frozenset(row.key for row in rows if row.key.pid in untouchable)
+        self._spared |= {row.key for row in rows if row.key.pid in untouchable}
         return classify.group(
             rows,
             self.settings,
@@ -764,6 +766,11 @@ class GuardEngine:
             untouchable=untouchable,
             lineage=self._lineage,
         )
+
+    def _forget_spared(self, host: GuardHost, rows: Collection[ProcessRow]) -> None:
+        """Only who has ended for sure, or whose PID a later process has, may be touched again."""
+        missing = self._spared - {row.key for row in rows}
+        self._spared -= {key for key in missing if self._ended_for_sure(host, key)}
 
     def _expire(self, now: int) -> None:
         for ticket in self._book.expire(now, self.settings):
@@ -820,6 +827,7 @@ class GuardEngine:
     ) -> None:
         alive = {row.key for row in rows}
         gone = [key for key in self._holds if key not in alive and self._ended_for_sure(host, key)]
+        self._forget_spared(host, rows)
         launched = self._read_launches()
         self._fresh = self._listed = True
         with self._locked():
@@ -1322,6 +1330,7 @@ class GuardEngine:
             self._problem(f"the processes cannot be read: {exc}")
             return False
         self._listed = True
+        self._forget_spared(host, rows)
         launched = self._read_launches()
         with self._lock:
             self._rows = rows

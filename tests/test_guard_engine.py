@@ -670,6 +670,66 @@ def test_an_orphan_of_a_declared_workload_stays_untouchable(tmp_path: Path) -> N
     engine.close()
 
 
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_an_orphan_that_one_list_missed_stays_untouchable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unreadable: bool
+) -> None:
+    """Nobody ended: one list left it out, and it may not even be readable when asked for."""
+    host = pressed()
+    workload = host.spawn("python", memory=GIB)
+    middle = host.spawn("python", parent=workload, memory=GIB)
+    worker = host.spawn("pytest", parent=middle, memory=46 * GIB)
+    config = GuardSettings.model_validate({"unmanaged_action": "stop", "stop_after_s": 6.0})
+    engine = engine_for(host, tmp_path, config, workload_pids=lambda: (workload.pid,))
+    run(engine, host, 4)
+    read = host.read
+
+    def without(*, first: int | None = None) -> tuple[ProcessRow, ...]:
+        return tuple(row for row in read(first=first) if row.key != worker)
+
+    def refused(_: ProcessKey) -> bool:
+        raise ProbeError("not now")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host, "read", without)
+        if unreadable:
+            patch.setattr(host, "lives", refused)
+        run(engine, host, 2)
+    assert host.lives(worker)
+    host.exit(middle)
+    run(engine, host, 16)
+    assert not host.calls
+    assert host.alive(worker)
+    assert host.alive(workload)
+    engine.close()
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_one_that_was_untouchable_is_forgotten_once_it_has_ended(
+    tmp_path: Path, reused: bool
+) -> None:
+    host = pressed()
+    workload = host.spawn("python", memory=GIB)
+    worker = host.spawn("pytest", parent=workload, memory=GIB)
+    config = GuardSettings.model_validate({"unmanaged_action": "stop", "stop_after_s": 6.0})
+    engine = engine_for(host, tmp_path, config, workload_pids=lambda: (workload.pid,))
+    run(engine, host, 4)
+    assert worker in engine._spared
+    host.exit(worker)
+    host.advance(1)
+    if reused:
+        host._next_pid = worker.pid
+    later = host.spawn("pytest", memory=46 * GIB)
+    assert (later.pid == worker.pid) is reused
+    run(engine, host, 2)
+    assert worker not in engine._spared
+    assert later not in engine._spared
+    run(engine, host, 16)
+    assert not host.alive(later)
+    assert host.alive(workload)
+    engine.close()
+
+
 def test_every_entry_the_guard_writes_is_read_by_the_flight_recorder(tmp_path: Path) -> None:
     host = pressed()
     heavy(host, 24)
