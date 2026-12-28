@@ -1,14 +1,57 @@
-# ballastd
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+    <img alt="ballastd" src="docs/assets/banner-light.svg" width="100%">
+  </picture>
+</p>
 
-**Run local AI models without running out of memory.** ballastd is a small daemon that
-decides which model, speech service or other heavy program gets your computer's memory,
-and when. It works on one computer, and one dashboard can show all of yours.
+<p align="center">
+  <strong>Run local AI models without running out of memory.</strong><br>
+  ballastd is a small daemon that decides which model, speech service or other heavy program
+  gets your computer's memory, and when. It works on one computer, and one dashboard can show
+  all of yours.
+</p>
+
+> **Never stops or kills your other apps by default.** ballastd only stops workloads it manages
+> and commands you start through it, for example to make room or when a lease ends. Heavy
+> programs started without it are at most lowered in priority,
+> [unless you choose otherwise](https://github.com/PatrickBamber/ballastd/blob/main/docs/how-to/guard-heavy-work.md).
+
+<p align="center">
+  <a href="https://github.com/PatrickBamber/ballastd/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/PatrickBamber/ballastd/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/PatrickBamber/ballastd/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/PatrickBamber/ballastd"></a>
+  <a href="https://github.com/PatrickBamber/ballastd/blob/main/LICENSE"><img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-blue"></a>
+  <a href="https://github.com/PatrickBamber/ballastd/blob/main/pyproject.toml"><img alt="Python 3.11 or later" src="https://img.shields.io/badge/python-3.11%2B-blue"></a>
+</p>
 
 Version **0.6.4, alpha**. Apache-2.0. Interfaces may still change between minor versions.
+
+## Quick start
+
+You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/):
+
+```sh
+uv tool install "ballastd[links]"
+ballast demo
+```
+
+Then open `http://127.0.0.1:17433/ui`. These are three made-up machines: the demo starts no programs,
+measures nothing and needs no hardware, configuration or token. It does not touch a real
+daemon. Press Ctrl+C to end it.
 
 ![The ballastd dashboard: memory pools and running workloads](https://raw.githubusercontent.com/PatrickBamber/ballastd/main/docs/images/dashboard.png)
 
 *The dashboard, with made-up example data.*
+
+`pipx install "ballastd[links]"` works too. For the icon next to the clock, install `"ballastd[links,tray]"`.
+To install from the repository instead of PyPI:
+
+```sh
+uv tool install "ballastd[links] @ git+https://github.com/PatrickBamber/ballastd@v0.6.4"
+```
+
+To use it with your own programs, go to [Install on your machine](#install-on-your-machine).
 
 ## The problem
 
@@ -23,6 +66,25 @@ same or a lower priority first, and it counts that memory as free only after it 
 that it really is free.
 
 The daemon is `ballastd`, the command is `ballast`.
+
+## How it admits work
+
+```mermaid
+flowchart TD
+    ask["You or an agent asks for a workload"] --> measure["Measure free memory in each pool"]
+    measure --> fits{"Fits above the safety floor?"}
+    fits -->|Yes| lease["Reserve the memory and grant a lease"]
+    lease --> start["Start the workload"]
+    fits -->|No| plan{"Would stopping evictable workloads of equal or lower priority make room?"}
+    plan -->|Yes| stop["Stop them"]
+    stop --> check["Check that the memory is really free"]
+    check --> lease
+    plan -->|No| refuse["Refuse, or wait if asked to"]
+```
+
+If ballastd cannot verify that the memory is free, the request fails and the memory stays counted
+as used. [Architecture and scheduling](https://github.com/PatrickBamber/ballastd/blob/main/docs/explanation/architecture-and-scheduling.md)
+explains each step.
 
 ## Features
 
@@ -44,31 +106,6 @@ The daemon is `ballastd`, the command is `ballast`.
 
 ballastd does not run models itself. It starts your own programs (or Docker containers on
 Linux), watches them and stops them. It does not download models.
-
-## Try it first
-
-You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/):
-
-```sh
-uv tool install "ballastd[links]"
-ballast demo
-```
-
-`pipx install "ballastd[links]"` works too. For the icon next to the clock, install `"ballastd[links,tray]"`.
-To install from the repository instead of PyPI:
-
-```sh
-uv tool install "ballastd[links] @ git+https://github.com/PatrickBamber/ballastd@v0.6.4"
-```
-
-After `ballast demo`, open `http://127.0.0.1:17433/ui`. These are three made-up machines: the demo starts no programs,
-measures nothing and needs no hardware, configuration or token. It does not touch a real
-daemon. Press Ctrl+C to end it.
-
-![The introduction in the dashboard: a budget for your memory](https://raw.githubusercontent.com/PatrickBamber/ballastd/main/docs/images/introduction.png)
-
-A new browser starts with this short introduction. **Settings > Show the introduction** opens
-it again.
 
 ## Install on your machine
 
@@ -142,6 +179,11 @@ so compare each machine with its own baseline.
 Open `http://127.0.0.1:7433/ui`. It shows what is free in each pool, what runs, who holds
 it, and what each model server reports. You can start, stop, reserve, optimise and drain
 there. Anything that stops a workload asks first. The page loads nothing from other hosts.
+
+![The introduction in the dashboard: a budget for your memory](https://raw.githubusercontent.com/PatrickBamber/ballastd/main/docs/images/introduction.png)
+
+A new browser starts with this short introduction. **Settings > Show the introduction** opens
+it again.
 
 ![The dashboard on a phone](https://raw.githubusercontent.com/PatrickBamber/ballastd/main/docs/images/phone.png)
 
