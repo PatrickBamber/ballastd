@@ -1,0 +1,542 @@
+{
+  "about": "A made-up replay of an incident on a 16 GiB unified-memory Mac. No personal data.",
+  "total_mib": 16384,
+  "base_mib": 3072,
+  "swap_disk_free_mib": 23552,
+  "compress_from_mib": 12288,
+  "swap_from_mib": 15360,
+  "panic_footprint_mib": 21504,
+  "swap_at_panic_mib": 12288,
+  "least_available_mib": 14,
+  "end_s": 1200,
+  "model_unload_s": 315,
+  "processes": [
+    {
+      "pid": 100,
+      "parent": 1,
+      "name": "node",
+      "argv": ["node", "/srv/agent/server.js"],
+      "start_s": 0,
+      "memory_mib": [[0, 3174]]
+    },
+    {
+      "pid": 200,
+      "parent": 1,
+      "name": "limactl",
+      "argv": ["limactl", "hostagent", "default"],
+      "start_s": 0,
+      "memory_mib": [[0, 48]]
+    },
+    {
+      "pid": 201,
+      "parent": 200,
+      "name": "qemu-system-aarch64",
+      "argv": ["qemu-system-aarch64", "-m", "4096"],
+      "start_s": 0,
+      "memory_mib": [[0, 4150]]
+    },
+    {
+      "pid": 300,
+      "parent": 1,
+      "name": "ollama",
+      "argv": ["ollama", "serve"],
+      "start_s": 0,
+      "memory_mib": [[0, 80]]
+    },
+    {
+      "pid": 301,
+      "parent": 300,
+      "name": "llama-server",
+      "argv": ["llama-server", "--model", "/srv/models/8b.gguf"],
+      "start_s": 5,
+      "memory_mib": [[0, 100], [10, 6064]],
+      "unloads": true
+    }
+  ],
+  "runs": [
+    {
+      "name": "run1",
+      "start_s": 30,
+      "work_worker_s": 720,
+      "shell": {
+        "pid": 1000,
+        "parent": 100,
+        "name": "zsh",
+        "argv": ["zsh", "-c", "python -m pytest -n 8"],
+        "start_s": 30,
+        "memory_mib": [[0, 4]]
+      },
+      "controller": {
+        "pid": 1001,
+        "parent": 1000,
+        "name": "python",
+        "argv": ["python", "-m", "pytest", "-n", "8"],
+        "start_s": 30,
+        "memory_mib": [[0, 45]]
+      },
+      "workers": [
+        {
+          "pid": 1010,
+          "parent": 1001,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 30,
+          "memory_mib": [[0, 35], [30, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1011,
+          "parent": 1001,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 30,
+          "memory_mib": [[0, 35], [30, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1012,
+          "parent": 1001,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 30,
+          "memory_mib": [[0, 35], [30, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1013,
+          "parent": 1001,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 30,
+          "memory_mib": [[0, 35], [30, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1014,
+          "parent": 1001,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 30,
+          "memory_mib": [[0, 35], [30, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1015,
+          "parent": 1001,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 30,
+          "memory_mib": [[0, 35], [30, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1016,
+          "parent": 1001,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 30,
+          "memory_mib": [[0, 35], [30, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1017,
+          "parent": 1001,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 30,
+          "memory_mib": [[0, 35], [30, 125]],
+          "session": "own"
+        }
+      ]
+    },
+    {
+      "name": "run2",
+      "start_s": 34,
+      "work_worker_s": 720,
+      "shell": {
+        "pid": 1100,
+        "parent": 100,
+        "name": "zsh",
+        "argv": ["zsh", "-c", "python -m pytest -n 8"],
+        "start_s": 34,
+        "memory_mib": [[0, 4]]
+      },
+      "controller": {
+        "pid": 1101,
+        "parent": 1100,
+        "name": "python",
+        "argv": ["python", "-m", "pytest", "-n", "8"],
+        "start_s": 34,
+        "memory_mib": [[0, 45]]
+      },
+      "workers": [
+        {
+          "pid": 1110,
+          "parent": 1101,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 34,
+          "memory_mib": [[0, 35], [35, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1111,
+          "parent": 1101,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 34,
+          "memory_mib": [[0, 35], [35, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1112,
+          "parent": 1101,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 34,
+          "memory_mib": [[0, 35], [35, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1113,
+          "parent": 1101,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 34,
+          "memory_mib": [[0, 35], [35, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1114,
+          "parent": 1101,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 34,
+          "memory_mib": [[0, 35], [35, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1115,
+          "parent": 1101,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 34,
+          "memory_mib": [[0, 35], [35, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1116,
+          "parent": 1101,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 34,
+          "memory_mib": [[0, 35], [35, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1117,
+          "parent": 1101,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 34,
+          "memory_mib": [[0, 35], [35, 125]],
+          "session": "own"
+        }
+      ]
+    },
+    {
+      "name": "run3",
+      "start_s": 39,
+      "work_worker_s": 720,
+      "shell": {
+        "pid": 1200,
+        "parent": 100,
+        "name": "zsh",
+        "argv": ["zsh", "-c", "python -m pytest -n 8"],
+        "start_s": 39,
+        "memory_mib": [[0, 4]]
+      },
+      "controller": {
+        "pid": 1201,
+        "parent": 1200,
+        "name": "python",
+        "argv": ["python", "-m", "pytest", "-n", "8"],
+        "start_s": 39,
+        "memory_mib": [[0, 45]]
+      },
+      "workers": [
+        {
+          "pid": 1210,
+          "parent": 1201,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 39,
+          "memory_mib": [[0, 35], [25, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1211,
+          "parent": 1201,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 39,
+          "memory_mib": [[0, 35], [25, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1212,
+          "parent": 1201,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 39,
+          "memory_mib": [[0, 35], [25, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1213,
+          "parent": 1201,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 39,
+          "memory_mib": [[0, 35], [25, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1214,
+          "parent": 1201,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 39,
+          "memory_mib": [[0, 35], [25, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1215,
+          "parent": 1201,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 39,
+          "memory_mib": [[0, 35], [25, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1216,
+          "parent": 1201,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 39,
+          "memory_mib": [[0, 35], [25, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1217,
+          "parent": 1201,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 39,
+          "memory_mib": [[0, 35], [25, 125]],
+          "session": "own"
+        }
+      ]
+    },
+    {
+      "name": "run4",
+      "start_s": 43,
+      "work_worker_s": 720,
+      "shell": {
+        "pid": 1300,
+        "parent": 100,
+        "name": "zsh",
+        "argv": ["zsh", "-c", "python -m pytest -n 8"],
+        "start_s": 43,
+        "memory_mib": [[0, 4]]
+      },
+      "controller": {
+        "pid": 1301,
+        "parent": 1300,
+        "name": "python",
+        "argv": ["python", "-m", "pytest", "-n", "8"],
+        "start_s": 43,
+        "memory_mib": [[0, 45]]
+      },
+      "workers": [
+        {
+          "pid": 1310,
+          "parent": 1301,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 43,
+          "memory_mib": [[0, 35], [40, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1311,
+          "parent": 1302,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 43,
+          "memory_mib": [[0, 35], [40, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1312,
+          "parent": 1301,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 43,
+          "memory_mib": [[0, 35], [40, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1313,
+          "parent": 1301,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 43,
+          "memory_mib": [[0, 35], [40, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1314,
+          "parent": 1301,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 43,
+          "memory_mib": [[0, 35], [40, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1315,
+          "parent": 1301,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 43,
+          "memory_mib": [[0, 35], [40, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1316,
+          "parent": 1301,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 43,
+          "memory_mib": [[0, 35], [40, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1317,
+          "parent": 1301,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 43,
+          "memory_mib": [[0, 35], [40, 125]],
+          "session": "own"
+        }
+      ],
+      "launcher": {
+        "pid": 1302,
+        "parent": 1301,
+        "name": "sh",
+        "argv": ["sh", "-c", "exec worker"],
+        "start_s": 43,
+        "memory_mib": [[0, 2]],
+        "exits_s": 48
+      }
+    },
+    {
+      "name": "run5",
+      "start_s": 48,
+      "work_worker_s": 720,
+      "shell": {
+        "pid": 1400,
+        "parent": 100,
+        "name": "zsh",
+        "argv": ["zsh", "-c", "python -m pytest -n 8"],
+        "start_s": 48,
+        "memory_mib": [[0, 4]]
+      },
+      "controller": {
+        "pid": 1401,
+        "parent": 1400,
+        "name": "python",
+        "argv": ["python", "-m", "pytest", "-n", "8"],
+        "start_s": 48,
+        "memory_mib": [[0, 45]]
+      },
+      "workers": [
+        {
+          "pid": 1410,
+          "parent": 1401,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 48,
+          "memory_mib": [[0, 35], [20, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1411,
+          "parent": 1401,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 48,
+          "memory_mib": [[0, 35], [20, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1412,
+          "parent": 1401,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 48,
+          "memory_mib": [[0, 35], [20, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1413,
+          "parent": 1401,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 48,
+          "memory_mib": [[0, 35], [20, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1414,
+          "parent": 1401,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 48,
+          "memory_mib": [[0, 35], [20, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1415,
+          "parent": 1401,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 48,
+          "memory_mib": [[0, 35], [20, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1416,
+          "parent": 1401,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 48,
+          "memory_mib": [[0, 35], [20, 125]],
+          "session": "own"
+        },
+        {
+          "pid": 1417,
+          "parent": 1401,
+          "name": "python",
+          "argv": ["python", "-u", "-c", "import sys;exec(eval(sys.stdin.readline()))"],
+          "start_s": 48,
+          "memory_mib": [[0, 35], [20, 125]],
+          "session": "own"
+        }
+      ]
+    }
+  ]
+}

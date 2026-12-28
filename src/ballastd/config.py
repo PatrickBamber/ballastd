@@ -15,6 +15,7 @@ from ballastd.advancedsettings import AdvancedSettings
 from ballastd.api.auth import Origin
 from ballastd.autosettings import AutoSettings
 from ballastd.errors import ConfigError
+from ballastd.guard.settings import GuardSettings
 from ballastd.idlepolicy import PolicyName
 from ballastd.lease import CgroupPath
 from ballastd.ownership import OwnershipSettings
@@ -148,6 +149,7 @@ class DaemonConfig(StrictModel):
     auto_optimise: AutoSettings = Field(default_factory=AutoSettings)
     ownership: OwnershipSettings = Field(default_factory=OwnershipSettings)
     advanced: AdvancedSettings = Field(default_factory=AdvancedSettings)
+    guard: GuardSettings = Field(default_factory=GuardSettings)
     topology: Topology
     workloads: Annotated[tuple[WorkloadSpec, ...], BeforeValidator(require_sequence)] = ()
     policies: FrozenMap[Identifier, WorkloadPolicyConfig] = Field(default_factory=dict)

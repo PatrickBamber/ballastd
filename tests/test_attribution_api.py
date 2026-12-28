@@ -267,6 +267,10 @@ MUTATING = [
     ("POST", "/links/introductions", {"a": "a" * 64, "b": "b" * 64}),
     ("POST", f"/links/proposals/p-{'a' * 16}/approve", {}),
     ("POST", f"/links/proposals/p-{'a' * 16}/refuse", {}),
+    ("POST", "/settings/guard", {"max_guarded": 1}),
+    ("POST", "/guard/tickets", {"waiter": "a" * 32}),
+    ("POST", f"/guard/tickets/grd-{'a' * 16}/renew", {}),
+    ("DELETE", f"/guard/tickets/grd-{'a' * 16}", {}),
 ]
 
 

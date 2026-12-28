@@ -25,6 +25,7 @@ Documentation for **ballastd** and **bcoord** (`ballastd-coord`) is organised us
 | --- | --- |
 | [Setting up ballastd](SETUP.md) | Install on Windows (AMD/NVIDIA), macOS, DGX Spark, or Linux; configure tokens, services, tray, and linked machines. |
 | [How to tune Advanced settings](how-to/tune-advanced-settings.md) | View, change, and reset `[auto_optimise]`, `[ownership]`, `[advanced]`, and `bcoord` settings across UI, CLI, config, HTTP API, and MCP. |
+| [How to guard heavy work](how-to/guard-heavy-work.md) | Run test suites and builds under the memory guard (`ballast-guard`), and choose what it may pause. |
 | [Order waiting work](QUEUE.md) | Choose who goes first when several wait for memory: policies, settings, and the queue of all linked machines. |
 | [How to integrate any agent or MCP client](how-to/integrate-any-agent-or-mcp-client.md) | Harness-agnostic guide for MCP (stdio/streamable-HTTP), CLI, caller identity claims, and `bcoord submit` hooks. |
 | [Plugins for Claude Code, Codex and ChatGPT](PLUGINS.md) | Ready-made client marketplace plugins and skill setup. |
@@ -37,6 +38,7 @@ Documentation for **ballastd** and **bcoord** (`ballastd-coord`) is organised us
 | --- | --- |
 | [ballastd Reference](REFERENCE.md) | CLI, HTTP API, MCP tools, memory accounting, readiness, eviction rules, platforms, web GUI, idle workloads, and linked machines. |
 | [Advanced settings Reference](reference/advanced-settings.md) | Exact names, types, defaults, ranges, precedence, state files, and surface matrix for `[auto_optimise]`, `[ownership]`, and `[advanced]`. |
+| [Memory guard Reference](reference/guard.md) | `[guard]` settings, levels, `ballast-guard` commands, routes, state files, and limits of each system. |
 | [bcoord Reference](reference/bcoord-reference.md) | Complete CLI, options, exit codes, submitted job states, `config.toml` keys, and platform matrix for `ballastd-coord`. |
 | [bcoord Package README](../packages/coord/README.md) | Package overview, macOS QoS measurements, and quickstart for `packages/coord`. |
 | [Scope](../SCOPE.md) and [Roadmap](ROADMAP.md) | Explicit in-scope features, non-goals, and planned milestones. |
@@ -76,3 +78,4 @@ Documentation for **ballastd** and **bcoord** (`ballastd-coord`) is organised us
 | [0021](decisions/0021-macos-pressure-guard-and-crash-log.md) | The admission guard of macOS, its limits, and the crash log |
 | [0022](decisions/0022-macos-kernel-figures-in-process.md) | Why the macOS guard reads the kernel in the daemon, fresh each time, and which call it must not use |
 | [0023](decisions/0023-phone-pairing.md) | Pairing a phone with a QR code, and tokens without a terminal |
+| [0024](decisions/0024-active-workload-guard.md) | A guard for heavy work that nobody declared |
