@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -1819,6 +1820,152 @@ def test_a_daemon_that_is_overtaken_between_two_pauses_stops_and_releases_the_fi
     assert not host.paused()
     assert _owner(tmp_path) == later.owner
     assert later.load() == ((), None)
+
+
+STOPPING = GuardSettings.model_validate(
+    {"unmanaged_action": "stop", "declared_action": "idle", "stop_after_s": 4.0}
+)
+
+
+def _ended(host: SyntheticGuardHost) -> list[ProcessKey]:
+    return [each.key for each in host.calls if each.action == "terminate"]
+
+
+def test_a_daemon_that_is_overtaken_while_it_ends_a_tree_ends_no_more_of_it(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = heavy(host, 45)
+    engine = engine_for(host, tmp_path, STOPPING)
+    engine.recover()
+    later = holds.Journal(tmp_path / holds.FILE_NAME)
+    end = host.terminate
+    threads: list[threading.Thread] = []
+
+    def overtaken(key: ProcessKey) -> None:
+        """The later one waits for the lock, if this run has it, and gets it right after."""
+        end(key)
+        if not threads:
+            threads.append(threading.Thread(target=later.save, args=([],)))
+            threads[0].start()
+            threads[0].join(0.2)
+
+    kept = holds.Journal.kept
+
+    @contextmanager
+    def one_by_one(journal: holds.Journal, *more: Any) -> Iterator[None]:
+        for each in threads:
+            each.join()
+        with kept(journal, *more):
+            yield
+
+    monkeypatch.setattr(host, "terminate", overtaken)
+    monkeypatch.setattr(holds.Journal, "kept", one_by_one)
+    run(engine, host, 20)
+    assert _ended(host) == new[:1]
+    assert _owner(tmp_path) == later.owner
+    engine.close()
+
+
+def test_no_daemon_can_take_over_while_a_process_is_ended(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = heavy(host, 45)
+    engine = engine_for(host, tmp_path, STOPPING)
+    engine.recover()
+    monkeypatch.setattr(holds, "_LOCK_WAIT_S", 0.0)
+    act = host._act
+
+    def meanwhile(action: str, key: ProcessKey) -> Any:
+        if action == "terminate":
+            assert _owner(tmp_path) == engine._journal.owner
+            with pytest.raises(BlockingIOError):
+                holds.Journal(tmp_path / holds.FILE_NAME).claim()
+        return act(action, key)
+
+    monkeypatch.setattr(host, "_act", meanwhile)
+    run(engine, host, 20)
+    assert _ended(host) == new
+    engine.close()
+
+
+def test_a_tree_is_ended_once_the_journal_could_be_taken_over(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = heavy(host, 45)
+    engine = engine_for(host, tmp_path, STOPPING)
+    engine.recover()
+    with monkeypatch.context() as patch:
+        _full(patch, lock_too=True)
+        run(engine, host, 20)
+        assert not _ended(host)
+    run(engine, host, 10)
+    assert _ended(host) == new
+    engine.close()
+
+
+def _paused_after_the_look(
+    host: SyntheticGuardHost, path: Path
+) -> tuple[GuardEngine, holds.Journal, ProcessKey]:
+    """A daemon that found an empty journal, whose owner has paused something since."""
+    earlier = holds.Journal(path / holds.FILE_NAME)
+    earlier.save([])
+    engine = engine_for(host, path, watchdog=Dog())
+    engine.recover()
+    key = host.spawn("pytest")
+    earlier.save([holds.Hold(key, host.boot_id(), paused=True)])
+    host.pause(key)
+    return engine, earlier, key
+
+
+@pytest.mark.parametrize("ending", ["lost", "step"])
+def test_what_the_run_before_paused_after_its_journal_was_read_is_not_forgotten(
+    tmp_path: Path, ending: str
+) -> None:
+    host = pressed(outlives_daemon=True)
+    engine, earlier, key = _paused_after_the_look(host, tmp_path)
+    listed = _bytes(tmp_path)
+    assert not engine._save()
+    assert _owner(tmp_path) == earlier.owner
+    assert _bytes(tmp_path) == listed
+    assert host.paused() == {key}
+    if ending == "lost":
+        _daemon_lost(host, earlier, earlier.owner)
+    else:
+        run(engine, host, 2)
+        assert _owner(tmp_path) == engine._journal.owner
+        assert earlier.load() == ((), None)
+    assert not host.paused()
+    engine.close()
+
+
+def test_a_daemon_that_reads_the_journal_again_takes_it_from_no_later_one(tmp_path: Path) -> None:
+    host = pressed(outlives_daemon=True)
+    engine, earlier, key = _paused_after_the_look(host, tmp_path)
+    assert not engine._save()
+    later = holds.Journal(earlier.path)
+    later.save(earlier.load()[0])
+    listed = _bytes(tmp_path)
+    run(engine, host, 6)
+    engine.close()
+    assert host.paused() == {key}
+    assert _owner(tmp_path) == later.owner
+    assert _bytes(tmp_path) == listed
+
+
+def test_a_real_process_paused_after_the_journal_was_read_runs_again(left: _Stopped) -> None:
+    """The daemon before is still alive when the next one starts, and dies later."""
+    control = left.hosts[0].control
+    control.resume(left.key)
+    left.first.save([])
+    left.refuse(False)
+    left.engine.recover()
+    left.first.save(left.records)
+    control.pause(left.key)
+    assert left.waits_for(stopped=True)
+    left.engine._save()
+    assert left.first.load() == (tuple(left.records), None)
+    watchdog.watch(left.path, left.host(), io.BytesIO(b""), left.first.owner)
+    assert left.waits_for(stopped=False)
 
 
 @pytest.mark.parametrize("lowered", [False, True])

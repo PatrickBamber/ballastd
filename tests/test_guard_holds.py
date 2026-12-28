@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import io
+import json
 import os
 import subprocess
 import sys
@@ -810,6 +811,54 @@ def test_a_journal_that_was_lost_to_another_run_is_never_taken_back(tmp_path: Pa
             pass
     assert second.named() == second.owner
     assert second.load()[0] == records
+
+
+@pytest.mark.parametrize("same", [False, True])
+@pytest.mark.parametrize("how", ["save", "claim"])
+def test_a_journal_is_not_taken_over_if_the_run_before_saved_after_it_was_read(
+    tmp_path: Path, how: str, same: bool
+) -> None:
+    """Also if it lists the same again: what was released may be paused once more."""
+    first, second = (holds.Journal(tmp_path / holds.FILE_NAME) for _ in range(2))
+    records = (record(ProcessKey(5, 6)),)
+    first.save(records if same else ())
+    second.load()
+    first.save(records)
+    before = first.path.read_bytes()
+
+    def take_over() -> None:
+        if how == "save":
+            second.save((), first.owner)
+        else:
+            second.claim(first.owner)
+
+    with pytest.raises(holds.Changed):
+        take_over()
+    assert first.named() == first.owner
+    assert first.path.read_bytes() == before
+    assert sorted(each.name for each in tmp_path.iterdir()) == [holds.FILE_NAME, holds.LOCK_NAME]
+    assert second.load() == (records, None)
+    take_over()
+    assert first.named() == second.owner
+
+
+def test_a_journal_that_was_replaced_while_it_was_found_damaged_is_not_moved_aside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = (holds.Journal(tmp_path / holds.FILE_NAME) for _ in range(2))
+    records = (record(ProcessKey(5, 6)),)
+    first.save(())
+    first.path.write_text("{", encoding="utf-8")
+    parse = json.loads
+
+    def meanwhile(data: bytes) -> object:
+        monkeypatch.setattr(json, "loads", parse)
+        first.save(records)
+        return parse(data)
+
+    monkeypatch.setattr(json, "loads", meanwhile)
+    assert second.load() == (records, None)
+    assert first.load() == (records, None)
 
 
 def test_a_claim_changes_the_owner_and_no_record(tmp_path: Path) -> None:

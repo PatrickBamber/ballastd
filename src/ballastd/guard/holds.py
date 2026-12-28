@@ -37,6 +37,7 @@ __all__ = [
     "FILE_NAME",
     "LOCK_NAME",
     "MOST_HOLDS",
+    "Changed",
     "Hold",
     "Journal",
     "TakenOver",
@@ -64,6 +65,11 @@ _LOCK_POLL_S: Final = 0.01
 
 class TakenOver(Exception):
     """The journal belongs to another run of the daemon, or to none."""
+
+
+class Changed(Exception):
+    """The run before saved the journal again after this one read it, so what it lists now has
+    to be read before it is taken over."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +121,16 @@ def _read(raw: object) -> Hold:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _Raw:
+    """A file as it was read. One that a later save puts in its place differs from it, also
+    if both list the same."""
+
+    inode: int
+    modified_ns: int
+    data: bytes
+
+
 class Journal:
     """``owner`` names this run; its first claim or save makes the journal its own.
 
@@ -124,6 +140,9 @@ class Journal:
         self.path = path
         self.owner = secrets.token_hex(_OWNER_BYTES)
         self._was_own = False
+        self._loaded = False
+        self._seen: _Raw | None = None
+        """What :meth:`load` read, ``None`` if there was no file."""
 
     @contextmanager
     def _locked(self, flags: int, wait_s: float) -> Iterator[int]:
@@ -243,8 +262,10 @@ class Journal:
         no room on the disk for a new file. Raises :class:`OSError` if it cannot.
 
         With ``earlier`` it is taken over from that run only, or if it is of none; raises
-        :class:`TakenOver` if another was faster. Without, it is taken over from any run, but
-        only once: if another has it after it was this run's, that is final."""
+        :class:`TakenOver` if another was faster, and :class:`Changed` if that run has saved
+        since :meth:`load`: until then it may pause more, and nobody else would know of it.
+        Without, it is taken over from any run, but only once: if another has it after it was
+        this run's, that is final."""
         with self._locked(os.O_CREAT, _LOCK_WAIT_S) as lock:
             self._claim(lock, earlier)
 
@@ -257,6 +278,8 @@ class Journal:
             return
         if (self._was_own or earlier is not None) and not self._is_free(before, earlier):
             raise TakenOver
+        if self._loaded and earlier is not None and self._raw() != self._seen:
+            raise Changed
         try:
             _write_owner(fd, name)
         except OSError:
@@ -270,12 +293,21 @@ class Journal:
 
         Raises :class:`OSError` if the file cannot be read, :class:`ValueError` if it is
         damaged."""
+        return self._parsed(self._raw())
+
+    def _raw(self) -> _Raw | None:
         try:
             fd = hostos.open_private(self.path, os.O_RDONLY, _FEATURE)
-            with os.fdopen(fd, "rb") as handle:
-                data = handle.read(_MOST_BYTES + 1)
         except FileNotFoundError:
             return None
+        with os.fdopen(fd, "rb") as handle:
+            found = os.fstat(fd)
+            return _Raw(found.st_ino, found.st_mtime_ns, handle.read(_MOST_BYTES + 1))
+
+    def _parsed(self, raw_file: _Raw | None) -> tuple[Hold, ...] | None:
+        if raw_file is None:
+            return None
+        data = raw_file.data
         if len(data) > _MOST_BYTES:
             raise ValueError("too large")
         try:
@@ -292,11 +324,22 @@ class Journal:
         Raises :class:`OSError` if the file is there but cannot be read. Nobody knows then what
         it holds, so it must not be taken for empty, nor be replaced."""
         try:
-            return self.read() or (), None
+            return self._load(), None
         except ValueError:
-            with suppress(OSError):
-                self.path.replace(self.path.with_name(BAD_NAME))
-            return (), f"the guard's journal was damaged and is now {BAD_NAME}"
+            pass
+        with self._steady(_LOCK_WAIT_S):
+            try:
+                return self._load(), None
+            except ValueError:
+                with suppress(OSError):
+                    self.path.replace(self.path.with_name(BAD_NAME))
+                    self._seen = None
+        return (), f"the guard's journal was damaged and is now {BAD_NAME}"
+
+    def _load(self) -> tuple[Hold, ...]:
+        self._seen = self._raw()
+        self._loaded = True
+        return self._parsed(self._seen) or ()
 
     def save(self, holds: Collection[Hold], earlier: str | None = None) -> None:
         """Atomic and durable. Raises :class:`OSError` and leaves the old file if it cannot.

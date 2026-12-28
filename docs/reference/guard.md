@@ -215,6 +215,9 @@ macOS and Windows are tested in CI only, not on real hardware.
   `guard-held.json` back, also if the other one has ended, reports the problem, and changes no
   process any more. It only releases what it had paused or lowered and the other one does not
   list, as nobody else knows of that.
+- **A guard that starts while another one still runs** takes the file over only as it has read
+  it. If the other one has saved since, it reads the file again at the next step and first
+  releases what is new in it. It ends no process before the file is its own.
 - **While it cannot be told whose file it is, that counts as a file that cannot be read.** What
   an earlier run left paused waits until `guard-held.lock` can be read again. In a directory
   that is read-only, it is still resumed at the start.

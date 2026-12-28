@@ -209,7 +209,8 @@ class GuardEngine:
         self._reasons: dict[ProcessKey, str] = {}
         self._holds: dict[ProcessKey, _Done] = {}
         self._unread = False
-        """Set by :meth:`recover` until the journal was read. While nobody knows what an earlier
+        """Set by :meth:`recover` until the journal was read, and again if the run before saved
+        after that and still had it. While nobody knows what an earlier
         run left in it, it is not replaced, and no process is changed but to undo a change."""
         self._unrecovered: tuple[holds.Hold, ...] = ()
         self._owns = False
@@ -246,11 +247,16 @@ class GuardEngine:
 
         Whose they are is looked up before they are read. If a later daemon takes the journal
         over in between, its records do not count as those of the run before. While that cannot
-        be told, they count as not read, as nobody knows who may release them."""
+        be told, they count as not read, as nobody knows who may release them.
+
+        If that run saved again before the journal was taken over, only the records are read
+        anew: the journal is still taken over from that run only."""
         if not self._unread:
             return True
         try:
-            earlier = self._journal.named() or ""
+            earlier = self._earlier
+            if earlier is None:
+                earlier = self._journal.named() or ""
         except OSError as exc:
             self._problem(f"the owner of the guard's journal cannot be read: {_why(exc)}")
             return False
@@ -383,17 +389,28 @@ class GuardEngine:
         if not self._guardian():
             self._problem("the watchdog cannot be started for what an earlier run left paused")
             return
+        self._take_over()
+
+    def _take_over(self) -> bool:
+        """Whether the journal is this run's now. Its records stay as they are."""
         if self._owns:
-            return
+            return not self._superseded
+        paused = any(each.paused for each in self._unrecovered)
+        if self._unread or self._superseded or (paused and not self._watched()):
+            return False
         try:
             self._journal.claim(self._earlier)
         except holds.TakenOver:
             self._superseded = True
-            return
+            return False
+        except holds.Changed:
+            self._unread = True
+            return False
         except OSError as exc:
             self._problem(f"the guard's journal cannot be taken over: {exc.strerror or exc}")
-            return
+            return False
         self._own()
+        return True
 
     def step(self) -> Relief | None:
         """One look and what follows from it. What it asks of declared workloads."""
@@ -781,6 +798,9 @@ class GuardEngine:
             self._problem("the watchdog cannot be started, so nothing is paused")
             decisions = policy.decide(state, trees, history, self.settings, now, can_pause=False)
             pausing = False
+        stopping = any(each.kind is DecisionKind.STOP for each in decisions)
+        if stopping and not self._take_over():
+            decisions = tuple(each for each in decisions if each.kind is not DecisionKind.STOP)
         for decision in decisions:
             self._execute(host, decision, now)
         self._settle()
@@ -1214,15 +1234,22 @@ class GuardEngine:
         self._settle()
 
     def _terminate(self, host: GuardHost, tree: Tree) -> bool:
+        """Whether any process was told to end. Nothing records that and nobody can undo it, so
+        it is done only by the run that has the journal, which each single one proves."""
         ended = False
-        if self._superseded:
+        if not self._take_over():
             return ended
+        owned = self._kept()
         for row in tree.members:
             if not row.mine or row.key.pid == self._daemon:
                 continue
             try:
-                host.control.terminate(row.key)
+                with owned():
+                    host.control.terminate(row.key)
                 ended = True
+            except holds.TakenOver:
+                self._give_way(host)
+                break
             except ProcessGone:
                 host.control.forget(row.key)
                 continue
@@ -1264,7 +1291,8 @@ class GuardEngine:
 
     def _save(self) -> bool:
         """Whether the records are on disk. Never replaces a journal that was not read yet, or
-        that another daemon has taken over.
+        that another daemon has taken over. One that the run before saved again since is read
+        again first, at the next step.
 
         Taking over ends what the watchdog of an earlier run may release. So that one keeps
         the journal while something is paused and no watchdog of this run is there for it."""
@@ -1278,6 +1306,9 @@ class GuardEngine:
             self._journal.save(records, self._earlier)
         except holds.TakenOver:
             self._superseded = True
+            return False
+        except holds.Changed:
+            self._unread = True
             return False
         except OSError as exc:
             self._problem(f"the guard's journal cannot be written: {exc.strerror or exc}")

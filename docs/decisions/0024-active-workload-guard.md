@@ -48,6 +48,12 @@ holds and the journal does not list, it still releases: a process is listed befo
 so its successor has not paused that. Where the lock file cannot be written it is locked as it is.
 If there is none and none can be created, there is nothing to lock, and that is checked right
 before the signal instead.
+The run before may still be alive and pause more after the new one has read the journal. So a
+takeover also proves, under the lock, that the file is still the one that was read: the same inode,
+time and content. If not, nothing is replaced, the journal stays with the run before and its
+watchdog, and the new run reads it again. It still takes over from that run only.
+Ending a process is recorded nowhere, so the journal is taken over before the first one is ended,
+and each one is ended under the lock.
 
 **It works without a daemon.** `ballast-guard watch` runs the same engine in the foreground
 and opens no port. The wrapper counts other wrappers through private slot files.
