@@ -144,6 +144,8 @@ class Components:
     """For reading faster while a server works (``None``: never)."""
     pressure: SystemPressureProbe | None = None
     """What the system says about its memory, for people only (``None``: it says nothing)."""
+    commit_limited: bool = False
+    """The host has a commit limit (Windows), so the sweeper has to report it."""
 
 
 def macos_components(
@@ -265,7 +267,14 @@ def _windows_components(config: DaemonConfig) -> Components:
         commit_limited=True,
     )
     driver = WindowsProcessDriver(jobs, parent=concrete_cgroup_parent(config.daemon))
-    return Components(driver, sweeper, jobs, jobs.boot_id, attributor=HostAttributor(jobs))
+    return Components(
+        driver,
+        sweeper,
+        jobs,
+        jobs.boot_id,
+        attributor=HostAttributor(jobs),
+        commit_limited=True,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,7 +391,11 @@ class DaemonRuntime:
         audit("settings.advanced", **change.audited())
 
     def _apply_advanced(self, settings: AdvancedSettings) -> None:
-        self.orchestrator.set_commit_guard(settings.commit())
+        self.orchestrator.set_commit_guard(
+            settings.commit(
+                host_limited=self.components is not None and self.components.commit_limited
+            )
+        )
         self.orchestrator.set_queue_rules(settings.queue())
         for each in self._bounded:
             each.configure(settings)

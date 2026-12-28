@@ -6,7 +6,8 @@ Object. What a workload starts belongs to its job, and the job is created with
 ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``: once the daemon, which holds the only handle,
 exits for whatever reason, Windows ends them all. So a restarted daemon finds no
 survivors to adopt, and a job name that no longer exists is positive evidence that the
-scope is gone.
+scope is gone, unless a process had escaped it for good. Closing the job does not end that
+one, so the engine keeps such a breach (:meth:`WindowsJobProbe.breached_scopes`) in the store.
 
 Two gaps in that are closed here:
 
@@ -116,8 +117,9 @@ def read_boot_id(
 
     From the installation's ``MachineGuid`` (hashed, so it is not disclosed) and the
     boot counter Windows keeps in the registry, else the minute it booted. A clock
-    change can alter the latter, which only makes a restarted daemon drop its
-    reservations: no workload outlives the daemon here. Without a machine identity
+    change can alter the latter, as can a counter that is unreadable for once. A restarted
+    daemon then drops its reservations. Workloads end with the daemon here, but for what
+    escaped, and recorded breaches are kept until a reboot is proven. Without a machine identity
     there is no fallback, because two hosts must never share a boot id: a PID on one
     would be taken for a process of the other.
     """
@@ -280,6 +282,10 @@ class WindowsJobProbe:
                 held.look()
             empty = self.api.job_active(job) == 0 if held is None else held.empty
             return ScopeState.RELEASED if empty else ScopeState.POPULATED
+
+    def breached_scopes(self) -> frozenset[str]:
+        """Takes no lock, as a look that hangs may hold it."""
+        return frozenset(p for p, held in tuple(self._scopes.items()) if held.breach is not None)
 
     def is_populated(self, cgroup_path: str) -> bool:
         return self.scope_state(cgroup_path) is ScopeState.POPULATED

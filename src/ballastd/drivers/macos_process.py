@@ -5,6 +5,13 @@ macOS has no cgroups, so a workload is contained by its process group (see
 Teardown is verified: SIGTERM to the group, poll until no member is left,
 SIGKILL after the grace period, and success only once nothing survives.
 
+A process that left the group (an *escapee*, recorded by the probe) is part of the
+workload: the scope is not drained while it runs, the leader is not reaped, and it is
+signalled by its PID, only after its start time was confirmed. The probe stores these
+records next to the launch records. A process that leaves the group and whose parents up
+to the workload end between two looks is missed, and one that launchd or another service
+starts is never tracked.
+
 A cgroup scope can be found from the workload id alone; a process group cannot.
 The driver therefore writes a *launch record* (``<records>/<workload id>.json``)
 before any user code runs. The child is a fixed helper that waits for one byte
@@ -19,7 +26,7 @@ without a record nothing was ever started, and with one
 :meth:`MacosProcessDriver.reclaim_scope` finds the group after a crash.
 
 macOS has no pidfd, and the id of an empty group can be reused. The driver
-therefore reaps its child only after the whole group is gone: until then the id
+therefore reaps its child only after the group and its escapees are gone: until then the id
 cannot be reused, even if the leader exited long ago. A group adopted after a
 restart has no such anchor. It is signalled only while the probe can prove that
 it is the workload's, checked right before the signal.
@@ -27,6 +34,7 @@ it is the workload's, checked right before the signal.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import select
@@ -45,10 +53,18 @@ from ballastd.drivers.common import name, operation, validate_argv
 from ballastd.drivers.protocol import ExitStatus
 from ballastd.errors import DriverError, LaunchRejected, ProbeError
 from ballastd.lease import ProcessIdentity
-from ballastd.probes.process_group import SCOPE_ROOT, ProcessGroupProbe, group_scope
+from ballastd.probes.process_group import (
+    SCOPE_ROOT,
+    GroupUnproven,
+    ProcessGroupProbe,
+    ScopeProcesses,
+    group_scope,
+)
 from ballastd.workload import LaunchSpec
 
 __all__ = ["MacosProcessDriver"]
+
+log = logging.getLogger("ballastd")
 
 _FEATURE = "the process-group driver"
 _POLL_S = 0.05
@@ -96,6 +112,7 @@ class MacosProcessDriver:
         if not math.isfinite(timeout) or timeout <= 0:
             raise DriverError("invalid timeout")
         self.probe = probe or ProcessGroupProbe()
+        self.probe.keep_escapees(records)
         self.timeout = timeout
         self._records = records
         self._popen = popen
@@ -190,31 +207,48 @@ class MacosProcessDriver:
         with self._lock:
             return self._children.get(process)
 
-    def _survives(self, process: ProcessIdentity) -> bool:
-        """Does any member of this workload's group still run?
+    def _find(self, process: ProcessIdentity) -> ScopeProcesses | None:
+        """What still runs of this workload, or ``None`` if nothing does.
 
-        Reaps the leader, but only once the group is empty: see the module docstring.
+        Reaps the leader, but only once the group and its escapees are gone: see the
+        module docstring.
         """
         if process.cgroup_path != group_scope(process.pid, process.start_time_ticks):
             raise DriverError(f"foreign scope {process.cgroup_path}")
         if process.boot_id != self.probe.host.read_boot_id():
-            return False
+            return None
         child = self._child(process)
         if child is not None and child.returncode is not None:
-            return False
-        if self.probe.is_populated(process.cgroup_path):
-            return True
+            return None
+        found = self.probe.look(process.cgroup_path)
+        if found.group or found.escaped:
+            return found
         if child is not None:
             with self._reaping:
                 self.probe.release_anchor(process.cgroup_path)
                 child.poll()
-        return False
+        return None
+
+    def _survives(self, process: ProcessIdentity) -> bool:
+        return self._find(process) is not None
 
     def _signal(self, process: ProcessIdentity, signum: signal.Signals) -> None:
         if process.pid == os.getpgrp():
             raise DriverError("refusing to signal the daemon's own process group")
-        if not self._survives(process):
+        try:
+            found = self._find(process)
+        except GroupUnproven:
+            self._signal_escapees(process, signum)
+            raise
+        if found is None:
             return
+        try:
+            if found.group:
+                self._signal_group(process, signum)
+        finally:
+            self._signal_escapees(process, signum)
+
+    def _signal_group(self, process: ProcessIdentity, signum: signal.Signals) -> None:
         child = self._child(process)
         try:
             with self._reaping:
@@ -223,8 +257,27 @@ class MacosProcessDriver:
         except ProcessLookupError:
             return
         except PermissionError:
-            if self._survives(process):
+            again = self._find(process)
+            if again is not None and again.group:
                 raise
+
+    def _signal_escapees(self, process: ProcessIdentity, signum: signal.Signals) -> None:
+        """Signal each recorded escapee by its PID, if that is still the same process.
+
+        One that cannot be confirmed or signalled is left: it keeps the scope populated.
+        """
+        for pid, started in sorted(self.probe.escapees(process.cgroup_path)):
+            try:
+                row = self.probe.process(pid)
+                if row is None or row.started != started:
+                    continue
+                if pid <= 1 or pid == os.getpid() or row.pgid == os.getpgrp():
+                    continue
+                os.kill(pid, signum)
+            except ProcessLookupError:
+                continue
+            except (ProbeError, PermissionError) as exc:
+                log.warning("cannot signal process %d, which left its group: %s", pid, exc)
 
     def request_stop(self, process: ProcessIdentity) -> None:
         with operation("terminate process group"):
@@ -244,7 +297,7 @@ class MacosProcessDriver:
             return not self._survives(process)
 
     def stop(self, process: ProcessIdentity, grace: float = 5) -> None:
-        """Terminate the group; returns only once no member is left."""
+        """Terminate the group and its escapees; returns only once none is left."""
         if grace < 0 or not math.isfinite(grace):
             raise DriverError("invalid grace period")
         self.request_stop(process)
@@ -268,13 +321,14 @@ class MacosProcessDriver:
         return True
 
     def finalize(self, process: ProcessIdentity) -> None:
-        """Reap the child and drop the launch record of a released group; idempotent."""
+        """Reap the child and drop the records of a released scope; idempotent."""
         with operation("finalize process group"):
             if self._survives(process):
                 raise ProbeError(f"process group {process.pid} is still populated")
             child = self._child(process)
             if child is not None:
                 child.wait(timeout=self.timeout)
+            self.probe.forget(process.cgroup_path)
             self._drop_records(process)
         with self._lock:
             self._children.pop(process, None)
@@ -292,7 +346,7 @@ class MacosProcessDriver:
         return True
 
     def exit_status(self, process: ProcessIdentity) -> ExitStatus | None:
-        """Known once the whole group is gone; the leader is not reaped before that."""
+        """Known once the group and its escapees are gone; the leader is not reaped before."""
         child = self._child(process)
         if child is None or self._survives(process) or (code := child.returncode) is None:
             return None

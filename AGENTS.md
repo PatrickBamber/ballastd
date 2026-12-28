@@ -18,7 +18,7 @@ python3 scripts/check_release_package.py   # build wheel + sdist, inspect, insta
 python3 scripts/desktop_smoke.py [--wheel FILE]   # clean install with the extras, tray from its shortcut; --first-run only in CI
 scripts/mac_smoke.sh [--wheel FILE|--pypi [VERSION]] [--python PATH]   # installs into a temporary directory and checks it on a real Mac
 ballast serve --config ballastd.toml [--demo|--fake] [--port N] [--uds PATH] [--env-file F]
-ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB
+ballast status|plan W|run W -- CMD…|init --detect|doctor|calibrate|config check F|state check DB|state breaches DB [--acknowledge WORKLOAD_ID]
 ballast reserve SIZE [--pool P] [--ttl S] [--renew-every S] [--label L] [--no-evict] [--cgroup P | --pid N] [--no-scope] [--wait S] [--priority N] [--estimate S] [--thread ID] [--run-id ID] [--job-id ID] [-- CMD…]
 ballast ownership show|set NAME=VALUE…|reset [NAME…|--all]   # how a reservation says who it is for
 ballast headroom [--per-worker-mib N] [--reserve-mib N] [--max-recommended-slots N] [--json]   # how many more workers fit now; advice only
@@ -161,6 +161,7 @@ All must pass with zero warnings before committing. Verification runbook:
   `[ownership] required` asks that it is there). It is not `target`. Clients find it, never the daemon: a shared MCP endpoint does not read its own
   environment (`RemoteBackend(environ=None)`). Of a command only `program_name` is sent, never a path or an argument. Clients ask
   `GET /ownership` first and send no `identity` to a daemon without it.
+- `group_of` says `None` only of a process that has ended. A failed probe raises, and that reservation stays held in full.
 - A refused target leaves the reservation held in full, with the reason (`Orchestrator.attribution_problem`).
 - A stdio proxy (`ballast mcp`) holds `POST /mcp/session` open; when that connection closes, `_StdioSession` releases what was admitted
   through it, never by owner, and nothing while the daemon itself shuts down. Admission and its record are one synchronous step. Both
@@ -172,7 +173,8 @@ All must pass with zero warnings before committing. Verification runbook:
   has `submit_job` only with `--allow-submit`.
 - Commit limit (Windows; `None` elsewhere): VRAM is charged against RAM + page file too. While it is enforced, every gate and
   plan also needs `available - all workload debt - all reservation debt >= floor + the whole charge` over all pools. It is no
-  pool, has no release credit, and can only refuse more. It comes from `K32GetPerformanceInfo`: the figures of
+  pool, has no release credit, and can only refuse more. Where the host has one (`CommitGuard.host_limited`) and a sweep did not read it, every
+  charge is refused (`COMMIT_UNOBSERVED`) and nothing is evicted for it. It comes from `K32GetPerformanceInfo`: the figures of
   `GlobalMemoryStatusEx` are also limited by the job of the calling process. Its floor and switch are settings, never constants.
 - A reservation target is set at most once, belongs to this boot, is one instance (cgroup
   inode, or PID + start time; confirmed after every measurement), and never overlaps a
@@ -303,6 +305,8 @@ All must pass with zero warnings before committing. Verification runbook:
   `reasons`: the engine waits for `reasons` to pass, and this has to be refused at once.
 - `approved_victims` is checked against the plan in the same synchronous step that begins
   the eviction; another victim means `eviction_not_approved` (409) and nothing is stopped.
+- A drain that times out while a request is being admitted or launched ends nothing and reports it. What outlasted it (`Orchestrator._cut_off`; judged by the time when a request settles or a launch completes, never by when a timer ran)
+  may only fail: it gets no reservation and never becomes RUNNING. Until it is over, admission stays refused and `/ready` false.
 - `drain_all(approved=...)` compares the ids after the admissions under way have settled and new ones are
   refused, in the same synchronous step that begins to release.
 - The client reads tokens only from flags, env and the invoking user's own
@@ -351,7 +355,8 @@ All must pass with zero warnings before committing. Verification runbook:
   largest member's RSS, never a sum (forks share pages). A PID hold covers the process and its descendants (`read_trees`), each process for its nearest
   target only and never one of a workload's group. Its figure is a sum of private pages
   (`probes/macos_private.py`), which are in one process at most; where they cannot be read, only the largest of those holds is credited, by RSS. A group is gone only if `killpg(pgid, 0)` says `ESRCH`, only
-  zombies are left, its leader is a later process, or a member is in another session. `ps` failing
+  zombies are left, its leader is a later process, or a member is in another session. Descendants outside the group are escapees: recorded as
+  PID and start time (`<pgid>-<start>.escapees`), signalled by PID after that was confirmed, and part of the scope until they have ended. Members of the last look stay candidates wherever they are now, also those that a failed look identified and over a restart (`<pgid>-<start>.members`, which never proves a group). What descends from a recorded process inside a group that is not proven is stored there too, and is not signalled. One that is known by descent but whose row cannot be read is in `<pgid>-<start>.unsure` with the time of the look. Every record gains whom it lacks before any lets go of somebody (`_remember`), and a record that no daemon writes (no boot id, no process) is unknown, never empty. `ps` failing
   or listing nothing for an existing group is an error, never "empty".
 - A macOS group is signalled only while proven to be the workload's: unreaped leader (`anchor`),
   leader start time, or a member seen earlier. Otherwise `GroupUnproven`: no signal, no usage,
@@ -410,7 +415,10 @@ All must pass with zero warnings before committing. Verification runbook:
   put into the job only `_SETTLING` ms later, or as soon as the scope is to end (`JobScope._gather`): Windows is still creating it at first, and
   its start fails if our job comes before its own. A child outside the job that may not be assigned (error 5),
   ended first or has an unprovable parent (also one of the same age) breaches the scope for good: it
-  stays `POPULATED` and is never removed, without failing sweeps. A failed call alone never breaches;
+  stays `POPULATED` and is never removed, without failing sweeps. The engine stores that (table `scope_breaches`, schema v9), and while it is there
+  a missing job proves nothing: no release of that workload is verified until an operator acknowledges it, offline, with
+  `ballast state breaches`, or recovery proves a reboot (another boot id *and* a monotonic clock behind the records; the id alone proves nothing).
+  Every check of a release goes through `Orchestrator.check_release`, which stores a breach at once. No process can end that itself, as the escaped tree cannot be known completely. A failed call alone never breaches;
   the process list of a failed look is judged again before a new one is taken. PIDs that joined
   and ended are `_Ghosts` (PID, until when), never bare PIDs: each is kept until a list
   taken after its end was judged. A join notice dates a ghost by the PID's present
