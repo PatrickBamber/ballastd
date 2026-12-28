@@ -279,6 +279,38 @@ def test_steps_that_are_no_list_of_mappings_are_found(
     assert workflow_problems("x.yml", text) == ([f"x.yml:{line}: job a: {problem}"], [])
 
 
+@pytest.mark.parametrize(
+    "step",
+    [
+        "- run: []",
+        "- run: [echo hi]",
+        "- run: {}",
+        "- run: {x: y}",
+        "- run:",
+        "- run: # echo hi",
+        "- run: ''",
+        "- run: '  '",
+        '- run: "\\t\\n"',
+        "- run: |",
+        "- run: ~",
+        "- run: null",
+        "- {name: x, run: }",
+        "- uses: ./local-action\n        run: []",
+    ],
+)
+def test_a_step_that_runs_nothing_is_found(step: str) -> None:
+    problem = "x.yml:5: job a: step 1: run must be a command that is not empty"
+    assert workflow_problems("x.yml", with_step(step)) == ([problem], [])
+
+
+@pytest.mark.parametrize(
+    "step",
+    ["- run: echo hi", "- run: 'echo hi'", "- run: |\n          echo hi", "- run: 'null'"],
+)
+def test_a_step_that_runs_a_command_is_accepted(step: str) -> None:
+    assert workflow_problems("x.yml", with_step(step)) == ([], [])
+
+
 @pytest.mark.parametrize("body", ["{}", "{runs-on: x}", "{env: {uses: x, steps: y}}"])
 def test_a_job_without_steps_or_a_workflow_is_found(body: str) -> None:
     text = f"permissions:\n  contents: read\njobs:\n  a: {body}\n"

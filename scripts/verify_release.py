@@ -552,6 +552,14 @@ def _line_of(mapping: Mapping[str, Node], name: str) -> int:
     return next((_line(key) for key in mapping if key == name), 1)
 
 
+def _is_command(node: Node) -> bool:
+    """Whether the value of ``run`` is text that is not blank. An unquoted null is no text."""
+    if not isinstance(node, Scalar):
+        return False
+    null = node.plain and node.text in ("~", "null", "Null", "NULL")
+    return bool(node.text.strip()) and not null
+
+
 def _step_problems(name: str, job: str, body: Mapping[str, Node]) -> list[str]:
     """Steps that are no list of mappings, or that do nothing.
 
@@ -570,7 +578,10 @@ def _step_problems(name: str, job: str, body: Mapping[str, Node]) -> list[str]:
     for number, step in enumerate(steps, 1):
         if not isinstance(step, dict):
             problems.append(f"{where}: step {number} is not a mapping")
-        elif "run" not in step and "uses" not in {key.casefold() for key in step}:
+        elif "run" in step:
+            if not _is_command(step["run"]):
+                problems.append(f"{where}: step {number}: run must be a command that is not empty")
+        elif "uses" not in {key.casefold() for key in step}:
             problems.append(f"{where}: step {number} has neither uses nor run")
     return problems
 
