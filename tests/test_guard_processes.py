@@ -11,7 +11,7 @@ import pytest
 
 from ballastd.guard import processes, windows
 from ballastd.probes.cgroup_v2 import CgroupV2Probe
-from ballastd.probes.process_group import ProcessGroupProbe, parse_lstart
+from ballastd.probes.process_group import Escapees, ProcessGroupProbe, group_scope, parse_lstart
 from ballastd.probes.windows_jobs import WindowsJobProbe, job_name
 from tests.test_guard_platform import BOOT, FakeLibproc, FakeWindowsApi, detail
 from tests.windows_fakes import FakeWindows
@@ -39,6 +39,41 @@ def test_the_group_of_a_workload_and_what_left_it_are_listed() -> None:
     probe._known[scope, "members"] = frozenset({(70, started), (90, started)})
     probe._known[scope, "unsure"] = frozenset({(91, started + 1), (92, started - 1)})
     assert read(scope) == (70, 71, 80, 90, 91)
+
+
+def test_a_sweep_does_not_hide_who_left_the_group_while_the_records_are_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    began = "Tue Dec 22 09:05:01 2026"
+    started = parse_lstart(began)
+    scope = group_scope(70, started)
+
+    def ps(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        text = "".join(f"{pid} 1 {pid} S 100 {began}\n" for pid in (70, 80))
+        return subprocess.CompletedProcess(argv, 0, text, "")
+
+    probe = ProcessGroupProbe(runner=ps)
+    monkeypatch.setattr(probe, "group_exists", lambda _: True)
+    probe._known[scope, "members"] = frozenset({(70, started), (80, started)})
+    escapees = probe.escapees
+    sweep = threading.Thread(target=probe.look, args=(scope,), daemon=True)
+
+    def overtaken(of: str) -> Escapees:
+        found = escapees(of)
+        if threading.current_thread() is not sweep and sweep.ident is None:
+            sweep.start()
+            sweep.join(0.5)
+        return found
+
+    monkeypatch.setattr(probe, "escapees", overtaken)
+    read = processes.scope_reader(probe)
+    assert read is not None
+    assert read(scope) == (70, 80)
+    sweep.join(5)
+    assert not sweep.is_alive()
+    assert probe._known[scope, "members"] == {(70, started)}
+    assert probe._known[scope, "escapees"] == {(80, started)}
+    assert read(scope) == (70, 80)
 
 
 def test_the_job_of_a_workload_is_listed_through_its_bookkeeping() -> None:

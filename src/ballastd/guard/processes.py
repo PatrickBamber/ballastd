@@ -450,7 +450,8 @@ def scope_reader(probe: object) -> Callable[[str], tuple[int, ...]] | None:
     """Every PID of a workload's scope as ``probe`` knows it, or ``None`` if it has no scopes.
 
     It may be called from a worker thread, and stores nothing. On macOS nobody has to prove
-    whose group it is, as too much is better left alone than too little. On Windows
+    whose group it is, as too much is better left alone than too little; no sweep moves
+    a process from one record to another while they are read. On Windows
     a process that left its job is named only once a sweep has found it.
     """
     if isinstance(probe, CgroupV2Probe):
@@ -462,7 +463,7 @@ def scope_reader(probe: object) -> Callable[[str], tuple[int, ...]] | None:
             pgid, _ = parse_group_scope(scope)
             listed, _ = groups._every()
             known: set[int] = set()
-            with suppress(ProbeError):
+            with suppress(ProbeError), groups._looking:
                 known = groups._running(scope, listed)
             return tuple(
                 pid

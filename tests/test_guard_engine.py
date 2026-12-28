@@ -801,6 +801,106 @@ def test_who_is_left_alone_stays_so_when_an_earlier_record_is_taken_over(
     assert (host.niceness(root), host.niceness(older)) == (0, 10)
 
 
+def unrecovered(
+    host: SyntheticGuardHost, path: Path, **more: Any
+) -> tuple[GuardEngine, ProcessKey, ProcessKey]:
+    """An engine that could not undo the lowering of an earlier run, the process that is
+    still lowered, and its child that has to be left alone."""
+    root = host.spawn("node", memory=20 * GIB)
+    older = host.spawn("ollama", parent=root, memory=20 * GIB)
+    host.lower(older, nice=True)
+    run(lowering(host, path, act_on=["node"]), host, 4)
+    host.refused.add(("restore", root.pid))
+    engine = lowering(host, path, act_on=["node"], **more)
+    engine.recover()
+    assert (host.niceness(root), host.niceness(older)) == (5, 10)
+    return engine, root, older
+
+
+def test_who_is_left_alone_stays_so_at_a_close_after_a_failed_recovery(tmp_path: Path) -> None:
+    host = pressed()
+    engine, root, older = unrecovered(host, tmp_path)
+    host.refused.clear()
+    engine.close()
+    assert (host.niceness(root), host.niceness(older)) == (0, 10)
+
+
+def test_who_is_left_alone_stays_so_if_the_first_list_cannot_be_read(tmp_path: Path) -> None:
+    host = pressed()
+    engine, root, older = unrecovered(host, tmp_path)
+    host.fail_table = ProbeError("no list")
+    run(engine, host, 2)
+    host.fail_table = None
+    host.refused.clear()
+    run(engine, host, 2)
+    engine.close()
+    assert (host.niceness(root), host.niceness(older)) == (0, 10)
+
+
+def test_who_is_left_alone_stays_so_after_a_restart_with_the_guard_off(tmp_path: Path) -> None:
+    host = pressed()
+    engine, root, older = unrecovered(host, tmp_path, enabled=False)
+    run(engine, host, 4)
+    recorded = {each.key for each in holds.Journal(tmp_path / holds.FILE_NAME).load()[0]}
+    host.refused.clear()
+    engine.close()
+    assert (host.niceness(root), host.niceness(older)) == (0, 10)
+    assert recorded == {root, older}
+
+
+def test_who_is_left_alone_stays_so_if_a_list_misses_it_until_it_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = pressed()
+    engine, _, older = unrecovered(host, tmp_path)
+    read = host.read
+
+    def without(*, first: int | None = None) -> tuple[ProcessRow, ...]:
+        return tuple(row for row in read(first=first) if row.key != older)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host, "read", without)
+        run(engine, host, 2)
+    assert older in engine._apart
+    run(engine, host, 2)
+    host.exit(older)
+    run(engine, host, 2)
+    assert engine._apart == {}
+    engine.close()
+
+
+def test_what_an_unrecovered_process_started_is_not_left_alone_below_a_new_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The child appears in the list of a step, but not in that of the release before."""
+    host = pressed()
+    root = host.spawn("node", memory=20 * GIB)
+    child = host.spawn("ollama", parent=root, memory=20 * GIB)
+    run(lowering(host, tmp_path, act_on=["model_server"], renice=True), host, 4)
+    assert (host.niceness(root), host.niceness(child)) == (0, 10)
+    host.refused.add(("restore", child.pid))
+    engine = lowering(host, tmp_path, act_on=["node"], renice=True)
+    engine.recover()
+    grandchild = host.spawn("python", parent=child, memory=GIB)
+    read, calls = host.read, [0]
+
+    def every_other(*, first: int | None = None) -> tuple[ProcessRow, ...]:
+        calls[0] += 1
+        if calls[0] % 2 == 0:
+            raise ProbeError("no list")
+        return read(first=first)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host, "read", every_other)
+        run(engine, host, 2)
+    assert root in engine._holds
+    assert [each.key for each in engine._unrecovered] == [child]
+    assert [host.niceness(key) for key in (root, child, grandchild)] == [10, 10, 10]
+    host.refused.clear()
+    engine.close()
+    assert [host.niceness(key) for key in (root, child, grandchild)] == [0, 0, 0]
+
+
 def test_an_earlier_parent_that_is_released_leaves_a_child_taken_over_alone(
     tmp_path: Path,
 ) -> None:
