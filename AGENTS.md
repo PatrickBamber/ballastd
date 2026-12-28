@@ -75,7 +75,7 @@ All must pass with zero warnings before committing. Verification runbook:
 | `api/activity.py`, `metrics.py`, `probes/activity.py` | `GET /activity`: figures of vLLM/Ollama (`[workloads.metrics]`) and the Linux host, sampled on request. Why: `docs/decisions/0002-dashboard-metrics.md` |
 | `history.py`, `masking.py` | `GET /workloads/{id}`: bounded in-memory samples and events per workload (pure); hides secrets in a shown `argv` |
 | `usage.py`, `idlepolicy.py`, `orchestrator/optimise.py` | Whether a workload is in use, idle or not known (pure); which idle ones are offered (pure, replaceable `OptimisePolicy`); and `ballast optimise`: plan, apply. Why: `docs/decisions/0004-optimise.md` |
-| `orchestrator/bounded.py` | `Bounded`: a time limit for reads that may never return (NVML, files of the kernel), one at a time; `BoundedSweeps`, `BoundedSensor` |
+| `orchestrator/bounded.py` | `Bounded`: a time limit for reads that may never return (NVML, files of the kernel), one at a time; `BoundedSweeps`, `BoundedSensor`; `DaemonCalls`: the calls of the loop that looks at the host, on daemon threads |
 | `orchestrator/evictions.py` | Which lease ended by an eviction and why, and the cooldown of its profile (pure, in memory only) |
 | `ownership.py`, `identify.py` | Who a reservation is for (`OwnerIdentity`: claims, never used in a decision), `[ownership]`, `<state_dir>/ownership.json`, `detect` (pure); how a client asks `GET /ownership` and finds it. GUI: `web/ownership.js`. Why: `docs/decisions/0013-owner-identity.md` |
 | `autosettings.py` | The settings of Auto Optimise: `SETTINGS` (ranges, texts), `[auto_optimise]`, the change that API, CLI, MCP and GUI (`web/tuning.js`) share, `<state_dir>/auto-optimise.json` |
