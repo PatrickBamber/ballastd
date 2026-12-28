@@ -151,8 +151,9 @@ class AcquireRequest(StrictModel):
     others are needed by then, it is refused (``eviction_not_approved``) and nothing is
     stopped. Omitted: any the eviction policy allows."""
     wait_s: ReserveWait | None = None
-    """Wait up to this long in the queue for room instead of failing at once. The order of the
-    queue is ``queue_policy`` of the advanced settings."""
+    """Wait up to this long in the queue for room, and for memory pressure on the host to pass,
+    instead of failing at once. The order of the queue is ``queue_policy`` of the advanced
+    settings."""
     estimate_s: Estimate | None = None
     """How long the work will take. Only the queue policy ``shortest`` looks at it."""
 
@@ -300,8 +301,9 @@ class ReserveRequest(StrictModel):
     """How long the work will take. Only the queue policy ``shortest`` looks at it."""
     wait_s: ReserveWait | None = None
     """Wait up to this many seconds for room, instead of failing at once, if other work
-    holds the memory now. The check and the reservation stay one step, so between them
-    nobody else can take the room, unlike between ``GET /status`` and this request."""
+    holds the memory now, and for memory pressure on the host to pass. The check and the
+    reservation stay one step, so between them nobody else can take the room, unlike
+    between ``GET /status`` and this request."""
 
     @model_validator(mode="after")
     def _one_target(self) -> Self:

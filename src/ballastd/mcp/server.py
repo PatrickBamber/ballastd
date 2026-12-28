@@ -271,7 +271,8 @@ TOOLS: tuple[Tool, ...] = (
         "omit for the profile default. If the profile has none either, the lease ends some time "
         "after its last renewal (`lease_idle_ttl_s` of the advanced settings; the answer shows "
         "`idle_ttl_s`), so name a `ttl_s` that covers the work. "
-        "With `wait_s` (up to 60) it waits in the queue for room instead of failing at once. "
+        "With `wait_s` (up to 60) it waits in the queue for room, and for memory pressure on the "
+        "host to pass, instead of failing at once. "
         "Release it with release_lease when done.",
         AcquireRequest,
         Scope.MUTATE,
@@ -316,7 +317,8 @@ TOOLS: tuple[Tool, ...] = (
         "measured and only the rest stays held; otherwise the reservation is unattributed and "
         "held in full. If others hold the memory now, it fails with `insufficient_memory`, "
         "`admissible_bytes` and `retry_after_s`; with `wait_s` (up to 60) it first waits that "
-        "long for room. Others may be ahead in the queue (`queue_ahead`, see `queue` of "
+        "long for room and for memory pressure on the host to pass (else `memory_thrashing`). "
+        "Others may be ahead in the queue (`queue_ahead`, see `queue` of "
         "get_status). Say who it is for in `identity`: your `thread_id` (the value of "
         "BALLAST_OWNER_THREAD in your shell, or of the variable your app sets, such as "
         "T3CODE_THREAD_ID in T3 Code), and `run_id` or `job_id` if there is one. "

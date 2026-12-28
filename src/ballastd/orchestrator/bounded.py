@@ -6,10 +6,13 @@ without a limit waits as long as the driver hangs, and so does everybody who wai
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import math
 import threading
 from collections.abc import Callable, Mapping
-from typing import Final, Generic, TypeVar
+from concurrent.futures import Future
+from typing import Final, Generic, TypeVar, cast
 
 from ballastd.advancedsettings import AdvancedSettings
 from ballastd.errors import ProbeError
@@ -18,7 +21,7 @@ from ballastd.orchestrator.attribution import AttributedHold
 from ballastd.orchestrator.quickwatch import LoadSensor
 from ballastd.orchestrator.sweep import SweepReading, SweepSource
 
-__all__ = ["Bounded", "BoundedSensor", "BoundedSweeps"]
+__all__ = ["Bounded", "BoundedSensor", "BoundedSweeps", "DaemonCalls"]
 
 _T = TypeVar("_T")
 _NO_HOLDS: Final[Mapping[str, AttributedHold]] = {}
@@ -107,6 +110,43 @@ class Bounded:
             return call.result()
         finally:
             self._turn.release()
+
+
+class DaemonCalls:
+    """Awaits blocking calls, one at a time, each on a daemon thread. For one event loop.
+
+    A call has no time limit, but whoever awaits it can be cancelled at once, and neither the
+    loop nor the interpreter waits for its thread at the end, unlike one of the default executor.
+    A call that was left behind still counts: until it returns, no other one begins.
+    """
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._running: Future[object] | None = None
+
+    async def run(self, work: Callable[[], _T]) -> _T:
+        while (before := self._running) is not None and not before.done():
+            ended = asyncio.wrap_future(before)
+            try:
+                await asyncio.wait({ended})
+            finally:
+                if not ended.cancel():
+                    ended.exception()  # its own caller was told, or is gone
+        call: Future[_T] = Future()
+        call.set_running_or_notify_cancel()
+
+        def make() -> None:
+            try:
+                found = work()
+            except BaseException as exc:  # noqa: BLE001 - raised again where it is awaited
+                call.set_exception(exc)
+            else:
+                call.set_result(found)
+
+        context = contextvars.copy_context()
+        threading.Thread(target=context.run, args=(make,), name=self._name, daemon=True).start()
+        self._running = cast("Future[object]", call)
+        return await asyncio.wrap_future(call)
 
 
 class BoundedSweeps:
