@@ -128,6 +128,38 @@ def test_a_new_row_and_a_new_report_fail(
     assert f"{REPORT}:1: [unstamped_claim]" in out
 
 
+def bare(table: str) -> str:
+    return "".join(line.strip("| ") + "\n" for line in table.splitlines())
+
+
+def test_an_index_table_without_outer_pipes_is_read(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    table = TABLE + "| second, 6 ms | [b](b.md) |\n| third | none |\n"
+    found = [(claim.anchor, claim.figures) for claim in stamp.claims_of(INDEX, table)]
+    assert [anchor for anchor, _ in found] == ["a.md", "b.md", "third | none"]
+    assert [(c.anchor, c.figures) for c in stamp.claims_of(INDEX, bare(table))] == found
+    write(tmp_path, INDEX, bare(table))
+    code, out = run(tmp_path, capsys)
+    assert (code, out.count("[unstamped_claim]")) == (1, 3)
+
+
+@pytest.mark.parametrize(
+    ("text", "anchors"),
+    [
+        (TABLE + "second | [b](b.md)\n| third | [c](c.md) |\n", ["a.md", "b.md", "c.md"]),
+        ("Runs:\nRun | Report\n:-- | --:\none | [a](a.md)\n", ["a.md"]),
+        ("a \\| b | Report\n--- | ---\none | [a](a.md)\n", ["a.md"]),
+        (bare(TABLE) + "\nSee x | y.\n", ["a.md"]),
+        ("Run | Report\nis how a | b reads.\n", []),
+        ("Run | Report\n---\none | [a](a.md)\n", []),
+        ("```\n" + bare(TABLE) + "```\n", []),
+    ],
+)
+def test_what_is_a_row_of_the_index(text: str, anchors: list[str]) -> None:
+    assert [claim.anchor for claim in stamp.claims_of(INDEX, text)] == anchors
+
+
 def test_an_unknown_commit_needs_history_to_fail(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -181,6 +213,7 @@ def test_numbers_and_words_are_no_commit(
     [
         "## Example\n\n```sh\n# measured median 12 ms\n```\n",
         "## Settings\n\n| Name | Default |\n| --- | --- |\n| timeout | 30 s |\n",
+        "## Settings\n\nName | Default\n--- | ---\ntimeout | 30 s\n",
         "## Option\n\nSet `measured` to 30 s.\n",
         "## Replay\n\nA model, not a measurement:\n\n"
         "| Run | Held |\n| --- | --- |\n| one | 30 s |\n",
@@ -200,6 +233,11 @@ def test_a_fence_does_not_split_a_section_and_a_lead_in_counts() -> None:
     [
         "We measured this:\n\n- setup: idle\n- wait: 12 ms\n",
         "The measurements gave 12 ms.\n",
+        "Run | Median\n--- | ---\none | 12 ms\n",
+        "| Run | Median |\n| --- | --- |\none | 12 ms\n",
+        "Run | Median\n--- | ---\n| one | 12 ms |\n",
+        "We measured the start.\nRun | Time\n--- | ---\none | 12 ms\n",
+        "The median of a | b\nwas 12 ms.\n",
         "Startup is measured at 12 ms.\n",
         "Latency dropped from 12 to 4 ms.\n",
         "Measured 2x faster than before.\n",
