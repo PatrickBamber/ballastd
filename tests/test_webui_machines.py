@@ -471,7 +471,7 @@ def test_without_a_token_sharing_says_how_to_make_one(tmp_path: Path) -> None:
     result = settings(tmp_path, *sharing(), links=links(may_share=False))
     page = result["seen"][-1]
     assert page["pairing"]["title"] == "Set a token first"
-    assert "ballast service install --create-tokens" in words(page, "pairing-body")
+    assert "Protect ballastd with a token\u2026" in words(page, "pairing-body")
     assert sent(result) == []
 
 

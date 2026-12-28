@@ -330,6 +330,10 @@ globalThis.fetch = async (path, { method, headers, body }) => {
     if (!(route in peer) && !(route in views)) return reply(404, {});
     return reply(200, route in peer ? peer[route] : views[route]());
   }
+  if (method === "GET" && path.startsWith("phone-pairing/")) {
+    const waiting = [200, { state: "waiting", expires_in_s: 100 }];
+    return reply(...(given.looks?.shift() ?? waiting));
+  }
   if (method === "GET") {
     if (path === "activity" && world.activityFails) return reply(500, {});
     if (path === "optimise/settings") return reply(200, given.tuning);
@@ -433,6 +437,7 @@ const areas = [
   "about-notices",
   "machines",
   "pairing-body",
+  "phone-body",
   "tour-body",
   "requests",
   "choices",
@@ -483,6 +488,16 @@ const page = () => ({
     count: $("tour-count").textContent,
   },
   pairing: { open: $("pairing").open, title: $("pairing-title").textContent },
+  phone: { open: $("phone").open, title: $("phone-title").textContent },
+  signedIn: {
+    wait: $("signing-wait").hidden !== true,
+    done: $("signing-done").hidden === false,
+    tray: $("signing-tray").hidden !== true,
+    cancel: $("signing-cancel").textContent,
+    way: $("login-way").hidden !== true,
+    advanced: $("login-advanced").open,
+  },
+  focus: [...elements].find(([, element]) => element === focused)?.[0] ?? null,
   sheet: $("sheet").open,
   focused: focused?.getAttribute("data-node") ?? null,
   stored: Object.fromEntries(stored),
@@ -617,6 +632,23 @@ const steps = {
   },
   press,
   click: answer,
+  async dismiss(id) {
+    $(id).close();
+    await settle();
+  },
+  async toggle(id) {
+    $(id).open = true;
+    $(id).emit("toggle");
+    await settle();
+  },
+  async delay() {
+    world.late = deferred();
+  },
+  async arrive() {
+    world.late.resolve();
+    world.late = null;
+    await settle();
+  },
   async autoMode(mode) {
     const buttons = $("auto-optimise").descendants();
     $("auto-optimise").emit("click", buttons.find((each) => each.dataset.key === `auto-${mode}`));

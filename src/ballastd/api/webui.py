@@ -39,6 +39,8 @@ _ASSETS: Final = {
     "machines.js": "text/javascript",
     "pairing.js": "text/javascript",
     "signin.js": "text/javascript",
+    "qr.js": "text/javascript",
+    "phone.js": "text/javascript",
     "tour.js": "text/javascript",
     "start.js": "text/javascript",
     "advanced.js": "text/javascript",

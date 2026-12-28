@@ -154,6 +154,7 @@ ignore = [
 "tests/test_webui.py" = ["S603"]
 "tests/test_webui_guard_panels.py" = ["S603"]
 "tests/test_webui_guard_viewport.py" = ["S603"]
+"tests/test_webui_phone.py" = ["S603"]
 "packages/coord/src/ballastd_coord/supervisor.py" = ["S101", "S603"]
 "packages/coord/src/ballastd_coord/notify.py" = ["BLE001", "S603"]
 "packages/coord/src/ballastd_coord/mcp.py" = ["BLE001", "S603"]

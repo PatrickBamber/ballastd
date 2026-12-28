@@ -12,7 +12,7 @@ from typing import Protocol
 from ballastd.client import ApiError, DaemonUnreachable
 from ballastd.tray.local import LocalDaemon
 from ballastd.tray.model import Health, Local, Offline, Snapshot
-from ballastd.tray.session import ActionFailed, Session
+from ballastd.tray.session import ActionFailed, Phone, Session
 from ballastd.tray.setup import Blocked, NewComputer
 from ballastd.tray.view import (
     Action,
@@ -20,12 +20,15 @@ from ballastd.tray.view import (
     Confirmation,
     Confirmed,
     Entry,
+    InstallLocal,
     OpenDashboard,
+    ProtectLocal,
     Quit,
     SetUpLocal,
     StartLocal,
     build_menu,
     confirmation,
+    phone_question,
     sign_in_question,
 )
 
@@ -38,6 +41,15 @@ Here = LocalDaemon | NewComputer | Blocked
 _NOTE_S = 60.0
 _CLAIM_S = 120.0
 _CLAIM_POLL_S = 0.4
+_PHONE_POLL_S = 1.0
+_PHONE_FAILED = "The phone was not signed in. Make a new code in the dashboard"
+
+_Place = tuple[str, str | None]
+_PhoneKey = tuple[_Place, str]
+
+
+def _place(session: Session) -> _Place:
+    return session.connections[0].url, session.connections[0].uds
 
 
 class Desktop(Protocol):
@@ -69,6 +81,16 @@ def _in_background(work: Callable[..., None], *arguments: object) -> None:
     threading.Thread(target=work, args=arguments, name="ballast-tray-act", daemon=True).start()
 
 
+def _work_here(daemon: Here, action: SetUpLocal | InstallLocal | ProtectLocal) -> Callable[[], str]:
+    match action:
+        case SetUpLocal():
+            return daemon.start
+        case InstallLocal():
+            return daemon.install
+        case ProtectLocal():
+            return daemon.protect
+
+
 class TrayApp:
     def __init__(
         self,
@@ -95,6 +117,10 @@ class TrayApp:
         self._note_until = 0.0
         self._busy = False
         self._shown: tuple[object, ...] | None = None
+        self._phones: dict[_PhoneKey, tuple[Phone, str]] = {}
+        self._handled: set[_PhoneKey] = set()
+        self._asking: _PhoneKey | None = None
+        self._pending = False
 
     def run(self) -> None:
         self._desktop.run(self._start)
@@ -112,7 +138,8 @@ class TrayApp:
                 self.refresh()
             except Exception as exc:  # noqa: BLE001
                 log.warning("cannot update the tray: %s", type(exc).__name__)
-            self._wake.wait(self._interval_s)
+            wait = self._interval_s
+            self._wake.wait(min(wait, _PHONE_POLL_S) if self._pending else wait)
 
     def _redraw(self) -> None:
         """Draw during an action, which must go on even if the desktop cannot draw."""
@@ -136,6 +163,10 @@ class TrayApp:
             self._session, self._snapshot, self._local = session, snapshot, local
         self._render()
         self._announce(local)
+        try:
+            self._look_for_phones(session, snapshot, local)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("cannot look for waiting phones: %s", type(exc).__name__)
 
     def _look_here(self, watched: Session | None) -> tuple[Here, Local] | None:
         try:
@@ -156,6 +187,71 @@ class TrayApp:
         for request in new:
             name = request.name or "A dashboard"
             self._desktop.notify(f"{name} asks to link with this computer. Answer in this menu")
+
+    def _look_for_phones(
+        self, watched: Session | None, snapshot: Snapshot, local: tuple[Here, Local] | None
+    ) -> None:
+        """At the daemon whose figures are shown, and at this computer's if that is another.
+
+        One that cannot be asked keeps what was asked of it, so nothing is asked twice.
+        """
+        here = None
+        if local is not None and local[1].running:
+            here = local[0].session
+        targets: list[tuple[Session, str]] = []
+        if watched is not None and snapshot.status is not None:
+            name = snapshot.status.display_name or "the computer that this tray shows"
+            own = here is not None and _place(here) == _place(watched)
+            targets.append((watched, "this computer" if own else name))
+        if here is not None and all(_place(here) != _place(s) for s, _ in targets):
+            targets.append((here, "this computer"))
+        waiting: dict[_PhoneKey, tuple[Phone, str]] = {}
+        asked: set[_Place] = set()
+        pending = False
+        for session, machine in targets:
+            try:
+                found = session.phones()
+            except (ApiError, DaemonUnreachable, ValueError):
+                continue
+            asked.add(_place(session))
+            pending = pending or found.pending
+            for phone in found.waiting:
+                waiting[_place(session), phone.sign_in.key] = (phone, machine)
+        with self._lock:
+            self._phones, self._pending = waiting, pending
+            self._handled = {
+                key
+                for key in self._handled
+                if key in waiting or key == self._asking or key[0] not in asked
+            }
+        self._ask_about_a_phone()
+
+    def _ask_about_a_phone(self) -> None:
+        """One question at a time, never on the thread that polls."""
+        with self._lock:
+            if self._asking is not None or self._closing.is_set():
+                return
+            key = next((k for k in self._phones if k not in self._handled), None)
+            if key is None:
+                return
+            self._asking = key
+            self._handled.add(key)
+            phone, machine = self._phones[key]
+        _in_background(self._answer_phone, phone, machine)
+
+    def _answer_phone(self, phone: Phone, machine: str) -> None:
+        try:
+            if self._desktop.confirm(phone_question(phone.number, phone.access, machine)):
+                phone.sign_in.approve(phone.number)
+                self._desktop.notify("The phone is signed in")
+            else:
+                phone.sign_in.refuse()
+        except (ApiError, DaemonUnreachable, ValueError):
+            self._desktop.notify(_PHONE_FAILED)
+        finally:
+            with self._lock:
+                self._asking = None
+            self._wake.set()
 
     def _render(self) -> None:
         with self._lock:
@@ -196,9 +292,9 @@ class TrayApp:
             case StartLocal():
                 if daemon is not None:
                     self._begin(daemon.start)
-            case SetUpLocal():
+            case SetUpLocal() | InstallLocal() | ProtectLocal():
                 if daemon is not None:
-                    self._begin(daemon.start, action)
+                    self._begin(_work_here(daemon, action), action)
             case AnswerLink():
                 if daemon is not None:
                     question = None if action.access is None else action

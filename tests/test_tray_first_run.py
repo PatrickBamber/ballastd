@@ -210,7 +210,7 @@ def test_a_configuration_made_meanwhile_is_not_called_unreadable_memory(
         config.write_text("mine", "utf-8")
         return real(command, **options)
 
-    monkeypatch.setattr(setup.subprocess, "run", run)  # type: ignore[attr-defined]
+    monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(ActionFailed, match="set up here already"):
         computer.start()
     assert config.read_text("utf-8") == "mine"
@@ -227,7 +227,7 @@ def test_memory_that_cannot_be_read_is_said_as_the_command_says_it(
     def run(_: Sequence[str], **options: Any) -> Any:
         return real([sys.executable, "-c", code], **options)
 
-    monkeypatch.setattr(setup.subprocess, "run", run)  # type: ignore[attr-defined]
+    monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(ActionFailed, match="could not be read: no memory found"):
         NewComputer(tmp_path / "ballastd.toml").start()
 

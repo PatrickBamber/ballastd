@@ -75,54 +75,60 @@
     <noscript><p class="empty">This page needs JavaScript to talk to the daemon.</p></noscript>
 
     <section id="signing" class="panel login signing" aria-labelledby="signing-title" hidden>
-      <h2 id="signing-title">Is this the number in the tray?</h2>
-      <p id="signing-number" class="signing-number" role="status" aria-live="polite"></p>
-      <p>
-        The ballastd tray on this computer asks you to compare. Choose
-        <strong>Sign in</strong> there (on Windows: <strong>OK</strong>) only if both numbers are
-        the same.
-      </p>
-      <p class="soft">
-        No question to see? Look behind this window, or open the dashboard from the tray again.
-      </p>
-      <p class="waiting-line"><i></i>Waiting for your answer in the tray</p>
-      <div class="dialog-actions">
-        <button type="button" id="signing-cancel">Use a token instead</button>
+      <div id="signing-wait">
+        <h2 id="signing-title">Is this the number in the tray?</h2>
+        <p id="signing-number" class="signing-number" role="status" aria-live="polite"></p>
+        <div id="signing-tray">
+          <p>
+            The ballastd tray on this computer asks you to compare. Choose
+            <strong>Sign in</strong> there (on Windows: <strong>OK</strong>) only if both numbers are
+            the same.
+          </p>
+          <p class="soft">
+            No question to see? Look behind this window, or open the dashboard from the tray again.
+          </p>
+        </div>
+        <p id="signing-phone" hidden>
+          The ballastd tray on your computer shows a number. Choose <strong>Sign in</strong> there
+          (on Windows: <strong>OK</strong>) only if it is the same as this one.
+        </p>
+        <p class="waiting-line"><i></i>Waiting for your answer in the tray</p>
+        <div class="dialog-actions">
+          <button type="button" id="signing-cancel">Use a token instead</button>
+        </div>
+      </div>
+      <div id="signing-done" class="signing-done" role="status" hidden>
+        <svg class="done-tick" viewBox="0 0 48 48" aria-hidden="true">
+          <circle cx="24" cy="24" r="22" />
+          <path d="M14 25L21 32L35 17" />
+        </svg>
+        <p>This phone is signed in</p>
       </div>
     </section>
 
     <section id="login" class="panel login" aria-labelledby="login-title" hidden>
-      <h2 id="login-title">Sign in</h2>
+      <h2 id="login-title" tabindex="-1">Sign in</h2>
       <p id="login-where"></p>
-      <ol class="ways">
-        <li>
-          <strong>From the tray</strong>
-          <span class="soft"
-            >On the computer that runs this ballastd, click the tray icon and choose Open dashboard.
-            No token to find or type. No icon? Run <code>ballast tray</code> there.</span
-          >
-        </li>
-        <li>
-          <strong>Or with a token</strong>
-          <span class="soft"
-            >On that same computer, open the file
-            <code>~/.config/ballastd/ballastd.env</code> (<code>~</code> is your user folder). Copy
-            what follows <code>BALLASTD_MUTATE_TOKEN=</code> for full control, or
-            <code>BALLASTD_READ_TOKEN=</code> to look only.</span
-          >
-        </li>
-      </ol>
-      <form id="login-form" autocomplete="off">
-        <label for="token">Token</label>
-        <div class="field-row">
-          <input type="password" id="token" autocomplete="off" spellcheck="false" required />
-          <button type="submit" class="primary">Connect</button>
-        </div>
-        <p id="login-error" class="field-error" role="alert"></p>
-        <p class="hint">
-          Kept in this browser tab only, and forgotten when you close it or press Clear Token.
-        </p>
-      </form>
+      <p id="login-way">
+        On the computer that runs this ballastd, click the tray icon, choose
+        <strong>Open dashboard</strong> and confirm the 6-digit number. No tray icon? Start ballastd
+        from the programs menu of that computer.
+      </p>
+      <p id="login-error" class="field-error" role="alert"></p>
+      <details id="login-advanced" class="token-way">
+        <summary id="login-summary">Advanced: use a token</summary>
+        <p class="soft">For a browser on another computer whose owner was given a token.</p>
+        <form id="login-form" autocomplete="off">
+          <label for="token">Token</label>
+          <div class="field-row">
+            <input type="password" id="token" autocomplete="off" spellcheck="false" required />
+            <button type="submit" class="primary">Connect</button>
+          </div>
+          <p class="hint">
+            Kept in this browser tab only, and forgotten when you close it or press Clear Token.
+          </p>
+        </form>
+      </details>
     </section>
 
     <section id="unreachable" class="unreachable" role="alert" hidden>
@@ -420,6 +426,14 @@
       ></div>
     </dialog>
 
+    <dialog id="phone" aria-labelledby="phone-title" data-look="primary">
+      <header class="detail-head">
+        <h2 id="phone-title" tabindex="-1">Pair your phone</h2>
+        <button type="button" id="phone-close">Close</button>
+      </header>
+      <div id="phone-body" class="phone-body"></div>
+    </dialog>
+
     <dialog id="about" class="drawer" aria-labelledby="settings-title">
       <header class="detail-head">
         <h2 id="settings-title">Settings</h2>
@@ -445,20 +459,30 @@
           >.
         </p>
       </section>
+      <section class="settings" aria-labelledby="phone-section-title">
+        <h3 id="phone-section-title">Phone</h3>
+        <p class="soft">Open this dashboard on your phone by scanning a code.</p>
+        <div class="actions start">
+          <button type="button" id="phone-open">Pair phone</button>
+        </div>
+      </section>
       <section class="settings" aria-labelledby="page-title">
         <h3 id="page-title">This page</h3>
         <form id="unlock-form" class="unlock" hidden>
-          <label for="control-token">Unlock full control</label>
           <p id="unlock-help" class="soft"></p>
-          <input
-            type="password"
-            id="control-token"
-            autocomplete="off"
-            spellcheck="false"
-            aria-describedby="unlock-help"
-            required
-          />
-          <button class="primary" type="submit">Unlock full control</button>
+          <details id="unlock-advanced" class="token-way">
+            <summary id="unlock-summary">Advanced: use a token</summary>
+            <label for="control-token">Control token</label>
+            <input
+              type="password"
+              id="control-token"
+              autocomplete="off"
+              spellcheck="false"
+              aria-describedby="unlock-help"
+              required
+            />
+            <button class="primary" type="submit">Unlock full control</button>
+          </details>
           <p id="unlock-error" role="alert"></p>
         </form>
         <label class="toggle"

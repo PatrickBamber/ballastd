@@ -45,12 +45,18 @@ them are treated as security bugs:
   - Revoking ends access for every later request. A change that has begun runs to its end.
 - **Tray icon:** `ballast tray` only sends requests, with the tokens every client uses, and
   listens on nothing. It never shows or logs a token, puts none in its start-at-login entry,
-  and stops, evicts or drains only after a confirmation. The same goes for letting a dashboard in.
+  and stops, evicts or drains only after a confirmation. The same goes for letting a dashboard in. If there is no token file it can
+  have one made, private and with random tokens, when you start or protect ballastd from its menu. It never replaces one.
 - **Signing a browser in from the tray:** the address of the page holds a random ID, never a token. The
   first page that claims the ID gets a number, and gets in only if the user agrees that the tray shows the
   same one. Its session has no more rights than the tray, is kept in memory as a hash, ends after 12 hours
   or with the daemon, and cannot sign in others. `POST /sign-in/claim` and `/sign-in/redeem` need no token,
-  as the page has none yet; they read at most 1 KiB.
+  as the page has none yet; they read at most 1 KiB, and an address that fails 30 times within a minute has to wait.
+- **Pairing a phone:** the QR code holds an address of this daemon and a random ID that works once and for two minutes,
+  never a token. A signed-in dashboard can make one for no more rights than it has. The tray, which has a
+  configured token, still has to confirm the number on the phone. The daemon listens nowhere else for it: if it is bound to
+  loopback, there is no code. The page is plain HTTP, as the whole dashboard is, so on a shared network others could
+  read the session of the phone. Use Tailscale or another VPN there.
 - **Web GUI:** its files are identical for every caller and never contain a token.
   They are sent with a Content-Security-Policy that allows only the daemon's own
   scripts and styles and forbids framing. The browser keeps the token in
