@@ -25,6 +25,7 @@ from typing import IO, Any, Final
 
 from ballastd_coord import __version__
 from ballastd_coord.config import CLASSES
+from ballastd_coord.critical import MOST_IDS, TIERS
 from ballastd_coord.jobs import FINISHED
 
 __all__ = ["PROTOCOL_VERSIONS", "Server", "serve"]
@@ -127,8 +128,14 @@ def _submit(given: Json) -> Json:
         "thread": "--thread",
         "run_id": "--run-id",
         "max_wait_s": "--max-wait",
+        "tier": "--tier",
     }
     options = [f"{flag}={given[name]}" for name, flag in names.items() if name in given]
+    for name, flag in (("depends_on", "--depends-on"), ("blocks", "--blocks")):
+        if given.get(name):
+            options.append(f"{flag}={','.join(given[name])}")
+    if given.get("allow_failed_dependencies"):
+        options.append("--allow-failed-dependencies")
     if "wake" in given:
         options.append("--wake" if given["wake"] else "--no-wake")
     return _record(_bcoord("submit", "--json", *options, "--", *given["command"], cwd=cwd))
@@ -158,12 +165,15 @@ class Field:
     choices: tuple[str, ...] = ()
     low: float = 0
     high: float = 0
+    most: int = 0
+    """Of a list: how many it may hold. 0: it needs at least one and has no limit."""
 
     def schema(self) -> Json:
         found: Json = {"type": self.kind, "description": self.about}
         if self.kind == "array":
-            found |= {"items": {"type": "string"}, "minItems": 1}
-        if self.pattern:
+            item = {"type": "string"} | ({"pattern": f"^{self.pattern}$"} if self.pattern else {})
+            found |= {"items": item, **({"maxItems": self.most} if self.most else {"minItems": 1})}
+        elif self.pattern:
             found["pattern"] = f"^{self.pattern}$"
         if self.choices:
             found["enum"] = list(self.choices)
@@ -174,8 +184,7 @@ class Field:
     def problem(self, value: object) -> str:
         """What is wrong with the value, or nothing."""
         if self.kind == "array":
-            texts = isinstance(value, list) and value and all(map(_is_text, value))
-            return "" if texts else "has to be a list of text"
+            return self._wrong_list(value)
         if self.kind == "boolean":
             return "" if isinstance(value, bool) else "has to be true or false"
         if self.kind == "string":
@@ -185,6 +194,17 @@ class Field:
             return f"has to be a number ({self.kind})"
         fits = self.low <= value <= self.high
         return "" if fits else f"has to be from {self.low:g} to {self.high:g}"
+
+    def _wrong_list(self, value: object) -> str:
+        if not isinstance(value, list) or not all(map(_is_text, value)):
+            return "has to be a list of text"
+        if self.most and len(value) > self.most:
+            return f"may have at most {self.most} entries"
+        if not self.most and not value:
+            return "has to be a list of text"
+        if self.pattern and any(re.fullmatch(self.pattern, each) is None for each in value):
+            return "has an entry of the wrong form"
+        return ""
 
     def _wrong_text(self, value: object) -> str:
         if not isinstance(value, str) or not _is_text(value):
@@ -234,10 +254,17 @@ class Tool:
 
 _JOB: Final = Field("string", "The ID of the job.", needed=True, pattern="[0-9a-f]{32}")
 _CLAIM: Final = r"[A-Za-z0-9][\x21-\x7e]{0,511}"
+_EITHER_ID: Final = r"(?:[0-9a-f]{12}|[0-9a-f]{32})"
 _THREAD: Final = Field("string", "The ID of your thread, if you have one.", pattern=_CLAIM)
 
 _TOOLS: Final = (
-    Tool("get_status", "What runs and waits on this computer, and why.", _status, {}),
+    Tool(
+        "get_status",
+        "What runs and waits on this computer, and why. `schedule` has the order, what waits for "
+        "another job, and the critical path.",
+        _status,
+        {},
+    ),
     Tool("list_jobs", "The submitted jobs, newest first.", _list, {"thread": _THREAD}),
     Tool("get_job", "One job: its state, exit code and times.", _get, {"job_id": _JOB}),
     Tool(
@@ -284,6 +311,26 @@ _SUBMIT: Final = Tool(
         "thread": _THREAD,
         "run_id": Field("string", "The run of that thread.", pattern=_CLAIM),
         "max_wait_s": Field("number", "Give up if it has not begun after this.", high=31_536_000),
+        "tier": Field(
+            "string",
+            "How important it is while jobs wait. Default: queue.default_tier.",
+            choices=tuple(TIERS),
+        ),
+        "depends_on": Field(
+            "array",
+            "IDs of jobs that have to succeed before this one begins.",
+            pattern=_EITHER_ID,
+            most=MOST_IDS,
+        ),
+        "blocks": Field(
+            "array",
+            "IDs of jobs that have not begun and shall wait until this one succeeded.",
+            pattern=_EITHER_ID,
+            most=MOST_IDS,
+        ),
+        "allow_failed_dependencies": Field(
+            "boolean", "Begin also if a job in `depends_on` failed. Default: false."
+        ),
         "wake": Field("boolean", "Whether your thread is told. Default: jobs.wake."),
     },
     changes=True,

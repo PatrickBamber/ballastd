@@ -19,7 +19,10 @@ Put `bcoord run` before a heavy command. It ends with the command's own exit cod
 - If `bcoord` waits, it says why. Do not start the command a second time and do not leave `bcoord` out to get around it.
   Exit code 75 means that it gave up and started nothing: tell the user the reason it gave.
 - A long loop of your own can call `bcoord checkpoint` between two pieces of work. It pauses there while a benchmark runs.
-- `bcoord status` shows what runs and waits.
+- `bcoord status` shows what runs and waits. `bcoord queue --json` shows the order, what waits for another job, and the IDs of all.
+- If a job needs the result of another one, give it `--depends-on ID` instead of waiting yourself. It begins only after that job
+  succeeded. Exit code 76, or the state `dependency_failed`, means that it did not: nothing was started, so look at that job first.
+- Add `--tier high` or `critical` only to what others wait for, and `--tier background` to what can wait. Without a reason, leave it out.
 - `bcoord submit` prints a job ID at once. Do other work, then call `bcoord wait ID --timeout 60` (exit code 124: not done yet,
   call it again). Do not poll `bcoord status` in a loop. On Windows `submit` is not possible: use `bcoord run`.
 - Add `--wake` only if a harness is set up to wake you. Then you may end your turn, and a message starts the next one. If `submit`

@@ -22,6 +22,7 @@ from ballastd_coord import (
     host,
     jobs,
     mcp,
+    overview,
     platforms,
     runner,
     settings,
@@ -38,6 +39,7 @@ from ballastd_coord.config import (
     size,
     state_directory,
 )
+from ballastd_coord.critical import MOST_IDS, MOST_SECONDS, TIERS, identifiers
 from ballastd_coord.harness import Wake
 from ballastd_coord.jobs import Jobs, Record, UnknownJob
 from ballastd_coord.notify import Plan, check_webhook, words
@@ -54,6 +56,13 @@ def _positive(text: str) -> float:
     value = float(text)
     if not math.isfinite(value) or value <= 0:
         raise argparse.ArgumentTypeError("has to be more than 0")
+    return value
+
+
+def _estimate(text: str) -> float:
+    value = _positive(text)
+    if value > MOST_SECONDS:
+        raise argparse.ArgumentTypeError(f"has to be at most {MOST_SECONDS} seconds")
     return value
 
 
@@ -87,6 +96,21 @@ def _claim(text: str) -> str:
     return text
 
 
+def _ids(text: str) -> tuple[str, ...]:
+    try:
+        return identifiers([text])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _all_ids(found: Sequence[tuple[str, ...]]) -> tuple[str, ...]:
+    """Sorted, so that the same jobs in another order are the same request."""
+    try:
+        return tuple(sorted(identifiers(each for ids in found for each in ids)))
+    except ValueError as exc:
+        raise ConfigError(f"--depends-on or --blocks names {exc}") from None
+
+
 def _key(text: str) -> str:
     if not 1 <= len(text) <= 256 or not text.isprintable():
         raise argparse.ArgumentTypeError("has to be 1 to 256 printable characters")
@@ -113,9 +137,35 @@ def _run_options(run: argparse.ArgumentParser) -> None:
     )
     run.add_argument(
         "--estimate",
-        type=_positive,
+        type=_estimate,
         metavar="SECONDS",
         help="how long it will take (queue.policy shortest)",
+    )
+    run.add_argument(
+        "--tier",
+        choices=tuple(TIERS),
+        help="how important it is while jobs wait for their turn (default: queue.default_tier)",
+    )
+    run.add_argument(
+        "--depends-on",
+        type=_ids,
+        action="append",
+        default=[],
+        metavar="ID[,ID]",
+        help=f"begin only after these jobs succeeded; may be repeated, at most {MOST_IDS} jobs",
+    )
+    run.add_argument(
+        "--blocks",
+        type=_ids,
+        action="append",
+        default=[],
+        metavar="ID[,ID]",
+        help="these jobs, which have not begun, wait until this one succeeded",
+    )
+    run.add_argument(
+        "--allow-failed-dependencies",
+        action="store_true",
+        help="begin also if a job that it depends on failed, gave up or was cancelled",
     )
     run.add_argument("--max-wait", type=_seconds, metavar="SECONDS", help="give up after this")
     run.add_argument(
@@ -192,6 +242,10 @@ def _parser() -> argparse.ArgumentParser:
     status = commands.add_parser("status", help="what runs, what waits and why")
     status.add_argument("job", metavar="ID", nargs="?", help="only this submitted job")
     status.add_argument("--json", action="store_true", dest="as_json")
+    queue = commands.add_parser(
+        "queue", help="what runs, what is next, what waits for another job, and the critical path"
+    )
+    queue.add_argument("--json", action="store_true", dest="as_json")
     enable = commands.add_parser("enable", help="turn it on: write the configuration")
     enable.add_argument(
         "--skill",
@@ -327,6 +381,7 @@ def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
     policy = runner.policy_of(config.queue, found)
     memory = platform.memory()
     classes = {kind: platform.gives(kind, config) for kind in CLASSES}
+    schedule = overview.overview(config, registry, found)
     if as_json:
         data = {
             "enabled": config.enabled,
@@ -341,6 +396,7 @@ def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
             "headroom_bytes": config.headroom_bytes,
             "queue": {**asdict(config.queue), "in_force": policy},
             "jobs": [asdict(job) for job in jobs],
+            "schedule": schedule,
         }
         print(json.dumps(data, indent=2))
         return 0
@@ -365,7 +421,24 @@ def _status(config: Config, registry: Registry, *, as_json: bool) -> int:
         why = f": {job.why}" if job.why else ""
         whose = f", for thread {job.thread}" if job.thread else ""
         print(f"{job.state}: {job.name} ({job.id}), {job.kind}{needs}{whose}{why}")
+    if schedule["problem"]:
+        print(f"problem: {schedule['problem']}")
+    elif path := schedule["critical_path"]["jobs"]:
+        print(f"critical path: {' -> '.join(path)}; see `bcoord queue`")
     return 0
+
+
+def _queue(config: Config, registry: Registry, *, as_json: bool) -> int:
+    found = overview.overview(config, registry, host.Ballast().status())
+    print(json.dumps(found, indent=2) if as_json else "\n".join(overview.lines(found)))
+    return 0
+
+
+def _submitted_as() -> str:
+    """The ID of the submitted job that this process is the ``bcoord run`` of. Not from
+    ``BCOORD_ASYNC_JOB``: whatever the command starts has that too."""
+    told = os.environ.get("BCOORD_COMMAND_PID", "")
+    return Path(told).parent.name if told else ""
 
 
 def _run(
@@ -388,6 +461,11 @@ def _run(
         run_id=arguments.run_id or "",
         priority=arguments.priority,
         estimate_s=arguments.estimate or 0.0,
+        tier=arguments.tier or "",
+        depends_on=_all_ids(arguments.depends_on),
+        blocks=_all_ids(arguments.blocks),
+        allow_failed=arguments.allow_failed_dependencies,
+        submitted=_submitted_as(),
     )
     return runner.execute(request, config, registry)
 
@@ -429,8 +507,12 @@ def _options(arguments: argparse.Namespace, thread: str) -> tuple[str, ...]:
         "--max-wait": arguments.max_wait,
         "--thread": thread or None,
         "--run-id": arguments.run_id,
+        "--tier": arguments.tier,
+        "--depends-on": ",".join(_all_ids(arguments.depends_on)) or None,
+        "--blocks": ",".join(_all_ids(arguments.blocks)) or None,
     }
-    return tuple(f"{name}={value}" for name, value in given.items() if value is not None)
+    also = ("--allow-failed-dependencies",) if arguments.allow_failed_dependencies else ()
+    return (*(f"{name}={value}" for name, value in given.items() if value is not None), *also)
 
 
 def _submit(
@@ -441,6 +523,10 @@ def _submit(
         return 2
     if arguments.cpus is not None and config.enabled and not config.limits_allowed:
         runner.say("--cpus is not allowed: run `bcoord config set limits.allowed true`")
+        return 2
+    depends_on, blocks = _all_ids(arguments.depends_on), _all_ids(arguments.blocks)
+    if (depends_on or blocks) and not config.enabled:
+        runner.say("off, so nobody looks after dependencies: run `bcoord enable`")
         return 2
     if shutil.which(command[0]) is None:
         runner.say(f"command not found: {command[0]}")
@@ -458,6 +544,11 @@ def _submit(
             thread=thread,
             run_id=arguments.run_id or "",
             wake=bool(wake.argv),
+            tier=arguments.tier or "",
+            priority=arguments.priority,
+            estimate_s=arguments.estimate or 0.0,
+            depends_on=depends_on,
+            blocks=blocks,
         ),
         key=arguments.key or "",
         plan=_plan(arguments, config, wake),
@@ -630,6 +721,7 @@ def _main(argv: Sequence[str] | None) -> int:
             if arguments.job
             else _status(load(), registry, as_json=arguments.as_json)
         ),
+        "queue": lambda: _queue(load(), registry, as_json=arguments.as_json),
         "submit": lambda: _submit(arguments, given[at + 1 :], load(), registry),
         "jobs": lambda: _jobs(arguments, load(), registry),
         "wait": lambda: _wait(arguments, load(), registry),
