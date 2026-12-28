@@ -35,6 +35,7 @@ The daemon is `ballastd`, the command is `ballast`.
 | Dry run | `ballast plan NAME` says what would happen, and changes nothing |
 | Room for workers | `ballast headroom` says how many more parallel workers fit in memory now. Advice only; CPU load and VRAM are not counted |
 | Optimise | Offers to stop vLLM workloads that nobody uses, or does it itself if you turn that on. Names a KV cache that is too big |
+| Memory guard | `ballast-guard -- pytest -n auto` waits for memory and caps the workers. Work started without it is only lowered in priority unless you allow [more](https://github.com/PatrickBamber/ballastd/blob/main/docs/how-to/guard-heavy-work.md) |
 | Dashboard | Web page served by the daemon at `/ui` |
 | Linked machines | One dashboard for several computers, directly and encrypted, without an account |
 | Tray icon | Health and controls next to the clock |

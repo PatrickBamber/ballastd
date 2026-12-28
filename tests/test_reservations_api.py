@@ -93,14 +93,21 @@ def test_closed_stdio_session_cannot_leave_a_late_admission(tmp_path: Path) -> N
     run_app(tmp_path, scenario)
 
 
-def _open_sessions(
+async def _open_sessions(
     c: AsgiClient, count: int, monkeypatch: pytest.MonkeyPatch
 ) -> list[tuple[str, AsgiClient, asyncio.Task[Any]]]:
-    """Each has a connection of its own; ``gone`` of its client ends it."""
+    """Each has a connection of its own; ``gone`` of its client ends it.
+
+    The next one is opened only once the one before has its key, so that the order is sure."""
     keys = [f"{n:032x}" for n in range(1, count + 1)]
-    left = iter(keys)
+    taken: list[str] = []
+
+    def take(_length: int) -> str:
+        taken.append(keys[len(taken)])
+        return taken[-1]
+
     monkeypatch.setattr("ballastd.api.server.local_boot_id", lambda: "here")
-    monkeypatch.setattr("ballastd.api.server.secrets.token_hex", lambda _n: next(left))
+    monkeypatch.setattr("ballastd.api.server.secrets.token_hex", take)
     opened = []
     for key in keys:
         proxy = AsgiClient(c.app)
@@ -111,6 +118,9 @@ def _open_sessions(
                 asyncio.create_task(proxy.request("POST", "/mcp/session", {"boot_id": "here"})),
             )
         )
+        async with asyncio.timeout(10):
+            while key not in taken:
+                await asyncio.sleep(0.001)
     return opened
 
 
@@ -128,7 +138,7 @@ def test_stdio_session_releases_only_what_it_reserved(
 ) -> None:
     async def scenario(c: AsgiClient) -> None:
         plain = (await _reserve(c, size="1GiB"))["reservation"]["reservation_id"]
-        first, second = _open_sessions(c, 2, monkeypatch)
+        first, second = await _open_sessions(c, 2, monkeypatch)
         await asyncio.sleep(0.05)
         mine = (await _reserve_in(c, first[0])).data["reservation"]["reservation_id"]
         theirs = (await _reserve_in(c, second[0])).data["reservation"]["reservation_id"]
@@ -149,7 +159,7 @@ def test_stdio_session_ends_a_waiting_admission(
 ) -> None:
     async def scenario(c: AsgiClient) -> None:
         blocker = (await _reserve(c, bytes=50 * GIB))["reservation"]["reservation_id"]
-        ((key, proxy, opened),) = _open_sessions(c, 1, monkeypatch)
+        ((key, proxy, opened),) = await _open_sessions(c, 1, monkeypatch)
         await asyncio.sleep(0.05)
         waiting = asyncio.create_task(_reserve_in(c, key, bytes=40 * GIB, wait_s=30))
         await asyncio.sleep(0.2)
@@ -167,7 +177,7 @@ def test_stdio_reservations_outlive_a_shutdown_of_the_daemon(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def scenario(c: AsgiClient) -> None:
-        ((key, _, opened),) = _open_sessions(c, 1, monkeypatch)
+        ((key, _, opened),) = await _open_sessions(c, 1, monkeypatch)
         await asyncio.sleep(0.05)
         made = (await _reserve_in(c, key)).data["reservation"]["reservation_id"]
         runtime = c.app.state.runtime
@@ -230,7 +240,7 @@ def test_a_failed_release_of_an_ended_session_is_tried_again(
     monkeypatch.setattr("ballastd.api.server._RELEASE_AGAIN_S", (0.01, 0.01))
 
     async def scenario(c: AsgiClient) -> None:
-        ((key, proxy, opened),) = _open_sessions(c, 1, monkeypatch)
+        ((key, proxy, opened),) = await _open_sessions(c, 1, monkeypatch)
         await asyncio.sleep(0.05)
         await _reserve_in(c, key)
         orch = c.app.state.runtime.orchestrator

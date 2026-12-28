@@ -16,6 +16,8 @@ With `$XDG_CONFIG_HOME` set, use it instead of `~/.config` throughout.
 
 Exit codes: 0 ok, 1 check failed / service manager error / service not running, 2 invalid input or config, 3 daemon unreachable, 4 refused, 5 auth, 6 unavailable, 7 lease/reservation lost. macOS: the `process` driver runs native workloads in process groups, measured with `ps` and `vm_stat`; no docker workloads, `--cgroup` or `calibrate` (`--platform launchd` installs a LaunchAgent). Windows: the daemon runs natively with the `process` driver (Job Objects; workloads end when the daemon exits; not on the Microsoft Store's Python; no Docker workloads or Unix sockets; `service uninstall --drain` is not supported, run `ballast drain --close` first). Hardware: verified on Linux with a DGX Spark (GB10), macOS Apple Silicon (M2 Pro) and Windows 11 with an AMD card; Linux AMD and discrete NVIDIA are not hardware-verified.
 
+Heavy work that needs no lease (test suites, builds): run it as `ballast-guard -- <argv>` (for example `ballast-guard -- pytest -n auto`); it caps the workers and waits for memory. Work started without it is only lowered in priority by default. See [docs/how-to/guard-heavy-work.md](docs/how-to/guard-heavy-work.md).
+
 `ballast bench` measures what ballastd costs on this machine (no workload is touched); `ballast tune` proposes settings from it and `ballast tune --apply` applies them. MCP: `run_benchmark`, `plan_tuning`, `apply_tuning`, only when the user asks.
 
 ## Agent workflow
@@ -36,6 +38,7 @@ The CLI finds a local daemon without flags: `[api]` of `~/.config/ballastd/balla
 - [AGENTS.md](AGENTS.md): layout, invariants, commands, API, MCP tools, exit codes
 - [docs/SETUP.md](docs/SETUP.md): step-by-step setup per platform, tokens, service and linked machines
 - [docs/REFERENCE.md](docs/REFERENCE.md): memory accounting, platform notes, configuration, CLI and API details
+- [docs/how-to/guard-heavy-work.md](docs/how-to/guard-heavy-work.md), [docs/reference/guard.md](docs/reference/guard.md): the memory guard
 - [docs/QUEUE.md](docs/QUEUE.md): who goes first when several requests wait for memory
 - [docs/PLUGINS.md](docs/PLUGINS.md): Claude Code, Codex and ChatGPT plugins (local installation)
 - [docs/verify-ballastd.md](docs/verify-ballastd.md): behavior-first E2E verification runbook
