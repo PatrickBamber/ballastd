@@ -1,0 +1,119 @@
+"""The process tables of the memory guard, and how it lists who is in a workload's scope."""
+
+from __future__ import annotations
+
+import ctypes
+import subprocess
+import threading
+from typing import Any
+
+import pytest
+
+from ballastd.guard import processes, windows
+from ballastd.probes.cgroup_v2 import CgroupV2Probe
+from ballastd.probes.process_group import ProcessGroupProbe
+from ballastd.probes.windows_jobs import WindowsJobProbe, job_name
+from tests.test_guard_platform import BOOT, FakeLibproc, FakeWindowsApi, detail
+from tests.windows_fakes import FakeWindows
+
+SCOPE = "/ballast/workload"
+US = 1_000_000
+
+
+def test_the_group_of_a_workload_is_listed() -> None:
+    def ps(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        began = "Tue Dec 22 09:05:01 2026"
+        rows = [(70, "S"), (71, "S"), (72, "Z")]
+        text = "".join(f"{pid} 70 {state} 100 {began}\n" for pid, state in rows)
+        return subprocess.CompletedProcess(argv, 0, text, "")
+
+    read = processes.scope_reader(ProcessGroupProbe(runner=ps))
+    assert read is not None
+    assert read("/ballast-pgrp/70-1") == (70, 71)
+
+
+def test_the_job_of_a_workload_is_listed_through_its_bookkeeping() -> None:
+    host = FakeWindows()
+    probe = WindowsJobProbe(host.api, boot_id=BOOT)
+    probe.create(SCOPE)
+    leader = host.spawn()
+    probe.adopt(SCOPE, leader.pid)
+    worker = host.spawn(parent=leader.pid)
+    host.jobs[job_name(SCOPE)].pids.append(worker.pid)
+    read = processes.scope_reader(probe)
+    assert read is not None
+    assert set(read(SCOPE)) == {leader.pid, worker.pid}
+    assert read("/ballast/no-such") == ()
+
+
+def test_the_cgroup_reader_is_the_probes_own() -> None:
+    probe = CgroupV2Probe()
+    assert processes.scope_reader(probe) == probe.scope_pids
+    assert processes.scope_reader(object()) is None
+
+
+def test_a_windows_process_asked_for_is_read_first_and_outside_the_budget() -> None:
+    api = FakeWindowsApi()
+    api.listed = [detail(8, 0, 100, memory=1), detail(16, 0, 300, memory=9)]
+    ticks = iter(range(100))
+    table = processes.WindowsProcessTable(
+        api, boot_id=lambda: BOOT, budget_s=1.0, clock=lambda: float(next(ticks))
+    )
+    assert {row.key.pid: row.mine for row in table.read(first=8)} == {8: True, 16: True}
+    assert api.commands == [8, 16]
+
+
+def test_a_windows_table_is_read_by_one_thread_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = FakeWindowsApi()
+    api.listed = [detail(8, 0, 100)]
+    inside = threading.Event()
+    release = threading.Event()
+    running: list[int] = []
+    most: list[int] = []
+    listed = api.process_details
+
+    def slow() -> tuple[windows.ProcessDetail, ...]:
+        running.append(1)
+        most.append(len(running))
+        inside.set()
+        release.wait(0.5)
+        running.pop()
+        return listed()
+
+    monkeypatch.setattr(api, "process_details", slow)
+    table = processes.WindowsProcessTable(api, boot_id=lambda: BOOT)
+    threads = [threading.Thread(target=table.read) for _ in range(2)]
+    threads[0].start()
+    assert inside.wait(5)
+    threads[1].start()
+    threads[1].join(0.1)
+    release.set()
+    for thread in threads:
+        thread.join(5)
+    assert max(most) == 1
+
+
+@pytest.mark.parametrize(("numbers", "own"), [({}, True), ({1: 5}, False), ({7: 0}, False)])
+def test_a_macos_zombie_or_another_real_user_is_not_our_own(
+    numbers: dict[int, int], own: bool
+) -> None:
+    class Library(FakeLibproc):
+        def proc_pidinfo(self, pid: int, a: int, b: int, ref: Any, size: int) -> int:
+            found = super().proc_pidinfo(pid, a, b, ref, size)
+            ref._obj.numbers[7] = 501
+            for index, value in numbers.items():
+                ref._obj.numbers[index] = value
+            return found
+
+    def ps(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    identity = processes.MacosIdentity(ps, library=Library({9: (501, 5 * US, 0)}), euid=501)
+    assert (identity.own(9) is not None) is own
+
+
+def test_the_reserved_argument_of_a_state_change_is_32_bits() -> None:
+    for _, _, argtypes in windows._STATE_CHANGE:
+        assert argtypes[-1] is ctypes.c_uint32

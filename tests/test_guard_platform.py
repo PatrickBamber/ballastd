@@ -368,6 +368,30 @@ def test_linux_lower_and_restore_thread_by_thread(tmp_path: Path) -> None:
     assert calls.nice == {10: 10, 15: 10, 16: 10}
 
 
+class StubbornCalls(FakeLinuxCalls):
+    """One thread whose scheduler cannot be set back."""
+
+    def set_scheduler(self, tid: int, policy: int) -> None:
+        if tid == 15 and policy == 0:
+            raise PermissionError("not allowed")
+        super().set_scheduler(tid, policy)
+
+
+def test_linux_restore_tries_every_thread_and_then_tells(tmp_path: Path) -> None:
+    linux_process(tmp_path, 10, threads=(15, 16))
+    calls = StubbornCalls()
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    key = ProcessKey(10, 500)
+    peeked = guard.peek(key, nice=True)
+    assert calls.io == calls.sched == calls.nice == {}
+    assert guard.lower(key, nice=True) == peeked
+    with pytest.raises(ControlError):
+        guard.restore(key, peeked)
+    assert calls.io == {10: 0, 15: 0, 16: 0}
+    assert calls.sched == {10: 0, 15: 3, 16: 0}
+    assert guard.peek(ProcessKey(10, 500), nice=False) != {}
+
+
 def lstart(second: int) -> str:
     return time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(second))
 
@@ -386,6 +410,7 @@ class FakeLibproc:
         user, begun, _footprint = self.processes[pid]
         info = ref._obj
         info.numbers[5] = user
+        info.numbers[7] = user
         info.start_s, info.start_us = divmod(begun, 1_000_000)
         return size
 
@@ -479,6 +504,8 @@ def test_macos_control() -> None:
     guard.resume(key)
     guard.terminate(key)
     assert [pid for pid, _ in calls.signals] == [100, 100, 100]
+    assert guard.peek(key, nice=True) == {"background": 0, "nice": 0}
+    assert calls.priorities == []
     previous = guard.lower(key, nice=True)
     assert previous == {"background": 0, "nice": 0}
     assert calls.priorities == [(4, 100, 0x1000), (0, 100, 10)]
@@ -636,6 +663,8 @@ def test_windows_control() -> None:
     guard.close()
     assert api.states == set()
 
+    assert guard.peek(key, nice=False) == {"priority_class": 0x20}
+    assert api.alive[8][2] == 0x20
     previous = guard.lower(key, nice=False)
     assert previous == {"priority_class": 0x20}
     assert api.alive[8][2] == BELOW_NORMAL_PRIORITY_CLASS
@@ -658,6 +687,17 @@ def test_windows_control() -> None:
     assert guard.pause_problem() is not None
     with pytest.raises(ControlError, match="not possible"):
         guard.pause(key)
+
+
+def test_windows_forgets_the_state_of_a_process_that_ended() -> None:
+    api = FakeWindowsApi()
+    guard = control.WindowsControl(api, pid=4000)
+    key = ProcessKey(8, 100)
+    guard.pause(key)
+    del api.alive[8]
+    guard.forget(key)
+    assert api.states == set()
+    guard.forget(key)
 
 
 def test_platforms() -> None:

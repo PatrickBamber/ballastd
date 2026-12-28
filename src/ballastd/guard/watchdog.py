@@ -20,6 +20,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import IO, Any, Final, Protocol
 
+from ballastd.errors import BallastError
 from ballastd.guard import holds
 from ballastd.guard.model import GuardHost
 
@@ -79,7 +80,13 @@ def watch(
                 break
     journal = holds.Journal(path)
     records, _ = journal.load()
-    holds.release(records, host.control, host.table.boot_id())
+    boot_id = host.table.boot_id()
+    current = [each for each in records if each.boot_id == boot_id]
+    born: tuple[holds.Hold, ...] = ()
+    if any(each.lowered for each in current):
+        with suppress(BallastError, OSError):
+            born = holds.born_of(current, host.table.read())
+    holds.release([*records, *born], host.control, boot_id)
     return why
 
 
@@ -126,13 +133,17 @@ class Watchdog:
         self._spawn = spawn
         self._start_s = start_s
         self._process: subprocess.Popen[bytes] | None = None
+        self._lock = threading.RLock()
 
     def alive(self) -> bool:
-        return self._process is not None and self._process.poll() is None
+        process = self._process
+        return process is not None and process.poll() is None
 
     def ensure(self) -> bool:
-        if self.alive():
-            return True
+        with self._lock:
+            return self.alive() or self._start()
+
+    def _start(self) -> bool:
         self.close()
         try:
             process = self._spawn(self.path)
@@ -144,24 +155,28 @@ class Watchdog:
             reader = threading.Thread(target=lambda: ready.append(output.readline()), daemon=True)
             reader.start()
             reader.join(self._start_s)
-        self._process = process
         if ready and ready[0].strip() == _READY.strip():
+            self._process = process
             return True
         process.kill()
-        self.close()
+        self._end(process)
         return False
 
     def beat(self) -> None:
-        process = self._process
-        if process is not None and process.stdin is not None:
-            with suppress(OSError, ValueError):
-                process.stdin.write(b"\n")
-                process.stdin.flush()
+        with self._lock:
+            process = self._process
+            if process is not None and process.stdin is not None:
+                with suppress(OSError, ValueError):
+                    process.stdin.write(b"\n")
+                    process.stdin.flush()
 
     def close(self) -> None:
-        process, self._process = self._process, None
-        if process is None:
-            return
+        with self._lock:
+            process, self._process = self._process, None
+            if process is not None:
+                self._end(process)
+
+    def _end(self, process: subprocess.Popen[bytes]) -> None:
         if process.stdin is not None:
             with suppress(OSError):
                 process.stdin.close()

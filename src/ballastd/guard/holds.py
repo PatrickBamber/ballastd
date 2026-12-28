@@ -9,16 +9,31 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
 from ballastd import hostos
-from ballastd.guard.model import ControlError, ProcessControl, ProcessGone, ProcessKey
+from ballastd.guard.model import (
+    ControlError,
+    ProcessControl,
+    ProcessGone,
+    ProcessKey,
+    ProcessRow,
+)
 
-__all__ = ["FILE_NAME", "MOST_HOLDS", "Hold", "Journal", "release"]
+__all__ = [
+    "FILE_NAME",
+    "MOST_HOLDS",
+    "Hold",
+    "Journal",
+    "born_of",
+    "heirs",
+    "release",
+    "shared",
+]
 
 FILE_NAME: Final = "guard-held.json"
 BAD_NAME: Final = "guard-held.bad"
@@ -102,6 +117,8 @@ class Journal:
         """Atomic and durable. Raises :class:`OSError` and leaves the old file if it cannot."""
         if len(holds) > MOST_HOLDS:
             raise OSError("too many processes to record")
+        if any(len(each.previous) > _MOST_PRIORITIES for each in holds):
+            raise OSError("too many threads to record")
         data = json.dumps(
             [
                 {
@@ -115,6 +132,8 @@ class Journal:
                 for each in holds
             ]
         ).encode()
+        if len(data) + sum(each.paused + each.lowered for each in holds) > _MOST_BYTES:
+            raise OSError("too much to record")
         temporary = self.path.with_name(f".guard-held-{os.getpid()}.tmp")
         temporary.unlink(missing_ok=True)
         fd = hostos.open_private(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _FEATURE)
@@ -138,6 +157,48 @@ class Journal:
         temporary.replace(self.path)
 
 
+def shared(previous: Mapping[str, int]) -> dict[str, int]:
+    """What also holds for a child: all but the figures of single threads."""
+    return {name: value for name, value in previous.items() if ":" not in name}
+
+
+def heirs(
+    sources: Collection[ProcessKey],
+    rows: Collection[ProcessRow],
+    skip: Collection[ProcessKey] = (),
+) -> Iterator[tuple[ProcessRow, ProcessKey]]:
+    """Every descendant of ``sources`` with the source it comes from, parents first.
+
+    What is in ``skip`` or belongs to another user is left out, with what is below it."""
+    children: dict[int, list[ProcessRow]] = {}
+    for row in rows:
+        children.setdefault(row.parent, []).append(row)
+    queue = [(row, row.key) for row in rows if row.key in sources]
+    seen = {key for _, key in queue}
+    while queue:
+        parent, source = queue.pop()
+        for row in children.get(parent.key.pid, ()):
+            if row.key in seen or row.key in skip or not row.mine:
+                continue
+            if row.key.started >= parent.key.started:
+                seen.add(row.key)
+                queue.append((row, source))
+                yield row, source
+
+
+def born_of(records: Collection[Hold], rows: Collection[ProcessRow]) -> tuple[Hold, ...]:
+    """Records for what lowered processes started and nothing was written down for.
+
+    A child inherits the lowered priority of its parent."""
+    lowered = {each.key: each for each in records if each.lowered}
+    known = {each.key for each in records}
+    return tuple(
+        Hold(row.key, lowered[source].boot_id, lowered=True, previous=previous)
+        for row, source in heirs(lowered.keys(), rows, known)
+        if (previous := shared(lowered[source].previous))
+    )
+
+
 def release(
     holds: Collection[Hold], control: ProcessControl, boot_id: str
 ) -> tuple[tuple[Hold, ...], tuple[str, ...]]:
@@ -158,6 +219,7 @@ def release(
                 control.restore(hold.key, hold.previous)
                 lowered = False
         except ProcessGone:
+            control.forget(hold.key)
             continue
         except (ControlError, OSError) as exc:
             problems.append(f"process {hold.key.pid} could not be released: {exc}")

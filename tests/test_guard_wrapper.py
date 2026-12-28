@@ -3,7 +3,10 @@ Python program of these tests."""
 
 from __future__ import annotations
 
+import importlib
 import json
+import os
+import signal
 import subprocess
 import sys
 import time
@@ -173,7 +176,7 @@ def test_another_process_cannot_take_a_held_slot(
     [
         ("(A;OICI;FA;;;ME)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", False),
         ("(A;ID;0x1200a9;;;BU)(A;ID;FR;;;WD)", False),
-        ("(A;OICIIO;GA;;;WD)", False),
+        ("(A;OICIIO;GA;;;WD)", True),
         ("(A;ID;FA;;;S-1-15-3-1024-1)", False),
         ("(A;OICIID;0x1301bf;;;S-1-5-21-1-2-3-1004)", True),
         ("(A;;FA;;;WD)", True),
@@ -230,3 +233,77 @@ def test_the_command_runs_on_without_its_ticket(
     assert err.count(text) == 1
     assert [method for method, path in client.calls if path == "/guard/tickets"] == ["POST"]
     assert client.calls[-1][0] == "DELETE"
+
+
+def test_a_nested_guard_keeps_the_lower_number_of_its_command(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BALLAST_GUARD_TICKET", "grd-" + "0" * 16)
+    monkeypatch.setenv("BALLAST_GUARD_WORKERS", "8")
+    out = tmp_path / "env.json"
+    (tmp_path / "pytest.py").write_text(
+        "import json, os, sys\njson.dump(dict(os.environ), open(os.environ['OUT'], 'w'))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setenv("OUT", str(out))
+    nowhere = f"http://127.0.0.1:{free_port()}"
+    result = invoke("--url", nowhere, "--", sys.executable, "-m", "pytest", "-n", "2")
+    assert result.exit_code == 0, result.output
+    env = json.loads(out.read_text())
+    assert env["BALLAST_GUARD_WORKERS"] == env["CARGO_BUILD_JOBS"] == "2"
+
+
+INTERRUPTED = """
+import os, sys
+os.close(os.open(sys.argv[2], os.O_RDONLY))
+from ballastd.client import BallastClient
+from ballastd.guard import wrapper
+
+child = (
+    "import signal, sys, time\\n"
+    "seen = []\\n"
+    "signal.signal(signal.SIGINT, lambda *_: seen.append(1))\\n"
+    "signal.signal(signal.SIGTERM, lambda *_: seen.append(1))\\n"
+    "open(sys.argv[1] + '.ready', 'w').close()\\n"
+    "end = time.monotonic() + 2\\n"
+    "while time.monotonic() < end: time.sleep(0.05)\\n"
+    "open(sys.argv[1], 'w').write(str(len(seen)))\\n"
+)
+os.environ["BALLAST_GUARD_TICKET"] = "grd-" + "0" * 16
+argv = (sys.executable, "-c", child, sys.argv[1])
+sys.exit(wrapper.run(BallastClient("http://127.0.0.1:9"), wrapper.GuardRun(argv)))
+"""
+
+
+def wait_for(path: Path) -> None:
+    deadline = time.monotonic() + 20
+    while not path.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a controlling terminal")
+@pytest.mark.parametrize("how", ["terminal", "kill"])
+def test_an_interrupt_reaches_the_command_once(home: Path, tmp_path: Path, how: str) -> None:
+    pty: Any = importlib.import_module("pty")
+    posix: Any = importlib.import_module("os")
+    out = tmp_path / "count"
+    terminal, other = pty.openpty()
+    helper = subprocess.Popen(
+        [sys.executable, "-c", INTERRUPTED, str(out), posix.ttyname(other)],
+        start_new_session=True,
+    )
+    try:
+        wait_for(out.with_name("count.ready"))
+        if how == "terminal":
+            os.write(terminal, b"\x03")
+        else:
+            helper.send_signal(signal.SIGTERM)
+        wait_for(out)
+        time.sleep(0.2)
+        assert out.read_text() == "1"
+    finally:
+        helper.wait(timeout=20)
+        os.close(terminal)
+        os.close(other)

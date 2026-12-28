@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -271,7 +272,9 @@ def test_workloads_and_reservation_targets_are_never_touched(tmp_path: Path) -> 
         scopes=scopes,
     )
     guard._snapshot()
-    assert guard._pids == (11, 12, 21, 31, 32)
+    assert guard._workload_pids() == (11, 12, 21, 31, 32)
+    members["/a/held"] = (31, 33)
+    assert guard._workload_pids() == (11, 12, 21, 31, 33)
 
 
 def test_a_host_that_cannot_be_made_leaves_the_guard_unsupported(
@@ -363,5 +366,58 @@ def test_relief_is_applied_only_while_it_is_still_asked(
             optimiser.on_plan = lambda: setattr(guard, "_asked", None)
         await guard._relieve(optimiser)
         assert optimiser.applied == applied
+
+    asyncio.run(run())
+
+
+def test_closing_releases_before_it_waits_for_a_slow_look(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        guard = GuardService(
+            GuardSettings(),
+            tmp_path,
+            None,
+            cast(Orchestrator, None),
+            cast(StateStore, None),
+        )
+        closed: list[bool] = []
+        monkeypatch.setattr(guard.engine, "close", lambda: closed.append(True))
+        slow = asyncio.create_task(asyncio.sleep(30))
+        guard._loop = slow
+        await guard.close(0.5)
+        assert closed == [True]
+        slow.cancel()
+
+    asyncio.run(run())
+
+
+def test_scopes_are_walked_away_from_the_event_loop(tmp_path: Path) -> None:
+    walked: list[int] = []
+
+    def scopes(_: str) -> tuple[int, ...]:
+        walked.append(threading.get_ident())
+        return (12,)
+
+    lease = SimpleNamespace(process=SimpleNamespace(pid=11, cgroup_path="/a/lease"))
+    ledger = SimpleNamespace(topology=SimpleNamespace(pools=()), headroom=dict)
+    host = SyntheticGuardHost()
+
+    async def run() -> None:
+        guard = GuardService(
+            GuardSettings(interval_s=0.2),
+            tmp_path,
+            host.host,
+            cast(Orchestrator, SimpleNamespace(ledger=ledger)),
+            cast(StateStore, _Store([cast(Lease, lease)], [])),
+            scopes=scopes,
+            recover=False,
+        )
+        guard._snapshot()
+        assert not walked
+        guard.start(_Optimiser())
+        await eventually(lambda: bool(walked))
+        await guard.close(5)
+        assert threading.get_ident() not in walked
 
     asyncio.run(run())

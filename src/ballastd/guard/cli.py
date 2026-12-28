@@ -349,7 +349,9 @@ def set_(
     """Change settings: ballast-guard set max_guarded=3 worker_bytes=512MiB renice=on"""
     values = {}
     for change in changes:
-        name, _, text = change.partition("=")
+        name, equals, text = change.partition("=")
+        if not equals:
+            raise click.BadParameter("has to be NAME=VALUE", param_hint="NAME=VALUE")
         values[name] = _value(name, text)
     _change(values, url, uds, token, as_json)
 

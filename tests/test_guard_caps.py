@@ -190,3 +190,34 @@ def test_a_number_of_the_user_behind_auto_is_never_raised(argv: list[str]) -> No
 def test_arguments_are_never_split() -> None:
     argv = ["bash", "-c", "pytest -n 8 'a b'"]
     assert plan(argv, {}, cpus=CPUS).apply(2)[0] == argv
+
+
+@pytest.mark.parametrize(
+    ("command", "out"),
+    [
+        ("make -j all", "make -j8 all"),
+        ("make --jobs", "make --jobs=8"),
+        ("make -kj", "make -kj8"),
+        ("cmake --build out -j", "cmake --build out -j8"),
+    ],
+)
+def test_an_unlimited_j_is_always_limited(command: str, out: str) -> None:
+    argv, _ = plan(command.split(), {}, cpus=4).apply(8)
+    assert " ".join(argv) == out
+
+
+def test_unlimited_makeflags_are_always_limited() -> None:
+    _, env = plan(["make", "all"], {"MAKEFLAGS": "-j"}, cpus=4).apply(8)
+    assert env["MAKEFLAGS"] == "-j8"
+
+
+@pytest.mark.parametrize(
+    ("limit", "asked", "out"),
+    [("2", 2, "vitest run"), ("8", 8, "vitest --maxWorkers=3 run")],
+)
+def test_vitest_is_never_raised_above_its_variable(limit: str, asked: int, out: str) -> None:
+    found = plan(["vitest", "run"], {"VITEST_MAX_WORKERS": limit}, cpus=CPUS)
+    argv, env = found.apply(3)
+    assert found.workers == asked
+    assert " ".join(argv) == out
+    assert env["VITEST_MAX_WORKERS"] == str(min(int(limit), 3))

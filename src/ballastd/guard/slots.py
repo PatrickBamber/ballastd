@@ -121,20 +121,25 @@ def default_directory() -> Path:
 def writable_by_others(sddl: str, user: str) -> bool:
     """Whether a Windows access list lets somebody else change what is in a directory.
 
-    Capability SIDs are the sandboxes of this user's own programs and do not count.
+    Capability SIDs are the sandboxes of this user's own programs and do not count. A list
+    that is missing or empty counts as writable. An inherit-only entry counts if files or
+    folders made inside inherit it.
     """
     trusted = {user, "SY", "BA", "OW", "S-1-3-4", "S-1-3-0", "CO", "S-1-5-18", "S-1-5-32-544"}
     if user.endswith("-500"):
         trusted.add("LA")
     found = re.search(r"^O:(.*?)(?:G:|D:)", sddl)
-    if found is None or found[1] not in trusted:
+    listed = re.search(r"D:(?!NO_ACCESS_CONTROL)[A-Z]*\(", sddl)
+    if found is None or found[1] not in trusted or listed is None:
         return True
     for entry in re.findall(r"\(([^()]*)\)", sddl):
         parts = entry.split(";")
         if len(parts) != 6:
             return True
         kind, flags, rights, sid = parts[0], parts[1], parts[2], parts[5]
-        if kind == "D" or sid in trusted or sid.startswith(_OWN_SANDBOXES) or "IO" in flags:
+        inherited = {flags[at : at + 2] for at in range(0, len(flags), 2)}
+        idle = "IO" in inherited and not inherited & {"OI", "CI"}
+        if kind == "D" or sid in trusted or sid.startswith(_OWN_SANDBOXES) or idle:
             continue
         if kind != "A":
             return True

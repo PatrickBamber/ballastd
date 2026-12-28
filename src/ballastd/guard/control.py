@@ -143,6 +143,15 @@ class LinuxCalls:
         posix.setpriority(_PRIO_PROCESS, tid, value)
 
 
+_Attribute = tuple[
+    str,
+    Callable[[int], int | None],
+    Callable[[int, int], None],
+    Callable[[int], int | None],
+]
+"""Name, how to read it, how to set it and what to set instead of a value, if anything."""
+
+
 def _pack(name: str, main: int, values: Mapping[int, int]) -> dict[str, int]:
     """The value of the main thread, and of each thread that had another one."""
     first = values.get(main, next(iter(values.values())))
@@ -209,40 +218,53 @@ class LinuxControl:
                     found[tid] = value
         return found
 
-    def lower(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
-        """I/O class idle and ``SCHED_BATCH``; ``nice`` also adds 10 to a niceness below 10."""
-        self._prove(key)
+    def _attributes(self, nice: bool) -> list[_Attribute]:
         calls = self._calls
+        found: list[_Attribute] = [
+            (
+                "io",
+                calls.ioprio_get,
+                calls.ioprio_set,
+                lambda old: _IOPRIO_IDLE if old >> 13 != _IOPRIO_IDLE >> 13 else None,
+            ),
+            (
+                "sched",
+                calls.get_scheduler,
+                calls.set_scheduler,
+                lambda old: _SCHED_BATCH if old == _SCHED_OTHER else None,
+            ),
+        ]
+        if nice:
+            found.append(
+                (
+                    "nice",
+                    calls.get_nice,
+                    calls.set_nice,
+                    lambda old: min(19, old + _NICE_STEP) if old < _NICE_STEP else None,
+                )
+            )
+        return found
+
+    def peek(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
+        self._prove(key)
         previous: dict[str, int] = {}
         with _changing(key):
             threads = self._threads(key)
             self._prove(key)
-            changes: list[
-                tuple[str, Callable[[int], int | None], Callable[[int, int], None], Any]
-            ] = [
-                (
-                    "io",
-                    calls.ioprio_get,
-                    calls.ioprio_set,
-                    lambda old: _IOPRIO_IDLE if old >> 13 != _IOPRIO_IDLE >> 13 else None,
-                ),
-                (
-                    "sched",
-                    calls.get_scheduler,
-                    calls.set_scheduler,
-                    lambda old: _SCHED_BATCH if old == _SCHED_OTHER else None,
-                ),
-            ]
-            if nice:
-                changes.append(
-                    (
-                        "nice",
-                        calls.get_nice,
-                        calls.set_nice,
-                        lambda old: min(19, old + _NICE_STEP) if old < _NICE_STEP else None,
-                    )
-                )
-            for name, get, put, wanted in changes:
+            for name, get, _, wanted in self._attributes(nice):
+                before = self._read_each(threads, get)
+                if any(wanted(old) is not None for old in before.values()):
+                    previous.update(_pack(name, key.pid, before))
+        return previous
+
+    def lower(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
+        """I/O class idle and ``SCHED_BATCH``; ``nice`` also adds 10 to a niceness below 10."""
+        self._prove(key)
+        previous: dict[str, int] = {}
+        with _changing(key):
+            threads = self._threads(key)
+            self._prove(key)
+            for name, get, put, wanted in self._attributes(nice):
                 before = self._read_each(threads, get)
                 changed = False
                 for tid, old in before.items():
@@ -256,32 +278,51 @@ class LinuxControl:
                     previous.update(_pack(name, key.pid, before))
         return previous
 
+    def _restore_io(self, tid: int, value: int) -> None:
+        now = self._calls.ioprio_get(tid)
+        if now is not None and now >> 13 == _IOPRIO_IDLE >> 13:
+            self._calls.ioprio_set(tid, value)
+
+    def _restore_scheduler(self, tid: int, value: int) -> None:
+        if self._calls.get_scheduler(tid) == _SCHED_BATCH:
+            self._calls.set_scheduler(tid, value)
+
+    def _restore_nice(self, tid: int, value: int) -> None:
+        with suppress(PermissionError):
+            self._calls.set_nice(tid, value)
+
     def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
-        """What we lowered and is still so. An ordinary user cannot lower a niceness again."""
+        """What we lowered and is still so. An ordinary user cannot lower a niceness again.
+
+        One that fails does not keep the others low; it is told at the end."""
         if not previous:
             return
         self._prove(key)
-        calls = self._calls
+        steps = (
+            ("io", self._restore_io),
+            ("sched", self._restore_scheduler),
+            ("nice", self._restore_nice),
+        )
         with _changing(key):
             threads = self._threads(key)
             self._prove(key)
+            failed: list[OSError] = []
             for tid in threads:
+                for name, put in steps:
+                    old = previous.get(f"{name}:{tid}", previous.get(name))
+                    if old is None:
+                        continue
+                    try:
+                        put(tid, old)
+                    except ProcessLookupError:
+                        continue
+                    except OSError as exc:
+                        failed.append(exc)
+            if failed:
+                raise OSError(failed[0].errno, failed[0].strerror)
 
-                def old(name: str, tid: int = tid) -> int | None:
-                    return previous.get(f"{name}:{tid}", previous.get(name))
-
-                with suppress(ProcessLookupError):
-                    io = old("io")
-                    now = None if io is None else calls.ioprio_get(tid)
-                    if io is not None and now is not None and now >> 13 == _IOPRIO_IDLE >> 13:
-                        calls.ioprio_set(tid, io)
-                    policy = old("sched")
-                    if policy is not None and calls.get_scheduler(tid) == _SCHED_BATCH:
-                        calls.set_scheduler(tid, policy)
-                    niceness = old("nice")
-                    if niceness is not None:
-                        with suppress(PermissionError):
-                            calls.set_nice(tid, niceness)
+    def forget(self, key: ProcessKey) -> None:
+        return None
 
     def close(self) -> None:
         return None
@@ -350,17 +391,27 @@ class MacosControl:
     def terminate(self, key: ProcessKey) -> None:
         self._send(key, _signal("SIGTERM", 15))
 
+    def _before(self, key: ProcessKey, nice: bool) -> dict[str, int]:
+        previous = {"background": 0}
+        if nice:
+            niceness = self._calls.get_priority(_PRIO_PROCESS, key.pid)
+            if niceness < _NICE_STEP:
+                previous["nice"] = niceness
+        return previous
+
+    def peek(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
+        self._prove(key)
+        with _changing(key):
+            return self._before(key, nice)
+
     def lower(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
         """The background band (CPU, disk and network); ``nice`` also adds 10 once."""
         self._prove(key)
-        previous = {"background": 0}
         with _changing(key):
+            previous = self._before(key, nice)
             self._calls.set_priority(_PRIO_DARWIN_PROCESS, key.pid, _PRIO_DARWIN_BG)
-            if nice:
-                niceness = self._calls.get_priority(_PRIO_PROCESS, key.pid)
-                if niceness < _NICE_STEP:
-                    self._calls.set_priority(_PRIO_PROCESS, key.pid, niceness + _NICE_STEP)
-                    previous["nice"] = niceness
+            if "nice" in previous:
+                self._calls.set_priority(_PRIO_PROCESS, key.pid, previous["nice"] + _NICE_STEP)
         return previous
 
     def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
@@ -370,11 +421,20 @@ class MacosControl:
             return
         self._prove(key)
         with _changing(key):
+            failed: OSError | None = None
             if "background" in previous:
-                self._calls.set_priority(_PRIO_DARWIN_PROCESS, key.pid, previous["background"])
+                try:
+                    self._calls.set_priority(_PRIO_DARWIN_PROCESS, key.pid, previous["background"])
+                except OSError as exc:
+                    failed = exc
             if "nice" in previous:
                 with suppress(PermissionError):
                     self._calls.set_priority(_PRIO_PROCESS, key.pid, previous["nice"])
+            if failed is not None:
+                raise failed
+
+    def forget(self, key: ProcessKey) -> None:
+        return None
 
     def close(self) -> None:
         return None
@@ -455,17 +515,28 @@ class WindowsControl:
         if state is not None:
             self._api.discard(state)
 
+    def _before(self, handle: int, wanted: int) -> dict[str, int]:
+        current = self._api.priority_class(handle)
+        if current not in _CLASS_ORDER or _CLASS_ORDER.index(current) <= _CLASS_ORDER.index(wanted):
+            return {}
+        return {"priority_class": current}
+
+    def peek(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
+        wanted = IDLE_PRIORITY_CLASS if nice else BELOW_NORMAL_PRIORITY_CLASS
+        with self._proven(key, PROCESS_SET_INFORMATION) as handle:
+            return self._before(handle, wanted)
+
     def lower(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
         """Below normal, or idle with ``nice``; a class that is lower already stays."""
         wanted = IDLE_PRIORITY_CLASS if nice else BELOW_NORMAL_PRIORITY_CLASS
         with self._proven(key, PROCESS_SET_INFORMATION) as handle:
-            current = self._api.priority_class(handle)
-            if current not in _CLASS_ORDER or _CLASS_ORDER.index(current) <= _CLASS_ORDER.index(
-                wanted
-            ):
-                return {}
-            self._api.set_priority_class(handle, wanted)
-            return {"priority_class": current}
+            previous = self._before(handle, wanted)
+            if previous:
+                self._api.set_priority_class(handle, wanted)
+            return previous
+
+    def forget(self, key: ProcessKey) -> None:
+        self._release(key)
 
     def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
         if "priority_class" not in previous:

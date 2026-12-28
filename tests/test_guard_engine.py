@@ -13,12 +13,14 @@ from hypothesis import strategies as st
 
 from ballastd.errors import ProbeError
 from ballastd.flightlog import read_log
+from ballastd.guard import engine as engine_module
 from ballastd.guard import holds
 from ballastd.guard.engine import GuardEngine, InvalidTicketTarget, UnknownTicket
+from ballastd.guard.log import GuardLog
 from ballastd.guard.model import Effect, ProcessKey, ProcessRow, Relief
 from ballastd.guard.settings import GuardSettings
 from ballastd.guard.synthetic import SyntheticGuardHost
-from ballastd.guard.wire import TicketRenewal, TicketRequest
+from ballastd.guard.wire import LogEntry, TicketRenewal, TicketRequest
 
 GIB = 2**30
 CONFIG = GuardSettings.model_validate({"unmanaged_action": "pause", "clear_s": 4.0})
@@ -550,3 +552,114 @@ def test_a_step_over_a_thousand_processes_is_quick(tmp_path: Path) -> None:
     assert host.paused()
     assert sorted(spent)[2] < 0.5
     engine.close()
+
+
+class _Forgetting(SyntheticGuardHost):
+    forgotten: list[ProcessKey]
+
+    def forget(self, key: ProcessKey) -> None:
+        self.forgotten.append(key)
+
+
+def test_the_control_is_told_of_a_held_process_that_ended(tmp_path: Path) -> None:
+    host = _Forgetting(total=64 * GIB, base=15 * GIB)
+    host.forgotten = []
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    assert new[1] in host.paused()
+    host.exit(new[1])
+    run(engine, host, 2)
+    assert new[1] in host.forgotten
+    engine.close()
+
+
+def test_the_process_of_a_ticket_is_looked_at_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = pressed()
+    engine = engine_for(host, tmp_path, GuardSettings(clear_s=4.0))
+    engine.step()
+    ticket = engine.request(TicketRequest(waiter="a" * 16)).ticket
+    assert ticket is not None
+    command = host.spawn("sh")
+    asked: list[int | None] = []
+    read = host.read
+
+    def seen(*, first: int | None = None) -> tuple[ProcessRow, ...]:
+        asked.append(first)
+        return read()
+
+    monkeypatch.setattr(host, "read", seen)
+    engine.renew(ticket.ticket_id, TicketRenewal(pid=command.pid, pid_start=command.started))
+    assert asked == [command.pid]
+    engine.close()
+
+
+def test_the_log_is_not_written_under_the_short_lock(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    heavy(host)
+    heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    blocked: list[str] = []
+
+    def free(what: str) -> None:
+        answered = threading.Event()
+
+        def ask() -> None:
+            engine.status()
+            answered.set()
+
+        threading.Thread(target=ask, daemon=True).start()
+        if not answered.wait(1):
+            blocked.append(what)
+
+    write, resize = GuardLog.write, GuardLog.resize
+
+    def slow_write(log: GuardLog, entry: LogEntry, *, urgent: bool) -> None:
+        free(entry.kind)
+        write(log, entry, urgent=urgent)
+
+    def slow_resize(log: GuardLog, max_bytes: int) -> None:
+        free("resize")
+        resize(log, max_bytes)
+
+    monkeypatch.setattr(GuardLog, "write", slow_write)
+    monkeypatch.setattr(GuardLog, "resize", slow_resize)
+    run(engine, host, 10)
+    ticket = engine.request(TicketRequest(waiter="a" * 16)).ticket
+    if ticket is not None:
+        engine.end(ticket.ticket_id)
+    engine.configure(CONFIG.model_copy(update={"enabled": False}))
+    engine.close()
+    assert not blocked
+
+
+def test_no_beat_is_under_way_once_the_engine_is_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    beating = threading.Event()
+    late: list[bool] = []
+
+    class Slow(Dog):
+        def beat(self) -> None:
+            if threading.current_thread().name != "guard-beat":
+                return
+            beating.set()
+            time.sleep(0.3)
+            late.append(not self.running)
+
+    monkeypatch.setattr(engine_module, "_BEAT_S", 0.01)
+    host = pressed(outlives_daemon=True)
+    heavy(host)
+    heavy(host, 22)
+    engine = engine_for(host, tmp_path, watchdog=Slow())
+    run(engine, host, 10)
+    assert beating.wait(2)
+    engine.close()
+    finished = len(late)
+    time.sleep(0.5)
+    assert len(late) == finished
+    assert not any(late)

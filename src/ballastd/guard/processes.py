@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
@@ -22,11 +23,12 @@ from ballastd.errors import PlatformUnsupportedError, ProbeError
 from ballastd.guard.model import ProcessKey, ProcessRow, ProcessTable
 from ballastd.guard.windows import GuardKernel32, ProcessDetail
 from ballastd.probes import macos_private
+from ballastd.probes.cgroup_v2 import CgroupV2Probe
 from ballastd.probes.linux_uma import LinuxUMAProbe, count, reading
 from ballastd.probes.macos_sysctl import SysctlReader
 from ballastd.probes.macos_uma import MacosUnifiedMemoryProbe, Runner, run_tool
-from ballastd.probes.process_group import parse_lstart
-from ballastd.probes.windows_jobs import read_boot_id
+from ballastd.probes.process_group import ProcessGroupProbe, parse_group_scope, parse_lstart
+from ballastd.probes.windows_jobs import WindowsJobProbe, read_boot_id
 
 __all__ = [
     "LinuxProcessTable",
@@ -37,6 +39,7 @@ __all__ = [
     "for_this_system",
     "linux_stat",
     "linux_status",
+    "scope_reader",
     "started",
 ]
 
@@ -44,6 +47,7 @@ _PS: Final = "/bin/ps"
 _PS_COLUMNS: Final = ("pid", "ppid", "uid", "stat", "rss", "lstart", "command")
 _ENDED: Final = ("Z", "X", "x")
 _US: Final = 1_000_000
+_SZOMB: Final = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +115,8 @@ class LinuxProcessTable:
         found = linux_stat(self._root, pid)
         return None if found is None or found.ended else found.started
 
-    def read(self) -> tuple[ProcessRow, ...]:
+    def read(self, *, first: int | None = None) -> tuple[ProcessRow, ...]:
+        """``first`` is for Windows only."""
         with reading("the process list"):
             names = (entry.name for entry in self._root.iterdir())
             pids = sorted(int(name) for name in names if name.isdecimal())
@@ -177,7 +182,8 @@ class MacosIdentity:
         return self._euid
 
     def own(self, pid: int) -> tuple[int, int] | None:
-        """``(start, user)`` from ``libproc``, only for a process of our own user."""
+        """``(start, user)`` from ``libproc``, only for a live process whose real and effective
+        user are ours."""
         if self.library is None:
             return None
         info = macos_private._BsdInfo()
@@ -186,8 +192,8 @@ class MacosIdentity:
             size
         ):
             return None
-        user = int(info.numbers[5])
-        if user != self.euid:
+        status, user, real = (int(info.numbers[index]) for index in (1, 5, 7))
+        if status == _SZOMB or user != self.euid or real != self.euid:
             return None
         return int(info.start_s) * _US + int(info.start_us), user
 
@@ -262,7 +268,8 @@ class MacosProcessTable:
             raise ProbeError("ps listed no process")
         return done.stdout
 
-    def read(self) -> tuple[ProcessRow, ...]:
+    def read(self, *, first: int | None = None) -> tuple[ProcessRow, ...]:
+        """``first`` is for Windows only."""
         figures = self._ps(_PS_COLUMNS)
         names = _parse_ps_names(self._ps(("pid", "comm")))
         rows: list[ProcessRow] = []
@@ -288,6 +295,7 @@ class MacosProcessTable:
         memory = rss * 1024
         if mine:
             exact = self._identity.own(pid)
+            mine = exact is not None or self._identity.library is None
             if exact is not None:
                 begun = exact[0]
                 footprint = self._identity.footprint(pid)
@@ -339,6 +347,7 @@ class WindowsProcessTable:
         self._boot: str | None = None
         self._user: bytes | None = None
         self._known: dict[ProcessKey, tuple[bool, tuple[str, ...]]] = {}
+        self._lock = threading.Lock()
 
     def boot_id(self) -> str:
         if self._boot is None:
@@ -359,7 +368,12 @@ class WindowsProcessTable:
         finally:
             self._api.discard(handle)
 
-    def read(self) -> tuple[ProcessRow, ...]:
+    def read(self, *, first: int | None = None) -> tuple[ProcessRow, ...]:
+        """``first`` is looked into before all others, whatever the budget."""
+        with self._lock:
+            return self._read(first)
+
+    def _read(self, first: int | None) -> tuple[ProcessRow, ...]:
         try:
             listed = self._api.process_details()
         except OSError as exc:
@@ -367,7 +381,7 @@ class WindowsProcessTable:
         created = {each.pid: each.created for each in listed}
         known: dict[ProcessKey, tuple[bool, tuple[str, ...]]] = {}
         rows: list[ProcessRow] = []
-        self._look_into(listed, known)
+        self._look_into(listed, known, first)
         for each in listed:
             if not each.pid:
                 continue
@@ -391,12 +405,15 @@ class WindowsProcessTable:
         self,
         listed: tuple[ProcessDetail, ...],
         known: dict[ProcessKey, tuple[bool, tuple[str, ...]]],
+        first: int | None,
     ) -> None:
         new: list[tuple[int, ProcessKey]] = []
         for each in listed:
             key = ProcessKey(each.pid, each.created)
             found = self._known.get(key)
-            if found is not None:
+            if each.pid and each.pid == first and (found is None or not found[0]):
+                known[key] = self._inspect(key)
+            elif found is not None:
                 known[key] = found
             elif each.pid:
                 new.append((each.private_working_set, key))
@@ -424,6 +441,37 @@ class WindowsProcessTable:
             finally:
                 api.discard(handle)
         return mine, argv
+
+
+def scope_reader(probe: object) -> Callable[[str], tuple[int, ...]] | None:
+    """Every PID of a workload's scope as ``probe`` knows it, or ``None`` if it has no scopes.
+
+    It may be called from a worker thread. On Windows a process that left its job is named
+    only once a sweep has found it.
+    """
+    if isinstance(probe, CgroupV2Probe):
+        return probe.scope_pids
+    if isinstance(probe, ProcessGroupProbe):
+        groups = probe
+
+        def of_group(scope: str) -> tuple[int, ...]:
+            pgid, _ = parse_group_scope(scope)
+            return tuple(row.pid for row in groups.members(pgid) if not row.zombie)
+
+        return of_group
+    if isinstance(probe, WindowsJobProbe):
+        jobs = probe
+
+        def of_job(scope: str) -> tuple[int, ...]:
+            with jobs._lock, jobs._job(scope) as job:
+                held = jobs._scopes.get(scope)
+                if job is None or (held is not None and held.closing):
+                    return ()
+                pids = jobs._pids(job, held)
+                return tuple(pids if held is None else pids | held.members.keys())
+
+        return of_job
+    return None
 
 
 def for_this_system() -> ProcessTable:

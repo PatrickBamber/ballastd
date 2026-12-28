@@ -55,7 +55,8 @@ def test_first_come_first_served_and_a_silent_waiter_loses_its_place() -> None:
 def test_a_repeated_question_gets_the_same_ticket() -> None:
     book = TicketBook()
     first = ask(book, "a")
-    assert ask(book, "a", 2).answer.ticket == first.answer.ticket.model_copy(update={"age_s": 1.0})  # type: ignore[union-attr]
+    assert first.answer.ticket is not None
+    assert ask(book, "a", 2).answer.ticket == first.answer.ticket.model_copy(update={"age_s": 1.0})
     assert len(book.tickets) == 1
 
 

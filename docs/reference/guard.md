@@ -190,6 +190,17 @@ macOS and Windows are tested in CI only, not on real hardware.
 - **A shell takes a pause for a stop.** If the guard pauses a command of an interactive shell
   on Linux or macOS that was not started with `ballast-guard`, the shell reports it as
   stopped and takes the terminal back. Running `fg` or `bg` then continues it.
+- **A child can stay lowered in rare cases.** What a lowered process starts inherits its
+  priority, and is put back with it. One whose parent ended before the guard saw it, or that
+  is released while the list of processes cannot be read, stays lowered until it ends.
+- **A process with thousands of threads of differing priority is not lowered**, as what is
+  needed to put it back would not fit into the journal.
+- **`kill -INT` to the wrapper alone** is not passed on while the command shares the
+  terminal's foreground group with it, because Ctrl+C looks the same and reaches both. Send
+  `SIGTERM` to end both.
+- **A declared workload's child that leaves its Job Object** (Windows) is known as declared
+  only once a sweep of the daemon has found it.
+- **`TOX_PARALLEL_*` variables are not read.** Workers of tox are limited by its options.
 - **A raised niceness stays.** An ordinary user cannot lower it again on Linux and macOS.
   That is why `renice` is off.
 - **macOS has no handle that stays with one process.** The start time is proven right before

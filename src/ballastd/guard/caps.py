@@ -299,6 +299,8 @@ class _Flag:
     bare: bool = False
     """It may stand without a number, which means as many as there are."""
     zero_is_all: bool = False
+    unlimited: bool = False
+    """A bare option sets no limit at all, so it is always given one."""
     words: bool = False
     """A bare option may be followed by ``auto`` or ``all``."""
 
@@ -328,7 +330,7 @@ class _Flag:
             if number is None:
                 continue
             asked = number
-            if cap is not None and number > cap:
+            if cap is not None and (number > cap or (text is None and self.unlimited)):
                 if text is None:
                     out[index] = f"{head}{'=' if head.startswith('--') else ''}{cap}"
                 else:
@@ -376,10 +378,10 @@ class _NoValue(_Flag):
 
 _PYTEST_WORKERS: Final = _Flag("n", ("--numprocesses",), _PYTEST_LETTERS, _PYTEST_LONG)
 _PYTEST_MOST: Final = _Flag(None, ("--maxprocesses",), _PYTEST_LETTERS, _PYTEST_LONG)
-_MAKE: Final = _Flag("j", ("--jobs",), frozenset("CfIoW"), bare=True)
+_MAKE: Final = _Flag("j", ("--jobs",), frozenset("CfIoW"), bare=True, unlimited=True)
 _NINJA: Final = _Flag("j", (), frozenset("Cfklwdt"), bare=False, zero_is_all=True)
 _CARGO: Final = _Flag("j", ("--jobs",), frozenset("pFZC"), _CARGO_LONG)
-_CMAKE: Final = _Flag("j", ("--parallel",), bare=True)
+_CMAKE: Final = _Flag("j", ("--parallel",), bare=True, unlimited=True)
 _TOX: Final = _Flag("p", ("--parallel",), frozenset("ecx"), bare=True, words=True)
 _JEST: Final = _Flag("w", ("--maxWorkers", "--max-workers"), frozenset("tc"))
 _VITEST: Final = _Flag(None, ("--maxWorkers", "--max-workers"))
@@ -436,16 +438,22 @@ def _cargo(
 
 
 def _parallel_tool(
-    flag: _Flag, args: list[str], cap: int | None, cpus: int, *add: str
+    flag: _Flag,
+    args: list[str],
+    cap: int | None,
+    cpus: int,
+    add: str,
+    *,
+    default: int | None = None,
 ) -> tuple[int, list[str]]:
-    """A tool that takes all CPUs unless it is told otherwise."""
+    """A tool that takes ``default``, else all CPUs, unless it is told otherwise."""
     asked, out = flag.apply(args, cap, cpus)
     if asked is not None:
         return asked, out
-    if cap is not None and cap < cpus:
-        place = 0
-        out[place:place] = [each.format(cap) for each in add]
-    return cpus, out
+    default = default or cpus
+    if cap is not None and cap < default:
+        out.insert(0, add.format(cap))
+    return default, out
 
 
 def _tool(
@@ -491,7 +499,8 @@ def _tool(
                 return 1, args
             return _parallel_tool(_JEST, args, cap, cpus, "--maxWorkers={}")
         case "vitest":
-            return _parallel_tool(_VITEST, args, cap, cpus, "--maxWorkers={}")
+            limit = _amount(env.get("VITEST_MAX_WORKERS", ""), cpus)
+            return _parallel_tool(_VITEST, args, cap, cpus, "--maxWorkers={}", default=limit)
     return None, args
 
 

@@ -222,3 +222,27 @@ def test_a_guarded_launch_gets_the_hard_limit(
     assert asked == [96 * 2**20]
     assert ("without a memory limit" in result.stderr) is not possible
     assert CANARY not in result.output
+
+
+@pytest.mark.parametrize(
+    ("dacl", "writable"),
+    [
+        ("", True),
+        ("D:", True),
+        ("D:PAI", True),
+        ("D:NO_ACCESS_CONTROL", True),
+        ("D:(A;OICI;FA;;;ME)(A;OICIIO;GA;;;WD)", True),
+        ("D:(A;CIIO;GA;;;BU)", True),
+        ("D:(A;OIIO;0x1301bf;;;AU)", True),
+        ("D:(A;IO;GA;;;WD)", False),
+        ("D:(A;OICIIO;FR;;;WD)", False),
+        (
+            "D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;ME)"
+            "(A;OICIIOID;GA;;;CO)(A;OICIIOID;GA;;;OW)",
+            False,
+        ),
+    ],
+)
+def test_an_access_list_fails_closed(dacl: str, writable: bool) -> None:
+    sddl = f"O:MEG:ME{dacl}".replace("ME)", "S-1-5-21-9)").replace("O:ME", "O:S-1-5-21-9")
+    assert slots.writable_by_others(sddl, "S-1-5-21-9") is writable

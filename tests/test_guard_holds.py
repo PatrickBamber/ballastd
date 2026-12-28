@@ -6,7 +6,10 @@ import io
 import subprocess
 import sys
 import threading
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from ballastd.guard import holds, watchdog
 from ballastd.guard.model import ProcessKey
@@ -118,3 +121,110 @@ def test_a_priority_of_many_threads_is_read_again(tmp_path: Path) -> None:
     records = (holds.Hold(ProcessKey(5, 6), "b", lowered=True, previous=previous),)
     journal.save(records)
     assert journal.load() == (records, None)
+
+
+def _big(number: int, threads: int) -> holds.Hold:
+    previous = {f"nice:{thread}": 0 for thread in range(threads)}
+    return holds.Hold(ProcessKey(10 + number, 1), "b", lowered=True, previous=previous)
+
+
+def test_the_journal_never_grows_beyond_what_it_reads(tmp_path: Path) -> None:
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    small = (record(ProcessKey(5, 6)),)
+    journal.save(small)
+    with pytest.raises(OSError, match="too much"):
+        journal.save([_big(number, 8000) for number in range(30)])
+    with pytest.raises(OSError, match="threads"):
+        journal.save([_big(0, 9000)])
+    assert journal.load() == (small, None)
+
+
+def test_a_journal_at_its_limit_can_still_shrink(tmp_path: Path) -> None:
+    journal = holds.Journal(tmp_path / holds.FILE_NAME)
+    records: list[holds.Hold] = []
+
+    def fill() -> None:
+        while len(records) < 300:
+            previous = {f"nice:{n}": 0 for n in range(900)}
+            key = ProcessKey(10 + len(records), 1)
+            records.append(replace(record(key), previous=previous))
+            journal.save(records)
+
+    with pytest.raises(OSError, match="too much"):
+        fill()
+    records.pop()
+    released = [replace(each, paused=False, lowered=False) for each in records]
+    journal.save(released)
+    assert journal.load() == (tuple(released), None)
+
+
+def test_a_record_of_a_lowered_process_covers_what_it_started() -> None:
+    host = SyntheticGuardHost()
+    parent = host.spawn("a")
+    host.lower(parent, nice=True)
+    child = host.spawn("b", parent=parent)
+    grandchild = host.spawn("c", parent=child)
+    stranger = host.spawn("d", parent=parent, mine=False)
+    previous = {"nice": 0, "nice:7": 3, "background": 0}
+    records = (holds.Hold(parent, "synthetic", lowered=True, previous=previous),)
+    born = holds.born_of(records, host.read())
+    assert [each.key for each in born] == [child, grandchild]
+    assert stranger not in {each.key for each in born}
+    assert born[0].previous == {"nice": 0, "background": 0}
+
+
+def test_the_watchdog_restores_what_was_started_after_the_record(tmp_path: Path) -> None:
+    host = SyntheticGuardHost()
+    parent = host.spawn("a")
+    previous = host.lower(parent, nice=True)
+    child = host.spawn("b", parent=parent)
+    path = tmp_path / holds.FILE_NAME
+    holds.Journal(path).save(
+        [holds.Hold(parent, "synthetic", lowered=True, previous=dict(previous))]
+    )
+    watchdog.watch(path, host.host, io.BytesIO(b""))
+    assert (host.niceness(child), host.background(child)) == (0, 0)
+
+
+def test_a_close_while_the_watchdog_starts_leaves_none_behind(tmp_path: Path) -> None:
+    code = "import sys, time; time.sleep(0.5); print('ready', flush=True); sys.stdin.read()"
+    spawned = threading.Event()
+    children: list[subprocess.Popen[bytes]] = []
+
+    def spawn(_: Path) -> subprocess.Popen[bytes]:
+        children.append(_python(code))
+        spawned.set()
+        return children[-1]
+
+    guardian = watchdog.Watchdog(tmp_path / "held", spawn=spawn)
+    starting = threading.Thread(target=guardian.ensure)
+    starting.start()
+    assert spawned.wait(5)
+    assert not guardian.alive()
+    guardian.close()
+    starting.join()
+    assert not guardian.alive()
+    assert children[0].wait(5) is not None
+
+
+def test_a_beat_and_a_close_do_not_cross(tmp_path: Path) -> None:
+    code = "import sys; print('ready', flush=True); sys.stdin.read()"
+    guardian = watchdog.Watchdog(tmp_path / "held", spawn=lambda _: _python(code))
+    failed: list[Exception] = []
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.is_set():
+            try:
+                guardian.beat()
+            except (OSError, ValueError, AttributeError, RuntimeError) as exc:
+                failed.append(exc)
+
+    beating = threading.Thread(target=beat)
+    beating.start()
+    for _ in range(3):
+        assert guardian.ensure()
+        guardian.close()
+    stop.set()
+    beating.join()
+    assert not failed

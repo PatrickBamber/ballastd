@@ -185,8 +185,9 @@ class HostSampler(Protocol):
 class ProcessTable(Protocol):
     def boot_id(self) -> str: ...
 
-    def read(self) -> tuple[ProcessRow, ...]:
-        """Every process of the host, from one list."""
+    def read(self, *, first: int | None = None) -> tuple[ProcessRow, ...]:
+        """Every process of the host, from one list. ``first``: inspect this PID before all
+        others, so that it is in the list also when there is no time for all."""
         ...
 
     def started(self, pid: int) -> int | None:
@@ -206,6 +207,11 @@ class ProcessControl(Protocol):
         """Why this host cannot pause safely, if it cannot."""
         ...
 
+    def peek(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
+        """Exactly what :meth:`restore` would need if :meth:`lower` were called now.
+        It changes nothing, so that the record is complete before anything changes."""
+        ...
+
     def lower(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
         """Lower its priority. What :meth:`restore` needs to undo that; ``nice`` also raises
         the niceness, which an ordinary user cannot undo on Linux and macOS."""
@@ -217,6 +223,10 @@ class ProcessControl(Protocol):
 
     def resume(self, key: ProcessKey) -> None:
         """Harmless for one that is not paused."""
+        ...
+
+    def forget(self, key: ProcessKey) -> None:
+        """The process has ended: let go of what is kept for it."""
         ...
 
     def terminate(self, key: ProcessKey) -> None:

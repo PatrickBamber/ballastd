@@ -13,6 +13,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -124,6 +125,28 @@ def local_settings(environ: Mapping[str, str] | None = None) -> GuardSettings:
         return GuardSettings()
 
 
+def _terminal_sent_it(pid: int) -> bool:
+    """Whether a SIGINT that reached us has most likely reached the process ``pid`` too.
+
+    Ctrl-C goes to every process of the terminal's foreground group. A SIGINT that ``kill``
+    sends to us alone looks the same, so while ``pid`` shares that group with us it is not
+    passed on; send SIGTERM to end both.
+    """
+    shared = False
+    if sys.platform != "win32":
+        try:
+            group = os.getpgrp()
+            if os.getpgid(pid) == group:
+                terminal = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY)
+                try:
+                    shared = os.tcgetpgrp(terminal) == group
+                finally:
+                    os.close(terminal)
+        except OSError:
+            shared = False
+    return shared
+
+
 def _most(*values: int | None) -> int | None:
     return min((each for each in values if each is not None), default=None)
 
@@ -144,7 +167,9 @@ class _Session:
 
     def _forward(self, signum: int, _frame: object) -> None:
         self.received.append(signum)
-        self._signal_child(signum)
+        child = self.child
+        if signum != signal.SIGINT or child is None or not _terminal_sent_it(child.pid):
+            self._signal_child(signum)
         self.stop.set()
 
     def _signal_child(self, signum: int) -> None:
@@ -169,8 +194,8 @@ class _Session:
         if os.environ.get(TICKET_ENV):
             text = os.environ.get(WORKERS_ENV, "")
             granted = int(text) if text.isdigit() and int(text) > 0 else None
-            limit = _most(granted, self.request.workers)
-            return self.execute(limit or local_settings().max_workers, {})
+            limit = _most(granted or local_settings().max_workers, self._asked())
+            return self.execute(limit or 1, {})
         try:
             return self._guarded()
         except _NoDaemon as gone:

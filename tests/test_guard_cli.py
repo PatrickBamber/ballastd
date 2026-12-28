@@ -156,3 +156,12 @@ def test_the_module_can_be_run(home: Path) -> None:
     done = subprocess.run(argv, capture_output=True, text=True, check=True)
     assert "ballast-guard" in done.stdout
     assert "watch" in done.stdout
+
+
+def test_set_without_a_value_changes_nothing(url: str) -> None:
+    before = guard(url, "show", "--json").stdout
+    names = [each["name"] for each in json.loads(before)["settings"] if each["unit"] == "names"]
+    result = guard(url, "set", names[0])
+    assert result.exit_code == 2, result.output
+    assert "NAME=VALUE" in result.output
+    assert guard(url, "show", "--json").stdout == before

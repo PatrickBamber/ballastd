@@ -136,7 +136,7 @@ from ballastd.errors import (
     UnknownReservation,
     UnknownWorkload,
 )
-from ballastd.guard import platforms
+from ballastd.guard import platforms, processes
 from ballastd.guard.engine import InvalidTicketTarget, UnknownTicket
 from ballastd.guard.model import GuardHost
 from ballastd.guard.routes import GuardUnavailable, register_guard
@@ -170,7 +170,6 @@ from ballastd.orchestrator import (
     WorkloadBusy,
 )
 from ballastd.ownership import OwnershipChange
-from ballastd.probes.cgroup_v2 import CgroupV2Probe
 from ballastd.winloop import loop_factory
 
 __all__ = [
@@ -740,7 +739,7 @@ async def _start_guard(
             host,
             runtime.orchestrator,
             runtime.store,
-            scopes=probe.scope_pids if isinstance(probe, CgroupV2Probe) else None,
+            scopes=processes.scope_reader(probe),
             recover=runtime.settings.driver == "process",
         )
         guard.start(runtime.optimiser)

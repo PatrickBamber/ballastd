@@ -56,12 +56,12 @@ _STATE_CHANGE: Final = (
     (
         "NtCreateProcessStateChange",
         ctypes.c_uint32,
-        (_PVOID, _DWORD, _PVOID, _HANDLE, ctypes.c_uint64),
+        (_PVOID, _DWORD, _PVOID, _HANDLE, _DWORD),
     ),
     (
         "NtChangeProcessState",
         ctypes.c_uint32,
-        (_HANDLE, _HANDLE, ctypes.c_int, _PVOID, ctypes.c_size_t, ctypes.c_uint64),
+        (_HANDLE, _HANDLE, ctypes.c_int, _PVOID, ctypes.c_size_t, _DWORD),
     ),
 )
 

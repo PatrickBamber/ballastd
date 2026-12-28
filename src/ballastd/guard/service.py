@@ -79,7 +79,7 @@ class GuardService:
         self._scopes = scopes
         self._recover = recover
         self._owed = 0
-        self._pids: tuple[int, ...] = ()
+        self._accounted: tuple[frozenset[int], frozenset[str]] = (frozenset(), frozenset())
         self._asked: Relief | None = None
         self._stop = asyncio.Event()
         self._changing = asyncio.Lock()
@@ -89,7 +89,7 @@ class GuardService:
             host,
             self.book.current,
             state_dir,
-            workload_pids=lambda: self._pids,
+            workload_pids=self._workload_pids,
             owed=lambda: self._owed,
         )
 
@@ -102,8 +102,17 @@ class GuardService:
         except (BallastError, OSError, ValueError):
             return ()
 
+    def _workload_pids(self) -> tuple[int, ...]:
+        """Walks the scopes, so it runs in the engine's thread, at each look anew."""
+        pids, groups = self._accounted
+        found = set(pids)
+        for group in groups:
+            found.update(self._scope_pids(group))
+        return tuple(sorted(found))
+
     def _snapshot(self) -> None:
-        """What the ledger still owes in host memory, and the processes it accounts for.
+        """What the ledger still owes in host memory, and what it accounts for: PIDs and
+        scopes. Only what has to be read on the event loop is read here.
 
         Those are the workloads of the leases and the targets of reservations: the guard
         shows them and never changes them.
@@ -127,9 +136,7 @@ class GuardService:
         pids.update(each.pid for each in targets if isinstance(each, PidTarget))
         groups = {each.cgroup_path for each in processes}
         groups.update(each.cgroup_path for each in targets if isinstance(each, CgroupTarget))
-        for group in groups:
-            pids.update(self._scope_pids(group))
-        self._pids = tuple(sorted(pids))
+        self._accounted = (frozenset(pids), frozenset(groups))
 
     def start(self, optimiser: Reclaims) -> None:
         """Watch in the background, after undoing what an earlier daemon left held."""
@@ -174,14 +181,14 @@ class GuardService:
     async def _close(self) -> None:
         if self._relieving is not None:
             self._relieving.cancel()
-            await asyncio.wait({self._relieving})
-        if self._loop is not None:
-            await asyncio.wait({self._loop})
-            self._loop = None
         try:
             await asyncio.to_thread(self.engine.close)
         except Exception:
             log.exception("guard: closing failed")
+        pending = {each for each in (self._relieving, self._loop) if each is not None}
+        if pending:
+            await asyncio.wait(pending)
+        self._loop = None
 
     async def status(self) -> GuardStatus:
         return await asyncio.to_thread(self.engine.status)
@@ -194,7 +201,6 @@ class GuardService:
         return await asyncio.to_thread(self.engine.request, request)
 
     async def renew(self, ticket_id: str, renewal: TicketRenewal) -> TicketView:
-        self._snapshot()
         return await asyncio.to_thread(self.engine.renew, ticket_id, renewal)
 
     async def end(self, ticket_id: str) -> None:
@@ -228,7 +234,7 @@ class GuardService:
     async def change_settings(self, change: StrictModel) -> GuardSettingsResponse:
         """Saved, and in force at once."""
         async with self._changing:
-            settings = self.book.change(change)
+            settings = await asyncio.to_thread(self.book.change, change)
             await asyncio.to_thread(self.engine.configure, settings)
         names = ", ".join(sorted(change.model_fields_set))
         log.info("guard: settings changed: %s", names or "none")

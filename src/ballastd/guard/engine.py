@@ -10,7 +10,9 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections import deque
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -60,6 +62,7 @@ _LOG_TREES: Final = 10
 _STATUS_TREES: Final = 50
 _PROBLEMS: Final = 8
 _PROBLEM_S: Final = 300.0
+_JOIN_S: Final = 2.0
 
 _Kind = Literal["start", "stop", "sample", "level", "decision", "ticket", "relief", "problem"]
 
@@ -177,6 +180,9 @@ class GuardEngine:
         self._log = GuardLog(state_dir, settings.log_max_bytes)
         self._action = threading.RLock()
         self._lock = threading.RLock()
+        self._writing = threading.Lock()
+        self._pending: deque[tuple[LogEntry, bool]] = deque()
+        self._fresh = False
         self._book = TicketBook()
         self._history = policy.History()
         self._reasons: dict[ProcessKey, str] = {}
@@ -203,6 +209,7 @@ class GuardEngine:
         if self.host is None:
             return
         with self._action:
+            self._fresh = False
             records, problem = self._journal.load()
             if problem is not None:
                 self._problem(problem)
@@ -218,7 +225,14 @@ class GuardEngine:
         except (ProbeError, OSError) as exc:
             self._problem(f"the processes cannot be read: {exc}")
             return
-        left, problems = holds.release(self._unrecovered, host.control, boot_id)
+        current = [each for each in self._unrecovered if each.boot_id == boot_id]
+        born: tuple[holds.Hold, ...] = ()
+        if any(each.lowered for each in current):
+            try:
+                born = holds.born_of(current, host.table.read())
+            except (ProbeError, ControlError, OSError) as exc:
+                self._problem(f"the processes cannot be read: {exc}")
+        left, problems = holds.release([*self._unrecovered, *born], host.control, boot_id)
         for each in problems:
             self._problem(each)
         self._unrecovered = left
@@ -233,14 +247,16 @@ class GuardEngine:
         now = self._clock()
         if not settings.enabled:
             with self._action:
+                self._fresh = False
                 self._switch_off()
-                with self._lock:
+                with self._locked():
                     self._expire(now)
             return None
         seen = self._observe(host, settings, now)
         with self._action:
             if self._closed or settings is not self.settings:
                 return None
+            self._fresh = False
             return self._apply(host, settings, seen, now)
 
     def _observe(self, host: GuardHost, settings: GuardSettings, now: int) -> _Observed:
@@ -312,9 +328,10 @@ class GuardEngine:
 
     def configure(self, settings: GuardSettings) -> None:
         with self._action:
+            self._fresh = False
+            self._log.resize(settings.log_max_bytes)
             with self._lock:
                 old, self.settings = self.settings, settings
-                self._log.resize(settings.log_max_bytes)
                 if any(old.names(kind) != settings.names(kind) for kind in classify.ORDER):
                     self._lineage.clear()
             if self.host is None or self._closed:
@@ -342,7 +359,7 @@ class GuardEngine:
                 self.state = advance(self.state, reading, settings, now)
                 if reading is not None:
                     self._reading, self._read_at = reading, now
-        with self._lock:
+        with self._locked():
             if self._closed:
                 return TicketAnswer(
                     admitted=False, reason="ballastd is stopping", ttl_s=settings.ticket_ttl_s
@@ -359,7 +376,7 @@ class GuardEngine:
             )
             if verdict.event is not None:
                 ticket = verdict.ticket
-                self._note(
+                self._queue(
                     "ticket",
                     urgent=verdict.event != "ticket_waiting",
                     event=verdict.event,
@@ -377,14 +394,14 @@ class GuardEngine:
             if renewal.pid is None or renewal.pid_start is None:
                 raise InvalidTicketTarget("pid and pid_start are needed together")
             target = ProcessKey(renewal.pid, renewal.pid_start)
-        with self._lock:
+        with self._locked():
             ticket = self._ticket(ticket_id)
             fresh = target is not None and ticket.target != target
             if fresh and ticket.target is not None:
                 raise InvalidTicketTarget("the ticket already has its process")
         if target is not None and fresh and self.host is not None:
             self._check_target(self.host, target)
-        with self._lock:
+        with self._locked():
             ticket = self._ticket(ticket_id)
             if target is not None and self.host is not None and ticket.target != target:
                 if ticket.target is not None or target in self._book.targets():
@@ -395,7 +412,7 @@ class GuardEngine:
             return self._book.view(ticket, now, paused=self._paused(ticket))
 
     def end(self, ticket_id: str) -> None:
-        with self._lock:
+        with self._locked():
             ticket = self._book.end(ticket_id)
             if ticket is None:
                 raise UnknownTicket("there is no such ticket")
@@ -454,11 +471,13 @@ class GuardEngine:
             if self._closed:
                 return
             self._closed = True
-            self._take_new_children()
+            self._fresh = False
             self._release_all()
             if self.host is not None:
                 self._release_earlier(self.host)
             self._stop_beating.set()
+            if self._beating is not None:
+                self._beating.join(_JOIN_S)
             self._watchdog.close()
             if self.host is not None:
                 self.host.control.close()
@@ -507,7 +526,7 @@ class GuardEngine:
             self._ended(ticket, "it was not renewed")
 
     def _ended(self, ticket: Ticket, reason: str) -> None:
-        self._note(
+        self._queue(
             "ticket",
             urgent=True,
             event="ticket_ended",
@@ -526,7 +545,7 @@ class GuardEngine:
 
     def _check_target(self, host: GuardHost, target: ProcessKey) -> None:
         try:
-            rows = host.table.read()
+            rows = host.table.read(first=target.pid)
         except (ProbeError, ControlError, OSError) as exc:
             raise InvalidTicketTarget(scrub(f"the processes cannot be read: {exc}")) from None
         by_pid = {row.key.pid: row for row in rows}
@@ -557,7 +576,8 @@ class GuardEngine:
         alive = {row.key for row in rows}
         gone = [key for key in self._holds if key not in alive and self._ended_for_sure(host, key)]
         launched = self._read_launches()
-        with self._lock:
+        self._fresh = True
+        with self._locked():
             self._expire(now)
             self._rows, self._pids = rows, pids
             self._trees = self._group(rows, pids, launched)
@@ -571,9 +591,11 @@ class GuardEngine:
             roots |= {done.root for done in self._holds.values()}
             self._history = policy.forget(self._history, roots)
             trees, history, state = self._trees, self._history, self.state
+        control = host.control
+        for key in gone:
+            control.forget(key)
         if gone:
             self._save()
-        control = host.control
         can_pause = control.pause_problem() is None
         decisions = policy.decide(state, trees, history, self.settings, now, can_pause=can_pause)
         pausing = any(each.kind is DecisionKind.PAUSE for each in decisions)
@@ -640,42 +662,12 @@ class GuardEngine:
 
         A record of an earlier run that could not be undone yet is taken over, so that what
         it says of the priority before stays the only truth."""
-        todo: list[tuple[ProcessRow, bool, bool]] = []
         try:
             boot_id = host.table.boot_id()
         except (ProbeError, OSError) as exc:
             self._problem(f"the processes cannot be read: {exc}")
             return 0
-        new: dict[ProcessKey, _Done] = {}
-        by_pid = {key.pid: done for key, done in self._holds.items()}
-        earlier = {each.key: each for each in self._unrecovered if each.boot_id == boot_id}
-        taken: set[ProcessKey] = set()
-        for row in tree.members:
-            if not row.mine or row.key.pid == self._daemon:
-                continue
-            found = self._holds.get(row.key)
-            hold = found.hold if found else earlier.get(row.key, holds.Hold(row.key, boot_id))
-            stop_it = pause and not hold.paused and not row.paused
-            lower_it = lower and not hold.lowered
-            adopted = found is None and row.key in earlier
-            if not stop_it and not lower_it and not adopted:
-                continue
-            if adopted:
-                taken.add(row.key)
-            previous = hold.previous
-            above = by_pid.get(row.parent)
-            if lower_it and above is not None and above.hold.lowered:
-                previous = above.hold.previous
-            new[row.key] = _Done(
-                replace(
-                    hold,
-                    paused=hold.paused or stop_it,
-                    lowered=hold.lowered or lower_it,
-                    previous=previous,
-                ),
-                tree.root,
-            )
-            todo.append((row, stop_it, lower_it))
+        new, taken, todo = self._planned(host, tree, boot_id, pause=pause, lower=lower)
         if todo:
             with self._lock:
                 before, unrecovered = dict(self._holds), self._unrecovered
@@ -688,12 +680,87 @@ class GuardEngine:
             for row, stop_it, lower_it in todo:
                 self._change(host, row.key, stop_it, lower_it)
             self._save()
-        members = [self._holds.get(row.key) for row in tree.members]
+        now_held = [self._holds.get(row.key) for row in tree.members]
         return sum(
             1
-            for each in members
+            for each in now_held
             if each is not None and (each.hold.paused if pause else each.hold.lowered)
         )
+
+    def _planned(
+        self, host: GuardHost, tree: Tree, boot_id: str, *, pause: bool, lower: bool
+    ) -> tuple[dict[ProcessKey, _Done], set[ProcessKey], list[tuple[ProcessRow, bool, bool]]]:
+        """What :meth:`_extend` is about to change, with the records as they have to be on
+        disk before; the records taken over from an earlier run are named too."""
+        todo: list[tuple[ProcessRow, bool, bool]] = []
+        new: dict[ProcessKey, _Done] = {}
+        by_pid = {key.pid: (key, done.hold) for key, done in self._holds.items()}
+        heirs = {pid for pid, (_, hold) in by_pid.items() if hold.lowered}
+        earlier = {each.key: each for each in self._unrecovered if each.boot_id == boot_id}
+        taken: set[ProcessKey] = set()
+        for row in tree.members:
+            if not row.mine or row.key.pid == self._daemon:
+                continue
+            found = self._holds.get(row.key)
+            hold = found.hold if found else earlier.get(row.key, holds.Hold(row.key, boot_id))
+            stop_it = pause and not hold.paused and not row.paused
+            lower_it = lower and not hold.lowered
+            adopted = found is None and row.key in earlier
+            if not stop_it and not lower_it and not adopted:
+                continue
+            previous = hold.previous
+            if lower_it:
+                try:
+                    own = self._before(host, row, tree, by_pid, heirs)
+                except ProcessGone:
+                    continue
+                except (ControlError, OSError) as exc:
+                    self._problem(f"process {row.key.pid} could not be lowered: {exc}")
+                    lower_it = False
+                    if not stop_it and not adopted:
+                        continue
+                else:
+                    previous = {**own, **previous}
+            if adopted:
+                taken.add(row.key)
+            changed = replace(
+                hold,
+                paused=hold.paused or stop_it,
+                lowered=hold.lowered or lower_it,
+                previous=previous,
+            )
+            new[row.key] = _Done(changed, tree.root)
+            by_pid[row.key.pid] = (row.key, changed)
+            todo.append((row, stop_it, lower_it))
+        return new, taken, todo
+
+    def _before(
+        self,
+        host: GuardHost,
+        row: ProcessRow,
+        tree: Tree,
+        by_pid: Mapping[int, tuple[ProcessKey, holds.Hold]],
+        heirs: set[int],
+    ) -> Mapping[str, int]:
+        """What to record before ``row`` is lowered. One that a lowered process started
+        already has its parent's priority, so what was before that of the parent counts for
+        it too; ``heirs`` are those this holds for. The same goes for an orphan in a held
+        tree that needs no change."""
+        own = host.control.peek(row.key, nice=self.settings.renice)
+        parent = by_pid.get(row.parent)
+        source = None
+        if parent is not None and row.parent in heirs:
+            if parent[0].started <= row.key.started:
+                source = parent[1]
+        elif not own and row.key != tree.root:
+            top = self._holds.get(tree.root)
+            orphan = all(row.parent != each.key.pid for each in tree.members)
+            if orphan and top is not None and top.hold.lowered:
+                source = top.hold
+        if source is None:
+            return own
+        heirs.add(row.key.pid)
+        return {**holds.shared(source.previous), **own}
 
     def _change(self, host: GuardHost, key: ProcessKey, pause: bool, lower: bool) -> None:
         done = self._holds[key]
@@ -704,18 +771,23 @@ class GuardEngine:
                 if not hold.previous:
                     hold = replace(hold, previous=dict(found))
         except ProcessGone:
-            with self._lock:
-                del self._holds[key]
+            self._drop(host, key)
             return
         except (ControlError, OSError) as exc:
             self._problem(f"process {key.pid} could not be lowered: {exc}")
-            hold = replace(hold, lowered=False)
+            try:
+                host.control.restore(key, hold.previous)
+                hold = replace(hold, lowered=False)
+            except ProcessGone:
+                self._drop(host, key)
+                return
+            except (ControlError, OSError) as failed:
+                self._problem(f"process {key.pid} could not be released: {failed}")
         try:
             if pause:
                 host.control.pause(key)
         except ProcessGone:
-            with self._lock:
-                del self._holds[key]
+            self._drop(host, key)
             return
         except (ControlError, OSError) as exc:
             self._problem(f"process {key.pid} could not be paused: {exc}")
@@ -726,11 +798,57 @@ class GuardEngine:
             else:
                 del self._holds[key]
 
+    def _drop(self, host: GuardHost, key: ProcessKey) -> None:
+        with self._lock:
+            del self._holds[key]
+        host.control.forget(key)
+
+    def _take_children(self, host: GuardHost) -> None:
+        """What a process started since it was lowered inherited its priority, so it is
+        recorded and restored with it, and first."""
+        due = {
+            done.root
+            for done in self._holds.values()
+            if done.hold.lowered and not self._history.held.get(done.root, policy.Held()).lowered
+        }
+        if not due:
+            return
+        if not self._fresh:
+            self._fresh = True
+            self._look_again(host)
+        lowered = {
+            key: done for key, done in self._holds.items() if done.hold.lowered and done.root in due
+        }
+        born: dict[ProcessKey, _Done] = {}
+
+        def inherit(row: ProcessRow, done: _Done) -> None:
+            previous = holds.shared(done.hold.previous)
+            if previous and row.key.pid != self._daemon:
+                hold = holds.Hold(row.key, done.hold.boot_id, lowered=True, previous=previous)
+                born[row.key] = _Done(hold, done.root)
+
+        for tree in self._trees:
+            top = lowered.get(tree.root)
+            if top is None:
+                continue
+            members = {row.key.pid for row in tree.members}
+            for row in tree.members:
+                if row.parent not in members and row.mine and row.key not in self._holds:
+                    inherit(row, top)
+        sources = {**lowered, **born}
+        for row, source in holds.heirs(sources.keys(), self._rows, self._holds.keys()):
+            inherit(row, sources[source])
+        if born:
+            with self._lock:
+                self._holds.update(born)
+            self._save()
+
     def _settle(self) -> None:
         """Undoes all that the history no longer holds, the last change first."""
         host = self.host
         if host is None:
             return
+        self._take_children(host)
         changed = False
         for key, done in reversed(tuple(self._holds.items())):
             wanted = self._history.held.get(done.root, policy.Held())
@@ -747,6 +865,7 @@ class GuardEngine:
                     host.control.restore(key, hold.previous)
                     hold = replace(hold, lowered=False)
             except ProcessGone:
+                host.control.forget(key)
                 hold = replace(hold, paused=False, lowered=False)
             except (ControlError, OSError) as exc:
                 self._problem(f"process {key.pid} could not be released: {exc}")
@@ -774,26 +893,24 @@ class GuardEngine:
                 host.control.terminate(row.key)
                 ended = True
             except ProcessGone:
+                host.control.forget(row.key)
                 continue
             except (ControlError, OSError) as exc:
                 self._problem(f"process {row.key.pid} could not be ended: {exc}")
         return ended
 
-    def _take_new_children(self) -> None:
-        """A child that a lowered process started since the last look inherited its priority."""
-        host = self.host
-        if host is None or not any(done.hold.lowered for done in self._holds.values()):
-            return
+    def _look_again(self, host: GuardHost) -> bool:
+        """Reads the processes anew; what was known stays if they cannot be read."""
         try:
             rows = host.table.read()
         except (ProbeError, ControlError, OSError) as exc:
             self._problem(f"the processes cannot be read: {exc}")
-            return
+            return False
         launched = self._read_launches()
         with self._lock:
             self._rows = rows
             self._trees = self._group(rows, self._pids, launched)
-        self._enforce(host, relist=False)
+        return True
 
     def _enforce(self, host: GuardHost, relist: bool) -> None:
         """Children that appeared in a held tree get the same; after a pause the list is read
@@ -809,15 +926,8 @@ class GuardEngine:
                         self._extend(host, tree, pause=True)
             if not relist or round_ + 1 == _ROUNDS or (round_ and len(self._holds) == before):
                 return
-            try:
-                rows = host.table.read()
-            except (ProbeError, ControlError, OSError) as exc:
-                self._problem(f"the processes cannot be read: {exc}")
+            if not self._look_again(host):
                 return
-            launched = self._read_launches()
-            with self._lock:
-                self._rows = rows
-                self._trees = self._group(rows, self._pids, launched)
 
     def _save(self) -> bool:
         try:
@@ -870,10 +980,29 @@ class GuardEngine:
             found.append(self._log.problem)
         return found
 
-    def _note(self, kind: _Kind, *, urgent: bool, **fields: Any) -> None:
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """The short lock; what was noted under it is written once it is free again."""
+        try:
+            with self._lock:
+                yield
+        finally:
+            self._flush()
+
+    def _queue(self, kind: _Kind, *, urgent: bool, **fields: Any) -> None:
         if fields.get("program") is not None:
             fields["program"] = classify.shown(fields["program"])
-        self._log.write(LogEntry(at=self._wall(), kind=kind, **fields), urgent=urgent)
+        self._pending.append((LogEntry(at=self._wall(), kind=kind, **fields), urgent))
+
+    def _flush(self) -> None:
+        with self._writing:
+            while self._pending:
+                entry, urgent = self._pending.popleft()
+                self._log.write(entry, urgent=urgent)
+
+    def _note(self, kind: _Kind, *, urgent: bool, **fields: Any) -> None:
+        self._queue(kind, urgent=urgent, **fields)
+        self._flush()
 
     def _sample(self, now: int) -> None:
         state, reading = self.state, self._reading

@@ -7,11 +7,13 @@ import tempfile
 from collections.abc import Collection, Mapping
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from ballastd.errors import ProbeError
 from ballastd.guard import classify, holds, policy
 from ballastd.guard.engine import GuardEngine, InvalidTicketTarget
 from ballastd.guard.log import FILE_NAME as LOG_NAME
@@ -55,6 +57,7 @@ OPS = (
     "workload",
     "refuse",
     "disk",
+    "disk_later",
     "dog",
     "blind",
     "crash",
@@ -78,7 +81,11 @@ class World(SyntheticGuardHost):
         self.launched: dict[ProcessKey, str] = {}
         self.crash_in: int | None = None
         self.full = False
+        self.saves_left: int | None = None
         self.ended = 0
+        self.lost: set[ProcessKey] = set()
+        """What inherited a lowered priority and cannot be restored: its parent ended or was
+        released while nobody could know of it, or it runs as another user."""
         self.config = GuardSettings.model_validate(
             {
                 "unmanaged_action": action,
@@ -108,6 +115,37 @@ class World(SyntheticGuardHost):
         )
         engine.recover()
         return engine
+
+    def spawn(self, name: str, **more: Any) -> ProcessKey:
+        key = super().spawn(name, **more)
+        parent = more.get("parent", 1)
+        above = parent.pid if isinstance(parent, ProcessKey) else parent
+        orphaned = any(each.pid == above for each in self.lost)
+        foreign = not more.get("mine", True)
+        if (orphaned or foreign) and self._low(key):
+            self.lost.add(key)
+        return key
+
+    def exit(self, key: ProcessKey, *, at_s: float | None = None) -> None:
+        if self.alive(key):
+            self._lose_unrecorded(key)
+        super().exit(key, at_s=at_s)
+
+    def _lose_unrecorded(self, key: ProcessKey) -> None:
+        journal = holds.Journal(self.path / holds.FILE_NAME).load()[0]
+        recorded = {each.key for each in journal if each.lowered}
+        rows = self.rows()
+        queue = [key.pid]
+        while queue:
+            above = queue.pop()
+            for row in rows:
+                child = row.key
+                if row.parent == above and child not in recorded and self._low(child):
+                    self.lost.add(child)
+                    queue.append(child.pid)
+
+    def _low(self, key: ProcessKey) -> bool:
+        return self.alive(key) and bool(self.niceness(key) or self.background(key))
 
     def rows(self) -> tuple[ProcessRow, ...]:
         """The processes, also while the guard cannot list them."""
@@ -154,6 +192,9 @@ class World(SyntheticGuardHost):
             }
             assert key in recorded, (action, key)
             assert recorded[key].paused if action == "pause" else recorded[key].lowered
+            if action == "lower":
+                needed_back = super().peek(key, nice=config.renice)
+                assert set(needed_back) <= set(recorded[key].previous), (key, recorded[key])
 
     def _change(self, action: str, key: ProcessKey) -> None:
         if self.alive(key) and (action, key.pid) not in self.refused:
@@ -170,6 +211,8 @@ class World(SyntheticGuardHost):
 
     def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
         self._change("restore", key)
+        if self.fail_table is not None and self.alive(key):
+            self._lose_unrecorded(key)
         super().restore(key, previous)
 
     def pause(self, key: ProcessKey) -> None:
@@ -190,7 +233,8 @@ class World(SyntheticGuardHost):
 
     def untouched(self) -> None:
         assert not self.paused(), self.paused()
-        assert all(self.niceness(row.key) == 0 for row in self.rows())
+        low = [row.key for row in self.rows() if self._low(row.key) and row.key not in self.lost]
+        assert not low, low
 
 
 def _tree_of(engine: GuardEngine, key: ProcessKey) -> Tree | None:
@@ -215,6 +259,7 @@ def _setting(number: int, other: int) -> dict[str, object]:
         {"memory_budget_percent": float(5 + other % 20)},
         {"max_workers_total": 1 + other % 8},
         {"log_max_bytes": 2000 + 500 * (other % 9)},
+        {"renice": other % 2 == 0},
     )
     return changes[number % len(changes)]
 
@@ -262,6 +307,9 @@ def _guard_fate(world: World, op: str, other: int) -> None:
     match op:
         case "disk":
             world.full = not world.full
+            world.saves_left = None
+        case "disk_later":
+            world.saves_left = 1 + other % 3
         case "dog":
             world.dog.running = False
             world.dog.works = other % 2 == 0
@@ -312,8 +360,8 @@ def _apply(world: World, op: str, number: int, other: int) -> None:
         case "workload" if key is not None:
             world.workloads ^= {key.pid}
         case "refuse" if key is not None:
-            actions = ("lower", "pause", "resume", "restore", "terminate")
-            world.refused ^= {(actions[other % 5], key.pid)}
+            actions = ("lower", "lower_half", "pause", "resume", "restore", "terminate")
+            world.refused ^= {(actions[other % 6], key.pid)}
         case _:
             _guard_fate(world, op, other)
 
@@ -350,8 +398,10 @@ def _run(world: World, script: list[tuple[str, int, int]]) -> None:
     save = holds.Journal.save
 
     def guarded_save(journal: holds.Journal, records: Collection[holds.Hold]) -> None:
-        if world.full:
+        if world.full or world.saves_left == 0:
             raise OSError(28, "No space left on device")
+        if world.saves_left is not None:
+            world.saves_left -= 1
         save(journal, records)
 
     with pytest.MonkeyPatch.context() as patched:
@@ -368,6 +418,7 @@ def _run(world: World, script: list[tuple[str, int, int]]) -> None:
                 world.engine = world.start()
             _check_state(world, stepped)
         world.full, world.crash_in, world.fail_table = False, None, None
+        world.saves_left = None
         world.refused.clear()
         if len(script) % 2:
             world.engine = world.start()
@@ -391,3 +442,107 @@ def test_invariants(
     seeded = [("spawn", number, NAMES.index(name)) for name, number in first]
     with tempfile.TemporaryDirectory() as directory:
         _run(World(Path(directory), action, base), seeded + script)
+
+
+def _lowering_world(path: Path) -> tuple[World, ProcessKey]:
+    """A test run that is lowered, under pressure."""
+    world = World(path, Effect.DEPRIORITISE, 40)
+    root = world.spawn("pytest", memory=GIB)
+    world.spawn("python", parent=root, memory=19 * GIB)
+    return world, root
+
+
+def _step(world: World, times: int = 1) -> None:
+    for _ in range(times):
+        world.advance(2)
+        world.engine.step()
+
+
+def test_a_crash_between_two_lowerings_loses_nothing(tmp_path: Path) -> None:
+    for crash_at in (0, 1):
+        directory = tmp_path / str(crash_at)
+        directory.mkdir()
+        world, _ = _lowering_world(directory)
+        world.crash_in = crash_at
+        with pytest.raises(Crash):
+            _step(world, 3)
+        world.engine = world.start()
+        world.engine.close()
+        world.untouched()
+
+
+@pytest.mark.parametrize("saves", [1, 2])
+def test_a_journal_that_fails_after_the_first_save_loses_nothing(
+    tmp_path: Path, saves: int
+) -> None:
+    world, _ = _lowering_world(tmp_path)
+    save = holds.Journal.save
+    left = [saves]
+
+    def limited(journal: holds.Journal, records: Collection[holds.Hold]) -> None:
+        if not left[0]:
+            raise OSError(28, "No space left on device")
+        left[0] -= 1
+        save(journal, records)
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(holds.Journal, "save", limited)
+        _step(world, 3)
+        world.engine = world.start()
+    world.engine = world.start()
+    world.engine.close()
+    world.untouched()
+
+
+def test_a_lowering_that_fails_in_part_is_taken_back(tmp_path: Path) -> None:
+    world, root = _lowering_world(tmp_path)
+    world.refused.add(("lower_half", root.pid))
+    _step(world, 3)
+    assert not world.background(root)
+    world.engine.close()
+    world.untouched()
+
+
+RELEASES = ("close", "switch_off", "configure", "calm", "blind", "crash")
+
+
+@pytest.mark.parametrize("release", RELEASES)
+def test_every_release_takes_what_was_started_since_the_last_look(
+    tmp_path: Path, release: str
+) -> None:
+    world, root = _lowering_world(tmp_path)
+    _step(world, 3)
+    assert world.background(root)
+    child = world.spawn("python", parent=root, memory=GIB)
+    world.spawn("gcc", parent=child, memory=GIB)
+    match release:
+        case "switch_off":
+            world.engine.configure(world.config.model_copy(update={"enabled": False}))
+        case "configure":
+            world.engine.configure(
+                world.config.model_copy(update={"unmanaged_action": Effect.OBSERVE})
+            )
+        case "calm":
+            world.base = 0
+            _step(world, 20)
+        case "blind":
+            world.fail_host = ProbeError("no figures")
+            _step(world, 20)
+        case "crash":
+            world.engine = world.start()
+    if release != "close":
+        world.untouched()
+    world.engine.close()
+    world.untouched()
+
+
+def test_grandchildren_born_between_two_looks_are_restored(tmp_path: Path) -> None:
+    world, root = _lowering_world(tmp_path)
+    _step(world, 3)
+    child = world.spawn("python", parent=root, memory=GIB)
+    grandchild = world.spawn("gcc", parent=child, memory=GIB)
+    _step(world)
+    recorded = {each.key: each for each in holds.Journal(tmp_path / holds.FILE_NAME).load()[0]}
+    assert recorded[grandchild].previous
+    world.engine.close()
+    world.untouched()

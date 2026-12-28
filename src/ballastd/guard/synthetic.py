@@ -61,6 +61,7 @@ class _Process:
     mine: bool
     paused: bool = False
     nice: int = 0
+    background: int = 0
     ignores_terminate: bool = False
 
 
@@ -100,7 +101,8 @@ class SyntheticGuardHost:
         self.fail_host: Exception | None = None
         self.fail_table: Exception | None = None
         self.refused: set[tuple[str, int]] = set()
-        """``(action, pid)`` that raise :class:`ControlError`."""
+        """``(action, pid)`` that raise :class:`ControlError`; ``lower_half`` does so after
+        the first of the two changes of a lowering."""
         self.closed = False
         self._pause_problem = pause_problem
         self._now = _NS
@@ -159,6 +161,9 @@ class SyntheticGuardHost:
         )
 
         def appear() -> None:
+            above = self._processes.get(process.parent)
+            if above is not None:
+                process.nice, process.background = above.nice, above.background
             self._processes[pid] = process
 
         if at_s is None:
@@ -199,6 +204,9 @@ class SyntheticGuardHost:
 
     def niceness(self, key: ProcessKey) -> int:
         return self._find(key).nice
+
+    def background(self, key: ProcessKey) -> int:
+        return self._find(key).background
 
     def advance(self, seconds: float) -> None:
         """Let time pass: events happen and processes grow."""
@@ -253,7 +261,7 @@ class SyntheticGuardHost:
     def boot_id(self) -> str:
         return self.boot
 
-    def read(self) -> tuple[ProcessRow, ...]:
+    def read(self, *, first: int | None = None) -> tuple[ProcessRow, ...]:
         if self.fail_table is not None:
             raise self.fail_table
         return tuple(
@@ -289,14 +297,36 @@ class SyntheticGuardHost:
         self.calls.append(Call(self.now_s, action, key))
         return process
 
+    def _before(self, process: _Process, nice: bool) -> dict[str, int]:
+        previous: dict[str, int] = {}
+        if not process.background:
+            previous["background"] = 0
+        if process.nice < (10 if nice else 5):
+            previous["nice"] = process.nice
+        return previous
+
+    def peek(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
+        return self._before(self._find(key), nice)
+
     def lower(self, key: ProcessKey, *, nice: bool) -> Mapping[str, int]:
         process = self._act("lower", key)
-        previous = {"nice": process.nice}
-        process.nice = 10 if nice else 5
+        previous = self._before(process, nice)
+        process.background = 1
+        if ("lower_half", key.pid) in self.refused:
+            raise ControlError(f"process {key.pid} could only be changed in part")
+        if "nice" in previous:
+            process.nice = 10 if nice else 5
         return previous
 
     def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
-        self._act("restore", key).nice = previous.get("nice", 0)
+        if not previous:
+            return
+        process = self._act("restore", key)
+        process.background = previous.get("background", process.background)
+        process.nice = previous.get("nice", process.nice)
+
+    def forget(self, key: ProcessKey) -> None:
+        return None
 
     def pause(self, key: ProcessKey) -> None:
         self._act("pause", key).paused = True
