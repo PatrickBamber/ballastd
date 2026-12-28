@@ -127,7 +127,7 @@ __all__ = ["BREACH_ADVICE", "JobScope", "denied"]
 
 BREACH_ADVICE: Final = (
     "the workload counts as running until an operator acknowledges it "
-    "(`ballast state breaches`) or Windows restarts"
+    "(`ballast state breaches`) or a restart of Windows is proven"
 )
 
 _ROUNDS: Final = 16

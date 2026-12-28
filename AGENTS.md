@@ -297,7 +297,7 @@ All must pass with zero warnings before committing. Verification runbook:
   `reasons`: the engine waits for `reasons` to pass, and this has to be refused at once.
 - `approved_victims` is checked against the plan in the same synchronous step that begins
   the eviction; another victim means `eviction_not_approved` (409) and nothing is stopped.
-- A drain that times out while a request is being admitted or launched ends nothing and reports it. What outlasted it (`Orchestrator._cut_off`)
+- A drain that times out while a request is being admitted or launched ends nothing and reports it. What outlasted it, judged at the deadline itself (`Orchestrator._cut_off`),
   may only fail: it gets no reservation and never becomes RUNNING. Until it is over, admission stays refused and `/ready` false.
 - `drain_all(approved=...)` compares the ids after the admissions under way have settled and new ones are
   refused, in the same synchronous step that begins to release.
@@ -348,7 +348,7 @@ All must pass with zero warnings before committing. Verification runbook:
   target only and never one of a workload's group. Its figure is a sum of private pages
   (`probes/macos_private.py`), which are in one process at most; where they cannot be read, only the largest of those holds is credited, by RSS. A group is gone only if `killpg(pgid, 0)` says `ESRCH`, only
   zombies are left, its leader is a later process, or a member is in another session. Descendants outside the group are escapees: recorded as
-  PID and start time (`<pgid>-<start>.escapees`), signalled by PID after that was confirmed, and part of the scope until they have ended. `ps` failing
+  PID and start time (`<pgid>-<start>.escapees`), signalled by PID after that was confirmed, and part of the scope until they have ended. Members of the last look stay candidates wherever they are now. `ps` failing
   or listing nothing for an existing group is an error, never "empty".
 - A macOS group is signalled only while proven to be the workload's: unreaped leader (`anchor`),
   leader start time, or a member seen earlier. Otherwise `GroupUnproven`: no signal, no usage,
@@ -408,8 +408,9 @@ All must pass with zero warnings before committing. Verification runbook:
   its start fails if our job comes before its own. A child outside the job that may not be assigned (error 5),
   ended first or has an unprovable parent (also one of the same age) breaches the scope for good: it
   stays `POPULATED` and is never removed, without failing sweeps. The engine stores that (table `scope_breaches`, schema v9), and while it is there
-  a missing job proves nothing: no release of that workload is verified in this boot until an operator acknowledges it, offline, with
-  `ballast state breaches`. No process can end that itself, as the escaped tree cannot be known completely. A failed call alone never breaches;
+  a missing job proves nothing: no release of that workload is verified until an operator acknowledges it, offline, with
+  `ballast state breaches`, or recovery proves a reboot (another boot id *and* a monotonic clock behind the records; the id alone proves nothing).
+  Every check of a release goes through `Orchestrator.check_release`, which stores a breach at once. No process can end that itself, as the escaped tree cannot be known completely. A failed call alone never breaches;
   the process list of a failed look is judged again before a new one is taken. PIDs that joined
   and ended are `_Ghosts` (PID, until when), never bare PIDs: each is kept until a list
   taken after its end was judged. A join notice dates a ghost by the PID's present

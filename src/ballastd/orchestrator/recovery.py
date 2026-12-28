@@ -18,9 +18,10 @@ STARTING, unbound           launch unconfirmed. With a scope-owning driver the
                             closed: an unrecorded process would hold memory
                             nobody accounts for). With only ``expected_cgroup``
                             a populated cgroup blocks recovery.
-launched, breach recorded   a process escaped the scope during this boot (Windows): the
-                            charge stays held, whatever is left of the scope, until
-                            an operator acknowledges it (``ballast state breaches``).
+launched, breach recorded   a process escaped the scope (Windows): the charge stays held,
+                            whatever is left of the scope, until an operator
+                            acknowledges it (``ballast state breaches``) or a reboot is
+                            proven. Another boot id alone does not prove one.
 any bound, other boot       reaped (FAILED; STOPPING -> STOPPED): the process
                             cannot have survived a reboot.
 RUNNING, alive              adopted.
@@ -82,7 +83,7 @@ from ballastd.probes.protocol import CgroupProbe, ScopeState
 from ballastd.reservation import Reservation
 from ballastd.reservation import is_expired as reservation_expired
 from ballastd.store.migrations import MigrationReport
-from ballastd.store.sqlite import StateStore, WorkloadRecord
+from ballastd.store.sqlite import ScopeBreach, StateStore, WorkloadRecord
 from ballastd.topology import Topology
 from ballastd.workload import WorkloadSpec
 
@@ -257,7 +258,8 @@ async def recover(
             actions.append(RecoveryAction(wid, state, RecoveryOutcome.CANCELLED, _S.FAILED))
             continue
         process = lease.process
-        if process is None and _breached(store, wid, boot_id):
+        breach = store.get_breach(wid)
+        if breach is not None and not _rebooted(breach, record, lease, boot_id, now()):
             survivors.append((record, lease))
             continue
         if process is None:  # STARTING: crashed between launch and bind
@@ -334,10 +336,18 @@ async def recover(
     )
 
 
-def _breached(store: StateStore, wid: str, boot_id: str) -> bool:
-    """A process of this boot escaped its scope: that this is gone proves nothing."""
-    breach = store.get_breach(wid)
-    return breach is not None and breach.boot_id == boot_id
+def _rebooted(
+    breach: ScopeBreach, record: WorkloadRecord, lease: Lease, boot_id: str, now_ns: int
+) -> bool:
+    """Is it proven that the host booted again since the breach?
+
+    Another boot id is not enough: on Windows it changes too if the boot counter cannot be
+    read or the wall clock is set. The clock of the records starts again with a boot and
+    never goes back otherwise, so one that is behind them is proof. A host that has been up
+    for longer than they say proves nothing, and the operator has to acknowledge the breach.
+    """
+    last = max(record.updated_at_ns, lease.armed_at_ns or 0, lease.last_renewed_at_ns or 0)
+    return breach.boot_id != boot_id and now_ns < last
 
 
 async def _settle_unrecorded(
@@ -401,14 +411,14 @@ async def _reconcile(
     process = lease.process
     assert process is not None  # noqa: S101
     assert state in LAUNCHED_STATES  # noqa: S101
-    check = await asyncio.to_thread(orchestrator.verifier.check, process)
+    check = await orchestrator.check_release(process)
     if state is not _S.STOPPING and check.alive is None:
         # Unknown is not dead: never stop a workload on a failed inspection.
         loop = asyncio.get_running_loop()
         deadline = loop.time() + orchestrator.config.recovery_ready_timeout_s
         while check.alive is None and loop.time() < deadline:
             await asyncio.sleep(orchestrator.config.poll_interval_s)
-            check = await asyncio.to_thread(orchestrator.verifier.check, process)
+            check = await orchestrator.check_release(process)
         if check.alive is None:
             return RecoveryAction(
                 wid, state, RecoveryOutcome.LIVENESS_UNKNOWN, state, "liveness unknown; kept"

@@ -456,8 +456,9 @@ from Linux:
   Every look at the workload lists all processes and records the descendants outside the group, by
   PID and start time, next to the launch records, so also across a restart of the daemon. A stop
   signals them too, and the charge stays held while one of them runs. Two kinds are **not** tracked,
-  measured or stopped: one that leaves the group and whose parents up to the workload all end before
-  the next look, and one that `launchd` or another service starts on the workload's behalf.
+  measured or stopped: one that no look found before it left the group and lost all its parents up to
+  the workload (or that did both while the daemon was down), and one that `launchd` or another service
+  starts on the workload's behalf.
 - **Usage** is the resident memory of the workload's largest process, not the sum, because
   forked processes share pages. The rest of the charge stays held, as does Metal memory
   missing from resident memory. A workload of many processes is held close to its full
@@ -515,7 +516,9 @@ against simulated Windows calls. Testing 0.6.3 on an RTX 3080 Laptop GPU exposed
   workload starts one, ballastd looks for it and puts it into the job. If Windows refuses, or
   the child or its parent ends before it can be identified, the daemon logs an error and
   keeps the workload counted as running, with its memory charged. That is stored, so a restart of
-  ballastd changes nothing. Only a restart of Windows releases it, or you do: end what is left
+  ballastd changes nothing. After a restart of Windows ballastd releases it if it can prove the
+  restart: the boot identity is another one, and Windows has been up for a shorter time than when the
+  workload last changed. Otherwise only you can release it: end what is left
   yourself, stop ballastd, run `ballast state breaches DB --acknowledge WORKLOAD_ID` and start it
   again (`DB` is `ballastd.db` in `state_dir`; without `--acknowledge` it lists them). ballastd
   cannot prove by itself that nothing is left. A child that starts a process and ends between

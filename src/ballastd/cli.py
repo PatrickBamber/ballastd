@@ -4078,7 +4078,8 @@ def state_breaches(path: Path, acknowledge: str | None, as_json: bool) -> None:
     """Workloads that a process escaped from on Windows, whose memory therefore stays held.
 
     End what is left of the workload yourself and stop ballastd before you use --acknowledge,
-    then start it again. A restart of Windows ends them all and needs no acknowledgement.
+    then start it again. After a restart of Windows ballastd releases by itself what it can
+    prove to be from before it; acknowledge the rest.
     """
     _require_daemon_host("reading a local state store", as_json=as_json)
     try:
