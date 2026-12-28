@@ -76,6 +76,13 @@ _HEX_ESCAPES = {"x": 2, "u": 4, "U": 8}
 _LOCAL_ACTION = re.compile(r"\./[A-Za-z0-9_./-]+")
 _PINNED_ACTION = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}")
 _VERSION_COMMENT = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+_PYTEST_COUNT = (
+    r"\d+ (?:(?:subtests )?(?:passed|failed|skipped)|xfailed|xpassed|deselected|warnings?|errors?)"
+)
+_PYTEST_SUMMARY = re.compile(
+    rf"(?:no tests ran|{_PYTEST_COUNT}(?:, {_PYTEST_COUNT})*)"
+    r" in \d+\.\d+s(?: \((?:\d+ days?, )?\d+:\d\d:\d\d\))?"
+)
 
 
 class YamlError(ValueError):
@@ -544,11 +551,26 @@ def _line_of(mapping: Mapping[str, Node], name: str) -> int:
     return next((_line(key) for key in mapping if key == name), 1)
 
 
+def _step_problems(name: str, job: str, body: Mapping[str, Node]) -> list[str]:
+    """Steps that are there but are not a list of mappings. A job may also have none."""
+    if "steps" not in body:
+        return []
+    where = f"{name}:{_line_of(body, 'steps')}: job {job}"
+    steps = body["steps"]
+    if not isinstance(steps, list) or not steps:
+        return [f"{where}: steps must be a list with at least one step"]
+    return [
+        f"{where}: step {number} is not a mapping"
+        for number, step in enumerate(steps, 1)
+        if not isinstance(step, dict)
+    ]
+
+
 def _job_problems(name: str, job: str, body: Node) -> list[str]:
     where = f"{name}:{_line(job)}: job {job}"
     if not isinstance(body, dict):
         return [f"{where} is not a mapping"]
-    problems = _case_problems(name, body, "steps")
+    problems = _case_problems(name, body, "steps") + _step_problems(name, job, body)
     if "permissions" not in body:
         return problems
     granted = _texts(body["permissions"])
@@ -686,13 +708,20 @@ def program(
     return [Result(done.code == 0, f"exit code {done.code}", done.output)]
 
 
-def pytest_counts(output: str) -> str:
-    """The closing line of pytest, such as ``3 passed, 1 skipped in 2.00s``."""
-    pattern = re.compile(r"\d+ (passed|failed|skipped|errors?|deselected)\b.* in [\d.]+s")
-    for line in reversed(output.splitlines()):
-        if pattern.search(line):
-            return line.strip("= ")
-    return "pytest printed no summary"
+def pytest_counts(output: str) -> tuple[int, str]:
+    """How many tests passed, and the closing line of pytest, such as ``3 passed in 2.00s``.
+
+    Only the last line that is not empty counts. If that is no summary of pytest, nothing passed,
+    whatever an earlier line says.
+    """
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        return 0, "pytest printed no summary"
+    last = lines[-1].strip("= ")
+    if _PYTEST_SUMMARY.fullmatch(last) is None:
+        return 0, f"the last line is no summary of pytest: {last}"
+    passed = re.search(r"(?:^|, )(\d+) passed\b", last)
+    return int(passed[1]) if passed else 0, last
 
 
 def pytest_step(root: Path, run: Runner, args: Sequence[str]) -> list[Result]:
@@ -702,8 +731,8 @@ def pytest_step(root: Path, run: Runner, args: Sequence[str]) -> list[Result]:
     """
     env = {name: value for name, value in os.environ.items() if name != "PYTEST_ADDOPTS"}
     done = run([sys.executable, "-m", "pytest", "-q", *args], root, env)
-    counts = pytest_counts(done.output)
-    ok = done.code == 0 and re.search(r"\b[1-9]\d* passed\b", counts) is not None
+    passed, counts = pytest_counts(done.output)
+    ok = done.code == 0 and passed > 0
     return [Result(ok, f"exit code {done.code}: {counts}", done.output)]
 
 
