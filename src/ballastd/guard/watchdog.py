@@ -5,8 +5,10 @@ sign of life. At the end of the input, on a signal or after :data:`TIMEOUT_S` wi
 it resumes and restores all that the file lists, then ends. What fails is tried again for a
 few seconds. The file is only read, so what is left then is still there for the next start of
 the daemon. ``owner`` names the run of the daemon that it guards (see
-:mod:`~ballastd.guard.holds`): what another run has paused is never released. It is its own
-session, so that a signal to the daemon's group does not reach it.
+:mod:`~ballastd.guard.holds`). Until that run has taken the journal over, what the run before
+left in it is released too: the one that the journal names when the watchdog starts. What any
+other run has paused is never released. It is its own session, so that a signal to the
+daemon's group does not reach it.
 """
 
 from __future__ import annotations
@@ -63,11 +65,12 @@ def watch(
     stream: IO[bytes],
     owner: str,
     *,
+    earlier: str | None = None,
     timeout_s: float = TIMEOUT_S,
     stop: threading.Event | None = None,
 ) -> str:
-    """Waits until the daemon is lost, releases all that ``path`` lists for
-    ``owner`` and says why."""
+    """Waits until the daemon is lost, releases all that ``path`` lists for ``owner``, or
+    still for ``earlier``, and says why."""
     stop = stop or threading.Event()
     lines: queue.Queue[bool] = queue.Queue()
 
@@ -92,24 +95,26 @@ def watch(
             if silent >= timeout_s:
                 why = "no sign of life"
                 break
-    _release(path, host, owner)
+    _release(path, host, owner, earlier)
     return why
 
 
-def _release(path: Path, host: GuardHost, owner: str) -> None:
+def _release(path: Path, host: GuardHost, owner: str, earlier: str | None) -> None:
     """Releases all that ``path`` lists, and tries again what fails for :data:`_RETRY_S`.
 
     Each attempt proves anew which process it is; one that is gone is not tried again. Before
     each single release it is proven, under the lock that every save takes, that the journal
-    is still of ``owner``. So a daemon that takes over has paused nothing yet when that
-    release is made, and once it has saved, all is left to it. A journal that ``owner`` saves
-    again meanwhile stays its own; if it then lists something else, that counts."""
+    is still of ``owner``, or of ``earlier``, the run before. So a daemon that takes over has
+    paused nothing yet when that release is made, and once it is the owner, all is left to it.
+    A journal that ``owner`` saves again meanwhile stays its own; if it then lists something
+    else, that counts."""
     journal = holds.Journal(path)
     deadline = time.monotonic() + _RETRY_S
     wait = _FIRST_WAIT_S
 
     def owned() -> AbstractContextManager[None]:
-        return journal.owned(owner, max(0.0, min(_LOCK_WAIT_S, deadline - time.monotonic())))
+        wait_s = max(0.0, min(_LOCK_WAIT_S, deadline - time.monotonic()))
+        return journal.owned(owner, wait_s, earlier)
 
     listed: tuple[holds.Hold, ...] | None = None
     records: tuple[holds.Hold, ...] = ()
@@ -145,13 +150,18 @@ def main(argv: list[str] | None = None) -> int:
     if host is None:
         return 2
     host.table.boot_id()
+    path = Path(argv[0])
+    try:
+        earlier = holds.Journal(path).named()
+    except OSError:
+        return 2
     stop = threading.Event()
     for name in ("SIGTERM", "SIGHUP", "SIGINT"):
         number = getattr(signal, name, None)
         if number is not None:
             signal.signal(number, lambda *_: stop.set())
     os.write(sys.stdout.fileno(), _READY)
-    watch(Path(argv[0]), host, sys.stdin.buffer, argv[1], stop=stop)
+    watch(path, host, sys.stdin.buffer, argv[1], earlier=earlier, stop=stop)
     return 0
 
 

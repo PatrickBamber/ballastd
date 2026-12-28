@@ -1346,10 +1346,13 @@ def _owner(path: Path) -> str:
     return (path / holds.LOCK_NAME).read_text(encoding="ascii")
 
 
-def _daemon_lost(host: SyntheticGuardHost, journal: holds.Journal, owner: str) -> None:
+def _daemon_lost(
+    host: SyntheticGuardHost, journal: holds.Journal, owner: str, earlier: str | None = None
+) -> None:
     """What the watchdog of ``owner`` does then, once processes can be resumed again."""
     host.refused.clear()
-    watchdog.watch(journal.path, host.host, io.BytesIO(b""), owner)
+    more: dict[str, Any] = {} if earlier is None else {"earlier": earlier}
+    watchdog.watch(journal.path, host.host, io.BytesIO(b""), owner, **more)
 
 
 def test_a_watchdog_guards_what_recovery_could_not_resume_before_the_journal_changes_hands(
@@ -1374,6 +1377,75 @@ def test_a_watchdog_guards_what_recovery_could_not_resume_before_the_journal_cha
     assert host.paused() == {key}
     _daemon_lost(host, journal, _owner(tmp_path))
     assert not host.paused()
+
+
+def _full(monkeypatch: pytest.MonkeyPatch, *, lock_too: bool = False) -> None:
+    """No new file can be written, and with ``lock_too`` the owner cannot change either."""
+    original = hostos.open_private
+
+    def opened(path: Path, flags: int, feature: str) -> int:
+        new = path.name.startswith(".guard-held-")
+        if new or (lock_too and path.name == holds.LOCK_NAME and flags & os.O_CREAT):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return original(path, flags, feature)
+
+    monkeypatch.setattr(hostos, "open_private", opened)
+
+
+@pytest.mark.parametrize("steps", [0, 2])
+@pytest.mark.parametrize("fault", ["boot", "disk"])
+def test_a_new_watchdog_can_release_an_earlier_pause_though_nothing_could_be_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, steps: int
+) -> None:
+    host, key, journal = _refused_recovery(tmp_path)
+    before = journal.path.read_bytes()
+    dog = Dog()
+    engine = engine_for(host, tmp_path, watchdog=dog)
+
+    def broken() -> str:
+        raise ProbeError("not now")
+
+    with monkeypatch.context() as patch:
+        if fault == "boot":
+            patch.setattr(host, "boot_id", broken)
+        else:
+            _full(patch)
+        engine.recover()
+        run(engine, host, 2 * steps)
+    assert host.paused() == {key}
+    assert dog.alive()
+    assert journal.path.read_bytes() == before
+    _daemon_lost(host, journal, journal.owner)
+    assert host.paused() == {key}
+    _daemon_lost(host, journal, engine._journal.owner)
+    assert not host.paused()
+
+
+def test_a_new_watchdog_releases_for_the_run_before_while_the_journal_cannot_be_taken_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, key, journal = _refused_recovery(tmp_path)
+    dog = Dog()
+    engine = engine_for(host, tmp_path, watchdog=dog)
+    with monkeypatch.context() as patch:
+        _full(patch, lock_too=True)
+        engine.recover()
+    assert host.paused() == {key}
+    assert dog.alive()
+    assert _owner(tmp_path) == journal.owner
+    assert any("cannot be taken over" in each for each in engine.status().problems)
+    _daemon_lost(host, journal, engine._journal.owner, journal.owner)
+    assert not host.paused()
+
+
+def test_a_watchdog_that_may_release_for_the_run_before_leaves_a_later_run_alone(
+    tmp_path: Path,
+) -> None:
+    host, key, journal = _refused_recovery(tmp_path)
+    second, third = holds.Journal(journal.path), holds.Journal(journal.path)
+    third.save([holds.Hold(key, host.boot_id(), paused=True)])
+    _daemon_lost(host, journal, second.owner, journal.owner)
+    assert host.paused() == {key}
 
 
 @pytest.mark.parametrize("steps", [0, 5])

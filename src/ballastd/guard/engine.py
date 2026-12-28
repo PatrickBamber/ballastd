@@ -196,8 +196,8 @@ class GuardEngine:
         run left in it, it is not replaced, and no process is changed but to undo a change."""
         self._unrecovered: tuple[holds.Hold, ...] = ()
         self._owns = False
-        """Whether this run has saved the journal. Until then it is left to the watchdog of the
-        run before."""
+        """Whether the journal is this run's. Until then the watchdog of the run before may
+        release what it lists."""
         self._apart: dict[ProcessKey, holds.Hold] = {}
         """What is below a lowered process but has nothing to restore, see :class:`Hold`."""
         self._lineage = classify.Lineage()
@@ -264,10 +264,22 @@ class GuardEngine:
         self._save()
 
     def _watch_earlier(self, host: GuardHost) -> None:
-        """Has a watchdog of this run ready for what an earlier one left paused."""
+        """Has a watchdog of this run ready for what an earlier one left paused, and then
+        takes the journal over for it, whether or not new records can be saved."""
         paused = any(each.paused for each in self._unrecovered)
-        if paused and host.control.outlives_daemon and not self._guardian():
+        if not paused or not host.control.outlives_daemon:
+            return
+        if not self._guardian():
             self._problem("the watchdog cannot be started for what an earlier run left paused")
+            return
+        if self._owns:
+            return
+        try:
+            self._journal.claim()
+        except OSError as exc:
+            self._problem(f"the guard's journal cannot be taken over: {exc.strerror or exc}")
+            return
+        self._owns = True
 
     def step(self) -> Relief | None:
         """One look and what follows from it. What it asks of declared workloads."""
@@ -1115,7 +1127,7 @@ class GuardEngine:
     def _save(self) -> bool:
         """Whether the records are on disk. Never replaces a journal that was not read yet.
 
-        The first save ends what the watchdog of an earlier run may release. So that one keeps
+        Taking over ends what the watchdog of an earlier run may release. So that one keeps
         the journal while something is paused and no watchdog of this run is there for it."""
         if self._unread:
             return False

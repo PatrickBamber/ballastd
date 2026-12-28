@@ -204,10 +204,11 @@ macOS and Windows are tested in CI only, not on real hardware.
   as that may be all that tells what an earlier run left paused.
 - **The watchdog gives up after a few seconds.** It tries again what it could not release. What
   is left then stays in `guard-held.json` for the next start of the guard. It releases
-  only what the run that started it holds. Once a new daemon has saved the file, all is left
-  to that one. A new daemon that cannot resume at once what an earlier run left paused starts its
-  own watchdog before it saves the file. If it cannot start one, it leaves the file to the
-  earlier watchdog, holds nothing new, and tries again at every step.
+  only what the run that started it holds, or what the run before left while the new one has
+  not taken the file over. Once a new daemon has done that, all is left to that one. A new daemon
+  that cannot resume at once what an earlier run left paused starts its own watchdog before it
+  takes over, and takes over even if it cannot save new records. If it cannot start one, it
+  leaves the file to the earlier watchdog, holds nothing new, and tries again at every step.
 - **While nobody can tell who belongs to a declared workload or a reservation, the guard
   changes no process** and does not ask declared workloads to make room. That is so while the
   ledger, or one of their cgroups, process groups or Job Objects, cannot be read. It

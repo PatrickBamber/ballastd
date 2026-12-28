@@ -116,7 +116,7 @@ def _read(raw: object) -> Hold:
 
 
 class Journal:
-    """``owner`` names this run; the first save makes the journal its own."""
+    """``owner`` names this run; its first claim or save makes the journal its own."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -150,15 +150,35 @@ class Journal:
             os.close(fd)
 
     @contextmanager
-    def owned(self, owner: str, wait_s: float) -> Iterator[None]:
-        """While this lasts, no run but ``owner`` can save, and so none can pause anything.
+    def owned(self, owner: str, wait_s: float, earlier: str | None = None) -> Iterator[None]:
+        """While this lasts, no run can take the journal over, and so none but its owner can
+        pause anything.
 
-        Raises :class:`TakenOver` if the journal is not of ``owner``, and :class:`OSError`
-        if that cannot be told."""
+        Raises :class:`TakenOver` if the journal is neither of ``owner`` nor of ``earlier``,
+        and :class:`OSError` if that cannot be told."""
         with self._locked(0, wait_s) as fd:
-            if _owner(fd) != owner.encode():
+            if _owner(fd) not in {each.encode() for each in (owner, earlier) if each}:
                 raise TakenOver
             yield
+
+    def named(self) -> str | None:
+        """The run whose journal this is, or ``None`` if there is none. Changes nothing.
+
+        Raises :class:`OSError` if that cannot be told."""
+        try:
+            fd = hostos.open_private(self.path.with_name(LOCK_NAME), os.O_RDONLY, _FEATURE)
+        except FileNotFoundError:
+            return None
+        try:
+            return _owner(fd).decode("ascii", "replace") or None
+        finally:
+            os.close(fd)
+
+    def claim(self) -> None:
+        """Makes the journal this run's and leaves its records as they are, so that it needs
+        no room on the disk for a new file. Raises :class:`OSError` if it cannot."""
+        with self._locked(os.O_CREAT, _LOCK_WAIT_S) as lock:
+            self._claim(lock)
 
     def _claim(self, fd: int) -> None:
         """Names this run as the owner. Until all of it is written nobody is."""

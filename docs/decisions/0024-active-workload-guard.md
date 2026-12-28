@@ -34,8 +34,10 @@ Each run has a token of its own, kept in a lock file. Every save takes that lock
 is paused, and the watchdog takes it for each single release and checks the token under it. So
 it never undoes what a daemon that took over has paused. The inode and the time of the journal
 cannot prove that: a daemon replaces its own file at each save, and a clock can be set back.
-A daemon that takes over while something is still paused has its own watchdog running before that
-first save, or does not save.
+A daemon that takes over while something is still paused has its own watchdog running first, or
+leaves the journal alone. It then writes its token at once and keeps the old records, so a full
+disk or a failed look at the processes does not delay that. Until the token is written, its
+watchdog may also release for the run that the lock file named when the watchdog started.
 
 **It works without a daemon.** `ballast-guard watch` runs the same engine in the foreground
 and opens no port. The wrapper counts other wrappers through private slot files.

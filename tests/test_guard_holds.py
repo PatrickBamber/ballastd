@@ -19,6 +19,7 @@ import pytest
 from ballastd import hostos
 from ballastd.guard import holds, watchdog
 from ballastd.guard.model import ProcessKey
+from ballastd.guard.platforms import host_for_this_system
 from ballastd.guard.synthetic import SyntheticGuardHost
 
 
@@ -692,3 +693,55 @@ def test_a_journal_from_before_there_were_owners_is_taken_over(tmp_path: Path) -
     journal.save([record(key)])
     _watch(path, host, owner=journal.owner)
     assert not host.paused()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the state from /proc")
+@pytest.mark.parametrize("later", [False, True])
+def test_a_real_watchdog_releases_for_the_run_the_journal_named_when_it_started(
+    tmp_path: Path, later: bool
+) -> None:
+    host = host_for_this_system()
+    assert host is not None
+    path = tmp_path / holds.FILE_NAME
+    child = _python("import time; time.sleep(60)")
+
+    def stopped() -> bool:
+        stat = Path(f"/proc/{child.pid}/stat").read_text(encoding="utf-8")
+        return stat.rpartition(")")[2].split()[0] == "T"
+
+    def wait_for(wanted: bool) -> bool:
+        deadline = time.monotonic() + 5
+        while stopped() != wanted and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return stopped() == wanted
+
+    try:
+        key = next(row.key for row in host.table.read() if row.key.pid == child.pid)
+        records = [holds.Hold(key, host.table.boot_id(), paused=True)]
+        holds.Journal(path).save(records)
+        host.control.pause(key)
+        assert wait_for(True)
+        guardian = watchdog.Watchdog(path, holds.Journal(path).owner)
+        assert guardian.ensure()
+        if later:
+            holds.Journal(path).save(records)
+        guardian.close()
+        assert wait_for(later)
+    finally:
+        child.kill()
+        child.communicate()
+        host.control.close()
+
+
+def test_a_claim_changes_the_owner_and_no_record(tmp_path: Path) -> None:
+    host, path = _paused(tmp_path)
+    before = path.read_bytes()
+    journal = holds.Journal(path)
+    assert journal.named() not in (None, journal.owner)
+    journal.claim()
+    assert journal.named() == journal.owner
+    assert path.read_bytes() == before
+    _watch(path, host, owner=journal.owner)
+    assert not host.paused()
+    path.with_name(holds.LOCK_NAME).unlink()
+    assert journal.named() is None
