@@ -40,6 +40,8 @@ What this does not cover:
 * a row of ``ps`` that does not even tell PID, parent and group lets the look fail, but nobody
   can be remembered from it. Nor is a child remembered whose only known ancestor cannot be
   read any more, as that PID may be a later process;
+* a process that no look could read is missed if the clock was set back after it began, unless
+  a process that could be read is as young;
 * a process that launchd or another service starts for the workload is not its
   descendant and is never tracked.
 
@@ -66,7 +68,8 @@ import os
 import re
 import subprocess
 import threading
-from collections.abc import Collection, Mapping
+import time
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -110,7 +113,8 @@ _KINDS = (_ESCAPEES, _MEMBERS, _UNSURE)
 Escapees = frozenset[tuple[int, int]]
 """``(pid, start time)`` of each process in a record of a scope: those that left its group
 (``escapees``), or the ``members`` last seen in it. For ``unsure`` the time is that of the
-look that could not read when the process began."""
+look that could not read when the process began: the wall clock once ``ps`` has ended, in whole
+seconds like ``lstart``, or the newest start time listed if the clock is behind it."""
 
 _SCOPE_RE = re.compile(re.escape(SCOPE_ROOT) + r"/([1-9][0-9]*)-([0-9]+)")
 _LSTART_RE = re.compile(
@@ -356,10 +360,12 @@ class ProcessGroupProbe:
         *,
         runner: Runner = subprocess.run,
         private: PrivateMemoryReader | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self.host = host or MacosUnifiedMemoryProbe(runner)
         self._runner = runner
         self._private = private
+        self._clock = clock
         self._lock = threading.Lock()
         self._anchored: set[str] = set()
         self._seen: dict[str, Escapees] = {}
@@ -524,6 +530,7 @@ class ProcessGroupProbe:
                 self._gone(scope)
                 return ScopeProcesses((), ())
             processes, unread = self._every()
+            looked = int(self._clock())
             if not processes:
                 raise ProbeError("ps lists no process")
             links = _links(unread)
@@ -553,12 +560,14 @@ class ProcessGroupProbe:
             escaped = tuple(row for row in outside if row not in inside)
             if any(_concerns(row, pgid, recorded, tracked) for row in unread):
                 problem = ProbeError(f"ps lists a process of {scope} that cannot be read")
-            now = max(member.started or 0 for _, member in processes.values())
+            looked = max(looked, *(member.started or 0 for _, member in processes.values()))
             found = {
                 _ESCAPEES: _identities(escaped),
                 _MEMBERS: _identities(group + inside),
                 _UNSURE: frozenset(
-                    (pid, now) for pid in tracked & links.keys() if pid > 1 and pid != os.getpid()
+                    (pid, looked)
+                    for pid in tracked & links.keys()
+                    if pid > 1 and pid != os.getpid()
                 ),
             }
             self._remember(scope, found, _identities(group), settled=problem is None)

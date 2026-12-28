@@ -4,6 +4,7 @@ swap volume and the real ``/bin/ps``."""
 from __future__ import annotations
 
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
@@ -71,6 +72,7 @@ class FakeMac:
     """Keys that exist and cannot be read."""
     calls: list[list[str]] = field(default_factory=list)
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run
+    clock: Callable[[], float] = time.time
 
     def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         assert isinstance(argv, list)
@@ -126,7 +128,7 @@ class FakeMac:
         return MacosUnifiedMemoryProbe(self, self)
 
     def groups(self) -> ProcessGroupProbe:
-        return ProcessGroupProbe(self.memory(), runner=self)
+        return ProcessGroupProbe(self.memory(), runner=self, clock=self.clock)
 
 
 def calm_mac() -> FakeMac:
