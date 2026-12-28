@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import subprocess
 import sys
 import threading
@@ -228,3 +229,66 @@ def test_a_beat_and_a_close_do_not_cross(tmp_path: Path) -> None:
     stop.set()
     beating.join()
     assert not failed
+
+
+def test_a_watchdog_that_does_not_read_blocks_neither_beat_nor_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform == "win32":
+        pytest.skip("only a paused process that outlives the daemon needs a watchdog")
+    code = "import time; print('ready', flush=True); time.sleep(60)"
+    guardian = watchdog.Watchdog(tmp_path / "held", spawn=lambda _: _python(code))
+    assert guardian.ensure()
+    process = guardian._process
+    assert process is not None
+    assert process.stdin is not None
+    pipe = process.stdin.fileno()
+    with pytest.raises(BlockingIOError):
+        all(os.write(pipe, bytes(65536)) for _ in range(1000))
+    guardian.beat()
+    wait = process.wait
+    monkeypatch.setattr(process, "wait", lambda timeout=None: wait(timeout and 0.1))
+    closing = threading.Thread(target=guardian.close, daemon=True)
+    closing.start()
+    closing.join(5)
+    assert not closing.is_alive()
+    assert process.returncode is not None
+
+
+def test_what_is_recorded_as_apart_is_left_alone_with_all_below() -> None:
+    host = SyntheticGuardHost()
+    parent = host.spawn("a")
+    older = host.spawn("b", parent=parent)
+    host.lower(older, nice=True)
+    below = host.spawn("c", parent=older)
+    host.lower(parent, nice=True)
+    system = host.spawn("dockerd", parent=parent)
+    records = (
+        holds.Hold(parent, "synthetic", lowered=True, previous={"nice": 0, "background": 0}),
+        holds.Hold(older, "synthetic"),
+    )
+    host.refused.add(("restore", parent.pid))
+    left, problems = holds.undo(records, host.host, "synthetic")
+    assert {each.key for each in left} == {parent, older}
+    assert problems
+    host.refused.clear()
+    assert holds.undo(left, host.host, "synthetic") == ((), ())
+    assert host.niceness(parent) == 0
+    assert [host.niceness(key) for key in (older, below, system)] == [10, 10, 10]
+
+
+@pytest.mark.parametrize(
+    ("above", "own", "found"),
+    [
+        ({"io": 4, "io:7": 5}, {}, {"io": 4}),
+        ({"io": 4}, {"io": 6}, {"io": 6}),
+        ({"nice": -5}, {"nice": 5}, {"nice": -5}),
+        ({"nice": 5}, {"nice": 0}, {"nice": 0}),
+        ({"priority_class": 0x80}, {"priority_class": 0x4000}, {"priority_class": 0x80}),
+        ({"priority_class": 0x20}, {"priority_class": 0x80}, {"priority_class": 0x80}),
+    ],
+)
+def test_what_a_child_gets_back(
+    above: dict[str, int], own: dict[str, int], found: dict[str, int]
+) -> None:
+    assert holds.inherited(above, own) == found

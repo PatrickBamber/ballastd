@@ -10,7 +10,16 @@ from typing import Final
 from ballastd.guard.model import ProcessKey, ProcessRow, Tree, TreeKind
 from ballastd.guard.settings import GuardSettings
 
-__all__ = ["SYSTEM_NAMES", "Lineage", "group", "is_daemon", "program", "shown"]
+__all__ = [
+    "SYSTEM_NAMES",
+    "Lineage",
+    "group",
+    "is_daemon",
+    "is_protected",
+    "is_system",
+    "program",
+    "shown",
+]
 
 ORDER: Final = (
     TreeKind.TEST_RUNNER,
@@ -195,6 +204,17 @@ def _candidates(row: ProcessRow) -> Iterator[tuple[str, bool]]:
 def is_daemon(row: ProcessRow) -> bool:
     """Whether this is ``ballastd serve``, of whatever installation."""
     return "serve" in row.argv and any(name in _OWN_NAMES for name, _ in _candidates(row))
+
+
+def is_system(row: ProcessRow) -> bool:
+    """A system program or a daemon of ours."""
+    return program(row.name) in SYSTEM_NAMES or is_daemon(row)
+
+
+def is_protected(row: ProcessRow, settings: GuardSettings) -> bool:
+    """Whether a tree with this process in it is only ever shown, because of its name."""
+    names = _candidates(row)
+    return is_system(row) or any(_fits(settings.protected_names, name) for name, _ in names)
 
 
 def _fits(patterns: tuple[str, ...], name: str) -> bool:

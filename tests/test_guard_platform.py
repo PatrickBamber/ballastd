@@ -433,12 +433,12 @@ class FakePs:
             pid = int(argv[argv.index("-p") + 1])
             for row in self.rows:
                 if row[0] == pid:
-                    return done(argv, f"{row[2]} {row[3]} {lstart(BEGUN)}\n")
+                    return done(argv, f"{row[2]} {row[2]} {row[3]} {lstart(BEGUN)}\n")
             return done(argv, "", 1)
         if "comm=" in argv:
             return done(argv, "".join(f"{row[0]:5} {row[5]}\n" for row in self.rows))
         lines = [
-            f"{pid:5} {ppid:5} {uid:4} {stat} {rss} {lstart(BEGUN)} {name}{rest}\n"
+            f"{pid:5} {ppid:5} {uid:4} {uid:4} {stat} {rss} {lstart(BEGUN)} {name}{rest}\n"
             for pid, ppid, uid, stat, rss, name, rest in self.rows
         ]
         return done(argv, "".join(lines))
@@ -481,6 +481,7 @@ class FakeMacCalls(control.MacosCalls):
     def __init__(self) -> None:
         self.signals: list[tuple[int, int]] = []
         self.priorities: list[tuple[int, int, int]] = []
+        self.nice = 0
 
     def getpid(self) -> int:
         return 4000
@@ -489,10 +490,12 @@ class FakeMacCalls(control.MacosCalls):
         self.signals.append((pid, number))
 
     def get_priority(self, which: int, who: int) -> int:
-        return 0
+        return self.nice
 
     def set_priority(self, which: int, who: int, value: int) -> None:
         self.priorities.append((which, who, value))
+        if which == 0:
+            self.nice = value
 
 
 def test_macos_control() -> None:

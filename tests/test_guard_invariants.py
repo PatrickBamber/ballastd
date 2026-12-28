@@ -86,6 +86,9 @@ class World(SyntheticGuardHost):
         self.lost: set[ProcessKey] = set()
         """What inherited a lowered priority and cannot be restored: its parent ended or was
         released while nobody could know of it, or it runs as another user."""
+        self.usual: dict[ProcessKey, int] = {}
+        """The niceness that each process has without the guard."""
+        self.own: set[ProcessKey] = set()
         self.config = GuardSettings.model_validate(
             {
                 "unmanaged_action": action,
@@ -116,15 +119,37 @@ class World(SyntheticGuardHost):
         engine.recover()
         return engine
 
-    def spawn(self, name: str, **more: Any) -> ProcessKey:
+    def spawn(self, name: str, *, nice: int = 0, **more: Any) -> ProcessKey:
+        """``nice``: a niceness of its own, unless a lowered process starts it, or the
+        journal could not be written and still says so of one that is above it."""
         key = super().spawn(name, **more)
         parent = more.get("parent", 1)
         above = parent.pid if isinstance(parent, ProcessKey) else parent
+        started_by = next(
+            (row.key for row in self.rows() if row.key.pid == above and row.key != key), None
+        )
+        if started_by is not None and self._low(started_by):
+            self.usual[key] = self.usual[started_by]
+        else:
+            self._find(key).nice += 0 if self._stale_above(key) else nice
+            self.usual[key] = self.niceness(key)
         orphaned = any(each.pid == above for each in self.lost)
         foreign = not more.get("mine", True)
-        if (orphaned or foreign) and self._low(key):
+        if (orphaned or foreign or key.pid in self.forbidden()) and self._low(key):
             self.lost.add(key)
         return key
+
+    def _stale_above(self, key: ProcessKey) -> bool:
+        journal = holds.Journal(self.path / holds.FILE_NAME).load()[0]
+        recorded = {each.key for each in journal if each.lowered}
+        rows = {row.key.pid: row for row in self.rows()}
+        above, walked = key.pid, set[int]()
+        while above in rows and above not in walked:
+            walked.add(above)
+            if rows[above].key in recorded:
+                return True
+            above = rows[above].parent
+        return False
 
     def exit(self, key: ProcessKey, *, at_s: float | None = None) -> None:
         if self.alive(key):
@@ -145,7 +170,9 @@ class World(SyntheticGuardHost):
                     queue.append(child.pid)
 
     def _low(self, key: ProcessKey) -> bool:
-        return self.alive(key) and bool(self.niceness(key) or self.background(key))
+        return self.alive(key) and (
+            self.niceness(key) != self.usual[key] or bool(self.background(key))
+        )
 
     def rows(self) -> tuple[ProcessRow, ...]:
         """The processes, also while the guard cannot list them."""
@@ -341,6 +368,7 @@ def _apply(world: World, op: str, number: int, other: int) -> None:
                 parent=parents[number % len(parents)],
                 memory=(number % 12) * GIB,
                 mine=(number + other) % 11 != 0,
+                nice=3 if other % 5 == 0 else 0,
             )
             if op == "reuse" and key is not None:
                 world._next_pid = after

@@ -16,13 +16,17 @@ from pathlib import Path
 from typing import Final
 
 from ballastd import hostos
+from ballastd.errors import ProbeError
+from ballastd.guard import classify
 from ballastd.guard.model import (
     ControlError,
+    GuardHost,
     ProcessControl,
     ProcessGone,
     ProcessKey,
     ProcessRow,
 )
+from ballastd.guard.windows import BELOW_NORMAL_PRIORITY_CLASS
 
 __all__ = [
     "FILE_NAME",
@@ -31,8 +35,10 @@ __all__ = [
     "Journal",
     "born_of",
     "heirs",
+    "inherited",
     "release",
     "shared",
+    "undo",
 ]
 
 FILE_NAME: Final = "guard-held.json"
@@ -46,6 +52,9 @@ _FEATURE: Final = "the guard's journal"
 
 @dataclass(frozen=True, slots=True)
 class Hold:
+    """A process that is paused or lowered. One that is neither is below a lowered one but
+    did not get its priority from it, or is never to be changed: it is left alone."""
+
     key: ProcessKey
     boot_id: str
     paused: bool = False
@@ -162,6 +171,17 @@ def shared(previous: Mapping[str, int]) -> dict[str, int]:
     return {name: value for name, value in previous.items() if ":" not in name}
 
 
+def inherited(above: Mapping[str, int], own: Mapping[str, int]) -> dict[str, int]:
+    """What to restore of a process that a lowered one started: what its parent had, unless
+    it has since been given a priority of its own (``own`` is what it has now)."""
+    found = {**shared(above), **own}
+    if "nice" in above and found["nice"] > above["nice"]:
+        found["nice"] = above["nice"]
+    if "priority_class" in above and found["priority_class"] == BELOW_NORMAL_PRIORITY_CLASS:
+        found["priority_class"] = above["priority_class"]
+    return found
+
+
 def heirs(
     sources: Collection[ProcessKey],
     rows: Collection[ProcessRow],
@@ -189,9 +209,11 @@ def heirs(
 def born_of(records: Collection[Hold], rows: Collection[ProcessRow]) -> tuple[Hold, ...]:
     """Records for what lowered processes started and nothing was written down for.
 
-    A child inherits the lowered priority of its parent."""
+    A child inherits the lowered priority of its parent. System programs, a daemon of ours
+    and this process are left alone, with what they started."""
     lowered = {each.key: each for each in records if each.lowered}
     known = {each.key for each in records}
+    known |= {row.key for row in rows if row.key.pid == os.getpid() or classify.is_system(row)}
     return tuple(
         Hold(row.key, lowered[source].boot_id, lowered=True, previous=previous)
         for row, source in heirs(lowered.keys(), rows, known)
@@ -225,3 +247,31 @@ def release(
             problems.append(f"process {hold.key.pid} could not be released: {exc}")
             left.append(Hold(hold.key, boot_id, paused, lowered, hold.previous))
     return tuple(reversed(left)), tuple(problems)
+
+
+def undo(
+    records: Collection[Hold], host: GuardHost, boot_id: str
+) -> tuple[tuple[Hold, ...], tuple[str, ...]]:
+    """Releases ``records``, then what the lowered ones started and nobody recorded.
+
+    The list of processes is read only once all that is recorded was released, so that a
+    slow one holds up nothing. Gives back what :func:`release` does. For as long as something
+    is still lowered, what has its own priority (again) is recorded as left alone."""
+    left, problems = release(records, host.control, boot_id)
+    current = [each for each in records if each.boot_id == boot_id]
+    if any(each.lowered for each in current):
+        try:
+            rows = host.table.read()
+            born = born_of(current, rows)
+        except (ProbeError, ControlError, OSError) as exc:
+            problems = (*problems, f"the processes cannot be read: {exc}")
+        else:
+            more, failed = release(born, host.control, boot_id)
+            left, problems = (*left, *more), (*problems, *failed)
+            alive = {row.key for row in rows}
+            current = [each for each in (*current, *born) if each.key in alive]
+    if any(each.lowered for each in left):
+        held = {each.key for each in left}
+        apart = dict.fromkeys(each.key for each in current if each.key not in held)
+        left = (*(Hold(key, boot_id) for key in apart), *left)
+    return left, problems

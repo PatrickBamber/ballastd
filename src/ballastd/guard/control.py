@@ -288,8 +288,10 @@ class LinuxControl:
             self._calls.set_scheduler(tid, value)
 
     def _restore_nice(self, tid: int, value: int) -> None:
-        with suppress(PermissionError):
-            self._calls.set_nice(tid, value)
+        now = self._calls.get_nice(tid)
+        if now is not None and now > value:
+            with suppress(PermissionError):
+                self._calls.set_nice(tid, value)
 
     def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
         """What we lowered and is still so. An ordinary user cannot lower a niceness again.
@@ -427,9 +429,10 @@ class MacosControl:
                     self._calls.set_priority(_PRIO_DARWIN_PROCESS, key.pid, previous["background"])
                 except OSError as exc:
                     failed = exc
-            if "nice" in previous:
+            old = previous.get("nice")
+            if old is not None and self._calls.get_priority(_PRIO_PROCESS, key.pid) > old:
                 with suppress(PermissionError):
-                    self._calls.set_priority(_PRIO_PROCESS, key.pid, previous["nice"])
+                    self._calls.set_priority(_PRIO_PROCESS, key.pid, old)
             if failed is not None:
                 raise failed
 
@@ -539,10 +542,12 @@ class WindowsControl:
         self._release(key)
 
     def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
+        """Only one that is still lowered."""
         if "priority_class" not in previous:
             return
         with self._proven(key, PROCESS_SET_INFORMATION) as handle:
-            self._api.set_priority_class(handle, previous["priority_class"])
+            if self._api.priority_class(handle) in _CLASS_ORDER[:2]:
+                self._api.set_priority_class(handle, previous["priority_class"])
 
     def terminate(self, key: ProcessKey) -> None:
         with self._proven(key, PROCESS_TERMINATE) as handle:

@@ -44,7 +44,7 @@ __all__ = [
 ]
 
 _PS: Final = "/bin/ps"
-_PS_COLUMNS: Final = ("pid", "ppid", "uid", "stat", "rss", "lstart", "command")
+_PS_COLUMNS: Final = ("pid", "ppid", "uid", "ruid", "stat", "rss", "lstart", "command")
 _ENDED: Final = ("Z", "X", "x")
 _US: Final = 1_000_000
 _SZOMB: Final = 5
@@ -206,19 +206,22 @@ class MacosIdentity:
         return int(usage.footprint)
 
     def look(self, pid: int) -> tuple[int, int] | None:
-        """``(start, user)`` of a live process, or ``None`` if there is none."""
+        """``(start, user)`` of a live process, or ``None`` if there is none. ``user`` is ours
+        only if the effective and the real one are."""
         own = self.own(pid)
         if own is not None:
             return own
-        argv = [_PS, "-p", str(pid), "-o", "uid=", "-o", "stat=", "-o", "lstart="]
+        argv = [_PS, "-p", str(pid), "-o", "uid=", "-o", "ruid=", "-o", "stat="]
+        argv += ["-o", "lstart="]
         done = run_tool(argv, self._runner)
         if done.returncode != 0 or not done.stdout.strip():
             return None
         with reading("ps"):
-            user, state, begun = done.stdout.strip().split(maxsplit=2)
+            user, real, state, begun = done.stdout.strip().split(maxsplit=3)
             if state.startswith("Z"):
                 return None
-            return parse_lstart(begun) * _US, count(user)
+            whose = count(user)
+            return parse_lstart(begun) * _US, count(real) if whose == self.euid else whose
 
 
 def _parse_ps_names(text: str) -> dict[int, str]:
@@ -280,18 +283,18 @@ class MacosProcessTable:
         return tuple(rows)
 
     def _row(self, line: str, names: dict[int, str]) -> ProcessRow | None:
-        fields = line.split(maxsplit=10)
-        if len(fields) < 10 or fields[3].startswith("Z"):
+        fields = line.split(maxsplit=11)
+        if len(fields) < 11 or fields[4].startswith("Z"):
             return None
         try:
-            pid, parent, user, rss = (count(fields[index]) for index in (0, 1, 2, 4))
-            begun = parse_lstart(" ".join(fields[5:10])) * _US
+            pid, parent, user, real, rss = (count(fields[index]) for index in (0, 1, 2, 3, 5))
+            begun = parse_lstart(" ".join(fields[6:11])) * _US
         except (ValueError, ProbeError):
             return None
         first = names.get(pid)
         if first is None:
             return None
-        mine = user == self._identity.euid
+        mine = user == real == self._identity.euid
         memory = rss * 1024
         if mine:
             exact = self._identity.own(pid)
@@ -304,10 +307,10 @@ class MacosProcessTable:
             key=ProcessKey(pid, begun),
             parent=parent,
             name=PurePosixPath(first).name.removeprefix("-"),
-            argv=_split_command(fields[10] if len(fields) > 10 else "", first),
+            argv=_split_command(fields[11] if len(fields) > 11 else "", first),
             memory=memory,
             mine=mine,
-            paused=fields[3].startswith("T"),
+            paused=fields[4].startswith("T"),
         )
 
 

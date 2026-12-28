@@ -20,7 +20,6 @@ from contextlib import suppress
 from pathlib import Path
 from typing import IO, Any, Final, Protocol
 
-from ballastd.errors import BallastError
 from ballastd.guard import holds
 from ballastd.guard.model import GuardHost
 
@@ -80,13 +79,7 @@ def watch(
                 break
     journal = holds.Journal(path)
     records, _ = journal.load()
-    boot_id = host.table.boot_id()
-    current = [each for each in records if each.boot_id == boot_id]
-    born: tuple[holds.Hold, ...] = ()
-    if any(each.lowered for each in current):
-        with suppress(BallastError, OSError):
-            born = holds.born_of(current, host.table.read())
-    holds.release([*records, *born], host.control, boot_id)
+    holds.undo(records, host, host.table.boot_id())
     return why
 
 
@@ -156,6 +149,8 @@ class Watchdog:
             reader.start()
             reader.join(self._start_s)
         if ready and ready[0].strip() == _READY.strip():
+            if process.stdin is not None and sys.platform != "win32":
+                os.set_blocking(process.stdin.fileno(), False)
             self._process = process
             return True
         process.kill()
@@ -163,12 +158,12 @@ class Watchdog:
         return False
 
     def beat(self) -> None:
+        """Never waits for a watchdog that does not read: a full pipe takes no more."""
         with self._lock:
             process = self._process
             if process is not None and process.stdin is not None:
                 with suppress(OSError, ValueError):
-                    process.stdin.write(b"\n")
-                    process.stdin.flush()
+                    os.write(process.stdin.fileno(), b"\n")
 
     def close(self) -> None:
         with self._lock:

@@ -663,3 +663,120 @@ def test_no_beat_is_under_way_once_the_engine_is_closed(
     time.sleep(0.5)
     assert len(late) == finished
     assert not any(late)
+
+
+def lowering(host: SyntheticGuardHost, path: Path, **more: Any) -> GuardEngine:
+    config = GuardSettings.model_validate({"unmanaged_action": "deprioritise", **more})
+    return engine_for(host, path, config)
+
+
+def test_nothing_that_was_not_lowered_gets_another_priority(tmp_path: Path) -> None:
+    host = pressed()
+    root = host.spawn("node", memory=20 * GIB)
+    older = host.spawn("ollama", parent=root, memory=20 * GIB)
+    host.lower(older, nice=True)
+    engine = lowering(host, tmp_path, act_on=["node"], protected_names=["precious"])
+    run(engine, host, 4)
+    assert host.niceness(root) == 5
+    later = host.spawn("ollama", parent=root, memory=GIB)
+    precious = host.spawn("precious", parent=root, memory=GIB)
+    engine.close()
+    assert [host.niceness(key) for key in (root, later)] == [0, 0]
+    assert [host.niceness(key) for key in (older, precious)] == [10, 5]
+
+
+def test_after_a_crash_the_journal_still_tells_who_is_left_alone(tmp_path: Path) -> None:
+    host = pressed()
+    root = host.spawn("node", memory=20 * GIB)
+    older = host.spawn("ollama", parent=root, memory=20 * GIB)
+    host.lower(older, nice=True)
+    run(lowering(host, tmp_path, act_on=["node"]), host, 4)
+    again = lowering(host, tmp_path, act_on=["node"])
+    again.recover()
+    assert (host.niceness(root), host.niceness(older)) == (0, 10)
+    again.close()
+
+
+def test_all_that_is_recorded_is_released_before_the_processes_are_listed(
+    host: SyntheticGuardHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    heavy(host)
+    new = heavy(host, 22)
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 10)
+    assert host.paused() == set(new)
+    states: list[tuple[int, int]] = []
+    read = host.read
+
+    def seen(*, first: int | None = None) -> tuple[ProcessRow, ...]:
+        states.append((len(host.paused()), host.niceness(new[0])))
+        return read(first=first)
+
+    monkeypatch.setattr(host, "read", seen)
+    engine.close()
+    assert states == [(0, 0)]
+
+
+def test_a_child_of_a_process_taken_over_gets_its_priority_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It appears in the list of a step, but not in that of the release before."""
+    host = pressed()
+    root = host.spawn("pytest", memory=40 * GIB)
+    run(lowering(host, tmp_path), host, 4)
+    host.refused.add(("restore", root.pid))
+    engine = lowering(host, tmp_path)
+    engine.recover()
+    child = host.spawn("python", parent=root, memory=GIB)
+    read, calls = host.read, [0]
+
+    def every_other(*, first: int | None = None) -> tuple[ProcessRow, ...]:
+        calls[0] += 1
+        if calls[0] % 2 == 0:
+            raise ProbeError("no list")
+        return read(first=first)
+
+    monkeypatch.setattr(host, "read", every_other)
+    run(engine, host, 2)
+    monkeypatch.undo()
+    assert root in engine._holds
+    host.refused.clear()
+    engine.close()
+    assert (host.niceness(root), host.niceness(child)) == (0, 0)
+
+
+def test_after_close_nothing_opens_the_log_again(tmp_path: Path) -> None:
+    host = pressed()
+    engine = engine_for(host, tmp_path)
+    run(engine, host, 4)
+    engine.close()
+    size = (tmp_path / "guard-log.jsonl").stat().st_size
+    engine._note("problem", urgent=True, reason="late")
+    engine.configure(CONFIG.model_copy(update={"log_max_bytes": 2**20, "enabled": False}))
+    engine.step()
+    assert engine._log._fd is None
+    assert (tmp_path / "guard-log.jsonl").stat().st_size == size
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_a_child_that_was_put_back_is_no_heir_of_a_parent_that_was_not(
+    tmp_path: Path, crash: bool
+) -> None:
+    host = pressed()
+    root = host.spawn("pytest", memory=20 * GIB)
+    child = host.spawn("python", parent=root, memory=20 * GIB)
+    host._find(child).nice = 3
+    engine = lowering(host, tmp_path)
+    run(engine, host, 4)
+    assert (host.niceness(root), host.niceness(child)) == (5, 5)
+    host.refused.add(("restore", root.pid))
+    if crash:
+        engine = lowering(host, tmp_path)
+        engine.recover()
+    else:
+        engine.configure(engine.settings.model_copy(update={"enabled": False}))
+    assert (host.niceness(root), host.niceness(child)) == (5, 3)
+    run(engine, host, 4)
+    host.refused.clear()
+    engine.close()
+    assert (host.niceness(root), host.niceness(child)) == (0, 3)

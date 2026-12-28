@@ -191,8 +191,12 @@ macOS and Windows are tested in CI only, not on real hardware.
   on Linux or macOS that was not started with `ballast-guard`, the shell reports it as
   stopped and takes the terminal back. Running `fg` or `bg` then continues it.
 - **A child can stay lowered in rare cases.** What a lowered process starts inherits its
-  priority, and is put back with it. One whose parent ended before the guard saw it, or that
-  is released while the list of processes cannot be read, stays lowered until it ends.
+  priority, and is put back with it. One whose parent ended before the guard saw it, that
+  is released while the list of processes cannot be read, or that is a system program, a
+  protected one or a declared workload, stays lowered until it ends.
+- **A full disk and a crash together** can leave an old journal behind. The next start may
+  then set a niceness that a new child of a process in it chose for itself back to that of
+  its parent (only with `renice`).
 - **A process with thousands of threads of differing priority is not lowered**, as what is
   needed to put it back would not fit into the journal.
 - **`kill -INT` to the wrapper alone** is not passed on while the command shares the

@@ -323,7 +323,7 @@ class SyntheticGuardHost:
             return
         process = self._act("restore", key)
         process.background = previous.get("background", process.background)
-        process.nice = previous.get("nice", process.nice)
+        process.nice = min(process.nice, previous.get("nice", process.nice))
 
     def forget(self, key: ProcessKey) -> None:
         return None

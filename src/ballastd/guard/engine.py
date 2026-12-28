@@ -188,6 +188,8 @@ class GuardEngine:
         self._reasons: dict[ProcessKey, str] = {}
         self._holds: dict[ProcessKey, _Done] = {}
         self._unrecovered: tuple[holds.Hold, ...] = ()
+        self._apart: dict[ProcessKey, holds.Hold] = {}
+        """What is below a lowered process but has nothing to restore, see :class:`Hold`."""
         self._lineage = classify.Lineage()
         self._trees: tuple[Tree, ...] = ()
         self._rows: tuple[ProcessRow, ...] = ()
@@ -225,14 +227,7 @@ class GuardEngine:
         except (ProbeError, OSError) as exc:
             self._problem(f"the processes cannot be read: {exc}")
             return
-        current = [each for each in self._unrecovered if each.boot_id == boot_id]
-        born: tuple[holds.Hold, ...] = ()
-        if any(each.lowered for each in current):
-            try:
-                born = holds.born_of(current, host.table.read())
-            except (ProbeError, ControlError, OSError) as exc:
-                self._problem(f"the processes cannot be read: {exc}")
-        left, problems = holds.release([*self._unrecovered, *born], host.control, boot_id)
+        left, problems = holds.undo(self._unrecovered, host, boot_id)
         for each in problems:
             self._problem(each)
         self._unrecovered = left
@@ -328,6 +323,8 @@ class GuardEngine:
 
     def configure(self, settings: GuardSettings) -> None:
         with self._action:
+            if self._closed:
+                return
             self._fresh = False
             self._log.resize(settings.log_max_bytes)
             with self._lock:
@@ -468,9 +465,10 @@ class GuardEngine:
     def close(self) -> None:
         """Resume and restore everything, and stop."""
         with self._action:
-            if self._closed:
-                return
-            self._closed = True
+            with self._lock:
+                if self._closed:
+                    return
+                self._closed = True
             self._fresh = False
             self._release_all()
             if self.host is not None:
@@ -587,6 +585,7 @@ class GuardEngine:
                     ticket.used_bytes = used.get(ticket.ticket_id, 0)
             for key in gone:
                 del self._holds[key]
+            self._apart = {key: each for key, each in self._apart.items() if key in alive}
             roots = {tree.root for tree in self._trees}
             roots |= {done.root for done in self._holds.values()}
             self._history = policy.forget(self._history, roots)
@@ -594,7 +593,7 @@ class GuardEngine:
         control = host.control
         for key in gone:
             control.forget(key)
-        if gone:
+        if self._set_apart() or gone:
             self._save()
         can_pause = control.pause_problem() is None
         decisions = policy.decide(state, trees, history, self.settings, now, can_pause=can_pause)
@@ -667,18 +666,28 @@ class GuardEngine:
         except (ProbeError, OSError) as exc:
             self._problem(f"the processes cannot be read: {exc}")
             return 0
-        new, taken, todo = self._planned(host, tree, boot_id, pause=pause, lower=lower)
+        new, taken, todo, first = self._planned(host, tree, boot_id, pause=pause, lower=lower)
         if todo:
             with self._lock:
-                before, unrecovered = dict(self._holds), self._unrecovered
+                before, unrecovered, apart = dict(self._holds), self._unrecovered, self._apart
                 self._holds.update(new)
                 self._unrecovered = tuple(each for each in unrecovered if each.key not in taken)
+                older = {row.key for row, _ in holds.heirs(first, self._rows, self._holds)}
+                self._apart = {
+                    key: each
+                    for key, each in {**apart, **self._alone(older, boot_id)}.items()
+                    if key not in new
+                }
             if not self._save():
                 with self._lock:
-                    self._holds, self._unrecovered = before, unrecovered
+                    self._holds, self._unrecovered, self._apart = before, unrecovered, apart
                 return 0
             for row, stop_it, lower_it in todo:
                 self._change(host, row.key, stop_it, lower_it)
+            failed = {row.key for row, _, lower_it in todo if lower_it} - {
+                key for key, done in self._holds.items() if done.hold.lowered
+            }
+            self._apart.update(self._alone(failed, boot_id))
             self._save()
         now_held = [self._holds.get(row.key) for row in tree.members]
         return sum(
@@ -689,14 +698,24 @@ class GuardEngine:
 
     def _planned(
         self, host: GuardHost, tree: Tree, boot_id: str, *, pause: bool, lower: bool
-    ) -> tuple[dict[ProcessKey, _Done], set[ProcessKey], list[tuple[ProcessRow, bool, bool]]]:
+    ) -> tuple[
+        dict[ProcessKey, _Done],
+        set[ProcessKey],
+        list[tuple[ProcessRow, bool, bool]],
+        set[ProcessKey],
+    ]:
         """What :meth:`_extend` is about to change, with the records as they have to be on
-        disk before; the records taken over from an earlier run are named too."""
+        disk before; the records taken over from an earlier run, and what is lowered for the
+        first time and did not inherit that, are named too."""
         todo: list[tuple[ProcessRow, bool, bool]] = []
         new: dict[ProcessKey, _Done] = {}
         by_pid = {key.pid: (key, done.hold) for key, done in self._holds.items()}
         heirs = {pid for pid, (_, hold) in by_pid.items() if hold.lowered}
-        earlier = {each.key: each for each in self._unrecovered if each.boot_id == boot_id}
+        earlier = {
+            each.key: each
+            for each in self._unrecovered
+            if each.boot_id == boot_id and (each.paused or each.lowered)
+        }
         taken: set[ProcessKey] = set()
         for row in tree.members:
             if not row.mine or row.key.pid == self._daemon:
@@ -731,8 +750,11 @@ class GuardEngine:
             )
             new[row.key] = _Done(changed, tree.root)
             by_pid[row.key.pid] = (row.key, changed)
+            if adopted and hold.lowered:
+                heirs.add(row.key.pid)
             todo.append((row, stop_it, lower_it))
-        return new, taken, todo
+        first = {row.key for row, _, lower_it in todo if lower_it and row.key.pid not in heirs}
+        return new, taken, todo, first
 
     def _before(
         self,
@@ -747,6 +769,11 @@ class GuardEngine:
         it too; ``heirs`` are those this holds for. The same goes for an orphan in a held
         tree that needs no change."""
         own = host.control.peek(row.key, nice=self.settings.renice)
+        if row.key in self._apart or any(
+            row.key == each.key and not each.paused and not each.lowered
+            for each in self._unrecovered
+        ):
+            return own
         parent = by_pid.get(row.parent)
         source = None
         if parent is not None and row.parent in heirs:
@@ -760,7 +787,30 @@ class GuardEngine:
         if source is None:
             return own
         heirs.add(row.key.pid)
-        return {**holds.shared(source.previous), **own}
+        return holds.inherited(source.previous, own)
+
+    def _alone(self, keys: Collection[ProcessKey], boot_id: str) -> dict[ProcessKey, holds.Hold]:
+        return {key: holds.Hold(key, boot_id) for key in keys}
+
+    def _never(self, row: ProcessRow) -> bool:
+        return (
+            row.key.pid == self._daemon
+            or row.key in self._spared
+            or classify.is_protected(row, self.settings)
+        )
+
+    def _set_apart(self) -> bool:
+        """Records what lowered processes started and nobody may change, for a watchdog that
+        knows neither the settings nor the workloads. Whether there is anything new."""
+        lowered = {key: done.hold for key, done in self._holds.items() if done.hold.lowered}
+        if not lowered:
+            changed, self._apart = bool(self._apart), {}
+            return changed
+        skip = self._holds.keys() | self._apart.keys()
+        below = holds.heirs(lowered, self._rows, skip)
+        found = {row.key: lowered[source].boot_id for row, source in below if self._never(row)}
+        self._apart.update({key: holds.Hold(key, boot) for key, boot in found.items()})
+        return bool(found)
 
     def _change(self, host: GuardHost, key: ProcessKey, pause: bool, lower: bool) -> None:
         done = self._holds[key]
@@ -768,8 +818,7 @@ class GuardEngine:
         try:
             if lower:
                 found = host.control.lower(key, nice=self.settings.renice)
-                if not hold.previous:
-                    hold = replace(hold, previous=dict(found))
+                hold = replace(hold, previous={**found, **hold.previous})
         except ProcessGone:
             self._drop(host, key)
             return
@@ -777,7 +826,7 @@ class GuardEngine:
             self._problem(f"process {key.pid} could not be lowered: {exc}")
             try:
                 host.control.restore(key, hold.previous)
-                hold = replace(hold, lowered=False)
+                hold = replace(hold, lowered=False, previous={})
             except ProcessGone:
                 self._drop(host, key)
                 return
@@ -803,27 +852,21 @@ class GuardEngine:
             del self._holds[key]
         host.control.forget(key)
 
-    def _take_children(self, host: GuardHost) -> None:
-        """What a process started since it was lowered inherited its priority, so it is
-        recorded and restored with it, and first."""
-        due = {
-            done.root
-            for done in self._holds.values()
-            if done.hold.lowered and not self._history.held.get(done.root, policy.Held()).lowered
-        }
-        if not due:
-            return
+    def _take_children(
+        self, host: GuardHost, lowered: Mapping[ProcessKey, _Done]
+    ) -> dict[ProcessKey, _Done]:
+        """Records what ``lowered`` started since: it inherited the priority. What was there
+        before, or is never to be changed, is left alone with all below it."""
         if not self._fresh:
             self._fresh = True
             self._look_again(host)
-        lowered = {
-            key: done for key, done in self._holds.items() if done.hold.lowered and done.root in due
-        }
+        skip = self._holds.keys() | self._apart.keys()
+        skip |= {row.key for row in self._rows if self._never(row)}
         born: dict[ProcessKey, _Done] = {}
 
         def inherit(row: ProcessRow, done: _Done) -> None:
             previous = holds.shared(done.hold.previous)
-            if previous and row.key.pid != self._daemon:
+            if previous:
                 hold = holds.Hold(row.key, done.hold.boot_id, lowered=True, previous=previous)
                 born[row.key] = _Done(hold, done.root)
 
@@ -833,24 +876,53 @@ class GuardEngine:
                 continue
             members = {row.key.pid for row in tree.members}
             for row in tree.members:
-                if row.parent not in members and row.mine and row.key not in self._holds:
+                if row.parent not in members and row.mine and row.key not in skip:
                     inherit(row, top)
         sources = {**lowered, **born}
-        for row, source in holds.heirs(sources.keys(), self._rows, self._holds.keys()):
+        for row, source in holds.heirs(sources.keys(), self._rows, skip):
             inherit(row, sources[source])
         if born:
             with self._lock:
                 self._holds.update(born)
             self._save()
+        return born
 
     def _settle(self) -> None:
-        """Undoes all that the history no longer holds, the last change first."""
+        """Undoes all that the history no longer holds, the last change first.
+
+        Nothing that is recorded waits for a list of the processes. What the lowered ones
+        started is looked for after that; until then their records stay in the journal."""
         host = self.host
         if host is None:
             return
-        self._take_children(host)
-        changed = False
-        for key, done in reversed(tuple(self._holds.items())):
+        held = self._history.held
+        lowered = {
+            key: done
+            for key, done in self._holds.items()
+            if done.hold.lowered and not held.get(done.root, policy.Held()).lowered
+        }
+        after = self._undo(host, self._holds)
+        if lowered:
+            if any(key not in after or not after[key].hold.lowered for key in lowered):
+                self._fresh = False
+            born = self._take_children(host, lowered)
+            after = {**after, **self._undo(host, born)}
+            for key, done in {**lowered, **born}.items():
+                if key not in after or not after[key].hold.lowered:
+                    self._apart[key] = holds.Hold(key, done.hold.boot_id)
+        if after != self._holds:
+            with self._lock:
+                self._holds = after
+            if not any(done.hold.lowered for done in after.values()):
+                self._apart = {}
+            self._save()
+
+    def _undo(
+        self, host: GuardHost, records: Mapping[ProcessKey, _Done]
+    ) -> dict[ProcessKey, _Done]:
+        """Releases what the history no longer holds; the records that stay, in their order."""
+        left = dict(records)
+        for key, done in reversed(tuple(records.items())):
             wanted = self._history.held.get(done.root, policy.Held())
             resume = done.hold.paused and not wanted.paused
             restore = done.hold.lowered and not wanted.lowered
@@ -863,20 +935,17 @@ class GuardEngine:
                     hold = replace(hold, paused=False)
                 if restore:
                     host.control.restore(key, hold.previous)
-                    hold = replace(hold, lowered=False)
+                    hold = replace(hold, lowered=False, previous={})
             except ProcessGone:
                 host.control.forget(key)
                 hold = replace(hold, paused=False, lowered=False)
             except (ControlError, OSError) as exc:
                 self._problem(f"process {key.pid} could not be released: {exc}")
-            changed = True
-            with self._lock:
-                if hold.paused or hold.lowered:
-                    self._holds[key] = _Done(hold, done.root)
-                else:
-                    del self._holds[key]
-        if changed:
-            self._save()
+            if hold.paused or hold.lowered:
+                left[key] = _Done(hold, done.root)
+            else:
+                del left[key]
+        return left
 
     def _release_all(self) -> None:
         with self._lock:
@@ -931,7 +1000,8 @@ class GuardEngine:
 
     def _save(self) -> bool:
         try:
-            self._journal.save([*self._unrecovered, *(done.hold for done in self._holds.values())])
+            held = (done.hold for done in self._holds.values())
+            self._journal.save([*self._unrecovered, *self._apart.values(), *held])
         except OSError as exc:
             self._problem(f"the guard's journal cannot be written: {exc.strerror or exc}")
             return False

@@ -117,3 +117,29 @@ def test_a_macos_zombie_or_another_real_user_is_not_our_own(
 def test_the_reserved_argument_of_a_state_change_is_32_bits() -> None:
     for _, _, argtypes in windows._STATE_CHANGE:
         assert argtypes[-1] is ctypes.c_uint32
+
+
+@pytest.mark.parametrize(("user", "real", "whose"), [(501, 501, 501), (501, 0, 0), (0, 501, 0)])
+def test_without_libproc_the_real_user_counts_too(user: int, real: int, whose: int) -> None:
+    began = "Tue Dec 22 09:05:01 2026"
+
+    def ps(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        if "comm=" in argv:
+            text = "9 python\n"
+        elif "-p" in argv:
+            text = f"{user} {real} S {began}\n"
+        else:
+            text = f"9 1 {user} {real} S 100 {began} python -m pytest\n"
+        return subprocess.CompletedProcess(argv, 0, text, "")
+
+    identity = processes.MacosIdentity(ps, library=FakeLibproc({}), euid=501)
+    found = identity.look(9)
+    assert found is not None
+    assert found[1] == whose
+    identity.library = None
+    (row,) = processes.MacosProcessTable(ps, identity=identity).read()
+    assert (row.mine, row.memory, row.argv) == (
+        whose == 501,
+        100 * 1024,
+        ("python", "-m", "pytest"),
+    )

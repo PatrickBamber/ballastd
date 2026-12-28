@@ -54,12 +54,15 @@ class GuardLog:
         self.problem: str | None = None
         self._lock = threading.Lock()
         self._fd: int | None = None
+        self._closed = False
         self._size = 0
         self._fitted = 0
 
     def resize(self, max_bytes: int) -> None:
         """A lower limit counts at once, not only from the next entry on."""
         with self._lock:
+            if self._closed:
+                return
             self.max_bytes = max_bytes
             try:
                 self._fit()
@@ -79,7 +82,7 @@ class GuardLog:
         line = self._line(entry)
         with self._lock:
             half = self.max_bytes // 2
-            if len(line) > half:
+            if self._closed or len(line) > half:
                 return
             try:
                 self._fit()
@@ -124,7 +127,9 @@ class GuardLog:
                 os.close(fd)
 
     def close(self) -> None:
+        """For good: what is written later is left out."""
         with self._lock:
+            self._closed = True
             if self._fd is not None:
                 with suppress(OSError):
                     os.fsync(self._fd)
