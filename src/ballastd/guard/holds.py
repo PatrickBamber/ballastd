@@ -23,6 +23,7 @@ from typing import Final
 from ballastd import hostos
 from ballastd.errors import ProbeError
 from ballastd.guard import classify
+from ballastd.guard.control import of_later
 from ballastd.guard.model import (
     ControlError,
     GuardHost,
@@ -426,8 +427,14 @@ def _is_of(found: bytes, owner: str, earlier: str | None) -> bool:
 
 
 def shared(previous: Mapping[str, int]) -> dict[str, int]:
-    """What also holds for a child: all but the figures of single threads."""
-    return {name: value for name, value in previous.items() if ":" not in name}
+    """What also holds for a child: all but the figures of single threads.
+
+    A Linux child has the priority of the thread that started it, not that of the main one."""
+    return {
+        name: of_later(previous, name) if name in ("io", "sched") else value
+        for name, value in previous.items()
+        if ":" not in name
+    }
 
 
 def inherited(above: Mapping[str, int], own: Mapping[str, int]) -> dict[str, int]:

@@ -307,6 +307,10 @@ def test_what_is_recorded_as_apart_is_left_alone_with_all_below() -> None:
     [
         ({"io": 4, "io:7": 5}, {}, {"io": 4}),
         ({"io": 4}, {"io": 6}, {"io": 6}),
+        ({"sched": 3, "sched:6": 3, "sched:7": 0}, {}, {"sched": 0}),
+        ({"sched": 1, "sched:7": 0}, {}, {"sched": 0}),
+        ({"io": 3 << 13, "io:6": 3 << 13, "io:7": 5, "io:8": 5}, {}, {"io": 5}),
+        ({"io": 3 << 13, "io:7": 5, "io:8": 6}, {}, {"io": 0}),
         ({"nice": -5}, {"nice": 5}, {"nice": -5}),
         ({"nice": 5}, {"nice": 0}, {"nice": 0}),
         ({"priority_class": 0x80}, {"priority_class": 0x4000}, {"priority_class": 0x80}),

@@ -96,9 +96,19 @@ and opens no port. The wrapper counts other wrappers through private slot files.
   process that was itself low and got the ID in the moment of the call.
 - A Linux thread inherits its priority from the one that starts it, so a lowered one can start
   another while the process is restored. Its threads are listed again until none is found lowered.
-  If that does not come about in 32 passes, the record stays and a problem is reported. A thread
-  that started after the process was lowered gets what the main one had: Linux does not tell
-  which one started it. If the main one was itself at the lowest priority, it stays there.
+  If that does not come about in 32 passes, the record stays and a problem is reported. Each is
+  restored once, so that a priority it chooses after that stays.
+- A thread or process that started after a Linux process was lowered gets what the main thread had:
+  Linux does not tell which thread started it. If the main one was itself `SCHED_BATCH` or idle,
+  all threads that were there are recorded, and a later one gets what the lowered ones had. So one
+  that the main thread started, and was right to be `SCHED_BATCH`, becomes `SCHED_OTHER`. If a
+  record does not tell which threads were there, it stays and a problem is reported.
+- A Linux thread that replaces the program takes the ID and the start time of the main one. If one
+  that is still lowered does so during the restoration, it is noticed because the list of the old
+  program's memory (`/proc/<pid>/maps`, kept open) becomes empty, and is restored. The old memory
+  goes a moment after the ID has changed; the guard waits 50 ms for that. If that file cannot be
+  read, a main thread that is found both idle and `SCHED_BATCH` again is restored again. One that
+  replaced the program before the restoration is taken for the main one.
 - The main thread of a Linux process can end before the others, and the process then looks like a
   zombie. It counts as alive while any thread of it lives. If that cannot be told, its record
   stays and a problem is reported.

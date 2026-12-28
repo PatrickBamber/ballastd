@@ -12,6 +12,7 @@ import os
 import platform
 import signal
 import subprocess
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -38,6 +39,7 @@ __all__ = [
     "MacosControl",
     "WindowsControl",
     "for_this_system",
+    "of_later",
 ]
 
 _NICE_STEP: Final = 10
@@ -52,6 +54,9 @@ _SCHED_BATCH: Final = 3
 _PRIO_PROCESS: Final = 0
 _PASSES: Final = 32
 """How often the threads of a process are listed to restore them all before giving up."""
+_REPLACING_S: Final = 0.05
+"""How long a thread that replaces the program may have the ID of the main one before the memory
+of the old program is gone."""
 _CLASS_ORDER: Final = (IDLE_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, 0x20, 0x8000, 0x80, 0x100)
 
 
@@ -154,12 +159,82 @@ _Attribute = tuple[
 """Name, how to read it, how to set it and what to set instead of a value, if anything."""
 
 
+def _is_lowest(name: str, value: int) -> bool:
+    """Whether a thread with it looks like one that was lowered."""
+    if name == "sched":
+        return value == _SCHED_BATCH
+    return name == "io" and value >> 13 == _IOPRIO_IDLE >> 13
+
+
 def _pack(name: str, main: int, values: Mapping[int, int]) -> dict[str, int]:
-    """The value of the main thread, and of each thread that had another one."""
+    """The value of the main thread, and of each thread that had another one.
+
+    If that of the main one looks lowered, each thread is listed, the main one too: one that is
+    not listed is then known to have started later."""
     first = values.get(main, next(iter(values.values())))
+    every = _is_lowest(name, first)
     found = {name: first}
-    found.update({f"{name}:{tid}": value for tid, value in values.items() if value != first})
+    if every:
+        found[f"{name}:{main}"] = first
+    found.update(
+        {f"{name}:{tid}": value for tid, value in values.items() if every or value != first}
+    )
     return found
+
+
+def of_later(previous: Mapping[str, int], name: str) -> int:
+    """What a thread or process gets back that started after ``previous`` was recorded.
+
+    It has what the one that started it had, and Linux does not tell which one that was. It gets
+    what the main thread had, unless that itself looks lowered: then what the lowered ones had,
+    if they all had the same, and else the default. Only ``SCHED_OTHER`` is ever lowered to
+    ``SCHED_BATCH``, so that is what a later one with the latter gets."""
+    first = previous[name]
+    if name == "sched":
+        return _SCHED_OTHER
+    if not _is_lowest(name, first):
+        return first
+    raised = {
+        value
+        for each, value in previous.items()
+        if each.startswith(f"{name}:") and not _is_lowest(name, value)
+    }
+    return raised.pop() if len(raised) == 1 else 0
+
+
+class _Program:
+    """Whether a process still runs the program it had when this was made.
+
+    A thread that replaces it takes the ID and the start time of the main one. But the list of
+    the memory of the old program, once open, is empty from then on."""
+
+    def __init__(self, proc_root: Path, pid: int) -> None:
+        self._path = proc_root / str(pid) / "maps"
+        self._fd: int | None = None
+        self.renew()
+
+    def renew(self) -> None:
+        """From now on it is about the program that runs now."""
+        self.close()
+        with suppress(OSError):
+            self._fd = os.open(self._path, os.O_RDONLY)
+        if self.replaced() is not False:
+            self.close()
+
+    def replaced(self) -> bool | None:
+        """``None`` if it cannot be told."""
+        if self._fd is None:
+            return None
+        try:
+            os.lseek(self._fd, 0, os.SEEK_SET)
+            return not os.read(self._fd, 1)
+        except OSError:
+            return None
+
+    def close(self) -> None:
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
 
 
 class LinuxControl:
@@ -369,35 +444,80 @@ class LinuxControl:
             return self._put(key, tid, step, now, value)
         return False
 
+    def _figure(
+        self,
+        key: ProcessKey,
+        tid: int,
+        step: _Attribute,
+        previous: Mapping[str, int],
+        later: bool,
+    ) -> int | None:
+        """What a thread had, ``None`` if nothing was lowered. With ``later`` it is not the one
+        that was recorded under its ID.
+
+        A record of an earlier version does not list the threads that were like a main one that
+        looks lowered. Raises :class:`ProbeError` if one looks lowered that may be of those."""
+        name, get, _, _ = step
+        first = previous.get(name)
+        if first is None:
+            return None
+        if not later and f"{name}:{tid}" in previous:
+            return previous[f"{name}:{tid}"]
+        if name == "nice":
+            return first
+        if not later:
+            if tid == key.pid:
+                return first
+            if _is_lowest(name, first) and f"{name}:{key.pid}" not in previous:
+                now = self._read(key, tid, get)
+                if now is None or not _is_lowest(name, now):
+                    return None
+                raise ProbeError(f"whether thread {tid} was lowered cannot be told")
+        return of_later(previous, name)
+
     def _restore_thread(
         self,
         key: ProcessKey,
         tid: int,
         previous: Mapping[str, int],
         failed: list[OSError | ProbeError],
+        *,
+        later: bool = False,
     ) -> bool:
         """Whether it had its own priority already, so that no thread it started since can be
         lowered. One that ended meanwhile may have started such a one.
 
-        A thread without a figure of its own gets that of the main one. But only
-        ``SCHED_OTHER`` is ever lowered to ``SCHED_BATCH``: if the main one had neither, a
-        thread with the latter inherited it from one that we lowered."""
+        The I/O class comes last: a thread that is not idle any more was restored as a whole,
+        see :meth:`_is_own`."""
         own = True
-        for step in self._attributes(nice=True):
-            name = step[0]
-            old = previous.get(f"{name}:{tid}")
-            if old is None:
-                old = previous.get(name)
-                if old is None:
-                    continue
-                if name == "sched" and tid != key.pid and old != _SCHED_BATCH:
-                    old = _SCHED_OTHER
+        for step in reversed(self._attributes(nice=True)):
             try:
-                if self._restore(key, tid, step, old):
+                old = self._figure(key, tid, step, previous, later)
+                if old is not None and self._restore(key, tid, step, old):
                     own = False
             except (OSError, ProbeError) as exc:
                 failed.append(exc)
         return self._has(key, tid) and own
+
+    def _is_own(self, key: ProcessKey, previous: Mapping[str, int], program: _Program) -> bool:
+        """Whether the main thread, which was restored before, has the priority it wants: it is
+        not a lowered one that has replaced the program since."""
+        lowered = False
+        for name, get, _, _ in self._attributes(nice=False):
+            if name not in previous or _is_lowest(name, previous[name]):
+                continue
+            now = self._read(key, key.pid, get)
+            if now is None:
+                return False
+            if _is_lowest(name, now):
+                lowered = True
+            elif name == "io":
+                return True
+        if program.replaced() is not False:
+            return False
+        if lowered:
+            time.sleep(_REPLACING_S)
+        return program.replaced() is False
 
     def restore(self, key: ProcessKey, previous: Mapping[str, int]) -> None:
         """What we lowered and is still so. An ordinary user cannot lower a niceness again.
@@ -408,8 +528,9 @@ class LinuxControl:
         :class:`ControlError` if that does not come about.
 
         New ones come first, as they may end soon. Each thread is restored once, as it may
-        lower itself after that; one that ended since then needs no other look. Only the main
-        one is looked at every time: one that replaces the program takes its ID and start time.
+        lower itself after that; one that ended since then needs no other look. The main one is
+        restored again only if a lowered one may have replaced the program, which takes over its
+        ID and start time.
 
         One that fails does not keep the others low; it is told at the end."""
         if not previous:
@@ -417,32 +538,48 @@ class LinuxControl:
         self._prove(key)
         with _changing(key):
             failed: list[OSError | ProbeError] = []
-            seen: set[tuple[int, int | None]] = set()
-            for _ in range(_PASSES):
-                threads, done = self._listed(key)
-                self._prove(key)
-                known = {tid for tid, _ in seen}
-                for tid in sorted(threads, key=lambda tid: tid in known):
-                    try:
-                        born = self._born(key, tid)
-                        ended = born is None and tid in known
-                        if tid != key.pid and (ended or (tid, born) in seen):
-                            continue
-                        seen.add((tid, born))
-                        if not self._restore_thread(key, tid, previous, failed):
-                            done = False
-                    except (OSError, ProbeError) as exc:
-                        failed.append(exc)
-                if done:
-                    break
-            else:
-                if not failed:
-                    raise ControlError(
-                        f"process {key.pid} starts and ends threads too fast to tell whether "
-                        "all have their priority back"
-                    )
+            program = _Program(self._root, key.pid)
+            try:
+                self._restore_all(key, previous, program, failed)
+            finally:
+                program.close()
             if failed:
                 raise failed[0]
+
+    def _restore_all(
+        self,
+        key: ProcessKey,
+        previous: Mapping[str, int],
+        program: _Program,
+        failed: list[OSError | ProbeError],
+    ) -> None:
+        seen: set[tuple[int, int | None]] = set()
+        for _ in range(_PASSES):
+            threads, done = self._listed(key)
+            self._prove(key)
+            known = {tid for tid, _ in seen}
+            for tid in sorted(threads, key=lambda tid: tid in known):
+                try:
+                    born = self._born(key, tid)
+                    later = False
+                    if tid in known and (born is None or (tid, born) in seen):
+                        if tid != key.pid or self._is_own(key, previous, program):
+                            continue
+                        later = program.replaced() is True
+                    seen.add((tid, born))
+                    if later:
+                        program.renew()
+                    if not self._restore_thread(key, tid, previous, failed, later=later):
+                        done = False
+                except (OSError, ProbeError) as exc:
+                    failed.append(exc)
+            if done:
+                return
+        if not failed:
+            raise ControlError(
+                f"process {key.pid} starts and ends threads too fast to tell whether "
+                "all have their priority back"
+            )
 
     def forget(self, key: ProcessKey) -> None:
         return None
