@@ -163,3 +163,64 @@ def test_a_process_that_execs_into_heavy_work_gets_its_own_tree() -> None:
     trees(agent, row(11, "bash", parent=10), lineage=lineage)
     found = trees(agent, row(11, "pytest", parent=10), lineage=lineage)
     assert shape(found) == [("node", [10]), ("test_runner", [11])]
+
+
+WORKER = ("python", "-c", "import sys;exec(eval(sys.stdin.readline()))")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("python", "-m", "pytest"),
+        ("python3.12", "-m", "pytest"),
+        ("python", "/srv/a/.venv/bin/pytest", "-n", "4"),
+        ("uv", "run", "pytest"),
+    ],
+)
+def test_ways_to_start_pytest(argv: tuple[str, ...]) -> None:
+    assert shape(trees(row(10, argv[0], *argv))) == [("test_runner", [10])]
+
+
+@pytest.mark.parametrize("parent", ["bash", "zsh", "tmux", "code", "claude", "gnome-terminal-"])
+def test_whoever_started_the_tests_is_not_in_their_tree(parent: str) -> None:
+    found = trees(row(10, parent), row(11, "pytest", parent=10), row(12, *WORKER, parent=11))
+    assert shape(found) == [("test_runner", [11, 12])]
+    assert found[0].memory == 23
+
+
+def test_a_model_server_and_its_runner_are_one_tree() -> None:
+    found = trees(row(10, "ollama", "ollama", "serve"), row(11, "llama-server", parent=10))
+    assert shape(found) == [("model_server", [10, 11])]
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("colima", "limactl", "qemu-system-aarch64"),
+        ("com.apple.Virtualization.VirtualMachine",),
+    ],
+)
+def test_virtual_machines(names: tuple[str, ...]) -> None:
+    rows = [row(10 + n, name, parent=9 + n) for n, name in enumerate(names)]
+    assert shape(trees(*rows)) == [("vm", [each.key.pid for each in rows])]
+
+
+@pytest.mark.parametrize(("parent", "child"), [("cargo", "rustc"), ("make", "cc"), ("ninja", "cc")])
+def test_builds_keep_their_compilers(parent: str, child: str) -> None:
+    found = trees(row(10, parent), row(11, child, parent=10))
+    assert shape(found) == [("compiler", [10, 11])]
+
+
+@pytest.mark.parametrize("name", ["dockerd", "containerd", "containerd-shim-runc-v2"])
+def test_container_services_are_never_acted_on(name: str) -> None:
+    assert trees(row(10, name)) == ()
+    assert trees(row(10, "pytest"), row(11, name, parent=10))[0].protected == "a system program"
+
+
+def test_a_worker_of_a_dead_controller_stays_below_a_new_parent() -> None:
+    lineage = Lineage()
+    agent = row(5, "node", "node", "agent.js")
+    runner, worker = row(10, "pytest"), row(11, *WORKER, parent=10)
+    trees(agent, runner, worker, lineage=lineage)
+    found = trees(agent, row(11, *WORKER, parent=5), lineage=lineage)
+    assert shape(found) == [("node", [5]), ("test_runner", [11])]

@@ -1,20 +1,22 @@
-"""``ballast guard -- CMD``: ask until the command may start, run it with fewer workers,
+"""``ballast-guard -- CMD``: ask until the command may start, run it with fewer workers,
 and tell the daemon when it has ended.
 
-Without a daemon it works alone, with the local ``[guard]`` settings and one lock file for
-each running command. Its own texts go to stderr and name only the program: stdout belongs to
-the command, and its arguments can hold secrets.
+Without a daemon it works alone, with the local ``[guard]`` settings, the daemon's own rules
+of admission and one locked slot for each running command. Its own texts go to stderr and name
+only the program: stdout belongs to the command, and its arguments can hold secrets.
 """
 
 from __future__ import annotations
 
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import threading
 import time
 import tomllib
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
@@ -22,17 +24,18 @@ from typing import Any, Final
 import click
 from pydantic import ValidationError
 
-from ballastd import hostos
+from ballastd import hostos, transientscope
 from ballastd.client import BallastClient, DaemonUnreachable, quote_segment
 from ballastd.clientconf import CONFIG_FILENAME, user_config_dir
 from ballastd.errors import BallastError
 from ballastd.guard import caps, pressure, slots
-from ballastd.guard.model import GuardHost
+from ballastd.guard.model import GuardHost, HostReading, Level
 from ballastd.guard.settings import GuardBook, GuardSettings
+from ballastd.guard.tickets import Ticket, TicketBook
 from ballastd.guard.wire import TicketAnswer, TicketRequest, TicketView
 from ballastd.ownership import program_name
 
-__all__ = ["GuardRun", "local_settings", "run"]
+__all__ = ["GuardRun", "local_settings", "run", "scoped"]
 
 EXIT_UNREACHABLE: Final = 3
 EXIT_REFUSED: Final = 4
@@ -42,6 +45,7 @@ TICKET_ENV: Final = "BALLAST_GUARD_TICKET"
 WORKERS_ENV: Final = "BALLAST_GUARD_WORKERS"
 ASK_EVERY_S: Final = 1.0
 _CALL_TIMEOUT_S: Final = 5.0
+SCOPE_RUNNER: transientscope.Runner = subprocess.run
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +72,38 @@ class _Done(Exception):
 
 
 def _say(message: str) -> None:
-    click.echo(f"ballast guard: {message}", err=True)
+    click.echo(f"ballast-guard: {message}", err=True)
+
+
+def scoped(
+    limit_bytes: int, runner: transientscope.Runner = subprocess.run
+) -> tuple[str, ...] | None:
+    """What to put before a command so that it gets a scope with a hard memory limit.
+
+    ``None`` if this user cannot make one here. The scope is tried with ``true`` first.
+    """
+    prefix = transientscope.scope_prefix(f"ballast-guard-{uuid.uuid4().hex}", runner=runner)
+    if prefix is None:
+        return None
+    limits = ("-p", f"MemoryMax={limit_bytes}", "-p", "MemorySwapMax=0")
+    check = [*prefix[:-2], f"--unit=ballast-guard-{uuid.uuid4().hex}", *limits, "--", "true"]
+    try:
+        done = runner(
+            check,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_CALL_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (*prefix[:-1], *limits, "--") if done.returncode == 0 else None
+
+
+def _limit(memory_bytes: int, percent: float) -> int | None:
+    value = int(memory_bytes * percent / 100)
+    return value if value > 0 and hostos.is_linux() else None
 
 
 def local_settings(environ: Mapping[str, str] | None = None) -> GuardSettings:
@@ -105,6 +140,7 @@ class _Session:
         self.started_at = time.monotonic()
         self.said: str | None = None
         self.host: GuardHost | None = None
+        self.limited: int | None = None
 
     def _forward(self, signum: int, _frame: object) -> None:
         self.received.append(signum)
@@ -189,24 +225,22 @@ class _Session:
         except ValidationError:
             raise _NoDaemon("the daemon's answer makes no sense", EXIT_UNREACHABLE) from None
 
-    def _guarded(self) -> int:
+    def _body(self) -> TicketRequest:
+        waiter = secrets.token_hex(16)
+        fields: dict[str, Any] = {
+            "waiter": waiter,
+            "kind": self.plan.kind,
+            "workers": self._asked(),
+            "memory_bytes": self.request.memory_bytes,
+            "waiting": self.request.wait_s != 0,
+        }
         try:
-            body = TicketRequest(
-                waiter=secrets.token_hex(16),
-                program=self.plan.program,
-                kind=self.plan.kind,
-                workers=self._asked(),
-                memory_bytes=self.request.memory_bytes,
-                waiting=self.request.wait_s != 0,
-            )
+            return TicketRequest(program=self.plan.program, **fields)
         except ValidationError:
-            body = TicketRequest(
-                waiter=secrets.token_hex(16),
-                kind=self.plan.kind,
-                workers=self._asked(),
-                memory_bytes=self.request.memory_bytes,
-                waiting=self.request.wait_s != 0,
-            )
+            return TicketRequest(**fields)
+
+    def _guarded(self) -> int:
+        body = self._body()
         wire = body.model_dump(mode="json", exclude_none=True)
         while True:
             self._interrupted()
@@ -219,16 +253,17 @@ class _Session:
                 return EXIT_REFUSED
             self._wait(reason)
 
-    def _configured_workers(self) -> int:
+    def _daemon_setting(self, name: str) -> float:
+        """The daemon's value of a setting, else the local one."""
         try:
             status, data = self._call("GET", "/settings/guard")
             if status == 200:
                 for each in data["settings"]:
-                    if each["name"] == "max_workers":
-                        return int(each["value"])
+                    if each["name"] == name:
+                        return float(each["value"])
         except (DaemonUnreachable, KeyError, TypeError, ValueError):
             pass
-        return local_settings().max_workers
+        return float(getattr(local_settings(), name))
 
     def _held(self, ticket: TicketView, ttl_s: float) -> int:
         path = f"/guard/tickets/{quote_segment(ticket.ticket_id)}"
@@ -247,8 +282,15 @@ class _Session:
 
         try:
             self._interrupted()
-            granted = ticket.workers or _most(self.request.workers, self._configured_workers())
-            return self.execute(granted or 1, {TICKET_ENV: ticket.ticket_id}, started)
+            granted = ticket.workers or _most(
+                self.request.workers, int(self._daemon_setting("max_workers"))
+            )
+            limit = None
+            if hostos.is_linux():
+                percent = self._daemon_setting("scope_limit_percent")
+                limit = _limit(ticket.memory_bytes, percent)
+            env = {TICKET_ENV: ticket.ticket_id}
+            return self.execute(granted or 1, env, started, limit)
         finally:
             ended.set()
             if renewer is not None:
@@ -289,74 +331,150 @@ class _Session:
 
     def _alone(self) -> int:
         settings = local_settings()
-        workers = _most(self._asked(), settings.max_workers)
         if not settings.enabled or not settings.admission:
+            workers = _most(self._asked(), settings.max_workers)
             return self.execute(workers or settings.max_workers, {TICKET_ENV: "standalone"})
+        body = self._body()
         while True:
             self._interrupted()
-            found = self._admit(settings, workers)
+            try:
+                found = self._admit(settings, body)
+            except slots.UnsafeSlotDirectory as exc:
+                _say(f"not started: {exc}")
+                return EXIT_REFUSED
+            except OSError as exc:
+                _say(f"not started: the launch cannot be recorded ({type(exc).__name__})")
+                return EXIT_REFUSED
             if isinstance(found, str):
                 self._wait(found)
                 continue
-            slot, granted = found
-            try:
-                env = {TICKET_ENV: "standalone"}
-                return self.execute(granted or settings.max_workers, env)
-            finally:
-                slot.close()
+            return self._in_slot(settings, *found)
 
-    def _admit(
-        self, settings: GuardSettings, workers: int | None
-    ) -> tuple[slots.Slot, int | None] | str:
-        """A slot and the workers it gets, or why it has to wait."""
+    def _reading(self) -> HostReading | None:
         from ballastd.guard import platforms
 
-        count = settings.max_guarded
-        reading = None
         try:
             self.host = self.host or platforms.host_for_this_system()
-            if self.host is not None:
-                reading = self.host.sampler.read_host()
+            return None if self.host is None else self.host.sampler.read_host()
         except (BallastError, OSError):
-            pass
-        granted = workers
-        if reading is None:
-            count = 1
-        else:
-            budget = reading.total * settings.memory_budget_percent / 100
-            needed = self.request.memory_bytes or settings.worker_bytes
-            if needed > budget:
-                _say("not started: it needs more memory than guarded launches may ever take")
-                raise _Done(EXIT_REFUSED)
-            if pressure.signals(reading, settings):
-                return "memory is short"
-            free = reading.available - reading.total * settings.warning_available_percent / 100
-            room = min(budget, free)
-            if self.request.memory_bytes is None and workers is not None:
-                granted = min(workers, int(room // settings.worker_bytes))
-                needed = max(1, granted) * settings.worker_bytes
-            if needed > room:
-                return "not enough memory is free"
-        try:
+            return None
+
+    def _admit(
+        self, settings: GuardSettings, body: TicketRequest
+    ) -> tuple[slots.Slot, slots.Launch] | str:
+        """A held and recorded slot, or why it has to wait. One wrapper at a time."""
+        with slots.admission_lock() as locked:
+            if not locked:
+                return "other launches are being admitted"
+            reading = self._reading()
+            level = None
+            if reading is not None:
+                found = pressure.signals(reading, settings)
+                level = max((each.level for each in found), default=Level.NORMAL)
+            now = time.monotonic_ns()
+            book = TicketBook()
+            for other in slots.listed():
+                book.tickets[other.ticket_id] = Ticket(
+                    other.ticket_id,
+                    other.ticket_id,
+                    other.program,
+                    other.kind,
+                    other.workers,
+                    other.memory_bytes,
+                    now,
+                    now,
+                )
+            verdict = book.request(
+                body,
+                now_ns=now,
+                settings=settings,
+                level=level,
+                reading=reading,
+                owed=0,
+            )
+            ticket = verdict.ticket
+            if ticket is None:
+                reason = verdict.answer.reason or "it cannot start now"
+                if verdict.event == "ticket_refused":
+                    _say(f"not started: {reason}")
+                    raise _Done(EXIT_REFUSED)
+                return reason
+            count = settings.max_guarded if reading is not None else 1
             slot = slots.acquire(count)
-        except slots.UnsafeSlotDirectory as exc:
-            _say(f"not started: {exc}")
-            raise _Done(EXIT_REFUSED) from None
-        if slot is None:
-            return f"{count} guarded commands run already"
-        return slot, granted
+            if slot is None:
+                return f"{count} guarded launches are running"
+            own = slots.identity(os.getpid())
+            launch = slots.Launch(
+                ticket_id=ticket.ticket_id,
+                pid=os.getpid(),
+                pid_start=0 if own is None else own[0],
+                boot_id="unknown" if own is None else own[1],
+                program=ticket.program,
+                kind=ticket.kind,
+                workers=ticket.workers,
+                memory_bytes=ticket.memory_bytes,
+            )
+            try:
+                slot.register(launch)
+            except BaseException:
+                slot.close()
+                raise
+            return slot, launch
+
+    def _in_slot(self, settings: GuardSettings, slot: slots.Slot, launch: slots.Launch) -> int:
+        limit = _limit(launch.memory_bytes, settings.scope_limit_percent)
+
+        def started(pid: int) -> None:
+            found = slots.identity(pid)
+            if found is None:
+                return
+            update = launch.model_copy(
+                update={
+                    "pid": pid,
+                    "pid_start": found[0],
+                    "boot_id": found[1],
+                    "limit_bytes": self.limited,
+                    "running": True,
+                }
+            )
+            try:
+                with slots.admission_lock() as locked:
+                    if locked:
+                        slot.register(update)
+            except (slots.UnsafeSlotDirectory, OSError):
+                _say("the running command could not be recorded; it runs on")
+
+        try:
+            granted = launch.workers or settings.max_workers
+            return self.execute(granted, {TICKET_ENV: "standalone"}, started, limit)
+        finally:
+            slot.close()
+
+    def _scope(self, argv: list[str], env: Mapping[str, str], limit: int) -> list[str]:
+        """``argv`` in a scope with a memory limit, if that can be had."""
+        if shutil.which(argv[0], path=env.get("PATH")) is None:
+            return argv
+        prefix = scoped(limit, SCOPE_RUNNER)
+        if prefix is None:
+            _say(f"no scope can be made here; {self.name} runs without a memory limit")
+            return argv
+        self.limited = limit
+        return [*prefix, *argv]
 
     def execute(
         self,
         workers: int,
         extra: Mapping[str, str],
         started: Callable[[int], None] = lambda _: None,
+        limit: int | None = None,
     ) -> int:
         argv, env = self.plan.apply(workers)
         env.update(extra)
         env[WORKERS_ENV] = str(max(1, workers))
         if self.plan.workers is not None and workers < self.plan.workers:
             _say(f"{self.name} gets {workers} workers")
+        if limit is not None:
+            argv = self._scope(argv, env, limit)
         self._interrupted()
         try:
             self.child = subprocess.Popen(argv, env=env)

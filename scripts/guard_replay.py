@@ -1,12 +1,24 @@
 #!/usr/bin/env python3
 """Replay a made-up memory incident on a 16 GiB Mac, with a virtual clock.
 
-``--baseline`` uses only what ``main`` has: the timeline goes through the macOS probes into a
-real orchestrator, wired as ``macos_components`` does it, with a fake driver in place of the
-process driver (nothing is declared, so no driver is ever called, and this runs on every OS).
+``--baseline`` is what ``main`` does without the memory guard: the timeline goes into a real
+orchestrator with the :class:`~ballastd.orchestrator.host_guard.HostGuard`, wired and set as
+``macos_components`` and the defaults of ``[advanced]`` do it, with a fake driver in place of
+the process driver. ``HostGuard`` gates declared admissions only. Nothing in the incident was
+declared, so it is never asked, nothing is stopped and the test runs go on until the panic.
+The column ``refuse`` tells what it would have answered a declared request at that moment.
 
-``--scenario`` runs the real ``GuardEngine`` over a synthetic host. The loop is closed: a
-paused process does not grow and does no work, and a launch that waits does not start.
+``--scenario`` runs the real ``GuardEngine`` over a synthetic host with a virtual clock:
+
+* ``defaults``: the runs are started as they were, and the settings are the defaults, which
+  only lower the priority of test runs. That frees no memory and stops no growth.
+* ``guarded``: the same runs ask for a ticket first, as ``ballast-guard`` does.
+* ``pause``: as ``defaults`` with ``unmanaged_action=pause``.
+
+``--table`` puts all four next to each other. The loop is closed: a paused process does not
+grow and does no work, and a launch that waits does not start. The synthetic host has no
+process sessions: the workers that start a session of their own are told apart only by the
+timeline, and the guard holds a tree together by parent links.
 
 The memory model is deliberately small. ``footprint`` is the base of the system plus what
 every process holds. Its constants are in the ``model`` part of the timeline file:
@@ -39,13 +51,12 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
 
 TIMELINE = ROOT / "tests" / "data" / "guard" / "mac-incident.json"
-SCENARIOS = ("defaults", "pause", "stop", "wrapped")
+SCENARIOS = ("defaults", "guarded", "pause")
 MIB = 2**20
 GIB = 2**30
 PAGE = 16384
@@ -111,39 +122,52 @@ def everything(timeline: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
 
 
 class MacTools:
-    """``sysctl``, ``vm_stat`` and ``ps`` of the made-up Mac."""
+    """``vm_stat``, ``ps`` and ``sysctlbyname`` of the made-up Mac."""
 
     def __init__(self, timeline: dict[str, Any]) -> None:
         self.total = timeline["total_mib"] * MIB
+        self.disk = timeline["swap_disk_free_mib"] * MIB
         self.now = memory_at(timeline, timeline["base_mib"] * MIB)
 
     def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        def done(stdout: str) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(argv, 0, stdout, "")
-
-        if argv[0] == "/usr/bin/vm_stat":
-            rows = {
-                "Pages free": self.now.available // PAGE,
-                "Pages inactive": 0,
-                "Pages speculative": 0,
-                "Pages purgeable": 0,
-                "Swapins": 0,
-                "Swapouts": self.now.swap_used // PAGE,
-            }
-            body = "".join(f"{name}: {value}.\n" for name, value in rows.items())
-            return done(f"Mach Virtual Memory Statistics: (page size of {PAGE} bytes)\n{body}")
-        if argv[0] == "/bin/ps":
-            return done("")
-        used = self.now.swap_used / MIB
-        known = {
-            "hw.memsize": str(self.total),
-            "vm.pagesize": str(PAGE),
-            "kern.bootsessionuuid": BOOT,
-            "vm.swapusage": f"total = {used:.2f}M  used = {used:.2f}M  free = 0.00M",
-            "kern.memorystatus_vm_pressure_level": "1",
-            "kern.memorystatus_level": str(100 * self.now.available // self.total),
+        if argv[0] != "/usr/bin/vm_stat":
+            return subprocess.CompletedProcess(argv, 0, "1 0 1 1024 launchd\n", "")
+        rows = {
+            "Pages free": self.now.available // PAGE,
+            "Pages inactive": 0,
+            "Pages speculative": 0,
+            "Pages purgeable": 0,
+            "Pages occupied by compressor": 0,
+            "File-backed pages": self.now.available // PAGE,
+            "Swapins": 0,
+            "Swapouts": self.now.swap_used // PAGE,
         }
-        return done("".join(f"{known[name]}\n" for name in argv[2:]))
+        body = "".join(f"{name}: {value}.\n" for name, value in rows.items())
+        header = f"Mach Virtual Memory Statistics: (page size of {PAGE} bytes)\n"
+        return subprocess.CompletedProcess(argv, 0, header + body, "")
+
+    def integer(self, name: str) -> int | None:
+        return {
+            "hw.memsize": self.total,
+            "vm.pagesize": PAGE,
+            "kern.memorystatus_vm_pressure_level": 1,
+            "kern.memorystatus_level": 100 * self.now.available // self.total,
+            "vm.compressor.segment.total": round(self.now.compressor_percent * 10),
+            "vm.compressor.segment.limit": 1000,
+            "vm.compressor.swapper.swapfile_cnt": self.now.swap_used // GIB,
+            "vm.compressor.swapper.swapouts_total": self.now.swap_used // PAGE,
+        }.get(name)
+
+    def text(self, name: str) -> str | None:
+        return BOOT if name == "kern.bootsessionuuid" else None
+
+    def swap_usage(self) -> tuple[int, int] | None:
+        return self.now.swap_used, self.now.swap_used
+
+
+class Volume(NamedTuple):
+    total: int
+    free: int
 
 
 def baseline_footprint(timeline: dict[str, Any], at_s: float) -> int:
@@ -168,11 +192,15 @@ def _mib(amount: int | None) -> int | None:
 
 
 async def _baseline(timeline: dict[str, Any], state_dir: Path) -> dict[str, Any]:
+    from ballastd.advancedsettings import AdvancedSettings
     from ballastd.drivers.fake import FakeDriver
     from ballastd.ledger import ChargeLedger
     from ballastd.orchestrator import Orchestrator, ProbeSweepSource
     from ballastd.orchestrator.attribution import HostAttributor
+    from ballastd.orchestrator.host_guard import HostGuard, HostVerdict
     from ballastd.probes import MacosUnifiedMemoryProbe, ProcessGroupProbe
+    from ballastd.probes.macos_pressure import MacosPressureProbe
+    from ballastd.probes.programs import ProgramList
     from ballastd.store import DB_FILENAME, StateStore
     from ballastd.topology import Topology
 
@@ -187,10 +215,20 @@ async def _baseline(timeline: dict[str, Any], state_dir: Path) -> dict[str, Any]
     audit.addHandler(heard)
     audit.setLevel(logging.INFO)
     tools = MacTools(timeline)
-    groups = ProcessGroupProbe(MacosUnifiedMemoryProbe(tools), runner=tools)
+
+    now = [1]
+    pressure = MacosPressureProbe(
+        tools,
+        sysctl=tools,
+        disk=lambda _: Volume(tools.disk, tools.disk),
+        listdir=lambda _: [],
+    )
+    host_guard = HostGuard(pressure, ProgramList(tools), AdvancedSettings(), clock=lambda: now[0])
+    asked: list[HostVerdict] = []
+    host_guard.on_admission = asked.append
+    groups = ProcessGroupProbe(MacosUnifiedMemoryProbe(tools, tools), runner=tools)
     topology = Topology.unified(capacity_bytes=tools.total, floor_bytes=2 * GIB)
     boot = groups.host.read_boot_id()
-    now = [1]
     store = StateStore.create(state_dir / DB_FILENAME)
     orchestrator = Orchestrator(
         store=store,
@@ -207,6 +245,7 @@ async def _baseline(timeline: dict[str, Any], state_dir: Path) -> dict[str, Any]
         ),
         cgroups=groups,
         specs=(),
+        guard=host_guard,
         boot_id=boot,
         attributor=HostAttributor(groups),
         clock=lambda: now[0],
@@ -228,6 +267,7 @@ async def _baseline(timeline: dict[str, Any], state_dir: Path) -> dict[str, Any]
                 await orchestrator.sweep()
                 seen = groups.host.read_meminfo()
                 status = orchestrator.status()
+                verdict = host_guard.check(details=False)
                 samples.append(
                     {
                         "at_s": at,
@@ -237,6 +277,8 @@ async def _baseline(timeline: dict[str, Any], state_dir: Path) -> dict[str, Any]
                         "headroom_mib": _mib(status.headroom["unified"].headroom),
                         "workloads": len(status.workloads),
                         "reservations": len(store.list_reservations()),
+                        "would_refuse": verdict.refusing,
+                        "refusal": verdict.reason if verdict.refusing else None,
                         "actions": [*decided, *sorted(status.stopping | status.inflight)],
                     }
                 )
@@ -247,6 +289,12 @@ async def _baseline(timeline: dict[str, Any], state_dir: Path) -> dict[str, Any]
         audit.setLevel(level)
     return {
         "scenario": "baseline",
+        "guard_settings": "HostGuard: macos_guard on, heavy_watch and heavy_enforce off",
+        "asked_admissions": len(asked),
+        "first_refusal_s": next((s["at_s"] for s in samples if s["would_refuse"]), None),
+        "first_action_s": None,
+        "first_level_s": {},
+        "runs": [{"name": run["name"], "outcome": "lost"} for run in timeline["runs"]],
         "panic": panic_at is not None,
         "panic_at_s": panic_at,
         "peak_footprint_mib": peak // MIB,
@@ -313,9 +361,9 @@ def _scenario(
             )
 
     settings = GuardSettings()
-    if name in ("pause", "stop"):
+    if name == "pause":
         settings = GuardSettings(unmanaged_action=Effect(name))
-    wrapped = name == "wrapped"
+    guarded = name == "guarded"
     mac = Mac(total=timeline["total_mib"] * MIB, base=timeline["base_mib"] * MIB)
     labels: dict[int, str] = {}
     keys: dict[int, ProcessKey] = {}
@@ -378,6 +426,8 @@ def _scenario(
                 run.ticket, TicketRenewal(pid=controller.pid, pid_start=controller.started)
             )
 
+    held_back: list[list[Any]] = []
+
     def finish(run: _Run, state: str) -> None:
         run.state, run.finished_s = state, at
         for key in (*run.worker_keys, *run.keys):
@@ -407,7 +457,7 @@ def _scenario(
                 mac.exit(key)
         for run in runs:
             if run.state == "not yet" and at >= run.data["start_s"]:
-                if wrapped:
+                if guarded:
                     run.state, run.asked_s = "waiting", at
                 else:
                     start(run, len(run.data["workers"]))
@@ -423,6 +473,10 @@ def _scenario(
                 if answer.admitted and answer.ticket is not None:
                     run.ticket = answer.ticket.ticket_id
                     start(run, answer.ticket.workers or len(run.data["workers"]))
+                    decisions.append([at, "start", run.name])
+                elif not any(each[1:] == ["wait", run.name] for each in held_back):
+                    held_back.append([at, "wait", run.name])
+                    decisions.append([at, "wait", run.name])
             if run.state == "running" and run.ticket is not None and at % 10 == 0:
                 engine.renew(run.ticket, TicketRenewal())
 
@@ -499,6 +553,7 @@ def _scenario(
         "panic_at_s": panic_at,
         "first_level_s": levels,
         "first_action_s": decisions[0][0] if decisions else None,
+        "asked_admissions": 0 if not guarded else len(runs),
         "decisions": decisions,
         "peak_footprint_mib": peak // MIB,
         "lowest_available_mib": lowest // MIB,
@@ -573,15 +628,19 @@ def show(result: dict[str, Any]) -> str:
             "headroom_mib",
             "workloads",
             "reservations",
+            "would_refuse",
         )
+        first = result["first_refusal_s"]
         return "\n".join(
             (
-                "== baseline: what main reports and does ==",
-                "(compressor is the model's figure: main does not read it)",
+                "== baseline: what main does without the memory guard ==",
+                result["guard_settings"],
                 _table(result["samples"], columns),
-                "actions of ballastd: "
-                f"{sum(len(s['actions']) for s in result['samples']) or 'none'}"
-                " (audit lines, stops and starts, seen over the whole replay)",
+                f"admissions ballastd was asked for: {result['asked_admissions']}; "
+                "actions on processes: none",
+                "a declared request would be refused from "
+                f"{'never' if first is None else f'{first:g} s'} on; the undeclared runs are "
+                "not stopped by that and go on to the panic",
                 _summary(result),
             )
         )
@@ -627,10 +686,10 @@ def show(result: dict[str, Any]) -> str:
     if name == "defaults" and result["panic"]:
         lines.append(
             "THE DEFAULTS DO NOT PREVENT THIS PANIC: these runs were not started with "
-            "`ballast guard`, and undeclared work is only lowered in priority, which frees no "
+            "`ballast-guard`, and undeclared work is only lowered in priority, which frees no "
             "memory and stops no growth."
         )
-    if name == "wrapped":
+    if name == "guarded":
         lines.append(
             "The runs wait for room. With the model, the virtual machine and Node resident the "
             "host stays at warning, so they start only after Ollama unloaded its idle model; "
@@ -639,11 +698,56 @@ def show(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def comparison(results: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One row for each result: when something was done, and how it ended."""
+
+    def moment(value: float | None) -> str:
+        return "never" if value is None else f"{value:g} s"
+
+    rows = []
+    for result in results:
+        decisions = result.get("decisions", [])
+        finished = sum(run["outcome"] == "finished" for run in result["runs"])
+        holding = next((each for each in decisions if each[1] in ("wait", "pause")), None)
+        rows.append(
+            {
+                "setup": "main" if result["scenario"] == "baseline" else result["scenario"],
+                "first_action": "none"
+                if not decisions
+                else f"{decisions[0][1]} at {moment(decisions[0][0])}",
+                "first_hold": "none"
+                if holding is None
+                else f"{holding[1]} at {moment(holding[0])}",
+                "critical": "not read"
+                if result["scenario"] == "baseline"
+                else moment(result["first_level_s"].get("critical")),
+                "panic": moment(result["panic_at_s"]),
+                "peak_compressor": f"{result['peak_compressor_percent']}%",
+                "runs_finished": f"{finished}/{len(result['runs'])}",
+            }
+        )
+    return rows
+
+
+def table(results: Sequence[dict[str, Any]]) -> str:
+    columns = (
+        "setup",
+        "first_action",
+        "first_hold",
+        "critical",
+        "panic",
+        "peak_compressor",
+        "runs_finished",
+    )
+    return _table(comparison(results), columns)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--baseline", action="store_true", help="what main does (nothing)")
+    mode.add_argument("--baseline", action="store_true", help="what main does without the guard")
     mode.add_argument("--scenario", choices=(*SCENARIOS, "all"))
+    mode.add_argument("--table", action="store_true", help="before and after, side by side")
     parser.add_argument("--model-stays", action="store_true", help="the model is never unloaded")
     parser.add_argument("--timeline", type=Path, default=TIMELINE)
     parser.add_argument("--json", action="store_true")
@@ -652,6 +756,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     timeline = load(args.timeline)
     if args.model_stays:
         timeline["model_unload_s"] = timeline["end_s"] + 1
+    if args.table:
+        results = [baseline(timeline)]
+        results += [scenario(each, timeline, model_stays=args.model_stays) for each in SCENARIOS]
+        rows = comparison(results)
+        print(json.dumps(rows, indent=2) if args.json else table(results))
+        return 0
     if args.baseline:
         results = [baseline(timeline)]
     else:

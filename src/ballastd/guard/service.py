@@ -8,12 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
-from ballastd.audit import audit
 from ballastd.errors import BallastError, StateStoreError
 from ballastd.guard.engine import GuardEngine
 from ballastd.guard.model import GuardHost, Relief
@@ -29,7 +28,8 @@ from ballastd.guard.wire import (
     TicketView,
 )
 from ballastd.orchestrator.engine import Orchestrator
-from ballastd.orchestrator.psi_guard import ThrashGuard
+from ballastd.orchestrator.optimise import OptimisePlan
+from ballastd.reservation import CgroupTarget, PidTarget
 from ballastd.store import StateStore
 from ballastd.strict import StrictModel
 from ballastd.topology import PoolKind
@@ -39,8 +39,16 @@ __all__ = ["GuardService"]
 log = logging.getLogger("ballastd")
 
 
-class Relieves(Protocol):
-    async def relieve(self) -> bool: ...
+Scopes = Callable[[str], tuple[int, ...]]
+"""Every PID in a cgroup scope and below it."""
+
+
+class Reclaims(Protocol):
+    """What the guard uses of the optimiser."""
+
+    def plan(self) -> OptimisePlan: ...
+
+    async def apply(self, plan_id: str) -> object: ...
 
 
 def _plain(value: object) -> SettingValue:
@@ -59,16 +67,20 @@ class GuardService:
         host: GuardHost | None,
         orchestrator: Orchestrator,
         store: StateStore,
-        thrash: ThrashGuard | None,
+        *,
+        scopes: Scopes | None = None,
+        recover: bool = True,
     ) -> None:
         self.book = GuardBook(configured, state_dir)
         if self.book.problem is not None:
             log.warning("guard: %s; the configuration is used instead", self.book.problem)
         self._orchestrator = orchestrator
         self._store = store
-        self._thrash = thrash
+        self._scopes = scopes
+        self._recover = recover
         self._owed = 0
         self._pids: tuple[int, ...] = ()
+        self._asked: Relief | None = None
         self._stop = asyncio.Event()
         self._changing = asyncio.Lock()
         self._loop: asyncio.Task[None] | None = None
@@ -80,22 +92,22 @@ class GuardService:
             workload_pids=lambda: self._pids,
             owed=lambda: self._owed,
         )
-        self._set_thrash_limits(self.book.current)
 
-    def _set_thrash_limits(self, settings: GuardSettings) -> None:
-        if self._thrash is None:
-            return
-        value = settings.start_psi_percent
-        self._thrash.thresholds = replace(
-            self._thrash.thresholds,
-            some_avg10=value,
-            some_avg60=0.6 * value,
-            full_avg10=0.4 * value,
-            full_avg60=0.2 * value,
-        )
+    def _scope_pids(self, group: str) -> tuple[int, ...]:
+        """None for a scope that is gone or cannot be listed: its processes have ended."""
+        if self._scopes is None:
+            return ()
+        try:
+            return self._scopes(group)
+        except (BallastError, OSError, ValueError):
+            return ()
 
     def _snapshot(self) -> None:
-        """What the ledger still owes in host memory, and the processes of the leases."""
+        """What the ledger still owes in host memory, and the processes it accounts for.
+
+        Those are the workloads of the leases and the targets of reservations: the guard
+        shows them and never changes them.
+        """
         topology = self._orchestrator.ledger.topology
         host_pools = {pool.id for pool in topology.pools if pool.kind is not PoolKind.VRAM}
         try:
@@ -104,51 +116,68 @@ class GuardService:
                 for pool, found in self._orchestrator.ledger.headroom().items()
                 if pool in host_pools
             )
-            self._pids = tuple(
-                lease.process.pid
-                for lease in self._store.list_leases()
-                if lease.process is not None
-            )
+            processes = [
+                each.process for each in self._store.list_leases() if each.process is not None
+            ]
+            targets = [each.target for each in self._store.list_reservations()]
         except (BallastError, StateStoreError, ValueError) as exc:
             log.warning("guard: the ledger cannot be read (%s)", type(exc).__name__)
+            return
+        pids = {each.pid for each in processes}
+        pids.update(each.pid for each in targets if isinstance(each, PidTarget))
+        groups = {each.cgroup_path for each in processes}
+        groups.update(each.cgroup_path for each in targets if isinstance(each, CgroupTarget))
+        for group in groups:
+            pids.update(self._scope_pids(group))
+        self._pids = tuple(sorted(pids))
 
-    async def start(self, idle: Relieves, least: Relieves) -> None:
-        """Undo what an earlier daemon left held, then watch."""
-        try:
-            await asyncio.to_thread(self.engine.recover)
-        except Exception:
-            log.exception("guard: recovery failed")
-        self._loop = asyncio.create_task(self._run(idle, least), name="ballastd-guard")
+    def start(self, optimiser: Reclaims) -> None:
+        """Watch in the background, after undoing what an earlier daemon left held."""
+        self._loop = asyncio.create_task(self._run(optimiser), name="ballastd-guard")
 
-    async def _run(self, idle: Relieves, least: Relieves) -> None:
+    async def _run(self, optimiser: Reclaims) -> None:
+        if self._recover:
+            try:
+                await asyncio.to_thread(self.engine.recover)
+            except Exception:
+                log.exception("guard: recovery failed")
         while not self._stop.is_set():
             try:
                 self._snapshot()
-                relief = await asyncio.to_thread(self.engine.step)
-                if relief is not None and (self._relieving is None or self._relieving.done()):
-                    self._relieving = asyncio.create_task(self._relieve(relief, idle, least))
+                self._asked = await asyncio.to_thread(self.engine.step)
+                idle = self._relieving is None or self._relieving.done()
+                if self._asked == "idle" and idle:
+                    self._relieving = asyncio.create_task(self._relieve(optimiser))
             except Exception:
                 log.exception("guard: a step failed")
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), self.engine.settings.interval_s)
 
-    async def _relieve(self, relief: Relief, idle: Relieves, least: Relieves) -> None:
+    async def _relieve(self, optimiser: Reclaims) -> None:
+        """Stops what ``ballast optimise`` would, if that is still asked."""
         try:
-            if not await idle.relieve() and relief == "stop":
-                await least.relieve()
+            plan = optimiser.plan()
+            asked = self._asked == "idle" and self.engine.settings.declared_action == "idle"
+            if plan.plan_id is not None and asked and not self._stop.is_set():
+                await optimiser.apply(plan.plan_id)
         except Exception:
             log.exception("guard: making room failed")
 
-    async def close(self) -> None:
-        """End the loop, then resume and restore everything."""
+    async def close(self, timeout_s: float) -> None:
+        """End the loop, then resume and restore everything, in ``timeout_s`` at most."""
         self._stop.set()
-        if self._loop is not None:
-            await self._loop
-            self._loop = None
+        ending = asyncio.create_task(self._close(), name="ballastd-guard-close")
+        done, _ = await asyncio.wait({ending}, timeout=timeout_s)
+        if not done:
+            log.warning("guard: closing takes too long; it is left behind")
+
+    async def _close(self) -> None:
         if self._relieving is not None:
             self._relieving.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._relieving
+            await asyncio.wait({self._relieving})
+        if self._loop is not None:
+            await asyncio.wait({self._loop})
+            self._loop = None
         try:
             await asyncio.to_thread(self.engine.close)
         except Exception:
@@ -200,11 +229,7 @@ class GuardService:
         """Saved, and in force at once."""
         async with self._changing:
             settings = self.book.change(change)
-            self._set_thrash_limits(settings)
             await asyncio.to_thread(self.engine.configure, settings)
-        asked = change.model_dump(mode="json", exclude_unset=True)
-        audit(
-            "settings.guard",
-            **{k: ",".join(v) if isinstance(v, list) else v for k, v in asked.items()},
-        )
+        names = ", ".join(sorted(change.model_fields_set))
+        log.info("guard: settings changed: %s", names or "none")
         return self.settings_view()

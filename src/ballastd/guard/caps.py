@@ -256,6 +256,11 @@ def _find_program(argv: Sequence[str]) -> _Found:
             run = _skip(argv, at + 1, frozenset(("-C", "--directory", "-P", "--project")))
             if run < len(argv) and argv[run] == "run":
                 nxt = _skip(argv, run + 1, frozenset())
+        elif name in ("pnpm", "yarn") and at + 1 < len(argv):
+            if argv[at + 1] == "exec":
+                nxt = _skip(argv, at + 2, frozenset())
+            elif _name(argv[at + 1]) in ("jest", "vitest"):
+                nxt = at + 1
         elif name == "uv" and (uv := _uv(argv, at + 1)) is not None:
             if uv[1] is not None:
                 return found(uv[0], uv[1].lower())
@@ -388,6 +393,7 @@ def _switch_only(flag: _Flag, args: Sequence[str], at: int) -> bool:
 def _pytest(
     args: list[str], env: Mapping[str, str], cap: int | None, cpus: int
 ) -> tuple[int, list[str]]:
+    cpus = _amount(env.get("PYTEST_XDIST_AUTO_NUM_WORKERS", ""), cpus) or cpus
     most, args = _PYTEST_MOST.apply(args, cap, cpus)
     asked, args = _PYTEST_WORKERS.apply(args, cap, cpus)
     added = _addopts(env)
@@ -518,6 +524,7 @@ def _limits(env: Mapping[str, str], cap: int, cpus: int) -> dict[str, str]:
 
 def _lowered_addopts(text: str, env: Mapping[str, str], cap: int, cpus: int) -> str:
     words = _addopts(env)
+    cpus = _amount(env.get("PYTEST_XDIST_AUTO_NUM_WORKERS", ""), cpus) or cpus
     if words is None:
         return text
     changed = _PYTEST_WORKERS.apply(_PYTEST_MOST.apply(words, cap, cpus)[1], cap, cpus)[1]

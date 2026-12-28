@@ -22,7 +22,7 @@ from ballastd.guard.settings import GuardSettings
 S = 1_000_000_000
 GIB = 2**30
 CONFIG = GuardSettings(
-    unmanaged_action=Effect.STOP, guarded_action=Effect.STOP, declared_action="stop"
+    unmanaged_action=Effect.STOP, guarded_action=Effect.STOP, declared_action="idle"
 )
 
 
@@ -141,9 +141,10 @@ def test_relief() -> None:
     state = at(Level.CRITICAL, 0)
     assert policy.relief(state, CONFIG, 1 * S) is None
     assert policy.relief(state, CONFIG, 5 * S) == "idle"
-    assert policy.relief(state, CONFIG, 25 * S) == "stop"
-    idle = CONFIG.model_copy(update={"declared_action": "idle"})
-    assert policy.relief(state, idle, 25 * S) == "idle"
+    assert policy.relief(state, CONFIG, 25 * S) == "idle"
+    observe = CONFIG.model_copy(update={"declared_action": "observe"})
+    assert policy.relief(state, observe, 25 * S) is None
+    assert policy.relief(at(Level.CRITICAL, known=False), CONFIG, 25 * S) is None
     assert policy.relief(at(Level.WARNING), CONFIG, 25 * S) is None
 
 

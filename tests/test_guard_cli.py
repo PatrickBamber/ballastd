@@ -1,9 +1,11 @@
-"""``ballast guard``: its command line against a real daemon on loopback."""
+"""``ballast-guard``: its command line against a real daemon on loopback."""
 
 from __future__ import annotations
 
 import json
 import socket
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -16,7 +18,7 @@ from click.testing import CliRunner, Result
 from ballastd.api.auth import AuthConfig
 from ballastd.api.runtime import ServerSettings
 from ballastd.api.server import create_app
-from ballastd.cli import main
+from ballastd.guard.cli import guard as group
 from tests.test_dashboard_api import parse, workload
 from tests.test_optimise import MUTATE, READ
 
@@ -66,8 +68,12 @@ def url(home: Path) -> Iterator[str]:
         thread.join(30)
 
 
+def invoke(*args: str) -> Result:
+    return CliRunner().invoke(group, list(args), prog_name="ballast-guard")
+
+
 def guard(url: str, *args: str, token: str = MUTATE) -> Result:
-    return CliRunner().invoke(main, ["guard", *args, "--url", url, "--token", token])
+    return invoke(*args, "--url", url, "--token", token)
 
 
 def test_status_and_trees(url: str) -> None:
@@ -123,15 +129,15 @@ def test_the_log(url: str) -> None:
     "args", [["pytest", "-n", "4"], ["--wait", "1", "pytest"], ["--"], ["--workers", "2"]]
 )
 def test_a_command_needs_two_dashes(home: Path, args: list[str]) -> None:
-    result = CliRunner().invoke(main, ["guard", *args])
+    result = invoke(*args)
     assert result.exit_code == 2
     assert "put -- before it" in result.stderr
 
 
 def test_without_arguments_it_explains_itself(home: Path) -> None:
-    result = CliRunner().invoke(main, ["guard"])
+    result = invoke()
     assert result.exit_code == 2
-    assert "ballast guard -- pytest" in result.stdout
+    assert "ballast-guard -- pytest" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -140,6 +146,13 @@ def test_without_arguments_it_explains_itself(home: Path) -> None:
 def test_options_before_a_subcommand_are_refused_and_not_dropped(
     home: Path, option: list[str]
 ) -> None:
-    result = CliRunner().invoke(main, ["guard", *option, "set", "max_guarded=3"])
+    result = invoke(*option, "set", "max_guarded=3")
     assert result.exit_code == 2
     assert "after set" in result.stderr
+
+
+def test_the_module_can_be_run(home: Path) -> None:
+    argv = [sys.executable, "-m", "ballastd.guard", "--help"]
+    done = subprocess.run(argv, capture_output=True, text=True, check=True)
+    assert "ballast-guard" in done.stdout
+    assert "watch" in done.stdout

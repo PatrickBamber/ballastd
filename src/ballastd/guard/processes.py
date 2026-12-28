@@ -1,7 +1,9 @@
 """Every process of the host from one list, on Linux, macOS and Windows.
 
-``memory`` is for ranking and for people only. On Linux it is anonymous memory, in which
-forks may count the pages they share more than once.
+``memory`` is for ranking and for people only. On Linux it is ``RssAnon``, an upper bound
+of what a process holds alone, as forks count the pages they share once each. On macOS it is
+the physical footprint; where ``libproc`` cannot tell (another user) it is resident memory,
+which also counts shared pages in every process that maps them.
 """
 
 from __future__ import annotations
@@ -18,12 +20,13 @@ from typing import Any, Final, Protocol
 from ballastd import hostos
 from ballastd.errors import PlatformUnsupportedError, ProbeError
 from ballastd.guard.model import ProcessKey, ProcessRow, ProcessTable
+from ballastd.guard.windows import GuardKernel32, ProcessDetail
 from ballastd.probes import macos_private
 from ballastd.probes.linux_uma import LinuxUMAProbe, count, reading
+from ballastd.probes.macos_sysctl import SysctlReader
 from ballastd.probes.macos_uma import MacosUnifiedMemoryProbe, Runner, run_tool
 from ballastd.probes.process_group import parse_lstart
 from ballastd.probes.windows_jobs import read_boot_id
-from ballastd.win32 import Kernel32, ProcessDetail
 
 __all__ = [
     "LinuxProcessTable",
@@ -233,11 +236,15 @@ class MacosProcessTable:
     """Two ``ps`` calls: one for the figures and arguments, one for the program names."""
 
     def __init__(
-        self, runner: Runner = subprocess.run, *, identity: MacosIdentity | None = None
+        self,
+        runner: Runner = subprocess.run,
+        *,
+        identity: MacosIdentity | None = None,
+        sysctl: SysctlReader | None = None,
     ) -> None:
         self._runner = runner
         self._identity = identity or MacosIdentity(runner)
-        self._probe = MacosUnifiedMemoryProbe(runner)
+        self._probe = MacosUnifiedMemoryProbe(runner, sysctl)
 
     def boot_id(self) -> str:
         return self._probe.read_boot_id()
@@ -326,7 +333,7 @@ class WindowsProcessTable:
     ) -> None:
         self._budget_s = budget_s
         self._clock = clock
-        kernel = Kernel32()
+        kernel = GuardKernel32()
         self._api: _Api = kernel if api is None else api
         self._read_boot = boot_id or (lambda: read_boot_id(kernel))
         self._boot: str | None = None

@@ -164,6 +164,8 @@ class TicketBook:
         """Without a reading one launch runs at a time."""
         if self.tickets:
             return "the memory pressure is not known, so one launch runs at a time"
+        if workers is not None:
+            workers = min(workers, settings.max_workers_total)
         return workers, request.memory_bytes or (workers or 1) * settings.worker_bytes
 
     def _fit(

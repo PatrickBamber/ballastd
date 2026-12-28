@@ -1,4 +1,4 @@
-"""``ballast guard -- CMD``: with a daemon, without one, and nested. Every command is a small
+"""``ballast-guard -- CMD``: with a daemon, without one, and nested. Every command is a small
 Python program of these tests."""
 
 from __future__ import annotations
@@ -11,18 +11,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from click.testing import CliRunner, Result
+from click.testing import Result
 
-from ballastd.cli import main
 from ballastd.client import ApiResponse, BallastClient, DaemonUnreachable
 from ballastd.guard import platforms, slots, wrapper
 from ballastd.guard.synthetic import SyntheticGuardHost
-from tests.test_guard_cli import free_port, guard, home, url
+from tests.test_guard_cli import free_port, guard, home, invoke, url
 from tests.test_optimise import MUTATE
 
 __all__ = ["home", "url"]
 
-SECRET = "hunter2-not-a-real-secret"
+CANARY = "hunter2-not-a-real-secret"
 REPORT = (
     "import json, os, sys, time; time.sleep(0.3); "
     "json.dump({k: v for k, v in os.environ.items() if k.startswith(('BALLAST_GUARD', 'CARGO_'))},"
@@ -31,7 +30,7 @@ REPORT = (
 
 
 def command(out: Path, code: int = 0) -> list[str]:
-    return ["--", sys.executable, "-c", REPORT, str(out), str(code), f"--password={SECRET}"]
+    return ["--", sys.executable, "-c", REPORT, str(out), str(code), f"--password={CANARY}"]
 
 
 def tickets(url: str) -> list[dict[str, Any]]:
@@ -40,7 +39,7 @@ def tickets(url: str) -> list[dict[str, Any]]:
 
 
 def said(result: Result) -> str:
-    assert SECRET not in result.output
+    assert CANARY not in result.output
     return result.stderr
 
 
@@ -60,10 +59,7 @@ def alone(home: Path, monkeypatch: pytest.MonkeyPatch) -> str:
 
 def test_a_command_runs_under_a_ticket(url: str, tmp_path: Path) -> None:
     out = tmp_path / "env.json"
-    result = CliRunner().invoke(
-        main,
-        ["guard", "--url", url, "--token", MUTATE, "--workers", "2", *command(out, 7)],
-    )
+    result = invoke("--url", url, "--token", MUTATE, "--workers", "2", *command(out, 7))
     assert result.exit_code == 7, result.output
     env = json.loads(out.read_text())
     assert env["BALLAST_GUARD_TICKET"].startswith("grd-")
@@ -74,9 +70,7 @@ def test_a_command_runs_under_a_ticket(url: str, tmp_path: Path) -> None:
 
 def test_a_command_that_cannot_start(url: str) -> None:
     missing = "/srv/no-such-place/tool"
-    result = CliRunner().invoke(
-        main, ["guard", "--url", url, "--token", MUTATE, "--", missing, SECRET]
-    )
+    result = invoke("--url", url, "--token", MUTATE, "--", missing, CANARY)
     assert result.exit_code == 127
     assert "cannot run tool" in said(result)
     assert "no-such-place" not in result.output
@@ -92,9 +86,7 @@ def test_it_gives_up_waiting(
     for waiter in ("a" * 32, "b" * 32):
         assert client.call("POST", "/guard/tickets", {"waiter": waiter})["admitted"]
     out = tmp_path / "env.json"
-    result = CliRunner().invoke(
-        main, ["guard", "--url", url, "--token", MUTATE, "--wait", wait, *command(out)]
-    )
+    result = invoke("--url", url, "--token", MUTATE, "--wait", wait, *command(out))
     assert result.exit_code == 4
     assert "not started" in said(result)
     assert not out.exists()
@@ -107,7 +99,7 @@ def test_a_nested_guard_takes_no_ticket(
     monkeypatch.setenv("BALLAST_GUARD_WORKERS", "3")
     out = tmp_path / "env.json"
     nowhere = f"http://127.0.0.1:{free_port()}"
-    result = CliRunner().invoke(main, ["guard", "--url", nowhere, *command(out, 2)])
+    result = invoke("--url", nowhere, *command(out, 2))
     assert result.exit_code == 2
     assert json.loads(out.read_text())["BALLAST_GUARD_WORKERS"] == "3"
     assert said(result) == ""
@@ -116,24 +108,19 @@ def test_a_nested_guard_takes_no_ticket(
 def test_a_daemon_that_is_required(home: Path, tmp_path: Path) -> None:
     out = tmp_path / "env.json"
     nowhere = f"http://127.0.0.1:{free_port()}"
-    result = CliRunner().invoke(
-        main, ["guard", "--url", nowhere, "--require-daemon", *command(out)]
-    )
+    result = invoke("--url", nowhere, "--require-daemon", *command(out))
     assert result.exit_code == 3
     assert not out.exists()
 
 
 def test_a_refused_token_that_needs_the_daemon(url: str, tmp_path: Path) -> None:
-    result = CliRunner().invoke(
-        main,
-        ["guard", "--url", url, "--token", "x" * 24, "--require-daemon", *command(tmp_path / "e")],
-    )
+    result = invoke("--url", url, "--token", "x" * 24, "--require-daemon", *command(tmp_path / "e"))
     assert result.exit_code == 5
 
 
 def test_without_a_daemon_it_works_alone(alone: str, tmp_path: Path) -> None:
     out = tmp_path / "env.json"
-    result = CliRunner().invoke(main, ["guard", "--url", alone, *command(out, 3)])
+    result = invoke("--url", alone, *command(out, 3))
     assert result.exit_code == 3, result.output
     env = json.loads(out.read_text())
     assert env["BALLAST_GUARD_TICKET"] == "standalone"
@@ -143,22 +130,20 @@ def test_without_a_daemon_it_works_alone(alone: str, tmp_path: Path) -> None:
 def test_alone_one_slot_is_one_command(alone: str, tmp_path: Path) -> None:
     held = slots.acquire(1)
     assert held is not None
-    args = ["guard", "--url", alone, "--wait", "0.2", *command(tmp_path / "env.json")]
+    args = ["--url", alone, "--wait", "0.2", *command(tmp_path / "env.json")]
     try:
-        result = CliRunner().invoke(main, args)
+        result = invoke(*args)
     finally:
         held.close()
     assert result.exit_code == 4
-    assert "1 guarded commands run already" in said(result)
-    assert CliRunner().invoke(main, args).exit_code == 0
+    assert "1 guarded launches are running" in said(result)
+    assert invoke(*args).exit_code == 0
 
 
 def test_alone_it_refuses_what_can_never_fit(alone: str, tmp_path: Path) -> None:
-    result = CliRunner().invoke(
-        main, ["guard", "--url", alone, "--memory", "1TiB", *command(tmp_path / "env.json")]
-    )
+    result = invoke("--url", alone, "--memory", "1TiB", *command(tmp_path / "env.json"))
     assert result.exit_code == 4
-    assert "more memory" in said(result)
+    assert "more than" in said(result)
 
 
 def test_another_process_cannot_take_a_held_slot(

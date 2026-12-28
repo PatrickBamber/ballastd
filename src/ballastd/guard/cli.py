@@ -1,10 +1,11 @@
-"""``ballast guard``: run a command under the memory guard, and look at or change the guard."""
+"""``ballast-guard``: run a command under the memory guard, and look at or change the guard."""
 
 from __future__ import annotations
 
 import json
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Final
 
 import click
@@ -16,14 +17,14 @@ from ballastd.guard import wrapper
 from ballastd.guard.settings import SETTINGS, GuardSettingsChange
 from ballastd.strict import parse_byte_quantity
 
-__all__ = ["guard"]
+__all__ = ["guard", "main"]
 
 _COMMAND: Final = "ballastd.guard.command"
 _TIMEOUT_S: Final = 30.0
 _GIB: Final = 2**30
 _MIB: Final = 2**20
 _SWITCH: Final = {"on": True, "true": True, "off": False, "false": False}
-_HINT: Final = "to run a command, put -- before it: ballast guard -- COMMAND ..."
+_HINT: Final = "to run a command, put -- before it: ballast-guard -- COMMAND ..."
 
 
 def _connection(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -42,7 +43,7 @@ def _client(role: Role, url: str | None, uds: str | None, token: str | None) -> 
         url=url,
         uds=uds,
         token=token,
-        warn=lambda message: click.echo(f"ballast guard: warning: {message}", err=True),
+        warn=lambda message: click.echo(f"ballast-guard: warning: {message}", err=True),
     )
     try:
         return BallastClient(
@@ -118,7 +119,7 @@ def guard(
     uds: str | None,
     token: str | None,
 ) -> None:
-    """Run heavy work when there is memory for it: ballast guard -- pytest -n auto
+    """Run heavy work when there is memory for it: ballast-guard -- pytest -n auto
 
     It waits for its turn, lowers the number of workers if needed, and lets the daemon
     watch the processes. Exits with the command's status; 4 if it was not started.
@@ -319,7 +320,7 @@ def _change(
         problems = [
             f"{'.'.join(map(str, e['loc'][:1]))} "
             + (
-                "is no setting; `ballast guard show` lists them"
+                "is no setting; `ballast-guard show` lists them"
                 if e["type"] == "extra_forbidden"
                 else e["msg"].removeprefix("Value error, ")
             )
@@ -345,7 +346,7 @@ def show(url: str | None, uds: str | None, token: str | None, as_json: bool) -> 
 def set_(
     changes: tuple[str, ...], url: str | None, uds: str | None, token: str | None, as_json: bool
 ) -> None:
-    """Change settings: ballast guard set max_guarded=3 worker_bytes=512MiB renice=on"""
+    """Change settings: ballast-guard set max_guarded=3 worker_bytes=512MiB renice=on"""
     values = {}
     for change in changes:
         name, _, text = change.partition("=")
@@ -371,3 +372,53 @@ def reset(
 
         _fail(EXIT_INVALID, "invalid_arguments", "name settings, or use --all", as_json=as_json)
     _change(dict.fromkeys(SETTINGS if everything else names), url, uds, token, as_json)
+
+
+@guard.command("watch")
+@click.option(
+    "--state-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Where the journal and the log are kept (default: beside the slot files).",
+)
+@click.option(
+    "--set",
+    "changes",
+    multiple=True,
+    metavar="NAME=VALUE",
+    help="A setting for this run only; may be given more than once.",
+)
+@click.option("--once", is_flag=True, help="Look once, show what was seen, and end.")
+@_read_command
+def watch(
+    state_dir: Path | None,
+    changes: tuple[str, ...],
+    once: bool,
+    url: str | None,
+    uds: str | None,
+    token: str | None,
+    as_json: bool,
+) -> None:
+    """Guard this computer in the foreground, where no daemon does it.
+
+    It opens no port. Whatever it paused resumes when it ends.
+    """
+    from ballastd.guard import watch as watcher
+
+    values: dict[str, object] = {}
+    for change in changes:
+        name, equals, text = change.partition("=")
+        if not equals or name not in SETTINGS:
+            raise click.BadParameter("has to be NAME=VALUE of a setting", param_hint="--set")
+        values[name] = _value(name, text)
+    client = _client("read", url, uds, token)
+
+    def show_status(found: dict[str, Any]) -> None:
+        click.echo(json.dumps(found, sort_keys=True) if as_json else _human_status(found))
+
+    raise SystemExit(watcher.run(client, state_dir, values, once, show_status))
+
+
+def main() -> None:
+    """The entry point of ``ballast-guard``."""
+    guard(prog_name="ballast-guard")

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import calendar
 import ctypes
-import logging
 import os
 import signal
 import subprocess
@@ -16,23 +15,26 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from ballastd import hostos, win32
+from ballastd import hostos
 from ballastd.errors import ProbeError
 from ballastd.guard import control, host, platforms, processes
 from ballastd.guard.model import ControlError, ProcessGone, ProcessKey, ProcessRow
-from ballastd.probes import windows_memory
-from ballastd.win32 import (
+from ballastd.guard.windows import (
     BELOW_NORMAL_PRIORITY_CLASS,
     IDLE_PRIORITY_CLASS,
-    Kernel32,
-    PhysicalMemory,
+    GuardKernel32,
+    GuardMemory,
     ProcessDetail,
+    SystemThreadInformation,
+    _SystemProcessRecord,
 )
+from ballastd.win32 import PhysicalMemory
+from tests.fake_mac import PAGE, Disk, FakeMac
+from tests.windows_fakes import FakeWindows
 
 GIB = 1024**3
 MIB = 1024**2
@@ -78,137 +80,112 @@ def test_linux_host_without_psi_says_so_and_without_meminfo_fails(tmp_path: Path
     assert reading.psi_some is None
     assert reading.psi_full is None
     assert "pressure stall" in reading.problems[0]
+    put(tmp_path, "pressure/memory", "nonsense\n")
+    broken = host.LinuxHost(tmp_path).read_host()
+    assert broken.psi_some is None
+    assert "pressure stall" in broken.problems[0]
     (tmp_path / "meminfo").unlink()
     with pytest.raises(ProbeError):
         host.LinuxHost(tmp_path).read_host()
 
 
-VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
-Pages free:                               65536.
-Pages inactive:                           65536.
-Pages speculative:                            0.
-Pages purgeable:                              0.
-Pages occupied by compressor:            262144.
-"""
-COUNTERS = {
-    "vm.compressor_segment_pages_compressed": "300",
-    "vm.compressor_segment_pages_compressed_limit": "1000",
-    "vm.compressor_bytes_used": str(2 * GIB),
-    "vm.compressor_segment_limit": "16384",
-    "vm.compressor_segment_alloc_size": str(256 * 1024),
-    "vm.swapfileprefix": "/private/var/vm/swapfile",
-}
+def mac_figures() -> FakeMac:
+    mac = FakeMac()
+    mac.sysctl |= {
+        "hw.memsize": str(16 * GIB),
+        "kern.memorystatus_level": "40",
+        "kern.memorystatus_vm_pressure_level": "2",
+        "vm.compressor.segment.total": "500",
+        "vm.compressor.segment.limit": "1000",
+        "vm.compressor.swapper.swapfile_cnt": "1",
+        "vm.compressor.swapper.swapouts_total": "0",
+        "vm.swapusage": f"{4 * GIB}/{GIB}",
+    }
+    mac.disks = {"/System/Volumes/VM": Disk(500 * GIB, 9 * GIB)}
+    return mac
 
 
-class MacTools:
-    def __init__(self, **broken: bool) -> None:
-        self.counters = dict(COUNTERS)
-        self.broken = broken
-        self.calls: list[list[str]] = []
-
-    def __call__(self, argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
-        self.calls.append(argv)
-        if argv[0].endswith("vm_stat"):
-            return done(argv, VM_STAT)
-        names = argv[1:]
-        if names[0] != "-n":
-            lines = [f"{n}: {self.counters[n]}" for n in names if n in self.counters]
-            return done(argv, "\n".join(lines), 1 if len(lines) < len(names) else 0)
-        answers = {
-            "hw.memsize": str(16 * GIB),
-            "vm.pagesize": "16384",
-            "vm.swapusage": "total = 4096.00M  used = 1024.00M  free = 3072.00M",
-        }
-        text = answers.get(names[1], "2\n40")
-        key = {"vm.swapusage": "swap", "kern.memorystatus_vm_pressure_level": "level"}
-        if self.broken.get(key.get(names[1], "")):
-            return done(argv, "", 1)
-        return done(argv, text)
+def mac_host(mac: FakeMac) -> host.MacosHost:
+    return host.MacosHost(mac, sysctl=mac, disk=mac.disk, listdir=mac.listdir, clock=lambda: 5)
 
 
-def mac_host(tools: MacTools, asked: list[str] | None = None) -> host.MacosHost:
-    def disk(path: str) -> Any:
-        if asked is not None:
-            asked.append(path)
-        return SimpleNamespace(free=9 * GIB)
-
-    return host.MacosHost(tools, disk_usage=disk)
-
-
-def test_macos_host_takes_the_higher_compressor_share() -> None:
-    tools, asked = MacTools(), list[str]()
-    reading = mac_host(tools, asked).read_host()
-    assert (reading.total, reading.available) == (16 * GIB, 2 * GIB)
+def test_macos_host_reads_the_figures_of_the_kernel() -> None:
+    mac = mac_figures()
+    reading = mac_host(mac).read_host()
+    assert (reading.at_ns, reading.total) == (5, 16 * GIB)
+    assert reading.available == 16 * GIB * 40 // 100
     assert (reading.swap_used, reading.kernel_level) == (GIB, "warning")
     assert reading.compressor_percent == 50.0
     assert reading.swap_disk_free == 9 * GIB
-    assert asked == ["/private/var/vm"]
     assert reading.problems == ()
-
-
-def test_macos_host_spawns_few_tools_per_reading() -> None:
-    tools = MacTools()
-    sampler = mac_host(tools)
-    sampler.read_host()
-    tools.calls.clear()
-    sampler.read_host()
-    assert len(tools.calls) == 4
+    assert [argv[0] for argv in mac.calls] == ["/usr/bin/vm_stat"]
 
 
 def test_macos_host_falls_back_to_the_share_of_ram() -> None:
-    tools = MacTools()
-    tools.counters = {"vm.swapfileprefix": "/private/var/vm/swapfile"}
-    reading = mac_host(tools).read_host()
-    assert reading.compressor_percent == 25.0
+    mac = mac_figures()
+    del mac.sysctl["vm.compressor.segment.total"]
+    del mac.sysctl["vm.compressor.segment.limit"]
+    reading = mac_host(mac).read_host()
+    assert reading.compressor_percent == 100 * 90000 * PAGE / (16 * GIB)
     assert "share of RAM" in reading.problems[0]
 
 
 def test_one_failing_macos_figure_keeps_the_others() -> None:
-    def no_disk(_: str) -> Any:
-        raise OSError("gone")
-
-    reading = host.MacosHost(MacTools(swap=True, level=True), disk_usage=no_disk).read_host()
+    mac = mac_figures()
+    mac.unreadable = {"vm.swapusage", "kern.memorystatus_vm_pressure_level"}
+    mac.disks = {}
+    reading = mac_host(mac).read_host()
     assert reading.swap_used is None
     assert reading.kernel_level is None
     assert reading.swap_disk_free is None
     assert reading.compressor_percent == 50.0
-    assert reading.available == 2 * GIB
+    assert reading.available > 0
     assert len(reading.problems) == 3
 
 
-class MemoryApi(Kernel32):
-    def __init__(self, memory: PhysicalMemory | OSError) -> None:
+def test_macos_host_without_available_memory_fails() -> None:
+    mac = mac_figures()
+    mac.unreadable = {"kern.memorystatus_level"}
+    with pytest.raises(ProbeError):
+        mac_host(mac).read_host()
+
+
+class MemoryApi(GuardKernel32):
+    def __init__(self, memory: GuardMemory | OSError) -> None:
         super().__init__()
         self.memory = memory
 
-    def physical_memory(self) -> PhysicalMemory:
+    def guard_memory(self) -> GuardMemory:
         if isinstance(self.memory, OSError):
             raise self.memory
         return self.memory
 
 
-def test_windows_host(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    exact = PhysicalMemory(32 * GIB, 8 * GIB, 40 * GIB, 10 * GIB)
-    reading = host.WindowsHost(MemoryApi(exact), clock=lambda: 3).read_host()
+def test_windows_host() -> None:
+    physical = PhysicalMemory(32 * GIB, 8 * GIB, 40 * GIB, 10 * GIB)
+    reading = host.WindowsHost(MemoryApi(GuardMemory(physical, False)), clock=lambda: 3).read_host()
     assert (reading.commit_limit, reading.commit_available) == (40 * GIB, 10 * GIB)
     assert not reading.commit_of_process
     assert reading.problems == ()
     assert reading.swap_used is None
 
-    limited = PhysicalMemory(32 * GIB, 8 * GIB, 40 * GIB, 10 * GIB, commit_of_process=True)
-    reading = host.WindowsHost(MemoryApi(limited)).read_host()
+    reading = host.WindowsHost(MemoryApi(GuardMemory(physical, True))).read_host()
     assert reading.commit_of_process
     assert "job limit" in reading.problems[0]
 
-    monkeypatch.setattr(windows_memory, "_warned", [])
-    with caplog.at_level(logging.WARNING, "ballastd"):
-        probe = windows_memory.WindowsMemoryProbe(MemoryApi(limited))
-        probe.read_meminfo()
-        probe.read_meminfo()
-    assert len(caplog.records) == 1
-
     with pytest.raises(ProbeError):
         host.WindowsHost(MemoryApi(OSError("no"))).read_host()
+
+
+@pytest.mark.parametrize("performance", [True, False])
+def test_windows_memory_says_whose_commit_figures_it_has(performance: bool) -> None:
+    fake = FakeWindows()
+    if not performance:
+        fake.performance = "missing"
+    api = GuardKernel32(lambda _: fake.library(), lambda: fake.error)
+    found = api.guard_memory()
+    assert found.commit_of_process is not performance
+    assert found.physical.total == 64 * GIB
 
 
 def linux_process(
@@ -348,6 +325,29 @@ def test_linux_control_refuses_without_touching(tmp_path: Path, call: str) -> No
     assert calls.nice == {}
 
 
+class ReusedCalls(FakeLinuxCalls):
+    """The PID goes to a later process once the pidfd is open."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__()
+        self.root = root
+
+    def pidfd_open(self, pid: int) -> int:
+        handle = super().pidfd_open(pid)
+        linux_process(self.root, pid, started=501)
+        return handle
+
+
+def test_linux_pid_reuse_behind_the_pidfd_sends_nothing(tmp_path: Path) -> None:
+    linux_process(tmp_path, 10)
+    calls = ReusedCalls(tmp_path)
+    guard = control.LinuxControl(tmp_path, calls=calls)
+    with pytest.raises(ProcessGone):
+        guard.terminate(ProcessKey(10, 500))
+    assert calls.sent == []
+    assert calls.open == []
+
+
 def test_linux_lower_and_restore_thread_by_thread(tmp_path: Path) -> None:
     linux_process(tmp_path, 10, threads=(15, 16))
     calls = FakeLinuxCalls()
@@ -404,8 +404,6 @@ class FakePs:
         ]
 
     def __call__(self, argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
-        if argv[0].endswith("sysctl"):
-            return done(argv, BOOT.upper())
         if "-p" in argv:
             pid = int(argv[argv.index("-p") + 1])
             for row in self.rows:
@@ -430,7 +428,9 @@ def mac_identity(ps: FakePs) -> processes.MacosIdentity:
 
 def test_macos_table() -> None:
     ps = FakePs()
-    table = processes.MacosProcessTable(ps, identity=mac_identity(ps))
+    mac = FakeMac()
+    mac.sysctl["kern.bootsessionuuid"] = BOOT.upper()
+    table = processes.MacosProcessTable(ps, identity=mac_identity(ps), sysctl=mac)
     rows = {row.key.pid: row for row in table.read()}
     assert set(rows) == {100, 101, 102}
     app = rows[100]
@@ -601,7 +601,7 @@ def test_windows_table_spends_a_bounded_time_on_new_processes() -> None:
 
 
 def test_windows_process_list_parser() -> None:
-    record, thread = win32._SystemProcessRecord, win32.SystemThreadInformation
+    record, thread = _SystemProcessRecord, SystemThreadInformation
     name = "My Tool.exe".encode("utf-16-le")
     second = ctypes.sizeof(record) + 2 * ctypes.sizeof(thread)
     buffer = ctypes.create_string_buffer(second + ctypes.sizeof(record) + 64)
@@ -617,7 +617,7 @@ def test_windows_process_list_parser() -> None:
     other.CreateTime, other.WorkingSetPrivateSize = 77, 4096
     other.ImageName.Length = other.ImageName.MaximumLength = len(name)
     other.ImageName.Buffer = ctypes.addressof(buffer) + text
-    found = list(Kernel32._process_details(buffer))
+    found = list(GuardKernel32._process_details(buffer))
     assert (found[0].name, found[0].suspended) == ("", True)
     assert found[1] == ProcessDetail(40, 8, 77, "My Tool.exe", 4096, False)
 
@@ -667,7 +667,7 @@ def test_platforms() -> None:
     assert found.sampler.read_host().total > 0
 
 
-class OnlyThese(Kernel32):
+class OnlyThese(GuardKernel32):
     """The real calls, with a process list cut to some PIDs, which keeps the test quick."""
 
     def __init__(self, *pids: int) -> None:
@@ -808,3 +808,23 @@ def test_closing_the_control_resumes(child: Child) -> None:
     assert child.stands_still()
     guard.close()
     assert child.grows()
+
+
+@pytest.mark.linux
+@pytest.mark.skipif(sys.platform != "linux", reason="needs pidfd and /proc")
+def test_real_linux_lower_and_restore(child: Child) -> None:
+    guard = control.LinuxControl()
+    calls = control.LinuxCalls()
+    began = processes.started(child.pid)
+    assert began is not None
+    key = ProcessKey(child.pid, began)
+    policy, niceness = calls.get_scheduler(child.pid), calls.get_nice(child.pid)
+    previous = guard.lower(key, nice=False)
+    assert calls.get_scheduler(child.pid) == (3 if policy == 0 else policy)
+    assert calls.get_nice(child.pid) == niceness
+    assert child.grows()
+    guard.restore(key, previous)
+    assert calls.get_scheduler(child.pid) == policy
+    with pytest.raises(ProcessGone):
+        guard.lower(ProcessKey(child.pid, began + 1), nice=True)
+    assert calls.get_nice(child.pid) == niceness

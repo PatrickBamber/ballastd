@@ -8,6 +8,7 @@ from ballastd.guard.caps import plan
 from ballastd.guard.model import TreeKind
 
 CPUS = 16
+_LOGIN = "user:token"
 
 
 def capped(command: str, workers: int = 3, **env: str) -> tuple[str, dict[str, str]]:
@@ -149,9 +150,9 @@ def test_an_assignment_in_the_command_is_lowered_where_it_stands() -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        "npx --registry https://user:token@host.example jest -w 8",
-        "uv run --default-index https://user:token@host.example pytest -n 8",
-        "npx --unknown https://user:token@host.example jest",
+        f"npx --registry https://{_LOGIN}@host.example jest -w 8",
+        f"uv run --default-index https://{_LOGIN}@host.example pytest -n 8",
+        f"npx --unknown https://{_LOGIN}@host.example jest",
         "uv run --unknown user:token pytest",
     ],
 )
@@ -159,3 +160,33 @@ def test_no_part_of_an_argument_becomes_the_program(command: str) -> None:
     found = plan(command.split(), {}, cpus=CPUS)
     assert found.program in (None, "jest", "pytest")
     assert "token" not in str(found.program)
+
+
+@pytest.mark.parametrize(
+    ("command", "out"),
+    [
+        ("pnpm exec jest -w 8", "pnpm exec jest -w 3"),
+        ("yarn vitest run", "yarn vitest --maxWorkers=3 run"),
+        ("pnpm run build -- -j8", "pnpm run build -- -j8"),
+        ("yarn exec make -j8", "yarn exec make -j3"),
+    ],
+)
+def test_the_node_package_managers(command: str, out: str) -> None:
+    assert capped(command)[0] == out
+
+
+@pytest.mark.parametrize("argv", [["pytest", "-n", "auto"], ["pytest", "-n", "logical"]])
+def test_a_number_of_the_user_behind_auto_is_never_raised(argv: list[str]) -> None:
+    found = plan(argv, {"PYTEST_XDIST_AUTO_NUM_WORKERS": "2"}, cpus=CPUS)
+    assert found.workers == 2
+    out, env = found.apply(3)
+    assert out == argv
+    assert env["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "2"
+    out, env = found.apply(1)
+    assert out == ["pytest", "-n", "1"]
+    assert env["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "1"
+
+
+def test_arguments_are_never_split() -> None:
+    argv = ["bash", "-c", "pytest -n 8 'a b'"]
+    assert plan(argv, {}, cpus=CPUS).apply(2)[0] == argv

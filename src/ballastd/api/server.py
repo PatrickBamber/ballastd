@@ -136,6 +136,13 @@ from ballastd.errors import (
     UnknownReservation,
     UnknownWorkload,
 )
+from ballastd.guard import platforms
+from ballastd.guard.engine import InvalidTicketTarget, UnknownTicket
+from ballastd.guard.model import GuardHost
+from ballastd.guard.routes import GuardUnavailable, register_guard
+from ballastd.guard.service import GuardService
+from ballastd.guard.settings import ConflictingSettings
+from ballastd.guard.synthetic import SyntheticGuardHost
 from ballastd.hostos import local_boot_id
 from ballastd.links import Links
 from ballastd.mcp.server import (
@@ -163,6 +170,7 @@ from ballastd.orchestrator import (
     WorkloadBusy,
 )
 from ballastd.ownership import OwnershipChange
+from ballastd.probes.cgroup_v2 import CgroupV2Probe
 from ballastd.winloop import loop_factory
 
 __all__ = [
@@ -195,6 +203,10 @@ _STATUS: tuple[tuple[type[BallastError], int], ...] = (
     (UnknownReservation, 404),
     (UnknownPlan, 404),
     (UnknownPool, 404),
+    (UnknownTicket, 404),
+    (InvalidTicketTarget, 409),
+    (ConflictingSettings, 422),
+    (GuardUnavailable, 503),
     (LeaseOwnerMismatch, 409),
     (ReservationOwnerMismatch, 409),
     (LeaseExpired, 410),
@@ -707,13 +719,75 @@ def _open_links(directory: Path, name: str) -> Links | None:
         return None
 
 
+def _guard_host_of(driver: DriverKind, real: bool) -> Callable[[], GuardHost | None]:
+    """``fake`` and ``demo`` see a made-up host. The real one is for the ``process`` driver
+    with its own components only, so that injected ones never reach real processes."""
+    if driver != "process":
+        return lambda: SyntheticGuardHost().host
+    return platforms.host_for_this_system if real else lambda: None
+
+
+async def _start_guard(
+    runtime: DaemonRuntime, guard_host: Callable[[], GuardHost | None]
+) -> GuardService | None:
+    """A guard that cannot start never keeps the daemon from serving."""
+
+    async def build(host: GuardHost | None) -> GuardService:
+        probe = runtime.components.cgroups if runtime.components else None
+        guard = GuardService(
+            runtime.config.guard,
+            Path(runtime.config.state_dir),
+            host,
+            runtime.orchestrator,
+            runtime.store,
+            scopes=probe.scope_pids if isinstance(probe, CgroupV2Probe) else None,
+            recover=runtime.settings.driver == "process",
+        )
+        guard.start(runtime.optimiser)
+        return guard
+
+    (host,) = await asyncio.gather(asyncio.to_thread(guard_host), return_exceptions=True)
+    if isinstance(host, BaseException):
+        _guard_failed("cannot watch processes here", host)
+        host = None
+    (guard,) = await asyncio.gather(build(host), return_exceptions=True)
+    if isinstance(guard, BaseException):
+        _guard_failed("cannot start", guard)
+        return None
+    return guard
+
+
+def _guard_failed(what: str, exc: BaseException) -> None:
+    logging.getLogger("ballastd").warning("guard: %s (%s)", what, type(exc).__name__)
+
+
+async def _stop_guard(app: FastAPI, runtime: DaemonRuntime) -> None:
+    guard: GuardService | None = app.state.guard
+    app.state.guard = None
+    if guard is None:
+        return
+    closing = guard.close(max(1.0, runtime.time_to_end() / 4))
+    (failed,) = await asyncio.gather(closing, return_exceptions=True)
+    if failed is not None:
+        _guard_failed("closing failed", failed)
+
+
+def _install_guard(app: FastAPI) -> None:
+    app.state.guard = None
+    register_guard(app, _require(Scope.READ), _require(Scope.MUTATE))
+
+
 def create_app(
     settings: ServerSettings,
     *,
     components_factory: Callable[[DaemonConfig, DriverKind], Components] = build_components,
+    guard_host: Callable[[], GuardHost | None] | None = None,
 ) -> FastAPI:
     """Build the app. Bind safety is enforced by :class:`ServerSettings` itself."""
     ensure_bind_allowed(settings.host if settings.tcp else "127.0.0.1", settings.auth)
+    guard_host = guard_host or _guard_host_of(
+        settings.driver, components_factory is build_components
+    )
     runtime = DaemonRuntime(settings, components_factory)
     service = BallastService(runtime)
     name = settings.config.daemon.display_name or platform.node() or "Local"
@@ -727,17 +801,20 @@ def create_app(
         runtime.listener = lambda: links.listening
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(running: FastAPI) -> AsyncIterator[None]:
         await runtime.start()
         try:
+            running.state.guard = await _start_guard(runtime, guard_host)
             if links:
                 await links.start(environments.dispatch)
             try:
                 yield
             finally:
+                await _stop_guard(running, runtime)
                 if links:
                     await links.close(runtime.time_to_end() / 2)
         finally:
+            await _stop_guard(running, runtime)
             await runtime.stop()
 
     app = FastAPI(
@@ -777,6 +854,7 @@ def create_app(
         boot=lambda: engine.boot_id if (engine := runtime.orchestrator_or_none) else None,
         reader=_require(Scope.READ),
     )
+    _install_guard(app)
     app.state.auth = auth
     app.state.links = links
     app.state.runtime = runtime

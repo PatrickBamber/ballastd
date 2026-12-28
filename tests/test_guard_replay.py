@@ -78,31 +78,31 @@ def test_without_the_guard_the_mac_panics_and_nothing_is_done() -> None:
     assert result["panic_at_s"] == 67.5
     assert result["peak_compressor_percent"] == 100
     assert result["lowest_available_mib"] == 14
+    assert result["asked_admissions"] == 0
+    assert result["first_refusal_s"] == 15
     assert all(
         sample["workloads"] == 0 and sample["reservations"] == 0 and sample["actions"] == []
         for sample in result["samples"]
     )
 
 
-def test_every_run_is_a_test_runner_with_its_workers(
-    results: dict[str, dict[str, Any]],
+def test_workers_in_their_own_session_stay_in_the_tree_of_their_run(
+    replay: ModuleType, results: dict[str, dict[str, Any]]
 ) -> None:
+    runs = replay.load()["runs"]
+    assert all(worker["session"] == "own" for run in runs for worker in run["workers"])
+    trees = {tree["name"]: tree for tree in results["defaults"]["trees"]}
+    assert [trees[run]["processes"] >= 1 + 8 for run in RUNS] == [True] * 5
+
+
+def test_every_tree_is_classified(results: dict[str, dict[str, Any]]) -> None:
     for name, result in results.items():
         trees = {tree["name"]: tree for tree in result["trees"]}
         assert [trees[run]["kind"] for run in RUNS] == ["test_runner"] * 5
-        assert [trees[run]["guarded"] for run in RUNS] == [name == "wrapped"] * 5
-        fewest = 5 if name == "wrapped" else 9
-        assert all(trees[run]["processes"] >= fewest for run in RUNS)
-
-
-def test_the_machine_and_the_model_server_are_seen_and_left_alone(
-    results: dict[str, dict[str, Any]],
-) -> None:
-    for result in results.values():
-        kinds = {tree["name"]: tree["kind"] for tree in result["trees"]}
-        assert kinds["limactl"] == "vm"
-        assert kinds["ollama"] == "model_server"
-        assert kinds["node"] == "node"
+        assert [trees[run]["guarded"] for run in RUNS] == [name == "guarded"] * 5
+        assert trees["limactl"]["kind"] == "vm"
+        assert trees["ollama"]["kind"] == "model_server"
+        assert trees["node"]["kind"] == "node"
         assert result["touched_others"] == []
         assert result["paused_at_end"] == result["paused_after_close"] == []
 
@@ -116,7 +116,24 @@ def test_the_defaults_only_lower_and_do_not_prevent_the_panic(
     assert result["first_level_s"] == {"warning": 14, "critical": 48}
     assert result["panic"]
     assert result["panic_at_s"] == 67.5
+    assert outcomes(result) == ["running"] * 5
     assert "THE DEFAULTS DO NOT PREVENT THIS PANIC" in replay.show(result)
+
+
+def test_guarded_runs_wait_for_room_get_fewer_workers_and_all_finish(
+    results: dict[str, dict[str, Any]],
+) -> None:
+    result = results["guarded"]
+    assert first(result, "wait") == 30
+    assert first(result, "start") == 327
+    assert "critical" not in result["first_level_s"]
+    assert not result["panic"]
+    assert {done for _, done, _ in result["decisions"]} == {"wait", "start"}
+    assert outcomes(result) == ["finished"] * 5
+    assert [run["workers"] for run in result["runs"]] == [4] * 5
+    assert [run["started_s"] for run in result["runs"]] == [327, 327, 507, 507, 687]
+    assert result["end_s"] == 867.0
+    assert result["peak_compressor_percent"] == 46.7
 
 
 def test_pausing_acts_before_the_critical_level_and_prevents_the_panic(
@@ -133,53 +150,44 @@ def test_pausing_acts_before_the_critical_level_and_prevents_the_panic(
     assert result["orphaned_worker"] == ["lower", "pause", "resume", "restore"]
 
 
-def test_stopping_ends_all_but_the_oldest_run(results: dict[str, dict[str, Any]]) -> None:
-    result = results["stop"]
-    assert first(result, "pause") == 34
-    assert first(result, "terminate") == 78
-    assert not result["panic"]
-    assert result["peak_compressor_percent"] == 72.8
-    assert outcomes(result) == ["finished", "stopped", "stopped", "stopped", "stopped"]
-    assert "terminate" in result["orphaned_worker"]
-
-
-def test_wrapped_runs_wait_for_room_get_fewer_workers_and_all_finish(
-    results: dict[str, dict[str, Any]],
-) -> None:
-    result = results["wrapped"]
-    assert not result["panic"]
-    assert result["decisions"] == []
-    assert outcomes(result) == ["finished"] * 5
-    assert [run["workers"] for run in result["runs"]] == [4] * 5
-    assert [run["started_s"] for run in result["runs"]] == [327, 327, 507, 507, 687]
-    assert result["end_s"] == 867.0
-    assert result["peak_compressor_percent"] == 46.7
-
-
-def test_wrapped_runs_do_not_start_while_the_model_stays(replay: ModuleType) -> None:
+def test_guarded_runs_never_start_while_the_model_stays(replay: ModuleType) -> None:
     timeline = replay.load()
     timeline["model_unload_s"] = timeline["end_s"] + 1
-    result = replay.scenario("wrapped", timeline, model_stays=True)
+    result = replay.scenario("guarded", timeline, model_stays=True)
     assert outcomes(result) == ["waiting"] * 5
     assert not result["panic"]
-    assert result["decisions"] == []
+    assert {done for _, done, _ in result["decisions"]} == {"wait"}
 
 
-def test_the_outcomes_do_not_depend_on_the_model_being_unloaded(
-    replay: ModuleType, results: dict[str, dict[str, Any]]
+@pytest.mark.parametrize("name", ["defaults", "pause"])
+def test_unmanaged_work_ends_the_same_if_the_model_stays(
+    replay: ModuleType, results: dict[str, dict[str, Any]], name: str
 ) -> None:
     timeline = replay.load()
     timeline["model_unload_s"] = timeline["end_s"] + 1
-    for name in ("defaults", "pause", "stop"):
-        result = replay.scenario(name, timeline, model_stays=True)
-        assert result["panic"] == results[name]["panic"]
-        assert result["peak_compressor_percent"] == results[name]["peak_compressor_percent"]
-        assert outcomes(result) == outcomes(results[name])
+    result = replay.scenario(name, timeline, model_stays=True)
+    assert result["panic"] == results[name]["panic"]
+    assert result["peak_compressor_percent"] == results[name]["peak_compressor_percent"]
+    assert outcomes(result) == outcomes(results[name])
 
 
 def test_two_replays_are_equal(replay: ModuleType, results: dict[str, dict[str, Any]]) -> None:
-    for name in ("pause", "wrapped"):
+    for name in replay.SCENARIOS:
         assert replay.scenario(name, replay.load()) == results[name]
+
+
+def test_the_table_puts_before_and_after_side_by_side(
+    replay: ModuleType, results: dict[str, dict[str, Any]]
+) -> None:
+    before = replay.baseline(replay.load())
+    rows = replay.comparison([before, *(results[name] for name in replay.SCENARIOS)])
+    assert [(row["setup"], row["panic"], row["runs_finished"]) for row in rows] == [
+        ("main", "67.5 s", "0/5"),
+        ("defaults", "67.5 s", "0/5"),
+        ("guarded", "never", "5/5"),
+        ("pause", "never", "5/5"),
+    ]
+    assert [row["first_hold"] for row in rows] == ["none", "none", "wait at 30 s", "pause at 34 s"]
 
 
 def shown(setting: GuardSetting, value: SettingValue) -> str:
@@ -208,3 +216,4 @@ def test_both_pages_are_in_the_index() -> None:
     index = (ROOT / "docs" / "INDEX.md").read_text(encoding="utf-8")
     assert "(how-to/guard-heavy-work.md)" in index
     assert "(reference/guard.md)" in index
+    assert "(decisions/0024-active-workload-guard.md)" in index

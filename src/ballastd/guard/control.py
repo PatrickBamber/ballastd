@@ -21,17 +21,15 @@ from ballastd import hostos
 from ballastd.errors import PlatformUnsupportedError, ProbeError
 from ballastd.guard.model import ControlError, ProcessControl, ProcessGone, ProcessKey
 from ballastd.guard.processes import MacosIdentity, linux_stat, linux_status
-from ballastd.probes.macos_uma import Runner
-from ballastd.win32 import (
+from ballastd.guard.windows import (
     BELOW_NORMAL_PRIORITY_CLASS,
     IDLE_PRIORITY_CLASS,
-    PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SET_INFORMATION,
     PROCESS_SUSPEND_RESUME,
-    PROCESS_TERMINATE,
-    SYNCHRONIZE,
-    Kernel32,
+    GuardKernel32,
 )
+from ballastd.probes.macos_uma import Runner
+from ballastd.win32 import PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, SYNCHRONIZE
 
 __all__ = [
     "LinuxCalls",
@@ -218,6 +216,7 @@ class LinuxControl:
         previous: dict[str, int] = {}
         with _changing(key):
             threads = self._threads(key)
+            self._prove(key)
             changes: list[
                 tuple[str, Callable[[int], int | None], Callable[[int, int], None], Any]
             ] = [
@@ -264,7 +263,9 @@ class LinuxControl:
         self._prove(key)
         calls = self._calls
         with _changing(key):
-            for tid in self._threads(key):
+            threads = self._threads(key)
+            self._prove(key)
+            for tid in threads:
 
                 def old(name: str, tid: int = tid) -> int | None:
                     return previous.get(f"{name}:{tid}", previous.get(name))
@@ -401,7 +402,7 @@ class WindowsControl:
     outlives_daemon = False
 
     def __init__(self, api: _Api | None = None, *, pid: int | None = None) -> None:
-        self._api: _Api = api if api is not None else Kernel32()
+        self._api: _Api = api if api is not None else GuardKernel32()
         self._pid = os.getpid() if pid is None else pid
         self._paused: dict[ProcessKey, int] = {}
 

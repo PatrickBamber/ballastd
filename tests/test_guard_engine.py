@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +12,10 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from ballastd.errors import ProbeError
+from ballastd.flightlog import read_log
 from ballastd.guard import holds
 from ballastd.guard.engine import GuardEngine, InvalidTicketTarget, UnknownTicket
-from ballastd.guard.model import ProcessKey, ProcessRow, Relief
+from ballastd.guard.model import Effect, ProcessKey, ProcessRow, Relief
 from ballastd.guard.settings import GuardSettings
 from ballastd.guard.synthetic import SyntheticGuardHost
 from ballastd.guard.wire import TicketRenewal, TicketRequest
@@ -134,7 +136,7 @@ def test_stop_and_relief_when_critical_lasts(tmp_path: Path) -> None:
     heavy(host, 24)
     new = heavy(host, 22)
     config = GuardSettings.model_validate(
-        {"unmanaged_action": "stop", "declared_action": "stop", "stop_after_s": 6.0}
+        {"unmanaged_action": "stop", "declared_action": "idle", "stop_after_s": 6.0}
     )
     engine = engine_for(host, tmp_path, config)
     relief = run(engine, host, 30)
@@ -426,3 +428,125 @@ def test_records_of_an_earlier_run_are_kept_until_they_can_be_released(
     run(engine, host, 2)
     assert not host.paused()
     assert journal.load()[0] == ()
+
+
+def test_launches_without_a_daemon_are_guarded(tmp_path: Path) -> None:
+    host = pressed()
+    heavy(host)
+    new = heavy(host, 22)
+    config = GuardSettings.model_validate({"unmanaged_action": "observe"})
+    launched = {new[0]: "grd-0123456789abcdef"}
+    fail: list[bool] = []
+
+    def launches() -> dict[ProcessKey, str]:
+        if fail:
+            raise OSError("/srv/someone/slots cannot be read")
+        return launched
+
+    engine = engine_for(host, tmp_path, config, launches=launches)
+    run(engine, host, 4)
+    assert [tree.guarded for tree in engine.status().trees] == [True, False]
+    assert not host.paused()
+    launched[heavy(host, 4)[0]] = "grd-fedcba9876543210"
+    run(engine, host, 4)
+    assert host.paused()
+    fail.append(True)
+    run(engine, host, 4)
+    assert host.paused()
+    (problem,) = engine.status().problems
+    assert "guarded launches" in problem
+    assert "someone" not in problem
+    engine.close()
+    assert not host.paused()
+
+
+def test_an_orphan_of_a_declared_workload_stays_untouchable(tmp_path: Path) -> None:
+    host = pressed()
+    workload = host.spawn("python", memory=GIB)
+    middle = host.spawn("python", parent=workload, memory=GIB)
+    worker = host.spawn("pytest", parent=middle, memory=24 * GIB)
+    engine = engine_for(host, tmp_path, workload_pids=lambda: (workload.pid,))
+    run(engine, host, 12)
+    host.exit(middle)
+    run(engine, host, 12)
+    assert not host.calls
+    assert host.alive(worker)
+    engine.close()
+
+
+def test_every_entry_the_guard_writes_is_read_by_the_flight_recorder(tmp_path: Path) -> None:
+    host = pressed()
+    heavy(host, 24)
+    heavy(host, 22)
+    config = GuardSettings.model_validate(
+        {
+            "unmanaged_action": "stop",
+            "declared_action": "idle",
+            "stop_after_s": 6.0,
+            "clear_s": 4.0,
+            "max_guarded": 1,
+        }
+    )
+    gentle = config.model_copy(update={"unmanaged_action": Effect.PAUSE})
+    engine = engine_for(host, tmp_path, gentle)
+    run(engine, host, 10)
+    host.base = 0
+    run(engine, host, 30)
+    engine.configure(config)
+    host.base = 15 * GIB
+    run(engine, host, 30)
+    host.base = 0
+    run(engine, host, 30)
+    engine.request(TicketRequest(waiter="a" * 16, program="make"))
+    engine.request(TicketRequest(waiter="b" * 16, program="make"))
+    engine.request(TicketRequest(waiter="c" * 16, memory_bytes=60 * GIB))
+    host.fail_table = ProbeError("/proc/1/stat cannot be read")
+    run(engine, host, 20)
+    run(engine, host, 40)
+    engine.close()
+    entries = engine.entries(10_000)
+    assert {entry.kind for entry in entries} == {
+        "start",
+        "stop",
+        "sample",
+        "level",
+        "decision",
+        "ticket",
+        "relief",
+        "problem",
+    }
+    assert {str(entry.event) for entry in entries if entry.event is not None} >= {
+        "deprioritise",
+        "pause",
+        "stop",
+        "resume",
+        "ticket_granted",
+        "ticket_waiting",
+        "ticket_refused",
+    }
+    read = read_log(tmp_path / "telemetry", guard=tmp_path)
+    assert read.unreadable_lines == 0
+    assert not read.failed
+    assert read.records
+
+
+def test_a_step_over_a_thousand_processes_is_quick(tmp_path: Path) -> None:
+    host = SyntheticGuardHost(total=512 * GIB, base=450 * GIB)
+    for _ in range(10):
+        root = host.spawn("pytest", memory=GIB)
+        for _ in range(99):
+            host.spawn("python", argv=("python", "-c", "x"), parent=root, memory=2**20)
+    engine = engine_for(host, tmp_path)
+    spent = []
+    for _ in range(5):
+        host.advance(2)
+        before = time.perf_counter()
+        rows = host.read()
+        table = time.perf_counter() - before
+        before = time.perf_counter()
+        engine.step()
+        spent.append(time.perf_counter() - before - table)
+    assert len(rows) == 1000
+    assert host.paused()
+    assert sorted(spent)[2] < 0.5
+    engine.close()

@@ -1,4 +1,4 @@
-"""The guard over HTTP and MCP, and how the daemon feeds it."""
+"""The guard over HTTP, and how the daemon runs it."""
 
 from __future__ import annotations
 
@@ -6,20 +6,30 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
+from fastapi import FastAPI
+from pydantic import ValidationError
 
+from ballastd.api import server
 from ballastd.api.auth import AuthConfig
 from ballastd.api.runtime import Components, ServerSettings, build_components
 from ballastd.api.server import create_app
 from ballastd.config import DaemonConfig, DriverKind
+from ballastd.errors import ProbeError
+from ballastd.guard.model import GuardHost
 from ballastd.guard.service import GuardService
+from ballastd.guard.settings import GuardSettings
+from ballastd.guard.synthetic import SyntheticGuardHost
+from ballastd.lease import Lease
 from ballastd.link_scope import operation
-from ballastd.orchestrator.psi_guard import ThrashGuard
-from ballastd.probes.protocol import MemoryPressure, PressureStall, RefaultCounters
+from ballastd.orchestrator.engine import Orchestrator
+from ballastd.orchestrator.optimise import OptimisePlan
+from ballastd.reservation import CgroupTarget, PidTarget, Reservation
+from ballastd.store import StateStore
 from tests.asgi import AsgiClient, running
 from tests.test_dashboard_api import parse, workload
 from tests.test_optimise import MUTATE, READ
@@ -39,17 +49,22 @@ ROUTES = (
 )
 
 
+def app_for(
+    tmp_path: Path, host: Callable[[], GuardHost | None] | None = None, **sections: Any
+) -> FastAPI:
+    config = parse(tmp_path, workload("one", 4), **sections)
+    settings = ServerSettings(config=config, driver="fake", auth=AUTH)
+    return create_app(settings, guard_host=host)
+
+
 def daemon(
     tmp_path: Path,
     scenario: Callable[[AsgiClient], Awaitable[None]],
-    factory: Callable[[DaemonConfig, DriverKind], Components] = build_components,
+    host: Callable[[], GuardHost | None] | None = None,
     **sections: Any,
 ) -> None:
-    config = parse(tmp_path, workload("one", 4), **sections)
-
     async def run() -> None:
-        settings = ServerSettings(config=config, driver="fake", auth=AUTH)
-        async with running(create_app(settings, components_factory=factory)) as client:
+        async with running(app_for(tmp_path, host, **sections)) as client:
             await scenario(client)
 
     asyncio.run(run())
@@ -63,22 +78,39 @@ def by_name(reply: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {each["name"]: each for each in reply["settings"]}
 
 
+async def eventually(true: Callable[[], bool]) -> None:
+    async with asyncio.timeout(10):
+        while not true():
+            await asyncio.sleep(0.05)
+
+
 def test_no_route_of_the_guard_crosses_a_link() -> None:
     for method, path in ROUTES:
         assert operation(method, path) is None
 
 
-def test_a_read_token_looks_and_changes_nothing(tmp_path: Path) -> None:
+def test_a_token_is_needed_and_a_read_token_changes_nothing(tmp_path: Path) -> None:
     async def scenario(c: AsgiClient) -> None:
-        for path in ("/guard", "/guard/log", "/settings/guard"):
-            assert (await c.request("GET", path)).status == 401
-            assert (await c.request("GET", path, token=READ)).status == 200
         for method, path in ROUTES:
-            if method == "GET":
-                continue
             body = {"/settings/guard": {}, "/guard/tickets": ask()}.get(path, {})
-            reply = await c.request(method, path, body, token=READ)
-            assert reply.status == 403, path
+            sent = None if method != "POST" else body
+            assert (await c.request(method, path, sent)).status == 401, path
+            wanted = 200 if method == "GET" else 403
+            assert (await c.request(method, path, sent, token=READ)).status == wanted, path
+
+    daemon(tmp_path, scenario)
+
+
+def test_a_foreign_web_page_changes_nothing(tmp_path: Path) -> None:
+    async def scenario(c: AsgiClient) -> None:
+        reply = await c.request(
+            "POST",
+            "/settings/guard",
+            {"max_guarded": 3},
+            token=MUTATE,
+            headers={"origin": "https://example.org"},
+        )
+        assert reply.status == 403
 
     daemon(tmp_path, scenario)
 
@@ -98,14 +130,22 @@ def test_bodies_and_ids_are_checked(tmp_path: Path) -> None:
             reply = await c.request("GET", f"/guard/log?limit={limit}", token=READ)
             assert reply.status == 422
         reply = await c.request(
-            "POST",
-            "/settings/guard",
-            {"critical_available_percent": 80},
-            token=MUTATE,
+            "POST", "/settings/guard", {"critical_available_percent": 80}, token=MUTATE
         )
         assert (reply.status, reply.data["error"]["code"]) == (422, "conflicting_settings")
 
     daemon(tmp_path, scenario)
+
+
+@pytest.mark.parametrize(
+    "section",
+    [{"colour": 1}, {"max_guarded": 0}, {"interval_s": 0.0}, {"declared_action": "stop"}],
+)
+def test_the_configuration_refuses_what_it_does_not_know(
+    tmp_path: Path, section: dict[str, Any]
+) -> None:
+    with pytest.raises(ValidationError):
+        parse(tmp_path, workload("one", 4), guard=section)
 
 
 def test_a_ticket_from_start_to_end(tmp_path: Path) -> None:
@@ -126,6 +166,8 @@ def test_a_ticket_from_start_to_end(tmp_path: Path) -> None:
         assert (gone.status, gone.data["error"]["code"]) == (404, "unknown_ticket")
         entries = (await c.request("GET", "/guard/log", token=READ)).data["entries"]
         assert "ticket_granted" in {each["event"] for each in entries}
+        for path in ("/guard", "/guard/log"):
+            assert "argv" not in json.dumps((await c.request("GET", path, token=READ)).data)
 
     daemon(tmp_path, scenario)
 
@@ -147,18 +189,21 @@ def test_what_the_ledger_owes_is_not_free_for_a_launch(tmp_path: Path) -> None:
     daemon(tmp_path, scenario)
 
 
-def test_changes_stay_and_are_audited(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_changes_stay_and_are_logged_by_name(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     async def change(c: AsgiClient) -> None:
         body = {"max_guarded": 3, "protected_names": ["ollama", "vllm"]}
-        with caplog.at_level(logging.INFO, logger="ballastd.audit"):
+        with caplog.at_level(logging.INFO, logger="ballastd"):
             done = await c.request("POST", "/settings/guard", body, token=MUTATE)
         assert by_name(done.data)["max_guarded"]["value"] == 3
-        assert "event=settings.guard" in caplog.text
-        assert "protected_names=ollama,vllm" in caplog.text
+        assert "guard: settings changed: max_guarded, protected_names" in caplog.text
+        assert "ollama" not in caplog.text
 
     async def later(c: AsgiClient) -> None:
         found = by_name((await c.request("GET", "/settings/guard", token=READ)).data)
         assert found["max_guarded"]["source"] == "saved"
+        assert found["max_guarded"]["value"] == 3
         assert found["max_guarded"]["fallback"] == 2
         assert found["max_workers"]["source"] == "config"
         reset = await c.request("POST", "/settings/guard", {"max_guarded": None}, token=MUTATE)
@@ -168,89 +213,155 @@ def test_changes_stay_and_are_audited(tmp_path: Path, caplog: pytest.LogCaptureF
     daemon(tmp_path, later, guard={"max_workers": 5})
 
 
-def test_agents_use_the_same_guard(tmp_path: Path) -> None:
-    async def call(c: AsgiClient, name: str, arguments: dict[str, Any], token: str) -> Any:
-        body = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
-        }
-        return await c.request("POST", "/mcp", body, token=token)
+def test_a_damaged_file_is_left_out_as_a_whole(tmp_path: Path) -> None:
+    (tmp_path / "state").mkdir(mode=0o700)
+    (tmp_path / "state" / "guard.json").write_text('{"max_guarded": 3, "colour": 1}')
 
     async def scenario(c: AsgiClient) -> None:
-        status = await call(c, "get_guard_status", {}, READ)
-        assert status.data["result"]["structuredContent"]["supported"] is True
-        refused = await call(c, "set_guard_settings", {"max_guarded": 3}, READ)
-        assert refused.status == 403
-        done = await call(c, "set_guard_settings", {"max_guarded": 3}, MUTATE)
-        found = await call(c, "get_guard_settings", {}, READ)
-        for reply in (done, found):
-            assert by_name(reply.data["result"]["structuredContent"])["max_guarded"]["value"] == 3
-        bad = await call(c, "set_guard_settings", {"colour": 1}, MUTATE)
-        assert bad.data["result"]["isError"] is True
+        found = (await c.request("GET", "/settings/guard", token=READ)).data
+        assert found["problem"]
+        assert by_name(found)["max_guarded"]["value"] == 2
 
     daemon(tmp_path, scenario)
 
 
-class _Probe:
-    def read_memory_pressure(self) -> MemoryPressure:
-        line = PressureStall(avg10=0.0, avg60=0.0, avg300=0.0, total_us=0)
-        return MemoryPressure(some=line, full=line)
-
-    def read_refaults(self) -> RefaultCounters:
-        return RefaultCounters(workingset_refault_file=0, workingset_refault_anon=0, pgmajfault=0)
-
-
-def test_the_thrash_guard_takes_its_stall_limits_from_the_settings(tmp_path: Path) -> None:
-    thrash = ThrashGuard(_Probe(), _Probe())
-
-    def factory(config: DaemonConfig, driver: DriverKind) -> Components:
-        return replace(build_components(config, driver), guard=thrash)
-
-    def limits() -> tuple[float | None, ...]:
-        t = thrash.thresholds
-        return t.some_avg10, t.some_avg60, t.full_avg10, t.full_avg60, t.refault_file_per_s
+def test_closing_resumes_everything_held(tmp_path: Path) -> None:
+    host = SyntheticGuardHost()
+    heavy = [host.spawn("pytest", memory=31 * GIB) for _ in range(2)]
 
     async def scenario(c: AsgiClient) -> None:
-        assert limits() == (25.0, 15.0, 10.0, 5.0, 50_000.0)
-        await c.request("POST", "/settings/guard", {"start_psi_percent": 50}, token=MUTATE)
-        assert limits() == (50.0, 30.0, 20.0, 10.0, 50_000.0)
+        await eventually(lambda: bool(host.paused()))
 
-    daemon(tmp_path, scenario, factory)
-
-
-@pytest.mark.parametrize(
-    ("relief", "stopped_idle", "asked"),
-    [("idle", False, ["idle"]), ("stop", False, ["idle", "least"]), ("stop", True, ["idle"])],
-)
-def test_relief_goes_to_idle_work_first(relief: str, stopped_idle: bool, asked: list[str]) -> None:
-    seen: list[str] = []
-
-    class Relieves:
-        def __init__(self, name: str, done: bool) -> None:
-            self.name, self.done = name, done
-
-        async def relieve(self) -> bool:
-            seen.append(self.name)
-            return self.done
-
-    asyncio.run(
-        GuardService._relieve(
-            object.__new__(GuardService),
-            relief,  # type: ignore[arg-type]
-            Relieves("idle", stopped_idle),
-            Relieves("least", True),
-        )
+    daemon(
+        tmp_path,
+        scenario,
+        lambda: host.host,
+        guard={"unmanaged_action": "pause", "interval_s": 0.2, "action_gap_s": 0.0},
     )
-    assert seen == asked
+    assert host.paused() == frozenset()
+    assert all(host.alive(each) and not host.niceness(each) for each in heavy)
+    assert host.closed
 
 
-def test_nothing_of_a_command_is_answered(tmp_path: Path) -> None:
+class _Store:
+    def __init__(self, leases: list[Lease], reservations: list[Reservation]) -> None:
+        self.list_leases = lambda: tuple(leases)
+        self.list_reservations = lambda: tuple(reservations)
+
+
+def test_workloads_and_reservation_targets_are_never_touched(tmp_path: Path) -> None:
+    lease = SimpleNamespace(process=SimpleNamespace(pid=11, cgroup_path="/a/lease"))
+    pid = SimpleNamespace(target=PidTarget(pid=21, start_time_ticks=1))
+    group = SimpleNamespace(target=CgroupTarget(cgroup_path="/a/held", cgroup_inode=1))
+    gone = SimpleNamespace(target=CgroupTarget(cgroup_path="/a/gone", cgroup_inode=2))
+    members = {"/a/lease": (11, 12), "/a/held": (31, 32)}
+
+    def scopes(path: str) -> tuple[int, ...]:
+        if path not in members:
+            raise ProbeError("gone")
+        return members[path]
+
+    ledger = SimpleNamespace(topology=SimpleNamespace(pools=()), headroom=dict)
+    guard = GuardService(
+        GuardSettings(),
+        tmp_path,
+        None,
+        cast(Orchestrator, SimpleNamespace(ledger=ledger)),
+        cast(StateStore, _Store([cast(Lease, lease)], cast(list[Reservation], [pid, group, gone]))),
+        scopes=scopes,
+    )
+    guard._snapshot()
+    assert guard._pids == (11, 12, 21, 31, 32)
+
+
+def test_a_host_that_cannot_be_made_leaves_the_guard_unsupported(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken() -> GuardHost:
+        raise OSError("/srv/secret/path")
+
     async def scenario(c: AsgiClient) -> None:
-        await c.request("POST", "/guard/tickets", ask(), token=MUTATE)
-        for path in ("/guard", "/guard/log"):
-            text = json.dumps((await c.request("GET", path, token=READ)).data)
-            assert "argv" not in text
+        reply = await c.request("GET", "/guard", token=READ)
+        assert (reply.status, reply.data["supported"]) == (200, False)
+        assert (await c.request("GET", "/status", token=READ)).status == 200
 
-    daemon(tmp_path, scenario)
+    daemon(tmp_path, scenario, broken)
+    assert "OSError" in caplog.text
+    assert "/srv/secret/path" not in caplog.text
+
+
+def test_a_guard_that_cannot_start_or_close_does_not_break_the_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*_: object, **__: object) -> None:
+        raise RuntimeError("no")
+
+    async def refuse_later(*_: object) -> None:
+        raise RuntimeError("no")
+
+    async def without(c: AsgiClient) -> None:
+        for method, path in ROUTES:
+            body = ask() if path == "/guard/tickets" else {}
+            reply = await c.request(method, path, body if method == "POST" else None, token=MUTATE)
+            assert (reply.status, reply.data["error"]["code"]) == (503, "guard_unavailable")
+        assert (await c.request("GET", "/status", token=READ)).status == 200
+
+    async def with_one(c: AsgiClient) -> None:
+        assert (await c.request("GET", "/guard", token=READ)).status == 200
+
+    with monkeypatch.context() as patched:
+        patched.setattr(server, "GuardService", refuse)
+        daemon(tmp_path, without)
+    with monkeypatch.context() as patched:
+        patched.setattr(GuardService, "close", refuse_later)
+        daemon(tmp_path, with_one)
+    daemon(tmp_path, with_one)
+
+
+def test_injected_components_never_reach_real_processes(tmp_path: Path) -> None:
+    config = parse(tmp_path, workload("one", 4))
+
+    def fake(found: DaemonConfig, driver: DriverKind) -> Components:
+        return build_components(found, "fake")
+
+    async def run() -> None:
+        settings = ServerSettings(config=config, driver="process", auth=AUTH)
+        async with running(create_app(settings, components_factory=fake)) as c:
+            assert (await c.request("GET", "/guard", token=READ)).data["supported"] is False
+
+    asyncio.run(run())
+
+
+class _Optimiser:
+    def __init__(self) -> None:
+        self.applied: list[str] = []
+        self.on_plan: Callable[[], None] = lambda: None
+
+    def plan(self) -> OptimisePlan:
+        self.on_plan()
+        return OptimisePlan("opt-1", (), ())
+
+    async def apply(self, plan_id: str) -> None:
+        self.applied.append(plan_id)
+
+
+@pytest.mark.parametrize(("still_asked", "applied"), [(True, ["opt-1"]), (False, [])])
+def test_relief_is_applied_only_while_it_is_still_asked(
+    tmp_path: Path, still_asked: bool, applied: list[str]
+) -> None:
+    async def run() -> None:
+        guard = GuardService(
+            GuardSettings(declared_action="idle"),
+            tmp_path,
+            None,
+            cast(Orchestrator, None),
+            cast(StateStore, None),
+        )
+        optimiser = _Optimiser()
+        guard._asked = "idle"
+        if not still_asked:
+            optimiser.on_plan = lambda: setattr(guard, "_asked", None)
+        await guard._relieve(optimiser)
+        assert optimiser.applied == applied
+
+    asyncio.run(run())

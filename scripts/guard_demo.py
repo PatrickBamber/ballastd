@@ -2,7 +2,7 @@
 """Show the memory guard at work on this machine, without risk to anything that runs on it.
 
 It starts a daemon of its own with a temporary state directory, a free loopback port and
-random tokens, and runs tiny generated test projects under ``ballast guard``. That daemon may
+random tokens, and runs tiny generated test projects under ``ballast-guard``. That daemon may
 pause only what it was asked to run: undeclared processes and declared workloads are set to
 ``observe``. No memory pressure is made. To show a pause, the thresholds are moved until the
 present state of the host counts as short of memory, and are moved back afterwards.
@@ -30,11 +30,10 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
 from ballastd import hostos
 from ballastd.client import BallastClient, DaemonUnreachable
+
+ROOT = Path(__file__).resolve().parents[1]
 
 LIMIT_S = 90.0
 CLEANUP_S = 5.0
@@ -112,7 +111,7 @@ class Failed(Exception):
 
 
 class Run:
-    """One ``ballast guard`` command that runs beside the demo."""
+    """One ``ballast-guard`` command that runs beside the demo."""
 
     def __init__(self, demo: Demo, name: str, options: Sequence[str]) -> None:
         self.name = name
@@ -124,7 +123,7 @@ class Run:
         demo.command(arguments, note=f"  (run {name}, in the background)")
         with self.output.open("wb") as file:
             self.process = subprocess.Popen(
-                [sys.executable, "-m", "ballastd", "guard", *arguments],
+                [sys.executable, "-m", "ballastd.guard", *arguments],
                 cwd=demo.project,
                 env={**demo.env, "DEMO_TICKS": str(self.ticks), "DEMO_STOP": str(self.stop)},
                 stdout=file,
@@ -142,7 +141,7 @@ class Run:
     def kill(self) -> None:
         if self.process.poll() is not None:
             return
-        if hostos.is_windows():
+        if sys.platform == "win32":
             subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(self.process.pid)],
                 capture_output=True,
@@ -150,7 +149,7 @@ class Run:
             )
         else:
             with contextlib.suppress(ProcessLookupError):
-                getattr(os, "killpg")(self.process.pid, getattr(signal, "SIGKILL"))
+                os.killpg(self.process.pid, signal.SIGKILL)
         self.process.wait(timeout=10)
 
 
@@ -202,14 +201,14 @@ class Demo:
         self.say(f"\n[{time.monotonic() - self.started_at:5.1f} s] {text}")
 
     def command(self, arguments: Sequence[str], *, note: str = "") -> None:
-        self.say(f"$ ballast guard {' '.join(arguments)}{note}")
+        self.say(f"$ ballast-guard {' '.join(arguments)}{note}")
 
     def guard(
         self, *arguments: str, expect: int = 0, last: int | None = None, only: str | None = None
     ) -> str:
         self.command(arguments)
         done = subprocess.run(
-            [sys.executable, "-m", "ballastd", "guard", *arguments],
+            [sys.executable, "-m", "ballastd.guard", *arguments],
             cwd=self.project,
             env=self.env,
             capture_output=True,

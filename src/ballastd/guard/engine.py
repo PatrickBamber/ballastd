@@ -17,7 +17,7 @@ from typing import Any, Final, Literal
 
 from ballastd.errors import BallastError, ProbeError
 from ballastd.guard import classify, holds, policy
-from ballastd.guard.log import GuardLog
+from ballastd.guard.log import GuardLog, scrub
 from ballastd.guard.model import (
     ControlError,
     Decision,
@@ -117,7 +117,9 @@ def _ancestors(by_pid: Mapping[int, ProcessRow], pid: int) -> set[int]:
 
 
 def _untouchable(rows: Collection[ProcessRow], daemon: int, workloads: Collection[int]) -> set[int]:
-    """The daemon, what is above it, its other children and the declared workloads."""
+    """The daemon, what is above it, its other children and the declared workloads.
+
+    The same goes for any other ballastd on this host and all that it started."""
     by_pid = {row.key.pid: row for row in rows}
     children: dict[int, list[int]] = {}
     for row in rows:
@@ -125,13 +127,18 @@ def _untouchable(rows: Collection[ProcessRow], daemon: int, workloads: Collectio
         if parent is not None and parent.key.started <= row.key.started:
             children.setdefault(row.parent, []).append(row.key.pid)
     found: set[int] = set()
-    queue = [*children.get(daemon, ()), *workloads]
+    others = [row.key.pid for row in rows if classify.is_daemon(row)]
+    queue = [*children.get(daemon, ()), *workloads, *others]
     while queue:
         pid = queue.pop()
         if pid not in found:
             found.add(pid)
             queue.extend(children.get(pid, ()))
     return found | {daemon} | _ancestors(by_pid, daemon)
+
+
+def _no_launches() -> Mapping[ProcessKey, str]:
+    return {}
 
 
 class GuardEngine:
@@ -152,12 +159,16 @@ class GuardEngine:
         watchdog: Guardian | None = None,
         wall: Callable[[], float] = time.time,
         daemon_pid: int | None = None,
+        launches: Callable[[], Mapping[ProcessKey, str]] = _no_launches,
     ) -> None:
         self.host = host
         self.settings = settings
         self.state = PressureState()
         self._workload_pids = workload_pids
         self._owed = owed
+        self._launches = launches
+        self._launched: Mapping[ProcessKey, str] = {}
+        self._spared: frozenset[ProcessKey] = frozenset()
         self._clock = clock
         self._wall = wall
         self._daemon = os.getpid() if daemon_pid is None else daemon_pid
@@ -303,7 +314,7 @@ class GuardEngine:
         with self._action:
             with self._lock:
                 old, self.settings = self.settings, settings
-                self._log.max_bytes = settings.log_max_bytes
+                self._log.resize(settings.log_max_bytes)
                 if any(old.names(kind) != settings.names(kind) for kind in classify.ORDER):
                     self._lineage.clear()
             if self.host is None or self._closed:
@@ -312,8 +323,9 @@ class GuardEngine:
                 self._switch_off()
                 return
             now = self._clock()
+            launched = self._read_launches()
             with self._lock:
-                self._trees = self._group(self._rows, self._pids)
+                self._trees = self._group(self._rows, self._pids, launched)
                 trees, history, state = self._trees, self._history, self.state
             for decision in policy.decide(state, trees, history, settings, now):
                 if decision.kind in (DecisionKind.RESUME, DecisionKind.RESTORE):
@@ -442,6 +454,7 @@ class GuardEngine:
             if self._closed:
                 return
             self._closed = True
+            self._take_new_children()
             self._release_all()
             if self.host is not None:
                 self._release_earlier(self.host)
@@ -463,12 +476,29 @@ class GuardEngine:
             self._problem(f"the host cannot be read: {exc}")
             return None
 
-    def _group(self, rows: tuple[ProcessRow, ...], pids: tuple[int, ...]) -> tuple[Tree, ...]:
+    def _read_launches(self) -> Mapping[ProcessKey, str]:
+        """The guarded launches without a daemon; the last known ones if they cannot be read."""
+        try:
+            self._launched = dict(self._launches())
+        except (BallastError, OSError, RuntimeError, ValueError, TypeError, LookupError) as exc:
+            self._problem(f"the guarded launches cannot be read: {type(exc).__name__}")
+        return self._launched
+
+    def _group(
+        self,
+        rows: tuple[ProcessRow, ...],
+        pids: tuple[int, ...],
+        launched: Mapping[ProcessKey, str],
+    ) -> tuple[Tree, ...]:
+        """What was once untouchable stays so while it lives, also after its parent has gone."""
+        untouchable = _untouchable(rows, self._daemon, pids)
+        untouchable |= {row.key.pid for row in rows if row.key in self._spared}
+        self._spared = frozenset(row.key for row in rows if row.key.pid in untouchable)
         return classify.group(
             rows,
             self.settings,
-            tickets=self._book.targets(),
-            untouchable=_untouchable(rows, self._daemon, pids),
+            tickets={**launched, **self._book.targets()},
+            untouchable=untouchable,
             lineage=self._lineage,
         )
 
@@ -498,7 +528,7 @@ class GuardEngine:
         try:
             rows = host.table.read()
         except (ProbeError, ControlError, OSError) as exc:
-            raise InvalidTicketTarget(f"the processes cannot be read: {exc}") from None
+            raise InvalidTicketTarget(scrub(f"the processes cannot be read: {exc}")) from None
         by_pid = {row.key.pid: row for row in rows}
         row = by_pid.get(target.pid)
         if row is None or row.key != target:
@@ -526,10 +556,11 @@ class GuardEngine:
     ) -> None:
         alive = {row.key for row in rows}
         gone = [key for key in self._holds if key not in alive and self._ended_for_sure(host, key)]
+        launched = self._read_launches()
         with self._lock:
             self._expire(now)
             self._rows, self._pids = rows, pids
-            self._trees = self._group(rows, pids)
+            self._trees = self._group(rows, pids, launched)
             used = {tree.ticket_id: tree.memory for tree in self._trees if tree.ticket_id}
             for ticket in self._book.tickets.values():
                 if ticket.target is not None:
@@ -605,7 +636,10 @@ class GuardEngine:
     def _extend(
         self, host: GuardHost, tree: Tree, *, pause: bool = False, lower: bool = False
     ) -> int:
-        """Pauses or lowers the members that are not yet; how many of the tree are now."""
+        """Pauses or lowers the members that are not yet; how many of the tree are now.
+
+        A record of an earlier run that could not be undone yet is taken over, so that what
+        it says of the priority before stays the only truth."""
         todo: list[tuple[ProcessRow, bool, bool]] = []
         try:
             boot_id = host.table.boot_id()
@@ -613,17 +647,23 @@ class GuardEngine:
             self._problem(f"the processes cannot be read: {exc}")
             return 0
         new: dict[ProcessKey, _Done] = {}
+        by_pid = {key.pid: done for key, done in self._holds.items()}
+        earlier = {each.key: each for each in self._unrecovered if each.boot_id == boot_id}
+        taken: set[ProcessKey] = set()
         for row in tree.members:
             if not row.mine or row.key.pid == self._daemon:
                 continue
             found = self._holds.get(row.key)
-            hold = found.hold if found else holds.Hold(row.key, boot_id)
+            hold = found.hold if found else earlier.get(row.key, holds.Hold(row.key, boot_id))
             stop_it = pause and not hold.paused and not row.paused
             lower_it = lower and not hold.lowered
-            if not stop_it and not lower_it:
+            adopted = found is None and row.key in earlier
+            if not stop_it and not lower_it and not adopted:
                 continue
+            if adopted:
+                taken.add(row.key)
             previous = hold.previous
-            above = next((each for key, each in self._holds.items() if key.pid == row.parent), None)
+            above = by_pid.get(row.parent)
             if lower_it and above is not None and above.hold.lowered:
                 previous = above.hold.previous
             new[row.key] = _Done(
@@ -638,11 +678,12 @@ class GuardEngine:
             todo.append((row, stop_it, lower_it))
         if todo:
             with self._lock:
-                before = dict(self._holds)
+                before, unrecovered = dict(self._holds), self._unrecovered
                 self._holds.update(new)
+                self._unrecovered = tuple(each for each in unrecovered if each.key not in taken)
             if not self._save():
                 with self._lock:
-                    self._holds = before
+                    self._holds, self._unrecovered = before, unrecovered
                 return 0
             for row, stop_it, lower_it in todo:
                 self._change(host, row.key, stop_it, lower_it)
@@ -738,6 +779,22 @@ class GuardEngine:
                 self._problem(f"process {row.key.pid} could not be ended: {exc}")
         return ended
 
+    def _take_new_children(self) -> None:
+        """A child that a lowered process started since the last look inherited its priority."""
+        host = self.host
+        if host is None or not any(done.hold.lowered for done in self._holds.values()):
+            return
+        try:
+            rows = host.table.read()
+        except (ProbeError, ControlError, OSError) as exc:
+            self._problem(f"the processes cannot be read: {exc}")
+            return
+        launched = self._read_launches()
+        with self._lock:
+            self._rows = rows
+            self._trees = self._group(rows, self._pids, launched)
+        self._enforce(host, relist=False)
+
     def _enforce(self, host: GuardHost, relist: bool) -> None:
         """Children that appeared in a held tree get the same; after a pause the list is read
         again until no new one is found."""
@@ -757,9 +814,10 @@ class GuardEngine:
             except (ProbeError, ControlError, OSError) as exc:
                 self._problem(f"the processes cannot be read: {exc}")
                 return
+            launched = self._read_launches()
             with self._lock:
                 self._rows = rows
-                self._trees = self._group(rows, self._pids)
+                self._trees = self._group(rows, self._pids, launched)
 
     def _save(self) -> bool:
         try:
@@ -795,6 +853,7 @@ class GuardEngine:
 
     def _problem(self, text: str) -> None:
         now = self._clock()
+        text = scrub(text)
         with self._lock:
             new = text not in self._current_problems(now)
             self._problems.pop(text, None)

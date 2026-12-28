@@ -10,7 +10,7 @@ from typing import Final
 from ballastd.guard.model import ProcessKey, ProcessRow, Tree, TreeKind
 from ballastd.guard.settings import GuardSettings
 
-__all__ = ["SYSTEM_NAMES", "Lineage", "group", "program", "shown"]
+__all__ = ["SYSTEM_NAMES", "Lineage", "group", "is_daemon", "program", "shown"]
 
 ORDER: Final = (
     TreeKind.TEST_RUNNER,
@@ -54,6 +54,11 @@ SYSTEM_NAMES: Final = frozenset(
         "fontdrvhost",
         "sihost",
         "sshd",
+        "dockerd",
+        "containerd",
+        "containerd-shim",
+        "containerd-shim-runc-v2",
+        "rootlesskit",
     }
 )
 _OWN_NAMES: Final = frozenset({"ballast", "ballastd"})
@@ -187,6 +192,11 @@ def _candidates(row: ProcessRow) -> Iterator[tuple[str, bool]]:
         yield from _runner(args, frozenset({"-p", "--package"}))
 
 
+def is_daemon(row: ProcessRow) -> bool:
+    """Whether this is ``ballastd serve``, of whatever installation."""
+    return "serve" in row.argv and any(name in _OWN_NAMES for name, _ in _candidates(row))
+
+
 def _fits(patterns: tuple[str, ...], name: str) -> bool:
     return any(
         name.startswith(each[:-1]) if each.endswith("*") else name == each for each in patterns
@@ -217,6 +227,13 @@ class Lineage:
 
     def clear(self) -> None:
         self.seen.clear()
+
+
+def _left(before: _Seen, rows: Mapping[int, ProcessRow], tickets: Mapping[ProcessKey, str]) -> bool:
+    """A test run, build or launch whose first process has ended, so the parent is new."""
+    root = rows.get(before.root.pid)
+    gone = root is None or root.key != before.root
+    return gone and (before.kind in _KEEPS or before.root in tickets)
 
 
 def _parents(rows: Mapping[int, ProcessRow]) -> dict[int, int]:
@@ -272,8 +289,9 @@ def group(
         parent = parents.get(pid)
         above = of.get(parent) if parent is not None else None
         match = _matched(own[pid], settings)
-        if above is None:
-            above = lineage.seen.get(row.key)
+        before = lineage.seen.get(row.key)
+        if before is not None and (above is None or _left(before, by_pid, tickets)):
+            above = before
         stays = above is not None and (
             above.root in tickets or above.kind in _KEEPS or match in (None, above.kind)
         )

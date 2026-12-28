@@ -26,6 +26,7 @@ from ballastd.autosettings import Book, Setting
 from ballastd.cli import EXIT_INVALID, main
 from ballastd.client import BallastClient
 from ballastd.config import DaemonConfig
+from ballastd.guard.settings import GuardSettingsChange
 from ballastd.mcp.server import TOOLS
 from ballastd.strict import StrictModel
 from tests.test_api import make_config
@@ -190,12 +191,15 @@ def told(reply: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_every_group_of_settings_is_checked_here() -> None:
-    """A new book, section or MCP tool has to be added to ``FAMILIES``, and so to the GUI."""
+    """A new book, section or MCP tool has to be added to ``FAMILIES``, and so to the GUI.
+
+    ``[guard]`` is in the configuration, the API and ``ballast-guard`` so far; its group in
+    ``ballast``, its MCP tool and its GUI are still to come (decision 0024)."""
     import_module("ballastd.api.runtime")
     books = {
         each.change_model for each in subclasses(Book) if each.__module__.startswith("ballastd")
     }
-    assert books == {family.change for family in FAMILIES}
+    assert books == {family.change for family in FAMILIES} | {GuardSettingsChange}
     tools = {t.name for t in TOOLS if t.name.startswith("set_") and t.name.endswith("_settings")}
     assert tools == {family.tool for family in FAMILIES}
     groups = {

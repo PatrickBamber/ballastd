@@ -90,14 +90,15 @@ def decide(
     gap = history.last_action_ns is None or (
         now_ns - history.last_action_ns >= settings.action_gap_s * _NS
     )
-    if state.level is Level.NORMAL:
+    calm = state.level is Level.NORMAL
+    if not calm:
+        found.extend(_lowers(state, trees, history, settings))
+    running, rescue = _running(trees, history, paused, settings)
+    if rescue is not None:
+        found.append(Decision(DecisionKind.RESUME, rescue, "one tree always keeps running"))
+    elif calm:
         if not gone:
             found.extend(_calm(history, paused, gap, found))
-        return tuple(found)
-    found.extend(_lowers(state, trees, history, settings))
-    running, rescue = _running(trees, history, paused, settings)
-    if rescue is not None and not gone:
-        found.append(Decision(DecisionKind.RESUME, rescue, "one tree always keeps running"))
     elif state.better_since_ns is None and gap and not gone:
         stop = _stop(state, trees, history, settings, now_ns)
         if stop is not None:
@@ -182,13 +183,20 @@ def _running(
     paused: Mapping[Key, Held],
     settings: GuardSettings,
 ) -> tuple[list[Tree], Key | None]:
-    """The trees that could be paused and run, and the one to resume if none does."""
+    """The trees that could be paused and run, and the one to resume if none does.
+
+    ``paused`` is without those whose pause ends now; they run, whatever their rows say."""
     pausable = [
         tree
         for tree in _eligible(trees, history, settings)
         if ceiling(tree, settings).allows(Effect.PAUSE) and tree.root not in history.stopped
     ]
-    running = [tree for tree in pausable if tree.root not in paused and not _suspended(tree)]
+    ours = {root for root, held in history.held.items() if held.paused}
+    running = [
+        tree
+        for tree in pausable
+        if tree.root not in paused and (tree.root in ours or not _suspended(tree))
+    ]
     waiting = [tree.root for tree in pausable if tree.root in paused]
     return running, _longest(paused, waiting) if waiting and not running else None
 

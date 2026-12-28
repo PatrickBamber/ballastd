@@ -1,0 +1,66 @@
+# 0024: a guard for heavy work that nobody declared
+
+Status: accepted, December 2026.
+
+## Context
+
+A Mac with 16 GiB stopped with a kernel panic: the memory compressor ran out of segments.
+Several parallel test runs were started by coding agents next to a model, a virtual machine and
+Node. None of them had asked `ballastd` for memory. The guard of
+[0021](0021-macos-pressure-guard-and-crash-log.md) gates declared admissions only, so it had
+nothing to refuse, and the pile-up ran on. A replay of it (`scripts/guard_replay.py
+--baseline`) shows the same: `HostGuard` would refuse a declared request, but is never asked.
+
+## Decision
+
+**Two things, apart from the ledger.** A wrapper, `ballast-guard -- CMD`, asks before heavy
+work starts, caps its workers and waits for room. An engine looks at the host and at all
+process trees, and may act on the heavy ones. Its figures are estimates and never enter the
+ledger; the invariants of admission and release are unchanged.
+
+**Admission is the default protection; acting on processes is limited.** Undeclared test runs
+and compilers are only lowered in priority by default, which frees no memory and stops no
+growth. Pausing and stopping are settings that a user turns on. Stopping needs the critical
+level for `stop_after_s`. Guarded launches, which the user started through the guard, may be
+paused.
+
+**Pausing is not freeing.** It stops growth, so that what runs can finish and give memory
+back. One tree always keeps running, and no pause lasts longer than `max_pause_s`.
+
+**Nothing is left held.** What is paused or lowered is written to a journal before it is done,
+a watchdog process resumes it if the daemon dies or hangs, and the next start recovers the
+journal. A process is named by PID and start time and proven right before each signal.
+
+**It works without a daemon.** `ballast-guard watch` runs the same engine in the foreground
+and opens no port. The wrapper counts other wrappers through private slot files.
+
+**A separate entry point.** `ballast-guard` (`python -m ballastd.guard`) does not touch
+`cli.py`, which another change is editing.
+
+**Tickets, not leases.** `POST /guard/tickets` holds a place that ends if it is not renewed
+(`ticket_ttl_s`). It reserves nothing in the ledger.
+
+## Consequences
+
+- With the default settings, work that bypasses the wrapper can still panic a Mac. The replay
+  says so, and the how-to says so first.
+- A guarded launch can wait for a long time on a machine that stays at the warning level.
+- `scope_limit_percent` (off by default) gives a guarded launch a hard limit on Linux. The
+  kernel then ends processes of it.
+- Memory of a tree is `RssAnon` on Linux (an upper bound), the physical footprint on macOS and
+  the private working set on Windows.
+- A child that leaves its session stays in its tree by parent links. One whose parent ended
+  before the guard saw it cannot be attributed.
+- macOS has no handle that stays with one process, so a tiny window remains between the check
+  and the signal.
+- Not verified on real macOS or Windows hardware beyond CI.
+
+## Follow-ups
+
+Left out so that this change shares no file with the change that is open beside it:
+
+- `ballast guard` as an alias in `cli.py`;
+- an audit event `settings.guard`;
+- hard limits and relief under host pressure for declared workloads in the engine;
+- entries in `AGENTS.md`, `docs/REFERENCE.md` and `CHANGELOG.md`;
+- MCP tools and a panel in the web GUI.
