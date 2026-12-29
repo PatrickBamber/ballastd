@@ -510,7 +510,8 @@ def test_asking_again_does_not_prolong_a_plan(
         await asyncio.sleep(0.2)
         again = await ask(c, "plan")
         assert again["plan_id"] == first["plan_id"]
-        assert again["expires_in_s"] <= first["expires_in_s"] - 0.2
+        # The clock of Windows ticks every 15.6 ms, so 0.2 s of sleep can measure a little less.
+        assert again["expires_in_s"] <= first["expires_in_s"] - 0.15
         await asyncio.sleep(0.4)
         later = await ask(c, "plan")
         assert later["plan_id"] != first["plan_id"]

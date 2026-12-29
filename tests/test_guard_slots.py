@@ -58,6 +58,13 @@ def until(found: Callable[[], bool], seconds: float = 30) -> None:
         time.sleep(0.05)
 
 
+def freed(directory: Path) -> bool:
+    held = slots.acquire(1, directory)
+    if held is not None:
+        held.close()
+    return held is not None
+
+
 def configure(home: Path, text: str) -> None:
     (home / "home" / "ballastd" / "ballastd.toml").write_text(f"[guard]\n{text}", encoding="utf-8")
 
@@ -100,10 +107,10 @@ def test_a_killed_wrapper_frees_its_slot(alone: str, home: Path) -> None:
         assert slots.acquire(1, home / "slots") is None
         running.kill()
         running.wait(timeout=30)
-        assert slots.registered(home / "slots") == ()
-        held = slots.acquire(1, home / "slots")
-        assert held is not None
-        held.close()
+        # In a virtual environment on Windows this was only the launcher of Python. The real one
+        # holds the slot and ends a moment later, well before the command does by itself.
+        until(lambda: slots.registered(home / "slots") == (), 10)
+        until(lambda: freed(home / "slots"), 10)
     finally:
         stop.touch()
         running.communicate(timeout=60)
