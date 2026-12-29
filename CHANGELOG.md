@@ -6,14 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
+**Before you upgrade:**
+
+- The state database moves to schema version 9 at the first start. 0.6.4 and older cannot open it afterwards, so copy `ballastd.db` from
+  your `state_dir` first if you may want to go back.
+- A lease that names no timer now ends by itself. HTTP and MCP clients that want a standing lease have to pass `"never"`. See **Changed**.
+- The new memory guard is on. Under memory pressure it lowers the priority of test runs and compilers that were started without ballastd. It pauses or
+  ends none of them unless you allow it. `ballast-guard set unmanaged_action=observe` makes it only watch.
+
 ### Added
 
+- **Memory guard for heavy work that nobody declared, and `ballast-guard` to launch it.** `ballast-guard -- pytest -n auto` caps the workers, waits
+  while memory is short, and then runs the command, with or without a daemon. The daemon also finds heavy test runs and compilers that were
+  started without it. Under memory pressure it lowers their priority and, only if you choose so, pauses or stops them. What it paused or
+  lowered is put back, also if the daemon is killed. `ballast-guard status`, `trees` and `log` show what it sees and why it acted; its settings are under
+  `[guard]`. See `docs/how-to/guard-heavy-work.md` and `docs/reference/guard.md`. (#74, #78)
 - **`ballast headroom`: how many more workers fit now.** Also `GET /headroom` and the MCP tool `get_headroom_recommendation`
   (read scope). It answers with a number of workers, the limiting factor and `scale_up`, `hold` or `scale_down`, from the same
   figures as the admission gates. It is advice only: it reserves nothing and changes nothing. Four new `[advanced]` settings,
-  `headroom_*`. CPU load is not an input, and VRAM is not counted.
+  `headroom_*`. CPU load is not an input, and VRAM is not counted. (#67)
+- **Pair a phone with a QR code.** **Settings > Pair phone** shows a code that works once and for two minutes. The phone shows a six-digit number, and you
+  confirm it in the tray. The code holds no token. The daemon has to listen on an address that the phone reaches. (#72)
+- **Tokens without a terminal.** The tray can make a private token file, install the service and start ballastd, and has **Protect ballastd with a
+  token** for a daemon that runs without one. It never replaces a token file that is there. (#72)
 - **Advanced settings:** `probe_timeout_s` (30 s), `shutdown_timeout_s` (120 s) and `lease_idle_ttl_s` (15 minutes), in `[advanced]`,
-  `ballast advanced`, HTTP, MCP and the dashboard.
+  `ballast advanced`, HTTP, MCP and the dashboard. (#66)
+- With `--json`, a wrong option or a missing argument is now also reported as JSON (`invalid_argument`, exit code 2). (#61)
 
 ### Changed
 
@@ -22,49 +42,48 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   still cannot read its figures then. Without `wait_s` pressure still refuses at once. A guard that hangs is no longer asked again
   until it has answered, and a request without `wait_s` then fails with `memory_thrashing` after 30 seconds instead of never.
   With a guard, `wait_s` is a hard limit: a look at the memory, a verdict or an eviction that ends later admits nobody. Status reads
-  no longer hold up the sweeps while the guard hangs. They say after 5 seconds that it cannot be read.
+  no longer hold up the sweeps while the guard hangs. They say after 5 seconds that it cannot be read. (#77)
 - **A lease that names no end now has one.** If neither the request nor the profile has `ttl_s` or `idle_ttl_s`, the daemon sets
   `idle_ttl_s` to `lease_idle_ttl_s` plus the longest time that the start may take. So a client that was killed no longer keeps its workload in
   memory for ever. `ballast run` renews by itself. **HTTP and MCP clients that neither renew nor name a timer** have to pass `"never"`
   for a standing lease, or a `ttl_s`. `ballast lease acquire` and **Start** in the dashboard still give a standing lease;
-  those of 0.6.4 and before name no timer, so with this daemon their lease has the new end, also over a link. `lease_idle_ttl_s = 0` brings the old behaviour back.
+  those of 0.6.4 and before name no timer, so with this daemon their lease has the new end, also over a link. `lease_idle_ttl_s = 0` brings the old behaviour back. (#66)
+- The reply to `reserve_memory` and `POST /reservations` has `waited` and `wait_ms`, which include the time of an eviction, and
+  `release_reservation` over MCP now answers only with `reservation_id`, `released: true` and `status: "released"`. `attribution_problem` is null if no process or cgroup was named. (#68)
+- The dashboard names pools with little room apart from pools whose room is not known, and its texts on read-only pages point at the tray. (#69)
+- The README has a quick start and a diagram of how work is admitted. (#79, #80)
 
 ### Fixed
 
 - **A drain that timed out could let a start through.** A request still being admitted or launched after `admission_timeout_s` could
   become active once the drain had returned. The drain now fails and ends nothing, that request can only fail, and new work stays refused,
-  with `/ready` false, until it is over.
+  with `/ready` false, until it is over. (#73)
 - **Windows: a restart of ballastd released the memory of a workload that a process had escaped from.** The escape is now stored, and the
   charge stays held until a restart of Windows is proven or you run `ballast state breaches DB --acknowledge WORKLOAD_ID` while ballastd is stopped.
-  The state database has schema version 9. It is updated at the first start; an older ballastd then no longer opens it.
+  The state database has schema version 9. It is updated at the first start; an older ballastd then no longer opens it. (#73)
 - **Windows: work was admitted while the commit limit could not be read,** although `commit_guard` was on. It is now refused with
-  `commit unobserved`.
+  `commit unobserved`. (#73)
 - **macOS: a process that left its process group (`setsid`) was neither measured nor stopped,** and its memory counted as released. It is
-  now tracked, also over a restart, stopped with the workload, and keeps the charge until it has ended. The macOS section of the reference has the limits.
-- A reservation for a process whose start time could not be read was credited as if it overlapped no workload. It now stays held in full.
+  now tracked, also over a restart, stopped with the workload, and keeps the charge until it has ended. The macOS section of the reference has the limits. (#73)
+- A reservation for a process whose start time could not be read was credited as if it overlapped no workload. It now stays held in full. (#73)
 - **A reservation of `ballast mcp` over stdio ends with it,** also if the proxy is killed or its `reserve_memory` still waits. The
-  daemon releases what this proxy reserved as soon as its connection closes. After stdin ends, calls under way get 10 seconds.
-- The reply to `reserve_memory` and `POST /reservations` has `waited` and `wait_ms`, which include the time of an eviction, and
-  `release_reservation` over MCP now answers only with `reservation_id`, `released: true` and `status: "released"`. `attribution_problem` is null if no process or cgroup was named.
-- macOS: a reservation can name a background process whose group leader has already ended.
+  daemon releases what this proxy reserved as soon as its connection closes. After stdin ends, calls under way get 10 seconds. (#68)
+- macOS: a reservation can name a background process whose group leader has already ended. (#68)
 - **macOS: `POST /reservations` is fast again.** 0.6.4 started 11 system tools for each reservation. The guard now reads its figures
-  from the kernel in the daemon itself, fresh for every check, and starts none; a sweep starts `vm_stat` twice. No limit changed.
-- macOS: two readings of the guard at the same time could make it forget how fast the Mac writes to swap, and admit for up to a second.
+  from the kernel in the daemon itself, fresh for every check, and starts none; a sweep starts `vm_stat` twice. No limit changed. (#65)
+- macOS: two readings of the guard at the same time could make it forget how fast the Mac writes to swap, and admit for up to a second. (#65)
+- `GET /status` and `POST /plan` could change what the pressure guard told the next admission. They now leave no trace in it. (#71)
+- **A store error while a workload was starting could keep the daemon from opening its database again,** or leave a start that nobody could
+  end and that held its startup slot. Such starts are now ended and their memory is released once it is proven free. A database that
+  is already in that state opens again. (#63)
+- A reservation that was cancelled while it waited could, on Python 3.11, go on waiting and take memory. (#59)
 - A workload that waited for its startup slot could start on old figures after the memory probe had failed. Now a fresh look has to
-  succeed right before the start.
+  succeed right before the start. (#66)
 - A GPU driver call that never returned blocked every admission, release, drain and the end of the daemon. A look at the memory now fails
-  after `probe_timeout_s`, and the daemon ends within `shutdown_timeout_s` (at most 10 s later, if a driver call never returns).
-- A reservation or an eviction could rest on old figures if a sweep failed while the memory pressure was checked. The request now fails.
-- `ballast run` and `ballast reserve` refuse an unknown option such as `--priority` on `run`, instead of treating it as the command.
-- **Guard for undeclared heavy work (`docs/reference/guard.md`, not in 0.6.4), found by its new property tests:**
-  - Time without readings of the host counted for `stop_after_s`, so `stop` could end a tree too early. After more than 15 s without
-    a reading the level now begins anew with the next one.
-  - While the processes could not be listed, a pause could last up to 15 s longer than `max_pause_s`.
-  - What a program in `protected_names` left running when it ended was no longer protected.
-  - A damaged `guard-held.lock` made every later daemon leave paused what an earlier one had paused.
-    The next start now takes over from it. A daemon that had the journal before changes nothing
-    once that file is damaged, cut short, emptied or deleted, and neither does its watchdog, as another one may have taken over since.
-- `ballastd --version` names `ballastd`. Docs match 0.6.4: queue flags, `BALLAST_OWNER_COMMAND`, the macOS guard, and local MCP setup.
+  after `probe_timeout_s`, and the daemon ends within `shutdown_timeout_s` (at most 10 s later, if a driver call never returns). (#66)
+- A reservation or an eviction could rest on old figures if a sweep failed while the memory pressure was checked. The request now fails. (#66)
+- `ballast run` and `ballast reserve` refuse an unknown option such as `--priority` on `run`, instead of treating it as the command. (#60)
+- `ballastd --version` names `ballastd`. The docs now match what the program does on queue flags, `BALLAST_OWNER_COMMAND`, the macOS guard, and local MCP setup. (#60)
 
 ## [0.6.4] - 2026-12-27
 
