@@ -375,14 +375,22 @@ def test_the_daemon_bounds_its_sweeps_and_a_change_applies(tmp_path: Path, hang:
             assert runtime.components is not None
             sweeper = runtime.components.sweeper
             real = sweeper.read
+            reads = 0
 
             def read(*args: Any) -> Any:
+                nonlocal reads
                 hang()
-                return real(*args)
+                found = real(*args)
+                reads += 1
+                return found
 
             sweeper.read = read  # type: ignore[assignment,method-assign]
             changed = await client.request("POST", "/settings/advanced", {"probe_timeout_s": 1.0})
             assert changed.status == 200
+            # A read that began before the change keeps its limit of 600 s, so it must not hang.
+            # Reads take turns: the second one to end from here began after the change.
+            before = reads
+            await until(lambda: reads >= before + 2)
             hang.on = True
             await until(lambda: runtime.orchestrator.last_sweep_error is not None)
             ready = await client.request("GET", "/ready")
