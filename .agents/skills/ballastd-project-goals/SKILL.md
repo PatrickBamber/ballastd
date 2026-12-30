@@ -11,6 +11,6 @@ Overall: one daemon per machine that admits, leases and releases memory-heavy lo
 |---|---|---|
 | Safety properties hold | pytest, Hypothesis, TLA+ ledger model (formal/) | all green, zero warnings (ruff, mypy) |
 | No over-admission | formal model + scripts/guard_replay.py | 0 violations |
-| Admission and status latency | scripts/benchmark/speed.py | no regression vs last release (target: Patrick to set) |
+| Admission and status latency | ballast bench | no regression vs last release (target: Patrick to set) |
 | Platforms | CI on Linux, macOS, Windows; live dogfood per OS | pass on every supported OS |
-| Hygiene | scripts/check_hygiene.py, privacy-scan history | clean |
+| Hygiene | scripts/check_hygiene.py, also with --history | clean |
