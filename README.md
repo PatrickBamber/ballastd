@@ -25,7 +25,7 @@
   <a href="https://github.com/PatrickBamber/ballastd/blob/main/pyproject.toml"><img alt="Python 3.11 or later" src="https://img.shields.io/badge/python-3.11%2B-blue"></a>
 </p>
 
-Version **0.6.4, alpha**. Apache-2.0. Interfaces may still change between minor versions.
+Version **0.7.0, alpha**. Apache-2.0. Interfaces may still change between minor versions.
 
 ## Quick start
 
@@ -48,7 +48,7 @@ daemon. Press Ctrl+C to end it.
 To install from the repository instead of PyPI:
 
 ```sh
-uv tool install "ballastd[links] @ git+https://github.com/PatrickBamber/ballastd@v0.6.4"
+uv tool install "ballastd[links] @ git+https://github.com/PatrickBamber/ballastd@v0.7.0"
 ```
 
 To use it with your own programs, go to [Install on your machine](#install-on-your-machine).

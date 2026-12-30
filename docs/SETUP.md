@@ -35,7 +35,7 @@ uv tool install "ballastd[links,tray]"
 
 `links` lets you link machines and `tray` adds the icon next to the clock. Leave out what you
 do not want. `pipx install "ballastd[links,tray]"` works too. To install a tagged version from the repository
-instead of PyPI, with Git: `uv tool install "ballastd[links,tray] @ git+https://github.com/PatrickBamber/ballastd@v0.6.4"`.
+instead of PyPI, with Git: `uv tool install "ballastd[links,tray] @ git+https://github.com/PatrickBamber/ballastd@v0.7.0"`.
 If `ballast` is not found afterwards, run `uv tool update-shell` and open a new
 terminal.
 

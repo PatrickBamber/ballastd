@@ -69,7 +69,7 @@ Expect: `ballastd ... listening on http://127.0.0.1:17433, unix:... (driver=demo
 | Web GUI | open `$BALLAST_URL/ui` in a browser with its console open; start `alpha`, make a reservation, then press Drain | the page shows `Live`, the pool bar follows each step, Drain asks first and then empties both tables; no Content-Security-Policy errors. With tokens (section 3) it asks for one, and a read token gets a "read-only" message on Start |
 | Sweep health | `ballast status --json \| jq '.last_sweep_age_s, .last_sweep_error, .sweep_stale'` | a small number, `null`, `false` |
 | Drain | `ballast run alpha -- sleep 600 &` then `ballast drain` | `drain: ok`, the lease released and its workload stopped (verified); exit 1 if anything stayed charged |
-| MCP stdio | `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \| ballast mcp --transport stdio` | ten tools, each `additionalProperties: false` |
+| MCP stdio | `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \| ballast mcp --transport stdio` | twenty tools, each `additionalProperties: false` |
 | MCP HTTP | `curl -s -XPOST $BALLAST_URL/mcp -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status"}}'` | `result.isError: false` |
 
 ## 3. Auth and bind safety
