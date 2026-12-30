@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Scan git-tracked files for personal paths, private/CGNAT IPs, secrets, and blocked terms.
+"""Scan git-tracked files for personal paths, private/CGNAT IPs, secrets, and private names.
 
 With ``--history`` it scans the commits and blobs that are reachable from the branches of
 ``origin`` and from ``HEAD`` instead of the files of the work tree.
+
+The private names are not in this repository, also not as hashes. The name check reads keyed
+hashes from ``names.sha256`` and ``names.key`` in the ``privacy-scan`` directory of the user's
+configuration. Without that list, as in CI, it is skipped with a notice.
 
 Stdlib only. Exits 0 if clean, 1 if any finding is detected, 2 on usage/git errors.
 """
@@ -12,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -19,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 import warnings
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
@@ -27,18 +33,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-_SALT = "ballastd-hygiene-v1:"
-
-# One-way salted SHA-256 digests of normalized (lowercase alphanumeric) blocked org names.
-BLOCKED_TERM_HASHES: frozenset[str] = frozenset(
-    {
-        "removed-1",
-        "removed-2",
-        "removed-3",
-        "removed-4",
-    }
-)
-_BLOCKED_SUBSTRING_LENGTHS: tuple[int, ...] = (8, 12, 13, 20)
+_NAMES_HEADER = "# privacy-scan names v2 hmac"
+_REPO_NAME = "ballastd"
 
 # Private LAN (RFC 1918), Tailscale/CGNAT (RFC 6598), and link-local (RFC 3927) IPv4 networks.
 _DISALLOWED_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
@@ -53,7 +49,7 @@ _IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.\d)")
 _IPV6_RE = re.compile(
     r"(?i)(?<!\w)f(?:[cd][0-9a-f]{2}|e[89ab][0-9a-f])(?::[0-9a-f]{0,4}){2,8}(?!\w)"
 )
-_WORD_RE = re.compile(r"[a-z0-9]+")
+_WORD_RE = re.compile(r"[^\W_]+")
 
 # Patterns are assembled from segments so this script does not match its own source.
 _PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -104,46 +100,92 @@ class Finding:
         return f"{self.path}:{self.line}: [{self.rule}] {self.detail}"
 
 
-def hash_term(text: str) -> str:
-    """Return the salted SHA-256 digest of normalized lowercase alphanumeric text."""
-    normalized = "".join(_WORD_RE.findall(text.lower()))
-    return _digest(normalized)
+@dataclass(frozen=True, slots=True)
+class PrivateNames:
+    """Keyed hashes of names that must not be published."""
+
+    digests: frozenset[str] = frozenset()
+    key: bytes = b""
+
+
+NO_NAMES = PrivateNames()
+
+
+def _names_file() -> Path:
+    """The place where the ``privacy-scan`` tool of the computer keeps its list."""
+    env = os.environ
+    if chosen := env.get("PRIVACY_SCAN_NAMES"):
+        return Path(chosen).expanduser()
+    if home := env.get("PRIVACY_SCAN_HOME"):
+        return Path(home).expanduser() / "names.sha256"
+    if config := env.get("XDG_CONFIG_HOME"):
+        return Path(config).expanduser() / "privacy-scan" / "names.sha256"
+    if os.name == "nt" and (appdata := env.get("APPDATA")):
+        return Path(appdata) / "privacy-scan" / "names.sha256"
+    return Path("~/.config/privacy-scan/names.sha256").expanduser()
+
+
+def _read_private(path: Path, what: str) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuntimeError(f"the private {what} cannot be read: {type(exc).__name__}") from None
+
+
+def load_names(*, every_scope: bool = False) -> PrivateNames:
+    """The private list, or :data:`NO_NAMES` if this computer has none.
+
+    A list that cannot be used is an error, because a skipped check would look like a clean one.
+    An entry may name the repositories that it is for; ``every_scope`` takes all entries.
+    """
+    path = _names_file()
+    if not os.path.lexists(path):
+        return NO_NAMES
+    header, *rows = _read_private(path, "name list").splitlines() or [""]
+    if not header.startswith(_NAMES_HEADER):
+        raise RuntimeError("the private name list has an unknown format")
+    chosen = os.environ.get("PRIVACY_SCAN_KEY_FILE")
+    key_file = Path(chosen).expanduser() if chosen else path.with_name("names.key")
+    key = _read_private(key_file, "key file").strip()
+    entries = [row.strip().lower() for row in rows if row.strip() and not row.startswith("#")]
+    if not key or not entries:
+        raise RuntimeError("the private name list or its key file is empty")
+    digests = set()
+    for entry in entries:
+        digest, _, scope = entry.partition("\t")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise RuntimeError("the private name list has an entry that is not a hash")
+        if every_scope or not scope or _REPO_NAME in map(str.strip, scope.split(",")):
+            digests.add(digest)
+    return PrivateNames(frozenset(digests), key.encode())
+
+
+def note_skipped_names() -> None:
+    """Say so if the name check cannot run on this computer."""
+    if load_names() is NO_NAMES:
+        print("hygiene note: name check skipped, no private name list here", file=sys.stderr)
 
 
 @lru_cache(maxsize=2**18)
-def _digest(candidate: str) -> str:
-    """Source text repeats its words, so most of them are hashed once."""
-    return hashlib.sha256((_SALT + candidate).encode("utf-8")).hexdigest()
+def name_digest(name: str, key: bytes) -> str:
+    """The keyed hash of a name without its case, spaces and punctuation."""
+    text = unicodedata.normalize("NFKC", name).casefold()
+    joined = "".join(_WORD_RE.findall(text))
+    return hmac.new(key, f"c:{joined}".encode(), hashlib.sha256).hexdigest()
 
 
-def _check_blocked_terms(
-    line: str,
-    path: str,
-    lineno: int,
-    blocked_hashes: frozenset[str],
-    substring_lengths: Sequence[int],
-) -> list[Finding]:
-    if not blocked_hashes:
-        return []
-    words = _WORD_RE.findall(line.lower())
-    if not words:
-        return []
-    for width in (1, 2, 3):
-        for idx in range(len(words) - width + 1):
-            candidate = "".join(words[idx : idx + width])
-            if _digest(candidate) in blocked_hashes:
-                return [Finding(path, lineno, "blocked_org_name", "matched confidential org term")]
-    for word in words:
-        wlen = len(word)
-        for length in substring_lengths:
-            if wlen <= length:
-                continue
-            for idx in range(wlen - length + 1):
-                if _digest(word[idx : idx + length]) in blocked_hashes:
-                    return [
-                        Finding(path, lineno, "blocked_org_name", "matched confidential org term")
-                    ]
-    return []
+def _has_private_name(line: str, names: PrivateNames) -> bool:
+    """Looks at one to three neighbouring words, forwards and backwards."""
+    if not names.digests:
+        return False
+    for text in (line, line[::-1]):
+        words = _WORD_RE.findall(unicodedata.normalize("NFKC", text))
+        for width in (1, 2, 3):
+            for start in range(len(words) - width + 1):
+                name = "".join(words[start : start + width])
+                if name_digest(name, names.key) in names.digests:
+                    return True
+    return False
 
 
 def _check_ipv4(line: str, path: str, lineno: int) -> list[Finding]:
@@ -216,8 +258,7 @@ def _literal_ips(text: str, path: str) -> list[Finding]:
 
 def _line_hits(
     line: str,
-    blocked_hashes: frozenset[str],
-    substring_lengths: Sequence[int],
+    names: PrivateNames,
 ) -> tuple[tuple[str, str], ...]:
     """The rules that one line breaks, as (rule, detail). They depend on the line only."""
     hits: list[tuple[str, str]] = []
@@ -228,10 +269,8 @@ def _line_hits(
     for rule, pattern in _SECRET_PATTERNS:
         if pattern.search(line):
             hits.append((rule, "potential secret or credential"))
-    hits.extend(
-        (found.rule, found.detail)
-        for found in _check_blocked_terms(line, "", 0, blocked_hashes, substring_lengths)
-    )
+    if _has_private_name(line, names):
+        hits.append(("private_name", "matched a private name"))
     return tuple(hits)
 
 
@@ -239,15 +278,17 @@ def scan_text(
     text: str,
     path: str = "<memory>",
     *,
-    blocked_hashes: frozenset[str] = BLOCKED_TERM_HASHES,
-    substring_lengths: Sequence[int] = _BLOCKED_SUBSTRING_LENGTHS,
+    names: PrivateNames | None = None,
 ) -> list[Finding]:
-    """Scan UTF-8 text line by line and return all hygiene findings."""
+    """Scan UTF-8 text line by line and return all hygiene findings.
+
+    ``names`` is the private list of this computer if it is not given.
+    """
+    names = load_names() if names is None else names
     findings: list[Finding] = []
     for lineno, line in enumerate(text.splitlines(), 1):
         findings.extend(
-            Finding(path, lineno, rule, detail)
-            for rule, detail in _line_hits(line, blocked_hashes, substring_lengths)
+            Finding(path, lineno, rule, detail) for rule, detail in _line_hits(line, names)
         )
     findings.extend(_literal_ips(text, path))
     return list(dict.fromkeys(findings))
@@ -264,6 +305,7 @@ def scan_paths(
 ) -> list[Finding]:
     """Scan the given files on disk, skipping binary files and missing paths."""
     findings: list[Finding] = []
+    names = load_names()
     for file_path in paths:
         if not file_path.is_file():
             continue
@@ -272,7 +314,7 @@ def scan_paths(
             continue
         label = str(file_path.relative_to(root)) if root is not None else str(file_path)
         text = raw.decode("utf-8", errors="replace")
-        findings.extend(scan_text(text, label))
+        findings.extend(scan_text(text, label, names=names))
     return findings
 
 
@@ -375,7 +417,7 @@ class HistoryReport:
 class _History:
     """What one history scan has seen. Each line and path is judged once."""
 
-    blocked_hashes: frozenset[str]
+    names: PrivateNames
     paths: dict[str, set[str]]
     baseline: dict[tuple[str, str], str]
     findings: list[Finding] = field(default_factory=list)
@@ -390,7 +432,7 @@ class _History:
         for lineno, line in enumerate(text.splitlines(), 1):
             hits = self.lines.get(line)
             if hits is None:
-                hits = _line_hits(line, self.blocked_hashes, _BLOCKED_SUBSTRING_LENGTHS)
+                hits = _line_hits(line, self.names)
                 self.lines[line] = hits
             found.extend(Finding(label, lineno, rule, detail) for rule, detail in hits)
         return found
@@ -398,7 +440,7 @@ class _History:
     def hits_of_path(self, path: str) -> tuple[tuple[str, str], ...]:
         hits = self.path_hits.get(path)
         if hits is None:
-            found = scan_text(path, blocked_hashes=self.blocked_hashes)
+            found = scan_text(path, names=self.names)
             hits = tuple(dict.fromkeys((item.rule, item.detail) for item in found))
             self.path_hits[path] = hits
         return hits
@@ -692,7 +734,7 @@ def scan_history(
     root: Path,
     *,
     allow_shallow: bool = False,
-    blocked_hashes: frozenset[str] = BLOCKED_TERM_HASHES,
+    names: PrivateNames | None = None,
 ) -> HistoryReport:
     """Scan all that is reachable from ``refs/remotes/origin/*`` and ``HEAD``."""
     if _history_git(root, "rev-parse", "--is-shallow-repository").strip() != b"false":
@@ -707,7 +749,8 @@ def scan_history(
     if not refs:
         raise RuntimeError("no refs under refs/remotes/origin/: fetch the branches first")
     index = _object_index(root)
-    history = _History(blocked_hashes, _blob_paths(root, index), load_baseline(root / _BASELINE))
+    names = load_names() if names is None else names
+    history = _History(names, _blob_paths(root, index), load_baseline(root / _BASELINE))
     history.check_paths()
     _scan_objects(root, index, history)
     stale = []
@@ -784,6 +827,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--base requires a repository scan")
     repo_root = args.root.resolve() if args.root else Path(__file__).resolve().parent.parent
     try:
+        note_skipped_names()
         if args.history:
             return _report_history(scan_history(repo_root, allow_shallow=args.allow_shallow))
         if args.paths:

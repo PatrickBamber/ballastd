@@ -28,8 +28,6 @@ RAW_SUFFIXES = {".csv", ".tsv", ".jsonl", ".ndjson", ".log", ".parquet", ".db", 
 RAW_LINE = re.compile(r"^\s*(?:[^|,]*,){4,}[^|,]*$")
 MOST_RAW_LINES = 5
 MOST_ROWS = 40
-OWNER_HASHES = frozenset({"removed-1"})
-OWNER_LENGTHS = (13,)
 PUBLIC_URL = re.compile(r"https://(?:github\.com|raw\.githubusercontent\.com)/PatrickBamber/", re.I)
 PRIVATE = {
     "email_address": re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"),
@@ -51,13 +49,9 @@ DECIMAL = re.compile(r"(?:(?<=[\s|(])-)?(?<![\w.])\d+\.\d+(?![\w]|\.\d)")
 def privacy(text: str, name: str, words: Iterable[str] = ()) -> Iterator[str]:
     """``words``: further names that must not occur, such as those of this machine."""
     text = PUBLIC_URL.sub("", text)
-    for finding in check_hygiene.scan_text(text, name):
+    names = check_hygiene.load_names(every_scope=True)
+    for finding in check_hygiene.scan_text(text, name, names=names):
         yield finding.format()
-    for finding in check_hygiene.scan_text(
-        text, name, blocked_hashes=OWNER_HASHES, substring_lengths=OWNER_LENGTHS
-    ):
-        if finding.rule == "blocked_org_name":
-            yield f"{name}:{finding.line}: [user_name] names the owner of the machine"
     for number, line in enumerate(text.splitlines(), 1):
         for rule, pattern in PRIVATE.items():
             if pattern.search(line):
@@ -159,6 +153,7 @@ def main() -> int:
     )
     parser.add_argument("--data", type=Path, help="the private raw data, one folder per run")
     args = parser.parse_args()
+    check_hygiene.note_skipped_names()
     words = (socket.gethostname(), getpass.getuser()) if args.this_machine else ()
     findings = [*check(ROOT, words, args.data), *tracked_raw(REPO)]
     for finding in findings:

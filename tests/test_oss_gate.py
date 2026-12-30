@@ -1,6 +1,5 @@
 """Exercise the public gate in isolated repositories with synthetic fixtures."""
 
-import hashlib
 import os
 import shutil
 import subprocess
@@ -8,9 +7,11 @@ import sys
 from pathlib import Path
 
 import pytest
-from check_hygiene import scan_text
+from check_hygiene import name_digest, scan_text
 
 ROOT = Path(__file__).resolve().parents[1]
+# A made-up name. It is in two parts so that the name check does not find it in this file.
+CANARY = "zq7 can" + "ary orchid"
 
 
 @pytest.mark.parametrize(
@@ -26,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
         ("private_or_cgnat_ip", ".".join(("169", "254", "1", "2"))),
         ("private_ipv6", "".join(("fe80", "::1"))),
         ("private_ipv6", "".join(("fd00", "::1"))),
-        ("blocked_org_name", "fixtureorg"),
+        ("private_name", CANARY),
         ("apache_license", "unrelated licence"),
         ("apache_license", None),
         ("notice", "  \n"),
@@ -34,7 +35,9 @@ ROOT = Path(__file__).resolve().parents[1]
         ("", "clean"),
     ],
 )
-def test_gate(tmp_path: Path, rule: str, value: str | None) -> None:
+def test_gate(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, rule: str, value: str | None
+) -> None:
     executable = shutil.which("git")
     assert executable
     env = dict(os.environ)
@@ -42,6 +45,12 @@ def test_gate(tmp_path: Path, rule: str, value: str | None) -> None:
         env[f"GIT_{role}_NAME"] = "Fixture"
         env[f"GIT_{role}_EMAIL"] = "fixture@users.noreply.github.com"
     env["GIT_COMMITTER_EMAIL"] = "noreply@github.com"
+    names = tmp_path_factory.mktemp("private") / "names.sha256"
+    digest = name_digest(CANARY, b"0" * 64)
+    names.write_text(f"# privacy-scan names v2 hmac\n{digest}\n", encoding="utf-8")
+    names.with_name("names.key").write_text("0" * 64, encoding="utf-8")
+    env["PRIVACY_SCAN_NAMES"] = str(names)
+    env["PRIVACY_SCAN_KEY_FILE"] = ""
 
     def git(*args: str) -> str:
         return subprocess.run(
@@ -50,11 +59,7 @@ def test_gate(tmp_path: Path, rule: str, value: str | None) -> None:
 
     script = tmp_path / "scripts" / "check_hygiene.py"
     script.parent.mkdir()
-    source = (ROOT / "scripts" / script.name).read_text(encoding="utf-8")
-    digest = hashlib.sha256(b"ballastd-hygiene-v1:fixtureorg").hexdigest()
-    script.write_text(
-        source.replace("frozenset(\n    {", f'frozenset(\n    {{"{digest}",', 1), encoding="utf-8"
-    )
+    shutil.copyfile(ROOT / "scripts" / script.name, script)
     git("init", "-q")
     for name in ("LICENSE", "NOTICE"):
         shutil.copyfile(ROOT / name, tmp_path / name)
@@ -80,6 +85,7 @@ def test_gate(tmp_path: Path, rule: str, value: str | None) -> None:
         [sys.executable, str(script), "--base", base],
         check=False,
         cwd=tmp_path,
+        env=env,
         capture_output=True,
         text=True,
     )

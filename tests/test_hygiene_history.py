@@ -11,6 +11,10 @@ import pytest
 
 _ROOT = Path(__file__).resolve().parent.parent
 _NOREPLY = "fixture@users.noreply.github.com"
+# A made-up name. It is in two parts so that the name check does not find it in this file.
+_CANARY = "zq7 can" + "ary orchid"
+_KEY = b"0" * 64
+_NAMES = hygiene.PrivateNames(frozenset({hygiene.name_digest(_CANARY, _KEY)}), _KEY)
 
 
 def _address() -> str:
@@ -27,6 +31,11 @@ def _isolated_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config.write_text("", encoding="utf-8")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    names = tmp_path / "names.sha256"
+    names.write_text(f"# privacy-scan names v2 hmac\n{min(_NAMES.digests)}\n", encoding="utf-8")
+    names.with_name("names.key").write_bytes(_KEY)
+    monkeypatch.setenv("PRIVACY_SCAN_NAMES", str(names))
+    monkeypatch.delenv("PRIVACY_SCAN_KEY_FILE", raising=False)
     for role in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{role}_NAME", "Fixture")
         monkeypatch.setenv(f"GIT_{role}_EMAIL", _NOREPLY)
@@ -183,13 +192,11 @@ def test_raw_data_by_path(repo: Repo, capsys: pytest.CaptureFixture[str]) -> Non
     assert "history check ok" not in out
 
 
-def test_blocked_org_term(repo: Repo) -> None:
-    repo.commit({"note": "Fixture Org\n"}, "fixtureorg")
-    report = hygiene.scan_history(
-        repo.root, blocked_hashes=frozenset({hygiene.hash_term("fixtureorg")})
-    )
-    assert [finding.rule for finding in report.findings] == ["blocked_org_name"] * 2
-    assert not hygiene.scan_history(repo.root).findings
+def test_private_name(repo: Repo) -> None:
+    repo.commit({"note": f"{_CANARY.title()}\n"}, _CANARY.replace(" ", ""))
+    report = hygiene.scan_history(repo.root, names=_NAMES)
+    assert [finding.rule for finding in report.findings] == ["private_name"] * 2
+    assert not hygiene.scan_history(repo.root, names=hygiene.NO_NAMES).findings
 
 
 def test_content_of_an_evil_merge(repo: Repo, capsys: pytest.CaptureFixture[str]) -> None:
@@ -394,12 +401,12 @@ def test_unknown_commit_header_is_scanned(repo: Repo, capsys: pytest.CaptureFixt
     assert _token() not in out + err
 
 
-def test_blocked_term_in_a_noreply_address(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "fixtureorg@users.noreply.github.com")
+def test_private_name_in_a_noreply_address(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    address = _CANARY.replace(" ", "") + "@users.noreply.github.com"
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", address)
     repo.commit({})
-    blocked = frozenset({hygiene.hash_term("fixtureorg")})
-    report = hygiene.scan_history(repo.root, blocked_hashes=blocked)
-    assert [found.rule for found in report.findings] == ["blocked_org_name"]
+    report = hygiene.scan_history(repo.root, names=_NAMES)
+    assert [found.rule for found in report.findings] == ["private_name"]
 
 
 def test_grafts_fail_closed(repo: Repo, capsys: pytest.CaptureFixture[str]) -> None:

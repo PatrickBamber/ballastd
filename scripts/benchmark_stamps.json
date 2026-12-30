@@ -4,7 +4,7 @@
     {"file": "README.md", "anchor": "Measurements on two machines", "figures": "64d7468de97d5922", "waiver": "commit not recorded at the time of the run; the section names machines and tools, not the commit"},
     {"file": "docs/benchmarks/2026-12-24-qwen4-lean-recovered.md", "anchor": "file", "figures": "5a82711c660416d0", "waiver": "commit not recorded at the time of the run; recovered run with ballastd 0.5.3; the log records the commit as not recorded"},
     {"file": "docs/benchmarks/README.md", "anchor": "2026-12-24-qwen4-lean-recovered.md", "figures": "e1706d7cebd3d999", "waiver": "commit not recorded at the time of the run; the row itself says 0.5.3, commit not recorded"},
-    {"file": "docs/benchmarks/2026-12-25-spikes-and-swap.md", "anchor": "file", "figures": "24ee4c15abe89c15", "commit": "39f804d", "evidence": "row of this report in docs/benchmarks/README.md"},
+    {"file": "docs/benchmarks/2026-12-25-spikes-and-swap.md", "anchor": "file", "figures": "24ee4c15abe89c15", "commit": "2b08b17", "evidence": "row of this report in docs/benchmarks/README.md"},
     {"file": "docs/benchmarks/2026-12-25-ballastd-0.6.0-fixes.md", "anchor": "file", "figures": "ff2db1d2bd95cfb4", "waiver": "commit not recorded at the time of the run; only the version is recorded (after 0.6.0)"},
     {"file": "docs/benchmarks/README.md", "anchor": "2026-12-25-ballastd-0.6.0-fixes.md", "figures": "bd75bbf95222faab", "waiver": "commit not recorded at the time of the run; the row records only 0.6.0 with the fixes"},
     {"file": "docs/benchmarks/2026-12-25-adaptive-trial.md", "anchor": "file", "figures": "c4a12a6ebb5b6989", "waiver": "commit not recorded at the time of the run; only the branch is recorded (settings under Advanced)"},

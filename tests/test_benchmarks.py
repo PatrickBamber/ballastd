@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 
 import check_benchmarks
+import check_hygiene
 import pytest
 from benchmark import isolated, journal, report
 from benchmark.common import outside
@@ -16,6 +17,8 @@ from ballastd.config import load_config
 
 REPO = Path(__file__).resolve().parent.parent
 LOG = REPO / "docs" / "benchmarks"
+# A made-up name. It is in two parts so that the name check does not find it in this file.
+CANARY = "zq7 can" + "ary orchid"
 
 
 @pytest.fixture
@@ -34,10 +37,10 @@ def test_the_published_log_is_clean() -> None:
         (".".join(("192", "168", "1", "25")), "private_or_cgnat_ip"),
         (".".join(("100", "68", "12", "34")), "private_or_cgnat_ip"),
         ("hf" + "_" + "a" * 30, "hf_token"),
-        ("removed-1"[::-1], "blocked_org_name"),
-        ("removed-2"[::-1], "blocked_org_name"),
-        ("removed-3"[::-1], "blocked_org_name"),
-        ("removed-4"[::-1], "blocked_org_name"),
+        (CANARY, "private_name"),
+        (CANARY.replace(" ", "-"), "private_name"),
+        (CANARY.replace(" ", ""), "private_name"),
+        (CANARY[::-1], "private_name"),
         ("someone" + "@example.org", "email_address"),
         ("".join(("fd7a:115c", ":a1e0::1")), "private_ipv6"),
         ("box.tail1234" + ".ts.net", "private_host_name"),
@@ -48,14 +51,29 @@ def test_the_published_log_is_clean() -> None:
         ("~" + "/models/x.gguf", "private_path"),
         ("Bearer" + " abcdefgh12345678", "bearer_token"),
         ('"VLLM_PORT' + '_KEY": "abcdefgh1234"', "bearer_token"),
-        ("patrick" + "bamber", "user_name"),
-        ("Patrick" + " Bamber", "user_name"),
     ],
 )
-def test_private_text_is_found_in_every_kind_of_file(log: Path, text: str, rule: str) -> None:
+def test_private_text_is_found_in_every_kind_of_file(
+    log: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, rule: str
+) -> None:
+    names = tmp_path / "names.sha256"
+    digest = check_hygiene.name_digest(CANARY, b"0" * 64)
+    names.write_text(f"# privacy-scan names v2 hmac\n{digest}\tother\n", encoding="utf-8")
+    names.with_name("names.key").write_text("0" * 64, encoding="utf-8")
+    monkeypatch.setenv("PRIVACY_SCAN_NAMES", str(names))
+    monkeypatch.delenv("PRIVACY_SCAN_KEY_FILE", raising=False)
     for path in (log / "METHODOLOGY.md", log / "2030-01-01-extra.md"):
         path.write_text(f"a line\nsecond {text} end\n")
         assert any(f"[{rule}]" in finding for finding in check_benchmarks.check(log)), path
+
+
+def test_a_skipped_name_check_is_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("PRIVACY_SCAN_NAMES", str(tmp_path / "none"))
+    monkeypatch.setattr("sys.argv", ["check_benchmarks.py"])
+    assert check_benchmarks.main() == 0
+    assert "name check skipped" in capsys.readouterr().err
 
 
 def test_private_text_is_found_in_a_file_name(log: Path) -> None:
