@@ -14,6 +14,63 @@ ROOT = Path(__file__).resolve().parents[1]
 CANARY = "zq7 can" + "ary orchid"
 
 
+def _fixture_env(directory: Path) -> dict[str, str]:
+    """The environment of a fixture repository: its own identity, no git setting of this host.
+
+    A global ``core.hooksPath`` may lead to a privacy hook, which rightly refuses the findings
+    that these tests commit on purpose."""
+    config = directory / "gitconfig"
+    config.write_text("", encoding="utf-8")
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env["GIT_CONFIG_GLOBAL"] = str(config)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    for role in ("AUTHOR", "COMMITTER"):
+        env[f"GIT_{role}_NAME"] = "Fixture"
+    env["GIT_AUTHOR_EMAIL"] = "fixture@users.noreply.github.com"
+    env["GIT_COMMITTER_EMAIL"] = "noreply@github.com"
+    return env
+
+
+def _git(root: Path, env: dict[str, str], *args: str) -> str:
+    executable = shutil.which("git")
+    assert executable
+    return subprocess.run(
+        [executable, *args], cwd=root, env=env, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize("host", ["empty", "refusing hook"])
+def test_fixture_commit_ignores_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "pre-commit"
+    hook.write_bytes(b"#!/bin/sh\necho refused by the host >&2\nexit 1\n")
+    hook.chmod(0o755)
+    config = tmp_path / "host.gitconfig"
+    text = "" if host == "empty" else f'[core]\n\thooksPath = "{hooks.as_posix()}"\n'
+    config.write_text(text, encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for role in ("AUTHOR", "COMMITTER"):
+        for part in ("NAME", "EMAIL"):
+            monkeypatch.delenv(f"GIT_{role}_{part}", raising=False)
+    env = _fixture_env(tmp_path)
+    root = tmp_path / "repository"
+    root.mkdir()
+    _git(root, env, "init", "-q")
+    if host == "refusing hook":
+        exposed = {**env, "GIT_CONFIG_GLOBAL": str(config)}
+        with pytest.raises(subprocess.CalledProcessError) as refused:
+            _git(root, exposed, "commit", "--allow-empty", "-qm", "refused")
+        assert "refused by the host" in refused.value.stderr
+    _git(root, env, "commit", "--allow-empty", "-qm", "change")
+    assert _git(root, env, "log", "--format=%an <%ae> %cn <%ce>") == (
+        "Fixture <fixture@users.noreply.github.com> Fixture <noreply@github.com>"
+    )
+
+
 @pytest.mark.parametrize(
     ("rule", "value"),
     [
@@ -38,14 +95,9 @@ CANARY = "zq7 can" + "ary orchid"
 def test_gate(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, rule: str, value: str | None
 ) -> None:
-    executable = shutil.which("git")
-    assert executable
-    env = dict(os.environ)
-    for role in ("AUTHOR", "COMMITTER"):
-        env[f"GIT_{role}_NAME"] = "Fixture"
-        env[f"GIT_{role}_EMAIL"] = "fixture@users.noreply.github.com"
-    env["GIT_COMMITTER_EMAIL"] = "noreply@github.com"
-    names = tmp_path_factory.mktemp("private") / "names.sha256"
+    private = tmp_path_factory.mktemp("private")
+    env = _fixture_env(private)
+    names = private / "names.sha256"
     digest = name_digest(CANARY, b"0" * 64)
     names.write_text(f"# privacy-scan names v2 hmac\n{digest}\n", encoding="utf-8")
     names.with_name("names.key").write_text("0" * 64, encoding="utf-8")
@@ -53,9 +105,7 @@ def test_gate(
     env["PRIVACY_SCAN_KEY_FILE"] = ""
 
     def git(*args: str) -> str:
-        return subprocess.run(
-            [executable, *args], cwd=tmp_path, env=env, capture_output=True, text=True, check=True
-        ).stdout.strip()
+        return _git(tmp_path, env, *args)
 
     script = tmp_path / "scripts" / "check_hygiene.py"
     script.parent.mkdir()
