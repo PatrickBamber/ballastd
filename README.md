@@ -151,7 +151,7 @@ By default only this computer can reach the daemon.
 | Linux, AMD graphics card | Tested with synthetic fixtures only | **No real AMD hardware yet** |
 | macOS, Apple Silicon | Verified on an M2 Pro; tested on macOS in CI | No Docker workloads or `calibrate`. Metal memory outside resident memory stays charged |
 | Windows 11, AMD card | Daemon and GPU verified on a Radeon RX 9070 XT | Workloads end when the daemon stops. No Docker workloads. Not the Microsoft Store's Python |
-| Windows 11, NVIDIA card | Tested by hand on an RTX 3080 Laptop GPU. The fixes of #37, which are in 0.6.4, worked there: work was refused when a raised floor left too little of the Windows commit limit, and free VRAM agreed with `nvidia-smi`, idle and with test allocations. In a build after 0.6.4, reservations were gone within 0.22 s in 12 of 12 test disconnects | Free VRAM with a real CUDA model loaded is not verified yet. CI only simulates the Windows calls |
+| Windows 11, NVIDIA card | Tested by hand on an RTX 3080 Laptop GPU. The fixes of #37, which are in 0.6.4, worked there: work was refused when raising the floor of the Windows commit limit left too little room, and free VRAM closely matched `nvidia-smi`, idle and with test allocations. In a build after 0.6.4, reservations were gone within 0.22 s in 12 of 12 scripted disconnects of `ballast mcp` | Free VRAM with a real CUDA model loaded is not verified yet. CI tests NVIDIA cards with simulated readings only |
 | Windows, Intel card | Simulated calls in CI | Hardware verification pending |
 
 Linux needs cgroup v2. `ballast service` for Windows is a Task Scheduler task. Its start, stop and
